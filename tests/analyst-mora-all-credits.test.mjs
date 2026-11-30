@@ -143,6 +143,61 @@ test("el listado incluye estados financieros separados de la gestión y filtra a
   assert.equal(second.hasMore, false);
 });
 
+test("la cola usa la hora de Bogotá y conserva los vencidos al día hasta que cierre o reprograme cada crédito", async t => {
+  const clock = new Date("2026-10-07T04:30:00Z"); // 6 de octubre, 23:30 en Bogotá.
+  const claimant = { clienteNombre: "Dos créditos", clienteDocumento: "07654321000" };
+  const rows = [
+    source(81, { ...claimant, fechaPrimerPago: new Date("2026-10-17T00:00:00Z") }),
+    source(82, claimant),
+    source(83),
+    source(84),
+    source(85),
+    source(86),
+    ...Array.from({ length: 26 }, (_, index) => source(100 + index)),
+  ];
+  const { service } = await fixture(t, rows);
+  const register = (id, time, patch = {}) => service.createCreditManagement(id, service.parseCreditManagement(
+    input({ nextFollowUpAt: time, ...patch }), clock
+  ), actor);
+  const read = (group, params = {}) => service.listCreditPortfolio(new URLSearchParams({ followup: group, ...params }), clock);
+  const itemIds = result => Array.from(result.items, item => item.id);
+  const first = await register(81, "2026-10-07T04:20:00Z", { comment: "Avisar sobre el recibo del cliente" });
+  const other = await register(82, "2026-10-07T05:00:00Z", { comment: "Llamar al contacto del segundo crédito" });
+  await register(83, "2026-10-07T03:20:00Z");
+  await register(83, "2026-10-07T04:50:00Z", { managementStatus: "CERRADO" });
+  await register(84, "2026-10-07T04:45:00Z", { managementStatus: "SOLUCIONADO" });
+  await register(86, "2026-10-07T04:10:00Z");
+  for (let id = 100; id < 126; id++) {
+    await register(id, id === 125 ? "2026-10-07T04:30:00Z" : "2026-10-07T04:40:00Z");
+  }
+
+  const overdue = await read("overdue");
+  assert.deepEqual(itemIds(overdue), [86, 81]);
+  assert.equal(overdue.items[1].estadoCartera, "AL_DIA");
+  assert.equal(overdue.items[1].ultimaGestion.comment, "Avisar sobre el recibo del cliente");
+  assert.deepEqual(JSON.parse(JSON.stringify(overdue.followupCounts)), { overdue: 2, today: 26, scheduled: 1 });
+  assert.deepEqual(itemIds(await read("today")), [125, ...Array.from({ length: 24 }, (_, index) => 100 + index)]);
+  assert.deepEqual(itemIds(await read("today", { page: "2" })), [124]);
+  assert.equal((await read("today", { page: "2" })).total, 26);
+  assert.deepEqual(itemIds(await read("scheduled", { q: claimant.clienteDocumento, ally: "2", status: "SEGUIMIENTO" })), [82]);
+  assert.equal((await read("scheduled", { ally: "999" })).total, 0);
+  assert.equal((await read("overdue", { status: "CERRADO" })).total, 0);
+  await assert.rejects(read("invalid"), error => error.code === "INVALID_FILTER");
+
+  const rescheduled = await register(81, "2026-10-07T04:55:00Z", { comment: "Volver a llamar antes de medianoche" });
+  assert.deepEqual(itemIds(await read("overdue", { q: claimant.clienteDocumento })), []);
+  const today = await read("today", { q: claimant.clienteDocumento });
+  assert.deepEqual(itemIds(today), [81]);
+  assert.equal(today.items[0].ultimaGestion.id, rescheduled.item.id);
+  assert.deepEqual(JSON.parse(JSON.stringify(today.followupCounts)), { overdue: 0, today: 1, scheduled: 1 });
+  assert.deepEqual(Array.from((await service.getCreditManagement(81, clock)).history, event => event.id), [rescheduled.item.id, first.item.id]);
+  assert.deepEqual(Array.from((await service.getCreditManagement(82, clock)).history, event => event.id), [other.item.id]);
+  const all = await service.listCreditPortfolio(new URLSearchParams("q=FC-85"), clock);
+  assert.deepEqual(itemIds(all), [85]);
+  assert.equal(all.items[0].ultimaGestion, null);
+  assert.equal(all.followupCounts, undefined);
+});
+
 test("recordatorio es un resultado del nuevo módulo y no modifica los contratos anteriores de mora", async t => {
   const { service, creditService } = await fixture(t);
   assert.equal(service.parseCreditManagement(input({ result: "RECORDATORIO_PAGO" }), now).result, "RECORDATORIO_PAGO");

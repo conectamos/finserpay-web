@@ -38,7 +38,7 @@ function harness({ scope = "overdue", total = 51, exportResponse = () => excel('
     static revokeObjectURL(url) { revoked.push(url); }
   }
   runInNewContext(source, {
-    module: loaded, exports: loaded.exports, URL: BrowserURL, URLSearchParams, AbortController,
+    module: loaded, exports: loaded.exports, URL: BrowserURL, URLSearchParams, AbortController, queueMicrotask,
     document: doc, window: { setTimeout(callback) { timers.push(callback); } }, crypto: { randomUUID: () => "ui-test-key" },
     fetch: async (url, init = {}) => {
       requests.push({ url, ...init });
@@ -69,6 +69,7 @@ function harness({ scope = "overdue", total = 51, exportResponse = () => excel('
       if (name.endsWith("mora-portfolio-extension-actions")) return { default: "ExtensionActions" };
       if (name.endsWith("finser-side-panel")) return { default: "SidePanel" };
       if (name.endsWith("mora-supports") || name.endsWith("credit-communications")) return { default: "UnusedPanel" };
+      if (name.endsWith("/followup-workspace")) return { default: "FollowupWorkspace", FollowupTabs: "FollowupTabs" };
       throw Error(`Unexpected import ${name}`);
     },
   });
@@ -92,7 +93,7 @@ test("la exportación sólo existe en mora y espera una cartera cargada con resu
   empty.button("Exportar Excel").props.onClick(); assert.equal(empty.exports().length, 0);
   const all = harness({ scope: "all" }); await all.flush();
   assert.equal(all.button("Exportar Excel"), undefined);
-  assert.equal(all.find("PageHeader").props.description.includes("Excel"), false);
+  assert.equal(String(all.find("PageHeader").props.description ?? "").includes("Excel"), false);
 });
 
 test("usa todos los filtros aplicados y omite la página aunque el listado esté paginado y haya borradores", async () => {

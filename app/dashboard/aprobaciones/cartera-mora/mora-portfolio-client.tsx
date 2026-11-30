@@ -33,6 +33,7 @@ import {
   CREDIT_MANAGEMENT_RESULTS,
   moraResultsForAction,
   moraResultLabel,
+  type CreditFollowUpGroup,
   type MoraManagementEvent,
   type MoraManagementInput,
   type MoraPortfolioItem,
@@ -43,6 +44,7 @@ import styles from "./mora-portfolio.module.css";
 import MoraPortfolioExtensionActions, { type ExtensionChange } from "./mora-portfolio-extension-actions";
 import type { MoraExtensionActions } from "@/lib/mora-exception-types";
 import CreditCommunications from "../gestion-cartera/credit-communications";
+import FollowupWorkspace, { FollowupTabs } from "../gestion-cartera/followup-workspace";
 
 type NamedOption = { id: number; nombre: string };
 type PortfolioResponse = {
@@ -55,6 +57,7 @@ type PortfolioResponse = {
   allies: NamedOption[];
   responsibles: NamedOption[];
   counts?: { total: number; enMora: number; alDia: number; pagados: number; anulados: number };
+  followupCounts?: Record<CreditFollowUpGroup, number>;
 };
 type MoraCreditDetail = Omit<MoraPortfolioItem, "ultimaGestion"> & {
   clienteTelefono: string | null;
@@ -252,13 +255,19 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
   scope?: "overdue" | "all"; initialCreditId?: number | null;
 } = {}) {
   const allCredits = scope === "all";
+  const validInitialCredit = allCredits && initialCreditId !== null && Number.isSafeInteger(initialCreditId) && initialCreditId > 0;
   const apiBase = allCredits ? "/api/aprobaciones/gestion-cartera" : "/api/aprobaciones/cartera-mora";
   const resultOptions = (action: ManagementForm["action"]) => allCredits ? CREDIT_MANAGEMENT_RESULTS : moraResultsForAction(action);
+  const [view, setView] = useState<"followups" | "credits">(validInitialCredit ? "credits" : "followups");
+  const [followupGroup, setFollowupGroup] = useState<CreditFollowUpGroup>("today");
+  const [managementOpen, setManagementOpen] = useState(false);
+  const showFollowups = allCredits && view === "followups";
   const [formFilters, setFormFilters] = useState<Filters>(emptyFilters);
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [page, setPage] = useState(1);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [portfolio, setPortfolio] = useState<PortfolioResponse | null>(null);
+  const [loadedListUrl, setLoadedListUrl] = useState("");
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -283,32 +292,41 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
 
   const listUrl = useMemo(() => {
     const params = new URLSearchParams({ page: String(page) });
+    if (showFollowups) params.set("followup", followupGroup);
     for (const [key, value] of Object.entries(filters)) {
+      if (showFollowups && (key === "financialStatus" || key === "followUp")) continue;
       const normalized = value.trim();
       if (normalized) params.set(key, normalized);
     }
     return `${apiBase}?${params.toString()}`;
-  }, [apiBase, filters, page]);
+  }, [apiBase, filters, followupGroup, page, showFollowups]);
+
+  const visiblePortfolio = loadedListUrl === listUrl ? portfolio : null;
+  const queueLoading = loading || (!visiblePortfolio && !listError);
 
   const managementFingerprint = useMemo(() => JSON.stringify(management), [management]);
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
-    setListError("");
-    void requestJson<PortfolioResponse>(listUrl, { signal: controller.signal })
-      .then((result) => {
-        if (controller.signal.aborted) return;
-        setPortfolio(result);
-        const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize));
-        if (result.page > lastPage) setPage(lastPage);
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : "No fue posible cargar la cartera en mora.");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      setLoading(true);
+      setListError("");
+      void requestJson<PortfolioResponse>(listUrl, { signal: controller.signal })
+        .then((result) => {
+          if (controller.signal.aborted) return;
+          setPortfolio(result);
+          setLoadedListUrl(listUrl);
+          const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize));
+          if (result.page > lastPage) setPage(lastPage);
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) setListError(error instanceof Error ? error.message : "No fue posible cargar la cartera.");
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
+    });
     return () => controller.abort();
   }, [listUrl, refreshVersion]);
 
@@ -321,27 +339,31 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
-    selectedCreditId.current = initialCreditId;
-    setSelectedId(initialCreditId);
-    setDetail(null);
-    setLoadingDetail(true);
-    setDetailError("");
-    setSaveError("");
-    setNotice("");
-    setExtensionNotice(null);
-    setLastSavedFingerprint("");
-    idempotencyKey.current = null;
-    void requestJson<DetailResponse>(`${apiBase}/${initialCreditId}`, { signal: controller.signal })
-      .then(result => {
-        if (controller.signal.aborted || selectedCreditId.current !== initialCreditId) return;
-        if (result.credit.id !== initialCreditId) throw new Error("La respuesta no corresponde al crédito seleccionado. Actualiza la consulta.");
-        setDetail(result);
-        setManagement(freshManagement(String(result.currentResponsible.id)));
-      })
-      .catch(error => {
-        if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : "No fue posible abrir el crédito.");
-      })
-      .finally(() => { if (!controller.signal.aborted) setLoadingDetail(false); });
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      selectedCreditId.current = initialCreditId;
+      setSelectedId(initialCreditId);
+      setManagementOpen(true);
+      setDetail(null);
+      setLoadingDetail(true);
+      setDetailError("");
+      setSaveError("");
+      setNotice("");
+      setExtensionNotice(null);
+      setLastSavedFingerprint("");
+      idempotencyKey.current = null;
+      void requestJson<DetailResponse>(`${apiBase}/${initialCreditId}`, { signal: controller.signal })
+        .then(result => {
+          if (controller.signal.aborted || selectedCreditId.current !== initialCreditId) return;
+          if (result.credit.id !== initialCreditId) throw new Error("La respuesta no corresponde al crédito seleccionado. Actualiza la consulta.");
+          setDetail(result);
+          setManagement(freshManagement(String(result.currentResponsible.id)));
+        })
+        .catch(error => {
+          if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : "No fue posible abrir el crédito.");
+        })
+        .finally(() => { if (!controller.signal.aborted) setLoadingDetail(false); });
+    });
     return () => controller.abort();
   }, [allCredits, apiBase, initialCreditId]);
 
@@ -351,11 +373,15 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting.current || extensionFlight.current) return;
+    if (showFollowups) closeDetail();
     setPage(1);
     setFilters({ ...formFilters });
   }
 
   function clearFilters() {
+    if (submitting.current || extensionFlight.current) return;
+    if (showFollowups) closeDetail();
     setFormFilters(emptyFilters);
     setFilters(emptyFilters);
     setPage(1);
@@ -377,10 +403,11 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
   }
 
   async function loadCredit(id: number, preserveForm = false) {
+    const keepForm = preserveForm && detail?.credit.id === id;
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
-    if (!preserveForm) {
+    if (!keepForm) {
       setDetail(null);
       setLoadingDetail(true);
       setSaveError("");
@@ -394,7 +421,7 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
       if (controller.signal.aborted || selectedCreditId.current !== id) return;
       if (result.credit.id !== id) throw new Error("La respuesta no corresponde al crédito seleccionado. Actualiza la consulta.");
       setDetail(result);
-      if (!preserveForm) {
+      if (!keepForm) {
         const preferredResponsible = result.currentResponsible.id;
         setManagement(freshManagement(preferredResponsible ? String(preferredResponsible) : ""));
       }
@@ -407,8 +434,10 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
 
   async function openCredit(item: MoraPortfolioItem) {
     if (submitting.current || extensionFlight.current) return;
+    if (showFollowups && selectedCreditId.current === item.id && detail?.credit.id === item.id && !detailError) return;
     selectedCreditId.current = item.id;
     setSelectedId(item.id);
+    setManagementOpen(!showFollowups);
     setExtensionNotice(null);
     await loadCredit(item.id);
   }
@@ -462,12 +491,45 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
     if (submitting.current || extensionFlight.current) return;
     detailController.current?.abort();
     selectedCreditId.current = null;
+    setManagementOpen(false);
     setSelectedId(null);
     setDetail(null);
+    setLoadingDetail(false);
     setDetailError("");
     setNotice("");
     setSaveError("");
     setExtensionNotice(null);
+  }
+
+  function changeView(next: typeof view) {
+    if (view === next || submitting.current || extensionFlight.current) return;
+    closeDetail();
+    setPage(1);
+    setView(next);
+  }
+
+  function changeFollowupGroup(next: CreditFollowUpGroup) {
+    if (followupGroup === next || submitting.current || extensionFlight.current) return;
+    closeDetail();
+    setPage(1);
+    setFollowupGroup(next);
+  }
+
+  function changePage(next: number) {
+    if (submitting.current || extensionFlight.current) return;
+    if (showFollowups) closeDetail();
+    setPage(next);
+  }
+
+  function closeManagement() {
+    if (submitting.current || extensionFlight.current) return;
+    if (showFollowups) setManagementOpen(false);
+    else closeDetail();
+  }
+
+  function openManagement() {
+    if (!detail || detail.credit.id !== selectedCreditId.current || detailError || loadingDetail) return;
+    setManagementOpen(true);
   }
 
   function extensionBusyChanged(busy: boolean) {
@@ -551,7 +613,8 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
       });
-      setDetail((current) => current ? {
+      if (result.item.creditoId !== selectedId) throw new Error("La respuesta no corresponde al crédito seleccionado.");
+      setDetail((current) => current?.credit.id === selectedId ? {
         ...current,
         credit: { ...current.credit, estadoGestion: current.credit.prorrogaActiva ? "PRORROGA" : result.item.managementStatus },
         history: [result.item, ...current.history.filter((item) => item.id !== result.item.id)],
@@ -574,64 +637,108 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
     }
   }
 
+  const busy = saving || extensionBusy;
+  const additionalFilters = [formFilters.responsible, showFollowups ? "" : formFilters.followUp, formFilters.minDays, formFilters.maxDays].filter(Boolean).length;
+  const pagination = visiblePortfolio && visiblePortfolio.total > visiblePortfolio.pageSize ? (
+    <div className={styles.pagination}>
+      <span>Página {visiblePortfolio.page} · {visiblePortfolio.items.length} de {visiblePortfolio.total.toLocaleString("es-CO")}</span>
+      <div className="flex gap-2">
+        <Button variant="secondary" disabled={loading || busy || page <= 1} onClick={() => changePage(Math.max(1, page - 1))}>
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />Anterior
+        </Button>
+        <Button variant="secondary" disabled={loading || busy || !visiblePortfolio.hasMore} onClick={() => changePage(page + 1)}>
+          Siguiente<ChevronRight className="h-4 w-4" aria-hidden="true" />
+        </Button>
+      </div>
+    </div>
+  ) : null;
+
   return (
-    <main className={styles.workspace}>
+    <main className={styles.workspace} data-followup-detail={showFollowups && selectedId !== null || undefined}>
       <div className={styles.content}>
-        <PageHeader
-          eyebrow="Aprobaciones"
-          title={allCredits ? "Gestión de cartera" : "Cartera en mora"}
-          description={allCredits ? "Todos los créditos y su seguimiento. El historial se conserva aunque el cliente se ponga al día." : "Organiza el seguimiento, consulta las prórrogas vigentes y conserva cada gestión. El Excel incluye todos los resultados filtrados, con una fila por crédito."}
-          actions={<><Button variant="secondary" disabled={loading || saving || extensionBusy} onClick={refreshPortfolio}><RefreshCw className="h-4 w-4" aria-hidden="true" />Actualizar</Button>{!allCredits ? <Button variant="secondary" disabled={loading || saving || extensionBusy || exporting || !portfolio || portfolio.total === 0 || Boolean(listError)} aria-busy={exporting} onClick={() => void exportExcel()}><Download className="h-4 w-4" aria-hidden="true" />{exporting ? "Exportando..." : "Exportar Excel"}</Button> : null}</>}
-        />
+        <div className={styles.portfolioControls}>
+          <PageHeader
+            eyebrow="Aprobaciones"
+            title={allCredits ? "Gestión de cartera" : "Cartera en mora"}
+            description={allCredits ? undefined : "Organiza el seguimiento, consulta las prórrogas vigentes y conserva cada gestión. El Excel incluye todos los resultados filtrados, con una fila por crédito."}
+            actions={<><Button variant="secondary" disabled={loading || saving || extensionBusy} onClick={refreshPortfolio}><RefreshCw className="h-4 w-4" aria-hidden="true" />Actualizar</Button>{!allCredits ? <Button variant="secondary" disabled={loading || saving || extensionBusy || exporting || !portfolio || portfolio.total === 0 || Boolean(listError)} aria-busy={exporting} onClick={() => void exportExcel()}><Download className="h-4 w-4" aria-hidden="true" />{exporting ? "Exportando..." : "Exportar Excel"}</Button> : null}</>}
+          />
 
-        <nav className={styles.views} aria-label="Vistas de cartera">
-          {allCredits ? [
-            { value: "", label: "Todos", count: portfolio?.counts?.total },
-            { value: "EN_MORA", label: "En mora", count: portfolio?.counts?.enMora },
-            { value: "AL_DIA", label: "Al día", count: portfolio?.counts?.alDia },
-            { value: "PAGADO", label: "Pagados", count: portfolio?.counts?.pagados },
-            { value: "ANULADO", label: "Anulados", count: portfolio?.counts?.anulados },
-          ].map(view => <button key={view.value} type="button" aria-pressed={filters.financialStatus === view.value} disabled={loading || saving || extensionBusy} onClick={() => { setFormFilters(current => ({ ...current, financialStatus: view.value })); setFilters(current => ({ ...current, financialStatus: view.value })); setPage(1); }}>{view.label}{view.count !== undefined ? <Badge>{view.count.toLocaleString("es-CO")}</Badge> : null}</button>) : <button type="button" aria-pressed={!filters.status} disabled={loading || saving || extensionBusy} onClick={() => { setFormFilters(current => ({ ...current, status: "" })); setFilters(current => ({ ...current, status: "" })); setPage(1); }}>Toda la cartera</button>}
-          <button type="button" aria-pressed={filters.status === "PRORROGA"} disabled={loading || saving || extensionBusy} onClick={() => { setFormFilters(current => ({ ...current, status: "PRORROGA" })); setFilters(current => ({ ...current, status: "PRORROGA" })); setPage(1); }}><CalendarClock aria-hidden="true" />Prórrogas activas</button>
-        </nav>
+          {allCredits && <nav className={`${styles.views} ${styles.primaryViews}`} aria-label="Gestión de cartera">
+            <button type="button" aria-pressed={showFollowups} disabled={busy} onClick={() => changeView("followups")}>
+              <CalendarClock aria-hidden="true" />Seguimientos
+            </button>
+            <button type="button" aria-pressed={!showFollowups} disabled={busy} onClick={() => changeView("credits")}>Todos los créditos</button>
+          </nav>}
 
-        <Card className={styles.filters}>
-          <form onSubmit={applyFilters} aria-label={allCredits ? "Filtros de gestión de cartera" : "Filtros de cartera en mora"}>
-            <div className={styles.primaryFilters}>
-              <label className={styles.search}><span>Buscar crédito o cliente</span><span className={styles.searchField}><Search aria-hidden="true" /><Input value={formFilters.q} onChange={(event) => updateFilter("q", event.target.value)} maxLength={100} placeholder="Número de crédito, nombre, cédula o IMEI" style={{ paddingLeft: "2.5rem" }} /></span></label>
-              <label><span>Aliado</span><Select value={formFilters.ally} onChange={(event) => updateFilter("ally", event.target.value)}><option value="">Todos los aliados</option>{portfolio?.allies.map((ally) => <option key={ally.id} value={ally.id}>{ally.nombre}</option>)}</Select></label>
-              <label><span>{allCredits ? "Estado de gestión" : "Estado"}</span><Select id="mora-portfolio-status" value={formFilters.status} onChange={(event) => updateFilter("status", event.target.value)}><option value="">Todos los estados</option>{MORA_PORTFOLIO_STATES.map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</Select></label>
-              <Button type="submit" disabled={loading || saving || extensionBusy}><Search aria-hidden="true" />Aplicar filtros</Button>
-            </div>
-            <div className={styles.filterBottom}>
-              <details className={styles.moreFilters}>
-                <summary><SlidersHorizontal aria-hidden="true" />Más filtros{[formFilters.responsible, formFilters.followUp, formFilters.minDays, formFilters.maxDays].filter(Boolean).length ? <Badge>{[formFilters.responsible, formFilters.followUp, formFilters.minDays, formFilters.maxDays].filter(Boolean).length}</Badge> : null}</summary>
-                <div className={styles.secondaryFilters}>
-                  <label><span>Responsable</span><Select value={formFilters.responsible} onChange={(event) => updateFilter("responsible", event.target.value)}><option value="">Todos</option>{portfolio?.responsibles.map((responsible) => <option key={responsible.id} value={responsible.id}>{responsible.nombre}</option>)}</Select></label>
-                  <label><span>Próxima gestión</span><Input type="date" value={formFilters.followUp} onChange={(event) => updateFilter("followUp", event.target.value)} /></label>
-                  <label><span>Mora desde</span><Input type="number" min={0} step={1} inputMode="numeric" value={formFilters.minDays} onChange={(event) => updateFilter("minDays", event.target.value)} placeholder="Días" /></label>
-                  <label><span>Mora hasta</span><Input type="number" min={0} step={1} inputMode="numeric" value={formFilters.maxDays} onChange={(event) => updateFilter("maxDays", event.target.value)} placeholder="Días" /></label>
-                </div>
-              </details>
-              <Button variant="ghost" disabled={loading || saving || extensionBusy} onClick={clearFilters}>Limpiar filtros</Button>
-            </div>
-          </form>
-        </Card>
+          {showFollowups ? <FollowupTabs group={followupGroup} counts={portfolio?.followupCounts} disabled={busy} onChange={changeFollowupGroup} /> :
+          <nav className={styles.views} aria-label="Vistas de cartera">
+            {allCredits ? [
+              { value: "", label: "Todos", count: portfolio?.counts?.total },
+              { value: "EN_MORA", label: "En mora", count: portfolio?.counts?.enMora },
+              { value: "AL_DIA", label: "Al día", count: portfolio?.counts?.alDia },
+              { value: "PAGADO", label: "Pagados", count: portfolio?.counts?.pagados },
+              { value: "ANULADO", label: "Anulados", count: portfolio?.counts?.anulados },
+            ].map(view => <button key={view.value} type="button" aria-pressed={filters.financialStatus === view.value && filters.status !== "PRORROGA"} disabled={loading || saving || extensionBusy} onClick={() => { setFormFilters(current => ({ ...current, financialStatus: view.value, status: current.status === "PRORROGA" ? "" : current.status })); setFilters(current => ({ ...current, financialStatus: view.value, status: current.status === "PRORROGA" ? "" : current.status })); setPage(1); }}>{view.label}{view.count !== undefined ? <Badge>{view.count.toLocaleString("es-CO")}</Badge> : null}</button>) : <button type="button" aria-pressed={!filters.status} disabled={loading || saving || extensionBusy} onClick={() => { setFormFilters(current => ({ ...current, status: "" })); setFilters(current => ({ ...current, status: "" })); setPage(1); }}>Toda la cartera</button>}
+            <button type="button" aria-pressed={filters.status === "PRORROGA"} disabled={busy || loading} onClick={() => { setFormFilters(current => ({ ...current, status: "PRORROGA", financialStatus: "" })); setFilters(current => ({ ...current, status: "PRORROGA", financialStatus: "" })); setPage(1); }}><CalendarClock aria-hidden="true" />Prórrogas activas</button>
+          </nav>}
 
-        {listError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{listError}</div> : null}
+          <Card className={styles.filters}>
+            <form onSubmit={applyFilters} aria-label={allCredits ? "Filtros de gestión de cartera" : "Filtros de cartera en mora"}>
+              <div className={styles.primaryFilters}>
+                <label className={styles.search}><span>Buscar crédito o cliente</span><span className={styles.searchField}><Search aria-hidden="true" /><Input value={formFilters.q} onChange={(event) => updateFilter("q", event.target.value)} maxLength={100} placeholder="Número de crédito, nombre, cédula o IMEI" style={{ paddingLeft: "2.5rem" }} /></span></label>
+                <label><span>Aliado</span><Select value={formFilters.ally} onChange={(event) => updateFilter("ally", event.target.value)}><option value="">Todos los aliados</option>{portfolio?.allies.map((ally) => <option key={ally.id} value={ally.id}>{ally.nombre}</option>)}</Select></label>
+                <label><span>{allCredits ? "Estado de gestión" : "Estado"}</span><Select id="mora-portfolio-status" value={formFilters.status} onChange={(event) => updateFilter("status", event.target.value)}><option value="">Todos los estados</option>{MORA_PORTFOLIO_STATES.map((status) => <option key={status} value={status}>{statusLabels[status]}</option>)}</Select></label>
+                <Button type="submit" disabled={loading || saving || extensionBusy}><Search aria-hidden="true" />Aplicar filtros</Button>
+              </div>
+              <div className={styles.filterBottom}>
+                <details className={styles.moreFilters}>
+                  <summary><SlidersHorizontal aria-hidden="true" />Más filtros{additionalFilters > 0 && <Badge>{additionalFilters}</Badge>}</summary>
+                  <div className={styles.secondaryFilters}>
+                    <label><span>Responsable</span><Select value={formFilters.responsible} onChange={(event) => updateFilter("responsible", event.target.value)}><option value="">Todos</option>{portfolio?.responsibles.map((responsible) => <option key={responsible.id} value={responsible.id}>{responsible.nombre}</option>)}</Select></label>
+                    {!showFollowups && <label><span>Próxima gestión</span><Input type="date" value={formFilters.followUp} onChange={(event) => updateFilter("followUp", event.target.value)} /></label>}
+                    <label><span>Mora desde</span><Input type="number" min={0} step={1} inputMode="numeric" value={formFilters.minDays} onChange={(event) => updateFilter("minDays", event.target.value)} placeholder="Días" /></label>
+                    <label><span>Mora hasta</span><Input type="number" min={0} step={1} inputMode="numeric" value={formFilters.maxDays} onChange={(event) => updateFilter("maxDays", event.target.value)} placeholder="Días" /></label>
+                  </div>
+                </details>
+                <Button variant="ghost" disabled={loading || saving || extensionBusy} onClick={clearFilters}>Limpiar filtros</Button>
+              </div>
+            </form>
+          </Card>
+        </div>
+
+        {!showFollowups && listError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{listError}</div> : null}
         {!allCredits && exportError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{exportError}</div> : null}
-        {loading && !portfolio ? <LoadingState label={allCredits ? "Cargando todos los créditos..." : "Cargando cartera en mora..."} /> : null}
+        {!showFollowups && queueLoading && !visiblePortfolio ? <LoadingState label={allCredits ? "Cargando todos los créditos..." : "Cargando cartera en mora..."} /> : null}
 
         <div className={styles.results}>
-          <section className={styles.portfolio} aria-label={allCredits ? "Todos los créditos" : "Créditos en mora"} aria-busy={loading}>
-            <header className={styles.listHeader}><div><h2>{filters.status === "PRORROGA" ? "Prórrogas activas" : allCredits ? "Créditos y seguimiento" : "Créditos en mora"}</h2><p>{filters.status === "PRORROGA" ? "Créditos con una prórroga aprobada y vigente." : allCredits ? "Consulta el estado de la cartera y registra llamadas, mensajes y compromisos sin perder gestiones anteriores." : "Revisa el estado vigente y abre un crédito para registrar su seguimiento."}</p></div><span aria-live="polite">{loading ? "Consultando cartera…" : portfolio ? `${portfolio.total.toLocaleString("es-CO")} créditos encontrados` : "Consulta no disponible"}</span></header>
-            {portfolio && !portfolio.items.length && !loading ? <Card><EmptyState title="No hay créditos para estos filtros" description="Ajusta los filtros o actualiza la consulta para revisar la cartera disponible." /></Card> : null}
-            {portfolio?.items.length ? <DataTable className={styles.tableScroll}>
+          {showFollowups ? <FollowupWorkspace
+            group={followupGroup}
+            items={visiblePortfolio?.items ?? []}
+            total={visiblePortfolio?.total ?? 0}
+            selectedId={selectedId}
+            detail={detail}
+            loading={queueLoading}
+            listError={listError}
+            loadingDetail={loadingDetail}
+            detailError={detailError}
+            busy={busy}
+            notice={notice}
+            onSelect={item => void openCredit(item)}
+            onBack={closeDetail}
+            onManage={openManagement}
+            onRetryList={refreshPortfolio}
+            onRetryDetail={() => { if (selectedId !== null) void loadCredit(selectedId, true); }}
+            pagination={pagination}
+          /> : <section className={styles.portfolio} aria-label={allCredits ? "Todos los créditos" : "Créditos en mora"} aria-busy={queueLoading}>
+            <header className={styles.listHeader}><div><h2>{filters.status === "PRORROGA" ? "Prórrogas activas" : allCredits ? "Créditos y seguimiento" : "Créditos en mora"}</h2><p>{filters.status === "PRORROGA" ? "Créditos con una prórroga aprobada y vigente." : allCredits ? "Consulta el estado de la cartera y registra llamadas, mensajes y compromisos sin perder gestiones anteriores." : "Revisa el estado vigente y abre un crédito para registrar su seguimiento."}</p></div><span aria-live="polite">{queueLoading ? "Consultando cartera…" : visiblePortfolio ? `${visiblePortfolio.total.toLocaleString("es-CO")} créditos encontrados` : "Consulta no disponible"}</span></header>
+            {visiblePortfolio && !visiblePortfolio.items.length && !queueLoading ? <Card><EmptyState title="No hay créditos para estos filtros" description="Ajusta los filtros o actualiza la consulta para revisar la cartera disponible." /></Card> : null}
+            {visiblePortfolio?.items.length ? <DataTable className={styles.tableScroll}>
               <table className={styles.table}>
                 <thead><tr>
                   <th scope="col">Crédito y cliente</th><th scope="col">Aliado y equipo</th><th scope="col">{allCredits ? "Estado de cartera" : "Valor vencido"}</th><th scope="col">Última gestión</th><th scope="col">Próxima gestión</th><th scope="col">{allCredits ? "Estado de gestión" : "Estado"}</th><th scope="col">Acciones</th>
                 </tr></thead>
-                <tbody>{portfolio.items.map((item) => {
+                <tbody>{visiblePortfolio.items.map((item) => {
                   const managementStatus = portfolioStatus(item);
                   return <tr key={item.id} data-selected={selectedId === item.id || undefined} data-extension={Boolean(item.prorrogaActiva) || undefined}>
                     <td><div className={styles.cellStack}><strong>{item.clienteNombre}</strong><span className={styles.creditNumber}>{item.numeroCreditoVisible}</span><span>Cédula: {item.clienteDocumento || "No disponible"}</span>{item.prorrogaActiva ? <div className={styles.activeExtension}><StatusPill tone="positive">{item.prorrogaActiva.expiresOn ? `Prórroga activa hasta ${displayDay(item.prorrogaActiva.expiresOn)}` : "Prórroga activa sin fecha límite"}</StatusPill></div> : null}</div></td>
@@ -645,10 +752,10 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
                 })}</tbody>
               </table>
             </DataTable> : null}
-            {portfolio ? <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--fp-border)] px-2 py-4 text-sm text-[var(--fp-muted)]"><span>Página {portfolio.page} · {portfolio.items.length} de {portfolio.total.toLocaleString("es-CO")}</span><div className="flex gap-2"><Button variant="secondary" disabled={loading || saving || extensionBusy || page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}><ChevronLeft className="h-4 w-4" aria-hidden="true" />Anterior</Button><Button variant="secondary" disabled={loading || saving || extensionBusy || !portfolio.hasMore} onClick={() => setPage((value) => value + 1)}>Siguiente<ChevronRight className="h-4 w-4" aria-hidden="true" /></Button></div></div> : null}
-          </section>
+            {pagination}
+          </section>}
 
-          <FinserSidePanel open={Boolean(selectedId)} title={allCredits ? "Gestión del crédito" : "Gestión del crédito en mora"} closeLabel="Cerrar gestión" busy={saving || extensionBusy} onClose={closeDetail}>
+          <FinserSidePanel open={managementOpen && Boolean(selectedId)} title={allCredits ? "Gestión del crédito" : "Gestión del crédito en mora"} closeLabel="Cerrar gestión" busy={busy} onClose={closeManagement}>
             {loadingDetail ? <div className="p-5"><LoadingState label="Cargando crédito e historial..." /></div> : null}
             {detailError ? <div className="space-y-3 p-5"><p role="alert" className="text-sm text-[var(--fp-danger)]">{detailError}</p>{portfolio?.items.find((item) => item.id === selectedId) ? <Button variant="secondary" onClick={() => void openCredit(portfolio.items.find((item) => item.id === selectedId)!)}>Reintentar</Button> : null}</div> : null}
             {detail ? <>

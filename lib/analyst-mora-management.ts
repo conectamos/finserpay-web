@@ -5,7 +5,7 @@ import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { assertMoraActor, type MoraActor } from "@/lib/analyst-mora-access";
 import { moraCreditSelect, moraCreditSummary, readMoraCredit } from "@/lib/analyst-mora-credit";
 import { ensureAnalystMoraSchema } from "@/lib/analyst-mora-schema";
-import { CREDIT_MANAGEMENT_RESULTS, CREDIT_PORTFOLIO_STATES, MORA_ACTIONS, MORA_MANAGEMENT_STATES, MORA_PORTFOLIO_STATES, moraResultsForAction, moraResultLabel, type MoraManagementEvent, type MoraManagementInput } from "@/lib/analyst-mora-types";
+import { CREDIT_FOLLOWUP_GROUPS, CREDIT_MANAGEMENT_RESULTS, CREDIT_PORTFOLIO_STATES, MORA_ACTIONS, MORA_MANAGEMENT_STATES, MORA_PORTFOLIO_STATES, getPendingCreditFollowUp, moraResultsForAction, moraResultLabel, type CreditFollowUpCounts, type CreditFollowUpGroup, type MoraManagementEvent, type MoraManagementInput } from "@/lib/analyst-mora-types";
 import { readActiveMoraExtensions } from "@/lib/analyst-mora-extension";
 import { colombiaDateKey } from "@/lib/colombia-date";
 
@@ -140,11 +140,41 @@ async function readPortfolio(search: URLSearchParams, now: Date, allCredits: boo
   const items = filtered.filter(credit => !financialStatus || credit.estadoCartera === financialStatus).sort((a,b)=>b.diasMora-a.diasMora||a.id-b.id);
   return { items, counts, summaries };
 }
+function readFollowUpQueue<T extends { id: number; ultimaGestion: MoraManagementEvent | null }>(
+  items: T[],
+  group: CreditFollowUpGroup,
+  now: Date,
+) {
+  const followupCounts: CreditFollowUpCounts = { overdue: 0, today: 0, scheduled: 0 };
+  const selected: Array<{ item: T; next: number }> = [];
+  const today = colombiaDateKey(now);
+  const instant = now.getTime();
+  for (const item of items) {
+    const event = getPendingCreditFollowUp(item.ultimaGestion);
+    if (!event) continue;
+    const next = Date.parse(event.nextFollowUpAt);
+    let nextGroup: CreditFollowUpGroup = "scheduled";
+    if (next < instant) nextGroup = "overdue";
+    else if (colombiaDateKey(event.nextFollowUpAt) === today) nextGroup = "today";
+    followupCounts[nextGroup]++;
+    if (nextGroup === group) selected.push({ item, next });
+  }
+  selected.sort((left, right) => left.next - right.next || left.item.id - right.item.id);
+  return { items: selected.map(({ item }) => item), followupCounts };
+}
+
 async function listPortfolio(search: URLSearchParams, now: Date, allCredits: boolean) {
+  const followup = allCredits ? search.get("followup") : null;
+  if (followup && !CREDIT_FOLLOWUP_GROUPS.includes(followup as CreditFollowUpGroup)) {
+    throw new CreditApprovalError("INVALID_FILTER", "Grupo de seguimiento inválido.");
+  }
   const { items, counts, summaries } = await readPortfolio(search, now, allCredits);
   const page = Number(search.get("page") || 1);
   if (!Number.isSafeInteger(page)||page<1) throw new CreditApprovalError("INVALID_FILTER","Página inválida.");
-  return { items: items.slice((page-1)*25,page*25), total: items.length, page, pageSize:25, hasMore:page*25<items.length, ...(allCredits ? { counts } : {}),
+  const queue = followup ? readFollowUpQueue(items, followup as CreditFollowUpGroup, now) : null;
+  const pageItems = queue?.items ?? items;
+  return { items: pageItems.slice((page-1)*25,page*25), total: pageItems.length, page, pageSize:25, hasMore:page*25<pageItems.length, ...(allCredits ? { counts } : {}),
+    ...(queue ? { followupCounts: queue.followupCounts } : {}),
     allies:[...new Map(summaries.map(item=>[item.aliadoId,{id:item.aliadoId,nombre:item.aliadoNombre}])).values()], responsibles:await moraResponsibles() };
 }
 export async function getMoraManagement(id: number, now = new Date()) {
