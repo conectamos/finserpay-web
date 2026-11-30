@@ -34,6 +34,10 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
   const selectedItem = props.selectedItem?.id === detail.id ? props.selectedItem : null;
   const frequency = PAYMENT_FREQUENCY_OPTIONS.find(item => item.value === detail.frecuenciaPago?.trim().toUpperCase())?.label || "No disponible";
   const approved = detail.review.status === "APPROVED";
+  const customerFacts = [
+    ["Cédula", detail.clienteDocumento], ["Celular", detail.clienteTelefono],
+    ["Equipo", detail.referenciaEquipo], ["IMEI", detail.imei || selectedItem?.imei],
+  ];
   const facts = [
     ["Cédula", detail.clienteDocumento], ["Celular", detail.clienteTelefono],
     ["SADMIN", detail.numeroCreditoSadmin || "Pendiente SADMIN"], ["Folio", detail.folio],
@@ -56,6 +60,11 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
       <aside className={styles.creditSummary} aria-label="Resumen del crédito seleccionado">
         <h2>Crédito</h2><span className={styles.summaryLabel}>Crédito autorizado</span><strong className={styles.creditAmount}>{amount(detail.creditoAutorizado)}</strong>
         <dl><div><dt>Valor de la cuota</dt><dd>{amount(detail.valorCuota)}</dd></div><div><dt>Frecuencia</dt><dd>{frequency}</dd></div><div><dt>Plazo</dt><dd>{detail.numeroCuotas != null && Number.isSafeInteger(detail.numeroCuotas) && detail.numeroCuotas > 0 ? `${detail.numeroCuotas} cuotas` : "No disponible"}</dd></div><div><dt>Primer pago</dt><dd>{firstPayment(detail.fechaPrimerPago)}</dd></div></dl>
+        <section className={styles.customerFile} aria-label="Expediente del cliente">
+          <h3>Expediente del cliente</h3>
+          <dl>{customerFacts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "No disponible"}</dd></div>)}</dl>
+          <Button variant="ghost" disabled={props.busy || props.loadingDetail || props.searching} onClick={() => { setTab("full"); setManagementOpen(true); }}><FolderOpen size={16} aria-hidden="true" />Ver expediente completo</Button>
+        </section>
         <Button variant="secondary" className={styles.openManagement} disabled={props.busy || props.loadingDetail || props.searching} onClick={() => setManagementOpen(true)}><FolderOpen size={19} aria-hidden="true" />Abrir gestión</Button>
         <span className={styles.creditNumber}>Crédito {creditDisplayNumber(detail)}</span>
       </aside>
@@ -68,7 +77,7 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
       <div id="approval-focused-detail" tabIndex={-1} className={styles.managementIdentity}><strong>{detail.clienteNombre}</strong><span>CC {detail.clienteDocumento} · {detail.clienteTelefono || "Celular no disponible"}</span></div>
       <Tabs aria-label="Gestión del expediente" className={styles.managementTabs}>{[{ id: "management", label: "Gestión" }, { id: "document", label: "Contrato" }, { id: "full", label: "Expediente" }, { id: "history", label: "Historial" }].map(item => <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}>{item.label}</button>)}</Tabs>
       <div hidden={tab !== "management"} className={styles.managementSections}>{props.callPanel}{props.noveltyPanel}{props.signaturePanel}</div>
-      <div hidden={tab !== "document"}>{tab === "document" ? detail.document.available ? <LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}`} href={detail.document.href} folio={creditDisplayNumber(detail)} compact /> : props.documentRecoveryPanel || <EmptyState title="Contrato no disponible" description="Revisa la firma vigente antes del OK para liquidación." /> : null}</div>
+      <div hidden={tab !== "document"}>{tab === "document" ? detail.document.available ? <LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}:${detail.document.processUuid}:${detail.document.href}`} href={detail.document.href} folio={creditDisplayNumber(detail)} compact /> : props.documentRecoveryPanel || <EmptyState title="Contrato no disponible" description="Revisa la firma vigente antes del OK para liquidación." /> : null}</div>
       <div hidden={tab !== "full"}><dl className={styles.fullFacts}>{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "No disponible"}</dd></div>)}</dl>{props.operationLinks}
         {detail.capabilities.canEditData ? <details className={styles.editDetails}><summary><Pencil size={17} aria-hidden="true" />Editar información del expediente</summary><SharedDataCorrection key={`${detail.id}:${detail.review.reviewHash}`} detail={detail} disabled={props.correctionDisabled} onUpdated={props.onUpdated} onBusyChange={props.onCorrectionBusy} onOpenHistory={() => { setHistoryVersion(value => value + 1); setTab("history"); }} /></details> : detail.capabilities.dataCorrectionBlockedReason ? <p className={styles.help}>{detail.capabilities.dataCorrectionBlockedReason}</p> : null}
       </div>
@@ -103,9 +112,8 @@ export default function ApprovalEvidenceWorkspace(props: Props) {
   return <main className={styles.main}>
     <header className={styles.header}>
       <div className={styles.brandHeading}><Link href="/dashboard/aprobaciones/centro" aria-label="Ir al Centro del analista" className={styles.logo}>
-        {/* Use the supplied original logo with its existing transparent background. */}
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/branding/finserpay-wordmark-transparent.png" width="200" height="67" alt="FINSER PAY" />
+        {/* Preserve the original logo silhouette with the light-surface palette. */}
+        <span role="img" aria-label="FINSER PAY" className={styles.logoMark} />
       </Link><h1>Aprobaciones</h1></div>
       <div className={styles.headerActions}>{props.selectedId ? <>
         <Button variant="secondary" disabled={props.busy} onClick={props.onBack}>Bandeja · {props.counts ? `${props.counts.pending} pendientes` : "Cargando…"}</Button>

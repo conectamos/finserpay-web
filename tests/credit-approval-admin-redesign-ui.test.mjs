@@ -9,14 +9,14 @@ test("la ruta administrativa usa cuentas nominales y reserva SADMIN para el admi
   assert.match(page, /const centralAdmin = canManageApprovalAnalysts\(user\)/);
   assert.match(page, /allowOperations=\{sharedContext === undefined\}/);
   assert.match(page, /canManageSadmin=\{centralAdmin && sharedContext === undefined\}/);
-  assert.match(page, /manageLegacySharedAccess=\{centralAdmin && sharedContext === undefined\}/);
+  assert.doesNotMatch(page, /manageLegacySharedAccess/);
   assert.match(page, /Cierra el acceso compartido para continuar con tu cuenta personal/);
   assert.doesNotMatch(page, /manageSharedAccess/);
   assert.doesNotMatch(page, /<ApprovalWorkspace shared\s*\/>/);
   const wrapper = read("app/dashboard/aprobaciones/approval-workspace.tsx");
   assert.match(wrapper, /<ApprovalConsole shared=\{shared\} redesigned=\{redesigned\}/);
   assert.match(wrapper, /onOpenSadmin=\{canManageSadmin \? \(\) => setView\("sadmin"\) : undefined\}/);
-  assert.match(wrapper, /<SharedAccessControl retirementMode \/>/);
+  assert.doesNotMatch(wrapper, /SharedAccessControl|manageLegacySharedAccess/);
 });
 
 test("la administración de analistas ofrece ingreso por usuario y clave sin enlaces transferibles", () => {
@@ -26,7 +26,7 @@ test("la administración de analistas ofrece ingreso por usuario y clave sin enl
   assert.doesNotMatch(accounts, /ApprovalAnalystLink|Enlace personal/);
 });
 
-test("el acceso compartido anterior solo se ofrece para revocación durante la migración", () => {
+test("el control heredado conserva la revocación sin montarse en la bandeja nominal", () => {
   const control = read("app/dashboard/aprobaciones/shared-access-control.tsx");
   assert.match(control, /Los analistas deben ingresar con su cuenta personal/);
   assert.match(control, /Revocar acceso anterior/);

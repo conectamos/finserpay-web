@@ -44,14 +44,14 @@ const react = {
     }
   },
 };
-function load(path, dependencies = {}) {
+function load(path, dependencies = {}, globals = {}) {
   const source = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } });
   const loadedModule = { exports: {} };
   runInNewContext(outputText, {
-    module: loadedModule, exports: loadedModule.exports, Date, Intl, URLSearchParams,
+    module: loadedModule, exports: loadedModule.exports, Date, Intl, URLSearchParams, ...globals,
     require(name) {
       if (name === "react") return react;
       if (name === "react/jsx-runtime") return jsxRuntime;
@@ -69,6 +69,7 @@ function load(path, dependencies = {}) {
 const Viewer = load("app/dashboard/aprobaciones/approval-evidence-viewer.tsx", {
   "@/app/_components/finser-side-panel": { default: SidePanel },
   "./approval-evidence-correction": { default: Correction },
+  "./last-pdf-page-preview": { default: Pdf },
 });
 const Workspace = load("app/dashboard/aprobaciones/approval-evidence-workspace.tsx", {
   "next/link": { default: placeholder("Link") },
@@ -89,14 +90,15 @@ function text(node) {
   if (node && typeof node === "object") return text("rendered" in node ? node.rendered : node.props?.children);
   return node == null || typeof node === "boolean" ? "" : String(node);
 }
-function mount(Component, initialProps) {
-  const owner = { dirty: false, pendingEffects: [], instances: new Map() };
+function mount(Component, initialProps, { createHost } = {}) {
+  const owner = { dirty: false, pendingEffects: [], instances: new Map(), hosts: new Map(), visited: new Set() };
   let props = initialProps, tree;
   function render(node, path) {
     if (Array.isArray(node)) return node.map((child, index) => render(child, `${path}/${child?.key ?? index}`));
     if (!node || typeof node !== "object") return node;
     if (typeof node.type === "function" && !opaque.has(node.type)) {
       const key = `${path}/${node.type.name}:${node.key ?? ""}`;
+      owner.visited.add(key);
       let instance = owner.instances.get(key);
       if (!instance) { instance = { slots: [], effects: [], index: 0, owner }; owner.instances.set(key, instance); }
       instance.index = 0;
@@ -106,6 +108,11 @@ function mount(Component, initialProps) {
       active = previous;
       return { ...node, rendered: render(result, key) };
     }
+    if (typeof node.type === "string" && node.props?.ref && createHost) {
+      const key = `${path}/${node.type}:${node.key ?? ""}`;
+      if (!owner.hosts.has(key)) owner.hosts.set(key, createHost(node));
+      node.props.ref.current = owner.hosts.get(key);
+    }
     const children = node.type === SidePanel && !node.props.open ? null : node.props?.children;
     return { ...node, props: { ...node.props, children: render(children, path + "/children") } };
   }
@@ -114,8 +121,14 @@ function mount(Component, initialProps) {
       props = nextProps;
       let runs = 0;
       do {
-        owner.dirty = false; owner.pendingEffects = [];
+        owner.dirty = false; owner.pendingEffects = []; owner.visited = new Set();
         tree = render(jsxRuntime.jsx(Component, props), "root");
+        for (const [key, instance] of owner.instances) {
+          if (!owner.visited.has(key)) {
+            for (const effect of instance.effects) effect?.cleanup?.();
+            owner.instances.delete(key);
+          }
+        }
         const effects = owner.pendingEffects;
         owner.pendingEffects = [];
         for (const effect of effects) effect();
@@ -126,6 +139,7 @@ function mount(Component, initialProps) {
     all(predicate) { return nodes(tree).filter(predicate); },
     find(predicate) { const found = nodes(tree).find(predicate); assert.ok(found, "Expected rendered control"); return found; },
     text() { return text(tree); },
+    unmount() { for (const instance of owner.instances.values()) for (const effect of instance.effects) effect?.cleanup?.(); owner.instances.clear(); },
   };
   return api.render();
 }
@@ -140,7 +154,7 @@ function detail(id = 81, name = "Cliente Uno") {
     fechaCredito: "2026-11-29T12:00:00Z", score: 658,
     review: { required: true, status: "PENDING", revision: 4, reviewHash: "a".repeat(64), approvedAt: null, approvedByName: null },
     capabilities: { canCorrectEvidence: true, canEditData: true, correctionBlockedReason: null, dataCorrectionBlockedReason: null },
-    document: { available: true, href: `/api/aprobaciones/${id}/documento` },
+    document: { available: true, processUuid: `signed-process-${id}`, href: `/api/aprobaciones/${id}/documento` },
     evidence: evidenceKeys.map((key, index) => ({ key, label: ["Cédula frontal", "Cédula posterior", "Selfie con cédula", "Foto de entrega", "Remisión"][index], available: true, href: `/api/aprobaciones/${id}/evidencias?tipo=${key}&revision=aaaa` })),
   };
 }
@@ -273,4 +287,228 @@ test("una evidencia ausente no reutiliza otra imagen y una nueva revisión recup
   const image = nodes(selected).find(node => node.type === "img");
   assert.ok(image.props.src.endsWith("revision=bbbb"));
   assert.equal(image.props.alt, "Selfie con cédula de Cliente Uno");
+});
+
+test("Firma es una sexta opción y no descarga el PDF hasta seleccionarla", () => {
+  const current = detail(), originalEvidence = structuredClone(current.evidence);
+  const h = mount(Viewer, viewerProps(current));
+  const thumbnails = h.all(node => node.type === "button" && "aria-pressed" in node.props);
+  assert.equal(thumbnails.length, 6);
+  assert.equal(thumbnails.at(-1).props["aria-label"], "Firma del contrato");
+  assert.equal(h.all(node => node.type === "option").at(-1).props.children[0], "Firma del contrato");
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.equal(mainPhoto(h).props.item.key, "cedula-frente");
+  assert.equal(h.all(node => node.type === "img" && node.props.src === current.document.href).length, 0);
+
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  const document = h.find(node => node.type === Pdf);
+  assert.equal(document.props.href, current.document.href);
+  assert.equal(document.props.folio, "TEST-81");
+  assert.equal(document.props.viewer, true);
+  assert.equal(h.all(node => typeof node.type === "function" && node.props?.item && !node.props.thumbnail).length, 0);
+  assert.equal(button(h, "Firma del contrato").props["aria-pressed"], true);
+  assert.equal(h.find(node => node.type === ui.Select).props.value, "firma-contrato");
+  assert.equal(h.find(node => node.type === "a" && node.props["aria-label"] === "Ampliar Firma del contrato").props.href, current.document.href);
+  assert.equal(h.all(node => node.type === ui.Button && text(node).trim() === "Reemplazar").length, 0);
+  assert.deepEqual(current.evidence, originalEvidence, "La firma no cambia las cinco evidencias exigidas por el servidor");
+});
+
+test("el selector abre el PDF en solo lectura sin permitir reemplazarlo ni disparar acciones", () => {
+  let updated = 0, busy = 0;
+  const current = detail(), h = mount(Viewer, viewerProps(current, {
+    readOnly: true, onUpdated: async () => { updated++; }, onBusyChange: () => { busy++; },
+  }));
+  const selector = h.find(node => node.type === ui.Select);
+  assert.equal(selector.props.disabled, false);
+  selector.props.onChange({ target: { value: "firma-contrato" } }); h.render();
+  assert.equal(h.find(node => node.type === Pdf).props.href, current.document.href);
+  assert.equal(h.all(node => node.type === Correction).length, 0);
+  assert.equal(h.all(node => node.type === ui.Button && text(node).trim() === "Reemplazar").length, 0);
+  assert.equal(updated, 0);
+  assert.equal(busy, 0);
+});
+
+test("una firma ausente informa el estado real sin recuperar otro archivo", () => {
+  for (const document of [{ available: false, href: "/api/aprobaciones/81/documento" }, { available: true, href: "" }]) {
+    const current = { ...detail(), document };
+    const h = mount(Viewer, viewerProps(current));
+    assert.equal(h.all(node => node.type === Pdf).length, 0);
+    button(h, "Firma del contrato, no disponible").props.onClick(); h.render();
+    assert.match(h.text(), /Firma del contrato: documento firmado no disponible/);
+    assert.equal(h.all(node => node.type === Pdf).length, 0);
+    assert.equal(h.all(node => node.type === "a").length, 0);
+    assert.equal(h.all(node => typeof node.type === "function" && node.props?.item && !node.props.thumbnail).length, 0);
+    assert.equal(h.all(node => node.type === Correction).length, 0);
+  }
+});
+
+test("volver de Firma a una foto conserva las cinco evidencias y su corrector", () => {
+  const current = detail(), h = mount(Viewer, viewerProps(current));
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  button(h, "Remisión").props.onClick(); h.render();
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.equal(mainPhoto(h).props.item.href, current.evidence[4].href);
+  button(h, "Reemplazar").props.onClick(); h.render();
+  assert.equal(h.find(node => node.type === Correction).props.initialKey, "foto-remision");
+  assert.equal(h.find(node => node.type === Correction).props.detail.id, current.id);
+});
+
+test("revisión, proceso o URL nuevos sustituyen el PDF y otro cliente reinicia la selección", () => {
+  let current = detail();
+  const h = mount(Viewer, viewerProps(current));
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  let previousKey = h.find(node => node.type === Pdf).key;
+  for (const patch of [
+    { review: { ...current.review, reviewHash: "b".repeat(64) } },
+    { document: { ...current.document, processUuid: "new-signed-process" } },
+    { document: { ...current.document, processUuid: "new-signed-process", href: "/api/aprobaciones/81/documento?revision=new" } },
+  ]) {
+    current = { ...current, ...patch };
+    h.render(viewerProps(current));
+    const document = h.find(node => node.type === Pdf);
+    assert.notEqual(document.key, previousKey, "Cada versión monta un lienzo independiente y cancela la carga previa");
+    assert.equal(document.props.href, current.document.href);
+    previousKey = document.key;
+  }
+  current = detail(82, "Cliente Dos");
+  h.render(viewerProps(current));
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.equal(mainPhoto(h).props.item.href, current.evidence[0].href);
+  assert.ok(h.all(node => node.type === "img").every(node => node.props.src.includes("/82/")));
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  const document = h.find(node => node.type === Pdf);
+  assert.equal(document.props.href, "/api/aprobaciones/82/documento");
+  assert.equal(document.props.folio, "TEST-82");
+  assert.match(document.key, /^82:/);
+  assert.doesNotMatch(h.text(), /Cliente Uno/);
+  h.render(viewerProps({ ...current, document: { ...current.document, available: false } }));
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.match(h.text(), /documento firmado no disponible/);
+});
+
+test("una actualización o corrección en curso impide cambiar la evidencia incluso hacia Firma", () => {
+  const current = detail(), h = mount(Viewer, viewerProps(current, { disabled: true }));
+  assert.equal(h.find(node => node.type === ui.Select).props.disabled, true);
+  assert.ok(h.all(node => node.type === "button" && "aria-pressed" in node.props).every(node => node.props.disabled));
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  h.find(node => node.type === ui.Select).props.onChange({ target: { value: "firma-contrato" } }); h.render();
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.equal(mainPhoto(h).props.item.key, "cedula-frente");
+  h.render(viewerProps(current));
+  button(h, "Reemplazar").props.onClick(); h.render();
+  h.find(node => node.type === Correction).props.onBusyChange(true); h.render();
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.equal(h.find(node => node.type === Correction).props.initialKey, "cedula-frente");
+});
+
+test("el resumen abre el expediente del cliente seleccionado y vuelve a su misma firma", () => {
+  const current = detail(), h = mount(Workspace, workspaceProps(current));
+  const summary = h.find(node => node.type === "section" && node.props["aria-label"] === "Expediente del cliente");
+  assert.match(text(summary), /100000081/);
+  assert.match(text(summary), /3000000081/);
+  assert.match(text(summary), /000000000000081/);
+  button(h, "Firma del contrato").props.onClick(); h.render();
+  const signatureKey = h.find(node => node.type === Pdf).key;
+  button(h, "Ver expediente completo").props.onClick(); h.render();
+  assert.equal(h.find(node => node.type === "button" && text(node) === "Expediente").props["aria-selected"], true);
+  assert.equal(h.find(node => node.type === DataCorrection).props.detail.id, current.id);
+  assert.match(h.text(), /qa81@example.invalid/);
+  h.find(node => node.type === SidePanel && node.props.title.startsWith("Gestión")).props.onClose(); h.render();
+  assert.equal(h.find(node => node.type === Pdf).key, signatureKey);
+  h.render(workspaceProps(detail(82, "Cliente Dos")));
+  assert.doesNotMatch(h.text(), /100000081|3000000081|000000000000081|qa81@example.invalid/);
+  assert.equal(h.all(node => node.type === Pdf).length, 0);
+  assert.match(text(h.find(node => node.type === "section" && node.props["aria-label"] === "Expediente del cliente")), /100000082/);
+});
+
+function previewFixture(loadPage) {
+  const requests = [], renders = [], observers = [];
+  const page = { getViewport: ({ scale }) => ({ width: 600 * scale, height: 1000 * scale }) };
+  const Preview = load("app/dashboard/aprobaciones/last-pdf-page-preview.tsx", {
+    "pdfjs-dist": { version: "test", GlobalWorkerOptions: {}, getDocument() { assert.fail("El test usa únicamente documentos sintéticos"); } },
+    "./last-pdf-page": {
+      async loadLastPdfPage(request) {
+        requests.push(request);
+        return loadPage ? loadPage(request, page) : { page, pageNumber: 3, text: "Firma sintética", async destroy() {} };
+      },
+      renderLastPdfPage(selected, canvas, width, zoom) {
+        renders.push({ selected, canvas, width, zoom });
+        return { size: { cssWidth: width * zoom, cssHeight: width * zoom * 1000 / 600 }, task: { promise: Promise.resolve(), cancel() {} } };
+      },
+      lastPageErrorMessage(error) { return error.message; },
+    },
+  }, {
+    AbortController, URL,
+    window: { location: { origin: "https://qa.example.invalid" }, devicePixelRatio: 1 },
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe() { this.callback([{ contentRect: { width: 640, height: 400 } }]); }
+      disconnect() { this.disconnected = true; }
+    },
+  });
+  function Slot(props) { return jsxRuntime.jsx(Preview, { ...props }, props.version); }
+  const mountPreview = props => mount(Slot, props, { createHost: () => ({ style: {} }) });
+  return { requests, renders, observers, mountPreview };
+}
+async function settlePreview(h) {
+  for (let index = 0; index < 3; index++) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    h.render();
+  }
+}
+
+test("el PDF del visor ajusta la última página completa al alto y ancho y conserva zoom y Ajustar", async () => {
+  const fixture = previewFixture();
+  const h = fixture.mountPreview({ href: "/api/aprobaciones/81/documento", folio: "TEST-81", viewer: true, version: "81:a:process-a" });
+  await settlePreview(h);
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(fixture.renders.at(-1).width, 240, "Una página vertical cabe completa en 400px de alto");
+  assert.equal(fixture.renders.at(-1).zoom, 1);
+  assert.equal(fixture.renders.at(-1).canvas.style.height, "400px");
+  assert.match(h.find(node => node.props?.ref && node.type === "div").props.className, /min-h-0 flex-1/);
+  button(h, "Ampliar última página").props.onClick(); h.render(); await settlePreview(h);
+  assert.equal(fixture.renders.at(-1).zoom, 1.25);
+  button(h, "Ajustar").props.onClick(); h.render(); await settlePreview(h);
+  assert.equal(fixture.renders.at(-1).zoom, 1);
+  fixture.observers[0].callback([{ contentRect: { width: 180, height: 500 } }]); h.render(); await settlePreview(h);
+  assert.equal(fixture.renders.at(-1).width, 180, "En una pantalla estrecha manda el ancho disponible");
+  assert.equal(fixture.requests.length, 1, "Ampliar o ajustar no vuelve a descargar el contrato");
+  h.unmount();
+  assert.equal(fixture.requests[0].signal.aborted, true);
+  assert.equal(fixture.observers[0].disconnected, true);
+});
+
+test("el PDF permite reintentar un fallo y cancela una carga pendiente al cambiar el expediente", async () => {
+  let attempts = 0;
+  const retryFixture = previewFixture(async (_request, page) => {
+    if (++attempts === 1) throw new Error("Documento temporalmente no disponible");
+    return { page, pageNumber: 3, text: "Firma recuperada", async destroy() {} };
+  });
+  const retry = retryFixture.mountPreview({ href: "/api/aprobaciones/81/documento", folio: "TEST-81", viewer: true, version: "81:a:process-a" });
+  await settlePreview(retry);
+  assert.match(retry.text(), /Documento temporalmente no disponible/);
+  button(retry, "Reintentar").props.onClick(); retry.render(); await settlePreview(retry);
+  assert.equal(retryFixture.requests.length, 2);
+  assert.equal(retryFixture.requests[0].signal.aborted, true);
+  assert.match(retry.text(), /Firma recuperada/);
+  assert.doesNotMatch(retry.text(), /Documento temporalmente no disponible/);
+  retry.unmount();
+
+  const pending = [];
+  const fixture = previewFixture((request, page) => new Promise((resolve, reject) => {
+    pending.push(() => request.signal.aborted ? reject(new Error("Carga anterior cancelada")) : resolve({ page, pageNumber: 3, text: `Firma de ${request.href}`, async destroy() {} }));
+  }));
+  const h = fixture.mountPreview({ href: "/api/aprobaciones/81/documento", folio: "TEST-81", viewer: true, version: "81:a:process-a" });
+  await settlePreview(h);
+  h.render({ href: "/api/aprobaciones/82/documento", folio: "TEST-82", viewer: true, version: "82:b:process-b" });
+  await settlePreview(h);
+  assert.equal(fixture.requests[0].signal.aborted, true);
+  assert.equal(fixture.requests[1].signal.aborted, false);
+  pending[1](); await settlePreview(h);
+  pending[0](); await settlePreview(h);
+  assert.match(h.text(), /Firma de \/api\/aprobaciones\/82\/documento/);
+  assert.doesNotMatch(h.text(), /Firma de \/api\/aprobaciones\/81\/documento|Carga anterior cancelada/);
+  assert.equal(h.find(node => node.type === "canvas").props["aria-label"], "Última página del documento firmado del crédito TEST-82");
+  h.unmount();
 });
