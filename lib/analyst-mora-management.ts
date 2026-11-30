@@ -5,7 +5,7 @@ import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { assertMoraActor, type MoraActor } from "@/lib/analyst-mora-access";
 import { moraCreditSelect, moraCreditSummary, readMoraCredit } from "@/lib/analyst-mora-credit";
 import { ensureAnalystMoraSchema } from "@/lib/analyst-mora-schema";
-import { CREDIT_FOLLOWUP_GROUPS, CREDIT_MANAGEMENT_RESULTS, CREDIT_PORTFOLIO_STATES, MORA_ACTIONS, MORA_MANAGEMENT_STATES, MORA_PORTFOLIO_STATES, getPendingCreditFollowUp, moraResultsForAction, moraResultLabel, type CreditFollowUpCounts, type CreditFollowUpGroup, type MoraManagementEvent, type MoraManagementInput } from "@/lib/analyst-mora-types";
+import { CREDIT_FOLLOWUP_GROUPS, CREDIT_MANAGEMENT_RESULTS, CREDIT_PORTFOLIO_STATES, MORA_ACTIONS, MORA_MANAGEMENT_STATES, MORA_PORTFOLIO_STATES, getPendingCreditFollowUp, moraResultsForAction, moraResultLabel, type CreditFollowUpCounts, type CreditFollowUpGroup, type CreditPortfolioState, type MoraManagementEvent, type MoraManagementInput } from "@/lib/analyst-mora-types";
 import { readActiveMoraExtensions } from "@/lib/analyst-mora-extension";
 import { colombiaDateKey } from "@/lib/colombia-date";
 
@@ -140,25 +140,51 @@ async function readPortfolio(search: URLSearchParams, now: Date, allCredits: boo
   const items = filtered.filter(credit => !financialStatus || credit.estadoCartera === financialStatus).sort((a,b)=>b.diasMora-a.diasMora||a.id-b.id);
   return { items, counts, summaries };
 }
-function readFollowUpQueue<T extends { id: number; ultimaGestion: MoraManagementEvent | null }>(
+async function readExpiredAgreementCredits(creditIds: number[], today: string) {
+  if (!creditIds.length) return new Set<number>();
+  // A later call can change the next contact without replacing the agreement.
+  // Read the latest agreement or explicit resolution per credit in one query.
+  const decisions = await prisma.$queryRawUnsafe<Array<{ creditoId: number; agreementDate: string | null }>>(`
+    SELECT DISTINCT ON ("creditoId") "creditoId",
+      CASE WHEN "resultCode"='ACUERDO_PAGO'
+        AND "managementStatus" NOT IN ('CERRADO','SOLUCIONADO')
+        THEN to_char("agreementDate", 'YYYY-MM-DD') END AS "agreementDate"
+      FROM "CreditMoraManagementEvent"
+      WHERE "creditoId"=ANY($1::int[])
+        AND ("resultCode"='ACUERDO_PAGO'
+          OR "managementStatus" IN ('CERRADO','SOLUCIONADO')
+          OR ("resultCode" IS NULL AND ("managementStatus" IN ('ACUERDO_PAGO','PROMESA_PAGO')
+            OR "action" IN ('ACUERDO_PAGO','PROMESA_PAGO'))))
+      ORDER BY "creditoId","createdAt" DESC,"id" DESC`, creditIds);
+  return new Set(decisions.filter(event => event.agreementDate && event.agreementDate < today).map(event => event.creditoId));
+}
+
+async function readFollowUpQueue<T extends { id: number; estadoCartera: CreditPortfolioState; ultimaGestion: MoraManagementEvent | null }>(
   items: T[],
   group: CreditFollowUpGroup,
   now: Date,
 ) {
   const followupCounts: CreditFollowUpCounts = { overdue: 0, today: 0, scheduled: 0 };
-  const selected: Array<{ item: T; next: number }> = [];
+  const pending: Array<{ item: T; next: number; group: CreditFollowUpGroup }> = [];
   const today = colombiaDateKey(now);
   const instant = now.getTime();
   for (const item of items) {
+    if (item.estadoCartera !== "EN_MORA") continue;
     const event = getPendingCreditFollowUp(item.ultimaGestion);
     if (!event) continue;
     const next = Date.parse(event.nextFollowUpAt);
-    let nextGroup: CreditFollowUpGroup = "scheduled";
-    if (next < instant) nextGroup = "overdue";
-    else if (colombiaDateKey(event.nextFollowUpAt) === today) nextGroup = "today";
-    followupCounts[nextGroup]++;
-    if (nextGroup === group) selected.push({ item, next });
+    const nextGroup = next < instant ? "overdue" : colombiaDateKey(event.nextFollowUpAt) === today ? "today" : "scheduled";
+    pending.push({ item, next, group: nextGroup });
   }
+  const expiredAgreements = await readExpiredAgreementCredits(
+    pending.filter(entry => entry.group === "overdue").map(({ item }) => item.id),
+    today,
+  );
+  const selected = pending.filter(entry => {
+    if (entry.group === "overdue" && !expiredAgreements.has(entry.item.id)) return false;
+    followupCounts[entry.group]++;
+    return entry.group === group;
+  });
   selected.sort((left, right) => left.next - right.next || left.item.id - right.item.id);
   return { items: selected.map(({ item }) => item), followupCounts };
 }
@@ -171,7 +197,7 @@ async function listPortfolio(search: URLSearchParams, now: Date, allCredits: boo
   const { items, counts, summaries } = await readPortfolio(search, now, allCredits);
   const page = Number(search.get("page") || 1);
   if (!Number.isSafeInteger(page)||page<1) throw new CreditApprovalError("INVALID_FILTER","Página inválida.");
-  const queue = followup ? readFollowUpQueue(items, followup as CreditFollowUpGroup, now) : null;
+  const queue = followup ? await readFollowUpQueue(items, followup as CreditFollowUpGroup, now) : null;
   const pageItems = queue?.items ?? items;
   return { items: pageItems.slice((page-1)*25,page*25), total: pageItems.length, page, pageSize:25, hasMore:page*25<pageItems.length, ...(allCredits ? { counts } : {}),
     ...(queue ? { followupCounts: queue.followupCounts } : {}),

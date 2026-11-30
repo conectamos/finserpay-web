@@ -599,6 +599,23 @@ test("cancelar la última prórroga de una página filtrada regresa a una págin
 const financialView = (ui, label) => ui.find(item => item.type === "button" && item.props.type === "button" &&
   Object.hasOwn(item.props, "aria-pressed") && ui.nodeText(item).trim() !== "Todos los créditos" && ui.nodeText(item).trim().startsWith(label));
 
+test("Seguimientos cierra la ficha al actualizar un crédito que ya está al día", async () => {
+  const ui = harness({ scope: "all", creditOverrides: { estadoCartera: "EN_MORA" } });
+  ui.render(); await ui.settle();
+  const list = ui.followups().props;
+  list.onSelect(list.items[0]); await ui.settle();
+  assert.equal(ui.followups().props.detail.credit.id, 44);
+  ui.setCredit({ estadoCartera: "AL_DIA" });
+  ui.setDetailCredit({ estadoCartera: "AL_DIA" });
+  ui.button("Actualizar").props.onClick(); await ui.settle();
+  assert.equal(ui.followups().props.selectedId, null);
+  assert.equal(ui.followups().props.detail, null);
+  assert.equal(ui.sidePanel(), undefined);
+  assert.ok(ui.fetchRequests.every(request => request.method === "GET"));
+  await ui.open();
+  assert.match(ui.text(), /Registro histórico que debe conservarse/);
+});
+
 test("Gestión de cartera consulta todos los créditos y separa estado financiero de seguimiento", async () => {
   const ui = harness({ scope: "all" }); ui.render(); await ui.settle();
   assert.equal(ui.find(item => item.type === ui.components.PageHeader).props.title, "Gestión de cartera");
