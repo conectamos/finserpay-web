@@ -6,6 +6,10 @@
 .views button:disabled { cursor: wait; opacity: .65; }
 .views button:focus-visible, .moreFilters summary:focus-visible { outline: 2px solid var(--fp-graphite); outline-offset: 4px; }
 .views svg, .primaryFilters button svg, .moreFilters svg { width: 17px; height: 17px; flex-shrink: 0; }
+.primaryViews { gap: 8px; }
+.primaryViews button { min-height: 46px; padding: 6px 14px 10px; border-radius: var(--fp-radius-sm) var(--fp-radius-sm) 0 0; font-weight: 700; }
+.primaryViews button[aria-pressed="true"] { background: var(--fp-lime-soft); }
+.pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--fp-border); padding: 12px 16px; color: var(--fp-muted); font-size: 13px; }
 .filters { padding: 20px 24px 12px; }
 .primaryFilters { display: grid; grid-template-columns: minmax(280px, 2fr) minmax(180px, 1fr) minmax(180px, 1fr) auto; gap: 16px; align-items: end; }
 .filters label { display: grid; gap: 8px; min-width: 0; font-size: 13px; font-weight: 600; }
@@ -87,6 +91,10 @@
   .primaryFilters .search { grid-column: span 2; }
   .primaryFilters > button { grid-column: span 2; justify-self: start; }
   .secondaryFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.portfolioControls { display: contents; }
+@media (max-width: 760px) {
+  .workspace[data-followup-detail] .portfolioControls { display: none; }
 }
 @media (max-width: 640px) {
   .workspace { padding: 16px 16px 64px; }

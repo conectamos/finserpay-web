@@ -133,6 +133,7 @@ export default function AdminSidebar({
   rolUsuario,
 }: AdminSidebarProps) {
   const analystNavigation = isApprovalAnalystRole(rolUsuario);
+  const collectionWorkspace = activeHref === "/dashboard/aprobaciones/gestion-cartera";
   const portfolioNavigation = activeHref === "/dashboard/cartera"
     || activeHref.startsWith("/dashboard/cartera/")
     || activeHref === "/dashboard/riesgo-referencia"
@@ -141,6 +142,7 @@ export default function AdminSidebar({
     {
       label: "Aprobaciones",
       items: [
+        ...(collectionWorkspace ? [{ href: "/dashboard/aprobaciones/centro", icon: ShieldCheck, label: "Centro del analista" }] : []),
         { href: "/dashboard/aprobaciones", icon: LayoutDashboard, label: "Aprobaciones" },
         { href: "/dashboard/atencion", icon: MessageCircle, label: "Atención" },
         { href: "/dashboard/aprobaciones/solicitudes", icon: ClipboardList, label: "Solicitudes" },
@@ -298,7 +300,11 @@ export default function AdminSidebar({
   return (
     <aside className={`${analystNavigation || portfolioNavigation ? "bg-[var(--fp-graphite)]" : "bg-[#071827]"} text-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col`}>
       <div className="flex items-center justify-between border-b border-white/10 px-4 py-4 lg:block lg:border-0 lg:px-5 lg:py-6">
-        <FinserBrand compact dark accentPay={analystNavigation || portfolioNavigation} wordmarkOnly={analystNavigation || portfolioNavigation} showTagline={false} />
+        {collectionWorkspace ? (
+          // The brand asset has the original white and green wordmark on a transparent background.
+          // eslint-disable-next-line @next/next/no-img-element
+          <img className="h-10 w-40 object-cover" src="/branding/finserpay-wordmark-transparent.png" width={160} height={40} alt="FINSER PAY" />
+        ) : <FinserBrand compact dark accentPay={analystNavigation || portfolioNavigation} wordmarkOnly={analystNavigation || portfolioNavigation} showTagline={false} />}
         <div className="lg:mt-4"><AttentionNotificationBell /></div>
         <LogoutButton className="!rounded-lg !border-white/15 !px-3 lg:hidden" />
       </div>

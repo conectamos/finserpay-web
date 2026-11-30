@@ -8,7 +8,7 @@ test("el sidebar del analista incluye enrolamiento iPhone bajo Aprobaciones", ()
   const source = read("app/dashboard/_components/admin-sidebar.tsx");
   const analystNavigation = source.slice(
     source.indexOf("isApprovalAnalystRole(rolUsuario)"),
-    source.indexOf("] : [", source.indexOf("isApprovalAnalystRole(rolUsuario)")),
+    source.indexOf("\n  ] : [", source.indexOf("isApprovalAnalystRole(rolUsuario)")),
   );
 
   for (const [href, label] of [
@@ -20,6 +20,7 @@ test("el sidebar del analista incluye enrolamiento iPhone bajo Aprobaciones", ()
     ["/dashboard/aprobaciones/liberar-consulta", "Liberar consulta"],
     ["/dashboard/aprobaciones/sadmin", "Creación Sadmin"],
     ["/dashboard/aprobaciones/excepciones-mora", "Excepciones de mora"],
+    ["/dashboard/aprobaciones/gestion-cartera", "Gestión de cartera"],
     ["/dashboard/aprobaciones/cartera-mora", "Cartera en mora"],
   ]) {
     assert.match(analystNavigation, new RegExp(`href: "${href.replaceAll("/", "\\/")}"[^\n]+label: "${label}"`));

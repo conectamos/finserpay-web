@@ -21,7 +21,8 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
   const FinserSidePanel = Object.defineProperty(() => null, "name", { value: "FinserSidePanel" });
   const MoraPortfolioExtensionActions = Object.defineProperty(() => null, "name", { value: "MoraPortfolioExtensionActions" });
   const CreditCommunications = Object.defineProperty(() => null, "name", { value: "CreditCommunications" });
-  const stubComponents = new Set([...Object.values(components), MoraSupports, FinserSidePanel, MoraPortfolioExtensionActions, CreditCommunications]);
+  const FollowupWorkspace = () => null, FollowupTabs = () => null;
+  const stubComponents = new Set([...Object.values(components), MoraSupports, FinserSidePanel, MoraPortfolioExtensionActions, CreditCommunications, FollowupWorkspace, FollowupTabs]);
   const node = (type, props) => type === FinserSidePanel && !props.open ? null :
     typeof type === "function" && !stubComponents.has(type) ? type(props) : ({ type, props });
   const slots = [];
@@ -84,7 +85,7 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
     static now() { return Date.parse("2026-10-09T14:00:00Z"); }
   }
   runInNewContext(compiled, {
-    module: loaded, exports: loaded.exports, AbortController, URLSearchParams, Intl, Date: FixedDate,
+    module: loaded, exports: loaded.exports, AbortController, queueMicrotask, URLSearchParams, Intl, Date: FixedDate,
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(requests.length + 1).padStart(12, "0")}` },
     fetch: async (url, options = {}) => {
       fetchRequests.push({ url, method: options.method || "GET", cache: options.cache });
@@ -132,6 +133,7 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
       if (name === "../mora-supports") return { default: MoraSupports };
       if (name === "./mora-portfolio-extension-actions") return { default: MoraPortfolioExtensionActions };
       if (name === "../gestion-cartera/credit-communications") return { default: CreditCommunications };
+      if (name.endsWith("/followup-workspace")) return { default: FollowupWorkspace, FollowupTabs };
       if (name.endsWith(".module.css")) return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -165,8 +167,13 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
   };
   const change = (control, value) => { assert.ok(control, "el control debe estar visible"); control.props.onChange({ target: { value } }); render(); };
   async function settle() { for (let index = 0; index < 3; index++) { await setImmediate(); render(); } }
+  async function openAllCredits() {
+    const tab = find(item => item.type === "button" && text(item.props.children).trim() === "Todos los créditos");
+    if (tab && !tab.props["aria-pressed"]) { tab.props.onClick(); await settle(); }
+  }
   async function open() {
     render(); await settle();
+    await openAllCredits();
     const button = find(item => item.type === components.Button && text(item.props.children).trim() === "Gestionar");
     assert.ok(button); button.props.onClick(); await settle();
   }
@@ -180,7 +187,7 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
   }
   const options = id => JSON.parse(JSON.stringify(nodes(field(id)?.props.children).filter(item => item.type === "option")
     .map(item => ({ value: item.props.value, label: text(item.props.children).trim() }))));
-  return { open, save, validManagement, field, labelField, filterField, filterForm, change, options, requests, fetchRequests,
+  return { open, openAllCredits, save, validManagement, field, labelField, filterField, filterForm, change, options, requests, fetchRequests,
     text: () => text(tree), nodeText: text, nodes, find, button, components, render, settle,
     setCredit: values => Object.assign(credit, values), setDetailCredit: values => Object.assign(detailCredit, values),
     setListTotal: value => { listTotal = value; },
@@ -189,6 +196,8 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
     sidePanel: () => find(item => item.type === FinserSidePanel),
     extensionActions: () => find(item => item.type === MoraPortfolioExtensionActions),
     communications: () => find(item => item.type === CreditCommunications),
+    followups: () => find(item => item.type === FollowupWorkspace),
+    followupTabs: () => find(item => item.type === FollowupTabs),
   };
 }
 
@@ -588,11 +597,14 @@ test("cancelar la última prórroga de una página filtrada regresa a una págin
 });
 
 const financialView = (ui, label) => ui.find(item => item.type === "button" && item.props.type === "button" &&
-  Object.hasOwn(item.props, "aria-pressed") && ui.nodeText(item).trim().startsWith(label));
+  Object.hasOwn(item.props, "aria-pressed") && ui.nodeText(item).trim() !== "Todos los créditos" && ui.nodeText(item).trim().startsWith(label));
 
 test("Gestión de cartera consulta todos los créditos y separa estado financiero de seguimiento", async () => {
   const ui = harness({ scope: "all" }); ui.render(); await ui.settle();
   assert.equal(ui.find(item => item.type === ui.components.PageHeader).props.title, "Gestión de cartera");
+  assert.equal(ui.followupTabs().props.group, "today");
+  assert.ok(ui.fetchRequests.some(item => item.url === "/api/aprobaciones/gestion-cartera?page=1&followup=today"));
+  await ui.openAllCredits();
   assert.ok(ui.fetchRequests.some(item => item.url === "/api/aprobaciones/gestion-cartera?page=1"));
   assert.ok(ui.fetchRequests.every(item => !item.url.includes("/cartera-mora")), "el módulo completo no hereda el filtro de mora");
   for (const label of ["Todos", "En mora", "Al día", "Pagados", "Anulados"]) assert.ok(financialView(ui, label), label);

@@ -39,9 +39,10 @@ export default async function ApprovalDashboardShell({
   const nominalAnalyst = Boolean(workspaceUser)
     && (isApprovalAnalystRole(user.rolNombre) || analystWorkspace);
   const compact = activeHref === "/dashboard/aprobaciones/excepciones-mora";
+  const collectionWorkspace = activeHref === "/dashboard/aprobaciones/gestion-cartera";
   if (activeHref === "/dashboard/aprobaciones" && evidenceWorkspace) return <div className={styles.exceptionShell}>{children}</div>;
   if (activeHref === "/dashboard/aprobaciones" && !nominalAnalyst) return <div className={styles.exceptionShell}><FinserNavigation admin adminCentral={isFinserPayCentralAlly(user.aliadoAccesoCodigo)} nombreUsuario={user.nombre} rolUsuario={user.rolNombre} variant="requests" />{children}</div>;
-  if (nominalAnalyst) return <div className={styles.shell}>
+  if (nominalAnalyst && !collectionWorkspace) return <div className={styles.shell}>
     <AnalystNavigation userName={user.nombre} userRole={user.rolNombre} centralAdmin={isAdminRole(user.rolNombre)} compact={compact || activeHref === "/dashboard/aprobaciones"} />
     {activeHref !== "/dashboard/aprobaciones/centro" && <Link className={`${styles.back}${compact ? ` ${styles.compactBack}` : ""}`} href="/dashboard/aprobaciones/centro"><ArrowLeft aria-hidden="true" />Volver al Centro del analista</Link>}
     {children}

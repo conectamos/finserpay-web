@@ -5,6 +5,9 @@ export const MORA_MANAGEMENT_STATES = ["CONTACTADO", "SIN_RESPUESTA", "ACUERDO_P
 export const MORA_PORTFOLIO_STATES = [...MORA_MANAGEMENT_STATES, "PRORROGA"] as const;
 export const CREDIT_PORTFOLIO_STATES = ["EN_MORA", "AL_DIA", "PAGADO", "ANULADO"] as const;
 export type CreditPortfolioState = typeof CREDIT_PORTFOLIO_STATES[number];
+export const CREDIT_FOLLOWUP_GROUPS = ["overdue", "today", "scheduled"] as const;
+export type CreditFollowUpGroup = typeof CREDIT_FOLLOWUP_GROUPS[number];
+export type CreditFollowUpCounts = Record<CreditFollowUpGroup, number>;
 export const MORA_RESULTS = ["MEDIOS_PAGO", "NUMERO_SIN_WHATSAPP", "SIN_RESPUESTA", "ACUERDO_PAGO", "PAGO_REALIZADO", "VISITA_PENDIENTE", "PRORROGA_APROBADA", "LLAMADA_INCOMPLETA"] as const;
 export const CREDIT_MANAGEMENT_RESULTS = [...MORA_RESULTS, "RECORDATORIO_PAGO"] as const;
 export type MoraManagementResult = typeof CREDIT_MANAGEMENT_RESULTS[number];
@@ -59,6 +62,12 @@ export type MoraManagementEvent = Omit<MoraManagementInput, "action" | "manageme
   actorName: string;
   createdAt: string;
 };
+
+export function getPendingCreditFollowUp(event: MoraManagementEvent | null | undefined) {
+  if (!event || event.managementStatus === "CERRADO" || event.managementStatus === "SOLUCIONADO") return null;
+  return Number.isFinite(Date.parse(event.nextFollowUpAt)) ? event : null;
+}
+
 export type MoraActiveExtension = {
   id: string;
   expiresOn: string | null;
