@@ -5,10 +5,12 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Filter, Smartphone, FilePenLine, ClipboardList } from "lucide-react";
 import { Button, Input, Select } from "@/app/_components/finser-ui";
 import SharedApprovalWorkspace from "@/app/revision-creditos/shared-approval-workspace";
+import ApprovalEvidenceWorkspace from "./approval-evidence-workspace";
 import { creditDisplayNumber } from "@/lib/credit-display-number";
 import type { ApprovalDetail, ApprovalQueueItem, ApprovalView } from "./approval-client";
 
 type Props = {
+  evidenceDesk?: boolean;
   view: ApprovalView;
   counts: { pending: number; approved: number } | null;
   query: string;
@@ -64,6 +66,7 @@ function operationHref(path: string, detail: ApprovalDetail) {
 }
 
 export default function AnalystApprovalWorkspace(props: Props) {
+  const Workspace = props.evidenceDesk ? ApprovalEvidenceWorkspace : SharedApprovalWorkspace;
   const [allyFilter, setAllyFilter] = useState("");
   const [catalogAllies, setCatalogAllies] = useState<string[]>([]);
   const [dateFrom, setDateFrom] = useState("");
@@ -106,7 +109,7 @@ export default function AnalystApprovalWorkspace(props: Props) {
     props.onFilters({ aliado: allyFilter, desde: from, hasta: to });
   }
 
-  return <SharedApprovalWorkspace key={props.query} {...props} filtersPanel={<details className="relative"><summary className="fp-ui-button is-secondary cursor-pointer list-none"><Filter size={16} aria-hidden="true" />Filtros</summary><div className="absolute right-0 top-full z-20 mt-2 w-[min(600px,calc(100vw-48px))] rounded-lg border border-[var(--fp-border)] bg-[var(--fp-surface)] p-4 shadow-lg"><div className="flex flex-wrap items-center gap-2">
+  return <Workspace key={props.query} {...props} filtersPanel={<details className="relative"><summary className="fp-ui-button is-secondary cursor-pointer list-none"><Filter size={16} aria-hidden="true" />Filtros</summary><div className="absolute right-0 top-full z-20 mt-2 w-[min(600px,calc(100vw-48px))] rounded-lg border border-[var(--fp-border)] bg-[var(--fp-surface)] p-4 shadow-lg"><div className="flex flex-wrap items-center gap-2">
             <label className="sr-only" htmlFor="analyst-ally-filter">Aliado</label>
             <Select id="analyst-ally-filter" value={allyFilter} disabled={props.busy}
               onChange={(event) => {

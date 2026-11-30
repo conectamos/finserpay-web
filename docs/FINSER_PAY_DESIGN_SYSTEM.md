@@ -135,6 +135,19 @@ usa el boton lima como accion principal y se apila en movil. Solo presenta la co
 y formularios se muestran tras una accion explicita. Los identificadores de
 los resultados nominales se muestran completos conforme a la referencia.
 
+### Revision de Aprobaciones
+
+La mesa nominal de `/dashboard/aprobaciones` prioriza el visor de evidencias
+sobre porcelana calida, con bordes finos y seleccion verde. Usa el logo original
+PNG transparente, sin recuadro negro; una sombra discreta mantiene visibles sus
+letras blancas. La identidad permanece visible mientras se revisa el expediente.
+La bandeja conserva la busqueda, filtros y orden del servidor; el selector de
+casos muestra la posicion dentro de esa lista. La gestion reutiliza
+`FinserSidePanel` y vuelve a la misma evidencia al cerrarse. En movil, las
+miniaturas se recorren horizontalmente y el resumen se apila debajo del visor.
+La confirmacion, permisos, revision vigente e integraciones existentes siguen
+controlando el OK para liquidacion. El acceso compartido conserva su alcance.
+
 Los componentes base se exportan desde `app/_components/finser-ui.tsx`:
 
 - `AppShell`, `Sidebar`, `Topbar` y `PageHeader` estructuran las pantallas.

@@ -126,6 +126,7 @@ function wall(api = {}, props = {}) {
     "./approval-novelty-panel": { default: parts.ApprovalNoveltyPanel },
     "@/app/revision-creditos/shared-approval-workspace": { default: parts.SharedApprovalWorkspace },
     "./analyst-approval-workspace": { default: placeholder("AnalystApprovalWorkspace") },
+    "./approval-evidence-workspace": { default: parts.SharedApprovalWorkspace },
   }, props);
 }
 const select = (h, id) => h.find((node) => node.props?.["aria-label"] === `Revisar crédito QA-${id}`).props.onClick();

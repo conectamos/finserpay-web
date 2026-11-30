@@ -13,11 +13,12 @@ import { ApprovalRequestError, type ApprovalDetail } from "./approval-client";
 type Props = {
   detail: ApprovalDetail; disabled?: boolean; onUpdated: () => Promise<void>;
   onBusyChange: (busy: boolean) => void;
+  initialKey?: string;
 };
 type PendingPhoto = EvidenceCorrectionRequest & { id: number; label: string };
 
-export default function ApprovalEvidenceCorrection({ detail, disabled = false, onUpdated, onBusyChange }: Props) {
-  const [key, setKey] = useState(detail.evidence[0]?.key || "");
+export default function ApprovalEvidenceCorrection({ detail, disabled = false, onUpdated, onBusyChange, initialKey }: Props) {
+  const [key, setKey] = useState(detail.evidence.find(item => item.key === initialKey)?.key || detail.evidence[0]?.key || "");
   const [pending, setPending] = useState<PendingPhoto | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [saving, setSaving] = useState(false);
