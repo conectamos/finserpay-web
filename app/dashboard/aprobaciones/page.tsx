@@ -39,7 +39,7 @@ export default async function AprobacionesPage({
     ? params.solicitud : null;
 
   return (
-    <ApprovalDashboardShell activeHref="/dashboard/aprobaciones" user={user} analystWorkspace={analystDesk}>
+    <ApprovalDashboardShell activeHref="/dashboard/aprobaciones" user={user} analystWorkspace={analystDesk} evidenceWorkspace={sharedContext === undefined}>
       {sharedContext !== undefined && <Card className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-4 border-[var(--fp-amber)] p-4 sm:mx-6 lg:mx-8">
         <div role="status">
           <p className="font-semibold">{sharedContext ? "Acceso compartido activo en este navegador" : "El acceso compartido venció o fue revocado"}</p>

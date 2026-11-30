@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Expand, FileText, ImageOff, ListChecks, RefreshCw, ShieldCheck } from "lucide-react";
 import SharedApprovalWorkspace from "@/app/revision-creditos/shared-approval-workspace";
 import AnalystApprovalWorkspace from "./analyst-approval-workspace";
+import ApprovalEvidenceWorkspace from "./approval-evidence-workspace";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { PAYMENT_FREQUENCY_OPTIONS } from "@/lib/credit-factory";
 import LastPdfPagePreview from "./last-pdf-page-preview";
@@ -81,6 +82,10 @@ function confirmationDescription(confirmation: Confirmation, shared: boolean) {
   return `Confirma que revisaste el expediente de ${confirmation.clienteNombre}, cédula ${confirmation.clienteDocumento}, crédito ${creditDisplayNumber(confirmation)}, y verificaste las correcciones.${recordingConfirmation} El OK habilitará este crédito para la liquidación al aliado y ${shared ? "quedará registrado por este acceso" : "quedará registrado con tu usuario"}.`;
 }
 
+function queueScope(view: ApprovalView, query: string, filters: Pick<ApprovalQueueOptions, "aliado" | "desde" | "hasta">, analystDesk: boolean) {
+  return JSON.stringify([view, query, ...(analystDesk ? [filters.aliado || "", filters.desde || "", filters.hasta || ""] : [])]);
+}
+
 export default function ApprovalConsole({ shared = false, redesigned = false, analystDesk = false, focusCreditId = null, onOpenSadmin, welcomeChatWorkId = null, welcomeChatCreditId = null }: {
   shared?: boolean; redesigned?: boolean; analystDesk?: boolean; focusCreditId?: number | null; onOpenSadmin?: () => void;
   welcomeChatWorkId?: string | null; welcomeChatCreditId?: number | null;
@@ -116,9 +121,22 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   const [rereviewed, setRereviewed] = useState(false);
   const searchController = useRef<AbortController | null>(null);
   const detailController = useRef<AbortController | null>(null);
+  const backgroundController = useRef<AbortController | null>(null);
+  const scope = queueScope(view, query, queueFilters, analystDesk);
+  // Event handlers update these synchronously, before React commits the next
+  // render. Late reads and callbacks can never restore a previously opened case.
+  const activeCreditId = useRef<number | null>(null);
+  const activeQueueScope = useRef(scope);
+  const latestQueueFilters = useRef(queueFilters);
+  const busyNow = useRef(false);
   const submitting = useRef(false);
   const financialBusy = saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || callBusy;
   const busy = financialBusy || chatBusy;
+  useEffect(() => {
+    activeQueueScope.current = scope;
+    latestQueueFilters.current = queueFilters;
+    busyNow.current = busy;
+  }, [scope, queueFilters, busy]);
   const isPinnedWelcomeCredit = useCallback((id: number) => !shared && isWelcomeChatWorkId(welcomeChatWorkId)
     && welcomeChatCreditId === focusCreditId && welcomeChatCreditId === selectedId && welcomeChatCreditId === id,
   [shared, welcomeChatWorkId, welcomeChatCreditId, focusCreditId, selectedId]);
@@ -126,18 +144,29 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   useEffect(() => () => {
     searchController.current?.abort();
     detailController.current?.abort();
+    backgroundController.current?.abort();
+    activeCreditId.current = null;
   }, []);
 
   useEffect(() => {
     if (!focusCreditId || shared) return;
     detailController.current?.abort();
+    backgroundController.current?.abort();
+    activeCreditId.current = focusCreditId;
     const controller = new AbortController();
     detailController.current = controller;
-    setLoadingDetail(true);
-    setDetailError("");
-    void readApprovalCredit(focusCreditId, controller.signal).then((credit) => {
-      if (controller.signal.aborted) return;
+    void Promise.resolve().then(async () => {
+      if (controller.signal.aborted || activeCreditId.current !== focusCreditId) return;
+      setSelectedId(focusCreditId); setSelectedItem(null); setDetail(null); setConfirmation(null);
+      setReviewChanged(false); setRereviewed(false); setLoadingDetail(true); setDetailError("");
+      return readApprovalCredit(focusCreditId, controller.signal);
+    }).then((credit) => {
+      if (!credit) return;
+      if (controller.signal.aborted || detailController.current !== controller || activeCreditId.current !== focusCreditId) return;
+      if (credit.id !== focusCreditId) throw new Error("La respuesta no corresponde al expediente seleccionado.");
       const targetView = credit.review.status === "APPROVED" ? "approved" : "pending";
+      activeQueueScope.current = queueScope(targetView, credit.folio, latestQueueFilters.current, analystDesk);
+      searchController.current?.abort();
       setView(targetView);
       setQuery(credit.folio);
       setSelectedId(credit.id);
@@ -149,12 +178,12 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       });
       setDetail(credit);
     }).catch((error) => {
-      if (!controller.signal.aborted) setDetailError(error instanceof Error ? error.message : "No fue posible abrir la revisión del crédito.");
+      if (!controller.signal.aborted && detailController.current === controller && activeCreditId.current === focusCreditId) setDetailError(error instanceof Error ? error.message : "No fue posible abrir la revisión del crédito.");
     }).finally(() => {
-      if (!controller.signal.aborted) setLoadingDetail(false);
+      if (!controller.signal.aborted && detailController.current === controller && activeCreditId.current === focusCreditId) setLoadingDetail(false);
     });
     return () => controller.abort();
-  }, [focusCreditId, shared]);
+  }, [focusCreditId, shared, analystDesk]);
 
   useEffect(() => {
     if (!focusCreditId || detail?.id !== focusCreditId || focusedDetail.current === focusCreditId) return;
@@ -173,6 +202,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   }, [modern, busy]);
 
   async function loadDetail(id: number) {
+    if (activeCreditId.current !== id || activeQueueScope.current !== scope) return;
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
@@ -180,15 +210,21 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
     setDetailError("");
     try {
       const nextDetail = await readApprovalCredit(id, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || detailController.current !== controller || activeCreditId.current !== id || activeQueueScope.current !== scope) return;
+      if (nextDetail.id !== id) throw new Error("La respuesta no corresponde al expediente seleccionado.");
       const pinnedWelcome = isPinnedWelcomeCredit(nextDetail.id);
       const matchesView = nextDetail.review.status === (view === "approved" ? "APPROVED" : "PENDING");
       if (!matchesView && !pinnedWelcome) {
+        activeCreditId.current = null;
         setItems((current) => current.filter((item) => item.id !== id)); setSelectedId(null); setSelectedItem(null); setDetail(null);
         setNotice({ text: view === "pending" ? `Crédito ${creditDisplayNumber(nextDetail)} aprobado. Puedes consultarlo en Aprobadas.` : `El crédito ${creditDisplayNumber(nextDetail)} ya no tiene una aprobación vigente. Consulta Pendientes por aprobar.`, warning: view === "approved" });
         return nextDetail;
       }
-      if (pinnedWelcome && !matchesView) setView(nextDetail.review.status === "APPROVED" ? "approved" : "pending");
+      if (pinnedWelcome && !matchesView) {
+        const nextView = nextDetail.review.status === "APPROVED" ? "approved" : "pending";
+        activeQueueScope.current = queueScope(nextView, query, queueFilters, analystDesk);
+        setView(nextView);
+      }
       if (modern && detail?.id === nextDetail.id && (nextDetail.review.revision !== detail.review.revision || nextDetail.review.reviewHash !== detail.review.reviewHash)) {
         setReviewChanged(true); setRereviewed(false);
         setNotice({ text: "El expediente cambió. Revisa los documentos actualizados antes de confirmar el OK.", warning: true });
@@ -197,18 +233,23 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       setItems((current) => current.map((item) => item.id === id ? { ...item, status: nextDetail.review.status, required: nextDetail.review.required } : item));
       return nextDetail;
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || detailController.current !== controller || activeCreditId.current !== id || activeQueueScope.current !== scope) return;
       setDetailError(error instanceof Error ? error.message : "No fue posible cargar el expediente.");
     } finally {
-      if (!controller.signal.aborted) setLoadingDetail(false);
+      if (!controller.signal.aborted && detailController.current === controller && (activeCreditId.current === id || activeCreditId.current === null)) setLoadingDetail(false);
     }
   }
 
   async function reloadAfterCorrection() {
-    if (!detail) return;
+    if (!detail || detail.id !== selectedId || activeCreditId.current !== detail.id || activeQueueScope.current !== scope) return;
     setConfirmation(null);
     const next = await loadDetail(detail.id);
+    // A confirmed status change may legitimately remove this case from the
+    // active queue. Refresh its counters, while ignoring a callback from a case
+    // the analyst has since left or replaced.
+    if (!next || activeCreditId.current !== null && activeCreditId.current !== detail.id) return;
     await loadQueue(null, modern);
+    if (activeCreditId.current !== detail.id) return;
     if (next && next.review.status === (view === "approved" ? "APPROVED" : "PENDING")
       && (next.review.revision !== detail.review.revision || next.review.reviewHash !== detail.review.reviewHash)) {
       setReviewChanged(true);
@@ -218,9 +259,11 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   }
 
   function selectCredit(id: number) {
-    if (busy || submitting.current) return;
+    if (busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
     const selected = items.find(item => item.id === id) || null;
     if (modern && !selected) return;
+    backgroundController.current?.abort();
+    activeCreditId.current = id;
     setSelectedItem(selected);
     setSelectedId(id);
     setDetail(null);
@@ -232,8 +275,10 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   }
 
   function changeView(next: ApprovalView) {
-    if (next === view || busy || submitting.current) return;
+    if (next === view || busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
     searchController.current?.abort(); detailController.current?.abort();
+    backgroundController.current?.abort(); activeCreditId.current = null;
+    activeQueueScope.current = queueScope(next, query, queueFilters, analystDesk);
     setSelectedId(null); setSelectedItem(null); setDetail(null); setItems([]); setNextCursor(null);
     loadedPages.current = 1;
     setHasExtraPages(false); setQueueLoaded(false); setLoadingDetail(false);
@@ -242,6 +287,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   }
 
   const loadQueue = useCallback(async (cursor: string | null = null, preservePages = false) => {
+    if (activeQueueScope.current !== scope) return;
     searchController.current?.abort();
     const controller = new AbortController(); searchController.current = controller;
     setSearching(true); setSearchError("");
@@ -254,7 +300,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
         page = await readApprovalQueue(page.nextCursor, controller.signal, view, options);
         rows = mergeApprovalQueuePage(rows, page.items, true, view); pages += 1;
       }
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || searchController.current !== controller || activeQueueScope.current !== scope) return;
       loadedPages.current = cursor ? loadedPages.current + 1 : pages;
       setItems((current) => mergeApprovalQueuePage(current, rows, Boolean(cursor), view));
       if (modern) {
@@ -263,9 +309,9 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       }
       setNextCursor(page.nextCursor); setHasExtraPages(loadedPages.current > 1); setQueueLoaded(true);
     } catch (error) {
-      if (!controller.signal.aborted) setSearchError(error instanceof Error ? error.message : "No fue posible cargar el muro.");
-    } finally { if (!controller.signal.aborted) setSearching(false); }
-  }, [view, query, modern, analystDesk, queueFilters]);
+      if (!controller.signal.aborted && searchController.current === controller && activeQueueScope.current === scope) setSearchError(error instanceof Error ? error.message : "No fue posible cargar el muro.");
+    } finally { if (!controller.signal.aborted && searchController.current === controller && activeQueueScope.current === scope) setSearching(false); }
+  }, [view, query, modern, analystDesk, queueFilters, scope]);
 
   useEffect(() => {
     let cancelled = false;
@@ -278,14 +324,17 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   useEffect(() => {
     if (busy || searching || loadingDetail || !queueLoaded || hasExtraPages) return;
     const controller = new AbortController();
+    backgroundController.current = controller;
     let fetching = false;
     const refresh = async () => {
-      if (fetching || document.visibilityState === "hidden") return;
+      if (fetching || controller.signal.aborted || busyNow.current || submitting.current || activeQueueScope.current !== scope || activeCreditId.current !== selectedId || document.visibilityState === "hidden") return;
       fetching = true;
       try {
         const page = await readApprovalQueue(null, controller.signal, view, modern ? { query, counts: true, ...(analystDesk ? queueFilters : {}) } : undefined);
+        if (controller.signal.aborted || busyNow.current || submitting.current || activeQueueScope.current !== scope || activeCreditId.current !== selectedId) return;
         const updated = selectedId ? await readApprovalCredit(selectedId, controller.signal) : null;
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || busyNow.current || submitting.current || activeQueueScope.current !== scope || activeCreditId.current !== selectedId) return;
+        if (updated && updated.id !== selectedId) throw new Error("La respuesta no corresponde al expediente seleccionado.");
         setItems(page.items); setNextCursor(page.nextCursor); setSearchError("");
         if (modern) {
           setCounts(page.counts || null);
@@ -295,13 +344,18 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
           const pinnedWelcome = isPinnedWelcomeCredit(updated.id);
           const matchesView = updated.review.status === (view === "approved" ? "APPROVED" : "PENDING");
           if (!matchesView && !pinnedWelcome) {
+            activeCreditId.current = null;
             setSelectedId(null); setSelectedItem(null); setDetail(null);
             setItems((current) => current.filter((item) => item.id !== updated.id));
             setNotice({ text: view === "pending" ? `Crédito ${creditDisplayNumber(updated)} aprobado. Puedes consultarlo en Aprobadas.` : `El crédito ${creditDisplayNumber(updated)} ya no tiene una aprobación vigente. Consulta Pendientes por aprobar.`, warning: view === "approved" });
           } else {
             // A welcome case remains open even when its credit is outside the approval queue.
             // Refreshing the review status must not discard the linked chat or its draft.
-            if (pinnedWelcome && !matchesView) setView(updated.review.status === "APPROVED" ? "approved" : "pending");
+            if (pinnedWelcome && !matchesView) {
+              const nextView = updated.review.status === "APPROVED" ? "approved" : "pending";
+              activeQueueScope.current = queueScope(nextView, query, queueFilters, analystDesk);
+              setView(nextView);
+            }
             setDetail(updated);
             if (detail && (updated.review.revision !== detail.review.revision || updated.review.reviewHash !== detail.review.reviewHash)) {
               setReviewChanged(true); setRereviewed(false);
@@ -310,20 +364,22 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
           }
         }
       } catch (error) {
-        if (!controller.signal.aborted) setSearchError(error instanceof Error ? error.message : "No se pudo actualizar el muro.");
+        if (!controller.signal.aborted && activeQueueScope.current === scope && activeCreditId.current === selectedId) setSearchError(error instanceof Error ? error.message : "No se pudo actualizar el muro.");
       } finally { fetching = false; }
     };
     const interval = window.setInterval(() => { void refresh(); }, 30_000);
     const focused = () => { void refresh(); };
     window.addEventListener("focus", focused);
     return () => { controller.abort(); window.clearInterval(interval); window.removeEventListener("focus", focused); };
-  }, [busy, searching, loadingDetail, queueLoaded, hasExtraPages, selectedId, detail, view, query, modern, analystDesk, queueFilters, isPinnedWelcomeCredit]);
+  }, [busy, searching, loadingDetail, queueLoaded, hasExtraPages, selectedId, detail, view, query, modern, analystDesk, queueFilters, isPinnedWelcomeCredit, scope]);
 
   function searchShared(value: string) {
-    if (busy || submitting.current) return;
+    if (busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
     const next = value.trim();
     if (next === query) { void loadQueue(null, true); return; }
     searchController.current?.abort(); detailController.current?.abort();
+    backgroundController.current?.abort(); activeCreditId.current = null;
+    activeQueueScope.current = queueScope(view, next, queueFilters, analystDesk);
     loadedPages.current = 1;
     setSelectedId(null); setSelectedItem(null); setDetail(null); setItems([]); setCounts(null);
     setNextCursor(null); setHasExtraPages(false); setQueueLoaded(false); setLoadingDetail(false);
@@ -331,7 +387,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
     setReviewChanged(false); setRereviewed(false); setQuery(next);
   }
   function filterShared(nextFilters: Pick<ApprovalQueueOptions, "aliado" | "desde" | "hasta">) {
-    if (busy || submitting.current) return;
+    if (busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
     const next = {
       ...(nextFilters.aliado?.trim() ? { aliado: nextFilters.aliado.trim() } : {}),
       ...(nextFilters.desde?.trim() ? { desde: nextFilters.desde.trim() } : {}),
@@ -342,6 +398,8 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       return;
     }
     searchController.current?.abort(); detailController.current?.abort();
+    backgroundController.current?.abort(); activeCreditId.current = null;
+    activeQueueScope.current = queueScope(view, query, next, analystDesk);
     loadedPages.current = 1;
     setSelectedId(null); setSelectedItem(null); setDetail(null); setItems([]); setCounts(null);
     setNextCursor(null); setHasExtraPages(false); setQueueLoaded(false); setLoadingDetail(false);
@@ -349,22 +407,26 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
     setReviewChanged(false); setRereviewed(false); setQueueFilters(next);
   }
   function refreshShared() {
-    if (busy || submitting.current) return;
+    if (busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
+    backgroundController.current?.abort();
     void loadQueue(null, true);
     if (selectedId) void loadDetail(selectedId);
   }
   function backToList() {
-    if (busy || submitting.current) return;
+    if (busy || busyNow.current || submitting.current || activeQueueScope.current !== scope) return;
+    backgroundController.current?.abort(); activeCreditId.current = null;
     detailController.current?.abort();
     setSelectedId(null); setSelectedItem(null); setDetail(null); setLoadingDetail(false); setDetailError("");
     setReviewChanged(false); setRereviewed(false);
   }
   const recordingRequired = detail?.callRecording?.required !== false;
   const recordingId = detail?.callRecording?.recording?.id ?? null;
-  const canConfirm = Boolean(view === "pending" && (!recordingRequired || recordingId) && detail?.review.required && detail.review.status === "PENDING" && detail.canApprove && !loadingDetail && !detailError && !searchError && !searching && !busy && (!reviewChanged || rereviewed));
+  const canConfirm = Boolean(detail?.id === selectedId && view === "pending" && (!recordingRequired || recordingId) && detail?.review.required && detail.review.status === "PENDING" && detail.canApprove && !loadingDetail && !detailError && !searchError && !searching && !busy && (!reviewChanged || rereviewed));
 
   function requestApproval() {
-    if (!detail || !canConfirm || submitting.current || recordingRequired && !recordingId) return;
+    if (!detail || detail.id !== selectedId || activeCreditId.current !== detail.id || activeQueueScope.current !== scope || !canConfirm || busyNow.current || submitting.current || recordingRequired && !recordingId) return;
+    busyNow.current = true;
+    backgroundController.current?.abort();
     setNotice(null);
     setConfirmation({ id: detail.id, folio: detail.folio, numeroCreditoVisible: detail.numeroCreditoVisible, clienteNombre: detail.clienteNombre, clienteDocumento: detail.clienteDocumento, revision: detail.review.revision, reviewHash: detail.review.reviewHash, recordingId, recordingRequired });
   }
@@ -372,18 +434,20 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   async function confirmApproval() {
     const currentRecordingRequired = detail?.callRecording?.required !== false;
     const currentRecordingId = detail?.callRecording?.recording?.id ?? null;
-    if (!confirmation || submitting.current || !detail || detail.id !== confirmation.id || detail.review.revision !== confirmation.revision || detail.review.reviewHash !== confirmation.reviewHash || currentRecordingRequired !== confirmation.recordingRequired || currentRecordingId !== confirmation.recordingId || currentRecordingRequired && !currentRecordingId) return;
+    if (!confirmation || submitting.current || !detail || selectedId !== confirmation.id || activeCreditId.current !== confirmation.id || activeQueueScope.current !== scope || detail.id !== confirmation.id || detail.review.revision !== confirmation.revision || detail.review.reviewHash !== confirmation.reviewHash || currentRecordingRequired !== confirmation.recordingRequired || currentRecordingId !== confirmation.recordingId || currentRecordingRequired && !currentRecordingId) return;
     submitting.current = true;
     setSaving(true);
     try {
       await approveCreditReview(confirmation.id, confirmation.revision, confirmation.reviewHash, confirmation.recordingId);
+      if (activeCreditId.current !== confirmation.id) return;
       setConfirmation(null);
       setNotice({ text: `Crédito ${creditDisplayNumber(confirmation)} aprobado para liquidación al aliado. Puedes consultarlo en Aprobadas.`, warning: false });
       setItems((current) => current.filter((item) => item.id !== confirmation.id));
-      detailController.current?.abort(); setSelectedId(null); setSelectedItem(null); setDetail(null); setLoadingDetail(false);
+      detailController.current?.abort(); activeCreditId.current = null; setSelectedId(null); setSelectedItem(null); setDetail(null); setLoadingDetail(false);
       setReviewChanged(false); setRereviewed(false);
       await loadQueue();
     } catch (error) {
+      if (activeCreditId.current !== confirmation.id) return;
       setConfirmation(null);
       if (error instanceof ApprovalRequestError && error.status === 409) {
         setReviewChanged(true);
@@ -430,8 +494,8 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       </Card> : null,
       confirmationDialog: <ConfirmDialog open={Boolean(confirmation)} title="Aprobar para liquidación" description={confirmation ? confirmationDescription(confirmation, shared) : ""} confirmLabel="Confirmar OK para liquidación" busy={saving} onCancel={() => { if (!saving && !submitting.current) setConfirmation(null); }} onConfirm={() => void confirmApproval()} />,
     };
-    if (analystDesk) return <><AnalystApprovalWorkspace {...workspaceProps} />{welcomeChat}</>;
-    return <><SharedApprovalWorkspace {...workspaceProps} />{welcomeChat}</>;
+    if (analystDesk) return <><AnalystApprovalWorkspace {...workspaceProps} evidenceDesk={redesigned && !shared} />{welcomeChat}</>;
+    return <>{redesigned && !shared ? <ApprovalEvidenceWorkspace {...workspaceProps} /> : <SharedApprovalWorkspace {...workspaceProps} />}{welcomeChat}</>;
   }
 
   return (

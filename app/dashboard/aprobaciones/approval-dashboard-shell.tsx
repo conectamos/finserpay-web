@@ -20,6 +20,7 @@ export default async function ApprovalDashboardShell({
   activeHref,
   children,
   user,
+  evidenceWorkspace = false,
   analystWorkspace = activeHref.startsWith("/dashboard/aprobaciones/centro") || [
     "/dashboard/aprobaciones/solicitudes",
     "/dashboard/aprobaciones/cambio-imei",
@@ -32,11 +33,13 @@ export default async function ApprovalDashboardShell({
   children: ReactNode;
   user: ApprovalDashboardUser;
   analystWorkspace?: boolean;
+  evidenceWorkspace?: boolean;
 }) {
   const workspaceUser = await getNominalApprovalWorkspaceSessionUser();
   const nominalAnalyst = Boolean(workspaceUser)
     && (isApprovalAnalystRole(user.rolNombre) || analystWorkspace);
   const compact = activeHref === "/dashboard/aprobaciones/excepciones-mora";
+  if (activeHref === "/dashboard/aprobaciones" && evidenceWorkspace) return <div className={styles.exceptionShell}>{children}</div>;
   if (activeHref === "/dashboard/aprobaciones" && !nominalAnalyst) return <div className={styles.exceptionShell}><FinserNavigation admin adminCentral={isFinserPayCentralAlly(user.aliadoAccesoCodigo)} nombreUsuario={user.nombre} rolUsuario={user.rolNombre} variant="requests" />{children}</div>;
   if (nominalAnalyst) return <div className={styles.shell}>
     <AnalystNavigation userName={user.nombre} userRole={user.rolNombre} centralAdmin={isAdminRole(user.rolNombre)} compact={compact || activeHref === "/dashboard/aprobaciones"} />

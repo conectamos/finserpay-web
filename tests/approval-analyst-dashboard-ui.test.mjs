@@ -50,7 +50,8 @@ test("el Centro del analista ofrece enrolamiento operativo sin herramientas admi
 
 test("la mesa del analista conserva el expediente completo y sus accesos operativos", () => {
   const source = read("app/dashboard/aprobaciones/analyst-approval-workspace.tsx");
-  assert.match(source, /<SharedApprovalWorkspace/);
+  assert.match(source, /const Workspace = props\.evidenceDesk \? ApprovalEvidenceWorkspace : SharedApprovalWorkspace/);
+  assert.match(source, /return <Workspace/);
   const review = read("app/revision-creditos/shared-approval-workspace.tsx");
   for (const panel of ["callPanel", "noveltyPanel", "signaturePanel", "approvalPanel"]) assert.ok(review.includes(`{props.${panel}}`) || review.includes(`props.${panel}`));
   assert.ok(review.includes("Ver expediente completo"));
