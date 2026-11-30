@@ -420,6 +420,11 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
       const result = await requestJson<DetailResponse>(`${apiBase}/${id}`, { signal: controller.signal });
       if (controller.signal.aborted || selectedCreditId.current !== id) return;
       if (result.credit.id !== id) throw new Error("La respuesta no corresponde al crédito seleccionado. Actualiza la consulta.");
+      if (showFollowups && result.credit.estadoCartera !== "EN_MORA") {
+        closeDetail();
+        setRefreshVersion(value => value + 1);
+        return;
+      }
       setDetail(result);
       if (!keepForm) {
         const preferredResponsible = result.currentResponsible.id;
