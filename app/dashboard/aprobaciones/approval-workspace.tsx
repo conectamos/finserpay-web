@@ -5,7 +5,6 @@ import { Bell } from "lucide-react";
 import ApprovalConsole from "./approval-console";
 import ApprovalOperations from "./approval-operations";
 import SadminCreditTable from "./sadmin-credit-table";
-import SharedAccessControl from "./shared-access-control";
 
 function initials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -13,13 +12,12 @@ function initials(name: string) {
 }
 
 export default function ApprovalWorkspace({ shared = false, redesigned = false, allowOperations = false,
-  analystDesk = false, canManageSadmin = false, manageLegacySharedAccess = false, userName = "", initialFocusApprovalCreditId = null, welcomeChatWorkId = null }: {
+  analystDesk = false, canManageSadmin = false, userName = "", initialFocusApprovalCreditId = null, welcomeChatWorkId = null }: {
   shared?: boolean;
   redesigned?: boolean;
   allowOperations?: boolean;
   analystDesk?: boolean;
   canManageSadmin?: boolean;
-  manageLegacySharedAccess?: boolean;
   userName?: string;
   initialFocusApprovalCreditId?: number | null;
   welcomeChatWorkId?: string | null;
@@ -53,7 +51,7 @@ export default function ApprovalWorkspace({ shared = false, redesigned = false, 
     {view === "sadmin" && canManageSadmin
       ? <SadminCreditTable onBack={() => setView("approvals")} />
       : showingDetail ? null
-        : <>{manageLegacySharedAccess && !shared ? <SharedAccessControl retirementMode /> : null}
+        : <>
           <ApprovalConsole shared={shared} redesigned={redesigned} analystDesk={analystDesk} focusCreditId={focusApprovalCreditId}
             welcomeChatWorkId={shared ? null : welcomeChatWorkId} welcomeChatCreditId={initialFocusApprovalCreditId}
             onOpenSadmin={canManageSadmin ? () => setView("sadmin") : undefined} /></>}

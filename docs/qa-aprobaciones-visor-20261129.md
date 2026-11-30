@@ -36,3 +36,25 @@ y las reglas financieras no se modificaron.
 Capturas locales: `tmp/approval-redesign-captures/escritorio.jpg`, `celular.jpg`,
 `gestion.jpg` y `gestion-celular.jpg`. El entorno y los recibos de prueba viven
 en `tmp/` y no se publican.
+
+## Ajustes del 30 de noviembre de 2026
+
+- Se retira el bloque de administracion del acceso compartido anterior de la
+  bandeja nominal. Se conservan permisos, sesiones, cierre del acceso actual e
+  historial; no se revocaron enlaces ni se escribieron registros productivos.
+- El logo conserva la silueta original sobre fondo transparente, con FINSER
+  oscuro y PAY verde, sin sombra ni recuadro negro.
+- Firma es una sexta opcion visual tras Remision. La seleccion carga por GET
+  privado la ultima pagina del PDF firmado guardado; no crea otra evidencia
+  obligatoria ni permite reemplazar el contrato. La version del lienzo incluye
+  credito, revision, proceso y URL vigentes.
+- El expediente bajo Primer pago muestra cedula, celular, equipo e IMEI. Su
+  acceso abre la pestaña Expediente del panel existente y al cerrar conserva la
+  misma evidencia o firma seleccionada.
+- Verificado con PDF sinteticos de dos paginas en escritorio y celular:
+  ultima pagina correcta, zoom/Ajustar, reintento, cambio entre dos titulares y
+  ausencia de firma sin reutilizar el lienzo anterior. No se ejecutaron llamadas,
+  firmas, pagos o liquidaciones reales.
+- Suite completa: 741 casos, 730 aprobados, cero fallos y 11 omitidos por requerir
+  bases aisladas opcionales. TypeScript y ESLint sin errores.
+- Capturas locales: `tmp/approval-signature-captures/escritorio.jpg` y `celular.jpg`.

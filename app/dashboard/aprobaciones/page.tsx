@@ -49,7 +49,7 @@ export default async function AprobacionesPage({
       </Card>}
       <ApprovalWorkspace redesigned analystDesk={analystDesk} allowOperations={sharedContext === undefined}
         canManageSadmin={centralAdmin && sharedContext === undefined}
-        manageLegacySharedAccess={centralAdmin && sharedContext === undefined} userName={user.nombre}
+        userName={user.nombre}
         initialFocusApprovalCreditId={focusApprovalCreditId} welcomeChatWorkId={welcomeChatWorkId} />
     </ApprovalDashboardShell>
   );

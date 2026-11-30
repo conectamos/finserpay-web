@@ -138,13 +138,20 @@ los resultados nominales se muestran completos conforme a la referencia.
 ### Revision de Aprobaciones
 
 La mesa nominal de `/dashboard/aprobaciones` prioriza el visor de evidencias
-sobre porcelana calida, con bordes finos y seleccion verde. Usa el logo original
-PNG transparente, sin recuadro negro; una sombra discreta mantiene visibles sus
-letras blancas. La identidad permanece visible mientras se revisa el expediente.
+sobre porcelana calida, con bordes finos y seleccion verde. Usa la silueta del
+logo original PNG transparente, sin recuadro negro, con FINSER en grafito y PAY
+en verde para mantener el contraste sobre el fondo claro. La bandeja nominal
+no muestra el bloque de administracion del acceso compartido anterior; conserva
+el aviso y la salida cuando existe una sesion compartida activa o vencida.
+La identidad permanece visible mientras se revisa el expediente.
 La bandeja conserva la busqueda, filtros y orden del servidor; el selector de
 casos muestra la posicion dentro de esa lista. La gestion reutiliza
 `FinserSidePanel` y vuelve a la misma evidencia al cerrarse. En movil, las
 miniaturas se recorren horizontalmente y el resumen se apila debajo del visor.
+Firma ocupa la sexta posicion, tras Remision, y muestra la ultima pagina del
+contrato firmado guardado, solo al seleccionarla. No se trata como fotografia
+reemplazable ni agrega un requisito al OK. El resumen del cliente aparece bajo
+Primer pago y permite abrir la pestaña Expediente de la gestion existente.
 La confirmacion, permisos, revision vigente e integraciones existentes siguen
 controlando el OK para liquidacion. El acceso compartido conserva su alcance.
 

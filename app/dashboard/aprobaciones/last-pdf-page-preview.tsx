@@ -8,7 +8,7 @@ import { lastPageErrorMessage, renderLastPdfPage, loadLastPdfPage } from "./last
 
 type LastPage = Awaited<ReturnType<typeof loadLastPdfPage>>;
 
-export default function LastPdfPagePreview({ href, folio, compact = false }: { href: string; folio: string; compact?: boolean }) {
+export default function LastPdfPagePreview({ href, folio, compact = false, viewer = false }: { href: string; folio: string; compact?: boolean; viewer?: boolean }) {
   const [page, setPage] = useState<LastPage | null>(null);
   const [loading, setLoading] = useState(true);
   const [rendering, setRendering] = useState(false);
@@ -16,6 +16,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
   const [retry, setRetry] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [width, setWidth] = useState(0);
+  const [height, setHeight] = useState(0);
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const container = useRef<HTMLDivElement | null>(null);
   const renderQueue = useRef<Promise<void>>(Promise.resolve());
@@ -25,8 +26,10 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
     let loaded: LastPage | null = null;
     async function load() {
       setLoading(true);
+      setRendering(false);
       setPage(null);
       setError("");
+      setZoom(1);
       try {
         // Import after hydration: PDF.js needs browser APIs. Assets and worker
         // come from the same pinned package and are served by this application.
@@ -54,6 +57,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
       if (entry.contentRect.width > 0) setWidth(Math.floor(entry.contentRect.width));
+      if (entry.contentRect.height > 0) setHeight(Math.floor(entry.contentRect.height));
     });
     observer.observe(element);
     return () => observer.disconnect();
@@ -61,7 +65,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
 
   useEffect(() => {
     const target = canvas.current;
-    if (!page || !target || !width) return;
+    if (!page || !target || !width || viewer && !height) return;
     let active = true;
     let task: RenderTask | null = null;
     // Await cancelled renders before reusing the canvas for a new zoom/width.
@@ -70,7 +74,11 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
       setRendering(true);
       setError("");
       try {
-        const rendered = renderLastPdfPage(page.page, target, width, zoom, window.devicePixelRatio || 1);
+        const original = page.page.getViewport({ scale: 1 });
+        // The evidence desk has a fixed viewing area. Fit the whole final page
+        // in both dimensions at 100%; extra zoom scrolls within that same area.
+        const fittedWidth = viewer ? Math.min(width, height * original.width / original.height) : width;
+        const rendered = renderLastPdfPage(page.page, target, fittedWidth, zoom, window.devicePixelRatio || 1);
         task = rendered.task;
         target.style.width = `${rendered.size.cssWidth}px`;
         target.style.height = `${rendered.size.cssHeight}px`;
@@ -82,10 +90,10 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
       }
     });
     return () => { active = false; task?.cancel(); };
-  }, [page, width, zoom]);
+  }, [page, width, height, zoom, viewer]);
 
   return (
-    <div className="relative min-w-0 space-y-3">
+    <div className={viewer ? "relative flex h-full min-h-0 min-w-0 flex-col gap-3" : "relative min-w-0 space-y-3"}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-[var(--fp-muted)]">{page ? `Última página · ${page.pageNumber} de ${page.pageNumber}` : "Última página del documento firmado"}</p>
         <div className="flex flex-wrap items-center gap-2" aria-label="Ampliación del documento">
@@ -97,8 +105,8 @@ export default function LastPdfPagePreview({ href, folio, compact = false }: { h
       </div>
       {loading ? <LoadingState label="Cargando la última página del documento firmado..." /> : null}
       {error ? <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--fp-radius-md)] border border-[var(--fp-border)] bg-[var(--fp-bg)] p-4"><p className="text-sm text-[var(--fp-danger)]" role="alert">{error}</p><Button variant="secondary" onClick={() => setRetry((value) => value + 1)}><RefreshCw className="h-4 w-4" aria-hidden="true" />Reintentar</Button></div> : null}
-      {rendering && !loading ? <p className="text-sm text-[var(--fp-muted)]" role="status">Preparando la vista...</p> : null}
-      <div ref={container} className="min-w-0 max-w-full overflow-auto rounded-[var(--fp-radius-md)] border border-[var(--fp-border)] bg-[var(--fp-bg)] p-2" style={{ maxHeight: compact ? "min(60vh, 32rem)" : "75vh" }} aria-busy={loading || rendering}>
+      {rendering && !loading ? <p className={viewer ? "sr-only" : "text-sm text-[var(--fp-muted)]"} role="status">Preparando la vista...</p> : null}
+      <div ref={container} className={`min-w-0 max-w-full overflow-auto rounded-[var(--fp-radius-md)] border border-[var(--fp-border)] bg-[var(--fp-bg)] p-2 ${viewer ? "min-h-0 flex-1" : ""}`} style={viewer ? undefined : { maxHeight: compact ? "min(60vh, 32rem)" : "75vh" }} aria-busy={loading || rendering}>
         <canvas ref={canvas} className={`mx-auto block ${!page || loading || error ? "hidden" : ""}`} role="img" aria-label={`Última página del documento firmado del crédito ${folio}`}>
           Última página del documento firmado del crédito {folio}.
         </canvas>
