@@ -1,13 +1,13 @@
 "use client";
 
-import Link from "next/link";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, CalendarDays, Clock3, Download, Mail, MessageCircle, RefreshCw, X } from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
+import { ChevronDown, Clock3, Download, Mail, MessageCircle, RefreshCw, X } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import {
   Badge, Button, Card, DataTable, EmptyState, Input, LoadingState,
-  PageHeader, ProgressBar, Select,
+  PageHeader, ProgressBar, Select, Tabs,
 } from "@/app/_components/finser-ui";
+import { colombiaDateKey } from "@/lib/colombia-date";
 import type { CutFilters, CutReport, CutRow, CutStatus } from "@/lib/cut-collection-types";
 import CutAutomaticAnalysisPanel from "./cut-automatic-analysis";
 import CutInstallmentDetail from "./cut-installment-detail";
@@ -16,10 +16,17 @@ import riskStyles from "./cut-early-risk.module.css";
 import styles from "./recaudo-por-corte.module.css";
 
 const API = "/api/reportes/recaudo-por-corte";
+const COLLECTION_TARGET = 90;
+const REPORT_TABS = [
+  { id: "summary", label: "Resumen" },
+  { id: "risk", label: "Riesgo temprano" },
+  { id: "detail", label: "Detalle de cuotas" },
+] as const;
+type ReportTab = typeof REPORT_TABS[number]["id"];
 const MONTHS = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
 const STATUS_LABELS = { todos: "Todos", pendiente: "Pendiente", parcial: "Parcial", pagado: "Pagado" };
 const moneyFormatter = new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", minimumFractionDigits: 0, maximumFractionDigits: 2 });
-const numberFormatter = new Intl.NumberFormat("es-CO", { maximumFractionDigits: 1 });
+const numberFormatter = new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 });
 const dateFormatter = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric", timeZone: "America/Bogota" });
 const dateTimeFormatter = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "America/Bogota" });
 
@@ -221,59 +228,61 @@ function PaymentDetail({ row, onClose }: { row: CutRow | null; onClose: () => vo
   </dialog>;
 }
 
-function CutBalance({ report }: { report: CutReport }) {
-  const { summary, filters, options } = report;
-  const [year, month, day] = report.cutDate.split("-");
-  const ally = options.aliados.find(item => item.id === filters.aliadoId)?.nombre ?? "Todos los aliados autorizados";
+function ConsultedCut({ report }: { report: CutReport }) {
+  const { cutDate, asOf, filters, options } = report;
+  const [year, month, day] = cutDate.split("-");
+  const today = colombiaDateKey(asOf);
+  const status = cutDate > today ? "Corte por vencer" : cutDate === today ? "Día del corte" : "Corte transcurrido";
+  const ally = options.aliados.find(item => item.id === filters.aliadoId)?.nombre;
   const site = options.sedes.find(item => item.id === filters.sedeId)?.nombre;
-  const scale = Math.max(summary.expected, summary.received);
-  const comparison = [
-    { label: "Recaudo esperado", amount: summary.expected, style: styles.expectedTrack },
-    { label: "Recaudo recibido", amount: summary.received, style: styles.receivedTrack },
-  ];
+  return <header className={styles.cutContext}>
+    <div>
+      <h2><time dateTime={cutDate}>{day} de {MONTHS[Number(month) - 1].toLowerCase()} de {year}</time></h2>
+      <Badge tone={cutDate > today ? "positive" : "neutral"}>{status}</Badge>
+    </div>
+    {(ally || site || filters.status !== "todos") && <div className={styles.scope} aria-label="Filtros aplicados">
+      {ally && <Badge>{ally}</Badge>}{site && <Badge>{site}</Badge>}
+      {filters.status !== "todos" && <Badge>{STATUS_LABELS[filters.status]}</Badge>}
+    </div>}
+  </header>;
+}
 
-  return <section aria-label="Indicadores del corte con los filtros aplicados">
-    <Card className={styles.balance}>
-      <header className={styles.balanceHeader}>
-        <div>
-          <p className={styles.kicker}><CalendarDays size={16} aria-hidden="true" /> Corte consultado</p>
-          <h2><time dateTime={report.cutDate}>{day} de {MONTHS[Number(month) - 1].toLowerCase()} de {year}</time></h2>
-        </div>
-        <div className={styles.scope} aria-label="Filtros aplicados">
-          <Badge tone="positive">{ally}</Badge>
-          {site && <Badge>{site}</Badge>}
-          {filters.status !== "todos" && <Badge>{STATUS_LABELS[filters.status]}</Badge>}
-        </div>
-      </header>
-      <div className={styles.balanceBody}>
-        <div className={styles.comparison}>
-          <div className={styles.balanceTitle}><h3>Recibido frente a esperado</h3><span>COP</span></div>
-          <div className={styles.amounts}>
-            {comparison.map(item => <div key={item.label}>
-              <div className={styles.amountLine}><span>{item.label}</span><strong>{money(item.amount)}</strong></div>
-              <div aria-hidden="true"><ProgressBar className={item.style} value={scale > 0 ? 100 * item.amount / scale : 0} /></div>
-            </div>)}
-          </div>
-          <p className={styles.note}>Pagos aplicados a las cuotas del corte, incluidos los anticipos.</p>
-        </div>
-        <aside className={styles.balanceStats} aria-label="Resultado del recaudo">
+function CutBalance({ report }: { report: CutReport }) {
+  const { summary } = report;
+  const gap = summary.expected > 0 ? Math.max(0, summary.expected * COLLECTION_TARGET / 100 - summary.received) : null;
+
+  return <Card className={styles.balance} role="region" aria-label="Indicadores del corte con los filtros aplicados">
+    <div className={styles.balanceBody}>
+      <div className={styles.comparison}>
+        <div className={styles.completionRow}>
           <div className={styles.completion}><span>Cumplimiento</span><strong>{percentage(summary.completion)}</strong></div>
-          {summary.completion === null && <p className={styles.note}>Sin valor esperado para este corte.</p>}
-          <dl className={styles.outstanding}><dt>Pendiente por recaudar</dt><dd>{money(summary.pending)}</dd></dl>
-          <div className={styles.counts}>
-            <div><strong>{summary.creditsCount.toLocaleString("es-CO")}</strong><span>Créditos del corte</span></div>
-            <div><strong>{summary.pendingClients.toLocaleString("es-CO")}</strong><span>Clientes pendientes</span></div>
-          </div>
-        </aside>
+          {summary.completion !== null && <div className={styles.track} style={{ "--cut-target": COLLECTION_TARGET + "%" } as CSSProperties}>
+            <ProgressBar className={styles.receivedTrack} value={summary.completion} label={"Cumplimiento del corte " + percentage(summary.completion)} />
+            <span className={styles.target}>Meta {COLLECTION_TARGET} %</span>
+          </div>}
+        </div>
+        <dl className={styles.amounts}>
+          <div><dt>Recaudo esperado</dt><dd>{money(summary.expected)}</dd></div>
+          <div><dt>Recaudo recibido</dt><dd>{money(summary.received)}</dd></div>
+          <div><dt>Pendiente por recaudar</dt><dd>{money(summary.pending)}</dd></div>
+        </dl>
       </div>
-    </Card>
-  </section>;
+      <aside className={styles.balanceStats} aria-label="Resultado del recaudo">
+        <dl className={styles.gap}><dt>Brecha al {COLLECTION_TARGET} %</dt><dd>{gap === null ? "No aplica" : money(gap)}</dd></dl>
+        <dl className={styles.counts}>
+          <div><dt>Créditos del corte</dt><dd>{summary.creditsCount.toLocaleString("es-CO")}</dd></div>
+          <div><dt>Clientes pendientes</dt><dd>{summary.pendingClients.toLocaleString("es-CO")}</dd></div>
+        </dl>
+      </aside>
+    </div>
+  </Card>;
 }
 
 export default function RecaudoPorCorteClient({ initialFilters }: { initialFilters: CutFilters }) {
   const [draft, setDraft] = useState(initialFilters);
   const [selection, setSelection] = useState(initialFilters);
   const [reload, setReload] = useState(0);
+  const [activeTab, setActiveTab] = useState<ReportTab>("summary");
   const [result, setResult] = useState<{ key: string; report: CutReport | null; error: string | null }>({ key: "", report: null, error: null });
   const [exporting, setExporting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -330,19 +339,35 @@ export default function RecaudoPorCorteClient({ initialFilters }: { initialFilte
     } finally { setExporting(false); }
   }
 
+  function moveTabFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const nextIndex = {
+      ArrowLeft: (index + REPORT_TABS.length - 1) % REPORT_TABS.length,
+      ArrowRight: (index + 1) % REPORT_TABS.length,
+      Home: 0,
+      End: REPORT_TABS.length - 1,
+    }[event.key];
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    setActiveTab(REPORT_TABS[nextIndex].id);
+    event.currentTarget.parentElement?.querySelectorAll("button")[nextIndex]?.focus();
+  }
+
   const summary = visibleReport?.summary;
   const riskCuts = selectedRiskCuts ?? (visibleReport ? [visibleReport.cutDate] : []);
 
   return <div className={styles.content}>
-    <nav className={styles.breadcrumb} aria-label="Ruta actual"><Link href="/dashboard"><ArrowLeft aria-hidden="true" />Inicio</Link><span aria-hidden="true">/</span><span>Cartera</span><span aria-hidden="true">/</span><strong aria-current="page">Recaudo por corte</strong></nav>
     <PageHeader
       className={styles.heading}
-      eyebrow="CARTERA"
-      title="Recaudo por corte"
-      description="Compara las cuotas que vencían en una fecha con los pagos aplicados a ellas."
-      actions={visibleReport && <div className={styles.updated}>
-        <div><span>Actualizado · Colombia</span><time dateTime={visibleReport.asOf}>{dateTime(visibleReport.asOf)}</time></div>
-        <Button variant="secondary" aria-label="Actualizar recaudo" onClick={() => setReload(value => value + 1)}>
+      title={<span className={styles.headingTitle}>
+        <span className={styles.reportBrand}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/branding/finserpay-wordmark-transparent.png" width={156} height={39} alt="" />
+        </span>
+        <span>Recaudo por corte</span>
+      </span>}
+      actions={<div className={styles.updated}>
+        {visibleReport && <div><span>Actualizado · Colombia</span><time dateTime={visibleReport.asOf}>{dateTime(visibleReport.asOf)}</time></div>}
+        <Button variant="secondary" aria-label="Actualizar recaudo" disabled={loading} onClick={() => setReload(value => value + 1)}>
           <RefreshCw aria-hidden="true" />Actualizar
         </Button>
       </div>}
@@ -371,34 +396,53 @@ export default function RecaudoPorCorteClient({ initialFilters }: { initialFilte
     {loading && <LoadingState label="Consultando cronogramas y pagos…" />}
 
     {visibleReport && summary && <>
-      <CutBalance report={visibleReport} />
+      <div className={styles.cutNavigation}>
+        <ConsultedCut report={visibleReport} />
+        <Tabs className={styles.tabs} aria-label="Vistas de recaudo por corte">
+          {REPORT_TABS.map(({ id, label }, index) => <button key={id} type="button" role="tab" id={"cut-tab-" + id}
+            aria-controls={"cut-panel-" + id} aria-selected={activeTab === id} tabIndex={activeTab === id ? 0 : -1}
+            onClick={() => setActiveTab(id)} onKeyDown={event => moveTabFocus(event, index)}>{label}</button>)}
+        </Tabs>
+      </div>
 
-      <CutAutomaticAnalysisPanel key={fetchKey} filtersQuery={query} />
+      <section id="cut-panel-summary" className={styles.tabPanel} role="tabpanel" aria-labelledby="cut-tab-summary" hidden={activeTab !== "summary"}>
+        <CutBalance report={visibleReport} />
+        {!visibleReport.rows.length && <p className={styles.emptySummary} role="status">Sin cuotas para este corte con los filtros aplicados.</p>}
+        <CutAutomaticAnalysisPanel key={fetchKey} filtersQuery={query} />
 
-      {visibleReport.earlyRisk && <CutRiskComparison
-        report={visibleReport}
-        filtersQuery={query}
-        riskCuts={riskCuts}
-        explicitSelection={selectedRiskCuts !== null}
-        manualOrder={manualRiskOrder}
-        onChange={setSelectedRiskCuts}
-        onReorder={cuts => { setSelectedRiskCuts(cuts); setManualRiskOrder(true); }}
-        onReset={() => { setSelectedRiskCuts(null); setManualRiskOrder(false); }}
-        renderActions={disabled => <CutReportActions key={`${fetchKey}:${riskCuts.join(",")}`} report={visibleReport} riskCuts={riskCuts} disabled={disabled} hasUnappliedFilters={draftChanged} />}
-      />}
+        <details className={styles.disclosure}>
+          <summary><ChevronDown size={17} aria-hidden="true" />Distribución de pagos</summary>
+          <div className={styles.breakdownBody}>
+            <div><Badge tone="positive">Incluido en recibido</Badge><h3>Anticipos del corte</h3><strong>{money(summary.priorPayments)}</strong><p>Abonos a estas cuotas antes del día del corte.</p></div>
+            <div><Badge>Fuera del corte</Badge><h3>Recuperación de cuotas anteriores</h3><strong>{money(summary.previousRecovery)}</strong><p>Pagos desde el corte a cuotas que ya habían vencido.</p></div>
+            <div><Badge>Fuera del corte</Badge><h3>Anticipos de cuotas futuras</h3><strong>{money(summary.futureAdvances)}</strong><p>Pagos desde el corte a cuotas con vencimiento posterior.</p></div>
+          </div>
+          {(summary.unclassifiedReceived || 0) > 0 && <p className={styles.unclassified}>{money(summary.unclassifiedReceived || 0)} del recibido está conciliado por cuota, pero no permite separar su fecha individual; no se clasifica como anticipo.</p>}
+        </details>
 
-      <section className={styles.breakdown} aria-labelledby="cut-breakdown-title">
-        <h2 id="cut-breakdown-title">Distribución de pagos</h2>
-        <Card className={styles.breakdownBody}>
-          <div><Badge tone="positive">Incluido en recibido</Badge><h3>Anticipos del corte</h3><strong>{money(summary.priorPayments)}</strong><p>Abonos a estas cuotas antes del día del corte.</p></div>
-          <div><Badge>Fuera del corte</Badge><h3>Recuperación de cuotas anteriores</h3><strong>{money(summary.previousRecovery)}</strong><p>Pagos desde el corte a cuotas que ya habían vencido.</p></div>
-          <div><Badge>Fuera del corte</Badge><h3>Anticipos de cuotas futuras</h3><strong>{money(summary.futureAdvances)}</strong><p>Pagos desde el corte a cuotas con vencimiento posterior.</p></div>
-        </Card>
+        {visibleReport.warnings.length > 0 && <details className={styles.disclosure}>
+          <summary><ChevronDown size={17} aria-hidden="true" />Observaciones del corte ({visibleReport.warnings.length})</summary>
+          <ul className={styles.observations}>{visibleReport.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+        </details>}
       </section>
 
-      {(summary.unclassifiedReceived || 0) > 0 && <p className={styles.notice}>{money(summary.unclassifiedReceived || 0)} del recibido está conciliado por cuota, pero no permite separar su fecha individual; no se clasifica como anticipo.</p>}
-      {visibleReport.warnings.length > 0 && <details className={styles.notice}><summary>Observaciones del corte ({visibleReport.warnings.length})</summary>{visibleReport.warnings.map(warning => <p key={warning}>{warning}</p>)}</details>}
-      <CutInstallmentDetail key={query} report={visibleReport} onExport={exportExcel} exporting={exporting} onViewPayments={setSelectedRow} />
+      <section id="cut-panel-risk" className={styles.tabPanel} role="tabpanel" aria-labelledby="cut-tab-risk" hidden={activeTab !== "risk"}>
+        {visibleReport.earlyRisk ? <CutRiskComparison
+          report={visibleReport}
+          filtersQuery={query}
+          riskCuts={riskCuts}
+          explicitSelection={selectedRiskCuts !== null}
+          manualOrder={manualRiskOrder}
+          onChange={setSelectedRiskCuts}
+          onReorder={cuts => { setSelectedRiskCuts(cuts); setManualRiskOrder(true); }}
+          onReset={() => { setSelectedRiskCuts(null); setManualRiskOrder(false); }}
+          renderActions={disabled => <CutReportActions key={fetchKey + ":" + riskCuts.join(",")} report={visibleReport} riskCuts={riskCuts} disabled={disabled} hasUnappliedFilters={draftChanged} />}
+        /> : <EmptyState title="Riesgo temprano no disponible" description="El corte consultado todavía no tiene datos para esta vista." />}
+      </section>
+
+      <section id="cut-panel-detail" className={styles.tabPanel} role="tabpanel" aria-labelledby="cut-tab-detail" hidden={activeTab !== "detail"}>
+        <CutInstallmentDetail key={query} report={visibleReport} onExport={exportExcel} exporting={exporting} onViewPayments={setSelectedRow} />
+      </section>
     </>}
     <PaymentDetail row={selectedRow} onClose={() => setSelectedRow(null)} />
   </div>;

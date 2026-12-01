@@ -207,7 +207,7 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
     {loading && <LoadingState label="Comparando riesgo de los cortes seleccionados…" />}
     {error && <div className={`${styles.feedback} ${styles.feedbackError}`} role="alert"><p>{error}</p><Button variant="secondary" onClick={() => setRetry(value => value + 1)}>Reintentar comparación</Button></div>}
     {!loading && !error && !hasMetrics && <EmptyState title="Sin indicadores disponibles" description="No hay datos de riesgo temprano para los cortes seleccionados." />}
-    {hasMetrics && <DataTable><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de riesgo por corte; desplaza la tabla para ver todos los indicadores">
+    {hasMetrics && <DataTable className={styles.matrixFrame}><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de riesgo por corte; desplaza la tabla para ver todos los indicadores">
       <table>
         <caption>Porcentaje de riesgo por corte.</caption>
         <thead><tr><th scope="col">Corte</th>{CUT_RISK_INDICATORS.map(indicator => <th key={indicator.key} scope="col">{indicator.label}</th>)}</tr></thead>

@@ -5,7 +5,9 @@ import { createJiti } from "jiti";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
+import { secondCreditAuthorizationSchemaStatements } from "../scripts/second-credit-authorization-schema.mjs";
 import { clientCorrectionCase, clone, core, load, seals, statuses } from "./firmaseguro-client-correction-fixture.mjs";
+import { loadStore } from "./second-credit-authorization-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
@@ -32,7 +34,11 @@ async function fixture(t) {
       "decisionPayload" JSONB,"webhookPayload" JSONB,"submittedAt" TIMESTAMPTZ,"decidedAt" TIMESTAMPTZ,
       "decision" TEXT,"code" TEXT,"reason" TEXT,"reasonCode" TEXT);
     CREATE TABLE "Sede"("id" INTEGER,"aliadoId" INTEGER);
-    CREATE TABLE "CreditDeviceReplacement"("id" TEXT,"newImei" TEXT,"status" TEXT);`);
+    CREATE TABLE "CreditDeviceReplacement"("id" TEXT,"newImei" TEXT,"status" TEXT);
+    CREATE TABLE "Usuario"("id" INTEGER PRIMARY KEY);
+    CREATE TABLE "Credito"("id" INTEGER PRIMARY KEY,"folio" TEXT,"clienteDocumento" TEXT,
+      "estado" TEXT,"montoCredito" FLOAT8,"cuotaInicial" FLOAT8);
+    CREATE TABLE "CreditoAbono"("creditoId" INTEGER,"valor" FLOAT8,"estado" TEXT);`);
   const state = clientCorrectionCase({ signed: true });
   const assessment = randomUUID();
   for (const payload of [state.original, state.updatedPayload, state.process.draftPayload]) {
@@ -54,11 +60,14 @@ async function fixture(t) {
     },
   });
   const prisma = { ...adapter(database), $transaction: work => database.transaction(db => work(adapter(db))) };
+  const secondCredit = loadStore(prisma, secondCreditAuthorizationSchemaStatements);
+  await secondCredit.ensureSecondCreditAuthorizationSchema();
   const firmaStorage = { ensureFirmaSeguroSchema: async () => {},
     lockSolicitudOperationMutation: async () => { calls.operationLocks++; }, SOLICITUD_OPERATION_LOCK_NAMESPACE: 9001 };
   const storage = load("lib/solicitudes-storage.ts", {
     "@/lib/prisma": { default: prisma },
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async () => {} },
+    "@/lib/second-credit-authorization": secondCredit,
     "@/lib/solicitud-blacklist-locks": blacklistLocks,
     "@/lib/datacredito/storage": { ensureDataCreditoSchema: async () => {} },
     "@/lib/firmaseguro-status": statuses, "@/lib/firmaseguro-storage": firmaStorage,

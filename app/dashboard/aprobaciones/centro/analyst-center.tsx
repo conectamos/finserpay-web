@@ -2,28 +2,45 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronRight, ClipboardList, Clock3, Database, Signature, History, LockKeyholeOpen, MessageCircle, Search, ShieldCheck, Smartphone, Wallet, X } from "lucide-react";
+import { ArrowRight, BriefcaseBusiness, ChevronRight, ClipboardList, Clock3, Database, Signature, History, LockKeyholeOpen, MessageCircle, Search, ShieldCheck, Smartphone, Wallet, X } from "lucide-react";
 import { Badge, Button, EmptyState, Input, LoadingState, StatusPill } from "@/app/_components/finser-ui";
 import type { AnalystCenterCase, AnalystCenterDetailResponse, AnalystCenterSearchResponse } from "@/lib/analyst-center-types";
 import { isExcludedCarteraCreditState } from "@/lib/cartera-export";
 import styles from "./analyst-center.module.css";
 import CreditWelcomeVoiceResult from "../credit-welcome-voice-result";
 
+const primaryModules = [
+  { href: "/dashboard/aprobaciones?vista=analista", title: "Aprobaciones", icon: ClipboardList },
+  { href: "/dashboard/atencion", title: "Atención", icon: MessageCircle },
+  { href: "/dashboard/aprobaciones/gestion-cartera", title: "Gestión de cartera", icon: BriefcaseBusiness },
+];
 const operationModules = [
-  { href: "/dashboard/aprobaciones?vista=analista", title: "Aprobaciones", description: "Solicitudes y bienvenida", icon: ClipboardList },
-  { href: "/dashboard/atencion", title: "Atención", description: "Conversaciones y clientes", icon: MessageCircle },
-  { href: "/dashboard/aprobaciones/cambio-imei", title: "Cambio de IMEI", description: "Actualiza el equipo asociado", icon: Smartphone },
-  { href: "/dashboard/aprobaciones/enrolamiento", title: "Enrolamiento iPhone", description: "Consulta y valida el enrolamiento", icon: ShieldCheck },
-  { href: "/dashboard/aprobaciones/firma-seguro", title: "Gestionar firma", description: "Envíos y datos de contacto", icon: Signature },
-  { href: "/dashboard/aprobaciones/sadmin", title: "Creación Sadmin", description: "Registro y número de crédito", icon: Database },
+  { href: "/dashboard/aprobaciones/cambio-imei", title: "Cambio de IMEI", icon: Smartphone },
+  { href: "/dashboard/aprobaciones/enrolamiento", title: "Enrolamiento iPhone", icon: ShieldCheck },
+  { href: "/dashboard/aprobaciones/firma-seguro", title: "Gestionar firma", icon: Signature },
+  { href: "/dashboard/aprobaciones/sadmin", title: "Creación Sadmin", icon: Database },
 ];
 const followUpModules = [
   { href: "/dashboard/aprobaciones/liberar-consulta", title: "Liberar consulta", icon: LockKeyholeOpen },
   { href: "/dashboard/aprobaciones/excepciones-mora", title: "Excepciones de mora", icon: Clock3 },
-  { href: "/dashboard/aprobaciones/gestion-cartera", title: "Gestión de cartera", icon: ClipboardList },
   { href: "/dashboard/aprobaciones/cartera-mora", title: "Cartera en mora", icon: Wallet },
   { href: "/dashboard/aprobaciones/centro/gestiones", title: "Mis gestiones", icon: History },
 ];
+
+function ModuleGroup({ id, title, modules }: {
+  id: string; title: string; modules: typeof operationModules;
+}) {
+  return <section className={styles.group} aria-labelledby={id}>
+    <h2 id={id}>{title}</h2>
+    <nav aria-labelledby={id}>
+      {modules.map(({ href, title: label, icon: Icon }) => <Link className={styles.module} key={href} href={href}>
+        <Icon className={styles.moduleIcon} aria-hidden="true" />
+        <span>{label}</span>
+        <ChevronRight className={styles.arrow} aria-hidden="true" />
+      </Link>)}
+    </nav>
+  </section>;
+}
 
 function identifier(value: string | null | undefined) {
   return value?.replace(/[.\s]/g, "") || "No registrado";
@@ -126,16 +143,16 @@ export default function AnalystCenter() {
   const caseParams = credit ? `caso=${encodeURIComponent(caseId)}&buscar=${encodeURIComponent(credit.numeroSadmin || credit.folio || credit.document || credit.number)}` : "";
 
   return <main className={styles.main}>
-    <section className={styles.intro}>
-      <p className={styles.eyebrow}>CENTRO DEL ANALISTA</p>
-      <h1>¿Qué necesitas <span>gestionar?</span></h1>
-      <p className={styles.subtitle}>Consulta un crédito o accede a tus herramientas de trabajo.</p>
+    <section className={styles.intro} aria-labelledby="analyst-center-title">
+      <h1 id="analyst-center-title">Centro del analista</h1>
       <form className={styles.search} onSubmit={event => { event.preventDefault(); void search(); }} aria-label="Consultar crédito">
-        <Search aria-hidden="true" />
-        <Input aria-label="Buscar por cédula, crédito, Sadmin o IMEI" placeholder="Buscar por cédula, crédito, Sadmin o IMEI" maxLength={100} value={query} onChange={event => setQuery(event.target.value)} disabled={loading} />
-        <Button type="submit" disabled={loading}>{loading ? "Consultando…" : "Consultar"}<ArrowRight aria-hidden="true" /></Button>
+        <div className={styles.searchField}>
+          <Search aria-hidden="true" />
+          <Input type="search" aria-label="Buscar por cédula, crédito, Sadmin o IMEI" placeholder="Buscar por cédula, crédito, Sadmin o IMEI"
+            maxLength={100} value={query} onChange={event => setQuery(event.target.value)} disabled={loading} />
+        </div>
+        <Button type="submit" disabled={loading}>{loading ? "Consultando…" : "Consultar"}</Button>
       </form>
-      <p className={styles.help}>Consulta un crédito para ver sus acciones disponibles.</p>
     </section>
 
     {error && <div className={styles.error} role="alert">{error}</div>}
@@ -166,9 +183,16 @@ export default function AnalystCenter() {
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}
     </section>}
 
+    <nav className={styles.primaryModules} aria-label="Accesos principales">
+      {primaryModules.map(({ href, title, icon: Icon }) => <Link className={styles.primaryModule} key={href} href={href}>
+        <Icon aria-hidden="true" />
+        <span>{title}</span>
+      </Link>)}
+    </nav>
+
     <div className={styles.groups}>
-      <section className={styles.group} aria-labelledby="analyst-operation"><header className={styles.groupHeader}><div><p>ORIGINACIÓN Y SOPORTE</p><h2 id="analyst-operation">Operación</h2></div><span className={styles.moduleCount}>{operationModules.length} accesos</span></header><nav aria-label="Módulos de operación">{operationModules.map(({ href, title, description, icon: Icon }) => <Link className={styles.module} key={href} href={href}><span className={styles.moduleIcon}><Icon aria-hidden="true" /></span><span><strong>{title}</strong><span>{description}</span></span><ChevronRight className={styles.arrow} aria-hidden="true" /></Link>)}</nav></section>
-      <section className={styles.group} aria-labelledby="analyst-followup"><header className={styles.groupHeader}><div><p>CONTROL Y CARTERA</p><h2 id="analyst-followup">Gestión y seguimiento</h2></div><span className={styles.moduleCount}>{followUpModules.length} accesos</span></header><nav aria-label="Módulos de gestión y seguimiento">{followUpModules.map(({ href, title, icon: Icon }) => <Link className={styles.module} key={href} href={href}><span className={styles.moduleIcon}><Icon aria-hidden="true" /></span><span><strong>{title}</strong></span><ChevronRight className={styles.arrow} aria-hidden="true" /></Link>)}</nav></section>
+      <ModuleGroup id="analyst-operation" title="Operación" modules={operationModules} />
+      <ModuleGroup id="analyst-followup" title="Seguimiento y control" modules={followUpModules} />
     </div>
   </main>;
 }

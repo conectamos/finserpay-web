@@ -77,12 +77,13 @@ test("las herramientas comparten cabecera analista con identidad central y retor
     "@/lib/auth": { getNominalApprovalWorkspaceSessionUser: async () => central },
     "./analyst-navigation": { default: "AnalystNavigation" },
   }).default;
-  for (const path of ["centro", "cambio-imei", "solicitudes", "firma-seguro", "sadmin", "liberar-consulta"]) {
+  for (const path of ["centro", "centro/gestiones", "cambio-imei", "solicitudes", "firma-seguro", "sadmin", "liberar-consulta"]) {
     const tree = await shell({ activeHref: `/dashboard/aprobaciones/${path}`, user: central, children: "operación existente" });
     const nav = nodes(tree).find(node => node.type === "AnalystNavigation");
     assert.equal(nav.props.centralAdmin, true);
     assert.equal(nav.props.userRole, "ADMIN");
     assert.equal(nav.props.userName, central.nombre);
+    assert.equal(nav.props.centerHome, path === "centro");
     assert.equal(nodes(tree).some(node => node.type === "Link" && node.props.href === "/dashboard/aprobaciones/centro"), path !== "centro");
   }
   const normal = await shell({ activeHref: "/dashboard/aprobaciones", user: central });
@@ -94,6 +95,34 @@ test("las herramientas comparten cabecera analista con identidad central y retor
   }
   const exceptions = await shell({ activeHref: "/dashboard/aprobaciones/excepciones-mora", user: central });
   assert.ok(nodes(exceptions).some(node => node.type === "FinserNavigation"));
+});
+
+test("el encabezado del Centro usa el logo original y conserva la campana y los accesos autorizados", () => {
+  const navigation = load("app/dashboard/aprobaciones/analyst-navigation.tsx", {
+    "@/app/_components/finser-brand": { default: "Brand" },
+    "@/app/_components/finser-support-link": { default: "Support" },
+    "@/app/dashboard/_components/central-dashboard-menu": { default: "Menu" },
+    "@/app/dashboard/_components/logout-button": { default: "Logout" },
+    "@/app/dashboard/_components/attention-notifications": { AttentionNotificationBell: "Bell" },
+  }).default;
+  for (const [user, centralAdmin] of [[central, true], [analyst, false]]) {
+    for (const centerHome of [true, false]) {
+      const tree = navigation({ userName: user.nombre, userRole: user.rolNombre, centralAdmin, centerHome });
+      const all = nodes(tree);
+      const profile = all.find(node => node.type === "Menu");
+      const links = all.filter(node => node.type === "Link");
+      const profileLinks = nodes(profile).filter(node => node.type === "Link");
+      assert.equal(all.filter(node => node.type === "Bell").length, 1);
+      assert.equal(all.filter(node => node.type === "Logout").length, 1);
+      assert.equal(all.some(node => node.type === "Brand"), !centerHome);
+      assert.equal(all.some(node => node.type === "img" && node.props.alt === "FINSER PAY" && node.props.src === "/branding/finserpay-wordmark-transparent.png"), centerHome);
+      assert.equal(links.filter(node => node.props.href === "/dashboard/aprobaciones/solicitudes").length, 1);
+      assert.equal(profileLinks.some(node => node.props.href === "/dashboard/aprobaciones/solicitudes"), centerHome);
+      for (const href of ["/dashboard", "/dashboard/contrasena"]) {
+        assert.equal(profileLinks.some(node => node.props.href === href), centralAdmin);
+      }
+    }
+  }
 });
 
 test("navegación central ofrece Analistas; ambos administradores tienen contraseña y vendedor conserva PIN", () => {
