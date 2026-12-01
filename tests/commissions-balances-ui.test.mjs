@@ -12,7 +12,7 @@ const totals={sellers:2,validCreditCount:50,generated:1_734_567,paid:500_000,res
 const payload=(patch={})=>({currentPeriod:"2026-11",serverNow:"2026-11-01T06:00:00.000Z",periods:["2026-11","2026-10"],rows:[row()],total:1,page:1,pageSize:40,totals,...patch});
 
 function mount(options={}){
-  let cursor=0,dirty=false,effects=[],tree,now=0,timerId=0,props={revision:0};
+  let cursor=0,dirty=false,effects=[],tree,now=0,timerId=0,props={revision:0,...options.props};
   const slots=[],requests=[],timers=new Map(),events=new Map();
   const changed=(a,b)=>!a||!b||a.length!==b.length||b.some((value,index)=>!Object.is(value,a[index]));
   const react={useState(value){const index=cursor++;slots[index]??={value:typeof value==="function"?value():value};return[slots[index].value,next=>{const result=typeof next==="function"?next(slots[index].value):next;if(!Object.is(result,slots[index].value)){slots[index].value=result;dirty=true;}}];},useRef(value){const index=cursor++;slots[index]??={current:value};return slots[index];},useEffect(fn,deps){const index=cursor++;if(!slots[index]||changed(slots[index].deps,deps))effects.push(()=>{slots[index]?.cleanup?.();slots[index]={deps,cleanup:fn()};});}};
@@ -33,6 +33,43 @@ function mount(options={}){
 }
 async function respond(f,data=payload()){f.requests.filter(request=>!request.done).at(-1).respond(data);await f.flush();}
 const params=request=>new URL(request.url,"https://finserpay.test").searchParams;
+
+test("la pestaña consulta al abrirse y conserva sus filtros al volver", async () => {
+  const f = mount({ props: { active: false, embedded: true } });
+  await f.focus();
+  await f.advance(60_000);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.tree, null);
+
+  f.setProps({ active: true });
+  assert.equal(f.requests.length, 1);
+  await respond(f);
+  assert.equal(f.button("Actualizar saldos"), undefined);
+  f.month().props.onChange({ target: { value: "2026-10" } });
+  await f.flush();
+  await respond(f);
+  f.search().props.onChange({ target: { value: "Sede de origen" } });
+  await f.flush();
+  await f.advance(300);
+  const abandoned = f.requests.at(-1);
+
+  f.setProps({ active: false, revision: 1 });
+  assert.equal(abandoned.init.signal.aborted, true);
+  await f.focus();
+  await f.advance(60_000);
+  assert.equal(f.requests.at(-1), abandoned);
+  assert.equal(f.tree, null);
+
+  f.setProps({ active: true });
+  const resumed = f.requests.at(-1);
+  assert.notEqual(resumed, abandoned);
+  assert.equal(params(resumed).get("period"), "2026-10");
+  assert.equal(params(resumed).get("search"), "Sede de origen");
+  await respond(f);
+  assert.equal(f.month().props.value, "2026-10");
+  assert.equal(f.search().props.value, "Sede de origen");
+  f.unmount();
+});
 
 test("saldos abre todos los pendientes con meses reales, totales globales y ninguna acción de pago",async()=>{
   const f=mount();assert.equal(params(f.requests[0]).get("period"),"all_pending");assert.equal(params(f.requests[0]).get("page"),"1");assert.equal(f.requests[0].init.credentials,"same-origin");await respond(f);

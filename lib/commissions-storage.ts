@@ -3,7 +3,7 @@ import { readCommissionBags } from "./commission-portfolio";
 import {
   COMMISSION_STARTS_AT, COMMISSION_FIRST_PERIOD, COMMISSION_RECEIPT_MAX_BYTES, CommissionError,
   calculateCommissionPeriod, commissionPeriodAt, commissionsAreActive, validateCommissionRequest,
-  type AdminCommissionBag, type AdminCommissionRequest, type CommissionPeriod, type CommissionRequest,
+  type AdminCommissionBag, type AdminCommissionRequest, type AdminCommissionRequestSummary, type CommissionPeriod, type CommissionRequest,
   type AdminCommissionBalance, type AdminCommissionBalances, type AdminCommissionBalanceFilters, type AdminCommissionBalanceTotals,
   type CommissionReceiptInput, type CreateCommissionRequestInput, type SellerCommissionDashboard,
 } from "./commissions";
@@ -41,6 +41,10 @@ function serializeRequest(row: RequestRow): CommissionRequest {
     receiptUrl: row.status === "PAID" && row.receiptFileName
       ? `/api/comisiones/solicitudes/${row.id}/comprobante` : null,
   };
+}
+
+function formatBranchNames(names: (string | null)[]) {
+  return Array.from(new Set(names.filter(Boolean))).join(", ") || "Sin sede";
 }
 
 function requireActive(now: Date) {
@@ -305,23 +309,42 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
         return readCommissionBags(tx, now);
       });
     },
-    async listAdminCommissionRequests(actorId: number): Promise<AdminCommissionRequest[]> {
+    async listAdminCommissionRequests(actorId: number): Promise<AdminCommissionRequestSummary[]> {
       const now = clock();
       await assertAdmin(db, actorId);
       if (!commissionsAreActive(now)) return [];
       const sellers = await db.$queryRawUnsafe<{ sellerId: number }[]>(`SELECT DISTINCT "sellerId" FROM "CommissionRequest" ORDER BY "sellerId"`);
       for (const seller of sellers) await transaction(async tx => { await lockSeller(tx, seller.sellerId, false); await syncPeriods(tx, seller.sellerId, now); });
-      const rows = await db.$queryRawUnsafe<(RequestRow & { sellerName: string })[]>(`SELECT r.*,p."receiptFileName",v.nombre AS "sellerName"
-        FROM "CommissionRequest" r JOIN "Vendedor" v ON v.id=r."sellerId" LEFT JOIN "CommissionPayment" p ON p."requestId"=r.id ORDER BY r."createdAt" DESC,r.id`);
-      const events = await db.$queryRawUnsafe<{ id: bigint; sellerId: number; period: string; requestId: string | null; action: string; createdAt: Date; actorName: string | null; payload: unknown }[]>(
-        `SELECT a.*,u.nombre AS "actorName" FROM "CommissionAudit" a LEFT JOIN "Usuario" u ON u.id=a."actorId" ORDER BY a.id DESC`);
-      return rows.map(row => ({ ...serializeRequest(row), sellerId: row.sellerId, sellerName: row.sellerName,
-        rejectionReason: row.rejectionReason,
-        branchName: Array.from(new Set(row.credits.map(credit => credit.branchName))).join(", ") || "Sin sede",
-        credits: row.credits.map(credit => ({ id: credit.id, code: credit.code, finalizedAt: credit.finalizedAt })),
-        audit: events.filter(event => event.requestId === row.id || (!event.requestId && event.sellerId === row.sellerId && event.period === row.period))
-          .map(event => ({ id: String(event.id), action: event.action, createdAt: iso(event.createdAt), actorName: event.actorName || "Sistema", detail: JSON.stringify(event.payload) })),
-      }));
+      const rows = await db.$queryRawUnsafe<Array<Pick<RequestRow, "id" | "period" | "amount" | "status" | "createdAt" | "sellerId"> & {
+        sellerName: string; branchNames: (string | null)[]; nequiLast4: string;
+      }>>(`SELECT r.id,r.period,r.amount,r.status,r."createdAt",r."sellerId",v.nombre AS "sellerName",
+        RIGHT(r.nequi, 4) AS "nequiLast4", ARRAY(SELECT c->>'branchName' FROM jsonb_array_elements(r.credits) c) AS "branchNames"
+        FROM "CommissionRequest" r JOIN "Vendedor" v ON v.id=r."sellerId" ORDER BY r."createdAt" DESC,r.id`);
+      return rows.map(({ branchNames, ...row }) => ({ ...row, amount: Number(row.amount), createdAt: iso(row.createdAt), branchName: formatBranchNames(branchNames) }));
+    },
+    async getAdminCommissionRequest(id: string, actorId: number): Promise<AdminCommissionRequest> {
+      validateId(id);
+      return transaction(async tx => {
+        await tx.$executeRawUnsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+        await assertAdmin(tx, actorId);
+        const [row] = await tx.$queryRawUnsafe<(RequestRow & { sellerName: string })[]>(`SELECT r.*,p."receiptFileName",v.nombre AS "sellerName"
+          FROM "CommissionRequest" r JOIN "Vendedor" v ON v.id=r."sellerId" LEFT JOIN "CommissionPayment" p ON p."requestId"=r.id
+          WHERE r.id=$1::uuid`, id);
+        if (!row) throw new CommissionError("Solicitud no encontrada.", 404);
+        const events = await tx.$queryRawUnsafe<{ id: bigint; action: string; createdAt: Date; actorName: string | null; payload: unknown }[]>(
+          `SELECT a.id,a.action,a."createdAt",u.nombre AS "actorName",a.payload
+            FROM "CommissionAudit" a LEFT JOIN "Usuario" u ON u.id=a."actorId"
+            WHERE a."requestId"=$1::uuid OR (a."requestId" IS NULL AND a."sellerId"=$2 AND a.period=$3)
+            ORDER BY a.id DESC`, id, row.sellerId, row.period);
+        return {
+          ...serializeRequest(row), sellerId: row.sellerId, sellerName: row.sellerName, rejectionReason: row.rejectionReason,
+          branchName: formatBranchNames(row.credits.map(credit => credit.branchName)),
+          credits: row.credits.map(credit => ({ id: credit.id, code: credit.code, finalizedAt: credit.finalizedAt })),
+          audit: events.map(event => ({
+            id: String(event.id), action: event.action, createdAt: iso(event.createdAt), actorName: event.actorName || "Sistema", detail: JSON.stringify(event.payload),
+          })),
+        };
+      });
     },
     async rejectCommissionRequest(id: string, actorId: number, reason: string) {
       validateId(id); const now = clock(); requireActive(now);
@@ -385,6 +408,7 @@ export async function getSellerCommissionDashboard(sellerId: number) {
 }
 export async function createCommissionRequest(sellerId: number, input: CreateCommissionRequestInput) { return (await defaultStore()).createCommissionRequest(sellerId, input); }
 export async function listAdminCommissionRequests(actorId: number) { return (await defaultStore()).listAdminCommissionRequests(actorId); }
+export async function getAdminCommissionRequest(id: string, actorId: number) { return (await defaultStore()).getAdminCommissionRequest(id, actorId); }
 export async function listAdminCommissionBags(actorId: number) { return (await defaultStore()).listAdminCommissionBags(actorId); }
 export async function listAdminCommissionBalances(actorId:number,filters:Partial<AdminCommissionBalanceFilters>={}){return(await defaultStore()).listAdminCommissionBalances(actorId,filters);}
 export async function rejectCommissionRequest(id: string, actorId: number, reason: string) { return (await defaultStore()).rejectCommissionRequest(id, actorId, reason); }

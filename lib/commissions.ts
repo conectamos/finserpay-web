@@ -24,6 +24,9 @@ export type CommissionRequest = {
 export type CommissionAuditEvent = {
   id: string; action: string; createdAt: string; actorName: string | null; detail: string;
 };
+export type AdminCommissionRequestSummary = Pick<CommissionRequest, "id" | "period" | "amount" | "status" | "createdAt"> & {
+  sellerId: number; sellerName: string; branchName: string; nequiLast4: string;
+};
 export type AdminCommissionRequest = CommissionRequest & {
   sellerId: number; sellerName: string; branchName: string;
   credits: { id: number; code: string; finalizedAt: string }[];

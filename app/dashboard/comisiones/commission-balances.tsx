@@ -10,7 +10,13 @@ const money = new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP
 const months = new Intl.DateTimeFormat("es-CO", { timeZone: COMMISSION_TIME_ZONE, month: "long", year: "numeric" });
 function monthLabel(period: string) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(period) ? months.format(new Date(`${period}-01T12:00:00-05:00`)) : period; }
 
-export default function CommissionBalances({ revision }: { revision: number }) {
+type CommissionBalancesProps = {
+  revision: number;
+  active?: boolean;
+  embedded?: boolean;
+};
+
+export default function CommissionBalances({ revision, active = true, embedded = false }: CommissionBalancesProps) {
   const [period, setPeriod] = useState("all_pending"), [search, setSearch] = useState(""), [page, setPage] = useState(1), [refresh, setRefresh] = useState(0);
   const [result, setResult] = useState<{ key: string; data: AdminCommissionBalances } | null>(null), [periods, setPeriods] = useState<string[]>([]);
   const [error, setError] = useState(""), [loading, setLoading] = useState(true), [accessStatus, setAccessStatus] = useState<number | null>(null);
@@ -19,7 +25,7 @@ export default function CommissionBalances({ revision }: { revision: number }) {
   const data = result?.key === key && !accessStatus ? result.data : null;
 
   useEffect(() => {
-    if (blocked.current) return;
+    if (!active || blocked.current) return;
     const sequence = ++generation.current, read = new AbortController(); controller.current = read;
     const delay = term !== previousSearch.current ? 300 : 0; previousSearch.current = term;
     let deadline: ReturnType<typeof setTimeout> | undefined, timedOut = false, cancelled = false;
@@ -48,19 +54,32 @@ export default function CommissionBalances({ revision }: { revision: number }) {
     const debounce = delay ? setTimeout(() => { void load(); }, delay) : undefined;
     if (!delay) void load();
     return () => { cancelled = true; read.abort(); if (debounce) clearTimeout(debounce); if (deadline) clearTimeout(deadline); if (controller.current === read) controller.current = null; };
-  }, [key, period, term, page]);
+  }, [active, key, period, term, page]);
 
   useEffect(() => {
+    if (!active) return;
     const wake = () => { if (!blocked.current && document.visibilityState === "visible") setRefresh(value => value + 1); };
     const timer = setInterval(wake, 60_000); window.addEventListener("focus", wake);
     return () => { clearInterval(timer); window.removeEventListener("focus", wake); };
-  }, []);
+  }, [active]);
 
   function changePeriod(value: string) { if (blocked.current) return; setPeriod(value); setPage(1); }
   function changeSearch(value: string) { if (blocked.current) return; setSearch(value); setPage(1); }
   const lastPage = Math.max(1, Math.ceil((data?.total || 0) / 40)), unavailable = Boolean(accessStatus);
-  return <Card className={styles.card}>
-    <header className={styles.heading}><div><h2>Saldos por asesor</h2><p>Comisiones generadas, pagos y solicitudes en trámite por mes.</p></div><Button type="button" variant="secondary" disabled={loading || unavailable} onClick={() => setRefresh(value => value + 1)}><RefreshCw aria-hidden="true" size={17}/>Actualizar saldos</Button></header>
+  if (!active) return null;
+
+  return <Card className={styles.card} data-embedded={embedded || undefined} aria-busy={loading}>
+    {!embedded ? (
+      <header className={styles.heading}>
+        <div>
+          <h2>Saldos por asesor</h2>
+          <p>Comisiones generadas, pagos y solicitudes en trámite por mes.</p>
+        </div>
+        <Button type="button" variant="secondary" disabled={loading || unavailable} onClick={() => setRefresh(value => value + 1)}>
+          <RefreshCw aria-hidden="true" size={17} />Actualizar saldos
+        </Button>
+      </header>
+    ) : null}
     <div className={styles.filters}><label>Mes<Select aria-label="Mes de los saldos" value={period} disabled={unavailable} onChange={event => changePeriod(event.target.value)}><option value="all_pending">Todos los pendientes</option>{periods.map(value => <option key={value} value={value}>{monthLabel(value)}</option>)}</Select></label><label className={styles.search}><span>Buscar asesor o sede</span><div><Search aria-hidden="true" size={18}/><Input aria-label="Buscar asesor o sede" value={search} maxLength={100} disabled={unavailable} placeholder="Nombre del asesor o sede" onChange={event => changeSearch(event.target.value)}/></div></label></div>
     {error && <div className={styles.error} role="alert"><p>{error}</p>{unavailable ? <a href={accessStatus === 401 ? "/aliados" : "/dashboard"}>{accessStatus === 401 ? "Volver a iniciar sesión" : "Volver al inicio"}</a> : <Button type="button" variant="secondary" onClick={() => setRefresh(value => value + 1)}>Volver a consultar saldos</Button>}</div>}
     {!data && !error && <LoadingState label="Consultando saldos reales…"/>}
