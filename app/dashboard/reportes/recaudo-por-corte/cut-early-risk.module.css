@@ -65,6 +65,11 @@
 .cellHeading > span { font-size: 12px; }
 .percentage { font-size: 24px; font-weight: 750; }
 .noPercentage { font-size: 15px; font-weight: 600; }
+.maturitySection { display: grid; gap: 16px; margin-top: 8px; min-width: 0; }
+.maturityHeader { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.maturityHeader h3 { margin: 0; color: var(--fp-graphite); font-size: 18px; font-weight: 750; letter-spacing: -.02em; }
+.requirement { display: block; margin-top: 8px; color: var(--fp-muted); font-size: 14px; font-weight: 400; line-height: 1.5; }
+.approvalCount { color: var(--fp-graphite); font-size: 14px; font-variant-numeric: tabular-nums; line-height: 1.5; }
 
 @media (max-width: 600px) {
   .section { gap: 12px; }

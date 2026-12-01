@@ -282,6 +282,43 @@ test("compara seis cohortes con pagos reales en una lectura y un instante sin hi
   assert(comparison.every(item => Object.keys(item).sort().join() === "cutDate,earlyRisk,queriedAt"));
 });
 
+test("aprobación interna cuenta clientes en alcance y no se incorpora a informes ni consultas del aliado", async t => {
+  const f = await fixture(t, false);
+  await f.pg.exec('ALTER TABLE "Credito" ADD COLUMN "fechaCredito" timestamp');
+  const date = "2020-02-02";
+  for (const input of [
+    { document: "1.000", paid: 1000 },
+    { document: "1000", paid: 1000 },
+    { document: "2000", paid: 399.99 },
+    { document: "3000", paid: 1000, sedeId: 30 },
+  ]) {
+    const id = await f.credit({ ...input, first: date, total: 1000, count: 10 });
+    await f.pg.query('UPDATE "Credito" SET "fechaCredito"=$1 WHERE id=$2', ["2020-01-10T15:00:00Z", id]);
+    await f.payment(id, input.paid, { paidAt: "2020-02-01T15:00:00Z" });
+  }
+  const selected = { ...filters, day: 2, month: 2, year: 2020, aliadoId: 2, status: "pagado" };
+  const before = await f.financialData();
+  f.calls.length = 0;
+  const [internal] = await f.store.directRiskComparison(central, selected, [date], { includeMaturityApproval: true });
+  assert.deepEqual(internal.maturityApproval, ["FPD INICIAL", "FPD PRE MADURO", "FPD MADURO"].map(label =>
+    ({ label, approved: 1, eligible: 2, pending: 0, unavailable: 0 })));
+  assert(f.calls.every(({ sql }) => /^\s*SELECT\b/i.test(sql)));
+  const [exported] = await f.store.directRiskComparison(central, selected, [date]);
+  const [ally] = await f.store.directRiskComparison(allied, selected, [date]);
+  assert(!("maturityApproval" in exported));
+  assert(!("maturityApproval" in ally));
+  assert.deepEqual(internal.earlyRisk, exported.earlyRisk);
+  assert.deepEqual(exported.earlyRisk, ally.earlyRisk);
+  assert(!("maturityApproval" in await f.store.directReport(central, selected)));
+  for (const access of [allied, supervisor]) {
+    f.calls.length = 0;
+    await assert.rejects(f.store.directRiskComparison(access, selected, [date], { includeMaturityApproval: true }),
+      error => error.status === 403);
+    assert.equal(f.calls.length, 0, "rechaza antes de leer datos");
+  }
+  assert.deepEqual(await f.financialData(), before);
+});
+
 test("comparación y reporte unitario miden seis cuotas al cierre del tercer mes calendario", async t => {
   const f = await fixture(t, false);
   await f.pg.exec('ALTER TABLE "Credito" ADD COLUMN "fechaCredito" timestamp');

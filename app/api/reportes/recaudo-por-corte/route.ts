@@ -78,7 +78,7 @@ export async function GET(request: Request) {
     if (format !== null && format !== "xlsx" && format !== "pdf" && format !== "risk") throw new CutCollectionError("Formato de exportación no válido.", 400);
     if (format === "risk") {
       const selectedCut = `${filters.year}-${String(filters.month).padStart(2, "0")}-${String(filters.day).padStart(2, "0")}`;
-      return json({ reports: await getDirectCutRiskComparison(access, filters, cutDates ?? [selectedCut]) });
+      return json({ reports: await getDirectCutRiskComparison(access, filters, cutDates ?? [selectedCut], { includeMaturityApproval: true }) });
     }
     const report = await getDirectCutCollectionReport(access, filters);
     if (format === "pdf") {
