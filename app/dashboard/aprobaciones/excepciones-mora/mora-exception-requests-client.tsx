@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import Link from "next/link";
 import Image from "next/image";
-import { ArrowRight, ChevronLeft, ChevronRight, Plus, RefreshCw, Search, Smartphone } from "lucide-react";
-import { Badge, Button, Card, DataTable, EmptyState, Input, LoadingState, Select, StatusPill } from "@/app/_components/finser-ui";
+import { ArrowRight, ChevronLeft, ChevronRight, Plus, RefreshCw, Search, Smartphone, X } from "lucide-react";
+import { Badge, Button, Card, DataTable, EmptyState, Input, LoadingState, PageHeader, Select, StatusPill, Tabs } from "@/app/_components/finser-ui";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
 import { colombiaDateKey } from "@/lib/colombia-date";
@@ -25,6 +25,13 @@ function date(value: string | null, time = false) {
 }
 function tone(status: MoraExceptionStatus) { return status === "APPROVED" ? "positive" : status === "REJECTED" || status === "EXPIRED" ? "danger" : status === "REPLACED" || status === "CANCELLED" ? "neutral" : "warning"; }
 function expiry(value: string | null) { return value ? date(value) : "Sin vencimiento"; }
+const expiryFormatter = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric", timeZone: "America/Bogota" });
+function displayExpiry(value: string | null) {
+  if (!value) return "Sin vencimiento";
+  const parsed = new Date(value + "T12:00:00-05:00");
+  if (!Number.isFinite(parsed.getTime())) return expiry(value);
+  return expiryFormatter.formatToParts(parsed).filter(part => part.type !== "literal").map(part => part.value).join(" ");
+}
 function CreditNumber({ number }: { number?: string | null }) {
   return number ? <strong className={styles.creditNumber}>Sadmin: {number}</strong> : <Badge tone="warning" className={styles.pendingSadmin}>PENDIENTE SADMIN</Badge>;
 }
@@ -61,6 +68,9 @@ function eventChanges(payload: unknown) {
 }
 type List = { items: MoraExceptionRequestItem[]; total: number; page: number; pageSize: number; totalPages: number; credit?: MoraExceptionCreditSummary; eligibility?: MoraExceptionEligibility };
 type Detail = { item: MoraExceptionRequestItem; history: MoraExceptionEvent[]; credit?: MoraExceptionCreditSummary; eligibility?: MoraExceptionEligibility; whatsApp?: MoraExtensionWhatsApp | null };
+type ListRead = { key: string; data: List | null; error?: string };
+type DetailRead = { id: string; reload: number; data: Detail | null; error?: string };
+type PreflightRead = { creditId: number; reload: number; data: List | null };
 type AmendmentDraft = { action: "EDIT" | "CANCEL"; version: number; expiresOn: string; noExpiry: boolean; reason: string; observation: string; promiseAmount: string; promiseDate: string; auditReason: string };
 
 export default function MoraExceptionRequestsClient({ centralAdmin, initialCreditId = null, initialCreateOpen = false }: { centralAdmin: boolean; initialCreditId?: number | null; initialCreateOpen?: boolean }) {
@@ -70,23 +80,18 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const [appliedSearch, setAppliedSearch] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
-  const [list, setList] = useState<List | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [listError, setListError] = useState("");
+  const [listRead, setListRead] = useState<ListRead | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
   const [detailId, setDetailId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Detail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState("");
+  const [detailRead, setDetailRead] = useState<DetailRead | null>(null);
   const [createOpen, setCreateOpen] = useState(Boolean(initialCreditId) || initialCreateOpen);
   const [query, setQuery] = useState("");
   const [candidates, setCandidates] = useState<MoraExceptionCreditSummary[]>([]);
   const [candidateSearched, setCandidateSearched] = useState(false);
   const [creditId, setCreditId] = useState<number | null>(initialCreditId);
-  const [preflight, setPreflight] = useState<List | null>(null);
-  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightRead, setPreflightRead] = useState<PreflightRead | null>(null);
   const [kind, setKind] = useState<MoraExceptionType>("EXCEPCION");
   const [expiresOn, setExpiresOn] = useState("");
   const [noExpiry, setNoExpiry] = useState(centralAdmin);
@@ -103,39 +108,91 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const changeKey = useRef<{ intent: string; key: string } | null>(null);
   const submitting = useRef(false);
   const candidateController = useRef<AbortController | null>(null);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const returnPoint = useRef<{ trigger: HTMLButtonElement; scrollY: number } | null>(null);
+  const returnToList = useRef(false);
+  const queryParams = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
+  if (status) queryParams.set("status", status);
+  if (typeFilter) queryParams.set("type", typeFilter);
+  if (appliedSearch) queryParams.set("q", appliedSearch);
+  const queryString = queryParams.toString();
+  const listKey = `${queryString}#${reload}`;
+  const currentListRead = listRead?.key === listKey ? listRead : null;
+  const list = currentListRead?.data ?? null;
+  const loading = !currentListRead;
+  const listError = currentListRead?.error;
+  const currentDetailRead = detailRead?.id === detailId && detailRead.reload === reload ? detailRead : null;
+  const detail = currentDetailRead?.data ?? null;
+  const detailLoading = Boolean(detailId && !currentDetailRead);
+  const detailError = currentDetailRead?.error;
+  const currentPreflight = preflightRead?.creditId === creditId && preflightRead.reload === reload ? preflightRead : null;
+  const preflight = currentPreflight?.data ?? null;
+  const preflightLoading = Boolean(creditId && createOpen && !currentPreflight);
   const today = colombiaDateKey(new Date());
   useEffect(() => { createKey.current = null; }, [creditId, kind, expiresOn, noExpiry, promiseDate, promiseAmount, reason, observation]);
   useEffect(() => () => candidateController.current?.abort(), []);
-  useEffect(() => { setAmendment(null); setConfirm(null); changeKey.current = null; }, [detailId]);
+  useEffect(() => {
+    const heading = detailHeading.current;
+    if (detailId && heading) {
+      if (window.matchMedia("(max-width: 940px)").matches) heading.scrollIntoView({ block: "start" });
+      heading.focus({ preventScroll: true });
+    } else if (returnToList.current) {
+      returnToList.current = false;
+      const point = returnPoint.current;
+      returnPoint.current = null;
+      if (point) window.scrollTo({ top: point.scrollY });
+      (point?.trigger.isConnected ? point.trigger : searchInput.current)?.focus({ preventScroll: true });
+    }
+  }, [detailId]);
 
   useEffect(() => {
-    const controller = new AbortController(); setLoading(true); setListError("");
-    const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
-    if (status) params.set("status", status);
-    if (typeFilter) params.set("type", typeFilter);
-    if (appliedSearch) params.set("q", appliedSearch);
-    request<List>("/api/aprobaciones/excepciones-mora?" + params, { signal: controller.signal })
-      .then(data => { if (controller.signal.aborted) return; setList(data); const lastPage = Math.max(1, data.totalPages); if (page > lastPage) setPage(lastPage); else if (data.page !== page) setPage(data.page); })
-      .catch(e => { if (!controller.signal.aborted) setListError(e.message); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    const controller = new AbortController();
+    request<List>("/api/aprobaciones/excepciones-mora?" + queryString, { signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        const nextPage = page > Math.max(1, data.totalPages) ? Math.max(1, data.totalPages) : data.page;
+        if (nextPage !== page) setPage(nextPage);
+        else setListRead({ key: listKey, data });
+      })
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted) setListRead({ key: listKey, data: null, error: cause instanceof Error ? cause.message : "No se pudieron consultar las solicitudes." });
+      });
     return () => controller.abort();
-  }, [status, typeFilter, appliedSearch, page, pageSize, reload]);
+  }, [queryString, listKey, page]);
   useEffect(() => {
     if (!detailId) return;
-    const controller = new AbortController(); setDetailLoading(true); setDetail(null); setDetailError(""); setDecisionReason("");
+    const controller = new AbortController();
     request<Detail>("/api/aprobaciones/excepciones-mora/" + detailId, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setDetail(data); })
-      .catch(e => { if (!controller.signal.aborted) setDetailError(e.message); })
-      .finally(() => { if (!controller.signal.aborted) setDetailLoading(false); });
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (data.item.id !== detailId || (data.credit && data.credit.id !== data.item.creditoId)) {
+          throw new Error("El detalle recibido no corresponde a la solicitud seleccionada.");
+        }
+        setDetailRead({ id: detailId, reload, data });
+      })
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted) setDetailRead({ id: detailId, reload, data: null, error: cause instanceof Error ? cause.message : "No se pudo consultar el detalle." });
+      });
     return () => controller.abort();
   }, [detailId, reload]);
   useEffect(() => {
     if (!creditId || !createOpen) return;
-    const controller = new AbortController(); setPreflightLoading(true); setPreflight(null); createKey.current = null;
+    const controller = new AbortController();
+    createKey.current = null;
     request<List>("/api/aprobaciones/excepciones-mora?creditoId=" + creditId, { signal: controller.signal })
-      .then(data => { if (controller.signal.aborted) return; setPreflight(data); setPromiseAmount(String(data.eligibility?.promise.amount || "")); setPromiseDate(data.eligibility?.promise.date || ""); setExpiresOn(data.eligibility?.promise.date || ""); })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
-      .finally(() => { if (!controller.signal.aborted) setPreflightLoading(false); });
+      .then(data => {
+        if (controller.signal.aborted) return;
+        setPreflightRead({ creditId, reload, data });
+        setPromiseAmount(String(data.eligibility?.promise.amount || ""));
+        setPromiseDate(data.eligibility?.promise.date || "");
+        setExpiresOn(data.eligibility?.promise.date || "");
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        setPreflightRead({ creditId, reload, data: null });
+        setError(cause instanceof Error ? cause.message : "No se pudo verificar el crédito.");
+      });
     return () => controller.abort();
   }, [creditId, createOpen, reload]);
   const loadCandidate = useCallback(async (event: FormEvent) => {
@@ -157,6 +214,38 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const minDate = !centralAdmin && kind === "PRORROGA" ? eligibility?.minExpiresOn || today : today;
 
   function filterStatus(value: string) { setStatus(value); setPage(1); }
+  function resetDetailActions() {
+    setDetailRead(null);
+    setDecisionReason("");
+    setAmendment(null);
+    setConfirm(null);
+    changeKey.current = null;
+  }
+  function openDetail(id: string, trigger?: HTMLButtonElement) {
+    if (submitting.current || confirm || id === detailId) return;
+    if (trigger) returnPoint.current = { trigger, scrollY: window.scrollY };
+    resetDetailActions();
+    setDetailId(id);
+    setCreateOpen(false);
+    setError("");
+    setNotice("");
+  }
+  function openCreate(trigger?: HTMLButtonElement) {
+    if (submitting.current || confirm) return;
+    if (trigger) returnPoint.current = { trigger, scrollY: window.scrollY };
+    resetDetailActions();
+    setCreateOpen(true);
+    setPreflightRead(null);
+    setDetailId(null);
+    setError("");
+  }
+  function closeDetail() {
+    if (submitting.current || confirm) return;
+    returnToList.current = true;
+    resetDetailActions();
+    setDetailId(null);
+    setError("");
+  }
   function tabKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
     if (next === null) return;
@@ -170,7 +259,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
       const payload = centralAdmin ? { creditoId: creditId, type: kind, expiresOn: noExpiry ? null : expiresOn, reason, idempotencyKey: createKey.current } :
         { creditoId: creditId, type: kind, expiresOn, promiseAmount: Number(promiseAmount), promiseDate, reason, observation, idempotencyKey: createKey.current };
       const data = await request<{ item: MoraExceptionRequestItem; moraSync?: { ok: boolean; message: string } }>("/api/aprobaciones/excepciones-mora", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      createKey.current = null; setCreateOpen(false); setDetailId(data.item.id); setReload(value => value + 1);
+      createKey.current = null; resetDetailActions(); setCreateOpen(false); setDetailId(data.item.id); setReload(value => value + 1);
       setNotice(centralAdmin ? "Excepción guardada y autorizada. La gestión quedó registrada en el historial." : "Solicitud enviada a revisión. Puedes adjuntar sus soportes en el detalle.");
       if (data.moraSync && !data.moraSync.ok) setError(data.moraSync.message);
     } catch (e) { setError(e instanceof Error ? e.message : "No se pudo enviar la solicitud."); }
@@ -252,18 +341,18 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
     decisionReason.trim() ? `Se registrará tu decisión y el motivo: ${decisionReason}` : "Se registrará la decisión del administrador central con tu usuario, fecha y hora.";
   const confirmationLabel = confirm === "EDIT" ? "Confirmar cambios" : confirm === "CANCEL" ? "Confirmar cancelación" : confirm === "APPROVE" ? "Confirmar aprobación" : "Confirmar rechazo";
 
-  return <main className={styles.main}>
-    <header className={styles.heading}>
-      <div><h1>Excepciones de mora</h1><p>Consulta y gestiona las solicitudes.</p></div>
-      <Button className={styles.newRequest} onClick={() => { setCreateOpen(true); setDetailId(null); setError(""); }}><Plus size={18} aria-hidden="true" /> Nueva solicitud</Button>
-    </header>
+  return <main className={styles.main} data-detail={detailId ? "open" : undefined}>
+    <PageHeader className={styles.heading} title="Excepciones de mora" actions={
+      <Button className={styles.newRequest} aria-haspopup="dialog" disabled={saving || Boolean(confirm)}
+        onClick={event => openCreate(event?.currentTarget)}><Plus size={18} aria-hidden="true" /> Nueva solicitud</Button>
+    } />
     {error && !createOpen && !detailId && <p role="alert" className={styles.error}>{error}</p>}
     {notice && !detailId && <p role="status" className={styles.notice}>{notice}</p>}
-    <Card className={styles.listing}>
+    <Card className={styles.filters}>
       <div className={styles.tabsRow}>
-        <div className={styles.tabs} role="tablist" aria-label="Estados de solicitudes">
+        <Tabs className={styles.tabs} aria-label="Estados de solicitudes">
           {tabs.map((tab, index) => <button key={tab.value} type="button" role="tab" aria-selected={status === tab.value} aria-controls="mora-results" tabIndex={status === tab.value || (!tabs.some(item => item.value === status) && index === 0) ? 0 : -1} className={status === tab.value ? styles.activeTab : ""} onClick={() => filterStatus(tab.value)} onKeyDown={event => tabKey(event, index)}>{tab.label}</button>)}
-        </div>
+        </Tabs>
         <Select aria-label="Otros estados" className={styles.otherStates} value={["REJECTED", "REPLACED", "CANCELLED"].includes(status) ? status : ""} onChange={event => { if (event.target.value) filterStatus(event.target.value); }}>
           <option value="">Otros estados</option><option value="REJECTED">Rechazadas</option><option value="REPLACED">Reemplazadas</option><option value="CANCELLED">Canceladas</option>
         </Select>
@@ -271,23 +360,46 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
       <div className={styles.toolbar}>
         <form className={styles.search} onSubmit={event => { event.preventDefault(); setAppliedSearch(searchText.trim()); setPage(1); }}>
           <Search size={21} aria-hidden="true" />
-          <Input aria-label="Buscar por nombre, cédula, folio o Sadmin" placeholder="Buscar por nombre, cédula o crédito" value={searchText} maxLength={100} onChange={event => setSearchText(event.target.value)} />
+          <Input ref={searchInput} type="search" aria-label="Buscar por nombre, cédula o crédito" placeholder="Buscar por nombre, cédula o crédito" value={searchText} maxLength={100} onChange={event => setSearchText(event.target.value)} />
           <button type="submit" className={styles.searchSubmit} aria-label="Buscar solicitudes"><ArrowRight size={18} aria-hidden="true" /></button>
         </form>
         <Select aria-label="Filtrar tipo" value={typeFilter} className={styles.typeFilter} onChange={event => { setTypeFilter(event.target.value); setPage(1); }}><option value="">Todos los tipos</option><option value="EXCEPCION">Excepción</option><option value="PRORROGA">Prórroga</option></Select>
-        <Button variant="secondary" className={styles.refresh} title="Actualizar" aria-label="Actualizar" onClick={() => setReload(value => value + 1)} disabled={loading || saving}><RefreshCw size={19} aria-hidden="true" /></Button>
+        <Button variant="secondary" className={styles.refresh} onClick={() => setReload(value => value + 1)} disabled={loading || saving || Boolean(confirm)}><RefreshCw size={19} aria-hidden="true" />Actualizar</Button>
       </div>
+    </Card>
+
+    <div className={styles.workspace} data-detail={detailId ? "open" : undefined}>
+    <div className={styles.listColumn}>
+    <Card className={styles.listing}>
       <section id="mora-results" role="tabpanel" aria-label={tabs.find(tab => tab.value === status)?.label || states[status as MoraExceptionStatus]} aria-busy={loading}>
         {loading ? <LoadingState label="Cargando solicitudes de excepción…" /> : listError ? <div className={styles.listError}><p role="alert">{listError}</p><Button variant="secondary" onClick={() => setReload(value => value + 1)}>Reintentar</Button></div> : !list?.items.length ? <EmptyState title="Sin solicitudes" description="No se encontraron solicitudes con estos filtros." /> :
-          <DataTable className={styles.tableScroll}><table className={styles.table}><thead><tr><th scope="col">Cliente / Crédito</th><th scope="col">Producto</th><th scope="col">Tipo</th><th scope="col">Estado</th><th scope="col">Vencimiento</th><th scope="col">Responsable</th><th scope="col"><span className="sr-only">Detalle</span></th></tr></thead>
-            <tbody>{list.items.map(item => <tr key={item.id}>
-              <td><strong className={styles.clientName}>{item.credit?.clienteNombre || "Sin nombre registrado"}</strong><span className={styles.document}>CC {identifier(item.credit?.clienteDocumento)}</span><CreditNumber number={item.credit?.numeroSadmin} /><span className={styles.folio}>Folio: {item.credit?.folio || "Sin registro"}</span></td>
-              <td><CreditProduct product={item.credit?.producto} /></td>
-              <td>{item.type === "PRORROGA" ? "Prórroga" : "Excepción"}</td>
-              <td><StatusPill tone={tone(item.status)} className={styles.status}>{states[item.status]}</StatusPill></td>
-              <td>{expiry(item.expiresOn)}</td><td>{item.decidedByName || item.createdByName}</td>
-              <td><Button variant="secondary" className={styles.detailButton} onClick={() => { setDetailId(item.id); setCreateOpen(false); setError(""); setNotice(""); }}>Ver detalle <ChevronRight size={17} aria-hidden="true" /></Button></td>
-            </tr>)}</tbody></table></DataTable>}
+          <DataTable className={styles.tableScroll}>
+            <table className={styles.table} role="table" aria-label="Solicitudes de excepción o prórroga">
+              <thead role="rowgroup"><tr role="row">
+                <th scope="col" role="columnheader">Cliente / Crédito</th><th scope="col" role="columnheader">Producto</th>
+                <th scope="col" role="columnheader">Tipo</th><th scope="col" role="columnheader">Vencimiento</th><th scope="col" role="columnheader">Estado</th>
+              </tr></thead>
+              <tbody role="rowgroup">{list.items.map(item => {
+                const name = item.credit?.clienteNombre || "Sin nombre registrado";
+                const credit = item.credit?.numeroSadmin || item.credit?.folio;
+                return <tr key={item.id} role="row" data-selected={detailId === item.id ? "true" : undefined}>
+                  <th scope="row" role="rowheader" className={styles.clientCell}>
+                    <button type="button" className={styles.rowButton} aria-expanded={detailId === item.id}
+                      aria-controls={detailId ? "mora-detail" : undefined} aria-label={`Ver detalle de ${name}${credit ? `, crédito ${credit}` : ""}`}
+                      onClick={event => openDetail(item.id, event?.currentTarget)} disabled={saving || Boolean(confirm)}>
+                      <span><strong className={styles.clientName}>{name}</strong>
+                        {credit ? <span className={styles.rowCredit}>{item.credit?.numeroSadmin ? "Sadmin " : ""}{credit}</span> : <CreditNumber />}</span>
+                      <ChevronRight size={17} aria-hidden="true" className={styles.rowChevron} />
+                    </button>
+                  </th>
+                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Producto</span><CreditProduct product={item.credit?.producto} /></td>
+                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Tipo</span>{item.type === "PRORROGA" ? "Prórroga" : "Excepción"}</td>
+                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Vencimiento</span><strong className={styles.expiry}>{displayExpiry(item.expiresOn)}</strong></td>
+                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Estado</span><StatusPill tone={tone(item.status)} className={styles.status}>{states[item.status]}</StatusPill></td>
+                </tr>;
+              })}</tbody>
+            </table>
+          </DataTable>}
       </section>
       <footer className={styles.pagination}>
         <span aria-live="polite">{loading ? "Cargando…" : listError ? "Resultados no disponibles" : `Mostrando ${from} – ${to} de ${total.toLocaleString("es-CO")} solicitudes`}</span>
@@ -300,6 +412,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
       </footer>
     </Card>
     <Link href="/dashboard/aprobaciones/cartera-mora" className={styles.portfolioLink}>Consultar cartera en mora <ArrowRight size={17} aria-hidden="true" /></Link>
+    </div>
 
     <FinserSidePanel open={createOpen} title="Nueva solicitud" closeLabel="Cerrar formulario" busy={saving} onClose={() => { if (!submitting.current) setCreateOpen(false); }}>
       <div className={styles.panelContent}>
@@ -333,14 +446,44 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
       </div>
     </FinserSidePanel>
 
-    <FinserSidePanel open={Boolean(detailId)} title="Detalle de la solicitud" closeLabel="Cerrar detalle" busy={saving || Boolean(confirm)} onClose={() => { if (!submitting.current && !confirm) setDetailId(null); }}>
-      <div className={styles.panelContent}>
+    {detailId && <aside id="mora-detail" className={styles.detailPanel} aria-labelledby="mora-detail-title" aria-busy={detailLoading}
+      onKeyDown={event => { if (event.key === "Escape" && !confirm) { event.preventDefault(); closeDetail(); } }}>
+      <header className={styles.detailHeader}>
+        <h2 id="mora-detail-title" tabIndex={-1} ref={detailHeading}>Detalle de solicitud</h2>
+        <Button variant="ghost" className={styles.closeDetail} onClick={closeDetail} disabled={saving || Boolean(confirm)} aria-label="Cerrar detalle">
+          <X size={21} aria-hidden="true" /><span>Volver al listado</span>
+        </Button>
+      </header>
+      <div className={`${styles.panelContent} ${styles.detailBody}`}>
         {error && <p role="alert" className={styles.error}>{error}</p>}
         {notice && <p role="status" className={styles.notice}>{notice}</p>}
         {detailLoading ? <LoadingState label="Cargando historial…" /> : detailError ? <div className={styles.listError}><p role="alert">{detailError}</p><Button variant="secondary" onClick={() => setReload(value => value + 1)}>Reintentar</Button></div> : detail && <>
-          <StatusPill tone={tone(detail.item.status)}>{states[detail.item.status]}</StatusPill>
-          <section className={styles.detailIdentity}><h3>{detailCredit?.clienteNombre || "Sin nombre registrado"}</h3><p>CC {identifier(detailCredit?.clienteDocumento)}</p><p>Teléfono: {identifier(detailCredit?.clienteTelefono)}</p><CreditNumber number={detailCredit?.numeroSadmin} /><p>Folio: {detailCredit?.folio || "Sin registro"}</p><div className={styles.productField}><span className={styles.muted}>Producto</span><CreditProduct product={detailCredit?.producto} /></div><p>{detailCredit?.equipo || "Equipo sin registro"}</p><p>IMEI: {identifier(detailCredit?.imei)}</p><p>Aliado: {detailCredit?.aliadoNombre || "Sin registro"}</p></section>
-          <dl className={styles.details}><div><dt>Tipo</dt><dd>{detail.item.type === "PRORROGA" ? "Prórroga" : "Excepción"}</dd></div><div><dt>Vencimiento</dt><dd>{expiry(detail.item.expiresOn)}</dd></div>{detail.item.installmentNumber !== null && <div><dt>Cuota regular</dt><dd>{detail.item.installmentNumber} · {date(detail.item.installmentDueDate)}</dd></div>}{(!detail.item.centralDirect && detail.item.source !== "SYSTEM_DIANA_REQUEST") && detail.item.promiseAmount !== null && <><div><dt>Compromiso</dt><dd>{money(detail.item.promiseAmount)} · {date(detail.item.promiseDate)}</dd></div><div><dt>Pago recibido</dt><dd>{money(detail.item.paidTowardPromise)}</dd></div></>}</dl>
+          <section className={styles.detailIdentity}>
+            <div><h3>{detailCredit?.clienteNombre || "Sin nombre registrado"}</h3><CreditNumber number={detailCredit?.numeroSadmin} /></div>
+            <StatusPill tone={tone(detail.item.status)}>{states[detail.item.status]}</StatusPill>
+          </section>
+          <dl className={styles.detailSummary}>
+            <div><dt>Folio</dt><dd>{detailCredit?.folio || "Sin registro"}</dd></div>
+            <div><dt>Cédula</dt><dd>{identifier(detailCredit?.clienteDocumento)}</dd></div>
+            <div><dt>Producto</dt><dd><CreditProduct product={detailCredit?.producto} /></dd></div>
+            <div><dt>Tipo</dt><dd>{detail.item.type === "PRORROGA" ? "Prórroga" : "Excepción"}</dd></div>
+            <div><dt>Vencimiento</dt><dd className={styles.expiry}>{displayExpiry(detail.item.expiresOn)}</dd></div>
+            <div><dt>Responsable</dt><dd>{detail.item.decidedByName || detail.item.createdByName || "Sin registro"}</dd></div>
+          </dl>
+          <details className={styles.creditContext}>
+            <summary>Datos del crédito</summary>
+            <dl className={styles.details}>
+              <div><dt>Teléfono</dt><dd>{identifier(detailCredit?.clienteTelefono)}</dd></div>
+              <div><dt>Equipo</dt><dd>{detailCredit?.equipo || "Sin registro"}</dd></div>
+              <div><dt>IMEI</dt><dd>{identifier(detailCredit?.imei)}</dd></div>
+              <div><dt>Aliado</dt><dd>{detailCredit?.aliadoNombre || "Sin registro"}</dd></div>
+            </dl>
+          </details>
+          {(detail.item.installmentNumber !== null || (!detail.item.centralDirect && detail.item.source !== "SYSTEM_DIANA_REQUEST" && detail.item.promiseAmount !== null)) &&
+            <dl className={styles.details}>
+              {detail.item.installmentNumber !== null && <div><dt>Cuota regular</dt><dd>{detail.item.installmentNumber} · {date(detail.item.installmentDueDate)}</dd></div>}
+              {(!detail.item.centralDirect && detail.item.source !== "SYSTEM_DIANA_REQUEST") && detail.item.promiseAmount !== null && <><div><dt>Compromiso</dt><dd>{money(detail.item.promiseAmount)} · {date(detail.item.promiseDate)}</dd></div><div><dt>Pago recibido</dt><dd>{money(detail.item.paidTowardPromise)}</dd></div></>}
+            </dl>}
           <section className={styles.reason}><h3>Motivo</h3><p>{detail.item.reason || "Sin nota registrada"}</p>{detail.item.observation && <><h3>Observación</h3><p>{detail.item.observation}</p></>}</section>
           <dl className={styles.details}><div><dt>Solicitada por</dt><dd>{detail.item.createdByName}</dd></div><div><dt>Solicitud</dt><dd>{date(detail.item.submittedAt || detail.item.createdAt, true)}</dd></div>{detail.item.decidedByName && <div><dt>Responsable de decisión</dt><dd>{detail.item.decidedByName}</dd></div>}{detail.item.decidedAt && <div><dt>Decisión</dt><dd>{date(detail.item.decidedAt, true)}</dd></div>}{detail.item.decisionReason && <div className={styles.fullWidth}><dt>Motivo de decisión</dt><dd>{detail.item.decisionReason}</dd></div>}</dl>
           {detail.item.cooldownBypassed && <p className={styles.warning}>Enfriamiento omitido por autorización: {detail.item.cooldownBypassReason}</p>}
@@ -387,7 +530,8 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
           <section className={styles.history}><h3>Historial de decisiones y responsables</h3><ol>{detail.history.map(item => <li key={item.id}><strong>{actions[item.action]}</strong><p>{date(item.createdAt, true)} · {item.actorName}</p><p>Resultado: {states[item.toStatus]}</p><p className={styles.muted}>{eventReason(item.payload)}</p>{eventChanges(item.payload).length > 0 && <dl className={styles.historyChanges}>{eventChanges(item.payload).map(change => <div key={change.key}><dt>{change.label}</dt><dd><span>Antes: {change.before}</span><span>Después: {change.after}</span></dd></div>)}</dl>}</li>)}</ol></section>
         </>}
       </div>
-      <ConfirmDialog open={Boolean(confirm)} title={confirmationTitle} description={confirmationDescription} confirmLabel={confirmationLabel} danger={confirm === "REJECT" || confirm === "CANCEL"} busy={saving} onCancel={() => { if (!submitting.current) setConfirm(null); }} onConfirm={() => { if (confirm === "EDIT" || confirm === "CANCEL") void amend(); else if (confirm) void change(confirm); }} />
-    </FinserSidePanel>
+    </aside>}
+    </div>
+    <ConfirmDialog open={Boolean(confirm)} title={confirmationTitle} description={confirmationDescription} confirmLabel={confirmationLabel} danger={confirm === "REJECT" || confirm === "CANCEL"} busy={saving} onCancel={() => { if (!submitting.current) setConfirm(null); }} onConfirm={() => { if (confirm === "EDIT" || confirm === "CANCEL") void amend(); else if (confirm) void change(confirm); }} />
   </main>;
 }

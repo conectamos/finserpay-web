@@ -12,20 +12,21 @@ type AnalystNavigationProps = {
   userRole: string;
   compact?: boolean;
   centralAdmin?: boolean;
+  originalWordmark?: boolean;
   plainBrand?: boolean;
   centerHome?: boolean;
 };
 
-export default function AnalystNavigation({ userName, userRole, compact = false, centralAdmin = false, plainBrand = false, centerHome = false }: AnalystNavigationProps) {
+export default function AnalystNavigation({ userName, userRole, compact = false, centralAdmin = false, originalWordmark = false, plainBrand = false, centerHome = false }: AnalystNavigationProps) {
   const role = centralAdmin ? "Admin Central FINSER" : userRole === "ANALISTA_APROBACION" ? "Analista" : userRole;
   const initials = userName.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join("").toUpperCase();
-  const headerClass = [styles.header, compact && styles.compact, plainBrand && styles.plainBrand, centerHome && styles.centerHome].filter(Boolean).join(" ");
+  const headerClass = [styles.header, compact && styles.compact, plainBrand && styles.plainBrand, centerHome && styles.centerHome, originalWordmark && styles.originalBrand].filter(Boolean).join(" ");
   return <header className={headerClass}>
     <Link className={styles.brand} href="/dashboard/aprobaciones/centro" aria-label="FINSER PAY, Centro del analista">
       {centerHome ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img className={styles.centerWordmark} src="/branding/finserpay-wordmark-transparent.png" width={192} height={48} alt="FINSER PAY" />
-      ) : <FinserBrand wordmarkOnly={plainBrand} mini dark={!plainBrand} plainMark accentPay showTagline={false} />}
+      ) : <FinserBrand wordmarkOnly={plainBrand} mini dark={!plainBrand} originalWordmark={originalWordmark} plainMark accentPay showTagline={false} />}
     </Link>
     <div className={styles.account}>
       <AttentionNotificationBell />

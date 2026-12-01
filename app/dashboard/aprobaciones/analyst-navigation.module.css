@@ -63,3 +63,10 @@
   .centerHome .profile { gap: 6px; }
   .centerHome .identity { max-width: min(29vw, 112px); font-size: 13px; }
 }
+
+@media (max-width: 380px) {
+  .originalBrand { padding-inline: 12px; gap: 8px; }
+  .originalBrand .account { gap: 6px; }
+  .originalBrand .profile { gap: 5px; }
+  .originalBrand .identity { max-width: 56px; }
+}
