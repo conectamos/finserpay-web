@@ -1,16 +1,18 @@
 import Link from "next/link";
+import { Filter, X } from "lucide-react";
 import { notFound, redirect } from "next/navigation";
-import { AppShell, Button, Card, DataTable, Select } from "@/app/_components/finser-ui";
+import { Button, Card, Select } from "@/app/_components/finser-ui";
 import { requireAdminDashboardAccess } from "@/lib/dashboard-access";
 import { isFinserPayCentralAlly } from "@/lib/aliados";
 import { DelinquencyScopeError, delinquencyDetailHref, resolveDelinquencyDetailScope } from "@/lib/delinquency-detail-access";
 import { ensureCreditAbonoAuditColumns } from "@/lib/credit-abono-audit";
 import { getCreditDisplayNumbers } from "@/lib/credit-display-number-server";
 import prisma from "@/lib/prisma";
-import AdminSidebar from "../../_components/admin-sidebar";
-import AdminWorkspaceTopbar from "../../_components/admin-workspace-topbar";
+import FinserNavigation from "../../_components/finser-navigation";
 import { getDelinquencyDetailData } from "../../_lib/delinquency-detail-data";
 import DelinquencyWorkspace from "./delinquency-workspace";
+import portfolioStyles from "../cartera.module.css";
+import styles from "./mora.module.css";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Detalle de mora | FINSER PAY" };
@@ -49,37 +51,85 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
   ]);
   const exportParams = scope.aliadoId ? `?aliadoId=${scope.aliadoId}` : "";
 
-  return <AppShell className="fp-delinquency-shell" sidebar={<AdminSidebar activeHref="/dashboard/cartera/detalle-mora" adminCentral={scope.adminCentral} nombreUsuario={session.nombre} rolUsuario={session.rolNombre} />}>
-    <AdminWorkspaceTopbar parent="Cartera" current="Detalle de mora" userName={session.nombre} userRole={session.rolNombre} accentAvatar />
-    <main className="min-w-0">
-    <DelinquencyWorkspace detail={detail} canViewBalances={scope.adminCentral} scopeLabel={scope.scopeLabel} updatedAt={updatedAt}
-      exportHref={`/api/dashboard/cartera/detalle-mora/export${exportParams}`} creditLinks={creditLinks} initialMode={requestedType === "vendedor" ? "vendedores" : "sedes"}
-      filters={scope.adminCentral ? <form action="/dashboard/cartera/detalle-mora" method="get" className="flex flex-wrap items-end gap-2">
-        <label className="text-sm font-semibold">Aliado
-          <Select name="aliadoId" defaultValue={scope.aliadoId || ""} className="mt-1 min-w-52">
-            <option value="">Todos los aliados</option>
-            {allies.map(ally => <option key={ally.id} value={ally.id}>{ally.nombre}</option>)}
-          </Select>
-        </label>
-        <Button variant="secondary" type="submit">Consultar</Button>
-      </form> : undefined} />
-    {selectedGroup ? <Card id="creditos-en-mora" className="scroll-mt-4 p-4 sm:p-5">
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="text-xl font-bold">Créditos en mora · {selectedGroup.name}</h2>
-          <p className="mt-1 text-sm text-[var(--fp-muted)]">{selectedCredits.length} créditos · {scope.scopeLabel}</p></div>
-        <Link href={delinquencyDetailHref(scope.aliadoId)} className="fp-ui-button is-secondary">Cerrar detalle</Link>
-      </div>
-      <DataTable><table className="w-full min-w-[720px] text-sm">
-        <thead className="bg-[var(--fp-bg)] text-[var(--fp-muted)]"><tr>
-          {["Número de crédito", "Cliente", "Cédula", "Sede", "Vendedor", "Días de mora"].map(label => <th key={label} scope="col" className="px-4 py-3 text-left font-medium">{label}</th>)}
-        </tr></thead>
-        <tbody>{selectedCredits.length ? selectedCredits.map(credit => <tr key={credit.id} className="border-t border-[var(--fp-border)]">
-          <td className="px-4 py-3 font-semibold">{displayNumbers.get(credit.id) || credit.folio}</td>
-          <td className="px-4 py-3">{credit.clienteNombre}</td><td className="px-4 py-3">{credit.clienteDocumento || "—"}</td>
-          <td className="px-4 py-3">{credit.sedeNombre}</td><td className="px-4 py-3">{credit.sellerNombre}</td><td className="px-4 py-3 tabular-nums">{credit.diasMora}</td>
-        </tr>) : <tr><td colSpan={6} className="px-4 py-6 text-center text-[var(--fp-muted)]">Este grupo no tiene créditos en mora.</td></tr>}</tbody>
-      </table></DataTable>
-    </Card> : null}
-    </main>
-  </AppShell>;
+  return (
+    <div className={portfolioStyles.page}>
+      <FinserNavigation
+        admin
+        adminCentral={scope.adminCentral}
+        nombreUsuario={session.nombre}
+        rolUsuario={session.rolNombre}
+        variant="requests"
+        activeSection="portfolio"
+        originalWordmark
+      />
+
+      <main className={portfolioStyles.content}>
+        <DelinquencyWorkspace
+          key={scope.aliadoId ?? "consolidado"}
+          detail={detail}
+          canViewBalances={scope.adminCentral}
+          scopeLabel={scope.scopeLabel}
+          updatedAt={updatedAt}
+          exportHref={"/api/dashboard/cartera/detalle-mora/export" + exportParams}
+          creditLinks={creditLinks}
+          initialMode={requestedType === "vendedor" ? "vendedores" : "sedes"}
+          filters={scope.adminCentral ? (
+            <form action="/dashboard/cartera/detalle-mora" method="get" className={portfolioStyles.filterForm}>
+              <label>
+                <span>Aliado</span>
+                <Select name="aliadoId" defaultValue={scope.aliadoId || ""} className={portfolioStyles.allySelect}>
+                  <option value="">Todos los aliados</option>
+                  {allies.map(ally => <option key={ally.id} value={ally.id}>{ally.nombre}</option>)}
+                </Select>
+              </label>
+              <Button type="submit">
+                <Filter size={16} aria-hidden="true" />
+                Consultar
+              </Button>
+            </form>
+          ) : undefined}
+        >
+          {selectedGroup ? (
+            <Card id="creditos-en-mora" className={styles.detail} aria-labelledby="creditos-en-mora-titulo">
+              <div className={styles.detailHeader}>
+                <div>
+                  <h2 id="creditos-en-mora-titulo" className={portfolioStyles.sectionTitle}>Créditos en mora · {selectedGroup.name}</h2>
+                  <p>{selectedCredits.length} créditos · {scope.scopeLabel}</p>
+                </div>
+                <Link href={delinquencyDetailHref(scope.aliadoId)} className="fp-ui-button is-secondary">
+                  <X size={16} aria-hidden="true" />
+                  Cerrar detalle
+                </Link>
+              </div>
+              <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora del grupo">
+                <table className={styles.creditTable}>
+                  <thead>
+                    <tr>
+                      {["Número de crédito", "Cliente", "Cédula", "Sede", "Vendedor", "Días de mora"].map(label => (
+                        <th key={label} scope="col">{label}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedCredits.length ? selectedCredits.map(credit => (
+                      <tr key={credit.id}>
+                        <th scope="row">{displayNumbers.get(credit.id) || credit.folio}</th>
+                        <td>{credit.clienteNombre}</td>
+                        <td>{credit.clienteDocumento || "—"}</td>
+                        <td>{credit.sedeNombre}</td>
+                        <td>{credit.sellerNombre}</td>
+                        <td className={styles.danger}>{credit.diasMora}</td>
+                      </tr>
+                    )) : (
+                      <tr><td colSpan={6} className={styles.emptyCredits}>Este grupo no tiene créditos en mora.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          ) : null}
+        </DelinquencyWorkspace>
+      </main>
+    </div>
+  );
 }

@@ -13,6 +13,8 @@ const central = { nombre: "Central", rolNombre: "ADMIN", aliadoAccesoCodigo: "FI
 const ally = { nombre: "Aliado", rolNombre: "ADMIN", aliadoAccesoCodigo: "JG", aliadoAccesoId: 7, aliadoAccesoNombre: "JG COMPANY" };
 const allies = [{ id: 7, nombre: "JG COMPANY", codigo: "JG" }, { id: 8, nombre: "Otro aliado", codigo: "OTRO" }];
 const Empty = () => null;
+const Navigation = () => null;
+const styles = new Proxy({}, { get: (_, name) => String(name) });
 function load(file, dependencies) {
   const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
@@ -33,7 +35,8 @@ function harness(session = ally) {
     "react/jsx-runtime": jsxRuntime, "next/link": { default: Empty },
     "next/navigation": { notFound() { throw new Error("NOT_FOUND"); }, redirect() { throw new Error("REDIRECT"); } },
     "next/server": { NextResponse: { json: (body, init) => new Response(JSON.stringify(body), init) } },
-    "@/app/_components/finser-ui": { AppShell: Empty, Button: Empty, Card: Empty, DataTable: Empty, Select: Empty },
+    "@/app/_components/finser-ui": { Button: Empty, Card: Empty, DataTable: Empty, Select: Empty },
+    "lucide-react": { Filter: Empty, X: Empty },
     "@/lib/dashboard-access": { requireAdminDashboardAccess: async () => { if (!session) throw new Error("REDIRECT"); return { session }; } },
     "@/lib/auth": { getSessionUser: async () => session }, "@/lib/roles": roles,
     "@/lib/aliados": allyRules, "@/lib/delinquency-detail-access": access,
@@ -41,7 +44,10 @@ function harness(session = ally) {
     "@/lib/prisma": { default: { aliado: { findMany: async args => { calls.catalog.push(args); return allies; } } } },
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async ids => { calls.numbers.push([...ids]); return new Map([[21, "0100000021"]]); } },
     "@/lib/dashboard-delinquency-view": { exportDashboardDelinquencyWorkbook: async (detail, permission) => { calls.workbook.push({ detail, permission }); return Buffer.from("fixture XLSX"); } },
-    "../../_components/admin-sidebar": { default: Empty }, "../../_components/admin-workspace-topbar": { default: Empty }, "./delinquency-workspace": { default: Empty },
+    "../../_components/finser-navigation": { default: Navigation },
+    "./delinquency-workspace": { default: Empty },
+    "../cartera.module.css": { default: styles },
+    "./mora.module.css": { default: styles },
   };
   const data = { getDelinquencyDetailData: async (aliadoId, viewingCentral) => {
     calls.data.push({ aliadoId, viewingCentral });
@@ -65,6 +71,8 @@ test("scope aliado ignora URL ajena y falla cerrado sin aliado; roles no admin d
 test("pantalla aliado recibe DTO sin saldos aunque fuerce permiso o alias central", async () => {
   const f = harness(); const tree = await f.render({ aliadoId: "8", includeAmounts: "true" });
   assert.deepEqual(f.calls.data, [{ aliadoId: 7, viewingCentral: false }]); assert.equal(f.calls.catalog.length, 0);
+  const navigation = nodes(tree).find(node => node.type === Navigation);
+  assert.equal(navigation.props.adminCentral, false);
   const workspace = nodes(tree).find(node => node.props?.detail && node.props?.exportHref);
   assert.equal(workspace.props.canViewBalances, false);
   assert.doesNotMatch(JSON.stringify(workspace.props), /overdueBalance|totalBalance|84661777|1400000000/);
@@ -76,6 +84,10 @@ test("central con aliado seleccionado conserva importes y central sin filtro ve 
   for (const params of [{ aliadoId: "7" }, {}]) {
     const f = harness(central); const tree = await f.render(params);
     assert.deepEqual(f.calls.data, [{ aliadoId: params.aliadoId ? 7 : null, viewingCentral: true }]);
+    const navigation = nodes(tree).find(node => node.type === Navigation);
+    assert.equal(navigation.props.adminCentral, true);
+    assert.equal(navigation.props.activeSection, "portfolio");
+    assert.equal(navigation.props.originalWordmark, true);
     const workspace = nodes(tree).find(node => node.props?.detail && node.props?.exportHref);
     assert.equal(workspace.props.detail.overdueBalance, 84_661_777); assert.equal(workspace.props.canViewBalances, true);
   }
