@@ -43,3 +43,23 @@
 .header.plainBrand .brand{background:transparent;box-shadow:none;border-radius:0;padding:0}
 
 .header.plainBrand .brand p{color:var(--fp-graphite)}.header.plainBrand .brand p span{color:var(--fp-client-green)}
+
+.centerHome { height: 64px; padding-inline: clamp(10px, 1.7vw, 28px); }
+.centerWordmark { display: block; width: 192px; height: 48px; object-fit: cover; }
+.centerHome .account { min-width: 0; gap: 22px; }
+.centerHome .account > button { border-color: transparent; background: transparent; color: white; }
+.centerHome .account > button:hover { background: rgb(255 255 255 / 12%); }
+.centerHome .account > button > span { top: 2px; right: 1px; background: var(--fp-lime); color: var(--fp-graphite); }
+.centerHome .account > button + details { border-left: 1px solid rgb(255 255 255 / 42%); padding-left: 22px; }
+.centerHome .profile { gap: 10px; min-height: 44px; }
+.centerHome .identity { max-width: min(30vw, 240px); font-size: 16px; }
+.centerHome .identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
+
+@media (max-width: 700px) {
+  .centerHome { gap: 8px; }
+  .centerWordmark { width: clamp(116px, 33vw, 155px); height: 38px; }
+  .centerHome .account { gap: 5px; }
+  .centerHome .account > button + details { padding-left: 10px; }
+  .centerHome .profile { gap: 6px; }
+  .centerHome .identity { max-width: min(29vw, 112px); font-size: 13px; }
+}

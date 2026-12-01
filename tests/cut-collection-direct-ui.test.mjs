@@ -20,6 +20,9 @@ function load(file, dependencies, globals = {}, cache = new Map()) {
       if (name === "@/app/_components/finser-confirm-dialog") {
         return load("app/_components/finser-confirm-dialog.tsx", dependencies, globals, cache);
       }
+      if (name === "@/lib/colombia-date") {
+        return load("lib/colombia-date.ts", dependencies, globals, cache);
+      }
       if (name === "@/lib/cut-risk-presentation") {
         return load("lib/cut-risk-presentation.ts", dependencies, globals, cache);
       }
@@ -63,11 +66,11 @@ function reportFixture() {
   };
 }
 
-function nodes(node, predicate) {
-  if (!node || typeof node !== "object") return [];
+function nodes(node, predicate, visibleOnly = false) {
+  if (!node || typeof node !== "object" || (visibleOnly && node.props?.hidden)) return [];
   return [
     ...(predicate(node) ? [node] : []),
-    ...[node.props?.children].flat(Infinity).flatMap(child => nodes(child, predicate)),
+    ...[node.props?.children].flat(Infinity).flatMap(child => nodes(child, predicate, visibleOnly)),
   ];
 }
 
@@ -185,15 +188,15 @@ function harness(respond = () => reportFixture()) {
       render();
     },
     change(label, value) {
-      const field = nodes(tree, node => node.type === "label" && normalized(text(node)).startsWith(label))[0];
+      const field = nodes(tree, node => node.type === "label" && normalized(text(node)).startsWith(label), true)[0];
       const control = (field && nodes(field, node => ["select", "input"].includes(node.type))[0]) ||
-        nodes(tree, node => ["select", "input"].includes(node.type) && node.props["aria-label"] === label)[0];
+        nodes(tree, node => ["select", "input"].includes(node.type) && node.props["aria-label"] === label, true)[0];
       assert.ok(control, label);
       control.props.onChange({ target: { value } });
       render();
     },
     async click(pattern) {
-      const control = nodes(tree, node => (node.type === "button" || node.props.role === "radio") && pattern.test(name(node)))[0];
+      const control = nodes(tree, node => (node.type === "button" || node.props.role === "radio") && pattern.test(name(node)), true)[0];
       assert.ok(control, `No se encontró el control ${pattern}`);
       assert.ok(!control.props.disabled, `El control ${pattern} está deshabilitado`);
       if (control.props.type === "submit") nodes(tree, node => node.type === "form")[0].props.onSubmit({ preventDefault() {} });
@@ -275,6 +278,7 @@ test("tres cortes agregados fuera de orden se comparan y se envían en el mismo 
     return query.get("format") === "risk" ? comparisonForUrl(url) : reportWithRiskForUrl(url);
   });
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   app.change("Sede", "8");
   await app.click(/^Consultar corte$/);
@@ -320,6 +324,7 @@ test("la matriz distingue premaduro y maduro sin aplicarles niveles FPD ni mostr
       : metric.label === "FPD MADURO" ? { ...metric, cases: 0, eligible: 0, pending: 5, unavailable: 0 } : metric) };
   });
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   const riskSection = app.find(node => node.type === "section" && node.props["aria-labelledby"] === "early-risk-title")[0];
   const table = nodes(riskSection, node => node.type === "table")[0];
   assert.deepEqual(nodes(table, node => node.type === "th" && node.props.scope === "col").map(node => normalized(text(node))),
@@ -346,6 +351,7 @@ test("la matriz distingue premaduro y maduro sin aplicarles niveles FPD ni mostr
 test("el selector valida año, evita duplicados, limita seis fechas y permite retirar el corte principal", async () => {
   const app = harness(url => url.includes("format=risk") ? comparisonForUrl(url) : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   await app.click(/^Agregar corte$/);
   assert.match(app.text(), /Ese corte ya está en la comparación/);
   app.change("Año para comparar", "1999");
@@ -386,6 +392,7 @@ test("flechas accesibles y arrastre fijan el orden manual para la tabla, el PDF 
   const app = harness((url, options) => options?.method === "POST" ? { ok: true, recipient: "+573001234567" }
     : url.includes("format=risk") ? comparisonForUrl(url) : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   await app.click(/^Consultar corte$/);
   await app.settle();
@@ -426,6 +433,7 @@ test("flechas accesibles y arrastre fijan el orden manual para la tabla, el PDF 
 test("el agarre usa captura y coordenadas de puntero, valida destino y mueve una sola vez", async () => {
   const app = harness(url => url.includes("format=risk") ? comparisonForUrl(url) : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   for (const day of [17, 2]) {
     app.change("Mes para comparar", "10");
     app.change("Día para comparar", String(day));
@@ -499,6 +507,7 @@ test("una comparación fallida impide exportar o enviar hasta reintentar con éx
     ? fail ? { error: "No se pudo consultar riesgo." } : comparisonForUrl(url)
     : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   await app.click(/^Consultar corte$/);
   await app.settle();
@@ -519,6 +528,7 @@ test("WhatsApp envía directamente al aliado aplicado con los filtros consultado
   const app = harness((url, options) => options?.method === "POST"
     ? { ok: true, recipient: "+573001234567" } : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   assert.equal(app.find(node => node.type === "button" && name(node) === "Enviar por WhatsApp")[0].props.disabled, true);
   assert.match(app.text(), /Selecciona un aliado y pulsa Consultar corte/);
   app.change("Aliado", "4");
@@ -563,6 +573,7 @@ test("cambiar el aliado bloquea ambos envíos hasta consultar y mantiene el PDF 
       aliados: [...report.options.aliados, { id: 5, nombre: "Segundo aliado" }] } };
   });
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   await app.click(/^Consultar corte$/);
   await app.settle();
@@ -600,6 +611,7 @@ test("WhatsApp bloquea envíos simultáneos mientras el servidor responde", asyn
   const app = harness((url, options) => options?.method === "POST"
     ? new Promise(resolve => { finishSend = resolve; }) : reportWithRiskForUrl(url));
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   await app.click(/^Consultar corte$/);
   await app.settle();
@@ -624,6 +636,7 @@ test("un fallo de red de WhatsApp informa incertidumbre y conserva la clave al r
     return { ok: true, recipient: "+573001234567" };
   });
   await app.settle();
+  await app.click(/^Riesgo temprano$/);
   app.change("Aliado", "4");
   await app.click(/^Consultar corte$/);
   await app.settle();
@@ -639,36 +652,69 @@ test("un fallo de red de WhatsApp informa incertidumbre y conserva la clave al r
   assert.match(app.text(), /Envío por WhatsApp aceptado/);
 });
 
-test("la consulta inicial es GET y presenta los seis indicadores financieros sin depender de su orden", async () => {
-  const app = harness();
+test("la consulta inicial es GET y el resumen presenta sus indicadores y la distribución real", async () => {
+  const report = reportFixture();
+  report.warnings = ["Una cuota requiere revisión."];
+  const app = harness(() => report);
   assert.match(app.html(), /Consultando cronogramas y pagos/);
   await app.settle();
   assert.equal(app.requests.length, 1);
   assert.deepEqual(app.requests[0], { url: "/api/reportes/recaudo-por-corte?day=2&month=11&year=2026&status=todos", method: "GET", cache: "no-store" });
   for (const [label, value] of [
     ["Créditos del corte", "2"], ["Recaudo esperado", money(300)], ["Recaudo recibido", money(120)],
-    ["Pendiente por recaudar", money(180)], ["Cumplimiento", "40 %"], ["Clientes pendientes", "2"],
+    ["Pendiente por recaudar", money(180)], ["Cumplimiento", "40 %"], ["Clientes pendientes", "2"], ["Brecha al 90 %", money(150)],
   ]) expectMetric(app, label, value);
   const footer = app.find(node => node.type === "tfoot")[0];
   const footerText = normalized(text(footer));
   for (const value of [300, 50, 120, 180]) assert.ok(footerText.includes(normalized(money(value))));
-  assert.match(app.text(), /Incluido en recibido Anticipos del corte/);
-  assert.match(app.text(), /Fuera del corte Recuperación de cuotas anteriores/);
-  assert.match(app.text(), /Fuera del corte Anticipos de cuotas futuras/);
+  const disclosures = app.find(node => node.type === "details" && nodes(node, child => child.type === "summary").length);
+  const distribution = disclosures.find(node => nodes(node, child => child.type === "summary" && name(child) === "Distribución de pagos").length);
+  const observations = disclosures.find(node => nodes(node, child => child.type === "summary" && /^Observaciones del corte \(\s*1\s*\)$/.test(name(child))).length);
+  assert.ok(distribution && !distribution.props.open);
+  assert.ok(observations && !observations.props.open);
+  const distributionText = normalized(text(distribution));
+  for (const [label, value] of [
+    ["Incluido en recibido Anticipos del corte", 50],
+    ["Fuera del corte Recuperación de cuotas anteriores", 25],
+    ["Fuera del corte Anticipos de cuotas futuras", 75],
+  ]) assert.ok(distributionText.includes(normalized(`${label} ${money(value)}`)));
+  assert.match(normalized(text(observations)), /Una cuota requiere revisión/);
   assert.doesNotMatch(app.html(), /proyecci[oó]n|Vista previa|Historial y comparación|Guardar/i);
 });
 
-test("cambiar corte y filtros consulta directamente y exporta los mismos filtros sin POST", async () => {
+test("las pestañas conservan el corte, los filtros y sus cifras al navegar y exportar", async () => {
   const app = harness(url => {
-    const report = reportFixture();
+    const report = reportWithRiskForUrl(url);
     const query = new URL(url, "https://example.test").searchParams;
     if (query.get("day") === "17") {
-      report.cutDate = "2025-10-17";
-      report.filters = { day: 17, month: 10, year: 2025, aliadoId: 4, sedeId: 8, status: "parcial" };
+      const row = { ...report.rows[1], dueDate: report.cutDate, expected: 100.1, installmentAmount: 100.1, received: 40.2, pending: 59.9 };
+      const payment = { ...row.payments[0], amount: 40.2, appliedNow: 40.2, received: 40.2 };
+      report.rows = [
+        { ...row, payments: [payment] },
+        { ...row, key: "20:2", creditId: 20, folio: "C-20", payments: [{ ...payment, id: 22 }] },
+      ];
+      report.summary = { ...report.summary, expected: 200.2, received: 80.4, pending: 119.8, completion: 40.16, pendingClients: 1, priorPayments: 0 };
     }
     return report;
   });
   await app.settle();
+  const tabLabels = ["Resumen", "Riesgo temprano", "Detalle de cuotas"];
+  function expectActiveTab(activeLabel) {
+    const tabs = app.find(node => node.props.role === "tab");
+    assert.deepEqual(tabs.map(name), tabLabels);
+    const panels = app.find(node => node.props.role === "tabpanel");
+    assert.equal(panels.length, tabLabels.length);
+    for (const tab of tabs) {
+      const active = name(tab) === activeLabel;
+      const panel = panels.find(node => node.props.id === tab.props["aria-controls"]);
+      assert.ok(panel);
+      assert.equal(panel.props["aria-labelledby"], tab.props.id);
+      assert.equal(Boolean(panel.props.hidden), !active);
+      assert.equal(tab.props["aria-selected"], active);
+      assert.equal(tab.props.tabIndex, active ? 0 : -1);
+    }
+  }
+  expectActiveTab("Resumen");
   assert.deepEqual(app.find(node => node.type === "input" && node.props.type === "radio").map(node => [node.props.value, node.props.checked]), [[2, true], [17, false]]);
   for (const label of ["02", "17", "Mes", "Año", "Aliado", "Sede", "Estado"]) expectVisibleFilter(app, label);
   assert.equal(app.find(node => node.type === "button" && /Más filtros/.test(name(node))).length, 0);
@@ -687,6 +733,28 @@ test("cambiar corte y filtros consulta directamente y exporta los mismos filtros
   assert.ok(app.requests[1].url.endsWith(`?${expected}`));
   assert.ok(app.replacedUrls[0].endsWith(`?${expected}`));
   assert.equal(analysisFilters(), expected, "El análisis se actualiza con los filtros consultados");
+  for (const label of ["Riesgo temprano", "Resumen", "Detalle de cuotas"]) {
+    await app.click(new RegExp(`^${label}$`));
+    await app.settle();
+    expectActiveTab(label);
+    assert.equal(app.requests.length, 2);
+    assert.equal(app.replacedUrls.length, 1);
+    assert.equal(analysisFilters(), expected);
+  }
+  assert.match(app.text(), /17 de octubre de 2025 Corte transcurrido Aliado prueba Sede prueba Parcial/);
+  for (const [label, value] of [["Mes", 10], ["Año", 2025], ["Aliado", 4], ["Sede", 8], ["Estado", "parcial"]]) {
+    const field = app.find(node => node.type === "label" && normalized(text(node)).startsWith(label))[0];
+    assert.equal(nodes(field, node => ["select", "input"].includes(node.type))[0].props.value, value);
+  }
+  assert.equal(tableRows(app).length, 2);
+  for (const [label, value] of [
+    ["Créditos del corte", "2"], ["Clientes pendientes", "1"], ["Cumplimiento", "40,16 %"],
+    ["Recaudo esperado", money(200.2)], ["Recaudo recibido", money(80.4)], ["Pendiente por recaudar", money(119.8)],
+    ["Brecha al 90 %", money(99.78)],
+  ]) expectMetric(app, label, value);
+  const progress = app.find(node => node.props.role === "progressbar" && node.props["aria-label"] === "Cumplimiento del corte 40,16 %")[0];
+  assert.ok(nodes(progress, node => node.props.style?.width === "40.16%").length);
+  assert.match(app.text(), /Meta 90 %/);
   await app.click(/^Exportar a Excel$/);
   assert.ok(app.requests.at(-1).url.endsWith(`?${expected}&format=xlsx`));
   assert.deepEqual(app.downloads, [{ href: "blob:local-test", name: "recaudo-por-corte-2025-10-17.xlsx" }]);
@@ -694,9 +762,30 @@ test("cambiar corte y filtros consulta directamente y exporta los mismos filtros
   assert.ok(app.requests.every(request => !/projectionId|historyPage/.test(request.url)));
 });
 
+test("un corte futuro conserva anticipos, brecha precisa y el día de Colombia", async () => {
+  const report = { ...reportFixture(), asOf: "2026-11-02T03:00:00Z" };
+  const paidAt = "2026-11-01T20:00:00Z";
+  const row = report.rows[1];
+  report.rows = [{ ...row, expected: 1000, installmentAmount: 1000, received: 899.7, pending: 100.3, priorPayments: 899.7,
+    lastPaymentAt: paidAt, payments: [{ ...row.payments[0], paidAt, createdAt: paidAt, amount: 899.7, appliedBefore: 899.7,
+      appliedNow: 899.7, received: 899.7, previous: true }] }];
+  report.summary = { ...report.summary, expected: 1000, received: 899.7, pending: 100.3, completion: 89.97,
+    creditsCount: 1, pendingClients: 1, priorPayments: 899.7, previousRecovery: 0, futureAdvances: 0 };
+  const app = harness(() => report);
+  await app.settle();
+  assert.match(app.text(), /02 de noviembre de 2026 Corte por vencer/);
+  expectMetric(app, "Cumplimiento", "89,97 %");
+  expectMetric(app, "Recaudo recibido", money(899.7));
+  expectMetric(app, "Brecha al 90 %", money(0.3));
+  const stamp = app.find(node => node.type === "time" && node.props.dateTime === report.asOf);
+  assert.equal(stamp.length, 1);
+  assert.match(normalized(text(stamp[0])), /^01 .*10:00:00 p\.\s*m\.$/i);
+});
+
 test("el detalle mantiene la aplicación real del pago y distingue los anticipos incluidos", async () => {
   const app = harness();
   await app.settle();
+  await app.click(/^Detalle de cuotas$/);
   await app.click(/^Ver pagos de/);
   assert.match(app.html(), /Pagos de la cuota 1/);
   assert.match(app.html(), /Aplicado a esta cuota/);
@@ -746,6 +835,7 @@ test("página 2 mantiene totales globales y Excel exporta todo el corte filtrado
   await app.click(/^Consultar corte$/);
   await app.settle();
 
+  await app.click(/^Detalle de cuotas$/);
   assert.equal(tableRows(app).length, 25);
   assert.match(app.text(), /Mostrando 1\s*–\s*25 de 27 cuotas/);
   const totals = () => normalized(text(app.find(node => node.type === "tfoot")[0]));
@@ -784,6 +874,7 @@ test("el recibido conciliado sin fecha individual conserva su valor sin presenta
   await app.settle();
   assert.match(app.html(), /no permite separar su fecha individual; no se clasifica como anticipo/);
   expectMetric(app, "Recaudo recibido", money(120));
+  await app.click(/^Detalle de cuotas$/);
   await app.click(/^Ver pagos de/);
   assert.equal(data.rows[0].received, data.rows[0].payments.reduce((total, payment) => total + payment.received, 0) + data.rows[0].reconciledReceived);
   assert.match(app.html(), /Efectivo conciliado por cuota \(incluido en recibido\): <strong>\$ 50<\/strong>/);
@@ -801,7 +892,8 @@ test("vacío, esperado cero y error se muestran sin pedir guardar una proyecció
   const empty = harness(() => ({ ...reportFixture(), rows: [], summary: { ...reportFixture().summary, creditsCount: 0, expected: 0, received: 0, pending: 0, completion: null, pendingClients: 0, priorPayments: 0 } }));
   await empty.settle();
   assert.match(empty.html(), /No hay cuotas con estos filtros/);
-  assert.match(empty.html(), /No aplica/);
+  expectMetric(empty, "Cumplimiento", "No aplica");
+  expectMetric(empty, "Brecha al 90 %", "No aplica");
   assert.doesNotMatch(empty.html(), /NaN|Infinity|guardar|proyecci[oó]n/i);
   const error = harness(() => ({ ok: false, error: "No fue posible consultar las cuotas" }));
   await error.settle();

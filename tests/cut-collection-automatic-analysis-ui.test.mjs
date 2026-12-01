@@ -104,7 +104,7 @@ function harness(respond = async () => fixture()) {
   };
 }
 
-test("análisis: acumula con anticipos, explica la referencia 90 y compara FPD a la misma edad con base parcial", async () => {
+test("análisis: acumula con anticipos y conserva la edad y la comparación de FPD con base parcial", async () => {
   const app = harness();
   assert.match(app.text(), /Analizando el corte/);
   await app.settle();
@@ -113,26 +113,31 @@ test("análisis: acumula con anticipos, explica la referencia 90 y compara FPD a
   for (const [key, value] of new URLSearchParams(initialQuery)) assert.equal(params.get(key), value);
   assert.equal(params.get("format"), "analysis");
   assert.equal(app.requests[0].cache, "no-store");
-  assert.match(app.text(), /Estado del corte 65 % Por debajo de la referencia/);
-  assert.ok(app.text().includes(normalized(`Brecha al 90 % ${money(250)}`)));
-  assert.match(app.text(), /Importe adicional para alcanzar la referencia operativa del 90 %/);
   assert.match(app.text(), /incluidos anticipos/);
-  assert.match(app.text(), /Sin historial completo a la misma edad/);
-  assert.match(app.text(), /Todos los estados de cuota, con el aliado y la sede aplicados/);
-  assert.match(app.text(), /5 puntos porcentuales por debajo.*día 3 en ambos cortes.*base disponible/);
-  const table = app.find(node => node.type === "table")[0];
-  assert.deepEqual(nodes(table, node => node.type === "thead").flatMap(head => nodes(head, node => node.type === "th").map(node => normalized(content(node)))), ["Corte y edad", "Cumplimiento Acumulado", "FPD 3 Al día 3", "FPD 7 Al día 7", "FPD 15 Al día 15"]);
+  assert.match(app.text(), /Para evaluar la evolución se necesitan cortes con la misma edad/);
+  assert.match(app.text(), /todos los estados de cuota, con el aliado y la sede aplicados/);
+  assert.doesNotMatch(app.text(), /Análisis automático|Brecha al 90/);
+  const [table, riskTable] = app.find(node => node.type === "table");
+  const headings = table => nodes(table, node => node.type === "thead").flatMap(head => nodes(head, node => node.type === "th").map(node => normalized(content(node))));
+  assert.deepEqual(headings(table), ["Corte y edad", "Cumplimiento"]);
+  assert.deepEqual(headings(riskTable), ["Corte", "FPD 3", "FPD 7", "FPD 15"]);
   assert.deepEqual(nodes(table, node => node.type === "time").map(node => node.props.dateTime), ["2026-10-17", "2026-11-02"]);
-  assert.match(normalized(content(table)), /20 días transcurridos.*4 días transcurridos/);
+  assert.match(normalized(content(table)), /20 días transcurridos 90 %.*4 días transcurridos 65 %/);
+  const activeCut = nodes(table, node => node.props["aria-current"] === "date")[0];
+  assert.equal(nodes(activeCut, node => node.type === "time")[0].props.dateTime, "2026-11-02");
+  const riskDisclosure = app.find(node => node.type === "details" && normalized(content(node)).startsWith("Comparar FPD"))[0];
+  assert.ok(riskDisclosure);
+  assert.match(normalized(content(riskDisclosure)), /5 % Base parcial Pendiente Pendiente.*5 puntos porcentuales por debajo.*día 3 de ambos cortes.*Base parcial por maduración o datos/);
   assert.doesNotMatch(app.text(), /\d+ de \d+|Por madurar:\s*\d+|Sin datos:\s*\d+/);
   assert.doesNotMatch(app.html(), /NaN|Infinity/);
 });
 
-test("análisis: 89,97 % mantiene su precisión y no parece alcanzar la referencia del 90 %", async () => {
+test("análisis: el comparativo conserva la precisión del cumplimiento de 89,97 %", async () => {
   const data = fixture(); data.cuts[0].summary = summary(899.7);
   const app = harness(async () => data); await app.settle();
-  assert.match(app.text(), /Estado del corte 89,97 % Por debajo de la referencia/);
-  assert.ok(app.text().includes(normalized(`Brecha al 90 % ${money(0.3)}`)));
+  const table = app.find(node => node.type === "table")[0];
+  const activeCut = nodes(table, node => node.props["aria-current"] === "date")[0];
+  assert.match(normalized(content(activeCut)), /89,97 %/);
 });
 
 test("análisis: Top 5 usa saldo cobrable, reordena por FPD evaluable; sedes conservan aliado", async () => {
@@ -140,9 +145,10 @@ test("análisis: Top 5 usa saldo cobrable, reordena por FPD evaluable; sedes con
   const names = () => app.find(node => node.type === "ol").flatMap(list => nodes(list, node => node.type === "li").map(item => nodes(item, node => node.type === "strong")[0]).map(content));
   assert.deepEqual(names(), ["Aliado 6", "Aliado 5", "Aliado 4", "Aliado 3", "Aliado 2"]);
   assert.ok(app.text().includes(normalized(money(2000))));
-  assert.match(app.text(), /excluye créditos con paz y salvo/);
+  assert.match(app.text(), /Excluye créditos con paz y salvo/);
   app.order("risk");
   assert.deepEqual(names(), ["Aliado 5", "Aliado 4", "Aliado 3", "Aliado 2", "Aliado 1"]);
+  assert.match(app.text(), /Mayor FPD 3 primero.*grupos evaluables con casos de riesgo/);
   app.click("Sedes");
   assert.deepEqual(names(), ["Sede Centro"]);
   assert.match(app.text(), /Sede Centro Aliado propietario/);
@@ -162,19 +168,20 @@ test("análisis: no prioriza grupos sin saldo ni riesgo y no llama parcial a una
   assert.equal(app.find(node => node.type === "ol").length, 0);
 });
 
-test("análisis: corte futuro y esperado cero son neutrales; conciliación incompleta no presenta cero inventado", async () => {
+test("análisis: muestra una edad futura, el cumplimiento sin valor programado y la conciliación incompleta", async () => {
   const data = fixture(); data.cuts[0].ageDays = -2; data.cuts[0].summary = summary(950);
   const app = harness(async () => data); await app.settle();
-  const status = app.find(node => node.type === "span" && normalized(content(node)) === "Corte por vencer")[0];
-  assert.match(status.props.className, /is-neutral/);
-  assert.doesNotMatch(app.text(), /Por debajo de la referencia/);
+  const currentRow = () => nodes(app.find(node => node.type === "table")[0], node => node.props["aria-current"] === "date")[0];
+  assert.match(normalized(content(currentRow())), /En 2 días 95 %/);
   data.cuts[0].summary = summary(0, 0);
   app.setQuery(`${initialQuery}&test=zero`); await app.settle();
-  assert.match(app.text(), /Estado del corte No aplica Sin valor programado/);
-  assert.match(app.text(), /Brecha al 90 % No aplica/);
+  assert.match(normalized(content(currentRow())), /En 2 días No aplica/);
   data.cuts[0].summary = null;
+  data.warnings = ["No fue posible conciliar el corte.", "No fue posible conciliar el corte."];
   app.setQuery(`${initialQuery}&test=missing`); await app.settle();
-  assert.match(app.text(), /Estado del corte Pendiente Conciliación pendiente/);
+  assert.match(normalized(content(currentRow())), /En 2 días Pendiente Conciliación pendiente/);
+  const warnings = app.find(node => node.props["aria-label"] === "Alcance del análisis")[0];
+  assert.deepEqual(nodes(warnings, node => node.type === "li").map(node => normalized(content(node))), ["No fue posible conciliar el corte."]);
   assert.doesNotMatch(app.html(), /NaN|Infinity/);
 });
 

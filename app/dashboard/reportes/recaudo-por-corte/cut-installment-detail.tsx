@@ -96,34 +96,38 @@ export default function CutInstallmentDetail({ report, onExport, exporting, onVi
 
     {total === 0 ? <EmptyState className={styles.empty} title="No hay cuotas con estos filtros" description="Selecciona otro corte, aliado, sede o estado para consultar sus créditos y pagos." /> : <>
       <div className={styles.desktop}>
-        <DataTable className={styles.tableFrame}><table className={styles.table}>
-          <caption className={styles.srOnly}>Cuotas del corte del {dateLabel(report.cutDate)}. Página {currentPage} de {pageCount}. Fechas y horas de Colombia.</caption>
-          <thead><tr>
-            <th scope="col">Cliente / crédito</th><th scope="col">Aliado / sede</th><th scope="col">Cuota</th>
-            <th scope="col" className={styles.amount}>Esperado</th><th scope="col" className={styles.amount}>Recibido</th>
-            <th scope="col" className={styles.amount}>Pendiente</th><th scope="col">Estado / último pago</th>
-            <th scope="col"><span className={styles.srOnly}>Detalle de pagos</span></th>
-          </tr></thead>
-          <tbody>{pageRows.map(row => <tr key={row.key}>
-            <th scope="row" className={styles.identity}>
-              <strong>{row.clientName}</strong><small>CC {row.document}</small><small>Crédito {row.folio} · Cuota {row.installment}</small>
-              {row.warning && <details className={styles.warning}><summary>Observación</summary><p>{row.warning}</p></details>}
-            </th>
-            <td className={styles.location}><span>{row.aliado}</span><small>{row.sede}</small></td>
-            <td><span>{moneyFormat.format(row.installmentAmount)}</span><small>Vence <time dateTime={row.dueDate}>{dateLabel(row.dueDate)}</time></small></td>
-            <td className={styles.amount}>{moneyFormat.format(row.expected)}</td>
-            <td className={styles.amount}><strong>{moneyFormat.format(row.received)}</strong><small>Anticipos: {moneyFormat.format(row.priorPayments)}</small></td>
-            <td className={styles.amount}>{moneyFormat.format(row.pending)}</td>
-            <td><StatusPill tone={statusTones[row.status]}>{statusLabels[row.status]}</StatusPill><small><LastPayment row={row} /></small></td>
-            <td className={styles.actionCell}><PaymentAction row={row} onViewPayments={onViewPayments} /></td>
-          </tr>)}</tbody>
-          <tfoot><tr>
-            <th scope="row" colSpan={2}>Total de las cuotas filtradas<small>{count} {total === 1 ? "cuota" : "cuotas"}</small></th>
-            <td>{moneyFormat.format(installmentTotal)}</td><td className={styles.amount}>{moneyFormat.format(summary.expected)}</td>
-            <td className={styles.amount}>{moneyFormat.format(summary.received)}<small>Anticipos: {moneyFormat.format(summary.priorPayments)}</small></td>
-            <td className={styles.amount}>{moneyFormat.format(summary.pending)}</td><td colSpan={2} />
-          </tr></tfoot>
-        </table></DataTable>
+        <DataTable className={styles.tableFrame}>
+          <div className={styles.tableRegion} role="region" tabIndex={0} aria-label="Cuotas filtradas del corte">
+            <table className={styles.table}>
+              <caption className={styles.srOnly}>Cuotas del corte del {dateLabel(report.cutDate)}. Página {currentPage} de {pageCount}. Fechas y horas de Colombia.</caption>
+              <thead><tr>
+                <th scope="col">Cliente / crédito</th><th scope="col">Aliado / sede</th><th scope="col">Cuota</th>
+                <th scope="col" className={styles.amount}>Esperado</th><th scope="col" className={styles.amount}>Recibido</th>
+                <th scope="col" className={styles.amount}>Pendiente</th><th scope="col">Estado / último pago</th>
+                <th scope="col"><span className={styles.srOnly}>Detalle de pagos</span></th>
+              </tr></thead>
+              <tbody>{pageRows.map(row => <tr key={row.key}>
+                <th scope="row" className={styles.identity}>
+                  <strong>{row.clientName}</strong><small>CC {row.document}</small><small>Crédito {row.folio} · Cuota {row.installment}</small>
+                  {row.warning && <details className={styles.warning}><summary>Observación</summary><p>{row.warning}</p></details>}
+                </th>
+                <td className={styles.location}><span>{row.aliado}</span><small>{row.sede}</small></td>
+                <td><span>{moneyFormat.format(row.installmentAmount)}</span><small>Vence <time dateTime={row.dueDate}>{dateLabel(row.dueDate)}</time></small></td>
+                <td className={styles.amount}>{moneyFormat.format(row.expected)}</td>
+                <td className={styles.amount}><strong>{moneyFormat.format(row.received)}</strong><small>Anticipos: {moneyFormat.format(row.priorPayments)}</small></td>
+                <td className={styles.amount}>{moneyFormat.format(row.pending)}</td>
+                <td><StatusPill tone={statusTones[row.status]}>{statusLabels[row.status]}</StatusPill><small><LastPayment row={row} /></small></td>
+                <td className={styles.actionCell}><PaymentAction row={row} onViewPayments={onViewPayments} /></td>
+              </tr>)}</tbody>
+              <tfoot><tr>
+                <th scope="row" colSpan={2}>Total de las cuotas filtradas<small>{count} {total === 1 ? "cuota" : "cuotas"}</small></th>
+                <td>{moneyFormat.format(installmentTotal)}</td><td className={styles.amount}>{moneyFormat.format(summary.expected)}</td>
+                <td className={styles.amount}>{moneyFormat.format(summary.received)}<small>Anticipos: {moneyFormat.format(summary.priorPayments)}</small></td>
+                <td className={styles.amount}>{moneyFormat.format(summary.pending)}</td><td colSpan={2} />
+              </tr></tfoot>
+            </table>
+          </div>
+        </DataTable>
       </div>
       <div className={styles.mobile}>
         <div className={styles.mobileList}>{pageRows.map(row => <MobileInstallment key={row.key} row={row} onViewPayments={onViewPayments} />)}</div>

@@ -1,12 +1,14 @@
 .detail { display: grid; gap: 16px; min-width: 0; color: var(--fp-graphite); }
 .header, .footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; }
 .titleLine { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
-.titleLine h2 { margin: 0; font-size: 22px; line-height: 1.25; letter-spacing: -.025em; }
+.titleLine h2 { margin: 0; font-size: clamp(1.125rem, 2.3vw, 1.375rem); font-weight: 750; line-height: 1.25; letter-spacing: -.025em; }
 .titleLine h2:focus-visible { outline: 3px solid var(--fp-lime); outline-offset: 3px; }
 .header p, .footer p { color: var(--fp-muted); font-size: 14px; line-height: 1.5; margin: 4px 0 0; }
 .header button, .paymentButton { white-space: nowrap; }
 .desktop { min-width: 0; }
-.tableFrame { background: var(--fp-surface); }
+.tableFrame { overflow: hidden; background: var(--fp-surface); }
+.tableRegion { min-width: 0; overflow-x: auto; overscroll-behavior-inline: contain; }
+.tableRegion:focus-visible { outline: 3px solid var(--fp-lime); outline-offset: -3px; }
 .table { width: 100%; min-width: 960px; border-collapse: collapse; border-spacing: 0; color: var(--fp-graphite); font-size: 14px; font-variant-numeric: tabular-nums; }
 .table th, .table td { padding: 12px; border-bottom: 1px solid var(--fp-border); text-align: left; vertical-align: middle; line-height: 1.4; }
 .table thead th { color: var(--fp-muted); background: var(--fp-bg); font-weight: 650; white-space: nowrap; }
@@ -19,7 +21,7 @@
 .table .amount { text-align: right; white-space: nowrap; }
 .table .actionCell { text-align: right; }
 .table tfoot th, .table tfoot td { border-top: 2px solid var(--fp-border); border-bottom: 0; font-weight: 700; background: var(--fp-bg); }
-.paymentButton { min-height: 40px; gap: 6px; }
+.paymentButton { min-height: 44px; gap: 6px; }
 .warning { margin-top: 4px; font-size: 13px; }
 .warning summary { min-height: 40px; padding: 8px 0; cursor: pointer; color: var(--fp-muted); }
 .warning p, .warningText { margin: 8px 0 0; padding: 8px; border-radius: var(--fp-radius-sm); background: var(--fp-amber-soft); font-weight: 400; overflow-wrap: anywhere; }
@@ -36,7 +38,9 @@
   .desktop { display: none; }
   .mobile { display: grid; min-width: 0; gap: 12px; }
   .mobileList, .mobileTotals { min-width: 0; border: 1px solid var(--fp-border); border-radius: var(--fp-radius-lg); background: var(--fp-surface); }
+  .mobileList { overflow: hidden; }
   .mobileRow + .mobileRow { border-top: 1px solid var(--fp-border); }
+  .mobileRow[open] > summary { background: var(--fp-bg); }
   .mobileRow > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; padding: 16px; cursor: pointer; list-style: none; }
   .mobileRow > summary::-webkit-details-marker { display: none; }
   .mobileRow > summary:focus-visible { outline-offset: -3px; border-radius: var(--fp-radius-md); }
@@ -48,7 +52,7 @@
   .mobileRow[open] .chevron { transform: rotate(180deg); }
   .mobileOverview { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
   .mobileOverview b { font-variant-numeric: tabular-nums; color: var(--fp-graphite); overflow-wrap: anywhere; }
-  .expanded { display: grid; gap: 12px; padding: 0 16px 16px; }
+  .expanded { display: grid; gap: 12px; padding: 16px; border-top: 1px solid var(--fp-border); }
   .expanded > button { justify-self: start; }
   .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin: 0; }
   .facts > div { min-width: 0; overflow-wrap: anywhere; }
