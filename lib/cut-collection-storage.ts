@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { assertCutUuid, CutCollectionError, cutDateFromFilters, type CutAccess } from "./cut-collection-access";
-import { captureCutSnapshot, buildCutRows, buildDirectCutRows, summarizeCutRows, measureEarlyRisk, buildCutAutomaticAnalysis } from "./cut-collection";
+import { captureCutSnapshot, buildCutRows, buildDirectCutRows, summarizeCutRows, measureEarlyRisk, measureMaturityApproval, buildCutAutomaticAnalysis } from "./cut-collection";
 import type { CutAutomaticAnalysis, CutCredit, CutFilters, CutHistory, CutReport, CutRiskComparisonItem, CutSnapshot } from "./cut-collection-types";
 
 export interface CutDb {
@@ -221,7 +221,10 @@ export function createCutCollectionStore(database: CutDatabase) {
         catch { throw new CutCollectionError("No se pudo calcular el análisis del corte con los datos disponibles.", 409); }
       }, transactionOptions);
     },
-    async directRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[]): Promise<CutRiskComparisonItem[]> {
+    async directRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: { includeMaturityApproval?: boolean }): Promise<CutRiskComparisonItem[]> {
+      if (options?.includeMaturityApproval && access.central !== true) {
+        throw new CutCollectionError("Solo el administrador central puede consultar el cumplimiento por maduración.", 403);
+      }
       const dates = comparisonDates(cutDates);
       return database.$transaction(async tx => {
         const scope = await branches(tx, access, filters);
@@ -234,7 +237,8 @@ export function createCutCollectionStore(database: CutDatabase) {
           // Match the main report: risk uses ally/site scope, independently of
           // the current installment status. All cuts share this database snapshot.
           return dates.map(cutDate => ({ cutDate, queriedAt,
-            earlyRisk: measureEarlyRisk(cohorts.get(cutDate)!, cutDate, queriedAt) }));
+            earlyRisk: measureEarlyRisk(cohorts.get(cutDate)!, cutDate, queriedAt),
+            ...(options?.includeMaturityApproval ? { maturityApproval: measureMaturityApproval(cohorts.get(cutDate)!, cutDate, queriedAt) } : {}) }));
         } catch (error) {
           throw new CutCollectionError(error instanceof Error ? error.message : "No se pudo conciliar el riesgo temprano de los cortes.", 409);
         }
@@ -292,8 +296,8 @@ export async function getCutCollectionReport(access: CutAccess, filters: CutFilt
 export async function getDirectCutCollectionReport(access: CutAccess, filters: CutFilters) {
   return (await defaultStore()).directReport(access, filters);
 }
-export async function getDirectCutRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[]): Promise<CutRiskComparisonItem[]> {
-  return (await defaultStore()).directRiskComparison(access, filters, cutDates);
+export async function getDirectCutRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: { includeMaturityApproval?: boolean }): Promise<CutRiskComparisonItem[]> {
+  return (await defaultStore()).directRiskComparison(access, filters, cutDates, options);
 }
 export async function getDirectCutAutomaticAnalysis(access: CutAccess, filters: CutFilters): Promise<CutAutomaticAnalysis> {
   return (await defaultStore()).directAutomaticAnalysis(access, filters);

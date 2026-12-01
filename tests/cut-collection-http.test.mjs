@@ -305,7 +305,7 @@ test("format=risk consulta hasta seis cortes en orden manual con alcance y filtr
     const response = await handler.GET(new Request(`${url}?${params}`));
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { reports: comparisonFor(dates) });
-    assert.deepEqual(handler.calls.risk, [[access, { ...filters, status }, dates]]);
+    assert.deepEqual(handler.calls.risk, [[access, { ...filters, status }, dates, { includeMaturityApproval: true }]]);
     for (const stage of ["read", "pdf", "excel", "email", "whatsapp", "legacyRead", "save"]) assert.equal(handler.calls[stage].length, 0, stage);
     assert.equal("projectionId" in handler.calls.parse[0], false);
     assertPrivate(response);
@@ -313,7 +313,7 @@ test("format=risk consulta hasta seis cortes en orden manual con alcance y filtr
   const selected = harness();
   const response = await selected.GET(new Request(`${url}?${query}&format=risk`));
   assert.deepEqual(await response.json(), { reports: comparisonFor([report.cutDate]) });
-  assert.deepEqual(selected.calls.risk, [[access, filters, [report.cutDate]]]);
+  assert.deepEqual(selected.calls.risk, [[access, filters, [report.cutDate], { includeMaturityApproval: true }]]);
 });
 
 test("riskCuts inválidos o repetidos se rechazan antes de consultar o enviar en todos los formatos de riesgo", async () => {
@@ -409,7 +409,7 @@ test("un alcance denegado en la comparación bloquea PDF y ambos envíos antes d
       : await handler.POST(deliveryRequest({ action: mode, params }));
     assert.equal(response.status, 403);
     assert.deepEqual(await response.json(), { error: "Sede no autorizada." });
-    assert.deepEqual(handler.calls.risk, [[access, filters, riskCuts]]);
+    assert.deepEqual(handler.calls.risk, [[access, filters, riskCuts, ...(mode === "risk" ? [{ includeMaturityApproval: true }] : [])]]);
     for (const stage of ["recipient", "pdf", "email", "whatsapp", "save"]) assert.equal(handler.calls[stage].length, 0, stage);
     assertPrivate(response);
   }

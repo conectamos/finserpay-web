@@ -39,7 +39,14 @@ export type CutSummary = {
 };
 export type CutHistory = { id: string; cutDate: string; createdAt: string; expected: number | null; received: number | null; pending: number | null; completion: number | null; rowCount: number | null; warning?: string };
 export type CutRiskMetric = { label: string; cases: number; eligible: number; pending: number; unavailable: number };
-export type CutRiskComparisonItem = { cutDate: string; queriedAt: string; earlyRisk: CutRiskMetric[] };
+export type CutMaturityMetric = {
+  label: "FPD INICIAL" | "FPD PRE MADURO" | "FPD MADURO";
+  approved: number; eligible: number; pending: number; unavailable: number;
+};
+export type CutRiskComparisonItem = {
+  cutDate: string; queriedAt: string; earlyRisk: CutRiskMetric[];
+  maturityApproval?: CutMaturityMetric[];
+};
 export type CutAnalysisPriority = {
   id: number | null; name: string; aliadoId?: number | null; aliado?: string;
   expected: number; received: number; pending: number; collectiblePending: number;

@@ -137,7 +137,11 @@ function harness(respond = () => reportFixture()) {
       if (url.includes("format=xlsx")) return { ok: true, blob: async () => new Blob(["local test workbook"]) };
       if (url.includes("format=pdf")) return { ok: true, blob: async () => new Blob(["%PDF-QA local fixture"], { type: "application/pdf" }) };
       const data = await respond(url, options);
-      return { ok: !data.error, json: async () => data };
+      // Tests concerned with the primary report use the standard comparison
+      // fixture for the child's separate read-only request. Explicit reports
+      // responses are kept intact, including malformed-payload test cases.
+      const payload = url.includes("format=risk") && data?.ok && Array.isArray(data.rows) ? comparisonForUrl(url) : data;
+      return { ok: !payload.error, json: async () => payload };
     },
     crypto: { randomUUID },
     URL: { createObjectURL: () => "blob:local-test", revokeObjectURL: () => {} },
@@ -181,11 +185,16 @@ function harness(respond = () => reportFixture()) {
     text: () => normalized(text(tree)),
     find: predicate => nodes(tree, predicate),
     async settle() {
-      const queued = pendingEffects;
-      pendingEffects = [];
-      queued.forEach(effect => effect());
-      await new Promise(resolve => setImmediate(resolve));
-      render();
+      // Settle the primary report and the comparison request mounted after it.
+      // The dialog also runs an effect on each render because onCancel is inline.
+      for (let turn = 0; turn < 3; turn++) {
+        const queued = pendingEffects;
+        pendingEffects = [];
+        queued.forEach(effect => effect());
+        await new Promise(resolve => setImmediate(resolve));
+        render();
+        if (!pendingEffects.length) return;
+      }
     },
     change(label, value) {
       const field = nodes(tree, node => node.type === "label" && normalized(text(node)).startsWith(label), true)[0];
@@ -250,6 +259,9 @@ function comparisonForUrl(url) {
   return { reports: query.get("riskCuts").split(",").map((cutDate, index) => ({
     cutDate, queriedAt: report.asOf,
     earlyRisk: report.earlyRisk.map(metric => ({ ...metric, cases: index + 1, eligible: 10 })),
+    maturityApproval: ["FPD INICIAL", "FPD PRE MADURO", "FPD MADURO"].map(label => ({
+      label, approved: 20, eligible: 30, pending: 0, unavailable: 0,
+    })),
   })) };
 }
 
@@ -316,36 +328,60 @@ test("tres cortes agregados fuera de orden se comparan y se envían en el mismo 
   }
 });
 
-test("la matriz distingue premaduro y maduro sin aplicarles niveles FPD ni mostrar la fecha de consulta", async () => {
+test("la vista central separa riesgo y aprobación con clientes evaluados y plazos en días", async () => {
   const app = harness(url => {
-    const report = reportWithRiskForUrl(url);
-    return { ...report, earlyRisk: report.earlyRisk.map(metric => metric.label === "40/60"
-      ? { ...metric, cases: 1, eligible: 4, pending: 2, unavailable: 1 }
-      : metric.label === "FPD MADURO" ? { ...metric, cases: 0, eligible: 0, pending: 5, unavailable: 0 } : metric) };
+    if (!url.includes("format=risk")) return reportWithRiskForUrl(url);
+    const comparison = comparisonForUrl(url);
+    comparison.reports[0].maturityApproval = [
+      { label: "FPD INICIAL", approved: 20, eligible: 30, pending: 0, unavailable: 0 },
+      { label: "FPD PRE MADURO", approved: 1, eligible: 4, pending: 2, unavailable: 1 },
+      { label: "FPD MADURO", approved: 0, eligible: 0, pending: 5, unavailable: 0 },
+    ];
+    return comparison;
   });
   await app.settle();
-  await app.click(/^Riesgo temprano$/);
+  assert.ok(app.requests.some(request => request.url.includes("format=risk")), "Incluso un solo corte consulta la medición interna");
   const riskSection = app.find(node => node.type === "section" && node.props["aria-labelledby"] === "early-risk-title")[0];
-  const table = nodes(riskSection, node => node.type === "table")[0];
-  assert.deepEqual(nodes(table, node => node.type === "th" && node.props.scope === "col").map(node => normalized(text(node))),
-    ["Corte", "FPD 3", "FPD 7", "FPD 15", "FPD PRE MADURO", "FPD MADURO"]);
-  const cells = nodes(table, node => node.type === "td");
-  assert.equal(cells.length, 5);
-  assert.match(normalized(text(cells[0])), /50 % Malo/);
-  assert.equal(normalized(text(cells[3])), "25 % Base parcial", "El estado se conserva sin conteos de maduración o sin datos");
-  assert.equal(normalized(text(cells[4])), "Pendiente Por madurar");
-  assert.ok(!text(table).includes("evaluados"));
-  assert.ok(!/\d+\s*\/\s*\d+/.test(text(table)), "La tabla omite la relación de casos/base");
-  assert.ok(!text(table).includes("Sin base evaluable"));
-  for (const cell of cells.slice(3)) {
-    assert.ok(!/Excelente|Bueno|Regular|Malo/.test(text(cell)), "La madurez no reutiliza los niveles de FPD 3/7/15");
-    assert.equal(nodes(cell, node => /is-danger|is-warning|is-positive/.test(node.props.className || "")).length, 0);
-  }
-  assert.ok(!text(riskSection).includes("6 cuotas en 3 meses"));
-  assert.ok(!text(riskSection).includes("40/60"));
-  assert.ok(!text(riskSection).includes("Última consulta"));
+  const tables = nodes(riskSection, node => node.type === "table");
+  assert.equal(tables.length, 2);
+  assert.deepEqual(nodes(tables[0], node => node.type === "th" && node.props.scope === "col").map(node => normalized(text(node))),
+    ["Corte", "FPD 3", "FPD 7", "FPD 15"]);
+  assert.match(normalized(text(nodes(tables[0], node => node.type === "td")[0])), /10 % Malo/);
+  assert.deepEqual(nodes(tables[1], node => node.type === "th" && node.props.scope === "col").map(node => normalized(text(node))),
+    ["Corte", "FPD INICIAL 4 cuotas · 75 días", "FPD PRE MADURO 6 cuotas · 105 días", "FPD MADURO 10 cuotas · 165 días"]);
+  const cells = nodes(tables[1], node => node.type === "td");
+  assert.equal(normalized(text(cells[0])), "66,7 % 20 de 30 aprobaron");
+  assert.equal(normalized(text(cells[1])), "25 % Base parcial 1 de 4 aprobaron");
+  assert.equal(normalized(text(cells[2])), "Pendiente 0 clientes evaluados");
+  assert.match(text(tables[1]), /Porcentaje de clientes que aprobaron. Cuanto más alto, mejor/);
+  for (const cell of cells) assert.doesNotMatch(text(cell), /Excelente|Bueno|Regular|Malo|0 %/);
+  assert.doesNotMatch(text(riskSection), /40\/60|Última consulta|0 de 0 aprobaron/);
   assert.ok(nodes(riskSection, node => node.type === "time").every(node => /^\d{4}-\d{2}-\d{2}$/.test(node.props.dateTime)),
     "Solo permanecen fechas de corte, sin timestamp de consulta");
+});
+
+test("la aprobación incluye cero real, base parcial por datos y rechaza una respuesta incompleta", async () => {
+  let malformed = false;
+  const app = harness(url => {
+    if (!url.includes("format=risk")) return reportWithRiskForUrl(url);
+    const result = comparisonForUrl(url);
+    result.reports[0].maturityApproval[0] = { label: "FPD INICIAL", approved: 0, eligible: 3, pending: 0, unavailable: 1 };
+    if (malformed) result.reports[0].maturityApproval.pop();
+    return result;
+  });
+  await app.settle();
+  const region = app.find(node => node.props["aria-label"] === "Comparación de clientes que aprobaron por corte")[0];
+  assert.equal(region.props.tabIndex, 0);
+  assert.match(normalized(text(nodes(region, node => node.type === "td")[0])), /^0 % Base parcial 0 de 3 aprobaron$/);
+  malformed = true;
+  await app.click(/^Riesgo temprano$/);
+  app.change("Mes para comparar", "10");
+  await app.click(/^Agregar corte$/);
+  await app.settle();
+  assert.match(app.text(), /La comparación recibida está incompleta/);
+  assert.equal(app.find(node => node.props["aria-label"] === "Comparación de clientes que aprobaron por corte").length, 0,
+    "No conserva porcentajes de otros cortes ni inventa los que faltan");
+  assert.equal(app.find(node => node.type === "button" && name(node) === "Descargar informe PDF")[0].props.disabled, true);
 });
 
 test("el selector valida año, evita duplicados, limita seis fechas y permite retirar el corte principal", async () => {
@@ -718,26 +754,28 @@ test("las pestañas conservan el corte, los filtros y sus cifras al navegar y ex
   assert.deepEqual(app.find(node => node.type === "input" && node.props.type === "radio").map(node => [node.props.value, node.props.checked]), [[2, true], [17, false]]);
   for (const label of ["02", "17", "Mes", "Año", "Aliado", "Sede", "Estado"]) expectVisibleFilter(app, label);
   assert.equal(app.find(node => node.type === "button" && /Más filtros/.test(name(node))).length, 0);
+  const requestsBeforeDraft = app.requests.length;
   app.change("17", "17");
   app.change("Mes", "10");
   app.change("Año", "2025");
   app.change("Aliado", "4");
   app.change("Sede", "8");
   app.change("Estado", "parcial");
-  assert.equal(app.requests.length, 1, "Los filtros en edición no disparan consultas");
+  assert.equal(app.requests.length, requestsBeforeDraft, "Los filtros en edición no disparan consultas");
   const analysisFilters = () => app.find(node => node.props["data-test-analysis-filters"])[0]?.props["data-test-analysis-filters"];
   assert.equal(analysisFilters(), "day=2&month=11&year=2026&status=todos", "El análisis usa el corte aplicado");
   await app.click(/^Consultar corte$/);
   await app.settle();
   const expected = "day=17&month=10&year=2025&status=parcial&aliadoId=4&sedeId=8";
-  assert.ok(app.requests[1].url.endsWith(`?${expected}`));
+  assert.ok(app.requests.some(request => request.url.endsWith(`?${expected}`)));
   assert.ok(app.replacedUrls[0].endsWith(`?${expected}`));
   assert.equal(analysisFilters(), expected, "El análisis se actualiza con los filtros consultados");
+  const requestsAfterApply = app.requests.length;
   for (const label of ["Riesgo temprano", "Resumen", "Detalle de cuotas"]) {
     await app.click(new RegExp(`^${label}$`));
     await app.settle();
     expectActiveTab(label);
-    assert.equal(app.requests.length, 2);
+    assert.equal(app.requests.length, requestsAfterApply);
     assert.equal(app.replacedUrls.length, 1);
     assert.equal(analysisFilters(), expected);
   }

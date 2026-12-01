@@ -9,6 +9,12 @@ import styles from "./cut-early-risk.module.css";
 
 const MONTHS = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
 const LEVEL_LABELS = { EXCELENTE: "Excelente", BUENO: "Bueno", REGULAR: "Regular", MALO: "Malo" };
+const EARLY_RISK_INDICATORS = CUT_RISK_INDICATORS.filter(indicator => indicator.hasFpdLevel);
+const MATURITY_INDICATORS = [
+  { label: "FPD INICIAL", requirement: "4 cuotas · 75 días" },
+  { label: "FPD PRE MADURO", requirement: "6 cuotas · 105 días" },
+  { label: "FPD MADURO", requirement: "10 cuotas · 165 días" },
+] as const;
 const numberFormatter = new Intl.NumberFormat("es-CO", { maximumFractionDigits: 1 });
 const dateFormatter = new Intl.DateTimeFormat("es-CO", { day: "2-digit", month: "short", year: "numeric", timeZone: "America/Bogota" });
 
@@ -45,17 +51,13 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
   params.set("riskCuts", datesKey);
   params.set("format", "risk");
   const requestQuery = params.toString();
-  const requestKey = `${requestQuery}#${retry}`;
-  const usePrimaryRisk = riskCuts.length === 1 && riskCuts[0] === report.cutDate && Array.isArray(report.earlyRisk);
-  const loading = !usePrimaryRisk && result.key !== requestKey;
-  const error = !usePrimaryRisk && !loading ? result.error : null;
-  const reports: CutRiskComparisonItem[] = usePrimaryRisk
-    ? [{ cutDate: report.cutDate, queriedAt: report.asOf, earlyRisk: report.earlyRisk! }]
-    : !loading && !error ? result.reports : [];
-  const hasMetrics = reports.some(item => item.earlyRisk.length > 0);
+  const requestKey = `${requestQuery}#${report.asOf}#${retry}`;
+  const loading = result.key !== requestKey;
+  const error = !loading ? result.error : null;
+  const reports = !loading && !error ? result.reports : [];
+  const hasMetrics = reports.some(item => item.earlyRisk.length > 0 || item.maturityApproval?.length);
 
   useEffect(() => {
-    if (usePrimaryRisk) return;
     const controller = new AbortController();
     const selectedDates = datesKey.split(",");
     fetch(`/api/reportes/recaudo-por-corte?${requestQuery}`, { cache: "no-store", signal: controller.signal })
@@ -67,7 +69,11 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
         const items = payload.reports as CutRiskComparisonItem[];
         if (items.length !== selectedDates.length || selectedDates.some(cut => items.filter(item => item?.cutDate === cut).length !== 1) ||
           items.some(item => !Number.isFinite(Date.parse(item.queriedAt)) || !Array.isArray(item.earlyRisk) || item.earlyRisk.some(metric => !metric || typeof metric.label !== "string" ||
-            [metric.cases, metric.eligible, metric.pending, metric.unavailable].some(value => !Number.isFinite(value) || value < 0)))) {
+            [metric.cases, metric.eligible, metric.pending, metric.unavailable].some(value => !Number.isSafeInteger(value) || value < 0) || metric.cases > metric.eligible) ||
+            !Array.isArray(item.maturityApproval) || item.maturityApproval.length !== MATURITY_INDICATORS.length ||
+            MATURITY_INDICATORS.some(indicator => item.maturityApproval!.filter(metric => metric?.label === indicator.label).length !== 1) ||
+            item.maturityApproval.some(metric => !metric ||
+              [metric.approved, metric.eligible, metric.pending, metric.unavailable].some(value => !Number.isSafeInteger(value) || value < 0) || metric.approved > metric.eligible))) {
           throw new Error("La comparación recibida está incompleta. Vuelve a consultar los cortes.");
         }
         return selectedDates.map(cut => items.find(item => item.cutDate === cut)!);
@@ -77,7 +83,7 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
         if (!controller.signal.aborted) setResult({ key: requestKey, reports: [], error: cause instanceof Error ? cause.message : "No fue posible comparar el riesgo de los cortes seleccionados." });
       });
     return () => controller.abort();
-  }, [datesKey, requestKey, requestQuery, usePrimaryRisk]);
+  }, [datesKey, requestKey, requestQuery]);
 
   function addCut() {
     if (!Number.isInteger(draft.year) || draft.year < 2000 || draft.year > 2200) {
@@ -210,10 +216,10 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
     {hasMetrics && <DataTable className={styles.matrixFrame}><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de riesgo por corte; desplaza la tabla para ver todos los indicadores">
       <table>
         <caption>Porcentaje de riesgo por corte.</caption>
-        <thead><tr><th scope="col">Corte</th>{CUT_RISK_INDICATORS.map(indicator => <th key={indicator.key} scope="col">{indicator.label}</th>)}</tr></thead>
+        <thead><tr><th scope="col">Corte</th>{EARLY_RISK_INDICATORS.map(indicator => <th key={indicator.key} scope="col">{indicator.label}</th>)}</tr></thead>
         <tbody>{reports.map(item => <tr key={item.cutDate}>
           <th scope="row"><time dateTime={item.cutDate}>{dateLabel(item.cutDate)}</time></th>
-          {CUT_RISK_INDICATORS.map(indicator => {
+          {EARLY_RISK_INDICATORS.map(indicator => {
             const metric = item.earlyRisk.find(value => indicatorLabel(value.label) === indicatorLabel(indicator.key));
             const rate = metric?.eligible ? 100 * metric.cases / metric.eligible : null;
             const level = rate !== null && indicator.hasFpdLevel ? getCutFpdLevel(rate) : null;
@@ -230,5 +236,31 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
         </tr>)}</tbody>
       </table>
     </div></DataTable>}
+    {hasMetrics && <section className={styles.maturitySection} aria-labelledby="maturity-approval-title">
+      <header className={styles.maturityHeader}>
+        <h3 id="maturity-approval-title">Cumplimiento de cuotas</h3>
+        <Badge>Vista del administrador central</Badge>
+      </header>
+      <DataTable className={styles.matrixFrame}><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de clientes que aprobaron por corte">
+        <table>
+          <caption>Porcentaje de clientes que aprobaron. Cuanto más alto, mejor.</caption>
+          <thead><tr><th scope="col">Corte</th>{MATURITY_INDICATORS.map(indicator => <th key={indicator.label} scope="col">{indicator.label}<span className={styles.requirement}>{indicator.requirement}</span></th>)}</tr></thead>
+          <tbody>{reports.map(item => <tr key={item.cutDate}>
+            <th scope="row"><time dateTime={item.cutDate}>{dateLabel(item.cutDate)}</time></th>
+            {MATURITY_INDICATORS.map(indicator => {
+              const metric = item.maturityApproval!.find(value => value.label === indicator.label)!;
+              const rate = metric.eligible > 0 ? 100 * metric.approved / metric.eligible : null;
+              return <td key={indicator.label}><div className={styles.cell}>
+                <div className={styles.cellHeading}>
+                  <strong className={rate === null ? styles.noPercentage : styles.percentage}>{rate === null ? "Pendiente" : `${numberFormatter.format(rate)} %`}</strong>
+                  {rate !== null && (metric.pending > 0 || metric.unavailable > 0) && <Badge>Base parcial</Badge>}
+                </div>
+                <span className={styles.approvalCount}>{metric.eligible > 0 ? `${metric.approved} de ${metric.eligible} aprobaron` : "0 clientes evaluados"}</span>
+              </div></td>;
+            })}
+          </tr>)}</tbody>
+        </table>
+      </div></DataTable>
+    </section>}
   </section>;
 }

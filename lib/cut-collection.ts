@@ -1,6 +1,6 @@
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { parseCapitalPlanSnapshot } from "@/lib/credit-principal-payment";
-import type { CutAnalysisPriority, CutAutomaticAnalysis, CutBaselineInstallment, CutCredit, CutFilters, CutPayment, CutRiskMetric, CutRow, CutSnapshot, CutSummary } from "@/lib/cut-collection-types";
+import type { CutAnalysisPriority, CutAutomaticAnalysis, CutBaselineInstallment, CutCredit, CutFilters, CutMaturityMetric, CutPayment, CutRiskMetric, CutRow, CutSnapshot, CutSummary } from "@/lib/cut-collection-types";
 
 export class CutCollectionError extends Error {
   constructor(message: string) { super(message); this.name = "CutCollectionError"; }
@@ -276,6 +276,72 @@ export function measureEarlyRisk(credits: CutCredit[], cutDate: string, asOf: st
       metric.eligible++;
       const complete = installments.filter(row => cents(row.valorAbonado) >= cents(row.valorProgramado)).length;
       if (months > 0 ? complete < requiredInstallments : cents(installments[0].valorAbonado) < cents(installments[0].valorProgramado)) metric.cases++;
+    }
+    return metric;
+  });
+}
+
+/** Internal approval measurement; the exported risk series keeps its own rules. */
+export function measureMaturityApproval(credits: CutCredit[], cutDate: string, asOf: string): CutMaturityMetric[] {
+  calendar(cutDate);
+  const instant = Date.parse(asOf);
+  if (!Number.isFinite(instant)) throw new CutCollectionError("La fecha de consulta es inválida.");
+  const rules = [
+    { label: "FPD INICIAL", days: 75, installments: 4 },
+    { label: "FPD PRE MADURO", days: 105, installments: 6 },
+    { label: "FPD MADURO", days: 165, installments: 10 },
+  ] as const;
+  const bogotaDay = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Bogota", year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  const clients = new Map<string, CutCredit[]>();
+  const creditIds = new Set<number>();
+  for (const credit of credits) {
+    if (creditIds.has(credit.id)) throw new CutCollectionError(`El crédito ${credit.folio} está duplicado.`);
+    creditIds.add(credit.id);
+    if (credit.plan.fechaPrimerPago !== cutDate || !(Number(credit.plan.montoCredito) > 0) ||
+        /^(ANULAD[OA]|CANCELAD[OA])$/i.test(credit.state.trim())) continue;
+    const document = credit.document.trim().toUpperCase().replace(/[\s.-]/g, "");
+    const key = document ? `document:${document}` : `credit:${credit.id}`;
+    const group = clients.get(key) ?? [];
+    group.push(credit);
+    clients.set(key, group);
+  }
+  return rules.map(rule => {
+    const metric: CutMaturityMetric = { label: rule.label, approved: 0, eligible: 0, pending: 0, unavailable: 0 };
+    for (const group of clients.values()) {
+      let pending = false;
+      let unavailable = false;
+      let approved = true;
+      for (const credit of group) {
+        const origin = credit.originatedAt ? new Date(credit.originatedAt) : null;
+        if (!origin || !Number.isFinite(+origin)) { unavailable = true; continue; }
+        const [year, month, day] = bogotaDay.format(origin).split("-").map(Number);
+        // Fixed calendar days, closing the whole anniversary day in Colombia.
+        const deadline = new Date(Date.UTC(year, month - 1, day + rule.days)).toISOString().slice(0, 10);
+        const end = Date.parse(`${deadline}T00:00:00-05:00`) + 86400000;
+        if (instant < end) { pending = true; continue; }
+        if (credit.plan.planCapitalVigente) { unavailable = true; continue; }
+        if (credit.payments.some(payment => Date.parse(payment.paidAt) < end && !active(payment) &&
+            (!payment.annulledAt || !Number.isFinite(Date.parse(payment.annulledAt))))) {
+          // Without the reversal date, its historical effect cannot be certified.
+          unavailable = true; continue;
+        }
+        const payments = credit.payments.filter(payment => Date.parse(payment.paidAt) < end &&
+          (payment.annulledAt ? Date.parse(payment.annulledAt) >= end : active(payment)));
+        const current = allocation({ ...credit,
+          payments: payments.map(payment => ({ ...payment, state: "ACTIVO" })),
+          plan: { ...credit.plan, fechaProximoPago: null },
+        }, new Date(end - 1).toISOString());
+        const installments = current.plan.installments.filter(row => !row.eliminada && row.valorProgramado > 0);
+        if (installments.length < rule.installments) { unavailable = true; continue; }
+        if (installments.filter(row => cents(row.valorAbonado) >= cents(row.valorProgramado)).length < rule.installments) approved = false;
+      }
+      // A customer is evaluated once, only after every loan in this cut can be compared.
+      // Installments from separate loans never combine to certify a customer.
+      if (unavailable) metric.unavailable++;
+      else if (pending) metric.pending++;
+      else { metric.eligible++; if (approved) metric.approved++; }
     }
     return metric;
   });
