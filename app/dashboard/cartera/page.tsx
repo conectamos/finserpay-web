@@ -3,20 +3,11 @@ import { resolveCreditAssignedAdministrator } from "@/lib/credit-assigned-seller
 import { redirect } from "next/navigation";
 import type { Prisma } from "@/app/generated/prisma/client";
 import {
-  CircleCheck,
-  ChevronDown,
   Download,
   FileText,
   Filter,
   History,
-  Landmark,
-  ReceiptText,
   RotateCcw,
-  Send,
-  ShieldCheck,
-  TrendingUp,
-  TriangleAlert,
-  WalletCards,
   type LucideIcon,
 } from "lucide-react";
 import prisma from "@/lib/prisma";
@@ -37,10 +28,10 @@ import { splitOutstandingBalance } from "@/lib/credit-outstanding-balance";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { calculatePortfolioProfit, resolvePortfolioInvestment } from "@/lib/portfolio-profit";
 import PortfolioProfitBreakdown from "./portfolio-profit-breakdown";
-import { Button, Card, PageHeader, ProgressBar, Select } from "@/app/_components/finser-ui";
+import { Button, Card, PageHeader, Select } from "@/app/_components/finser-ui";
 import FinserNavigation from "../_components/finser-navigation";
-import PushMassivePanel from "./push-massive-panel";
-import CuotavencidaWhatsappButton from "./cuotavencida-whatsapp-button";
+import PortfolioCollections from "./portfolio-collections";
+import PortfolioTabs, { PortfolioCalculationLink } from "./portfolio-tabs";
 import styles from "./cartera.module.css";
 
 export const metadata = {
@@ -581,336 +572,259 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         admin
         variant="requests"
         activeSection="portfolio"
+        originalWordmark
         adminCentral={adminCentral}
         nombreUsuario={session.nombre}
         rolUsuario={session.rolNombre}
       />
 
       <main className={styles.content}>
-        <PageHeader className={styles.heading} eyebrow="Control de cartera" title="Cartera"
+        <PageHeader className={styles.heading} title="Cartera"
           description={<>{selectedAliadoLabel} · {selectedPlatformLabel}</>}
           actions={<>
-            <ActionLink href={exportHref} icon={Download} label="Excel" primary />
+            <ActionLink href={exportHref} icon={Download} label="Exportar Excel" />
             <ActionLink href="/dashboard/reportes/creditos" icon={FileText} label="Créditos" />
           </>} />
         <Card className={styles.filters}>
-            <form action="/dashboard/cartera" className={styles.filterForm}>
-              {adminCentral ? (
-                <label>
-                  <span>Aliado</span>
-                  <Select
-                    name="aliadoId"
-                    defaultValue={selectedAliadoId ? String(selectedAliadoId) : ""}
-                    className={styles.allySelect}
-                  >
-                    <option value="">Todos los aliados</option>
-                    {aliados.map((aliado) => (
-                      <option key={aliado.id} value={aliado.id}>
-                        {aliado.nombre}
-                      </option>
-                    ))}
-                  </Select>
-                </label>
-              ) : null}
+          <form action="/dashboard/cartera" className={styles.filterForm}>
+            {adminCentral ? (
               <label>
-                <span>Producto</span>
+                <span>Aliado</span>
                 <Select
-                  name="plataforma"
-                  defaultValue={selectedPlatform || ""}
-                  className={styles.productSelect}
+                  name="aliadoId"
+                  defaultValue={selectedAliadoId ? String(selectedAliadoId) : ""}
+                  className={styles.allySelect}
                 >
-                  <option value="">Todos los productos</option>
-                  <option value="IPHONE">iPhone</option>
-                  <option value="ANDROID">Android</option>
+                  <option value="">Todos los aliados</option>
+                  {aliados.map((aliado) => (
+                    <option key={aliado.id} value={aliado.id}>
+                      {aliado.nombre}
+                    </option>
+                  ))}
                 </Select>
               </label>
-              <div className="flex gap-2">
-                <Button type="submit">
-                  <Filter className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
-                  Aplicar
-                </Button>
-                {hasRemovableFilters ? (
-                  <Link
-                    href="/dashboard/cartera"
-                    title="Quitar filtros"
-                    aria-label="Quitar filtros"
-                    className="fp-ui-button is-secondary"
-                  >
-                    <RotateCcw className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
-                    Limpiar
-                  </Link>
-                ) : null}
-              </div>
-            </form>
-
-            <p className={styles.updated}><History size={15} aria-hidden="true" />Actualizada {lastUpdatedLabel}</p>
-        </Card>
-
-        {adminCentral ? <>
-        <section
-          className={`${styles.metrics} ${styles.centralMetrics}`}
-          aria-label="Resumen de cartera"
-        >
-          <MetricCard
-            detail={`${activeCredits.length} creditos con saldo`}
-            icon={WalletCards}
-            label="Saldo por cobrar"
-            tone="neutral"
-            value={money(totalPendiente)}
-            featured
-          />
-          <MetricCard
-            detail={`${money(totalSano)} sin mora`}
-            icon={CircleCheck}
-            label="Cartera al dia"
-            tone="green"
-            value={percent(pctSana)}
-          />
-          <MetricCard
-            detail={`${percent(pctMora)} del saldo pendiente`}
-            icon={TriangleAlert}
-            label="Cartera en mora"
-            tone="red"
-            value={money(totalMora)}
-            warning={pctMora > 18}
-          />
-          <MetricCard
-            detail={money(totalPagado)}
-            icon={TrendingUp}
-            label="Recuperado"
-            tone="neutral"
-            value={percent(pctRecuperado)}
-          />
-        </section>
-
-        <details className={styles.financialDetails}>
-          <summary className={styles.disclosureSummary}>
-            <span className={styles.disclosureIcon}><Landmark size={21} aria-hidden="true" /></span>
-            <span className={styles.disclosureHeading}>
-              <strong>Detalle financiero</strong>
-              <span>Inversión, capital y créditos pagados</span>
-            </span>
-            <span className={styles.profitTotal}>
-              <span>Ganancia estimada</span>
-              <strong className={totalGanancias < 0 ? styles.negative : undefined}>{money(totalGanancias)}</strong>
-            </span>
-            <ChevronDown size={20} className={styles.chevron} aria-hidden="true" />
-          </summary>
-          <div className={styles.disclosureBody}>
-            <section
-              className={`${styles.secondaryMetrics} ${styles.centralSecondary}`}
-              aria-label="Indicadores complementarios"
-            >
-              <MiniMetric
-                label="Inversión acumulada"
-                value={money(totalInvertido)}
-                detail="Neto por crédito · activos y pagados"
-              />
-              <MiniMetric
-                label="Capital comprometido"
-                value={money(totalCapitalComprometidoMora)}
-                detail={`${clientsMora} clientes en mora`}
-              />
-              <MiniMetric label="Respaldo" value={money(bolsaRespaldoMora)} detail="Retención activa · ya descontada de la inversión" />
-              <MiniMetric label="Creditos pagados" value={percent(pctPagados)} detail={`${paidCredits.length} cerrados`} />
-              <MiniMetric label="Clientes en mora" value={String(clientsMora)} detail={health.label} />
-            </section>
-
-            <div className={styles.financialActions}>
-              <p>{money(gananciaReconocida)} reconocida descontada · {money(totalGastosOperacion)} en gastos</p>
-              <div>
-                <ActionLink href="/dashboard/financiero/cartera" icon={ReceiptText} label="Registrar gasto" />
-                <ActionLink href="/dashboard/financiero/cartera/detalle" icon={History} label="Historial de gastos" />
-              </div>
-            </div>
-            <PortfolioProfitBreakdown input={profitInput} total={totalGanancias}
-              estimatedInvestment={totalInversionEstimada} estimatedCount={estimatedInvestments.length}
-              productFiltered={Boolean(selectedPlatform)} />
-          </div>
-        </details>
-        </> : null}
-
-        <section
-          className={`${styles.workspaces} ${adminCentral ? styles.centralWorkspaces : ""}`}
-        >
-          <Card className={styles.riskPanel}>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div>
-                <p className={styles.eyebrow}>Mora por edades</p>
-                <h2 className={styles.sectionTitle}>Riesgo por días</h2>
-              </div>
-              <span className={["inline-flex rounded-full border px-3 py-1 text-xs font-bold", health.tone].join(" ")}>
-                {health.label}
-              </span>
-            </div>
-            <p className={styles.riskDescription}>
-              {health.detail}
-            </p>
-
-            <div className={styles.buckets}>
-              <BucketCard
-                title="Temprana"
-                subtitle="1 a 15 dias"
-                clients={clientsTemprana}
-                {...(adminCentral ? {
-                  value: bucketValues.temprana,
-                  percentValue: ratio(bucketValues.temprana, totalPendiente),
-                } : {})}
-                tone="amber"
-              />
-              <BucketCard
-                title="Mayor"
-                subtitle="16 a 30 dias"
-                clients={clientsMayor}
-                {...(adminCentral ? {
-                  value: bucketValues.mayor,
-                  percentValue: ratio(bucketValues.mayor, totalPendiente),
-                } : {})}
-                tone="orange"
-              />
-              <BucketCard
-                title="Avanzada"
-                subtitle="Mas de 30 dias"
-                clients={clientsAvanzada}
-                {...(adminCentral ? {
-                  value: bucketValues.avanzada,
-                  percentValue: ratio(bucketValues.avanzada, totalPendiente),
-                } : {})}
-                tone="red"
-              />
-            </div>
-          </Card>
-
-          {adminCentral ? <section className={styles.management} aria-label="Herramientas de cobranza">
-            <div className={styles.managementHeading}>
-              <p className={styles.eyebrow}>Acciones</p>
-              <h2 className={styles.sectionTitle}>Gestión de cobranza</h2>
-            </div>
-            <details className={styles.managementDetails}>
-              <summary className={styles.disclosureSummary}>
-                <span className={styles.disclosureIcon}><Send size={20} aria-hidden="true" /></span>
-                <span className={styles.disclosureHeading}><strong>Mensajes por WhatsApp</strong><span>Cuota vencida y aviso de bloqueo</span></span>
-                <ChevronDown size={20} className={styles.chevron} aria-hidden="true" />
-              </summary>
-              <div className={styles.campaigns}>
-                <CuotavencidaWhatsappButton showProtectionNote={false} />
-                <CuotavencidaWhatsappButton campaign="bloqueo" showProtectionNote={false} />
-              </div>
-            </details>
-            <details className={styles.managementDetails}>
-              <summary className={styles.disclosureSummary}>
-                <span className={styles.disclosureIcon}><WalletCards size={20} aria-hidden="true" /></span>
-                <span className={styles.disclosureHeading}><strong>Notificaciones a dispositivos</strong><span>Selecciona el grupo y revisa el mensaje</span></span>
-                <ChevronDown size={20} className={styles.chevron} aria-hidden="true" />
-              </summary>
-              <div className={styles.pushPanel}><PushMassivePanel /></div>
-            </details>
-            <p className={styles.protection}><ShieldCheck size={17} aria-hidden="true" />Los avisos de mora excluyen prórrogas y excepciones vigentes.</p>
-          </section> : null}
-        </section>
-
-        <Card className={styles.priorities}>
-          <div className={styles.tableHeading}>
-            <div>
-              <p className={styles.eyebrow}>Riesgos prioritarios</p>
-              <h2 className={styles.sectionTitle}>Clientes que requieren gestión</h2>
-              <p className="mt-1 text-xs text-[#667085]">Ordenados por dias de mora y saldo pendiente.</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex w-fit rounded-full border border-[#d8dee6] bg-[#f7f9fb] px-3 py-1.5 text-xs font-bold text-[#475467]">
-                {riskRows.length ? `${riskRows.length} registros en mora` : "Sin mora registrada"}
-              </span>
-              {riskRows.length ? (
-                <ActionLink href={overdueExportHref} icon={Download} label="Excel mora" />
+            ) : null}
+            <label>
+              <span>Producto</span>
+              <Select
+                name="plataforma"
+                defaultValue={selectedPlatform || ""}
+                className={styles.productSelect}
+              >
+                <option value="">Todos los productos</option>
+                <option value="IPHONE">iPhone</option>
+                <option value="ANDROID">Android</option>
+              </Select>
+            </label>
+            <div className="flex gap-2">
+              <Button type="submit">
+                <Filter className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                Aplicar
+              </Button>
+              {hasRemovableFilters ? (
+                <Link
+                  href="/dashboard/cartera"
+                  title="Quitar filtros"
+                  aria-label="Quitar filtros"
+                  className="fp-ui-button is-secondary"
+                >
+                  <RotateCcw className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                  Limpiar
+                </Link>
               ) : null}
             </div>
-          </div>
-
-          <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora, desplaza para consultar todas las columnas">
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th className="sticky left-0 z-20 w-[190px] bg-[#17202b] px-4 py-3 text-[10px] font-bold uppercase">Cliente</th>
-                  <th className="w-[125px] px-4 py-3 text-[10px] font-bold uppercase">Documento</th>
-                  <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Celular</th>
-                  <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Ref. familiar</th>
-                  <th className="w-[175px] px-4 py-3 text-[10px] font-bold uppercase">Número crédito</th>
-                  <th className="w-[215px] px-4 py-3 text-[10px] font-bold uppercase">Equipo</th>
-                  <th className="w-[120px] px-4 py-3 text-[10px] font-bold uppercase">Sede</th>
-                  <th className="w-[175px] px-4 py-3 text-[10px] font-bold uppercase">Mora</th>
-                  {adminCentral ? <th className="w-[135px] px-4 py-3 text-[10px] font-bold uppercase">Saldo total</th> : null}
-                  <th className="w-[145px] px-4 py-3 text-[10px] font-bold uppercase">Capital pendiente</th>
-                  <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Vence</th>
-                  <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Cuota</th>
-                </tr>
-              </thead>
-              <tbody>
-                {riskRows.length ? (
-                  riskRows.map((item) => (
-                    <tr key={item.id} className="group border-b border-[#e5eaf0] transition hover:bg-[#f7fbfa] last:border-0">
-                      <td className="sticky left-0 z-[1] bg-white px-4 py-3 align-top group-hover:bg-[#f7fbfa]">
-                        <p className="font-bold leading-5 text-[#101828]">{item.clienteNombre}</p>
-                      </td>
-                      <td className="px-4 py-3 align-top font-medium text-[#475467]">
-                        {item.clienteDocumento || "Sin documento"}
-                      </td>
-                      <td className="px-4 py-3 align-top font-semibold text-[var(--fp-graphite)]">
-                        {item.clienteTelefono || "Sin celular"}
-                      </td>
-                      <td className="px-4 py-3 align-top font-medium text-[#475467]">
-                        {item.primeraReferenciaTelefono || "Sin referencia"}
-                      </td>
-                      <td className="px-4 py-3 align-top font-bold leading-5 text-[#101828]">
-                        {creditDisplayNumber(item) || "Sin número"}
-                        {creditDisplayNumber(item) !== item.folio ? <p className="mt-1 break-all text-xs font-normal text-[var(--fp-muted)]">Folio original: {item.folio}</p> : null}
-                      </td>
-                      <td className="px-4 py-3 align-top">
-                        <p className="font-semibold leading-5 text-[#101828]">{item.referencia}</p>
-                        <p className="mt-1 text-xs text-[#667085]">{item.imei}</p>
-                      </td>
-                      <td className="px-4 py-3 align-top">
-                        <p className="font-semibold text-[#101828]">{item.sede}</p>
-                        <p className="mt-1 text-xs text-[#667085]">{item.aliado}</p>
-                      </td>
-                      <td className="px-4 py-3 align-top">
-                        <span
-                          className={[
-                            "inline-flex whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-bold",
-                            item.bucket === "avanzada"
-                              ? "border-red-200 bg-red-50 text-red-700"
-                              : item.bucket === "mayor"
-                                ? "border-orange-200 bg-orange-50 text-orange-700"
-                                : "border-amber-200 bg-amber-50 text-amber-700",
-                          ].join(" ")}
-                        >
-                          {riskLabels[item.bucket]} · {item.diasMora} dias
-                        </span>
-                      </td>
-                      {adminCentral ? <td className="px-4 py-3 align-top font-black text-[#101828]">
-                        {money(item.saldoPendiente)}
-                      </td> : null}
-                      <td className="px-4 py-3 align-top font-black text-[#101828]">
-                        {money(item.saldoCapital)}
-                      </td>
-                      <td className="px-4 py-3 align-top font-medium text-[#475467]">
-                        {item.nextDueDate || "Sin cuota"}
-                      </td>
-                      <td className="px-4 py-3 align-top font-medium text-[#475467]">
-                        {item.nextDueDate ? money(item.nextDueValue) : "Sin cuota"}
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={adminCentral ? 12 : 11} className="px-5 py-12 text-center text-sm font-semibold text-[#667085]">
-                      No hay creditos en mora para mostrar.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          </form>
+          <p className={styles.updated}><History size={15} aria-hidden="true" />Actualizada {lastUpdatedLabel}</p>
         </Card>
+
+        <PortfolioTabs
+          summary={
+            <>
+              {adminCentral ? (
+                <dl className={styles.metrics} aria-label="Resumen de cartera">
+                  <Metric label="Saldo por cobrar" value={money(totalPendiente)} detail={percentFormatter.format(activeCredits.length) + " créditos con saldo"} />
+                  <Metric label="Cartera al día" value={percent(pctSana)} detail={money(totalSano) + " sin mora"} className={styles.positive} />
+                  <Metric label="Cartera en mora" value={money(totalMora)} detail={percent(pctMora) + " del saldo pendiente"} className={styles.negative} />
+                  <Metric label="Recuperado" value={percent(pctRecuperado)} detail={money(totalPagado)} />
+                </dl>
+              ) : null}
+
+              <div className={adminCentral ? styles.summaryGrid : undefined}>
+                <Card className={styles.riskPanel}>
+                  <div className={styles.panelHeading}>
+                    <h2 className={styles.sectionTitle}>Mora por días</h2>
+                    <span className={styles.health + " " + health.tone}>{health.label}</span>
+                  </div>
+                  <table className={styles.riskTable}>
+                    <thead>
+                      <tr>
+                        <th scope="col">Tipo y rango</th>
+                        <th scope="col">Clientes</th>
+                        {adminCentral ? <th scope="col">Saldo</th> : null}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[
+                        { name: "Temprana", range: "1 a 15 días", count: clientsTemprana, balance: bucketValues.temprana },
+                        { name: "Mayor", range: "16 a 30 días", count: clientsMayor, balance: bucketValues.mayor },
+                        { name: "Avanzada", range: "Más de 30 días", count: clientsAvanzada, balance: bucketValues.avanzada },
+                      ].map(({ name, range, count, balance }) => (
+                        <tr key={name}>
+                          <th scope="row">{name}<span>{range}</span></th>
+                          <td className={styles.riskCount}>{percentFormatter.format(count)}</td>
+                          {adminCentral ? (
+                            <td>{money(balance)}<span>{percent(ratio(balance, totalPendiente))} del saldo</span></td>
+                          ) : null}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className={styles.panelNote}>{health.detail}</p>
+                </Card>
+
+                {adminCentral ? (
+                  <Card className={styles.profitPreview}>
+                    <h2 className={styles.sectionTitle}>Detalle financiero</h2>
+                    <dl className={styles.estimatedProfit}>
+                      <Metric label="Ganancia estimada" value={money(totalGanancias)} className={totalGanancias < 0 ? styles.negative : undefined} />
+                    </dl>
+                    <ExpenseLinks preview />
+                  </Card>
+                ) : null}
+              </div>
+
+              <Card className={styles.priorities}>
+                <div className={styles.tableHeading}>
+                  <div>
+                    <h2 className={styles.sectionTitle}>Clientes que requieren gestión</h2>
+                    <p className="mt-1 text-xs text-[var(--fp-muted)]">Ordenados por días de mora y saldo pendiente.</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex w-fit rounded-full border border-[#d8dee6] bg-[#f7f9fb] px-3 py-1.5 text-xs font-bold text-[#475467]">
+                      {riskRows.length ? `${riskRows.length} registros en mora` : "Sin mora registrada"}
+                    </span>
+                    {riskRows.length ? (
+                      <ActionLink href={overdueExportHref} icon={Download} label="Excel mora" />
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora, desplaza para consultar todas las columnas">
+                  <table className={styles.table}>
+                    <thead>
+                      <tr>
+                        <th className="sticky left-0 z-20 w-[190px] px-4 py-3 text-[10px] font-bold uppercase">Cliente</th>
+                        <th className="w-[125px] px-4 py-3 text-[10px] font-bold uppercase">Documento</th>
+                        <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Celular</th>
+                        <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Ref. familiar</th>
+                        <th className="w-[175px] px-4 py-3 text-[10px] font-bold uppercase">Número de crédito</th>
+                        <th className="w-[215px] px-4 py-3 text-[10px] font-bold uppercase">Equipo</th>
+                        <th className="w-[120px] px-4 py-3 text-[10px] font-bold uppercase">Sede</th>
+                        <th className="w-[175px] px-4 py-3 text-[10px] font-bold uppercase">Mora</th>
+                        {adminCentral ? <th className="w-[135px] px-4 py-3 text-[10px] font-bold uppercase">Saldo total</th> : null}
+                        <th className="w-[145px] px-4 py-3 text-[10px] font-bold uppercase">Capital pendiente</th>
+                        <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Vence</th>
+                        <th className="w-[130px] px-4 py-3 text-[10px] font-bold uppercase">Cuota</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {riskRows.length ? (
+                        riskRows.map((item) => (
+                          <tr key={item.id} className="group border-b border-[var(--fp-border)] transition last:border-0">
+                            <td className="sticky left-0 z-[1] px-4 py-3 align-top">
+                              <p className="font-bold leading-5 text-[#101828]">{item.clienteNombre}</p>
+                            </td>
+                            <td className="px-4 py-3 align-top font-medium text-[#475467]">
+                              {item.clienteDocumento || "Sin documento"}
+                            </td>
+                            <td className="px-4 py-3 align-top font-semibold text-[var(--fp-graphite)]">
+                              {item.clienteTelefono || "Sin celular"}
+                            </td>
+                            <td className="px-4 py-3 align-top font-medium text-[#475467]">
+                              {item.primeraReferenciaTelefono || "Sin referencia"}
+                            </td>
+                            <td className="px-4 py-3 align-top font-bold leading-5 text-[#101828]">
+                              {creditDisplayNumber(item) || "Sin número"}
+                              {creditDisplayNumber(item) !== item.folio ? <p className="mt-1 break-all text-xs font-normal text-[var(--fp-muted)]">Folio original: {item.folio}</p> : null}
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-semibold leading-5 text-[#101828]">{item.referencia}</p>
+                              <p className="mt-1 text-xs text-[#667085]">{item.imei}</p>
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-semibold text-[#101828]">{item.sede}</p>
+                              <p className="mt-1 text-xs text-[#667085]">{item.aliado}</p>
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              <span
+                                className={[
+                                  "inline-flex whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-bold",
+                                  item.bucket === "avanzada"
+                                    ? "border-red-200 bg-red-50 text-red-700"
+                                    : item.bucket === "mayor"
+                                      ? "border-orange-200 bg-orange-50 text-orange-700"
+                                      : "border-amber-200 bg-amber-50 text-amber-700",
+                                ].join(" ")}
+                              >
+                                {riskLabels[item.bucket]} · {item.diasMora} días
+                              </span>
+                            </td>
+                            {adminCentral ? <td className="px-4 py-3 align-top font-black text-[#101828]">
+                              {money(item.saldoPendiente)}
+                            </td> : null}
+                            <td className="px-4 py-3 align-top font-black text-[#101828]">
+                              {money(item.saldoCapital)}
+                            </td>
+                            <td className="px-4 py-3 align-top font-medium text-[#475467]">
+                              {item.nextDueDate || "Sin cuota"}
+                            </td>
+                            <td className="px-4 py-3 align-top font-medium text-[#475467]">
+                              {item.nextDueDate ? money(item.nextDueValue) : "Sin cuota"}
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={adminCentral ? 12 : 11} className="px-5 py-12 text-center text-sm font-semibold text-[#667085]">
+                            No hay créditos en mora para mostrar.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </Card>
+
+            </>
+          }
+          financial={adminCentral ? (
+            <>
+              <Card className={styles.financialPanel}>
+                <div className={styles.panelHeading}>
+                  <h2 className={styles.sectionTitle}>Detalle financiero</h2>
+                  <ExpenseLinks />
+                </div>
+
+                <dl className={styles.financialMetrics} aria-label="Indicadores financieros">
+                  <Metric label="Inversión acumulada" value={money(totalInvertido)} detail="Neto por crédito · activos y pagados" />
+                  <Metric label="Capital comprometido" value={money(totalCapitalComprometidoMora)} detail={percentFormatter.format(clientsMora) + " clientes en mora"} />
+                  <Metric label="Respaldo" value={money(bolsaRespaldoMora)} detail="Retención activa · ya descontada de la inversión" />
+                  <Metric label="Créditos pagados" value={percent(pctPagados)} detail={percentFormatter.format(paidCredits.length) + " cerrados"} />
+                  <Metric label="Clientes en mora" value={percentFormatter.format(clientsMora)} detail={health.label} />
+                </dl>
+              </Card>
+
+              <PortfolioProfitBreakdown
+                input={profitInput}
+                total={totalGanancias}
+                estimatedInvestment={totalInversionEstimada}
+                estimatedCount={estimatedInvestments.length}
+                productFiltered={Boolean(selectedPlatform)}
+              />
+            </>
+          ) : undefined}
+          collections={adminCentral ? <PortfolioCollections /> : undefined}
+        />
       </main>
     </div>
   );
@@ -920,14 +834,12 @@ function ActionLink({
   href,
   icon: Icon,
   label,
-  primary = false,
 }: {
   href: string;
   icon: LucideIcon;
   label: string;
-  primary?: boolean;
 }) {
-  const className = `fp-ui-button ${primary ? "is-primary" : "is-secondary"}`;
+  const className = "fp-ui-button is-secondary";
 
   if (href.startsWith("/api/")) {
     return (
@@ -946,86 +858,28 @@ function ActionLink({
   );
 }
 
-function MetricCard({
-  detail,
-  icon: Icon,
-  label,
-  tone,
-  value,
-  warning = false,
-  featured = false,
-}: {
+
+function Metric({ label, value, detail, className }: {
+  label: string;
+  value: string;
   detail?: string;
-  icon: LucideIcon;
-  label: string;
-  tone: "gold" | "green" | "red" | "neutral";
-  value: string;
-  warning?: boolean;
-  featured?: boolean;
-}) {
-  const toneClass = warning || tone === "red" ? styles.dangerMetric : tone === "green" ? styles.positiveMetric : "";
-
-  return (
-    <article className={`${styles.metric} ${toneClass} ${featured ? styles.featuredMetric : ""}`}>
-      <div className={styles.metricLabel}>
-        <span className={styles.metricIcon}>
-          <Icon size={21} strokeWidth={1.8} aria-hidden="true" />
-        </span>
-        <p>{label}</p>
-      </div>
-      <p className={styles.metricValue}>
-        {value}
-      </p>
-      {detail ? (
-        <p className={styles.metricDetail}>{detail}</p>
-      ) : null}
-    </article>
-  );
-}
-
-function MiniMetric({
-  label,
-  value,
-  detail,
-}: {
-  label: string;
-  value: string;
-  detail: string;
+  className?: string;
 }) {
   return (
-    <div className={styles.miniMetric}>
-      <p className={styles.miniLabel}>{label}</p>
-      <p className={styles.miniValue}>{value}</p>
-      <p className={styles.metricDetail}>{detail}</p>
+    <div className={styles.metric}>
+      <dt className={styles.metricLabel}>{label}</dt>
+      <dd className={className ? styles.metricValue + " " + className : styles.metricValue}>{value}</dd>
+      {detail ? <dd className={styles.metricDetail}>{detail}</dd> : null}
     </div>
   );
 }
 
-function BucketCard({
-  title,
-  subtitle,
-  clients,
-  value,
-  percentValue,
-  tone,
-}: {
-  title: string;
-  subtitle: string;
-  clients: number;
-  value?: number;
-  percentValue?: number;
-  tone: "amber" | "orange" | "red";
-}) {
+function ExpenseLinks({ preview = false }: { preview?: boolean }) {
   return (
-    <div className={`${styles.bucket} ${tone === "red" ? styles.dangerBucket : styles.warningBucket}`}>
-      <p className={styles.bucketTitle}>{title}</p>
-      <p className={styles.bucketDetail}>{subtitle}</p>
-      <p className={styles.bucketClients}>{clients}</p>
-      {value !== undefined && percentValue !== undefined ? <>
-        <p className={styles.bucketValue}>{money(value)}</p>
-        <ProgressBar value={percentValue} label={`${title}: ${percent(percentValue)} del saldo`} className={styles.bucketProgress} />
-        <p className={styles.bucketDetail}>{percent(percentValue)} del saldo</p>
-      </> : null}
+    <div className={styles.expenseLinks}>
+      {preview ? <PortfolioCalculationLink /> : null}
+      <Link href="/dashboard/financiero/cartera" className={styles.financeLink}>Registrar gasto</Link>
+      <Link href="/dashboard/financiero/cartera/detalle" className={styles.financeLink}>Historial de gastos</Link>
     </div>
   );
 }
