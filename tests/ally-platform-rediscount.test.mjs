@@ -4,6 +4,12 @@ import test from "node:test";
 import {
   resolveRedescuentoPercentageByPlatform,
 } from "../lib/aliados.ts";
+import {
+  commercialTotals,
+  filterAllies,
+  formatPercent,
+  redescuentoPorPlataforma,
+} from "../app/dashboard/aliados/ally-directory-data.ts";
 
 const schema = readFileSync(
   new URL("../prisma/schema.prisma", import.meta.url),
@@ -18,7 +24,7 @@ const aliadosApi = readFileSync(
   "utf8"
 );
 const aliadosUi = readFileSync(
-  new URL("../app/dashboard/aliados/aliados-client.tsx", import.meta.url),
+  new URL("../app/dashboard/aliados/ally-panels.tsx", import.meta.url),
   "utf8"
 );
 const cartera = readFileSync(
@@ -109,6 +115,30 @@ test("un credito historico sin plataforma conserva el porcentaje legado", () => 
     ),
     15
   );
+});
+
+test("el directorio conserva el cero por plataforma y el valor legado cuando falta uno", () => {
+  const ally = { redescuentoAndroidPorcentaje: 0, redescuentoPorcentaje: 18.75 };
+
+  assert.equal(resolveRedescuentoPercentageByPlatform(ally, "ANDROID"), 0);
+  assert.equal(redescuentoPorPlataforma(ally, "android"), 0);
+  assert.equal(redescuentoPorPlataforma(ally, "iphone"), 18.75);
+  assert.equal(formatPercent(0), "0");
+  assert.equal(formatPercent(12.25), "12,25");
+});
+
+test("la tabla filtra por nombre o código sin cambiar los indicadores comerciales", () => {
+  const allies = [
+    { nombre: "Distribuidora Ñandú", codigo: "DN-042", activo: true, totalSedes: 3, totalCreditos: 65, totalRecaudos: 15 },
+    { nombre: "Red de prueba", codigo: "DN-104", activo: false, totalSedes: 1, totalCreditos: 8, totalRecaudos: 2 },
+    { nombre: "Celulares de prueba", codigo: null, activo: true, totalSedes: 0, totalCreditos: 0, totalRecaudos: 0 },
+  ];
+
+  assert.deepEqual(filterAllies(allies, "  nandu ", "todos"), [allies[0]]);
+  assert.deepEqual(filterAllies(allies, "dn-", "inactivos"), [allies[1]]);
+  assert.deepEqual(filterAllies(allies, "dn-042", "inactivos"), []);
+  assert.deepEqual(filterAllies(allies, "", "todos"), allies);
+  assert.deepEqual(commercialTotals(allies), { active: 2, sites: 4, credits: 73, receipts: 17 });
 });
 
 test("modelo, API y formulario exponen los dos porcentajes", () => {

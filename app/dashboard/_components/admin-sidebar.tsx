@@ -301,7 +301,7 @@ export default function AdminSidebar({
   return (
     <aside className={`${analystNavigation || portfolioNavigation || commissionWorkspace ? "bg-[var(--fp-graphite)]" : "bg-[#071827]"} text-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:flex-col`}>
       <div className="flex items-center justify-between border-b border-white/10 px-4 py-4 lg:block lg:border-0 lg:px-5 lg:py-6">
-        {collectionWorkspace || commissionWorkspace ? (
+        {collectionWorkspace || commissionWorkspace || activeHref === "/dashboard/aliados" ? (
           // The brand asset has the original white and green wordmark on a transparent background.
           // eslint-disable-next-line @next/next/no-img-element
           <img className="h-10 w-40 object-cover" src="/branding/finserpay-wordmark-transparent.png" width={160} height={40} alt="FINSER PAY" />
