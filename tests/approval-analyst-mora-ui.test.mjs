@@ -53,6 +53,6 @@ test("los soportes validan archivo y motivo y conservan la idempotencia al reint
 
 test("el sidebar de analista y cartera usa wordmark sin escudo sobre graphite", () => {
   const source = read("app/dashboard/_components/admin-sidebar.tsx");
-  assert.match(source, /analystNavigation \|\| portfolioNavigation \? "bg-\[var\(--fp-graphite\)\]"/);
+  assert.match(source, /analystNavigation \|\| portfolioNavigation \|\| commissionWorkspace \? "bg-\[var\(--fp-graphite\)\]"/);
   assert.match(source, /accentPay=\{analystNavigation \|\| portfolioNavigation\} wordmarkOnly=\{analystNavigation \|\| portfolioNavigation\}/);
 });
