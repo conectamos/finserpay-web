@@ -7,7 +7,7 @@ import ts from "typescript";
 import { createJiti } from "jiti";
 import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
-import { nodes, text, ui } from "./cartera-ui-harness.mjs";
+import { load, nodes, text, ui } from "./cartera-ui-harness.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
@@ -26,6 +26,10 @@ const styles = new Proxy({}, { get: (_, name) => String(name) });
 const Icon = () => jsxRuntime.jsx("svg", {});
 const Link = ({ children, href, ...props }) => jsxRuntime.jsx("a", { ...props, href, children });
 const plain = value => JSON.parse(JSON.stringify(value));
+const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", {
+  "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
+});
+const PortfolioTabs = portfolioTabsModule.default;
 
 function credit(id, firstDue, { ally = 1, paid = false, platform = "IPHONE" } = {}) {
   const capital = 1_000_000 + id * 1_000;
@@ -69,8 +73,8 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
     "@/app/_components/finser-ui": ui,
     "../_components/finser-navigation": { default: props => { calls.navigation.push(props); return null; } },
     "./cartera.module.css": { default: styles },
-    "./push-massive-panel": { default: () => null },
-    "./cuotavencida-whatsapp-button": { default: () => null },
+    "./portfolio-tabs": portfolioTabsModule,
+    "./portfolio-collections": { default: () => null },
     "./portfolio-profit-breakdown": { default: props => { calls.profit.push(props); return null; } },
   };
   const loaded = { exports: {} };
@@ -81,15 +85,22 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
   return { element, html, calls };
 }
 
-const forbidden = /Cartera al dia|Cartera en mora|Recuperado|Detalle financiero|Inversión acumulada|Capital comprometido|Ganancia estimada|Saldo por cobrar|Saldo total/;
+const forbidden = /Cartera al d[ií]a|Cartera en mora|Recuperado|Detalle financiero|Inversión acumulada|Capital comprometido|Ganancia estimada|Saldo por cobrar|Saldo total|Gestión de cobranza/;
 const treePayload = tree => JSON.stringify(tree, (key, value) => key === "_owner" ? undefined : typeof value === "function" ? `[${value.name}]` : value);
-const bucketNodes = tree => nodes(tree, node => ["Temprana", "Mayor", "Avanzada"].includes(node.props?.title));
-const tableNode = tree => nodes(tree, node => node.type === "table")[0];
+const tabs = tree => nodes(tree, node => node.type === PortfolioTabs)[0]?.props;
+const summary = tree => tabs(tree)?.summary ?? tree;
+const rowCells = row => nodes(row, cell => cell.type === "th" || cell.type === "td");
+const riskTable = tree => nodes(summary(tree), node => node.type === "table" && node.props.className === "riskTable")[0];
+const bucketNodes = tree => nodes(riskTable(tree), node => node.type === "tr" && rowCells(node)[0]?.props.scope === "row");
+const tableNode = tree => nodes(summary(tree), node => node.props?.role === "region" &&
+  node.props?.["aria-label"]?.startsWith("Créditos en mora")).flatMap(region => nodes(region, node => node.type === "table"))[0];
 
 test("el aliado no recibe tarjetas ni Detalle financiero en HTML, atributos ocultos o props RSC", async () => {
   const result = await render();
   assert.doesNotMatch(result.html, forbidden);
   assert.doesNotMatch(treePayload(result.element), forbidden);
+  assert.equal(tabs(result.element)?.financial ?? null, null);
+  assert.equal(tabs(result.element)?.collections ?? null, null);
   assert.equal(nodes(result.element, node => node.props?.["aria-label"] === "Resumen de cartera").length, 0);
   assert.equal(nodes(result.element, node => node.props?.className === "financialDetails").length, 0);
   assert.equal(result.calls.profit.length, 0);
@@ -99,19 +110,20 @@ test("el aliado no recibe tarjetas ni Detalle financiero en HTML, atributos ocul
 test("el riesgo del aliado conserva rangos y clientes sin importes, porcentajes ni progress en DOM o props", async () => {
   const { element } = await render();
   const buckets = bucketNodes(element);
-  assert.equal(buckets.length, 3);
-  assert.deepEqual(buckets.map(node => ({ title: node.props.title, subtitle: node.props.subtitle, clients: node.props.clients })), [
-    { title: "Temprana", subtitle: "1 a 15 dias", clients: 1 },
-    { title: "Mayor", subtitle: "16 a 30 dias", clients: 1 },
-    { title: "Avanzada", subtitle: "Mas de 30 dias", clients: 1 },
+  assert.deepEqual(buckets.map(row => {
+    const [heading, clients] = rowCells(row);
+    const [name, range] = heading.props.children;
+    return [name, text(range), text(clients)];
+  }), [
+    ["Temprana", "1 a 15 días", "1"],
+    ["Mayor", "16 a 30 días", "1"],
+    ["Avanzada", "Más de 30 días", "1"],
   ]);
   for (const bucket of buckets) {
-    assert.equal("value" in bucket.props, false, "No enviar el saldo mediante props aunque no se pinte");
-    assert.equal("percentValue" in bucket.props, false);
+    assert.equal(rowCells(bucket).length, 2, "El aliado recibe únicamente rango y clientes");
+    assert.doesNotMatch(treePayload(bucket), /\$|%|progressbar|aria-valuenow|aria-valuemax|percentValue|del saldo/);
     const html = renderToStaticMarkup(bucket);
     assert.doesNotMatch(html, /\$|%|progressbar|aria-valuenow|aria-valuemax|del saldo/);
-    assert.match(html, /bucketClients[^>]*>1</);
-    assert.ok(html.includes(bucket.props.subtitle));
   }
 });
 
@@ -121,11 +133,12 @@ test("la tabla del aliado omite Saldo total y conserva capital pendiente, cuota 
   const headers = nodes(table, node => node.type === "th").map(text);
   assert.equal(headers.length, 11);
   assert.equal(headers.includes("Saldo total"), false);
-  for (const label of ["Documento", "Celular", "Ref. familiar", "Número crédito", "Equipo", "Mora", "Capital pendiente", "Cuota"]) {
+  for (const label of ["Documento", "Celular", "Ref. familiar", "Número de crédito", "Equipo", "Mora", "Capital pendiente", "Cuota"]) {
     assert.ok(headers.includes(label), `Columna operativa conservada: ${label}`);
   }
   const rows = nodes(table, node => node.type === "tr" && nodes(node, child => child.type === "td").length > 0);
   assert.equal(rows.length, 3);
+  assert.ok(rows.every((row, index) => text(row).includes(`Cliente de prueba ${3 - index}`)), "La mora mayor conserva prioridad");
   for (const row of rows) {
     const cells = nodes(row, node => node.type === "td");
     assert.equal(cells.length, headers.length);
@@ -137,20 +150,23 @@ test("la tabla del aliado omite Saldo total y conserva capital pendiente, cuota 
 
 test("central conserva tarjetas, Detalle financiero, tasas y saldos de los tres rangos", async () => {
   const result = await render({ central: true, params: { aliadoId: "1" } });
-  for (const label of ["Cartera al dia", "Cartera en mora", "Recuperado", "Detalle financiero", "Inversión acumulada", "Saldo total"]) {
+  for (const label of ["Cartera al día", "Cartera en mora", "Recuperado", "Detalle financiero", "Inversión acumulada", "Saldo total"]) {
     assert.ok(result.html.includes(label), `Central conserva ${label}`);
   }
   assert.equal(result.calls.profit.length, 1);
   assert.equal(result.calls.navigation[0].adminCentral, true);
   const buckets = bucketNodes(result.element);
   assert.equal(buckets.length, 3);
-  for (const bucket of buckets) {
-    assert.ok(bucket.props.value > 0);
-    assert.ok(bucket.props.percentValue > 0);
-    const html = renderToStaticMarkup(bucket);
-    assert.match(html, /\$/);
-    assert.match(html, /% del saldo/);
-    assert.match(html, /role="progressbar"/);
+  const riskTotal = [1, 2, 3, 4].reduce((sum, id) => sum + 1_700_000 + id * 101 - 12_345, 0);
+  const currency = new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
+  const percentage = new Intl.NumberFormat("es-CO", { maximumFractionDigits: 1 });
+  for (const [index, bucket] of buckets.entries()) {
+    const id = index + 1;
+    const [, clients, balanceCell] = rowCells(bucket);
+    const balance = 1_700_000 + id * 101 - 12_345;
+    assert.equal(text(clients), "1");
+    assert.ok(text(balanceCell).includes(currency.format(balance)));
+    assert.ok(text(balanceCell).includes(`${percentage.format(balance / riskTotal * 100)}% del saldo`));
   }
   const table = tableNode(result.element);
   assert.equal(nodes(table, node => node.type === "th").length, 12);
@@ -168,7 +184,7 @@ test("las tablas vacías ajustan colspan a las columnas autorizadas", async () =
     const cells = nodes(table, node => node.type === "td");
     assert.equal(cells.length, 1);
     assert.equal(cells[0].props.colSpan, columns);
-    assert.match(html, /No hay creditos en mora para mostrar/);
+    assert.match(html, /No hay créditos en mora para mostrar/);
   }
 });
 

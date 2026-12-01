@@ -1,0 +1,79 @@
+.collections {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.protection {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-inline: 2px;
+  color: var(--fp-client-green);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.protection svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.channels {
+  display: grid;
+  align-items: start;
+  gap: 16px;
+}
+
+.channel {
+  min-width: 0;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--fp-border);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.title svg {
+  flex-shrink: 0;
+}
+
+.campaigns {
+  display: grid;
+  gap: 16px;
+  padding: 16px 20px;
+}
+
+.campaigns > * + * {
+  border-top: 1px solid var(--fp-border);
+  padding-top: 16px;
+}
+
+.pushPanel > div {
+  height: auto;
+  padding: 16px 20px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (min-width: 1080px) {
+  .channels {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .title,
+  .campaigns,
+  .pushPanel > div {
+    padding-inline: 16px;
+  }
+}

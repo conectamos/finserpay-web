@@ -19,6 +19,16 @@ const allies=[{id:1,nombre:"Aliado uno",codigo:"UNO",redescuentoPorcentaje:10,re
 const styles = new Proxy({}, { get: (_, name) => String(name) });
 const Link = ({ children, href, ...props }) => jsxRuntime.jsx("a", { ...props, href, children });
 const Icon = () => jsxRuntime.jsx("svg", {});
+const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", {
+ "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
+});
+const PortfolioTabs = portfolioTabsModule.default;
+const PortfolioCollections = load("../app/dashboard/cartera/portfolio-collections.tsx", {
+ "@/app/_components/finser-ui": ui, "./portfolio-collections.module.css": { default: styles },
+ "lucide-react": new Proxy({}, { get: () => Icon }),
+ "./push-massive-panel": { default: () => jsxRuntime.jsx("section", { children: "PUSH_DE_PRUEBA" }) },
+ "./cuotavencida-whatsapp-button": { default: ({ campaign }) => jsxRuntime.jsx("button", { children: campaign === "bloqueo" ? "BLOQUEO_DE_PRUEBA" : "WHATSAPP_DE_PRUEBA" }) },
+}).default;
 const FinserNavigation = load("../app/dashboard/_components/finser-navigation.tsx", {
  "@/lib/roles": await jiti.import("../lib/roles.ts"),
  "next/link": { default: Link },
@@ -37,11 +47,22 @@ async function render({rows,params={},central=true,ownAlly=1}={}){
  const calls={};const captured={};let navigation;
  const fits=(row,where)=>!where||(!where.sede||row.sede.aliado.id===where.sede.aliadoId)&&(!where.id||where.id.in.includes(row.id))&&(!where.AND||where.AND.every(w=>fits(row,w)));
  const prisma={aliado:{findMany:async()=>central?allies:allies.filter(x=>x.id===ownAlly)},credito:{findMany:async args=>{if(args.include)calls.credit=args;return rows.filter(r=>fits(r,args.where));}},gastoCartera:{findMany:async args=>{calls.expense=args;return [{valor:100_000}];}}};
- const deps={...modules,"react/jsx-runtime":jsxRuntime,"next/link":{default:Link},"next/navigation":{redirect:()=>{throw Error("redirect");}},"lucide-react":new Proxy({},{get:()=>Icon}),"@/lib/prisma":{default:prisma},"@/lib/credit-assigned-seller":{resolveCreditAssignedAdministrator:()=>null},"@/lib/dashboard-access":{requireAdminDashboardAccess:async()=>({session:{aliadoAccesoCodigo:central?"FINSERPAY":"UNO",aliadoAccesoId:ownAlly,nombre:"Prueba",rolNombre:"ADMIN"}})},"@/lib/credit-display-number-server":{getCreditDisplayNumbers:async()=>new Map(),withCreditDisplayNumber:x=>x},"@/lib/aliados":{ALIADO_FINSER_PAY:{codigo:"FINSERPAY"},ensureAliadoSchema:async()=>{},isFinserPayCentralAlly:x=>x==="FINSERPAY",resolveRedescuentoPercentageByPlatform:(ally,platform)=>platform==="IPHONE"?ally.redescuentoIphonePorcentaje:ally.redescuentoAndroidPorcentaje},"@/app/_components/finser-ui":ui,"../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},"./cartera.module.css":{default:styles},"./push-massive-panel":{default:()=>jsxRuntime.jsx("section",{"aria-label":"Gestión masiva",children:"PUSH_DE_PRUEBA"})},"./cuotavencida-whatsapp-button":{default:()=>jsxRuntime.jsx("button",{children:"WHATSAPP_DE_PRUEBA"})},"./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return null;}}};
+ const deps={
+  ...modules, "react/jsx-runtime":jsxRuntime, "next/link":{default:Link},
+  "next/navigation":{redirect:()=>{throw Error("redirect");}}, "lucide-react":new Proxy({},{get:()=>Icon}),
+  "@/lib/prisma":{default:prisma}, "@/lib/credit-assigned-seller":{resolveCreditAssignedAdministrator:()=>null},
+  "@/lib/dashboard-access":{requireAdminDashboardAccess:async()=>({session:{aliadoAccesoCodigo:central?"FINSERPAY":"UNO",aliadoAccesoId:ownAlly,nombre:"Prueba",rolNombre:"ADMIN"}})},
+  "@/lib/credit-display-number-server":{getCreditDisplayNumbers:async()=>new Map(),withCreditDisplayNumber:x=>x},
+  "@/lib/aliados":{ALIADO_FINSER_PAY:{codigo:"FINSERPAY"},ensureAliadoSchema:async()=>{},isFinserPayCentralAlly:x=>x==="FINSERPAY",resolveRedescuentoPercentageByPlatform:(ally,platform)=>platform==="IPHONE"?ally.redescuentoIphonePorcentaje:ally.redescuentoAndroidPorcentaje},
+  "@/app/_components/finser-ui":ui, "../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},
+  "./cartera.module.css":{default:styles}, "./portfolio-tabs":portfolioTabsModule,
+  "./portfolio-collections":{default:PortfolioCollections}, "./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return null;}},
+ };
  const loaded={exports:{}};runInNewContext(output,{module:loaded,exports:loaded.exports,require:name=>{assert.ok(name in deps,`Missing dependency ${name}`);return deps[name];},Date:FixedDate,Intl,URLSearchParams});
  const element=await loaded.exports.default({searchParams:Promise.resolve(params)});
  const html=renderToStaticMarkup(element);
- return {captured,calls,html,element,navigation,investment:findMetric(element,"Inversión acumulada")};
+ const panels=nodes(element,node=>node.type===PortfolioTabs)[0]?.props;
+ return {captured,calls,html,element,navigation,summary:panels?.summary??element,investment:findMetric(panels?.financial??element,"Inversión acumulada")};
 }
 const fixtures=()=>[credit(1),credit(2,{paid:true}),credit(3,{historical:true,late:true,ally:2,platform:"ANDROID"}),credit(4,{annulled:true})];
 
@@ -56,6 +77,25 @@ test("los filtros conservan el mismo alcance de créditos e inversión y no omit
  const {captured,calls}=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
  assert.equal(calls.credit.where.AND[0].sede.aliadoId,1);assert.equal(calls.expense.where.sede.aliadoId,1);
  assert.equal(captured.input.accumulatedInvestment,3_500_000);assert.equal(captured.input.accumulatedCollections,2_600_000);assert.equal(captured.input.operatingExpenses,100_000);assert.equal(captured.productFiltered,true);assert.equal(captured.estimatedCount,0);
+});
+test("el resumen filtrado conserva montos, conteos y bases de porcentajes",async()=>{
+ const rows=[credit(1,{late:true}),credit(2),credit(3,{paid:true}),credit(99,{ally:2,late:true}),credit(100,{platform:"ANDROID",late:true})];
+ const rendered=await render({rows,params:{aliadoId:"1",plataforma:"IPHONE"}});
+ for(const [label,value,detail] of [
+  ["Saldo por cobrar",money(4_400_000),"2 créditos con saldo"],
+  ["Cartera al día","50%",`${money(2_200_000)} sin mora`],
+  ["Cartera en mora",money(2_200_000),"50% del saldo pendiente"],
+  ["Recuperado","38,9%",money(2_800_000)],
+ ]) {
+  const metric=findMetric(rendered.summary,label);
+  assert.ok(metric,label);
+  assert.equal(metric.value,value);
+  assert.equal(metric.detail,detail);
+ }
+ assert.equal(findMetric(rendered.summary,"Ganancia estimada").value,money(rendered.captured.total));
+ const links=linksIn(rendered.html);
+ assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE"));
+ assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE&scope=mora"));
 });
 test("al normalizar la mora desaparece el descuento preventivo",async()=>{
  const rows=fixtures();rows[2].fechaPrimerPago="2026-10-26";rows[2].fechaProximoPago="2026-10-26";
@@ -158,14 +198,17 @@ function linksIn(html) {
 
 test("central recibe navegación de cartera, exportación filtrada y acciones financieras autorizadas",async()=>{
  const rendered=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
- assert.deepEqual({...rendered.navigation},{admin:true,variant:"requests",activeSection:"portfolio",adminCentral:true,nombreUsuario:"Prueba",rolUsuario:"ADMIN"});
+ assert.deepEqual({...rendered.navigation},{admin:true,variant:"requests",activeSection:"portfolio",adminCentral:true,originalWordmark:true,nombreUsuario:"Prueba",rolUsuario:"ADMIN"});
  const links=linksIn(rendered.html);
  for (const href of ["/dashboard/cartera","/dashboard/cartera/detalle-mora","/dashboard/riesgo-referencia","/dashboard/financiero/cartera","/dashboard/financiero/cartera/detalle"]) {
   assert.ok(links.includes(href),`Acceso vigente: ${href}`);
  }
  assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE"));
+ assert.match(rendered.html,/Exportar Excel<\/a>/);
  assert.match(rendered.html,/PUSH_DE_PRUEBA/);
  assert.match(rendered.html,/WHATSAPP_DE_PRUEBA/);
+ assert.match(rendered.html,/BLOQUEO_DE_PRUEBA/);
+ assert.match(rendered.html,/Los avisos de mora excluyen créditos con prórroga o excepción vigente\./);
  assert.match(rendered.html,/<h1>Cartera<\/h1>/);
  assert.match(rendered.html,/Perfil de Prueba/);
 });
@@ -180,10 +223,21 @@ test("aliado conserva su Excel y navegación sin recibir acciones ni informació
  assert.ok(!links.includes("/dashboard/reportes/recaudo-por-corte"));
  assert.ok(!links.includes("/dashboard/financiero/cartera"));
  assert.ok(!links.includes("/dashboard/financiero/cartera/detalle"));
- assert.doesNotMatch(rendered.html,/PUSH_DE_PRUEBA|WHATSAPP_DE_PRUEBA|Ganancia estimada|Saldo por cobrar/);
+ assert.doesNotMatch(rendered.html,/PUSH_DE_PRUEBA|WHATSAPP_DE_PRUEBA|BLOQUEO_DE_PRUEBA|Ganancia estimada|Saldo por cobrar/);
  assert.equal(nodes(rendered.element,node=>node.type===ui.Select&&node.props.name==="aliadoId").length,0);
  const product=nodes(rendered.element,node=>node.type===ui.Select&&node.props.name==="plataforma")[0];
  assert.equal(product.props.defaultValue,"IPHONE");
+});
+
+test("central inicia en Resumen y los paneles ocultos conservan sus flujos montados",async()=>{
+ const {html}=await render({rows:fixtures()});
+ assert.match(html,/<button[^>]*id="cartera-tab-summary"[^>]*aria-selected="true"[^>]*>Resumen<\/button>/);
+ const summaryPanel=html.match(/<div[^>]*id="cartera-panel-summary"[^>]*>/)?.[0];
+ assert.ok(summaryPanel);
+ assert.doesNotMatch(summaryPanel,/\bhidden=/);
+ assert.match(html,/<div[^>]*id="cartera-panel-summary"[^>]*>[\s\S]*Saldo por cobrar/);
+ assert.match(html,/<div[^>]*id="cartera-panel-financial"[^>]*hidden=""[^>]*>[\s\S]*Inversión acumulada/);
+ assert.match(html,/<div[^>]*id="cartera-panel-collections"[^>]*hidden=""[^>]*>[\s\S]*PUSH_DE_PRUEBA/);
 });
 
 test("ambos alcances conservan tabla desplazable por teclado con columnas y métricas autorizadas",async()=>{
@@ -191,15 +245,15 @@ test("ambos alcances conservan tabla desplazable por teclado con columnas y mét
   const rendered=await render({rows:[credit(1,{late:true})],central});
   const container=nodes(rendered.element,node=>node.type==="main")[0];
   assert.equal(container.props.className,"content");
-  const metrics=nodes(rendered.element,node=>node.props?.["aria-label"]==="Resumen de cartera")[0];
-  if(central) assert.equal(metrics.props.className,"metrics centralMetrics");
+  const metrics=nodes(rendered.summary,node=>node.props?.["aria-label"]==="Resumen de cartera")[0];
+  if(central) assert.equal(metrics.type,"dl");
   else assert.equal(metrics,undefined,"El aliado no recibe las tarjetas financieras");
-  const tableRegion=nodes(rendered.element,node=>node.props?.role==="region"&&node.props?.["aria-label"]?.startsWith("Créditos en mora"))[0];
+  const tableRegion=nodes(rendered.summary,node=>node.props?.role==="region"&&node.props?.["aria-label"]?.startsWith("Créditos en mora"))[0];
   assert.equal(tableRegion.props.tabIndex,0,"en móvil y teclado se puede consultar todo el detalle horizontal");
   assert.equal(tableRegion.props.className,"tableScroll");
   const headers=nodes(tableRegion,node=>node.type==="th");
   assert.equal(headers.length,central?12:11);
-  for(const label of ["Documento","Celular","Ref. familiar","Número crédito","Equipo","Capital pendiente","Cuota"]) {
+  for(const label of ["Documento","Celular","Ref. familiar","Número de crédito","Equipo","Capital pendiente","Cuota"]) {
    assert.ok(headers.some(node=>node.props.children===label),`Columna preservada: ${label}`);
   }
   assert.match(rendered.html,/Cliente 1/);
