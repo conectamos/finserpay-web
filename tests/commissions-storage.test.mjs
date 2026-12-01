@@ -169,9 +169,38 @@ test("rechazo libera reserva; comprobante obligatorio, acceso y confirmación ce
   await assert.rejects(f.store.getCommissionReceipt(request.id,{adminUserId:2}),/administrador central/);
   const secondRequest=await f.store.createCommissionRequest(1,requestInput(1));
   await assert.rejects(f.store.confirmCommissionPayment(secondRequest.id,1,receipt()),/otro pago/);
+  const detail=await f.store.getAdminCommissionRequest(request.id,1);
+  assert.equal(detail.credits.length,15);
+  assert.equal(detail.audit.filter(event=>event.action==="PAYMENT_CONFIRMED").length,1);
+  assert.ok(detail.audit.every(event=>event.action!=="REQUEST_REJECTED"));
+});
+
+test("la bandeja enmascara los destinos y cada detalle privado devuelve únicamente su respaldo",async t=>{
+  const f=await fixture(t);
+  const creditsA=await f.credits(15);
+  const creditsB=await f.credits(15,{sellerId:2});
+  const inputs=[requestInput(30000),{...requestInput(50000),nequi:"3000002042"}];
+  const first=await f.store.createCommissionRequest(1,inputs[0]);
+  const second=await f.store.createCommissionRequest(2,inputs[1]);
   const rows=await f.store.listAdminCommissionRequests(1);
-  assert.equal(rows.find(r=>r.id===request.id).credits.length,15);
-  assert.ok(rows.find(r=>r.id===request.id).audit.some(event=>event.action==="PAYMENT_CONFIRMED"));
+  assert.equal(rows.length,2);
+  for(const [request,credits,expected,sellerName] of [[first,creditsA,inputs[0],"Ana"],[second,creditsB,inputs[1],"Luis"]]){
+    const row=rows.find(item=>item.id===request.id);
+    assert.deepEqual(Object.keys(row).sort(),["amount","branchName","createdAt","id","nequiLast4","period","sellerId","sellerName","status"]);
+    assert.equal(row.nequiLast4,expected.nequi.slice(-4));
+    assert.equal(row.branchName,"Sede central");
+    const detail=await f.store.getAdminCommissionRequest(request.id,1);
+    assert.equal(detail.id,request.id);
+    assert.equal(detail.nequi,expected.nequi);
+    assert.equal(detail.sellerName,sellerName);
+    assert.deepEqual(detail.credits.map(credit=>credit.id),credits);
+    assert.equal(detail.audit.filter(event=>event.action==="REQUEST_CREATED").length,1);
+  }
+  assert.doesNotMatch(JSON.stringify(rows),/3124085562|3000002042|CREDIT-/);
+  await assert.rejects(f.store.getAdminCommissionRequest(first.id,2),error=>error.status===403);
+  await assert.rejects(f.store.getAdminCommissionRequest("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",1),error=>error.status===404);
+  await f.pg.query(`UPDATE "Usuario" SET activo=false WHERE id=1`);
+  await assert.rejects(f.store.getAdminCommissionRequest(first.id,1),error=>error.status===403);
 });
 
 test("anulación cancela reserva sin saldo negativo y detecta déficit de pagos previos",async t=>{
@@ -222,7 +251,12 @@ test("bolsa del aliado: 7.99% habilita, 8% pausa sin alterar saldos y bajar reac
   assert.equal((await f.store.createCommissionRequest(1,input)).id,request.id,"reintento no crea otra reserva durante pausa");
   assert.equal((await f.store.getSellerCommissionDashboard(1)).periods[0].reserved,50000);
   // An already sent transfer must remain recordable while future withdrawals pause.
-  assert.equal((await f.store.confirmCommissionPayment(request.id,1,receipt("pre-pause"))).status,"PAID");
+  const payments=await Promise.all([
+    f.store.confirmCommissionPayment(request.id,1,receipt("pre-pause")),
+    f.store.confirmCommissionPayment(request.id,1,receipt("pre-pause")),
+  ]);
+  assert.ok(payments.every(payment=>payment.status==="PAID"));
+  assert.equal((await f.pg.query(`SELECT count(*)::integer n FROM "CommissionPayment"`)).rows[0].n,1);
   await f.pg.query(`UPDATE "Credito" SET "montoCredito"=599250 WHERE id=$1`,[creditIds[0]]);
   await f.pg.query(`UPDATE "Credito" SET "montoCredito"=400750 WHERE id=$1`,[creditIds[1]]);
   assert.equal((await f.store.getSellerCommissionDashboard(1)).payoutsPaused,false);
@@ -240,7 +274,7 @@ test("sin cambios antes del lanzamiento ni fuga de motivo interno de cartera",as
   const dashboard=await f.store.getSellerCommissionDashboard(1);
   assert.doesNotMatch(JSON.stringify(dashboard),/mora|8%|cartera/i);
   assert.equal(dashboard.requests[0].rejectionReason,"La solicitud fue rechazada. Revisa tus datos e intenta nuevamente.");
-  assert.match((await f.store.listAdminCommissionRequests(1))[0].rejectionReason,/Mora 8%/);
+  assert.match((await f.store.getAdminCommissionRequest(request.id,1)).rejectionReason,/Mora 8%/);
   await f.pg.query(`UPDATE "Credito" SET "fechaPrimerPago"='2026-09-01' WHERE id=$1`,[creditIds[0]]);
   f.setNow("2026-10-01T04:59:59.999Z");
   const preview=await f.store.getSellerCommissionDashboard(1);

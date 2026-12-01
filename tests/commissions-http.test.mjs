@@ -166,3 +166,27 @@ test("indicador por aliado es exclusivo del administrador central", async () => 
     assert.equal((await harness(access, storage)("app/api/admin/comisiones/route.ts").GET()).status, 403);
   }
 });
+
+
+test("detalle con destino completo exige acceso central, usa el ID de la ruta y nunca se cachea", async () => {
+  const routePath = "app/api/admin/comisiones/[id]/route.ts";
+  const request = new Request("https://finser.example/api/admin/comisiones/selected");
+  const data = { id: (await context.params).id, nequi: "3000002042", credits: [{ id: 20, code: "FC-20" }] };
+  const calls = [];
+  const storage = { getAdminCommissionRequest: async (...args) => { calls.push(args); return data; } };
+  for (const [access, status] of [[null, 401], [sellerAccess, 403],
+    [{ ...centralAccess, session: { id: 9, aliadoAccesoCodigo: "ALIADO" } }, 403],
+    [{ ...sellerAccess, vendedor: false, approvalAnalyst: true, seller: null }, 403]]) {
+    assert.equal((await harness(access, storage)(routePath).GET(request, context)).status, status);
+  }
+  assert.deepEqual(calls, []);
+  const route = harness(centralAccess, storage)(routePath);
+  assert.equal((await route.GET(request, { params: Promise.resolve({ id: "!inválido" }) })).status, 400);
+  assert.deepEqual(calls, []);
+  const response = await route.GET(request, context);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { request: data });
+  assert.deepEqual(calls, [[data.id, 8]]);
+  assert.match(response.headers.get("cache-control"), /private, no-store/);
+  assert.equal(response.headers.get("vary"), "Cookie");
+});
