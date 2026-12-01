@@ -10,7 +10,7 @@ const compiled = ts.transpileModule(readFileSync(new URL("../app/dashboard/aprob
 }).outputText;
 
 function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION", centralDirect = true, source, failFirst = false, syncWarning = false, deferred = false, whatsApp = null, retryError = false } = {}) {
-  const components = Object.fromEntries(["Badge", "Button", "Card", "DataTable", "EmptyState", "Input", "LoadingState", "Select", "StatusPill"]
+  const components = Object.fromEntries(["Badge", "Button", "Card", "DataTable", "EmptyState", "Input", "LoadingState", "PageHeader", "Select", "StatusPill", "Tabs"]
     .map(name => [name, Object.defineProperty(() => null, "name", { value: name })]));
   const ConfirmDialog = () => null;
   const MoraSupports = () => null;
@@ -115,7 +115,14 @@ function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION",
   const click = label => { const action = button(label); assert.ok(action, label); assert.equal(Boolean(action.props.disabled), false); action.props.onClick(); render(); };
   const dialog = () => find(value => value.type === ConfirmDialog);
   const settle = async () => { for (let index = 0; index < 4; index++) { await setImmediate(); render(); } };
-  const open = async () => { render(); await settle(); click("Ver detalle"); await settle(); };
+  const open = async () => {
+    render(); await settle();
+    const trigger = find(value => ["button", components.Button].includes(value.type) && value.props["aria-label"]?.split(", crédito ")[0] === "Ver detalle de " + credit.clienteNombre);
+    assert.ok(trigger);
+    assert.equal(Boolean(trigger.props.disabled), false);
+    trigger.props.onClick();
+    render(); await settle();
+  };
   const review = () => { assert.ok(form()); form().props.onSubmit({ preventDefault() {} }); render(); };
   const confirm = async () => { assert.ok(dialog()); dialog().props.onConfirm(); await settle(); };
   return { open, click, change, button, field, form, dialog, review, confirm, settle, render, requests, whatsAppRequests, text: () => text(tree), resolve: () => resolveSave?.() };

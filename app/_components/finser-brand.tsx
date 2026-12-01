@@ -4,6 +4,7 @@ type FinserBrandProps = {
   compact?: boolean;
   dark?: boolean;
   mini?: boolean;
+  originalWordmark?: boolean;
   plainMark?: boolean;
   showTagline?: boolean;
   wordmarkOnly?: boolean;
@@ -15,10 +16,24 @@ export default function FinserBrand({
   compact = false,
   dark = false,
   mini = false,
+  originalWordmark = false,
   plainMark = false,
   showTagline = true,
   wordmarkOnly = false,
 }: FinserBrandProps) {
+  if (originalWordmark) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        alt="FINSER PAY"
+        className="block aspect-[4/1] h-auto w-[clamp(120px,34vw,192px)] object-cover"
+        height={48}
+        src="/branding/finserpay-wordmark-transparent.png"
+        width={192}
+      />
+    );
+  }
+
   const titleClass = accentFinser
     ? "text-[var(--fp-lime)]"
     : dark

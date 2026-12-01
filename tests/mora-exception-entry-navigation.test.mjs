@@ -127,3 +127,32 @@ test("los menús horizontales centrales abren el listado directamente en todas s
     }
   }
 });
+
+test("Excepciones usa el logo original y conserva los retornos de cada perfil", async () => {
+  const Shell = load("app/dashboard/aprobaciones/approval-dashboard-shell.tsx", {
+    "@/app/_components/finser-ui": { AppShell: stub("AppShell") },
+    "@/app/dashboard/_components/admin-sidebar": { default: stub("Sidebar") },
+    "@/app/dashboard/_components/finser-navigation": { default: stub("FinserNavigation") },
+    "@/lib/aliados": { isFinserPayCentralAlly: code => code === "FINSERPAY" },
+    "@/lib/auth": { getNominalApprovalWorkspaceSessionUser: async () => ({ id: 17 }) },
+    "./analyst-navigation": { default: stub("AnalystNavigation") },
+  }).default;
+  const user = { nombre: "Usuario de prueba", rolNombre: "ADMIN", aliadoAccesoCodigo: "FINSERPAY" };
+
+  for (const { role, navigation, back } of [
+    { role: "ADMIN", navigation: "FinserNavigation", back: "/dashboard/aprobaciones" },
+    { role: "ANALISTA_APROBACION", navigation: "AnalystNavigation", back: "/dashboard/aprobaciones/centro" },
+  ]) {
+    const tree = nodes(await Shell({ activeHref: target, user: { ...user, rolNombre: role } }));
+    const header = tree.find(item => item.type === navigation);
+    assert.equal(header.props.originalWordmark, true);
+    assert.ok(tree.some(item => item.type === "Link" && item.props.href === back));
+  }
+
+  const FinserBrand = load("app/_components/finser-brand.tsx").default;
+  const brand = FinserBrand({ originalWordmark: true });
+  assert.equal(brand.type, "img");
+  assert.equal(brand.props.src, "/branding/finserpay-wordmark-transparent.png");
+  assert.equal(brand.props.alt, "FINSER PAY");
+  assert.equal(FinserBrand({}).type, "div");
+});

@@ -17,7 +17,7 @@ function NavigationMenu({ label, items, active = false, icon: Icon }: { label: s
   </div>;
 }
 
-export default function FinserNavigation({admin,adminCentral,isSupervisor=false,nombreUsuario,rolUsuario,variant="sale",activeSection="operation",accountActions,plainBrand=false}:{admin:boolean;adminCentral:boolean;isSupervisor?:boolean;nombreUsuario:string;rolUsuario:string;variant?:"sale"|"requests"|"reports"|"settlement"|"administration";activeSection?:"operation"|"administration"|"reports"|"portfolio"|"integrations";accountActions?:ReactNode;plainBrand?:boolean;}) {
+export default function FinserNavigation({admin,adminCentral,isSupervisor=false,nombreUsuario,rolUsuario,variant="sale",activeSection="operation",accountActions,plainBrand=false,originalWordmark=false}:{admin:boolean;adminCentral:boolean;isSupervisor?:boolean;nombreUsuario:string;rolUsuario:string;variant?:"sale"|"requests"|"reports"|"settlement"|"administration";activeSection?:"operation"|"administration"|"reports"|"portfolio"|"integrations";accountActions?:ReactNode;plainBrand?:boolean;originalWordmark?:boolean;}) {
   const operation: Item[] = [
     ...(admin ? [[adminCentral ? "Aprobaciones" : "Pendientes", adminCentral ? "/dashboard/aprobaciones" : "/dashboard/pendientes"]] as Item[] : []),
     ["Nueva venta", "/dashboard/creditos"], ["Solicitudes", "/dashboard/solicitudes"],
@@ -70,7 +70,7 @@ export default function FinserNavigation({admin,adminCentral,isSupervisor=false,
     </header>;
   }
 return (<header className={`${styles.topbar} ${variant === "requests" ? styles.requests : ""} ${variant === "reports" || variant === "administration" ? styles.reports : ""} ${variant === "administration" ? styles.administration : ""} ${plainBrand ? styles.plainBrand : ""}`}>
-      <Link href="/dashboard" aria-label="FINSER PAY, inicio" className={styles.brand}><FinserBrand dark={!plainBrand} accentPay wordmarkOnly={variant === "sale" || variant === "administration"} mini={variant !== "sale"} plainMark={variant === "reports"} showTagline={false} /></Link>
+      <Link href="/dashboard" aria-label="FINSER PAY, inicio" className={styles.brand}><FinserBrand dark={!plainBrand} accentPay wordmarkOnly={variant === "sale" || variant === "administration"} mini={variant !== "sale"} originalWordmark={originalWordmark} plainMark={variant === "reports"} showTagline={false} /></Link>
       <nav className={styles.navigation} aria-label="Navegación principal">
         <Link href="/dashboard">{variant === "reports" ? "Panel central" : "Inicio"}</Link>
         <NavigationMenu label="Operación" items={operation} active={activeSection==="operation"} />

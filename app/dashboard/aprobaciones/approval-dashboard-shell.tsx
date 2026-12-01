@@ -44,12 +44,12 @@ export default async function ApprovalDashboardShell({
   if (activeHref === "/dashboard/aprobaciones" && evidenceWorkspace) return <div className={styles.exceptionShell}>{children}</div>;
   if (activeHref === "/dashboard/aprobaciones" && !nominalAnalyst) return <div className={styles.exceptionShell}><FinserNavigation admin adminCentral={isFinserPayCentralAlly(user.aliadoAccesoCodigo)} nombreUsuario={user.nombre} rolUsuario={user.rolNombre} variant="requests" />{children}</div>;
   if (nominalAnalyst && !collectionWorkspace) return <div className={styles.shell}>
-    <AnalystNavigation userName={user.nombre} userRole={user.rolNombre} centralAdmin={isAdminRole(user.rolNombre)} compact={compact || activeHref === "/dashboard/aprobaciones"} centerHome={centerHome} />
+    <AnalystNavigation userName={user.nombre} userRole={user.rolNombre} centralAdmin={isAdminRole(user.rolNombre)} compact={compact || activeHref === "/dashboard/aprobaciones"} centerHome={centerHome} originalWordmark={compact} />
     {!centerHome && <Link className={`${styles.back}${compact ? ` ${styles.compactBack}` : ""}`} href="/dashboard/aprobaciones/centro"><ArrowLeft aria-hidden="true" />Volver al Centro del analista</Link>}
     {children}
   </div>;
   if (compact && isFinserPayCentralAlly(user.aliadoAccesoCodigo) && user.rolNombre === "ADMIN") return <div className={styles.exceptionShell}>
-    <FinserNavigation admin adminCentral nombreUsuario={user.nombre} rolUsuario={user.rolNombre} variant="requests" />
+    <FinserNavigation admin adminCentral nombreUsuario={user.nombre} rolUsuario={user.rolNombre} variant="requests" originalWordmark />
     <Link className={`${styles.back} ${styles.compactBack}`} href="/dashboard/aprobaciones"><ArrowLeft aria-hidden="true" />Volver a Aprobaciones</Link>
     {children}
   </div>;
