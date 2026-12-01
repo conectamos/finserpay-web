@@ -4,10 +4,11 @@ import AdminWorkspaceTopbar from "@/app/dashboard/_components/admin-workspace-to
 import { isFinserPayCentralAlly } from "@/lib/aliados";
 import { requireCentralAdminDashboardAccess } from "@/lib/dashboard-access";
 import AliadosClient from "./aliados-client";
+import styles from "./aliados.module.css";
 
 export const metadata = {
-  title: "Aliados | FINSER PAY",
-  description: "Administracion de aliados comerciales y cobertura por sedes",
+  title: "Aliados y cobertura | FINSER PAY",
+  description: "Administración de aliados comerciales y cobertura por sedes",
 };
 
 export default async function AliadosPage() {
@@ -16,6 +17,7 @@ export default async function AliadosPage() {
 
   return (
     <AppShell
+      className={styles.shell}
       sidebar={
         <AdminSidebar
           activeHref="/dashboard/aliados"
@@ -26,7 +28,7 @@ export default async function AliadosPage() {
       }
     >
       <AdminWorkspaceTopbar
-        parent="Administracion"
+        parent="Administración"
         current="Aliados"
         userName={session.nombre}
         userRole={session.rolNombre}

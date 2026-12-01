@@ -74,6 +74,30 @@ test("editar permite corregir o borrar un contacto sin borrar el canal omitido",
   assert.equal(f.records[0].telefonoWhatsapp, null);
 });
 
+test("crear y editar admiten un redescuento explícito de cero y respetan el alcance central", async () => {
+  const f = fixture();
+  const created = await f.route.POST(f.request("POST", {
+    nombre: "Nuevo", redescuentoAndroidPorcentaje: "0", redescuentoIphonePorcentaje: "10",
+  }));
+  assert.equal(created.status, 200);
+  const { aliados } = await created.json();
+  const newAlly = aliados.find(row => row.id === 30);
+  assert.equal(newAlly.redescuentoAndroidPorcentaje, 0);
+  assert.equal(newAlly.redescuentoIphonePorcentaje, 10);
+
+  const update = { aliadoId: 30, redescuentoAndroidPorcentaje: "12,25", redescuentoIphonePorcentaje: "0" };
+  const updated = await f.route.PATCH(f.request("PATCH", update));
+  assert.equal(updated.status, 200);
+  const edited = (await updated.json()).aliados.find(row => row.id === 30);
+  assert.equal(edited.redescuentoAndroidPorcentaje, 12.25);
+  assert.equal(edited.redescuentoIphonePorcentaje, 0);
+
+  const scoped = fixture({ id: 4, rolNombre: "ADMIN", aliadoAccesoCodigo: "PRUEBA", aliadoAccesoId: 10 });
+  assert.equal((await scoped.route.POST(scoped.request("POST", { nombre: "Prohibido" }))).status, 403);
+  assert.equal((await scoped.route.PATCH(scoped.request("PATCH", { ...update, aliadoId: 10 }))).status, 403);
+  assert.equal(scoped.writes.length, 0);
+});
+
 test("contactos inválidos no escriben; no autenticado o aliado distinto no puede editar", async () => {
   const f = fixture();
   for (const [method, body] of [["POST", { nombre: "Prueba", email: "bad" }], ["PATCH", { aliadoId: 10, telefonoWhatsapp: "invalid" }]]) {
