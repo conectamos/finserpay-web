@@ -121,6 +121,9 @@ export async function overdueDataFixture(t, options = {}) {
     "@/lib/whatsapp-automation-provider": automation,
     "@/lib/mora-message-protection": automationProtectionFixture(client),
     "@/lib/collection-contact-restriction": loadReissueModule("lib/collection-contact-restriction.ts"),
+    "@/lib/collection-message-pause-eligibility": {
+      isCollectionMessagePaused: options.messagePause ?? (async () => false),
+    },
   }, { AbortSignal, Error, process: { env: options.env || {} }, fetch: () => assert.fail("Unexpected real network") });
   const runnerDependencies = {
     database: client, now: () => new Date(clock), env: options.env, sendMeta: options.sendMeta,

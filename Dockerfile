@@ -89,6 +89,8 @@ COPY --from=builder \
   /app/scripts/ensure-firmaseguro-draft-dispatch-schema.mjs \
   /app/scripts/ensure-document-blacklist-schema.mjs \
   /app/scripts/document-blacklist-schema.mjs \
+  /app/scripts/collection-message-pause-schema.mjs \
+  /app/scripts/ensure-collection-message-pause-schema.mjs \
   /app/scripts/ensure-credit-approval-schema.mjs \
   /app/scripts/credit-approval-schema.mjs \
   /app/scripts/ensure-approval-access-schema.mjs \

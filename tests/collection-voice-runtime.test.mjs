@@ -22,6 +22,7 @@ function setup({verified=false,expired=false,persistenceFails=false,ownedPhone=f
   const state={id:'00000000-0000-4000-8000-000000000081',creditoId:81,phone:'573001234567',status:'ACCEPTED',createdAt:new RuntimeDate(RuntimeDate.now()-(expired?7200000:1000)),identityAttempts:0,identityVerifiedAt:verified?new RuntimeDate():null,managementId:null,optOut:false,manualRequested};
   const writes=[],allCreditWrites=[],sqlMutations=[],auditQueries=[],sends=[];
   const db={
+    $transaction:async fn=>fn(db),
     $executeRawUnsafe:async(sql,...args)=>{sqlMutations.push(sql);if(sql.includes('"identityVerifiedAt"=CURRENT_TIMESTAMP'))state.identityVerifiedAt=new RuntimeDate();if(sql.includes('"managementId"=$2'))state.managementId=args[1];
       if(sql.includes('SET "optOut"=TRUE'))state.optOut=true;
       if(sql.includes('SET "messageState"=\'PENDING\''))state.messageState='PENDING';
@@ -29,6 +30,8 @@ function setup({verified=false,expired=false,persistenceFails=false,ownedPhone=f
       if(sql.includes('SET "messageState"=$2')){state.messageState=args[1];state.messageReceipt=args[2];}
       return 1;},
     $queryRawUnsafe:async(sql,...args)=>{
+      if(sql.includes('SELECT "id" FROM "Credito"'))return [{id:81}];
+      if(sql.includes('SELECT "clienteDocumento" FROM "Credito"'))return [{clienteDocumento:'100000001'}];
       if(sql.includes('collection-audit-'))auditQueries.push({sql,args});
       if(sql.includes('collection-audit-attempts'))return auditAttempts;
       if(sql.includes('collection-audit-contacts'))return auditContacts;
@@ -58,6 +61,7 @@ function setup({verified=false,expired=false,persistenceFails=false,ownedPhone=f
     '@/lib/credit-welcome-voice-document':{parseWelcomeVoiceSpokenDocument:v=>v},
     '@/lib/dapta-welcome':{normalizeColombianMobile:v=>v},'@/lib/dapta-collections-http':{collectionCallKey:()=>state.id},'@/lib/collection-voice-policy':policy,
     '@/lib/collection-contact-restriction':{...contactRestriction,isCollectionContactRestricted:document=>contactRestriction.isCollectionContactRestricted(document,env)},
+    '@/lib/collection-message-pause-eligibility':{isCollectionMessagePausedForCredit:async()=>false},
   };
   const loaded={exports:{}};
   runInNewContext(code,{module:loaded,exports:loaded.exports,require:n=>{assert.ok(n in modules,n);return modules[n];},process:{env},Buffer,Uint8Array,URL,URLSearchParams,Date:RuntimeDate,Request,Response,AbortSignal,fetch:async(url,init)=>{sends.push({url,body:JSON.parse(init.body)});assert.ok(allowMessages,'No external calls allowed in tests');return Response.json({message_id:'synthetic-message-81'});}});

@@ -9,6 +9,7 @@ import { normalizeColombianMobile } from "@/lib/dapta-welcome";
 import { collectionCallKey } from "@/lib/dapta-collections-http";
 import { collectionCallingAllowed, collectionSlot, colombiaClock, collectionSessionToken, verifyCollectionSessionToken, nextCollectionDate, collectionPortfolioEligibility } from "@/lib/collection-voice-policy";
 import { isCollectionContactRestricted, COLLECTION_CONTACT_RESTRICTION_REASON } from "@/lib/collection-contact-restriction";
+import { isCollectionMessagePausedForCredit } from "@/lib/collection-message-pause-eligibility";
 
 type Attempt={id:string;creditoId:number;debtorKey:string;phone:string;slot:string;status:string;providerCallId:string|null;identityAttempts:number;identityVerifiedAt:Date|null;createdAt:Date;completedAt?:Date|null;contactedAt?:Date|null;managementId:string|null;followupFor:string|null;testCall:boolean;manualRequested?:boolean;optOut:boolean;outcome:Record<string,unknown>|null};
 const secret=()=>process.env.FINSERPAY_COBRANZA_API_TOKEN||"";
@@ -182,8 +183,19 @@ export async function runCollectionMessages() {
         await prisma.$executeRawUnsafe(`UPDATE "CollectionVoiceAttempt" SET "messageState"='SKIPPED' WHERE "id"=$1::uuid AND "messageState"='SENDING'`,a.id);
         continue;
       }
-      const response=await invoke(url,{to_number:"+"+a.phone,nombre_cliente:context.credit.clienteNombre,
-        template:a.outcome?.pago_informado===true?"soporte":"medios",event_id:a.id});
+      // Only the queued WhatsApp is gated. The preceding voice call and its
+      // management/identity records are deliberately independent of this list.
+      const response=await prisma.$transaction(async db=>{
+        await db.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`,a.creditoId);
+        const [identity]=await db.$queryRawUnsafe<Array<{clienteDocumento:string|null}>>(`SELECT "clienteDocumento" FROM "Credito" WHERE id=$1`,a.creditoId);
+        if(!identity||isCollectionContactRestricted(identity.clienteDocumento)||await isCollectionMessagePausedForCredit(db,a.creditoId,new Date())) {
+          await db.$executeRawUnsafe(`UPDATE "CollectionVoiceAttempt" SET "messageState"='SKIPPED' WHERE "id"=$1::uuid AND "messageState"='SENDING'`,a.id);
+          return null;
+        }
+        return invoke(url,{to_number:"+"+a.phone,nombre_cliente:context.credit.clienteNombre,
+          template:a.outcome?.pago_informado===true?"soporte":"medios",event_id:a.id});
+      },{timeout:30000});
+      if(response===null)continue;
       let current:unknown=response;
       for(let depth=0;depth<4;depth++) {
         if(!current||typeof current!=="object")break;

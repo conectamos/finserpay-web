@@ -78,6 +78,21 @@ jobs:
       - run: npm run prisma:generate && npm run test:diana
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/build_only?schema=public
+  collection-message-pause:
+    name: Pausa de mensajes de cobro
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Isolated fixtures and simulated providers; no customer messages.
+      - run: npm run prisma:generate && npm run test:collection-message-pause
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/build_only?schema=public
   verify:
     runs-on: ubuntu-latest
     # Full financial, document and UI suites can use twenty minutes before build.

@@ -60,6 +60,10 @@ async function fixture(t, options = {}) {
     "@/lib/whatsapp-automation-provider": automation,
     "@/lib/mora-message-protection": automationProtectionFixture(database),
     "@/lib/collection-contact-restriction": restriction,
+    "@/lib/collection-message-pause-eligibility": {
+      isCollectionMessagePaused: options.messagePause ?? (async () => false),
+      COLLECTION_MESSAGE_PAUSE_REASON: "Pausa de mensajes de cobro hasta cinco días de mora.",
+    },
   }, { AbortSignal, fetch: () => assert.fail("No real network in tests") });
   const modules = {
     "@/lib/prisma": { default: database },
@@ -80,6 +84,10 @@ async function fixture(t, options = {}) {
     "@/lib/dapta-welcome": { normalizeColombianMobile: normalize },
     "@/lib/credit-due-reminder-policy": reminderPolicy,
     "@/lib/credit-due-reminders": transport,
+    "@/lib/collection-message-pause-eligibility": {
+      isCollectionMessagePaused: options.messagePause ?? (async () => false),
+      COLLECTION_MESSAGE_PAUSE_REASON: "Pausa de mensajes de cobro hasta cinco días de mora.",
+    },
     "@/lib/collection-contact-restriction": restriction,
     "@/lib/collection-voice-policy": collectionPolicy,
     "@/lib/collection-voice-runtime": { ensureCollectionVoiceSchema: async () => {}, runCollectionVoice: async input => {
@@ -100,6 +108,19 @@ async function fixture(t, options = {}) {
     rows: () => db.query(`SELECT * FROM "CreditCollectionCommunicationEvent" ORDER BY "createdAt","id"`) };
 }
 const input = (overrides = {}) => ({ action: "REMINDER", expectedPhone: "573001234567", idempotencyKey: key, ...overrides });
+
+test("la pausa de mensajes bloquea REMINDER y conserva CALL cuando existe mora",async t=>{
+  const f=await fixture(t,{overdue:true,messagePause:async()=>true});
+  const state=await f.service.state(81);
+  assert.equal(state.capabilities.reminder.available,false);
+  assert.match(state.capabilities.reminder.reason,/pausa/i);
+  assert.equal(state.capabilities.whatsappHref,null);
+  assert.equal(state.capabilities.call.available,true);
+  await assert.rejects(f.service.dispatch(81,input(),actor),{code:"COLLECTION_MESSAGE_PAUSED",status:409});
+  await f.service.dispatch(81,input({action:"CALL"}),actor);
+  assert.equal(f.sends.length,0);assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].creditId,81);
+});
 const nativeEnvironment = { WHATSAPP_AUTOMATIONS_PROVIDER: "meta", WHATSAPP_ATTENTION_SEND_ENABLED: "true",
   WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true", WHATSAPP_GRAPH_API_VERSION: "v25.0",
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID: "1162059967000416", WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: "2148284059050848",
@@ -129,6 +150,18 @@ test("a previously enabled contact button cannot bypass a newly activated docume
   f.env.COLLECTION_CONTACT_EXCLUDED_DOCUMENTS = "100000081";
   await assert.rejects(f.service.dispatch(81, input(), actor), { code: "COLLECTION_CONTACT_RESTRICTED" });
   assert.equal(f.sends.length, 0); assert.equal((await f.rows()).rows.length, 0);
+});
+
+test("pausa activada después de reservar el recordatorio manual impide el POST y libera sólo la reserva sin envío",async t=>{
+  let paused=false,posts=0;
+  const f=await fixture(t,{env:nativeEnvironment,messagePause:async()=>paused,sendMeta:async(_request,options)=>{
+    paused=true;await options.withSendGuard(async()=>{posts++;});
+    return {status:"accepted",code:"META_ACCEPTED",providerMessageId:"wamid.never-sent"};
+  }});
+  const result=await f.service.dispatch(81,input(),actor);
+  assert.equal(posts,0);assert.equal(f.sends.length,0);
+  assert.equal(result.state.history[0].status,"SKIPPED");assert.match(result.state.history[0].message,/pausa/i);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
 });
 
 test("native reminder rechecks contact restriction at final HTTP guard and releases only its unsent claim", async t => {

@@ -8,6 +8,7 @@ import {
   Filter,
   History,
   RotateCcw,
+  MessageSquareOff,
   type LucideIcon,
 } from "lucide-react";
 import prisma from "@/lib/prisma";
@@ -584,6 +585,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           actions={<>
             <ActionLink href={exportHref} icon={Download} label="Exportar Excel" />
             <ActionLink href="/dashboard/reportes/creditos" icon={FileText} label="Créditos" />
+            {adminCentral ? <ActionLink href="/dashboard/cartera/pausa-mensajes" icon={MessageSquareOff} label="Pausa de mensajes" /> : null}
           </>} />
         <Card className={styles.filters}>
           <form action="/dashboard/cartera" className={styles.filterForm}>

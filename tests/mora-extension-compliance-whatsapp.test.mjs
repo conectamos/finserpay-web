@@ -6,6 +6,7 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
 import { installWhatsAppAutomationMetaSchema } from "../scripts/whatsapp-automation-meta-schema.mjs";
+import { installCollectionMessagePauseSchema } from "../scripts/collection-message-pause-schema.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const jiti = createJiti(import.meta.url, { fsCache: false, alias: { "@": root,
@@ -30,6 +31,7 @@ async function fixture(t, options = {}) {
     INSERT INTO "Credito" VALUES(1,'ACTIVO','Cliente sintético','3001234567','100000001');
     CREATE TABLE "CollectionVoiceAttempt"(id uuid PRIMARY KEY,"creditoId" integer,"debtorKey" text,"optOut" boolean,"testCall" boolean DEFAULT FALSE);`);
   await db.exec(readFileSync(path.join(root, "scripts/setup-atencion.sql"), "utf8"));
+  await installCollectionMessagePauseSchema({ query: (sql, params) => db.query(sql, params) });
   await installWhatsAppAutomationMetaSchema({ query: async (sql, params) => sql.includes("pg_advisory_lock(") ? { rows: [] }
     : sql.startsWith("BEGIN;") ? (await db.exec(sql)).at(-1) : db.query(sql, params) });
   const database = adapter(db), id = randomUUID(); let clock = Date.parse(instant), messages = 0;

@@ -55,6 +55,9 @@ function fixture(options = {}) {
     "@/lib/dapta-welcome": { normalizeColombianMobile: value => value },
     "@/lib/dapta-collections-http": { collectionCallKey: () => key },
     "@/lib/collection-voice-policy": policy,
+    "@/lib/collection-message-pause-eligibility": {
+      isCollectionMessagePausedForCredit: options.messagePauseForCredit ?? (async () => false),
+    },
     "@/lib/collection-contact-restriction": { ...contactRestriction,
       isCollectionContactRestricted: document => contactRestriction.isCollectionContactRestricted(document, env) },
   };

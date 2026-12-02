@@ -4,6 +4,7 @@ import prisma from "@/lib/prisma";
 import { colombiaDateKey } from "@/lib/colombia-date";
 import { normalizeColombianMobile } from "@/lib/dapta-welcome";
 import { isCollectionContactRestricted } from "@/lib/collection-contact-restriction";
+import { isCollectionMessagePaused } from "@/lib/collection-message-pause-eligibility";
 import { ensureMoraMessageProtection, getActiveMoraMessageProtectionIds, hasActiveMoraMessageProtection } from "@/lib/mora-message-protection";
 import { documentKey, getCuotaVencidaWhatsAppCandidate, groupCuotaVencidaWhatsAppCandidates,
   type CuotaVencidaWhatsAppCandidate } from "@/lib/cuotavencida-whatsapp-policy";
@@ -92,7 +93,8 @@ export function createCuotaVencidaWhatsAppStore(deps: {
           if (document) protectedDocuments.add(document);
           if (phone) protectedPhones.add(phone);
         }
-        if (isCollectionContactRestricted(credit.clienteDocumento, deps.env ?? process.env)) continue;
+        if (isCollectionContactRestricted(credit.clienteDocumento, deps.env ?? process.env)
+          || await isCollectionMessagePaused(credit, at, { database })) continue;
         const candidate = getCuotaVencidaWhatsAppCandidate(credit, at);
         if (candidate && protectedIds.has(credit.id)) { excludedActiveMoraProtection++; continue; }
         if (candidate) candidates.push(candidate);
@@ -191,6 +193,22 @@ export function createCuotaVencidaWhatsAppStore(deps: {
         ORDER BY e."createdAt",e."id" LIMIT $2 FOR UPDATE OF e SKIP LOCKED`, day, limit);
       const claims: CuotaVencidaWhatsAppClaim[] = [];
       for (const row of rows) {
+        const coverage = await tx.$queryRawUnsafe<Array<{ creditoId: number }>>(`SELECT "creditoId" FROM "${tables.coverage}" WHERE "eventId"=$1::uuid ORDER BY "creditoId"`, row.id);
+        // This is an advisory queue filter only. The single-event prepare owns
+        // ascending credit locks and the authoritative final HTTP guard.
+        let restriction: string | null = null;
+        for (const { creditoId } of coverage) {
+          const current = await tx.credito.findUnique({ where: { id: creditoId }, select: creditSelect });
+          // Preserve the absolute restriction's existing prepare/cancellation
+          // path and priority; this early filter only handles the new pause.
+          if (isCollectionContactRestricted(current?.clienteDocumento, deps.env ?? process.env)) { restriction = null; break; }
+          if (await isCollectionMessagePaused(current, now(), { database: tx })) { restriction = "COLLECTION_MESSAGE_PAUSED"; break; }
+        }
+        if (restriction) {
+          await tx.$executeRawUnsafe(`UPDATE "${tables.event}" SET "status"='CANCELLED',"resultCode"=$2,"finishedAt"=$3,"updatedAt"=$3
+            WHERE "id"=$1::uuid AND "status"='PENDING'`, row.id, restriction, now());
+          continue;
+        }
         await tx.$executeRawUnsafe(`UPDATE "${tables.event}" SET "status"='CLAIMED',"claimedAt"=$2,"claimExpiresAt"=$3,"updatedAt"=$2 WHERE "id"=$1::uuid AND "status"='PENDING'`,
           row.id, at, new Date(at.getTime() + LEASE_MS));
         claims.push({ eventId: row.id, batchId: row.batchId });
@@ -239,6 +257,7 @@ export function createCuotaVencidaWhatsAppStore(deps: {
         if (current && coverageIds.has(creditoId)) {
           coveredDocuments.push(current.clienteDocumento);
           if (isCollectionContactRestricted(current.clienteDocumento, deps.env ?? process.env)) return cancel("COLLECTION_CONTACT_RESTRICTED");
+          if (await isCollectionMessagePaused(current, now(), { database: tx })) return cancel("COLLECTION_MESSAGE_PAUSED");
         }
         if (campaign === "BLOQUEO" && current && (coverageIds.has(creditoId)
           || recipientDocuments.has(documentKey(current.clienteDocumento) || "") || normalizeColombianMobile(current.clienteTelefono) === event.phone)
@@ -264,6 +283,10 @@ export function createCuotaVencidaWhatsAppStore(deps: {
       // Approval and sending serialize on the same credit row. Never release its
       // lock between checking a prórroga and starting the bounded HTTP request.
       if (coveredDocuments.some(document => isCollectionContactRestricted(document, deps.env ?? process.env))) return cancel("COLLECTION_CONTACT_RESTRICTED");
+      for (const creditoId of coverageIds) {
+        const current = await tx.credito.findUnique({ where: { id: creditoId }, select: creditSelect });
+        if (await isCollectionMessagePaused(current, now(), { database: tx })) return cancel("COLLECTION_MESSAGE_PAUSED");
+      }
       if (dispatch) await dispatch(prepared);
       return prepared;
     }, { timeout: 30_000 });
