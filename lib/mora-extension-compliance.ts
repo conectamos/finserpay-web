@@ -25,7 +25,7 @@ type ComplianceRow = {
 export async function readMoraProrrogaCompliance(db: AttentionDb, creditoId: number, now = new Date(), centralAdmin = false): Promise<MoraProrrogaCompliance> {
   const [identity] = await db.$queryRawUnsafe<{ key: string }[]>(`SELECT public.mora_compliance_customer_key($1::integer) AS key`, creditoId);
   if (!identity?.key) return { ...EMPTY_MORA_COMPLIANCE };
-  await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)`, identity.key, now.toISOString());
+  await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)::text`, identity.key, now.toISOString());
   const rows = await db.$queryRawUnsafe<ComplianceRow[]>(`SELECT "requestId"::text,"customerKey",state,"expiresOn","toleranceEndsOn","breachedOn","enabledOn","promiseAmount","paymentDateReview"
     FROM "CreditMoraExtensionCompliance" WHERE "customerKey"=$1 AND state NOT IN ('WAIVED','CANCELLED')
       AND (("paymentDateReview" AND $2::date<COALESCE("enabledOn","toleranceEndsOn"+1+"restrictionDays"))
@@ -103,7 +103,7 @@ export async function releaseMoraComplianceRestriction(requestId: string, value:
     const verified = await assertMoraActor(db, actor, true);
     const [identity] = await db.$queryRawUnsafe<{ customerKey: string; creditoId: number }[]>(`SELECT "customerKey","creditoId" FROM "CreditMoraExtensionCompliance" WHERE "requestId"=$1::uuid`, requestId);
     if (!identity) throw new CreditApprovalError("NOT_FOUND", "Restricción no encontrada.", 404);
-    await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)`, identity.customerKey, now.toISOString());
+    await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)::text`, identity.customerKey, now.toISOString());
     const [prior] = await db.$queryRawUnsafe<{ requestHash: string }[]>(`SELECT "requestHash" FROM "MoraExtensionComplianceEvent" WHERE "idempotencyKey"=$1::uuid`, input.idempotencyKey);
     if (prior) {
       if (prior.requestHash !== hash) throw new CreditApprovalError("IDEMPOTENCY_CONFLICT", "La operación ya corresponde a otro cambio.", 409);
@@ -128,7 +128,7 @@ export async function runMoraExtensionCompliance({ limit = 100, now = new Date()
     WHERE state NOT IN ('WAIVED','CANCELLED') AND (state='PENDING' OR "toleranceEndsOn">=$2::date OR (state='BREACHED' AND "enabledOn">$2::date))
     GROUP BY "customerKey" ORDER BY MIN(COALESCE("evaluatedAt",'epoch'::timestamptz)) LIMIT $1`, limit,colombiaDateKey(now));
   for (const item of keys) await prisma.$transaction(async db => {
-    await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)`, item.customerKey, now.toISOString());
+    await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)::text`, item.customerKey, now.toISOString());
   }, transactionOptions);
   return { selected: keys.length };
 }

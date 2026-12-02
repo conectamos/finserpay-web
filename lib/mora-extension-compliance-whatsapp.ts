@@ -144,7 +144,7 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
         const result = await sendMeta({ operationKey: notification.operationKey!, template: "prorroga_incumplida", phone,
           body: [name, String(notification.restrictionDays), label(notification.enabledOn)] },
         { database, env, deadlineAt: deadline, withSendGuard: send => transact(async db => {
-          await db.$queryRawUnsafe(`SELECT pg_advisory_xact_lock(hashtextextended($1,3042026))`, row.customerKey);
+          await db.$queryRawUnsafe(`SELECT pg_advisory_xact_lock(hashtextextended($1,3042026))::text`, row.customerKey);
           const [current] = await db.$queryRawUnsafe<ComplianceRow[]>(`SELECT * FROM "CreditMoraExtensionCompliance"
             WHERE "requestId"=$1::uuid FOR UPDATE`, row.requestId);
           const [credit] = await db.$queryRawUnsafe<{ estado: string; clienteNombre: string | null; clienteTelefono: string | null }[]>(
