@@ -36,6 +36,10 @@ export async function isCollectionMessagePauseListed(document: unknown, database
   const key = normalizeCollectionMessagePauseDocument(document);
   if (!key) throw new CollectionMessagePauseError("INVALID_DOCUMENT", "La cédula no es válida.");
   const db = database ?? (await import("./prisma")).default;
+  // A sender's transaction retains this shared fence through its final HTTP.
+  // Administrative writes use the exclusive form of the same key, so a newly
+  // confirmed pause cannot slip between this read and the guarded send.
+  await db.$queryRawUnsafe(`SELECT pg_advisory_xact_lock_shared(hashtextextended('finserpay:collection-message-pause:write',0))::text`);
   const rows = await db.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM "CollectionMessagePause" WHERE document=$1 AND active=TRUE LIMIT 1`, key);
   return rows.length > 0;
 }

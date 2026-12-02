@@ -29,7 +29,7 @@ async function fixture(t){
   const adapter=connection=>({async $queryRawUnsafe(sql,...values){
     queries.push(sql);
     // Prisma's raw reader cannot deserialize PostgreSQL void (PGlite itself can).
-    if(sql.includes("pg_advisory_xact_lock"))assert.match(sql,/pg_advisory_xact_lock\(.+\)::text/);
+    if(sql.includes("pg_advisory_xact_lock"))assert.match(sql,/pg_advisory_xact_lock(?:_shared)?\(.+\)::text/);
     if(sql.includes('INSERT INTO "CollectionMessagePauseEvent"') && ++audits===failAuditAt)throw new Error("Injected audit failure");
     return (await connection.query(sql,values)).rows;
   }});
@@ -123,6 +123,22 @@ test("lector no guarda caché y propaga fallos SQL sin convertirlos en permiso d
   await assert.rejects(isCollectionMessagePauseListed("00000",f.db),{code:"INVALID_DOCUMENT"});
   const absent=new PGlite();t.after(()=>absent.close());
   await assert.rejects(isCollectionMessagePauseListed("88001",{$queryRawUnsafe:async(sql,...params)=>(await absent.query(sql,params)).rows}),{code:"42P01"});
+});
+
+test("el lector comparte la valla de escritores sin DDL ni locks financieros y falla cerrado si no puede adquirirla",async t=>{
+  const f=await fixture(t);await f.store.add({documents:"88001"},actor);
+  const writer=f.queries.find(sql=>sql.includes("pg_advisory_xact_lock("));
+  const start=f.queries.length;
+  assert.equal(await isCollectionMessagePauseListed("88001",f.db),true);
+  const reads=f.queries.slice(start);
+  assert.equal(reads.length,2);
+  assert.match(reads[0],/SELECT pg_advisory_xact_lock_shared\(hashtextextended\('finserpay:collection-message-pause:write',0\)\)::text/);
+  assert.equal(reads[0].replace("pg_advisory_xact_lock_shared","pg_advisory_xact_lock"),writer);
+  assert.match(reads[1],/FROM "CollectionMessagePause" WHERE document=\$1 AND active=TRUE/);
+  assert.doesNotMatch(reads.join("\n"),/CREATE|ALTER|Credito|Abono|FOR UPDATE/i);
+  let calls=0;
+  await assert.rejects(isCollectionMessagePauseListed("88001",{$queryRawUnsafe:async()=>{calls++;throw new Error("Lock unavailable");}}),/Lock unavailable/);
+  assert.equal(calls,1,"a failed fence must prevent even the eligibility read");
 });
 
 test("esquema se reinstala sin alterar datos y la bitácora rechaza update, delete y truncate",async t=>{

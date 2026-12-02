@@ -16,6 +16,8 @@ El día cinco habilita la elegibilidad normal; no crea otra campaña, no envía 
 
 La lista se comprueba al seleccionar o reservar el mensaje y otra vez antes de contactar al proveedor. El segundo control usa los datos actuales del crédito y la lista vigente, para cubrir cambios de pagos, mora y pausas mientras el trabajo estaba pendiente. Los contactos ya aceptados por el proveedor conservan su estado real y no se reenvían.
 
+La comprobación final y el alta de cédulas comparten un bloqueo de PostgreSQL. Un envío que ya inició conserva su resultado; la confirmación del alta espera ese trabajo y los siguientes envíos leen la nueva pausa antes de contactar al proveedor.
+
 `COLLECTION_CONTACT_EXCLUDED_DOCUMENTS` sigue siendo una restricción absoluta independiente: conserva prioridad sobre esta lista y puede bloquear mensajes y llamadas incluso después del quinto día. Agregar o quitar una cédula en esta pantalla no modifica esa configuración previa.
 
 ## Administración

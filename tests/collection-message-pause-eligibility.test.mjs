@@ -71,7 +71,9 @@ test("the current database list is read every time on the supplied connection, r
   assert.equal(await isCollectionMessagePaused(c, today, { database: db }), true);
   await pg.query('UPDATE "CollectionMessagePause" SET active=FALSE');
   assert.equal(await isCollectionMessagePaused(c, today, { database: db }), false);
-  assert.equal(queries.length, 3); assert.ok(queries.every(([sql, values]) => sql.startsWith("SELECT") && values[0] === "00123456"));
+  const reads=queries.filter(([sql])=>sql.includes('FROM "CollectionMessagePause"'));
+  assert.equal(reads.length,3);assert.ok(reads.every(([sql,values])=>sql.startsWith("SELECT")&&values[0]==="00123456"));
+  assert.equal(queries.filter(([sql])=>sql.includes("pg_advisory_xact_lock_shared")).length,3);
   await assert.rejects(isCollectionMessagePaused(c, today, { database: { $queryRawUnsafe: async () => { throw new Error("DB unavailable"); } } }), /DB unavailable/);
   assert.equal(await isCollectionMessagePaused({ clienteDocumento: null }, today, { isListed: () => assert.fail("No registered document key") }), false);
 });
