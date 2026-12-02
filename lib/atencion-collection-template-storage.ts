@@ -9,6 +9,7 @@ import { colombiaDateKey } from "./colombia-date";
 import { documentKey } from "./cuotavencida-whatsapp-policy";
 import { attentionDocumentKey, attentionPhoneSql } from "./atencion-classification";
 import { isCollectionContactRestricted, COLLECTION_CONTACT_RESTRICTION_REASON } from "./collection-contact-restriction";
+import { isCollectionMessagePaused, COLLECTION_MESSAGE_PAUSE_REASON } from "./collection-message-pause-eligibility";
 import { attentionCollectionCandidate, attentionCollectionReview, attentionCollectionReminderKey, attentionCollectionTemplateNames,
   isAttentionCollectionTemplateName, type AttentionCollectionReview, type AttentionCollectionOption,
   type AttentionCollectionTemplateList, type AttentionCollectionTemplateName } from "./atencion-collection-template-policy";
@@ -105,8 +106,9 @@ export function createAttentionCollectionTemplateStore(database: AttentionDataba
   }
   type Context = Awaited<ReturnType<typeof load>>;
   async function eligibility(db: AttentionDb, context: Context, own: string | null = null): Promise<AttentionCollectionTemplateList> {
-    const at = now(), protectedIds = new Set<number>(), contactReasons = new Map<string, boolean>();
+    const at = now(), protectedIds = new Set<number>(), pausedIds = new Set<number>(), contactReasons = new Map<string, boolean>();
     for (const credit of context.credits) {
+      if (!isCollectionContactRestricted(credit.clienteDocumento, env()) && await isCollectionMessagePaused(credit, at, { database: db })) pausedIds.add(credit.id);
       if (await hasActiveMoraMessageProtection(credit.id, credit.clienteDocumento, db as Parameters<typeof hasActiveMoraMessageProtection>[2])) protectedIds.add(credit.id);
       const document = documentKey(credit.clienteDocumento);
       if (document && !contactReasons.has(document)) contactReasons.set(document,
@@ -116,12 +118,13 @@ export function createAttentionCollectionTemplateStore(database: AttentionDataba
     const covered = ids.length ? await db.$queryRawUnsafe<{ creditoId: number }[]>(`SELECT "creditoId" FROM "CreditOverdueDataCoverage" WHERE "creditoId"=ANY($1::int[]) AND ($2::uuid IS NULL OR "attemptId"<>$2::uuid)
       UNION SELECT "creditoId" FROM "CreditOverdueDataAttempt" WHERE "creditoId"=ANY($1::int[]) AND ($2::uuid IS NULL OR id<>$2::uuid)`, ids, own) : [];
     const alreadyCovered = new Set(covered.map(c => c.creditoId));
-    const cohort = context.credits.filter(c => !isCollectionContactRestricted(c.clienteDocumento, env()) && !protectedIds.has(c.id) && !alreadyCovered.has(c.id) && attentionCollectionCandidate(c, "data", at));
+    const cohort = context.credits.filter(c => !isCollectionContactRestricted(c.clienteDocumento, env()) && !pausedIds.has(c.id) && !protectedIds.has(c.id) && !alreadyCovered.has(c.id) && attentionCollectionCandidate(c, "data", at));
     const coveredCredits = cohort.map(c => ({ id: c.id, number: context.labels.get(c.id)! }));
     const credits: AttentionCollectionTemplateList["credits"] = [];
     for (const credit of context.credits) {
       const document = documentKey(credit.clienteDocumento);
       const common = isCollectionContactRestricted(credit.clienteDocumento, env()) ? COLLECTION_CONTACT_RESTRICTION_REASON
+        : pausedIds.has(credit.id) ? COLLECTION_MESSAGE_PAUSE_REASON
         : !document ? "El documento registrado no permite verificar las protecciones de contacto."
         : protectedIds.has(credit.id) ? "El crédito tiene una prórroga o excepción vigente; los mensajes de cartera están suspendidos."
           : contactReasons.get(document) ? "Existe un contacto, acuerdo o envío pendiente que impide repetir la gestión de cartera." : null;

@@ -9,6 +9,7 @@ import { installCreditDueReminderSchema } from "../scripts/credit-due-reminders-
 import { installCreditOverdueDataSchema } from "../scripts/credit-overdue-data-schema.mjs";
 import { installMoraExceptionRequestSchema } from "../scripts/mora-exception-requests-schema.mjs";
 import { installAnalystMoraSchema } from "../scripts/analyst-mora-schema.mjs";
+import { installCollectionMessagePauseSchema } from "../scripts/collection-message-pause-schema.mjs";
 
 const root=path.resolve(import.meta.dirname,".."),jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createAttentionCollectionTemplateStore}=await jiti.import("../lib/atencion-collection-template-storage.ts");
@@ -33,7 +34,7 @@ async function fixture(t,instant="2026-10-01T17:00:00Z"){
     INSERT INTO "Credito"(id,folio,"clienteNombre","clienteDocumento","clienteTelefono") VALUES(77,'FC-77','Cliente sintético','100000077','3001234567');`);
   await db.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));
   const client={query:(sql,args=[])=>db.query(sql,args)};
-  for(const install of [installMoraExceptionRequestSchema,installAnalystMoraSchema,installCreditDueReminderSchema,installCreditOverdueDataSchema])await install(client);
+  for(const install of [installMoraExceptionRequestSchema,installAnalystMoraSchema,installCreditDueReminderSchema,installCreditOverdueDataSchema,installCollectionMessagePauseSchema])await install(client);
   let clock=new Date(instant),depth=0;
   const wrap=connection=>({$queryRawUnsafe:async(sql,...args)=>(await connection.query(sql,args)).rows,$transaction:run=>connection.transaction(async tx=>{depth++;try{return await run(wrap(tx));}finally{depth--;}})});
   const id=randomUUID();await db.query(`INSERT INTO "AttentionConversation"(id,phone,name,channel,"assigneeUserId","assigneeKey") VALUES($1,$2,'Contacto','whatsapp',5,'analyst:5')`,[id,phone]);
@@ -89,6 +90,22 @@ test("restricción activada tras revisión o reserva impide el POST de una plant
   assert.equal((await f.db.query(`SELECT count(*)::int n FROM "CreditCollectionCommunicationEvent" WHERE stage='SKIPPED'`)).rows[0].n,1);
 });
 
+test("pausa nueva por cédula invalida una revisión y una reserva de Atención antes de HTTP",async t=>{
+  const pause=async f=>f.db.query(`INSERT INTO "CollectionMessagePause"(id,document,reason,"createdByUserId","createdByName","updatedByUserId","updatedByName")
+    VALUES($1,'100000077','Pausa sintética',1,'Administrador real',1,'Administrador real')`,[randomUUID()]);
+  const f=await fixture(t),prepared=await f.prepare();
+  await pause(f);
+  assert.ok((await f.store.list(actor,f.id)).credits[0].options.every(option=>!option.eligible&&/pausados/.test(option.reason)));
+  await assert.rejects(f.store.claim(actor,f.id,prepared.input),{status:409});
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
+  const g=await fixture(t),r=await g.reserve();let sends=0;
+  await pause(g);
+  await assert.rejects(g.store.withSendGuard(actor,g.id,r.reservation,async()=>sends++),{status:409});
+  assert.equal(sends,0);
+  await g.store.finish(r.reservation,{status:"FAILED",started:false});
+  assert.equal((await g.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
+});
+
 test("alcance nominal, identidad ambigua y ausencia de controles fallan cerrados sin DDL",async t=>{
   const f=await fixture(t);assert.equal((await f.option()).eligible,true);
   await assert.rejects(f.store.list({...actor,userId:6,key:"analyst:6"},f.id),{status:404});assert.equal((await f.option("1_dia_falta",77,central)).eligible,true);
@@ -126,8 +143,8 @@ test("pago posterior a revisión o previo al POST impide enviar y libera sólo r
 
 test("prórroga, cambio de teléfono, reasignación y revocación inmediatamente antes del POST no envían",async t=>{
   const f=await fixture(t),r=await f.reserve();let sends=0;const send=async()=>sends++;
-  const extensionId=randomUUID();await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"expiresOn",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createIdempotencyKey","createRequestHash")
-    VALUES($1,77,'PRORROGA','APPROVED','CENTRAL_DIRECT','2099-12-31','Prueba sintética','Prueba sintética',5,'Analista real',5,'Analista real','2026-10-01T17:00:00Z',$2,$3)`,[extensionId,randomUUID(),"a".repeat(64)]);
+  const extensionId=randomUUID();await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"expiresOn",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createdAt","createIdempotencyKey","createRequestHash")
+    VALUES($1,77,'PRORROGA','APPROVED','CENTRAL_DIRECT','2099-12-31','Prueba sintética','Prueba sintética',5,'Analista real',5,'Analista real','2026-10-01T17:00:00Z','2026-10-01T17:00:00Z',$2,$3)`,[extensionId,randomUUID(),"a".repeat(64)]);
   await assert.rejects(f.store.withSendGuard(actor,f.id,r.reservation,send),{status:409});await f.db.query(`UPDATE "CreditMoraExceptionRequest" SET status='CANCELLED' WHERE id=$1`,[extensionId]);
   await f.db.exec(`INSERT INTO "ExcepcionBloqueoMora" VALUES('100000077',true,'2099-12-31')`);
   await assert.rejects(f.store.withSendGuard(actor,f.id,r.reservation,send),{status:409});await f.db.exec('DELETE FROM "ExcepcionBloqueoMora"');

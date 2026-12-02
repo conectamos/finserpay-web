@@ -4,6 +4,7 @@ import { colombiaDateKey } from "@/lib/colombia-date";
 import { normalizeColombianMobile } from "@/lib/dapta-welcome";
 import { hasActiveMoraMessageProtection } from "@/lib/mora-message-protection";
 import { COLLECTION_CONTACT_RESTRICTION_REASON, isCollectionContactRestricted } from "@/lib/collection-contact-restriction";
+import { isCollectionMessagePaused } from "@/lib/collection-message-pause-eligibility";
 import { isMetaAutomationConfigured, sendMetaAutomation, whatsAppAutomationProvider, type MetaAutomationSender, type MetaAutomationTemplate } from "@/lib/whatsapp-automation-provider";
 import {
   getCreditDueReminder,
@@ -250,7 +251,8 @@ export function createCreditDueReminderRunner(deps: {
         if (!Number.isSafeInteger(credit.id) || credit.id <= cursor) throw new Error("Invalid reminder scan cursor");
         cursor = credit.id;
         report.summary.scanned += 1;
-        if (isCollectionContactRestricted(credit.clienteDocumento, deps.env ?? process.env)) {
+        if (isCollectionContactRestricted(credit.clienteDocumento, deps.env ?? process.env)
+          || await isCollectionMessagePaused(credit, today, { database })) {
           report.summary.excluded += 1;
           continue;
         }
@@ -270,7 +272,8 @@ export function createCreditDueReminderRunner(deps: {
         const claim = await database.$transaction(async (tx) => {
           await tx.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`, credit.id);
           const current = await tx.credito.findUnique({ where: { id: credit.id }, select: creditSelect });
-          if (current && isCollectionContactRestricted(current.clienteDocumento, deps.env ?? process.env)) return "ineligible";
+          if (current && (isCollectionContactRestricted(current.clienteDocumento, deps.env ?? process.env)
+            || await isCollectionMessagePaused(current, now(), { database: tx }))) return "ineligible";
           const claimedAt = now();
           const reminder = current && isCreditDueReminderWindow(claimedAt, campaign) ? getCreditDueReminder(current, claimedAt, campaign) : null;
           if (!reminder || reminder.installmentNumber !== candidate.installmentNumber || reminder.dueDate !== candidate.dueDate) return "ineligible";
@@ -301,6 +304,7 @@ export function createCreditDueReminderRunner(deps: {
           const reminder = current ? getCreditDueReminder(current, validatedAt, campaign) : null;
           const dispatchAt = now();
           if (!reminder || isCollectionContactRestricted(current?.clienteDocumento, deps.env ?? process.env)
+            || await isCollectionMessagePaused(current, validatedAt, { database })
             || reminder.installmentNumber !== candidate.installmentNumber || reminder.dueDate !== candidate.dueDate
             || !isCreditDueReminderWindow(dispatchAt, campaign) || new Date(active[0].claimExpiresAt).getTime() <= dispatchAt.getTime()) {
             report.summary.revalidatedOut += 1;
@@ -323,7 +327,8 @@ export function createCreditDueReminderRunner(deps: {
               const [owned] = await tx.$queryRawUnsafe<Array<{ claimExpiresAt: Date | string }>>(
                 `SELECT "claimExpiresAt" FROM "CreditDueReminder" WHERE "id"=$1::uuid AND "status"='CLAIMED' FOR UPDATE`, claimId);
               const latest = await tx.credito.findUnique({ where: { id: credit.id }, select: creditSelect });
-              if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)) {
+              if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)
+                || await isCollectionMessagePaused(latest, now(), { database: tx })) {
                 restrictedBeforeSend = true;
                 throw new Error(COLLECTION_CONTACT_RESTRICTION_REASON);
               }
@@ -337,7 +342,8 @@ export function createCreditDueReminderRunner(deps: {
             }, { timeout: 15_000 }) } : { withSendGuard: async <T>(send: () => Promise<T>): Promise<T> => database.$transaction(async tx => {
               await tx.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`, credit.id);
               const latest = await tx.credito.findUnique({ where: { id: credit.id }, select: creditSelect });
-              if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)) {
+              if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)
+                || await isCollectionMessagePaused(latest, now(), { database: tx })) {
                 restrictedBeforeSend = true;
                 throw new Error(COLLECTION_CONTACT_RESTRICTION_REASON);
               }

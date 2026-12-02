@@ -6,6 +6,7 @@ import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { normalizeWhatsAppRecipient } from "@/lib/whatsapp";
 import { isMetaAutomationConfigured, sendMetaAutomation, type MetaAutomationSender } from "@/lib/whatsapp-automation-provider";
 import { isCollectionContactRestricted } from "@/lib/collection-contact-restriction";
+import { isCollectionMessagePausedForCredit } from "@/lib/collection-message-pause-eligibility";
 
 type Notification = {
   status: "PENDING" | "SENT" | "FAILED" | "CANCELLED";
@@ -43,6 +44,7 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
     const [credit] = await db.$queryRawUnsafe<{ clienteDocumento: string | null }[]>(
       `SELECT "clienteDocumento" FROM "Credito" WHERE id=$1`, creditoId);
     if (!credit || isCollectionContactRestricted(credit.clienteDocumento, env)) return true;
+    if (await isCollectionMessagePausedForCredit(db, creditoId, now())) return true;
     const [ledger] = await db.$queryRawUnsafe<{ ready: boolean }[]>(
       `SELECT to_regclass('public."CollectionVoiceAttempt"') IS NOT NULL AS ready`);
     if (!ledger?.ready) return false;
