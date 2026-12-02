@@ -23,6 +23,8 @@ export async function ensureCreditAbonoAuditColumns() {
     ALTER TABLE "CreditoAbono"
     ADD COLUMN IF NOT EXISTS "anuladoPorUsuarioId" INTEGER
   `);
+  await prisma.$executeRawUnsafe(`ALTER TABLE "CreditoAbono"
+    ADD COLUMN IF NOT EXISTS "fechaEfectivaPagoVerificada" BOOLEAN NOT NULL DEFAULT TRUE`);
   await prisma.$executeRawUnsafe(`
     CREATE INDEX IF NOT EXISTS "CreditoAbono_estado_creditoId_idx"
     ON "CreditoAbono" (estado, "creditoId")

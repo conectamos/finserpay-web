@@ -12,6 +12,7 @@ import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import type { MetaReply } from "./atencion-meta-storage";
 import type { AttentionExtensionInput, AttentionExtensionResult, AttentionFinancial, AttentionFinancialCredit } from "./atencion-financial-types";
 import { CreditApprovalError } from "./credit-approval-errors";
+import { readMoraProrrogaCompliance, moraComplianceMessage } from "./mora-extension-compliance";
 
 type Conversation = { id: string; phone: string | null; linkedCreditId: number | null; version: number };
 type Credit = { id: number; folio: string; clienteNombre: string; clienteDocumento: string | null; clienteTipoDocumento: string | null; clienteTelefono: string | null; estado: string;
@@ -124,14 +125,17 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
         await requireMoraSchema(db);
         const allPayments = await payments(db, match.credits.map(c => c.id)), labels = await numbers(db, match.credits);
         const open = match.credits.length ? await db.$queryRawUnsafe<OpenExtension[]>(`SELECT id,"creditoId",type,status,version,"expiresOn" FROM "CreditMoraExceptionRequest" WHERE "creditoId"=ANY($1::int[]) AND status IN ('PENDING','APPROVED')`, match.credits.map(c => c.id)) : [];
-        const credits: AttentionFinancialCredit[] = match.credits.map(credit => {
+        const credits: AttentionFinancialCredit[] = await Promise.all(match.credits.map(async credit => {
           const abonos = allPayments.filter(p => p.creditoId === credit.id), planCredit = { ...credit, abonos };
           const plan = financialPlan(planCredit, now());
           const state = !plan ? "NO_VERIFICADO" : plan.saldoPendiente <= 0 ? "PAGADO" : plan.estadoPago === "MORA" ? "EN_MORA" : "AL_DIA";
           const payment = abonos[0];
-          return { id: credit.id, number: labels.get(credit.id)!, state, extension: extensionEligibility(planCredit, open.find(e => e.creditoId === credit.id) || null, now()),
+          const compliance=await readMoraProrrogaCompliance(db,credit.id,now(),actor.central);
+          const extension=extensionEligibility(planCredit, open.find(e => e.creditoId === credit.id) || null, now());
+          return { id: credit.id, number: labels.get(credit.id)!, state, extension: {...extension,compliance,
+            ...(compliance.phase!=='NONE'?{canGrant:false,blockedReason:moraComplianceMessage(compliance),choices:[]}: {})},
             lastPayment: payment ? { id: payment.id, date: iso(payment.fechaAbono), amount: payment.valor, method: payment.metodoPago, receiptAvailable: true } : null };
-        });
+        }));
         await financialAudit(db, scope.actor, conversationId, "FINANCIAL_VIEWED", { creditIds: credits.map(c => c.id) });
         return { credits, version: scope.conversation.version, blockedReason: match.blockedReason };
       });
@@ -171,6 +175,8 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
         }
         const [open] = await db.$queryRawUnsafe<OpenExtension[]>(`SELECT id,"creditoId",type,status,version,"expiresOn" FROM "CreditMoraExceptionRequest" WHERE "creditoId"=$1 AND status IN ('PENDING','APPROVED') FOR UPDATE`, input.creditId);
         const planCredit = { ...credit, abonos: await payments(db, [credit.id], true) }, eligibility = extensionEligibility(planCredit, open || null, now());
+        const compliance=await readMoraProrrogaCompliance(db,credit.id,now());
+        if(compliance.phase!=='NONE')throw new AttentionError(moraComplianceMessage(compliance),409);
         const choice = eligibility.choices.find(c => c.days === input.days);
         if (!eligibility.canGrant || !choice || !eligibility.dueDate || !eligibility.installmentNumber) throw new AttentionError(eligibility.blockedReason || "El plazo solicitado ya venció.", 409);
         if (input.installmentNumber !== eligibility.installmentNumber || input.installmentDueDate !== eligibility.dueDate)

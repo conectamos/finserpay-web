@@ -9,7 +9,8 @@ import { normalizeWhatsAppRecipient } from "@/lib/whatsapp";
 import { isMetaAutomationConfigured, sendMetaAutomation, type MetaAutomationSender } from "@/lib/whatsapp-automation-provider";
 
 type Notification = Omit<MoraExtensionWhatsApp, "canRetry"> & {
-  templateName?: "prorroga_activada" | "prorroga_activada_v2";
+  templateName?: "prorroga_activada" | "prorroga_activada_v2" | "prorroga_activada_v3";
+  graceDays?: number; restrictionDays?: number;
   installmentDueDate?: string | null;
   name: string | null; phone: string | null; operationKey: string | null;
   nextAttemptAt: string | null; leaseToken: string | null; leaseUntil: string | null;
@@ -49,6 +50,7 @@ function message(code: string | null) {
   if (code === "MISSING_INSTALLMENT_DUE_DATE") return "No se pudo determinar la fecha de la cuota correspondiente a la prórroga.";
   if (code === "INVALID_EXTENSION_DURATION") return "El vencimiento de la prórroga debe ser posterior a la fecha de la cuota.";
   if (code === "INVALID_EXTENSION_TEMPLATE") return "La versión de la notificación de prórroga no es válida.";
+  if (code === "MISSING_EXTENSION_COMPLIANCE_POLICY") return "La prórroga no conserva los días de tolerancia y restricción de su política.";
   if (code === "INVALID_EXTENSION_PHONE") return "Revisa el teléfono de WhatsApp registrado en el crédito.";
   if (code === "MISSING_EXTENSION_NAME") return "El crédito no tiene un nombre de cliente válido.";
   if (code === "EXTENSION_NOT_ACTIVE") return "La prórroga ya no está activa; el mensaje no se enviará.";
@@ -86,7 +88,10 @@ export function createMoraExtensionWhatsAppService(options: Options) {
       sentAt: outbox?.acceptedAt ? iso(outbox.acceptedAt) : notification.sentAt, attempts: notification.attempts,
       error: status === "SENT" ? null : message(error),
       canRetry: status === "FAILED" && row.status === "APPROVED" && !busy
-        && !(templateName(notification) === "prorroga_activada_v2" && !notification.installmentDueDate)
+        && !(templateName(notification) !== "prorroga_activada" && !notification.installmentDueDate)
+        && !(templateName(notification) === "prorroga_activada_v3"
+          && (!Number.isInteger(notification.graceDays) || notification.graceDays! < 0
+            || !Number.isInteger(notification.restrictionDays) || notification.restrictionDays! < 1))
         && (!outbox || outbox.status === "failed")
         && (row.expiresOn === null || day(row.expiresOn) >= colombiaDateKey(now())) };
   }
@@ -132,7 +137,7 @@ export function createMoraExtensionWhatsAppService(options: Options) {
         || !credit || /^(ANULAD[OA]|CANCELAD[OA])$/i.test(credit.state || ""))
         throw new CreditApprovalError("WHATSAPP_RETRY_UNAVAILABLE", "Este envío no admite reintento. Actualiza el historial para consultar su estado.", 409);
       const notification = row.activationWhatsApp;
-      const version2 = templateName(notification) === "prorroga_activada_v2";
+      const version2 = templateName(notification) !== "prorroga_activada";
       const days = version2 ? installmentDays(notification.installmentDueDate, row.expiresOn === null ? null : day(row.expiresOn))
         : row.expiresOn === null ? null : Math.max(1, Math.round((Date.parse(`${day(row.expiresOn)}T00:00:00Z`)
           - Date.parse(`${colombiaDateKey(new Date(notification.activatedAt))}T00:00:00Z`)) / 86_400_000));
@@ -167,11 +172,13 @@ export function createMoraExtensionWhatsAppService(options: Options) {
         report.failed++; continue;
       }
       const name = cleanName(notification.name), phone = normalizeWhatsAppRecipient(notification.phone);
-      const template = templateName(notification), version2 = template === "prorroga_activada_v2";
+      const template = templateName(notification), version2 = template !== "prorroga_activada", version3 = template === "prorroga_activada_v3";
       const invalid = !active(row) ? "EXTENSION_NOT_ACTIVE" : !notification.expiresAt ? "MISSING_EXTENSION_EXPIRY"
-        : template !== "prorroga_activada" && template !== "prorroga_activada_v2" ? "INVALID_EXTENSION_TEMPLATE"
+        : template !== "prorroga_activada" && template !== "prorroga_activada_v2" && !version3 ? "INVALID_EXTENSION_TEMPLATE"
         : version2 && !notification.installmentDueDate ? "MISSING_INSTALLMENT_DUE_DATE"
         : version2 && (!notification.approvedDays || installmentDays(notification.installmentDueDate, day(row.expiresOn!)) !== notification.approvedDays) ? "INVALID_EXTENSION_DURATION"
+        : version3 && (!Number.isInteger(notification.graceDays) || notification.graceDays! < 0
+          || !Number.isInteger(notification.restrictionDays) || notification.restrictionDays! < 1) ? "MISSING_EXTENSION_COMPLIANCE_POLICY"
         : !notification.approvedDays ? "MISSING_EXTENSION_EXPIRY"
         : !name ? "MISSING_EXTENSION_NAME" : !/^573\d{9}$/.test(phone) ? "INVALID_EXTENSION_PHONE" : null;
       if (invalid && !(prior && ambiguous.has(prior.status))) {
@@ -180,7 +187,8 @@ export function createMoraExtensionWhatsAppService(options: Options) {
       }
       let guardCode: string | null = null;
       try {
-        const body = [name, String(notification.approvedDays), ...(version2 ? [expiryLabel(notification.expiresAt!)] : [])];
+        const body = [name, String(notification.approvedDays), ...(version2 ? [expiryLabel(notification.expiresAt!)] : []),
+          ...(version3 ? [String(notification.graceDays), String(notification.restrictionDays)] : [])];
         const result = await sendMeta({ operationKey: notification.operationKey!, template, phone,
           body }, { database, env, deadlineAt: deadline, withSendGuard: send => transact(async db => {
           // Same credit/request lock order as activation, amendment and cancellation.

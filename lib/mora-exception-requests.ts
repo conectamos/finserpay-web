@@ -13,6 +13,7 @@ import { ensureMoraExceptionRequestSchema } from "@/lib/mora-exception-schema";
 import { confirmedSadminNumber } from "@/lib/credit-display-number";
 import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { readActiveMoraExtensions } from "@/lib/analyst-mora-extension";
+import { assertMoraProrrogaCompliance, readMoraProrrogaCompliance, moraComplianceMessage, EMPTY_MORA_COMPLIANCE } from "@/lib/mora-extension-compliance";
 import type { MoraExceptionStatus as ExceptionStatus, MoraExceptionType as ExceptionType, MoraExtensionActions } from "@/lib/mora-exception-types";
 
 export const MORA_EXCEPTION_TYPES = ["EXCEPCION", "PRORROGA"] as const;
@@ -89,6 +90,14 @@ type StoredRequest = {
   folio?: string; clienteNombre?: string; clienteDocumento?: string | null; numeroSadmin?: string | null;
   plataforma?: string | null; equipoMarca?: string | null;
   paidTowardPromise?: number | string;
+  complianceState?: string | null;
+  compliancePaid?: number | string | null;
+  compliancePromise?: number | string | null;
+  complianceEnabledOn?: Date | string | null;
+  complianceEndsOn?: Date | string | null;
+  complianceBreachedOn?: Date | string | null;
+  compliancePaymentDateReview?: boolean;
+  complianceReviewUntil?: Date | string | null;
   createRequestHash?: string;
 };
 type StoredEvent = {
@@ -362,6 +371,14 @@ export function moraCooldownMessage(enabledOn: string) {
 }
 
 const requestColumns = `r."id"::text,r."creditoId",r."type",r."status",r."version",r."source",r."installmentNumber",
+  (SELECT c.state FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "complianceState",
+  (SELECT c."paidTowardPromise" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "compliancePaid",
+  (SELECT c."promiseAmount" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "compliancePromise",
+  (SELECT c."enabledOn" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "complianceEnabledOn",
+  (SELECT c."toleranceEndsOn" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "complianceEndsOn",
+  (SELECT c."breachedOn" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "complianceBreachedOn",
+  (SELECT c."paymentDateReview" FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "compliancePaymentDateReview",
+  (SELECT COALESCE(c."enabledOn",c."toleranceEndsOn"+1+c."restrictionDays") FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"=r.id) AS "complianceReviewUntil",
   r."installmentDueDate",r."expiresOn",r."promiseAmount",r."promiseDate",r."reason",r."observation",
   r."createdByUserId",to_jsonb(r)->>'createdBySystemKey' AS "createdBySystemKey",r."createdByName",r."submittedAt",
   r."decidedByUserId",to_jsonb(r)->>'decidedBySystemKey' AS "decidedBySystemKey",r."decidedByName",r."decidedAt",
@@ -378,10 +395,10 @@ const requestReadColumns = `${requestColumns},NULLIF(BTRIM(sadmin."numeroCredito
 const requestReadFrom = `${requestFrom} LEFT JOIN "CreditSadminRegistration" sadmin
   ON sadmin."creditoId"=credit."id" AND sadmin."numeroCreditoConfirmado"=TRUE`;
 function requestDto(row: StoredRequest, now = new Date()) {
-  const paid = Number(row.paidTowardPromise || 0);
-  const promise = row.promiseAmount === null ? null : Number(row.promiseAmount);
+  const paid = Number(row.compliancePaid ?? row.paidTowardPromise ?? 0);
+  const promise = row.compliancePromise != null ? Number(row.compliancePromise) : row.promiseAmount === null ? null : Number(row.promiseAmount);
   const today = colombiaDateKey(now);
-  const conditionStatus = row.source === "CENTRAL_DIRECT" || promise === null || row.promiseDate === null ||
+  const conditionStatus = row.complianceState ? (row.complianceState === "BREACHED" ? "BREACHED" : row.complianceState === "FULFILLED" ? "FULFILLED" : row.complianceState === "PENDING" ? "PENDING" : "NOT_APPLICABLE") : row.source === "CENTRAL_DIRECT" || promise === null || row.promiseDate === null ||
     !["APPROVED","EXPIRED"].includes(row.status) ? "NOT_APPLICABLE"
     : paid >= promise ? "FULFILLED" : today > toDateKey(row.promiseDate) ? "BREACHED" : "PENDING";
   return {
@@ -400,6 +417,13 @@ function requestDto(row: StoredRequest, now = new Date()) {
       producto: resolveAllyPaymentPlatform({ equipo: { plataforma: row.plataforma } }, row.equipoMarca),
       clienteNombre: row.clienteNombre, clienteDocumento: row.clienteDocumento } : undefined,
     paidTowardPromise: paid, conditionStatus,
+    ...(row.complianceState ? {compliance:{...EMPTY_MORA_COMPLIANCE,requestId:row.id,
+      phase: row.complianceState==='BREACHED'&&row.complianceEnabledOn&&today<toDateKey(row.complianceEnabledOn)?'RESTRICTED' as const
+        : row.compliancePaymentDateReview&&row.complianceReviewUntil&&today<toDateKey(row.complianceReviewUntil)?'TOLERANCE' as const
+        : row.expiresOn&&row.complianceEndsOn&&today>toDateKey(row.expiresOn)&&today<=toDateKey(row.complianceEndsOn)&&!['WAIVED','CANCELLED'].includes(row.complianceState)?'TOLERANCE' as const:'NONE' as const,
+      promiseAmount:promise,enabledOn:nullableDateKey(row.complianceEnabledOn||null),breachedOn:nullableDateKey(row.complianceBreachedOn||null),toleranceEndsOn:nullableDateKey(row.complianceEndsOn||null),
+      remainingDays:row.complianceState==='BREACHED'&&row.complianceEnabledOn?Math.max(0,Math.round((Date.parse(toDateKey(row.complianceEnabledOn))-Date.parse(today))/86400000)):0,
+      paymentDateReview:row.compliancePaymentDateReview}}:{}),
   };
 }
 function eventDto(row: StoredEvent) {
@@ -450,15 +474,19 @@ export async function latestExceptionExpiry(db: Pick<typeof prisma, "$queryRawUn
 export async function getMoraExceptionPreflight(creditoId: number, actor: MoraActor, now = new Date()) {
   await ensureSchemas();
   const credit = await readMoraCredit(creditoId);
-  const [openRequest, lastExpiry, canBypassCooldown, centralAdmin] = await prisma.$transaction(async db => {
+  const [openRequest, lastExpiry, canBypassCooldown, centralAdmin, compliance, validatedPayments] = await prisma.$transaction(async db => {
     const verified = await assertMoraActor(db,actor);
     await expireApproved(db,now);
     const rows = await db.$queryRawUnsafe<Array<{ exists: boolean }>>(`SELECT EXISTS(
       SELECT 1 FROM "CreditMoraExceptionRequest" WHERE "creditoId"=$1 AND "status" IN ('PENDING','APPROVED')) AS "exists"`,creditoId);
-    return [Boolean(rows[0]?.exists),await latestExceptionExpiry(db,creditoId),await hasBypassPermission(db,verified),verified.centralAdmin] as const;
+    return [Boolean(rows[0]?.exists),await latestExceptionExpiry(db,creditoId),await hasBypassPermission(db,verified),verified.centralAdmin,
+      await readMoraProrrogaCompliance(db,creditoId,now,verified.centralAdmin),verified.centralAdmin?
+        await db.$queryRawUnsafe<Array<{valor:number;fechaAbono:Date|string}>>(`SELECT valor,"fechaAbono" FROM "CreditoAbono" WHERE "creditoId"=$1 AND upper(trim(estado))='ACTIVO' AND "anuladoAt" IS NULL AND valor>0`,creditoId):null] as const;
   });
   const today = colombiaDateKey(now);
   const plan = buildCreditPaymentPlan({ ...credit, fechaProximoPago: null, today, settled:Boolean(credit.pazYSalvoEmitidoAt) });
+  const centralPlan=centralAdmin?buildCreditPaymentPlan({...credit,abonos:(validatedPayments||[]).map(p=>({...p,valor:Number(p.valor)})),fechaProximoPago:null,today,settled:Boolean(credit.pazYSalvoEmitidoAt)}):null;
+  const centralCommitment=centralPlan?.installments.find(row=>!row.eliminada&&row.saldoPendiente>0)?.saldoPendiente||0;
   const installment = plan.installments.find(row=>!row.eliminada&&row.saldoPendiente>0)||null;
   const dueDate = installment?.fechaVencimiento || null;
   const maxExpiresOn = dueDate ? addCalendarDays(dueDate,4) : null;
@@ -476,14 +504,16 @@ export async function getMoraExceptionPreflight(creditoId: number, actor: MoraAc
   return {
     credit:{...moraCreditSummary(credit,now),numeroSadmin:confirmedSadminNumber(credit.registroSadmin)},
     eligibility:{
+      compliance,
       regularInstallment:installment?{number:installment.numero,dueDate,balance:installment.saldoPendiente}:null,
       minExpiresOn:centralAdmin?null:minExpiresOn,
       maxExpiresOn:centralAdmin?null:maxExpiresOn,
-      prorroga:{canRequest:centralAdmin||!extensionBlocked,blockedReason:centralAdmin?null:extensionBlocked},
-      excepcion:{canRequest:centralAdmin||!(exceptionBlocked||cooldownBlocked),blockedReason:centralAdmin?null:exceptionBlocked||cooldownBlocked,cooldownEnabledOn:centralAdmin?null:cooldownEnabledOn},
+      prorroga:{canRequest:compliance.phase==='NONE'&&(centralAdmin||!extensionBlocked),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:extensionBlocked},
+      excepcion:{canRequest:compliance.phase==='NONE'&&(centralAdmin||!(exceptionBlocked||cooldownBlocked)),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:exceptionBlocked||cooldownBlocked,cooldownEnabledOn:centralAdmin?null:cooldownEnabledOn},
       canBypassCooldown,
-      promise:{amount:installment?Math.min(installment.saldoPendiente,Number(credit.valorCuota||installment.saldoPendiente)):0,date:today},
+      promise:{amount:centralAdmin?centralCommitment:installment?Math.min(installment.saldoPendiente,Number(credit.valorCuota||installment.saldoPendiente)):0,date:today},
     },
+    compliance,
   };
 }
 
@@ -574,6 +604,8 @@ export async function getMoraExceptionRequest(id: string, actor: MoraActor, now 
   const [rows,history]=await prisma.$transaction(async db=>{
     await assertMoraActor(db,actor);
     await expireApproved(db,now);
+    const [identity]=await db.$queryRawUnsafe<Array<{creditoId:number}>>(`SELECT "creditoId" FROM "CreditMoraExceptionRequest" WHERE id=$1::uuid`,id);
+    if(identity)await readMoraProrrogaCompliance(db,identity.creditoId,now,actor.centralAdmin);
     return Promise.all([
       db.$queryRawUnsafe<StoredRequest[]>(`SELECT ${requestReadColumns}${requestReadFrom} WHERE r."id"=$1::uuid`,id),
       db.$queryRawUnsafe<StoredEvent[]>(`SELECT "id"::text,"requestId"::text,"creditoId","version","action","fromStatus","toStatus",
@@ -610,7 +642,14 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
     const credit=await db.credito.findUnique({where:{id:input.creditoId},select:moraCreditSelect});
     if(!credit || ["ANULADO","ANULADA","CANCELADO","CANCELADA"].includes(credit.estado.trim().toUpperCase()))
       throw new CreditApprovalError("CREDIT_NOT_FOUND","Crédito no encontrado.",404);
+    await assertMoraProrrogaCompliance(db,input.creditoId,now);
     if(verified.centralAdmin){
+      const {financialPlan}=await import("@/lib/atencion-financial-core");
+      const validatedPayments=await db.$queryRawUnsafe<Array<{valor:number;fechaAbono:Date|string}>>(`SELECT valor,"fechaAbono" FROM "CreditoAbono" WHERE "creditoId"=$1 AND upper(trim(estado))='ACTIVO' AND "anuladoAt" IS NULL AND valor>0`,input.creditoId);
+      const compliancePlan=financialPlan({...credit,abonos:validatedPayments.map(p=>({...p,valor:Number(p.valor)}))},now);
+      const commitment=compliancePlan?.installments.find(item=>!item.eliminada&&item.saldoPendiente>0)?.saldoPendiente||0;
+      if(input.type==='PRORROGA'&&input.expiresOn===null)throw invalid("La prórroga requiere fecha de vencimiento.");
+      if(input.expiresOn!==null&&commitment<=0)throw invalid("La autorización requiere una cuota pendiente con compromiso verificable.");
       if(input.expiresOn!==null && input.expiresOn<colombiaDateKey(now))
         throw invalid("La fecha de vencimiento ya pasó. Puedes dejarla vacía para registrar la excepción sin vencimiento.");
       const id=randomUUID();
@@ -632,9 +671,9 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
       await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionRequest"
         ("id","creditoId","type","status","version","source","expiresOn","reason","observation",
          "createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","decisionReason",
-         "createIdempotencyKey","createRequestHash")
-        VALUES ($1::uuid,$2,$3,'APPROVED',1,'CENTRAL_DIRECT',$4::date,$5,$6,$7,$8,$7,$8,CURRENT_TIMESTAMP,$5,$9::uuid,$10)`,
-      id,input.creditoId,input.type,input.expiresOn,input.reason,input.observation,verified.id,verified.nombre,input.idempotencyKey,requestHash);
+         "createIdempotencyKey","createRequestHash","compliancePromiseAmount")
+        VALUES ($1::uuid,$2,$3,'APPROVED',1,'CENTRAL_DIRECT',$4::date,$5,$6,$7,$8,$7,$8,CURRENT_TIMESTAMP,$5,$9::uuid,$10,$11)`,
+      id,input.creditoId,input.type,input.expiresOn,input.reason,input.observation,verified.id,verified.nombre,input.idempotencyKey,requestHash,commitment||null);
       // Direct authorizations intentionally keep the contractual installment
       // columns empty. Freeze only the notice's reference from the same locked
       // credit and existing payment-plan evaluator, without restricting approval.
@@ -657,7 +696,7 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
             WHEN "expiresOn"<=$2::date THEN 'INVALID_EXTENSION_DURATION' ELSE NULL END,
           'nextAttemptAt',CASE WHEN "expiresOn">$2::date THEN CURRENT_TIMESTAMP ELSE NULL END)
           WHERE "id"=$1::uuid AND "source"='CENTRAL_DIRECT'
-            AND "activationWhatsApp"->>'templateName'='prorroga_activada_v2'
+            AND "activationWhatsApp"->>'templateName' IN ('prorroga_activada_v2','prorroga_activada_v3')
             AND "activationWhatsApp"->>'error'='MISSING_INSTALLMENT_DUE_DATE'
             AND "activationWhatsApp"->>'operationKey' IS NULL RETURNING "id"`, id, notificationDueDate);
       }
@@ -733,6 +772,7 @@ export async function actOnMoraExceptionRequest(id: string, input: DecisionInput
     }else{
       nextStatus=input.action==="APPROVE"?"APPROVED":"REJECTED";
       if(input.action==="APPROVE"){
+        await assertMoraProrrogaCompliance(db,current.creditoId,now);
         const credit=await db.credito.findUnique({where:{id:current.creditoId},select:moraCreditSelect});
         if(!credit || ["ANULADO","ANULADA","CANCELADO","CANCELADA"].includes(credit.estado.trim().toUpperCase()))
           throw new CreditApprovalError("CREDIT_NOT_FOUND","Crédito no encontrado.",404);
@@ -830,6 +870,10 @@ export async function amendMoraExceptionRequest(id: string, input: AmendmentInpu
     } else {
       const promiseAmount = input.promiseAmount === undefined
         ? current.promiseAmount === null ? null : Number(current.promiseAmount) : input.promiseAmount;
+      const [complianceSnapshot]=await db.$queryRawUnsafe<Array<{exists:boolean}>>(`SELECT EXISTS(
+        SELECT 1 FROM "CreditMoraExtensionCompliance" WHERE "requestId"=$1::uuid) AS "exists"`,id);
+      if(complianceSnapshot?.exists&&(input.expiresOn===null||promiseAmount!==(current.promiseAmount===null?null:Number(current.promiseAmount))))
+        throw new CreditApprovalError("MORA_COMMITMENT_FROZEN","Esta autorización conserva el valor del compromiso aprobado y requiere una fecha de vencimiento.",409);
       const promiseDate = input.promiseDate === undefined ? nullableDateKey(current.promiseDate) : input.promiseDate;
       if (["CENTRAL_DIRECT", "SYSTEM_DIANA_REQUEST"].includes(current.source) && (promiseAmount !== null || promiseDate !== null))
         throw invalid("Esta autorización no tiene un compromiso de pago asociado.");

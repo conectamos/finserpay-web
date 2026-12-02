@@ -1,3 +1,5 @@
+import { moraExtensionComplianceSchemaStatements } from "./mora-extension-compliance-schema.mjs";
+
 export function moraExceptionRequestSchemaStatements() {
   return [
     `CREATE TABLE IF NOT EXISTS "CreditMoraExceptionRequest" (
@@ -159,7 +161,7 @@ export function moraExceptionRequestSchemaStatements() {
       ON "CreditMoraExceptionRequest" (("activationWhatsApp"->>'nextAttemptAt'))
       WHERE "activationWhatsApp" IS NOT NULL AND "activationWhatsApp"->>'status'<>'SENT'`,
     `CREATE OR REPLACE FUNCTION public.mora_extension_whatsapp_activation() RETURNS trigger AS $$
-      DECLARE credit JSONB;
+      DECLARE credit JSONB; compliance_policy RECORD;
       BEGIN
         IF NEW.type NOT IN ('PRORROGA','EXCEPCION') OR (NEW.type='EXCEPCION' AND NEW."expiresOn" IS NULL)
           OR NEW.status<>'APPROVED' OR NEW."activationWhatsApp" IS NOT NULL
@@ -186,11 +188,17 @@ export function moraExceptionRequestSchemaStatements() {
           'attempts',0,'operationKey',NULL,'leaseToken',NULL,'leaseUntil',NULL,
           'nextAttemptAt',CASE WHEN NEW."expiresOn" IS NOT NULL AND NEW."installmentDueDate" IS NOT NULL
             AND NEW."expiresOn">NEW."installmentDueDate" THEN CURRENT_TIMESTAMP ELSE NULL END);
+        SELECT * INTO compliance_policy FROM "MoraExtensionCompliancePolicy" WHERE id=1;
+        IF NEW."createdAt">=compliance_policy."effectiveFrom" AND NEW."expiresOn" IS NOT NULL THEN
+          NEW."activationWhatsApp"=NEW."activationWhatsApp"||jsonb_build_object('templateName','prorroga_activada_v3',
+            'graceDays',compliance_policy."graceDays",'restrictionDays',compliance_policy."restrictionDays");
+        END IF;
         RETURN NEW;
       END; $$ LANGUAGE plpgsql`,
     `DROP TRIGGER IF EXISTS "CreditMoraExceptionRequest_whatsapp_activation" ON "CreditMoraExceptionRequest"`,
     `CREATE TRIGGER "CreditMoraExceptionRequest_whatsapp_activation" BEFORE INSERT OR UPDATE OF status
       ON "CreditMoraExceptionRequest" FOR EACH ROW EXECUTE FUNCTION public.mora_extension_whatsapp_activation()`,
+    ...moraExtensionComplianceSchemaStatements(),
   ];
 }
 

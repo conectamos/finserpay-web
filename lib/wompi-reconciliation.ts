@@ -1,5 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
+import { ensureCreditAbonoAuditColumns } from "@/lib/credit-abono-audit";
 import { sanitizeText } from "@/lib/credit-factory";
 import {
   fetchWompiTransaction,
@@ -9,6 +10,7 @@ import {
   processApprovedWompiPayment,
   repairProcessedWompiEarlyPayoffIntent,
   repairRecentProcessedWompiEarlyPayoffs,
+  repairProcessedWompiEffectivePaymentDate,
   type WompiPaymentEventPayload,
   type WompiPaymentProcessingResult,
   type WompiPaymentTransaction,
@@ -220,6 +222,7 @@ export async function reconcileWompiIntentForClient(options: {
 
 export async function reconcilePendingWompiPayments(limit = 25) {
   const safeLimit = Math.min(Math.max(Math.trunc(limit) || 25, 1), 50);
+  const effectiveDates = await reconcileUnverifiedWompiPaymentDates(Math.min(safeLimit, 5));
   const payoffRepairs = await repairRecentProcessedWompiEarlyPayoffs(200);
   const checkoutFallbackCutoff = new Date(Date.now() - 1000 * 60 * 60 * 24 * 14);
   const processedAuditCutoff = new Date(
@@ -279,7 +282,8 @@ export async function reconcilePendingWompiPayments(limit = 25) {
       take: safeLimit,
     }),
   ]);
-  const intents = [...pendingIntents, ...processedIntents];
+  const dateChecked = new Set(effectiveDates.checkedIntentIds);
+  const intents = [...pendingIntents, ...processedIntents.filter(intent => !dateChecked.has(intent.id))];
 
   const results: WompiReconciliationResult[] = [];
   const errors: Array<{ error: string; reference: string }> = [];
@@ -308,6 +312,40 @@ export async function reconcilePendingWompiPayments(limit = 25) {
     checked: intents.length,
     errors,
     payoffRepairs,
+    effectiveDates: { checked: effectiveDates.checked, verified: effectiveDates.verified, unresolved: effectiveDates.unresolved },
     results,
   };
+}
+
+/** Recover only missing payment dates. Reuses the existing cron but performs no
+ * payment, cash, plan, or device operation. Oldest check first avoids starvation.
+ */
+export async function reconcileUnverifiedWompiPaymentDates(limit = 5) {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit) || 5, 1), 5);
+  await ensureCreditAbonoAuditColumns();
+  const intents = await prisma.$queryRawUnsafe<WompiIntentSnapshot[]>(`SELECT intent.id,intent."processedAbonoId",intent.reference,intent.status,intent."transactionId"
+    FROM "WompiPaymentIntent" intent JOIN "CreditoAbono" payment ON payment.id=intent."processedAbonoId"
+    WHERE payment."fechaEfectivaPagoVerificada"=FALSE AND upper(trim(payment.estado))='ACTIVO' AND payment."anuladoAt" IS NULL
+      AND intent.status IN ('APPROVED','APPROVED_DUPLICATE_REVIEW_REQUIRED')
+    ORDER BY intent."updatedAt",intent.id LIMIT $1`, safeLimit);
+  const report = { checked: intents.length, verified: 0, unresolved: 0, checkedIntentIds: intents.map(intent => intent.id) };
+  for (const intent of intents) {
+    try {
+      const signal = AbortSignal.timeout(4000);
+      let transaction: WompiPaymentTransaction | null;
+      if (intent.transactionId) transaction = await fetchWompiTransaction(intent.transactionId, { signal });
+      else {
+        const candidates = (await fetchWompiTransactionsByReference(intent.reference, { signal }))
+          .filter(item => item.reference === intent.reference && item.status === "APPROVED");
+        transaction = candidates.length === 1 ? candidates[0] : null;
+      }
+      if (transaction && await repairProcessedWompiEffectivePaymentDate(intent.id, transaction)) report.verified++;
+      else report.unresolved++;
+    } catch {
+      report.unresolved++;
+    } finally {
+      await prisma.wompiPaymentIntent.update({ where: { id: intent.id }, data: { updatedAt: new Date() } });
+    }
+  }
+  return report;
 }

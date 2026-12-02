@@ -2,6 +2,8 @@ import { timingSafeEqual } from "node:crypto";
 import { buildCreditPaymentPlan, type CreditPaymentPlanInput } from "@/lib/credit-payment-plan";
 import { calculateCreditEarlyPayoff, type CreditEarlyPayoffInput } from "@/lib/credit-early-payoff";
 import { extensionEligibility } from "@/lib/atencion-financial-core";
+import type { MoraProrrogaCompliance } from "@/lib/mora-exception-types";
+import { moraComplianceMessage } from "@/lib/mora-extension-compliance-policy";
 
 type DianaOpenProtection = NonNullable<Parameters<typeof extensionEligibility>[1]>;
 export type DianaExtensionProtection = { verified: true; open: DianaOpenProtection | null } | { verified: false };
@@ -39,6 +41,7 @@ export type DianaCredit = CreditPaymentPlanInput & Pick<CreditEarlyPayoffInput,
   fechaProximoPago?: Date | null;
   pazYSalvoEmitidoAt?: Date | null;
   extensionProtection?: DianaExtensionProtection;
+  extensionCompliance?: MoraProrrogaCompliance;
   /** Active, non-annulled payments, using the same filter as the CRM. */
   extensionAbonos?: CreditPaymentPlanInput["abonos"];
 };
@@ -49,6 +52,7 @@ function extensionOptions(credit: DianaCredit, now: Date, paid: boolean) {
     cuotaNumero: null, vencimientoCuota: null, opciones: [],
     compromisoSugerido: { valor: null, fecha: null }, consultadoAt: now.toISOString() };
   if (!credit.extensionProtection?.verified) return unverified;
+  if(credit.extensionCompliance&&credit.extensionCompliance.phase!=='NONE')return {...unverified,verificada:true,motivo:moraComplianceMessage(credit.extensionCompliance)};
   try {
     const eligibility = extensionEligibility({ ...credit, abonos: credit.extensionAbonos ?? credit.abonos,
       pazYSalvoEmitidoAt: credit.pazYSalvoEmitidoAt ?? null }, credit.extensionProtection.open, now);

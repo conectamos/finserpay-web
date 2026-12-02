@@ -26,6 +26,11 @@ import {
   isWompiEarlyPayoffIntent,
   validateWompiEarlyPayoffAmounts,
 } from "@/lib/wompi-early-payoff-intent";
+import {
+  resolveStoredWompiEffectivePaymentDate,
+  resolveWompiApiPaymentDate,
+  type WompiEffectiveDateIntent,
+} from "@/lib/wompi-effective-payment-date";
 
 export type WompiPaymentTransaction = {
   amount_in_cents?: number | null;
@@ -34,6 +39,8 @@ export type WompiPaymentTransaction = {
   payment_method_type?: string | null;
   reference?: string | null;
   status?: string | null;
+  finalized_at?: string | null;
+  created_at?: string | null;
 };
 
 export type WompiPaymentEventPayload = {
@@ -57,6 +64,54 @@ export type WompiPaymentProcessingResult = {
   repairedEarlyPayoff?: boolean;
   status: string;
 };
+
+async function verifiedEffectivePaymentDate(
+  transaction: WompiPaymentTransaction,
+  payload: WompiPaymentEventPayload,
+  intent: WompiEffectiveDateIntent & { payload?: unknown },
+) {
+  let effective = resolveStoredWompiEffectivePaymentDate(payload, intent);
+  if (!effective && payload.event === "transaction.direct_create")
+    effective = resolveStoredWompiEffectivePaymentDate(intent.payload, intent);
+  if (!effective && payload.event === "transaction.updated" && intent.transactionId) {
+    // finalized_at is not normally covered by the webhook signature. Confirm it
+    // through the authenticated API, without delaying the payment indefinitely.
+    try {
+      const { fetchWompiTransaction } = await import("@/lib/wompi");
+      const verified = await fetchWompiTransaction(intent.transactionId || "", { signal: AbortSignal.timeout(4000) });
+      effective = resolveWompiApiPaymentDate(verified, intent) || effective;
+    } catch {
+      console.warn("[wompi-payment] La fecha efectiva del proveedor está pendiente de verificación.");
+    }
+  }
+  return effective;
+}
+
+async function repairUnverifiedEffectivePaymentDate(abonoId: number, creditoId: number, valor: number, date: Date) {
+  return prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT "id" FROM "Credito" WHERE "id"=${creditoId} FOR UPDATE`;
+    return tx.creditoAbono.updateMany({
+      where: { id: abonoId, creditoId, valor, fechaEfectivaPagoVerificada: false, estado: "ACTIVO", anuladoAt: null },
+      data: { fechaAbono: date, fechaEfectivaPagoVerificada: true },
+    });
+  });
+}
+
+/** Date-only recovery for an existing approved payment. No cash, plan or device
+ * operation is executed. The caller obtained this transaction from Wompi's API.
+ */
+export async function repairProcessedWompiEffectivePaymentDate(intentId: number, transaction: WompiPaymentTransaction) {
+  if (!Number.isSafeInteger(intentId) || intentId < 1) return false;
+  await ensureCreditAbonoAuditColumns();
+  const intent = await prisma.wompiPaymentIntent.findUnique({ where: { id: intentId } });
+  if (!intent?.processedAbonoId || !["APPROVED", WOMPI_DUPLICATE_REVIEW_STATUS].includes(intent.status)) return false;
+  const date = resolveWompiApiPaymentDate(transaction, {
+    transactionId: intent.transactionId || transaction.id, reference: intent.reference, amountInCents: intent.amountInCents,
+    currency: intent.currency, createdAt: intent.createdAt,
+  });
+  if (!date) return false;
+  return (await repairUnverifiedEffectivePaymentDate(intent.processedAbonoId, intent.creditoId, intent.amountInCents / 100, date)).count > 0;
+}
 
 export type WompiEarlyPayoffRepairResult = {
   abonoId?: number | null;
@@ -668,6 +723,11 @@ export async function processApprovedWompiPayment(
   }
 
   if (intent.processedAbonoId) {
+    const effective = await verifiedEffectivePaymentDate(transaction, payload, {
+      transactionId: receivedTransactionId || storedTransactionId, reference: intent.reference,
+      amountInCents: intent.amountInCents, currency: intent.currency, createdAt: intent.createdAt, payload: intent.payload,
+    });
+    if (effective) await repairUnverifiedEffectivePaymentDate(intent.processedAbonoId, intent.creditoId, intent.amountInCents / 100, effective);
     const repair = isWompiEarlyPayoffIntent(
       intent.cuotaNumeros,
       intent.reference
@@ -865,6 +925,11 @@ export async function processApprovedWompiPayment(
       return duplicateReview;
     });
 
+    const effective = await verifiedEffectivePaymentDate(transaction, payload, {
+      transactionId: receivedTransactionId || storedTransactionId, reference: intent.reference,
+      amountInCents: intent.amountInCents, currency: intent.currency, createdAt: intent.createdAt, payload: intent.payload,
+    });
+    if (effective) await repairUnverifiedEffectivePaymentDate(existingReferencePayment.id, intent.creditoId, intent.amountInCents / 100, effective);
     await ensureAndTryApprovedPaymentUnlock({
       abonoId: existingReferencePayment.id,
       creditoId: intent.creditoId,
@@ -882,6 +947,15 @@ export async function processApprovedWompiPayment(
         : "APPROVED",
     };
   }
+
+  const effectiveDateIntent = {
+    transactionId: receivedTransactionId || storedTransactionId,
+    reference: intent.reference,
+    amountInCents: intent.amountInCents,
+    currency: intent.currency,
+    createdAt: intent.createdAt, payload: intent.payload,
+  };
+  const effectivePaymentDate = await verifiedEffectivePaymentDate(transaction, payload, effectiveDateIntent);
 
   const transactionPromise = prisma.$transaction(async (tx) => {
     const locked = await tx.$queryRaw<Array<{ id: number }>>`
@@ -1068,6 +1142,8 @@ export async function processApprovedWompiPayment(
         valor: intent.amountInCents / 100,
         metodoPago: paymentMethod,
         observacion: paymentObservation,
+        fechaEfectivaPagoVerificada: Boolean(effectivePaymentDate),
+        ...(effectivePaymentDate ? { fechaAbono: effectivePaymentDate } : {}),
       },
     });
 

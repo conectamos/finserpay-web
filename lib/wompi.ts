@@ -328,7 +328,7 @@ export async function createWompiNequiTransaction(options: {
   return (data.data || data) as WompiNequiTransaction;
 }
 
-export async function fetchWompiTransaction(transactionId: string) {
+export async function fetchWompiTransaction(transactionId: string, options: { signal?: AbortSignal } = {}) {
   const publicKey = getWompiPublicKey();
   const cleanTransactionId = clean(transactionId);
 
@@ -346,6 +346,7 @@ export async function fetchWompiTransaction(transactionId: string) {
     )}`,
     {
       cache: "no-store",
+      ...(options.signal ? { signal: options.signal } : {}),
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${publicKey}`,
@@ -369,7 +370,7 @@ type WompiTransactionsListResponse = {
   data?: WompiNequiTransaction[];
 };
 
-export async function fetchWompiTransactionsByReference(reference: string) {
+export async function fetchWompiTransactionsByReference(reference: string, options: { signal?: AbortSignal } = {}) {
   const token = getWompiPrivateKey() || getWompiPublicKey();
   const cleanReference = clean(reference);
 
@@ -386,6 +387,7 @@ export async function fetchWompiTransactionsByReference(reference: string) {
 
   const response = await fetch(url.toString(), {
     cache: "no-store",
+    ...(options.signal ? { signal: options.signal } : {}),
     headers: {
       Accept: "application/json",
       Authorization: `Bearer ${token}`,

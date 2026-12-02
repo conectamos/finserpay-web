@@ -49,6 +49,7 @@ const access = load("lib/analyst-mora-access.ts", {
   "@/lib/credit-approval-errors": { CreditApprovalError },
 });
 const now = new Date("2026-10-07T17:00:00Z");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 const central = { id: 1, nombre: "Nombre enviado por cliente", centralAdmin: true };
 const analyst = { id: 2, nombre: "Analista", centralAdmin: false };
 const overduePlan = {
@@ -64,6 +65,7 @@ const noticeCreditTerms = {
 
 function service(prisma = {}, creditLookup = () => null, listMoraPortfolio = async () => ({ items: [] })) {
   return load("lib/mora-exception-requests.ts", {
+    "@/lib/mora-extension-compliance": { EMPTY_MORA_COMPLIANCE: emptyCompliance, readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }), assertMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
     "@/lib/prisma": { default: prisma },
     "@/lib/analyst-mora-access": access,
     "@/lib/analyst-mora-management": { listMoraPortfolio },
@@ -98,11 +100,12 @@ async function harness(t, { plan = overduePlan, estado = "ACTIVO" } = {}) {
   await database.exec(`
     CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY, "folio" TEXT, "clienteNombre" TEXT, "clienteDocumento" TEXT,
       "equipoMarca" TEXT, "contratoSnapshot" JSONB);
+    CREATE TABLE "CreditSadminRegistration" ("creditoId" INTEGER PRIMARY KEY,"numeroCredito" TEXT,"numeroCreditoConfirmado" BOOLEAN);
     CREATE TABLE "Aliado" ("id" INTEGER PRIMARY KEY, "codigo" TEXT, "activo" BOOLEAN);
     CREATE TABLE "Sede" ("id" INTEGER PRIMARY KEY, "aliadoId" INTEGER, "activa" BOOLEAN);
     CREATE TABLE "Rol" ("id" INTEGER PRIMARY KEY, "nombre" TEXT);
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY, "nombre" TEXT, "rolId" INTEGER, "sedeId" INTEGER, "activo" BOOLEAN);
-    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP);
+    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP,id SERIAL PRIMARY KEY,"anuladoAt" TIMESTAMP);
     INSERT INTO "Aliado" VALUES (1,'FINSERPAY',TRUE),(2,'ALIADO',TRUE);
     INSERT INTO "Sede" VALUES (1,1,TRUE),(2,2,TRUE);
     INSERT INTO "Rol" VALUES (1,'ADMIN'),(2,'ANALISTA_APROBACION');
@@ -110,8 +113,11 @@ async function harness(t, { plan = overduePlan, estado = "ACTIVO" } = {}) {
     INSERT INTO "Credito" VALUES (77,'FC-77','Cliente prueba','100000077','IPHONE',NULL);
   `);
   await installMoraExceptionRequestSchema({ query: (sql, params = []) => database.query(sql, params) });
+  await database.exec(`ALTER TABLE "CreditMoraExceptionRequest" ALTER COLUMN "createdAt" SET DEFAULT '2026-10-03T12:00:00Z'::timestamptz`);
   const credits = new Map([[77, { id: 77, folio: "FC-77", clienteNombre: "Cliente prueba", clienteDocumento: "100000077",
-    estado, plan, valorCuota: 300, pazYSalvoEmitidoAt: null, abonos: [] }]]);
+    estado, plan, montoCredito: 900, valorCuota: 300, plazoMeses: 3, frecuenciaPago: "QUINCENAL",
+    fechaPrimerPago: plan.installments[0]?.fechaVencimiento || "2026-10-02", fechaProximoPago: null,
+    pazYSalvoEmitidoAt: null, abonos: [] }]]);
   const queries = [];
   const adapter = connection => ({
     async $queryRawUnsafe(sql, ...params) {
@@ -132,6 +138,27 @@ function centralInput(api, patch = {}) {
   return api.parseCentralMoraExceptionCreate({ creditoId: 77, type: "EXCEPCION", expiresOn: null, idempotencyKey: randomUUID(), ...patch });
 }
 
+test("el compromiso central nuevo sólo descuenta pagos activos validados, sin contar pendientes ni anulados", async t => {
+  const f=await harness(t);
+  await f.database.exec(`UPDATE "MoraExtensionCompliancePolicy" SET "effectiveFrom"='2000-01-01';
+    INSERT INTO "CreditoAbono"("creditoId",valor,estado,"fechaAbono","anuladoAt") VALUES
+      (77,50,'ACTIVO','2026-12-01T15:00:00',NULL),
+      (77,200,'PENDIENTE','2026-12-01T15:00:00',NULL),
+      (77,100,'ACTIVO','2026-12-01T15:00:00','2026-12-01T16:00:00');`);
+  Object.assign(f.credits.get(77),{fechaPrimerPago:'2026-12-02',abonos:[{valor:350,fechaAbono:'2026-12-01T15:00:00Z'}]});
+  const result=await f.service.createMoraExceptionRequest(centralInput(f.service,{type:'PRORROGA',expiresOn:'2026-12-06'}),central,new Date('2026-12-01T17:00:00Z'));
+  const [snapshot]=(await f.database.query('SELECT * FROM "CreditMoraExtensionCompliance" WHERE "requestId"=$1',[result.item.id])).rows;
+  assert.equal(Number(snapshot.promiseAmount),250);
+  assert.equal(snapshot.graceDays,2);assert.equal(snapshot.restrictionDays,30);
+  assert.equal(result.item.promiseAmount,250);
+  for(const patch of [{promiseAmount:1},{expiresOn:null}]) {
+    await assert.rejects(f.service.amendMoraExceptionRequest(result.item.id,
+      amendmentInput(f.service,result.item,{...patch,auditReason:'Verificación del compromiso aprobado'}),central,new Date('2026-12-01T17:00:00Z')),
+      {code:'MORA_COMMITMENT_FROZEN',status:409});
+  }
+  assert.equal((await f.database.query('SELECT "expiresOn"::text AS expiry FROM "CreditMoraExceptionRequest" WHERE id=$1',[result.item.id])).rows[0].expiry,'2026-12-06');
+});
+
 test("la autorización central V2 calcula cuatro días desde cuota 17 al 21 sin modificar columnas contractuales", async t => {
   const f = await harness(t);
   Object.assign(f.credits.get(77), noticeCreditTerms);
@@ -147,7 +174,7 @@ test("la autorización central V2 calcula cuatro días desde cuota 17 al 21 sin 
   assert.equal(row.installmentNumber, null);
   assert.equal(row.promiseAmount, null);
   assert.equal(row.promiseDate, null);
-  assert.equal(row.activationWhatsApp.templateName, "prorroga_activada_v2");
+  assert.equal(row.activationWhatsApp.templateName, "prorroga_activada_v2", "la autorización histórica conserva su plantilla anterior");
   assert.equal(row.activationWhatsApp.installmentDueDate, "2026-11-17");
   assert.equal(row.activationWhatsApp.approvedDays, 4);
   assert.equal(row.activationWhatsApp.status, "PENDING");
@@ -160,19 +187,26 @@ test("la autorización central V2 calcula cuatro días desde cuota 17 al 21 sin 
   assert.deepEqual((await f.database.query('SELECT "activationWhatsApp" FROM "CreditMoraExceptionRequest" WHERE id=$1', [result.item.id])).rows[0].activationWhatsApp, row.activationWhatsApp);
 });
 
-test("la referencia central usa pagos reales y falla solo el aviso si falta calendario, ya está pagado o el plazo no es positivo", async t => {
+test("la referencia central usa pagos reales y rechaza autorizaciones finitas sin compromiso verificable", async t => {
   const f = await harness(t);
   const cases = [
     { label: "activada el 18", patch: {}, at: "2026-11-18T20:00:00Z", due: "2026-11-17", days: 4, error: null },
     { label: "activada el 20", patch: {}, at: "2026-11-20T20:00:00Z", due: "2026-11-17", days: 4, error: null },
     { label: "cuota anterior parcial", patch: { abonos: [{ valor: 50, fechaAbono: "2026-11-10" }] }, due: "2026-11-02", days: 19, error: null },
     { label: "cuota del 17 pagada", patch: { abonos: [{ valor: 200, fechaAbono: "2026-11-15" }] }, due: "2026-12-02", days: null, error: "INVALID_EXTENSION_DURATION" },
-    { label: "sin calendario", patch: { fechaPrimerPago: null }, due: null, days: null, error: "MISSING_INSTALLMENT_DUE_DATE" },
-    { label: "liquidado", patch: { pazYSalvoEmitidoAt: "2026-11-15" }, due: null, days: null, error: "MISSING_INSTALLMENT_DUE_DATE" },
-    { label: "plan capital inválido", patch: { planCapitalVigente: { version: "INVALID" } }, due: null, days: null, error: "MISSING_INSTALLMENT_DUE_DATE" },
+    { label: "sin calendario", patch: { fechaPrimerPago: null }, reject: true },
+    { label: "liquidado", patch: { pazYSalvoEmitidoAt: "2026-11-15" }, reject: true },
+    { label: "plan capital inválido", patch: { planCapitalVigente: { version: "INVALID" } }, reject: true },
   ];
-  for (const { label, patch, at, due, days, error } of cases) {
+  for (const { label, patch, at, due, days, error, reject } of cases) {
     Object.assign(f.credits.get(77), noticeCreditTerms, { pazYSalvoEmitidoAt: null, planCapitalVigente: null }, patch);
+    if (reject) {
+      const before = (await f.database.query('SELECT id,status FROM "CreditMoraExceptionRequest" ORDER BY id')).rows;
+      await assert.rejects(f.service.createMoraExceptionRequest(centralInput(f.service, { expiresOn: "2026-11-21" }), central,
+        new Date(at || "2026-11-16T20:00:00Z")), error => error.code === "INVALID_MORA_EXCEPTION" && /compromiso verificable/.test(error.message), label);
+      assert.deepEqual((await f.database.query('SELECT id,status FROM "CreditMoraExceptionRequest" ORDER BY id')).rows, before, label);
+      continue;
+    }
     const result = await f.service.createMoraExceptionRequest(centralInput(f.service, { expiresOn: "2026-11-21" }), central,
       new Date(at || "2026-11-16T20:00:00Z"));
     const row = (await f.database.query('SELECT status,"installmentDueDate","activationWhatsApp" FROM "CreditMoraExceptionRequest" WHERE id=$1', [result.item.id])).rows[0];
@@ -314,7 +348,9 @@ test("muro de cartera lee a Diana como actor sistema y los formularios humanos n
     actorUserId: null, actorSystemKey: "SYSTEM_DIANA", actorName: "Diana", actedAt: timestamp,
     nextFollowUpAt: new Date("2026-10-21T13:00:00Z"), createdAt: timestamp, idempotencyKey: randomUUID() };
   const api = load("lib/analyst-mora-management.ts", {
-    "@/lib/prisma": { default: { $queryRawUnsafe: async sql => sql.startsWith('SELECT * FROM "CreditMoraManagementEvent"') ? [history] : [] } },
+    "@/lib/prisma": { default: { $queryRawUnsafe: async sql => sql.startsWith('SELECT * FROM "CreditMoraManagementEvent"') ? [history] : [], $transaction: async callback => callback({}) } },
+    "@/lib/mora-extension-compliance": { readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
+    "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
     "@/lib/credit-approval-errors": { CreditApprovalError }, "@/lib/analyst-mora-access": access,
     "@/lib/analyst-mora-credit": { moraCreditSelect: {}, readMoraCredit: async () => ({}), moraCreditSummary: () => ({ id: 77, estadoCartera: "AL_DIA" }) },
     "@/lib/analyst-mora-schema": { ensureAnalystMoraSchema: async () => {} }, "@/lib/analyst-mora-types": types,
@@ -385,9 +421,13 @@ test("las fechas analista están ligadas a la cuota regular y no reinician cuatr
     amendmentInput(f.service, item, { expiresOn: "2035-12-31" }), central, outside)).item.expiresOn, "2035-12-31");
 });
 
-test("central directo deriva la cuota para edición analista y permite cancelación aun fuera de la ventana", async t => {
+test("central directo histórico sin vencimiento deriva la cuota para edición analista y permite cancelación aun fuera de la ventana", async t => {
   const f = await harness(t, { plan: extensionPlan });
-  const created = await f.service.createMoraExceptionRequest(centralInput(f.service, { type: "PRORROGA", expiresOn: null }), central, extensionNow);
+  await assert.rejects(f.service.createMoraExceptionRequest(centralInput(f.service, { type: "PRORROGA", expiresOn: null }), central, extensionNow), /requiere fecha de vencimiento/);
+  const legacyId = randomUUID();
+  await f.database.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+    VALUES($1,77,'PRORROGA','APPROVED','CENTRAL_DIRECT','Autorización histórica','',1,'Administrador vigente',1,'Administrador vigente','2026-10-03T17:00:00Z',$2,$3,'2026-10-03T12:00:00Z')`, [legacyId, randomUUID(), "a".repeat(64)]);
+  const created = await f.service.getMoraExceptionRequest(legacyId, central, extensionNow);
   const caps = await f.service.getMoraExtensionActions(created.item.id, analyst, extensionNow);
   assert.equal(caps.canEdit, true); assert.equal(caps.canCancel, true); assert.equal(caps.maxExpiresOn, "2026-10-21");
   const edited = await f.service.amendMoraExceptionRequest(created.item.id, analystAmendment(f.service, created.item), analyst, extensionNow);
@@ -419,7 +459,7 @@ test("analista no altera excepciones, pendientes, vencidas, promesas cumplidas n
   const approved = await f.service.actOnMoraExceptionRequest(item.id, f.service.parseMoraExceptionDecision({
     action: "APPROVE", version: item.version, reason: "Plazo aprobado correctamente", idempotencyKey: randomUUID(),
   }), central, extensionNow);
-  await f.database.query(`INSERT INTO "CreditoAbono" VALUES (77,200,'APROBADO',$1)`, [new Date()]);
+  await f.database.query(`INSERT INTO "CreditoAbono"("creditoId",valor,estado,"fechaAbono") VALUES (77,200,'APROBADO',$1)`, [new Date()]);
   // Tie payment to the actual decision timestamp; the eligibility clock is later.
   const decided = (await f.database.query(`SELECT "decidedAt" FROM "CreditMoraExceptionRequest" WHERE "id"=$1`, [item.id])).rows[0].decidedAt;
   await f.database.query(`UPDATE "CreditoAbono" SET "fechaAbono"=($1::timestamptz AT TIME ZONE 'UTC')`, [decided]);
@@ -491,7 +531,7 @@ test("cuota futura habilita prórroga y edición con mínimo vencimiento+1, sin 
 });
 
 test("central edita plazo, motivo y observación sin recrear la excepción ni alterar el crédito", async t => {
-  const f = await harness(t, { plan: { estadoPago: "AL_DIA", saldoPendiente: 900, installments: [] } });
+  const f = await harness(t, { plan: { estadoPago: "AL_DIA", saldoPendiente: 900, installments: [{ numero: 3, fechaVencimiento: "2026-10-17", saldoPendiente: 300, eliminada: false }] } });
   const created = await f.service.createMoraExceptionRequest(centralInput(f.service, { type: "PRORROGA", expiresOn: "2026-10-09" }), central, now);
   const input = amendmentInput(f.service, created.item, { expiresOn: "2035-12-31", reason: "Cambio autorizado",
     observation: "Fecha ajustada por central", auditReason: "Corrección de fecha" });
@@ -701,7 +741,7 @@ test("central puede decidir sin nota o con una nota corta y el analista conserva
 });
 
 test("central aplica prórroga de cualquier duración a crédito sin mora y audita responsable automáticamente", async t => {
-  const f = await harness(t, { plan: { estadoPago: "AL_DIA", saldoPendiente: 900, installments: [] } });
+  const f = await harness(t, { plan: { estadoPago: "AL_DIA", saldoPendiente: 900, installments: [{ numero: 3, fechaVencimiento: "2026-10-17", saldoPendiente: 300, eliminada: false }] } });
   const result = await f.service.createMoraExceptionRequest(centralInput(f.service, { type: "PRORROGA", expiresOn: "2035-10-07" }), central, now);
   assert.equal(result.item.status, "APPROVED");
   assert.equal(result.item.centralDirect, true);
@@ -839,9 +879,10 @@ test("instalación actualiza esquema previo con datos existentes y admite NULLs 
   // Constraints intentionally use the names PostgreSQL generated for the prior
   // schema, so this exercises an upgrade rather than a fresh empty installation.
   await database.exec(`
-    CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY);
+    CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY,"clienteDocumento" TEXT);
+    CREATE TABLE "CreditoAbono" (id SERIAL PRIMARY KEY,"creditoId" INTEGER,valor NUMERIC,estado TEXT,"fechaAbono" TIMESTAMP,"anuladoAt" TIMESTAMP);
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY);
-    INSERT INTO "Credito" VALUES (1),(2);
+    INSERT INTO "Credito"(id) VALUES (1),(2);
     INSERT INTO "Usuario" VALUES (1);
     CREATE TABLE "CreditMoraExceptionRequest" (
       "id" UUID PRIMARY KEY,

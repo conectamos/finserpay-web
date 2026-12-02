@@ -1,9 +1,11 @@
+import type { MoraProrrogaCompliance } from "./mora-exception-types";
 export type AttentionExtensionDays = 1 | 2 | 3 | 4;
 export type AttentionFinancialCredit = {
   id: number;
   number: string;
   state: "AL_DIA" | "EN_MORA" | "PAGADO" | "ANULADO" | "NO_VERIFICADO";
   extension: {
+    compliance?: MoraProrrogaCompliance;
     canGrant: boolean;
     blockedReason: string | null;
     installmentNumber: number | null;

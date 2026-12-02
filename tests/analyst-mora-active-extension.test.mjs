@@ -8,15 +8,17 @@ import { loadApprovalModule, approvalErrors, plain } from "./credit-approval-tes
 const dates = loadApprovalModule("lib/colombia-date.ts");
 const types = loadApprovalModule("lib/analyst-mora-types.ts");
 const now = new Date("2026-10-18T20:00:00Z");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 async function fixture(t, count = 12) {
   const database = new PGlite();
   t.after(() => database.close());
-  await database.exec(`CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY);
+  await database.exec(`CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY,"clienteDocumento" TEXT);
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY);
-    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP(3));
+    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP(3),id SERIAL PRIMARY KEY,"anuladoAt" TIMESTAMP);
     INSERT INTO "Usuario" VALUES(7);
-    INSERT INTO "Credito" SELECT generate_series(1,${count});`);
+    INSERT INTO "Credito"(id) SELECT generate_series(1,${count});`);
   await installMoraExceptionRequestSchema({ query: (sql, values = []) => database.query(sql, values) });
+  await database.exec(`ALTER TABLE "CreditMoraExceptionRequest" ALTER COLUMN "createdAt" SET DEFAULT '2026-10-17T15:00:00Z'::timestamptz`);
   const reads = [];
   const prisma = { $queryRawUnsafe: async (sql, ...values) => {
     reads.push({ sql, values });
@@ -81,13 +83,13 @@ test("solo una prórroga aprobada vigente cuenta: pendientes, rechazadas, cancel
 test("la promesa cumplida deja de mostrarse activa, sin contar abonos anulados, anteriores o futuros", async t => {
   const f = await fixture(t);
   await f.add(1);
-  await f.database.exec(`INSERT INTO "CreditoAbono" VALUES
+  await f.database.exec(`INSERT INTO "CreditoAbono"("creditoId",valor,estado,"fechaAbono") VALUES
     (1,100,'APROBADO','2026-10-18 16:00:00'),
     (1,200,'ANULADO','2026-10-18 17:00:00'),
     (1,200,'APROBADO','2026-10-17 17:00:00'),
     (1,200,'APROBADO','2026-10-18 22:00:00');`);
   assert.equal((await f.extensions.readActiveMoraExtensions([1], now)).size, 1);
-  await f.database.exec(`INSERT INTO "CreditoAbono" VALUES(1,100,'APROBADO','2026-10-18 19:00:00');`);
+  await f.database.exec(`INSERT INTO "CreditoAbono"("creditoId",valor,estado,"fechaAbono") VALUES(1,100,'APROBADO','2026-10-18 19:00:00');`);
   assert.equal((await f.extensions.readActiveMoraExtensions([1], now)).size, 0);
 });
 
@@ -101,8 +103,10 @@ test("estado Prórroga es derivado, filtra antes de paginar y coincide en detall
     actedAt: now, createdAt: now, nextFollowUpAt: new Date("2026-10-19T18:00:00Z"), responsibleUserId: 7,
     responsibleName: "Analista", actorUserId: 7, actorName: "Analista", result: "No contesta", resultCode: "SIN_RESPUESTA" }));
   const service = loadApprovalModule("lib/analyst-mora-management.ts", {
+    "@/lib/mora-extension-compliance": { readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
+    "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
     "@/lib/prisma": { default: { credito: { findMany: async () => credits }, $queryRawUnsafe: async (sql, id) =>
-      sql.includes('FROM "CreditMoraManagementEvent"') ? id ? events.filter(event => event.creditoId === id) : events : [{ id: 7, nombre: "Analista" }] } },
+      sql.includes('FROM "CreditMoraManagementEvent"') ? id ? events.filter(event => event.creditoId === id) : events : [{ id: 7, nombre: "Analista" }], $transaction: callback => callback({}) } },
     "@/lib/credit-approval-errors": approvalErrors, "@/lib/analyst-mora-access": {},
     "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: value => value, readMoraCredit: async id => credits.find(credit => credit.id === id) },
     "@/lib/analyst-mora-schema": { ensureAnalystMoraSchema: async () => {} },

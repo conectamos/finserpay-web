@@ -1192,6 +1192,7 @@ model CreditoAbono {
   anulacionMotivo     String?
   anuladoPorUsuarioId Int?
   fechaAbono          DateTime  @default(now())
+  fechaEfectivaPagoVerificada Boolean @default(true)
   credito             Credito   @relation(fields: [creditoId], references: [id])
   revisionAbonoCapital CreditPrincipalPaymentRevision?
   usuario             Usuario   @relation(fields: [usuarioId], references: [id])

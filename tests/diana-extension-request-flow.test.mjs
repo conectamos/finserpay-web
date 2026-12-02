@@ -10,7 +10,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assets = new URL("../docs/integrations/diana-extension-requests/", import.meta.url);
 const flow = JSON.parse(readFileSync(new URL("flow.draft.json", assets), "utf8"));
 const action = JSON.parse(readFileSync(new URL("agent-action.draft.json", assets), "utf8"));
-const code = readFileSync(new URL("normalize-action.js", assets), "utf8");
+const code = readFileSync(new URL("normalize-action.js", assets), "utf8").replace(/\r\n/g, "\n");
 const jiti = createJiti(import.meta.url, { alias: { "@": root,
   "server-only": path.join(root, "node_modules/next/dist/compiled/server-only/empty.js") } });
 const { createDianaExtensionHandler } = await jiti.import("../lib/diana-extension-api.ts");

@@ -9,7 +9,7 @@ const compiled = ts.transpileModule(readFileSync(new URL("../app/dashboard/aprob
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION", centralDirect = true, source, failFirst = false, syncWarning = false, deferred = false, whatsApp = null, retryError = false } = {}) {
+function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION", centralDirect = true, source, failFirst = false, syncWarning = false, deferred = false, whatsApp = null, retryError = false, compliance, itemCompliance } = {}) {
   const components = Object.fromEntries(["Badge", "Button", "Card", "DataTable", "EmptyState", "Input", "LoadingState", "PageHeader", "Select", "StatusPill", "Tabs"]
     .map(name => [name, Object.defineProperty(() => null, "name", { value: name })]));
   const ConfirmDialog = () => null;
@@ -49,7 +49,7 @@ function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION",
     source: source || (centralDirect ? "CENTRAL_DIRECT" : "ANALYST_REQUEST"), expiresOn: "2026-10-21", reason: "Motivo original", observation: "Observación original",
     promiseAmount: centralDirect || source === "SYSTEM_DIANA_REQUEST" ? null : 150000, promiseDate: centralDirect || source === "SYSTEM_DIANA_REQUEST" ? null : "2026-10-21", installmentNumber: null, installmentDueDate: null,
     createdByName: "Administrador original", decidedByName: "Administrador original", submittedAt: "2026-10-09T14:00:00Z", createdAt: "2026-10-09T14:00:00Z",
-    decidedAt: "2026-10-09T14:00:00Z", decisionReason: "Autorización original", paidTowardPromise: 0, conditionStatus: "NOT_APPLICABLE", credit };
+    decidedAt: "2026-10-09T14:00:00Z", decisionReason: "Autorización original", paidTowardPromise: 0, conditionStatus: "NOT_APPLICABLE", compliance: itemCompliance, credit };
   const history = [{ id: "prior", action: "APPROVED", actorName: "Administrador original", createdAt: "2026-10-09T14:00:00Z", toStatus: status, payload: { reason: "Autorización anterior que se conserva" } }];
   const response = payload => ({ ok: true, json: async () => payload });
   const loadedModule = { exports: {} };
@@ -58,7 +58,7 @@ function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION",
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}` },
     fetch: async (url, options = {}) => {
       if (url.startsWith("/api/aprobaciones/excepciones-mora?")) return response({ ok: true, items: [item], page: 1, pageSize: 25, total: 1, totalPages: 1 });
-      if (url.endsWith(item.id) && (!options.method || options.method === "GET")) return response({ ok: true, item, history: [...history], credit, whatsApp });
+      if (url.endsWith(item.id) && (!options.method || options.method === "GET")) return response({ ok: true, item, history: [...history], credit, whatsApp, compliance });
       if (url.endsWith(item.id + "/whatsapp") && options.method === "POST") {
         whatsAppRequests.push(JSON.parse(options.body));
         if (deferred) await new Promise(resolve => { resolveSave = resolve; });
@@ -88,6 +88,7 @@ function harness({ centralAdmin = true, status = "APPROVED", type = "EXCEPCION",
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "@/app/_components/finser-side-panel") return { default: props => props.open ? node("aside", props) : null };
+      if (name === "@/app/_components/mora-prorroga-compliance") return { MoraProrrogaComplianceAlert: () => null, MoraProrrogaComplianceSettings: () => null };
       if (name === "@/lib/colombia-date") return { colombiaDateKey: () => "2026-10-09" };
       if (name === "../mora-supports") return { default: MoraSupports };
       if (name.endsWith(".module.css")) return { default: new Proxy({}, { get: (_, key) => key }) };
@@ -133,6 +134,13 @@ const activationWhatsApp = {
   expiresAt: "2026-10-13T04:59:59.999Z", authorizedByName: "Analista autorizador",
   sentAt: null, error: "No se pudo enviar el WhatsApp. Puedes reintentar.", canRetry: true, attempts: 1,
 };
+
+for (const phase of ["TOLERANCE", "RESTRICTED"]) {
+  test(`central no puede aprobar una solicitud pendiente durante ${phase}`, async () => {
+    const ui = harness({ status: "PENDING", compliance: { phase, requestId: "prior-request" } }); await ui.open();
+    assert.equal(ui.button("Aprobar").props.disabled, true); assert.equal(ui.button("Rechazar").props.disabled, false); assert.equal(ui.requests.length, 0);
+  });
+}
 
 test("historial de WhatsApp conserva activación, días, responsable y vencimiento aprobado", async () => {
   const ui = harness({ type: "PRORROGA", whatsApp: activationWhatsApp }); await ui.open();
@@ -232,6 +240,16 @@ test("central puede retirar el vencimiento de su autorización sin añadir campo
   assert.equal(ui.requests[0].expiresOn, null); assert.match(ui.text(), /Sin vencimiento/);
 });
 
+for (const type of ["PRORROGA", "EXCEPCION"]) {
+  test(`${type} sujeta a cumplimiento no ofrece quitar el vencimiento; la histórica sí lo conserva`, async () => {
+    const current = harness({ type, itemCompliance: { phase: "NONE", requestId: "current-request" } }); await current.open(); current.click("Editar solicitud");
+    assert.equal(current.field("Sin vencimiento"), undefined); assert.equal(current.field("Vencimiento").props.required, true);
+    current.change("Vencimiento", "2026-10-22"); current.review(); await current.confirm();
+    assert.equal(current.requests[0].expiresOn, "2026-10-22");
+    const legacy = harness({ type }); await legacy.open(); legacy.click("Editar solicitud"); assert.ok(legacy.field("Sin vencimiento"));
+  });
+}
+
 test("el editor conserva y actualiza el compromiso de una solicitud del analista", async () => {
   const ui = harness({ centralDirect: false }); await ui.open(); ui.click("Editar solicitud");
   assert.equal(ui.field("Sin vencimiento"), undefined); assert.equal(ui.field("Valor del compromiso").props.value, "150000");
@@ -240,6 +258,17 @@ test("el editor conserva y actualiza el compromiso de una solicitud del analista
   ui.change("Motivo del cambio", "Cliente confirmó el nuevo compromiso"); ui.review(); await ui.confirm();
   assert.equal(ui.requests[0].promiseAmount, 180000); assert.equal(ui.requests[0].promiseDate, "2026-10-20");
   assert.equal(ui.requests[0].auditReason, "Cliente confirmó el nuevo compromiso");
+});
+
+test("el compromiso sujeto a cumplimiento conserva el importe aprobado y permite editar el vencimiento", async () => {
+  const ui = harness({ centralDirect: false, itemCompliance: { phase: "NONE", requestId: "current-request" } });
+  await ui.open(); ui.click("Editar solicitud");
+  assert.equal(ui.field("Valor del compromiso").props.readOnly, true);
+  ui.change("Valor del compromiso", "180000");
+  assert.equal(ui.field("Valor del compromiso").props.value, "150000");
+  ui.change("Vencimiento", "2026-10-22"); ui.review(); await ui.confirm();
+  assert.equal(ui.requests[0].promiseAmount, 150000);
+  assert.equal(ui.requests[0].expiresOn, "2026-10-22");
 });
 
 test("el editor conserva la petición directa de Diana sin mostrar o fabricar una promesa", async () => {

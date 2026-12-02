@@ -10,6 +10,7 @@ import { loadApprovalModule } from "./credit-approval-test-loader.mjs";
 
 const servicePath = new URL("../lib/mora-exception-requests.ts", import.meta.url);
 const products = loadApprovalModule("lib/ally-payments-core.ts");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 
 class CreditApprovalError extends Error {
   constructor(code, message, status = 400) {
@@ -59,6 +60,8 @@ function loadService({ prisma = {}, plan, assertActor = async (_db, actor) => ac
     "@/lib/ally-payments-core": products,
     "@/lib/credit-payment-plan": { buildCreditPaymentPlan: () => plan },
     "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
+    // Unit tests here isolate the legacy request rules. Database compliance is exercised by the shared schema and its dedicated integration suite.
+    "@/lib/mora-extension-compliance": { EMPTY_MORA_COMPLIANCE: emptyCompliance, readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }), assertMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
   };
   runInNewContext(outputText, {
     exports: loaded.exports,
@@ -168,16 +171,17 @@ async function insertRequest(database, { id, creditoId, status = "PENDING", key,
   await database.query(`INSERT INTO "CreditMoraExceptionRequest"
     ("id","creditoId","type","status","version","installmentNumber","installmentDueDate","expiresOn",
      "promiseAmount","promiseDate","reason","observation","createdByUserId","createdByName","decidedAt",
-     "createIdempotencyKey","createRequestHash")
+     "createIdempotencyKey","createRequestHash","createdAt")
     VALUES ($1::uuid,$2,'EXCEPCION',$3::varchar,1,1,'2026-10-02',$4::date,200,'2026-10-06','Motivo válido','Observación válida',
-      1,'Admin',CASE WHEN $3::varchar='PENDING' THEN NULL ELSE '2026-10-05 12:00:00+00'::timestamptz END,$5::uuid,$6::char(64))`,
+      1,'Admin',CASE WHEN $3::varchar='PENDING' THEN NULL ELSE '2026-10-05 12:00:00+00'::timestamptz END,$5::uuid,$6::char(64),'2026-10-03T12:00:00Z')`,
   [id, creditoId, status, expiresOn, key, "a".repeat(64)]);
 }
 
 test("instalador es idempotente y protege ledger, permisos y solicitudes contra borrado", async (t) => {
   const database = new PGlite();
   t.after(() => database.close());
-  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY)');
+  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY,"clienteDocumento" TEXT)');
+  await database.query('CREATE TABLE "CreditoAbono" (id SERIAL PRIMARY KEY,"creditoId" INTEGER,valor NUMERIC,estado TEXT,"fechaAbono" TIMESTAMP,"anuladoAt" TIMESTAMP)');
   await database.query('CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY)');
   await database.query('INSERT INTO "Credito" ("id") VALUES (1),(2)');
   await database.query('INSERT INTO "Usuario" ("id") VALUES (1)');
@@ -225,13 +229,13 @@ test("pagos hasta 23:59:59 Colombia cuentan y desde 00:00 del día siguiente no"
 
   const database = new PGlite();
   t.after(() => database.close());
-  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY)');
+  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY,"clienteDocumento" TEXT)');
   await database.query('CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY)');
   await database.query('INSERT INTO "Credito" ("id") VALUES (2),(3)');
   await database.query('INSERT INTO "Usuario" ("id") VALUES (1)');
   await database.query(`CREATE TABLE "CreditoAbono" (
     "creditoId" INTEGER NOT NULL, "valor" NUMERIC(20,2) NOT NULL,
-    "estado" TEXT NOT NULL, "fechaAbono" TIMESTAMP NOT NULL
+    "estado" TEXT NOT NULL, "fechaAbono" TIMESTAMP NOT NULL, id SERIAL PRIMARY KEY, "anuladoAt" TIMESTAMP
   )`);
   await installMoraExceptionRequestSchema({ query: (sql, params = []) => database.query(sql, params) });
   const requestId = "30000000-0000-4000-8000-000000000001";
@@ -241,7 +245,7 @@ test("pagos hasta 23:59:59 Colombia cuentan y desde 00:00 del día siguiente no"
     status: "APPROVED",
     key: "30000000-0000-4000-8000-000000000002",
   });
-  await database.query(`INSERT INTO "CreditoAbono" VALUES
+  await database.query(`INSERT INTO "CreditoAbono"("creditoId",valor,estado,"fechaAbono") VALUES
     (2,10,'APLICADO','2026-10-05 11:59:59.999'),
     (2,200,'APLICADO','2026-10-07 04:59:59.999'),
     (2,900,'APLICADO','2026-10-07 05:00:00.000')`);
@@ -303,7 +307,8 @@ function loadPermissionService({ prisma, actorChecks = [] }) {
 test("permisos usan contrato estricto, actor central revalidado y ledger idempotente", async (t) => {
   const database = new PGlite();
   t.after(() => database.close());
-  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY)');
+  await database.query('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY,"clienteDocumento" TEXT)');
+  await database.query('CREATE TABLE "CreditoAbono" (id SERIAL PRIMARY KEY,"creditoId" INTEGER,valor NUMERIC,estado TEXT,"fechaAbono" TIMESTAMP,"anuladoAt" TIMESTAMP)');
   await database.query('CREATE TABLE "Aliado" ("id" INTEGER PRIMARY KEY, "codigo" TEXT NOT NULL, "activo" BOOLEAN NOT NULL)');
   await database.query('CREATE TABLE "Sede" ("id" INTEGER PRIMARY KEY, "aliadoId" INTEGER NOT NULL, "activa" BOOLEAN NOT NULL)');
   await database.query('CREATE TABLE "Rol" ("id" INTEGER PRIMARY KEY, "nombre" TEXT NOT NULL)');

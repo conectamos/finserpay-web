@@ -19,6 +19,7 @@ const { buildClientPaymentReceiptPdf } = await jiti.import("../lib/client-paymen
 const managementTypes = await jiti.import("../lib/analyst-mora-types.ts");
 const approvalErrors = await jiti.import("../lib/credit-approval-errors.ts");
 const colombiaDate = await jiti.import("../lib/colombia-date.ts");
+const complianceModule = await jiti.import("../lib/mora-extension-compliance.ts");
 const migration = readFileSync(path.join(root, "scripts/setup-atencion.sql"), "utf8");
 const scope = { phoneNumberId: "1162059967000416", wabaId: "2148284059050848" };
 const phone = "+573001234567", instant = "2026-10-03T17:00:00.000Z";
@@ -45,6 +46,8 @@ async function fixture(t) {
     INSERT INTO "Credito"(id,folio,"clienteNombre","clienteDocumento","clienteTelefono") VALUES(77,'FC-77','Cliente sintético','100000077','3001234567');`);
   await db.exec(migration);
   await installMoraExceptionRequestSchema({ query: (sql, params = []) => db.query(sql, params) });
+  // Keep the database creation date aligned with this pre-policy fixture's injected clock.
+  await db.exec(`ALTER TABLE "CreditMoraExceptionRequest" ALTER COLUMN "createdAt" SET DEFAULT '${instant}'::timestamptz`);
   await installAnalystMoraSchema({ query: (sql, params = []) => db.query(sql, params) });
   let clock = new Date(instant); const database = wrap(db), now = () => clock;
   const meta = createAttentionMetaStore(database, { scope, sendingEnabled: true, cutoverConfirmed: true, now });
@@ -64,6 +67,8 @@ async function fixture(t) {
     "@/lib/analyst-mora-types": managementTypes,
     "@/lib/analyst-mora-extension": { readActiveMoraExtensions: async () => new Map() },
     "@/lib/colombia-date": colombiaDate,
+    "@/lib/mora-extension-compliance": complianceModule,
+    "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
   });
   return { db, database, meta, financial, wall, id, now, input, pay, sendInput, setNow: value => { clock = new Date(value); } };
 }
@@ -91,6 +96,22 @@ test("assigned nominal analyst reads verified exact-phone credits; other analyst
   assert.deepEqual((await f.financial.get(analyst, f.id)).credits, []);
 });
 
+test("Atención impide una nueva prórroga por incumplimiento tanto al analista como al central", async t => {
+  const f = await fixture(t);
+  await f.db.exec(`UPDATE "MoraExtensionCompliancePolicy" SET "effectiveFrom"='2026-10-01T00:00:00Z'`);
+  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+    VALUES($1,77,'PRORROGA','APPROVED','ANALYST_REQUEST',1,'2026-10-02','2026-10-03',100,'2026-10-03','Compromiso sujeto a política','Seguimiento registrado',5,'Analista real',5,'Analista real','2026-10-01T17:00:00Z',$2,$3,'2026-10-01T17:00:00Z')`, [randomUUID(), randomUUID(), "a".repeat(64)]);
+  f.setNow("2026-10-06T17:00:00Z");
+  for (const actor of [analyst, central]) {
+    const current = (await f.financial.get(actor, f.id)).credits[0];
+    assert.equal(current.extension.canGrant, false); assert.equal(current.extension.compliance.phase, "RESTRICTED");
+    assert.equal(current.extension.compliance.canRelease, actor.central);
+    await assert.rejects(f.financial.grant(actor, f.id, await f.input()), error => error.status === 409 && /INCUMPLIMIENTO/.test(error.message));
+  }
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditMoraExceptionRequest"')).rows[0].n, 1);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditMoraManagementEvent"')).rows[0].n, 0);
+});
+
 test("analyst grants approved due+4, preserves loan terms, real actor, immutable audit and idempotency", async t => {
   const f = await fixture(t), input = await f.input();
   const original = (await f.db.query('SELECT * FROM "Credito" WHERE id=77')).rows[0];
@@ -100,7 +121,7 @@ test("analyst grants approved due+4, preserves loan terms, real actor, immutable
   const row = (await f.db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows[0];
   assert.equal(row.createdByUserId, 5); assert.equal(row.decidedByUserId, 5); assert.equal(row.decidedByName, "Analista real"); assert.equal(row.source, "ANALYST_REQUEST");
   assert.equal(row.activationWhatsApp.status, "PENDING");
-  assert.equal(row.activationWhatsApp.templateName, "prorroga_activada_v2");
+  assert.equal(row.activationWhatsApp.templateName, "prorroga_activada_v2", "historical grants retain the pre-policy notification");
   assert.equal(row.activationWhatsApp.installmentDueDate, "2026-10-02");
   assert.equal(row.activationWhatsApp.approvedDays, 4, "WhatsApp conserva los cuatro días desde la cuota del 02 hasta el 06");
   assert.equal(new Date(row.activationWhatsApp.activatedAt).toISOString(), instant);
@@ -198,8 +219,8 @@ test("legacy replay returns its extension without manufacturing a historical por
   const f = await fixture(t), raw = await f.input(), extensionId = randomUUID();
   const input = parseAttentionExtension({ ...raw, installmentNumber: undefined, installmentDueDate: undefined });
   const fingerprint = createHash("sha256").update(JSON.stringify({ conversationId: f.id, input, actorKey: analyst.key })).digest("hex");
-  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedAt","createIdempotencyKey","createRequestHash")
-    VALUES($1,77,'PRORROGA','APPROVED','ANALYST_REQUEST',1,'2026-10-02','2026-10-06',100,'2026-10-06','Histórico','Observación histórica',5,'Analista real',$2,$3,$4)`, [extensionId, instant, input.requestId, fingerprint]);
+  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+    VALUES($1,77,'PRORROGA','APPROVED','ANALYST_REQUEST',1,'2026-10-02','2026-10-06',100,'2026-10-06','Histórico','Observación histórica',5,'Analista real',$2,$3,$4,$2)`, [extensionId, instant, input.requestId, fingerprint]);
   await f.db.query('INSERT INTO "AttentionRequest"("actorKey","requestId",fingerprint,"resultId") VALUES($1,$2,$3,$4)', [analyst.key, input.requestId, fingerprint, extensionId]);
   const replay = await f.financial.grant(analyst, f.id, input);
   assert.equal(replay.unchanged, true); assert.equal(replay.extension.id, extensionId); assert.equal(replay.management, undefined);
@@ -309,7 +330,7 @@ test("stale versions, unagreed promise dates/amounts, paid credits and incomplet
 
 test("expired approved protection is expired with audit before a new valid extension; pending blocks", async t => {
   const f = await fixture(t);
-  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"expiresOn",reason,observation,"createdByUserId","createdByName","decidedAt","createIdempotencyKey","createRequestHash") VALUES($1,77,'EXCEPCION','APPROVED','CENTRAL_DIRECT','2026-10-02','Anterior','Observación',1,'Administrador',now(),$2,$3)`, [randomUUID(), randomUUID(), "a".repeat(64)]);
+  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"expiresOn",reason,observation,"createdByUserId","createdByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt") VALUES($1,77,'EXCEPCION','APPROVED','CENTRAL_DIRECT','2026-10-02','Anterior','Observación',1,'Administrador','2026-10-01T17:00:00Z',$2,$3,'2026-10-01T17:00:00Z')`, [randomUUID(), randomUUID(), "a".repeat(64)]);
   await f.financial.grant(analyst, f.id, await f.input());
   assert.equal((await f.db.query(`SELECT count(*)::int n FROM "CreditMoraExceptionEvent" WHERE action='EXPIRED'`)).rows[0].n, 1);
 });

@@ -36,6 +36,7 @@ const access = load("lib/analyst-mora-access.ts", {
 const analyst = { id: 2, nombre: "Nombre de sesión", centralAdmin: false };
 const central = { id: 1, nombre: "Administrador", centralAdmin: true };
 const now = new Date("2026-10-08T16:00:00Z");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 const statuses = ["PENDING", "PENDING", "APPROVED", "REJECTED", "EXPIRED", "REPLACED", "APPROVED"];
 
 async function fixture(t) {
@@ -50,7 +51,7 @@ async function fixture(t) {
     CREATE TABLE "Sede" ("id" INTEGER PRIMARY KEY, "aliadoId" INTEGER, "activa" BOOLEAN);
     CREATE TABLE "Rol" ("id" INTEGER PRIMARY KEY, "nombre" TEXT);
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY, "nombre" TEXT, "rolId" INTEGER, "sedeId" INTEGER, "activo" BOOLEAN);
-    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP);
+    CREATE TABLE "CreditoAbono" ("creditoId" INTEGER, "valor" NUMERIC(20,2), "estado" TEXT, "fechaAbono" TIMESTAMP, id SERIAL PRIMARY KEY,"anuladoAt" TIMESTAMP);
     INSERT INTO "Aliado" VALUES (1,'FINSERPAY',TRUE),(2,'ALIADO',TRUE);
     INSERT INTO "Sede" VALUES (1,1,TRUE),(2,2,TRUE);
     INSERT INTO "Rol" VALUES (1,'ADMIN'),(2,'ANALISTA_APROBACION');
@@ -102,6 +103,7 @@ async function fixture(t) {
   const prisma = { ...adapter(database), $transaction: callback => database.transaction(db => callback(adapter(db))) };
   let supportsReads = 0;
   const service = load("lib/mora-exception-requests.ts", {
+    "@/lib/mora-extension-compliance": { EMPTY_MORA_COMPLIANCE: emptyCompliance, readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }), assertMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
     "@/lib/prisma": { default: prisma }, "@/lib/analyst-mora-access": access,
     "@/lib/analyst-mora-management": { listMoraPortfolio: async () => ({ items: [], hasMore: false }) },
     "@/lib/analyst-mora-extension": load("lib/analyst-mora-extension.ts", {

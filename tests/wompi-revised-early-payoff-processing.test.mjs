@@ -13,6 +13,7 @@ const principalPlans = await jiti.import("../lib/credit-principal-payment.ts");
 const earlyPayoffs = await jiti.import("../lib/credit-early-payoff.ts");
 const massFinancial = await jiti.import("../lib/mass-credit-financial-components.ts");
 const payoffIntents = await jiti.import("../lib/wompi-early-payoff-intent.ts");
+const effectivePaymentDates = await jiti.import("../lib/wompi-effective-payment-date.ts");
 const nextPaymentDate = await jiti.import("../lib/credit-next-payment-date.ts");
 const factory = await jiti.import("../lib/credit-factory.ts");
 const source = readFileSync(new URL("../lib/wompi-payment-processing.ts", import.meta.url), "utf8");
@@ -61,7 +62,7 @@ function fixture() {
   return { credit, payments, payoff, intent };
 }
 
-function harness(initial = fixture()) {
+function harness(initial = fixture(), options = {}) {
   const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map() };
   const intentRead = () => ({ ...clone(state.intent), credito: clone(state.credit) });
   const tx = {
@@ -82,6 +83,14 @@ function harness(initial = fixture()) {
         state.receiptWrites.push(clone(payment));
         state.payments.push(payment);
         return clone(payment);
+      },
+      updateMany: async ({ where, data }) => {
+        const payment = state.payments.find(item => item.id === where.id && item.creditoId === where.creditoId
+          && item.valor === where.valor && item.fechaEfectivaPagoVerificada === false
+          && (item.estado || "ACTIVO") === "ACTIVO" && !item.anuladoAt);
+        if (!payment) return { count: 0 };
+        Object.assign(payment, clone(data));
+        return { count: 1 };
       },
       update: async (args) => {
         const payment = state.payments.find((item) => item.id === args.where.id);
@@ -120,6 +129,11 @@ function harness(initial = fixture()) {
     "@/lib/credit-early-payoff": earlyPayoffs,
     "@/lib/mass-credit-financial-components": massFinancial,
     "@/lib/wompi-early-payoff-intent": payoffIntents,
+    "@/lib/wompi-effective-payment-date": effectivePaymentDates,
+    "@/lib/wompi": { fetchWompiTransaction: async () => {
+      if (!options.providerTransaction) throw new Error("Fecha de proveedor no disponible en la prueba");
+      return clone(options.providerTransaction);
+    } },
     "@/lib/credit-factory": factory,
     "@/lib/digital-collection-sede": { DIGITAL_COLLECTION_CAJA_CONCEPT: "RECAUDO_DIGITAL", ensureDigitalCollectionSede: async () => ({ id: 77, nombre: "Digital prueba" }) },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
@@ -130,16 +144,17 @@ function harness(initial = fixture()) {
   };
   const loaded = { exports: {} };
   runInNewContext(output, {
-    module: loaded, exports: loaded.exports, Date, Number,
+    module: loaded, exports: loaded.exports, Date, Number, AbortSignal,
     console: { warn() {}, error() {} },
     require(name) { assert.ok(name in dependencies, "Dependencia no simulada: " + name); return dependencies[name]; },
   }, { filename: "lib/wompi-payment-processing.ts" });
-  async function process(overrides = {}) {
+  async function process(overrides = {}, payloadOverrides = {}) {
     const transaction = { id: "WOMPI-TRANSACTION-TEST-1", reference: state.intent.reference,
       status: "APPROVED", amount_in_cents: state.intent.amountInCents, currency: "COP", payment_method_type: "NEQUI", ...overrides };
-    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated" });
+    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated", ...payloadOverrides });
   }
-  return { state, initial, process, repair: () => loaded.exports.repairProcessedWompiEarlyPayoffIntent(state.intent.id) };
+  return { state, initial, process, repair: () => loaded.exports.repairProcessedWompiEarlyPayoffIntent(state.intent.id),
+    recoverDate: transaction => loaded.exports.repairProcessedWompiEffectivePaymentDate(state.intent.id, transaction) };
 }
 
 function assertNoFinancialWrite(flow) {
@@ -183,6 +198,72 @@ test("la aprobación liquida exactamente el capital revisado sin modificar la au
   assert.equal(settled.paidCount, 37);
   assert.equal(settled.installments.filter((item) => item.eliminada).length, 11);
   assert.ok(settled.installments.filter((item) => item.eliminada).every((item) => item.valorProgramado === 0));
+});
+
+test("el abono nuevo conserva la fecha final validada aunque se concilie después", async () => {
+  const flow = harness();
+  const effective = "2026-09-26T17:00:00.000Z";
+  assert.equal((await flow.process({ finalized_at: effective }, {
+    signature: { checksum: "f".repeat(64), properties: ["transaction.id", "transaction.status", "transaction.amount_in_cents", "transaction.finalized_at"] },
+  })).applied, true);
+  assert.equal(flow.state.receiptWrites[0].fechaAbono.toISOString(), effective);
+  assert.equal(flow.state.receiptWrites[0].fechaEfectivaPagoVerificada, true);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+});
+
+test("finalized_at no firmado se confirma contra Wompi antes de registrar su fecha", async () => {
+  const initial = fixture();
+  const effective = "2026-09-26T17:00:00.000Z";
+  const flow = harness(initial, { providerTransaction: {
+    id: "WOMPI-TRANSACTION-TEST-1", reference: initial.intent.reference, status: "APPROVED",
+    amount_in_cents: initial.intent.amountInCents, currency: "COP", finalized_at: effective,
+  } });
+  assert.equal((await flow.process({ finalized_at: "2026-01-01T00:00:00Z" })).applied, true);
+  assert.equal(flow.state.receiptWrites[0].fechaAbono.toISOString(), effective);
+});
+
+test("sin fecha confiable conserva la fecha normal del abono y el procesamiento actual", async () => {
+  const flow = harness();
+  assert.equal((await flow.process({ finalized_at: "invalid" })).applied, true);
+  assert.equal(flow.state.receiptWrites[0].fechaAbono.toISOString(), "2026-09-26T18:00:00.000Z");
+  assert.equal(flow.state.receiptWrites[0].fechaEfectivaPagoVerificada, false);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+});
+
+test("al recibir evidencia posterior corrige solo fecha no verificada sin duplicar pago ni desbloqueo", async () => {
+  const flow = harness();
+  const first = await flow.process();
+  const payment = flow.state.payments.find(row => row.id === first.abonoId);
+  assert.equal(payment.fechaEfectivaPagoVerificada, false);
+  const signed = { signature: { checksum: "f".repeat(64), properties: ["transaction.id", "transaction.status", "transaction.amount_in_cents", "transaction.finalized_at"] } };
+  const effective = "2026-09-26T17:00:00.000Z";
+  const replay = await flow.process({ finalized_at: effective }, signed);
+  assert.equal(replay.alreadyProcessed, true);
+  assert.equal(flow.state.payments.find(row => row.id === first.abonoId).fechaAbono.toISOString(), effective);
+  assert.equal(flow.state.payments.find(row => row.id === first.abonoId).fechaEfectivaPagoVerificada, true);
+  await flow.process({ finalized_at: "2026-09-26T17:30:00.000Z" }, signed);
+  assert.equal(flow.state.payments.find(row => row.id === first.abonoId).fechaAbono.toISOString(), effective);
+  assert.equal(flow.state.receiptWrites.length, 1); assert.equal(flow.state.caja.length, 1); assert.equal(flow.state.unlocks.size, 1);
+});
+
+test("recuperación automática específica verifica fecha sin repetir operaciones financieras ni dispositivos", async () => {
+  const flow = harness(), result = await flow.process();
+  const before = { creditWrites: flow.state.creditWrites.length, receipts: flow.state.receiptWrites.length,
+    caja: flow.state.caja.length, unlocks: flow.state.unlocks.size };
+  const transaction = { id: flow.state.intent.transactionId, reference: flow.state.intent.reference,
+    status: "APPROVED", amount_in_cents: flow.state.intent.amountInCents, currency: "COP", finalized_at: "2026-09-26T17:00:00.000Z" };
+  assert.equal(await flow.recoverDate({ ...transaction, id: "other-payment" }), false);
+  assert.equal(await flow.recoverDate(transaction), true);
+  assert.equal(await flow.recoverDate(transaction), false);
+  const payment = flow.state.payments.find(row => row.id === result.abonoId);
+  assert.equal(payment.fechaEfectivaPagoVerificada, true);
+  assert.equal(payment.fechaAbono.toISOString(), transaction.finalized_at);
+  assert.deepEqual({ creditWrites: flow.state.creditWrites.length, receipts: flow.state.receiptWrites.length,
+    caja: flow.state.caja.length, unlocks: flow.state.unlocks.size }, before);
 });
 
 test("el mismo pago aprobado repetido no duplica abono, caja, liquidación ni snapshot", async () => {

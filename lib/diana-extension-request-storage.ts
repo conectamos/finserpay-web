@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AttentionError } from "./atencion-core";
 import { attentionCreditIsRegistered, attentionDocumentKey, attentionPhoneOrNull, attentionPhoneSql, resolveAttentionCreditIdentity } from "./atencion-classification";
 import { extensionEligibility, financialDay, financialPlan } from "./atencion-financial-core";
+import { readMoraProrrogaCompliance, moraComplianceMessage } from "./mora-extension-compliance";
 import { assertDaptaEventScope, type DaptaEventScope } from "./atencion-dapta-events";
 import { colombiaDateKey } from "./colombia-date";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
@@ -86,6 +87,8 @@ export function createDianaExtensionRequestStore(database: AttentionDatabase, se
         if (protections.length > 1) return reject("El crédito requiere revisar sus protecciones vigentes.", credit);
         const planCredit = { ...credit, abonos: payments.map(payment => ({ ...payment, valor: Number(payment.valor) })) };
         const eligibility = extensionEligibility(planCredit, protections[0] || null, clock), choice = dianaRequestChoice(proof.intent, eligibility.choices);
+        const compliance=await readMoraProrrogaCompliance(db,credit.id,clock);
+        if(compliance.phase!=='NONE')return reject(moraComplianceMessage(compliance),credit);
         if (!eligibility.canGrant || !choice || !eligibility.installmentNumber || !eligibility.dueDate) return reject(eligibility.blockedReason || "El plazo solicitado no coincide con las opciones vigentes del crédito.", credit);
         const { evaluateMoraExtensionWindow } = await import("./mora-exception-requests");
         const rule = evaluateMoraExtensionWindow(planCredit, { expiresOn: choice.expiresOn }, clock);
@@ -96,9 +99,9 @@ export function createDianaExtensionRequestStore(database: AttentionDatabase, se
         const reason = "Solicitud de prórroga del cliente por WhatsApp";
         const observation = "Se verificó la petición real del cliente en su WhatsApp registrado. No se registró una promesa de pago.";
         await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionRequest"
-          (id,"creditoId",type,status,version,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdBySystemKey","createdByName","decidedByUserId","decidedBySystemKey","decidedByName","decidedAt","decisionReason","createIdempotencyKey","createRequestHash")
-          VALUES($1::uuid,$2,'PRORROGA','APPROVED',1,'SYSTEM_DIANA_REQUEST',$3,$4::date,$5::date,NULL,NULL,$6,$7,NULL,'SYSTEM_DIANA','Diana',NULL,'SYSTEM_DIANA','Diana',$8::timestamptz,$6,$9::uuid,$10) RETURNING id`,
-        extensionId, credit.id, eligibility.installmentNumber, eligibility.dueDate, choice.expiresOn, reason, observation, clock, proof.messageId, requestHash);
+          (id,"creditoId",type,status,version,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdBySystemKey","createdByName","decidedByUserId","decidedBySystemKey","decidedByName","decidedAt","decisionReason","createIdempotencyKey","createRequestHash","compliancePromiseAmount")
+          VALUES($1::uuid,$2,'PRORROGA','APPROVED',1,'SYSTEM_DIANA_REQUEST',$3,$4::date,$5::date,NULL,NULL,$6,$7,NULL,'SYSTEM_DIANA','Diana',NULL,'SYSTEM_DIANA','Diana',$8::timestamptz,$6,$9::uuid,$10,$11) RETURNING id`,
+        extensionId, credit.id, eligibility.installmentNumber, eligibility.dueDate, choice.expiresOn, reason, observation, clock, proof.messageId, requestHash,rule.installmentBalance);
         const result = `Prórroga aprobada · ${choice.days} ${choice.days === 1 ? "día" : "días"} · cuota ${eligibility.installmentNumber} · hasta ${choice.expiresOn}`;
         await db.$queryRawUnsafe(`INSERT INTO "CreditMoraManagementEvent"
           (id,"creditoId",action,"actedAt","responsibleUserId","responsibleSystemKey","responsibleName",result,comment,"nextFollowUpAt","managementStatus","actorUserId","actorSystemKey","actorName","idempotencyKey","requestHash","resultCode","agreementDate","agreementAmount")

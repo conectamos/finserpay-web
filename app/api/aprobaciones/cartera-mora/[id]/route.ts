@@ -9,6 +9,7 @@ export async function GET(_request:Request,context:Context) {
     const actor=await getMoraActor(); const {id}=await context.params;
     const detail=await getMoraManagement(Number(id));
     const extensionActions=await getMoraExtensionActions(detail.credit.prorrogaActiva?.id || null,actor);
+    if(detail.compliance)detail.compliance.canRelease=extensionActions.centralAdmin&&detail.compliance.phase==='RESTRICTED';
     return NextResponse.json({ok:true,...detail,extensionActions,currentResponsible:{id:actor.id,nombre:actor.nombre}},{headers:approvalPrivateHeaders});
   }
   catch(error){return approvalErrorResponse(error);}
