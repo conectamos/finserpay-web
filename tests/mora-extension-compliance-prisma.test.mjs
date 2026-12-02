@@ -23,6 +23,11 @@ async function fixture(t){
     const text=typeof config==="string"?config:config.text;
     const values=typeof config==="string"?params:config.values;
     const result=await f.database.query(text,values,{rowMode:"array"});
+    // PrismaPg asks pg to return json/jsonb as raw strings, whereas PGlite
+    // normally parses them. Preserve that real pg wire contract in this bridge.
+    for(const row of result.rows)for(let index=0;index<result.fields.length;index++){
+      if([114,3802].includes(result.fields[index].dataTypeID)&&row[index]!==null&&typeof row[index]!=="string")row[index]=JSON.stringify(row[index]);
+    }
     return {...result,rowCount:result.affectedRows};
   };
   pool.query=query;
