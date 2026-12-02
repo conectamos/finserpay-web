@@ -170,7 +170,6 @@ export async function ensureAliadoConectamos(prisma: AliadoBootstrapClient) {
     },
     update: {
       codigo: ALIADO_CONECTAMOS.codigo,
-      activo: true,
     },
     create: {
       nombre: ALIADO_CONECTAMOS.nombre,
@@ -184,6 +183,8 @@ export async function ensureAliadoConectamos(prisma: AliadoBootstrapClient) {
       activo: true,
     },
   });
+
+  if (!aliado.activo) return aliado;
 
   await prisma.sede.updateMany({
     where: {

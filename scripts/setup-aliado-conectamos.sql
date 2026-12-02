@@ -90,7 +90,7 @@ VALUES
 ON CONFLICT ("nombre") DO UPDATE
 SET
   "codigo" = EXCLUDED."codigo",
-  "activo" = EXCLUDED."activo",
+  "activo" = CASE WHEN EXCLUDED."codigo" = 'FINSERPAY' THEN true ELSE "Aliado"."activo" END,
   "updatedAt" = NOW();
 
 UPDATE "Sede"

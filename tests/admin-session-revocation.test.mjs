@@ -17,6 +17,7 @@ const SOURCE = new Map();
 function harness({ central = true } = {}) {
   let now = Date.parse("2026-10-28T15:00:00.000Z");
   let activeToken;
+  let activeSellerToken;
   let failSigning = false;
   let failCompareAndSwap = false;
   let beforeLegacyUpgrade;
@@ -63,7 +64,26 @@ function harness({ central = true } = {}) {
   const user = account(82, central);
   const other = account(83, !central);
   const records = new Map([[user.id, user], [other.id, other]]);
-  const prisma = { usuario: {
+  const sites = new Map([[user.sedeId, user.sede], [other.sedeId, other.sede]]);
+  function siteMatches(site, where) {
+    return site && (!where.activa || site.activa) && (!where.OR || where.OR.some(clause =>
+      clause.aliadoId === null ? site.aliadoId === null : site.aliado?.activo === clause.aliado.activo
+    ));
+  }
+  const prisma = {
+    sede: { async findFirst({ where }) {
+      const site = sites.get(where.id);
+      return siteMatches(site, where) ? structuredClone(site) : null;
+    } },
+    vendedor: { async findFirst({ where }) {
+      const assignment = where.asignaciones.some;
+      const site = sites.get(assignment.sedeId);
+      return siteMatches(site, assignment.sede || {}) ? {
+        id: where.id, nombre: "Vendedor compartido de prueba", activo: true, tipoPerfil: "VENDEDOR",
+        asignaciones: [{ sede: structuredClone(site) }],
+      } : null;
+    } },
+    usuario: {
     async findUnique({ where }) {
       const record = where.id === undefined
         ? [...records.values()].find(value => value.usuario === where.usuario)
@@ -88,9 +108,13 @@ function harness({ central = true } = {}) {
     },
     async update() { assert.fail("Synthetic fixture uses hashed passwords; login must not rewrite them"); },
   } };
+  const cookieModule = { cookies: async () => ({ get: name => {
+    const value = name === session.SESSION_COOKIE_NAME ? activeToken
+      : name === session.SELLER_SESSION_COOKIE_NAME ? activeSellerToken : undefined;
+    return value ? { value } : undefined;
+  } }) };
   const auth = load("lib/auth.ts", {
-    "next/headers": { cookies: async () => ({ get: name => name === session.SESSION_COOKIE_NAME && activeToken
-      ? { value: activeToken } : undefined }) },
+    "next/headers": cookieModule,
     "@/lib/prisma": { default: prisma }, "@/lib/session": session, "@/lib/roles": roles,
     "@/lib/aliados": { ensureAliadoSchema: async () => {}, ensureFinserPayCentralAdmin: async () => {} },
   });
@@ -107,9 +131,15 @@ function harness({ central = true } = {}) {
       return session.createSessionToken(...args);
     } },
   });
+  const sellerAuth = load("lib/seller-auth.ts", {
+    "next/headers": cookieModule, "@/lib/prisma": { default: prisma }, "@/lib/auth": auth,
+    "@/lib/session": session, "@/lib/roles": roles,
+    "@/lib/profile-avatars": load("lib/profile-avatars.ts"),
+    "@/lib/vendor-profile-schema": { ensureVendorProfileVisualColumns: async () => {} },
+  });
   const protectedRoute = load("app/api/session/route.ts", {
     "next/server": { NextResponse }, "@/lib/auth": auth,
-    "@/lib/seller-auth": { getSellerSessionUser: async () => null },
+    "@/lib/seller-auth": sellerAuth,
   });
   const sendLogin = (record = user, clave = OLD_PASSWORD) => login.POST(new Request("https://finser.test/api/login", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -126,7 +156,7 @@ function harness({ central = true } = {}) {
       assert.equal(response.status, 200);
       return response.cookies.get(session.SESSION_COOKIE_NAME).value;
     },
-    async check(token) { activeToken = token; return protectedRoute.GET(); },
+    async check(token, sellerToken) { activeToken = token; activeSellerToken = sellerToken; return protectedRoute.GET(); },
     async change(token, body = {}) {
       activeToken = token;
       return change.PATCH(new Request("https://finser.test/api/usuarios/contrasena", {
@@ -143,6 +173,56 @@ function harness({ central = true } = {}) {
     },
   };
 }
+
+for (const role of ["ADMIN", "USUARIO"]) {
+  test(`un aliado bloqueado impide el ingreso y las sesiones existentes de ${role}`, async () => {
+    const f = harness({ central: false });
+    f.user.rol.nombre = role;
+    const allyToken = await f.login();
+    const centralToken = await f.login(f.other);
+    const sellerToken = f.session.createSellerSessionToken({
+      userId: f.user.id, vendedorId: 56, accesoSedeId: f.user.sedeId, sedeId: f.user.sedeId,
+    });
+    assert.equal((await f.check(allyToken, sellerToken)).status, 200);
+
+    f.user.sede.aliado.activo = false;
+    const blockedLogin = await f.sendLogin();
+    assert.equal(blockedLogin.status, 403);
+    assert.match((await blockedLogin.json()).error, /aliado está bloqueado/);
+    assert.equal(blockedLogin.cookies.get(f.session.SESSION_COOKIE_NAME), undefined);
+    assert.equal((await f.sendLogin(f.user, "incorrecta")).status, 401);
+    assert.equal((await f.check(allyToken, sellerToken)).status, 401);
+    assert.equal((await f.check(centralToken)).status, 200);
+    assert.equal(f.user.activo, true);
+    assert.equal(f.user.sede.activa, true);
+    assert.equal(f.writes.length, 0);
+
+    f.user.sede.aliado.activo = true;
+    assert.equal((await f.sendLogin()).status, 200);
+  });
+}
+
+test("el vendedor compartido deja de operar en un aliado bloqueado y conserva el acceso a otra sede activa", async () => {
+  const f = harness();
+  f.user.rol.nombre = "USUARIO";
+  const token = await f.login();
+  const sellerToken = sedeId => f.session.createSellerSessionToken({
+    userId: f.user.id, vendedorId: 56, accesoSedeId: f.user.sedeId, sedeId,
+  });
+  const formerlyAvailable = sellerToken(f.other.sedeId);
+  const original = await (await f.check(token, formerlyAvailable)).json();
+  assert.equal(original.sedeId, f.other.sedeId);
+  assert.equal(original.sellerProfile?.sedeId, f.other.sedeId);
+
+  f.other.sede.aliado.activo = false;
+  const current = await (await f.check(token, formerlyAvailable)).json();
+  assert.equal(current.sedeId, f.user.sedeId);
+  assert.equal(current.aliadoId, f.user.sede.aliadoId);
+  assert.equal(current.sellerProfile, null);
+  const active = await (await f.check(token, sellerToken(f.user.sedeId))).json();
+  assert.equal(active.sellerProfile?.id, 56);
+  assert.equal(active.sellerProfile?.sedeId, f.user.sedeId);
+});
 
 for (const central of [true, false]) {
   const profile = central ? "Admin Central" : "Admin Aliados";

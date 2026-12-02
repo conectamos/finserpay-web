@@ -30,10 +30,10 @@ class JsonResponse extends Response {
 
 async function fixture({ user = baseUser, temp = false } = {}) {
   await db.exec(`TRUNCATE "CreditoBorrador","SedeVendedor","Vendedor","Sede","Aliado";
-    INSERT INTO "Aliado" VALUES (2,'ALIADO_TEST',true),(3,'OTHER_ALLY',true);
-    INSERT INTO "Sede" VALUES (14,'VENTAS','VENTAS',true,2),(2,'SEDE1','SEDE1',true,2),(3,'Otra sede','SEDE2',true,3);
+    INSERT INTO "Aliado" VALUES (1,'FINSERPAY',true),(2,'ALIADO_TEST',true),(3,'OTHER_ALLY',true);
+    INSERT INTO "Sede" VALUES (10,'VENTAS','VENTAS',true,1),(14,'VENTAS','VENTAS',true,2),(2,'SEDE1','SEDE1',true,2),(3,'Otra sede','SEDE2',true,3);
     INSERT INTO "Vendedor" VALUES (17,'Asesor sintético',true,'VENDEDOR',NULL),(18,'Otro asesor',true,'VENDEDOR',NULL);
-    INSERT INTO "SedeVendedor" VALUES (14,17,true),(14,18,true);
+    INSERT INTO "SedeVendedor" VALUES (10,17,true),(14,17,true),(14,18,true);
     INSERT INTO "CreditoBorrador" VALUES (4276,14,17,2,'ABIERTO',NULL,now(),now()+interval '15 days','{"preserved":"original fields and evidence","wizardStep":2}');`);
   const queries = [], mutations = [], cookies = [];
   const prisma = {
@@ -42,7 +42,10 @@ async function fixture({ user = baseUser, temp = false } = {}) {
       assert.equal(where.activo, true); assert.equal(where.vendedor.activo, true);
       const result = await db.query(`SELECT v.id,v.nombre,v.activo,v."tipoPerfil",s.id AS "siteId",s.nombre AS "siteName",s.codigo AS "siteCode"
         FROM "SedeVendedor" sv JOIN "Vendedor" v ON v.id=sv."vendedorId" JOIN "Sede" s ON s.id=sv."sedeId"
-        WHERE sv."sedeId"=$1 AND sv."vendedorId"=$2 AND sv.activo AND v.activo`,[where.sedeId,where.vendedorId]);
+        LEFT JOIN "Aliado" a ON a.id=s."aliadoId"
+        WHERE sv."sedeId"=$1 AND sv."vendedorId"=$2 AND sv.activo AND v.activo
+          AND (NOT $3::boolean OR s.activa) AND (NOT $4::boolean OR s."aliadoId" IS NULL OR a.activo)`,
+      [where.sedeId,where.vendedorId,where.sede?.activa === true,where.sede?.OR?.some(operand => operand.aliado?.activo === true) ?? false]);
       const row = result.rows[0];
       return row ? { vendedor: { id: row.id, nombre: row.nombre, activo: row.activo, tipoPerfil: row.tipoPerfil,
         pinHash: hash, pinTemporalHash: temp ? temporaryHash : null, debeCambiarPin: false, avatarKey: null,
@@ -52,10 +55,15 @@ async function fixture({ user = baseUser, temp = false } = {}) {
       findFirst: async ({ where }) => {
         assert.equal(where.activa, true);
         return (await db.query(`SELECT s.id,s.nombre,s.codigo FROM "Sede" s JOIN "Aliado" a ON a.id=s."aliadoId"
-          WHERE s.id=$1 AND s.activa AND ($2::int IS NULL OR s."aliadoId"=$2) AND ($3::text IS NULL OR a.codigo<>$3)`,
-        [where.id,where.aliadoId ?? null,where.aliado?.codigo?.not ?? null])).rows[0] || null;
+          WHERE s.id=$1 AND s.activa AND ($2::int IS NULL OR s."aliadoId"=$2) AND ($3::text IS NULL OR a.codigo<>$3)
+            AND (NOT $4::boolean OR a.activo)`,
+        [where.id,where.aliadoId ?? null,where.aliado?.codigo?.not ?? null,where.aliado?.activo === true])).rows[0] || null;
       },
-      findMany: async () => [{ id: 2, nombre: "SEDE1", codigo: "SEDE1" }],
+      findMany: async ({ where }) => (await db.query(`
+        SELECT s.id,s.nombre,s.codigo FROM "Sede" s JOIN "Aliado" a ON a.id=s."aliadoId"
+        WHERE s.activa AND s.id<>$1 AND ($2::int IS NULL OR s."aliadoId"=$2)
+          AND ($3::text IS NULL OR a.codigo<>$3) AND (NOT $4::boolean OR a.activo)
+        ORDER BY s.id`, [where.NOT.id,where.aliadoId ?? null,where.aliado?.codigo?.not ?? null,where.aliado?.activo === true])).rows,
     },
     vendedor: { update: async ({ where, data }) => {
       assert.deepEqual(Object.keys(data), ["ultimoIngresoAt"]);
@@ -134,7 +142,7 @@ test("POST conserva los rechazos por titularidad, vigencia, sede, aliado, perfil
   for (const [sql, status] of [
     [`UPDATE "CreditoBorrador" SET "vendedorId"=18`,403], [`UPDATE "CreditoBorrador" SET "sedeId"=3`,403],
     [`UPDATE "CreditoBorrador" SET estado='CERRADO'`,403], [`UPDATE "CreditoBorrador" SET "expiresAt"=now()-interval '1 second'`,403],
-    [`UPDATE "CreditoBorrador" SET "creditoId"=100`,403], [`UPDATE "Aliado" SET activo=false WHERE id=2`,403],
+    [`UPDATE "CreditoBorrador" SET "creditoId"=100`,403], [`UPDATE "Aliado" SET activo=false WHERE id=2`,404],
     [`UPDATE "Sede" SET activa=false WHERE id=2`,400], [`UPDATE "Vendedor" SET activo=false WHERE id=17`,404],
     [`UPDATE "SedeVendedor" SET activo=false`,404], [`UPDATE "Vendedor" SET "tipoPerfil"='ADMIN' WHERE id=17`,403],
   ]) {
@@ -161,6 +169,25 @@ test("el acceso normal y el PIN temporal siguen usando el mecanismo existente", 
   assert.equal(normal.cookies.length,1);
   const temporary = await fixture({temp:true});
   assert.equal((await temporary.route.POST(postRequest(body({pin:"8375"})))).status,200);
+});
+
+test("el acceso VENTAS sólo ofrece y abre sedes de aliados activos aunque el asesor esté compartido", async () => {
+  const f = await fixture({
+    user: { ...baseUser, sedeId: 10, sedeAccesoId: 10, aliadoAccesoId: 1, aliadoAccesoCodigo: "FINSERPAY" },
+  });
+  await db.exec('UPDATE "Aliado" SET activo=false WHERE id=2');
+  const login = (sedeId = undefined) => f.route.POST(postRequest({ vendedorId: 17, pin: "4826", sedeId }));
+  const selection = await login();
+  assert.equal(selection.status, 200);
+  assert.deepEqual((await selection.json()).availableSedes.map(sede => sede.id), [3]);
+  assert.equal((await login(2)).status, 400);
+  assert.equal(f.cookies.length, 0);
+  assert.equal(f.mutations.length, 0);
+
+  assert.equal((await login(3)).status, 200);
+  assert.equal(f.cookies.length, 1);
+  assert.equal(f.cookies[0].sedeId, 3);
+  assert.equal(f.mutations.length, 1);
 });
 
 test("guardado y confirmación de IMEI distinguen sesión comercial ausente antes de leer o mutar el caso", async () => {

@@ -80,7 +80,7 @@ export async function getSessionUser(options: { allowApprovalAnalyst?: boolean; 
     },
   });
 
-  if (!user || !user.activo) return null;
+  if (!user || !user.activo || user.sede?.aliado?.activo === false) return null;
 
   // Existing administrative cookies remain valid until the first password
   // change. Versioned cookies are bound only to the password hash, never to
@@ -138,6 +138,7 @@ export async function getSessionUser(options: { allowApprovalAnalyst?: boolean; 
         where: {
           id: sellerSession.sedeId,
           activa: true,
+          OR: [{ aliadoId: null }, { aliado: { activo: true } }],
         },
         select: {
           id: true,

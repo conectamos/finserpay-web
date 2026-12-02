@@ -16,7 +16,7 @@ VALUES
 ON CONFLICT ("nombre") DO UPDATE
 SET
   "codigo" = EXCLUDED."codigo",
-  "activo" = EXCLUDED."activo",
+  "activo" = CASE WHEN EXCLUDED."codigo" = 'FINSERPAY' THEN true ELSE "Aliado"."activo" END,
   "updatedAt" = NOW();
 
 ALTER TABLE "Sede" DROP CONSTRAINT IF EXISTS "Sede_nombre_key";

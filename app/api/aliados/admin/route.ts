@@ -3,6 +3,7 @@ import prisma from "@/lib/prisma";
 import { getSessionUser } from "@/lib/auth";
 import { AllyContactValidationError, normalizeAllyEmail, normalizeAllyWhatsApp } from "@/lib/ally-contact";
 import {
+  ALIADO_FINSER_PAY,
   ensureAliadoConectamos,
   ensureAliadoFinserPay,
   ensureAliadoSchema,
@@ -323,7 +324,16 @@ export async function PATCH(req: Request) {
     if ("telefonoWhatsapp" in body) data.telefonoWhatsapp = normalizeAllyWhatsApp(body.telefonoWhatsapp);
 
     if ("activo" in body) {
-      data.activo = Boolean(body.activo);
+      if (aliadoScopeId) {
+        return NextResponse.json(
+          { error: "Solo FINSER PAY central puede cambiar el acceso de un aliado" },
+          { status: 403 }
+        );
+      }
+      if (typeof body.activo !== "boolean") {
+        return NextResponse.json({ error: "El estado del aliado debe ser verdadero o falso" }, { status: 400 });
+      }
+      data.activo = body.activo;
     }
 
     const actualizaRedescuento =
@@ -371,17 +381,43 @@ export async function PATCH(req: Request) {
 
     if (Object.keys(data).length > 0) {
       await ensureAliadoSchema(prisma);
-      await prisma.aliado.update({
-        where: {
-          id: aliadoId,
-        },
-        data,
-      });
+      if (data.activo !== undefined) {
+        const aliado = await prisma.aliado.findUnique({
+          where: { id: aliadoId },
+          select: { nombre: true, codigo: true },
+        });
+        if (!aliado) {
+          return NextResponse.json({ error: "Aliado no encontrado" }, { status: 404 });
+        }
+        if (aliado.nombre === ALIADO_FINSER_PAY.nombre || isFinserPayCentralAlly(aliado.codigo)) {
+          return NextResponse.json(
+            { error: "No se puede cambiar el estado de acceso de la plataforma central" },
+            { status: 403 }
+          );
+        }
+
+        const result = await prisma.aliado.updateMany({
+          where: { id: aliadoId, nombre: aliado.nombre, codigo: aliado.codigo },
+          data,
+        });
+        if (!result.count) {
+          return NextResponse.json(
+            { error: "El aliado cambió durante la operación. Actualiza e inténtalo de nuevo." },
+            { status: 409 }
+          );
+        }
+      } else {
+        await prisma.aliado.update({ where: { id: aliadoId }, data });
+      }
     }
 
     return NextResponse.json({
       ok: true,
-      mensaje: "Aliado actualizado correctamente",
+      mensaje: data.activo === undefined
+        ? "Aliado actualizado correctamente"
+        : data.activo
+          ? "Acceso del aliado reactivado"
+          : "Acceso del aliado bloqueado",
       ...(await loadAliadosPayload(aliadoScopeId)),
     });
   } catch (error) {

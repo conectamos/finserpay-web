@@ -70,6 +70,13 @@ export async function POST(req: Request) {
       );
     }
 
+    if (user.sede?.aliado?.activo === false) {
+      return NextResponse.json(
+        { error: "El acceso de este aliado está bloqueado. Contacta a FINSER PAY." },
+        { status: 403 }
+      );
+    }
+
     const approvalAnalyst = isApprovalAnalystRole(user.rol.nombre);
     if (approvalAnalyst && !canReviewCreditApprovals({
       rolNombre: user.rol.nombre,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { loadReissueModule } from "./credit-approval-reissue-fixture.mjs";
@@ -31,6 +32,7 @@ function fixture(user = { id: 1, rolNombre: "ADMIN", aliadoAccesoCodigo: "FINSER
   const records = [
     { id: 10, nombre: "Aliado Prueba", codigo: "PRUEBA", activo: true, email: "old@example.com", telefonoWhatsapp: "573001234567", sedes: [], createdAt: new Date(), updatedAt: new Date() },
     { id: 20, nombre: "Otro Aliado", codigo: "OTRO", activo: true, email: null, telefonoWhatsapp: null, sedes: [], createdAt: new Date(), updatedAt: new Date() },
+    { id: 99, nombre: "FINSER PAY", codigo: "FINSERPAY", activo: true, email: null, telefonoWhatsapp: null, sedes: [], createdAt: new Date(), updatedAt: new Date() },
   ];
   const writes = [];
   const prisma = {
@@ -38,6 +40,14 @@ function fixture(user = { id: 1, rolNombre: "ADMIN", aliadoAccesoCodigo: "FINSER
       findMany: async ({ where }) => records.filter((record) => !where.aliadoId && (!where.id || record.id === where.id)),
       create: async ({ data }) => { writes.push(data); records.push({ ...records[1], ...data, id: 30 }); },
       update: async ({ where, data }) => { writes.push(data); Object.assign(records.find((record) => record.id === where.id), data); },
+      findUnique: async ({ where }) => records.find((record) => record.id === where.id),
+      updateMany: async ({ where, data }) => {
+        const target = records.find((record) => Object.entries(where).every(([field, value]) => record[field] === value));
+        if (!target) return { count: 0 };
+        writes.push(data);
+        Object.assign(target, data);
+        return { count: 1 };
+      },
     },
   };
   const allies = loadReissueModule("lib/aliados.ts");
@@ -121,5 +131,86 @@ test("migración aditiva e idempotente conserva aliados y contactos ya registrad
     await db.query(`UPDATE "Aliado" SET email=$1, "telefonoWhatsapp"=$2 WHERE id=1`, ["existing@example.com", "573001234567"]);
     await ensureAllyContactSchema(db);
     assert.deepEqual((await db.query(`SELECT id,nombre,email,"telefonoWhatsapp" FROM "Aliado"`)).rows, [{ id: 1, nombre: "Existente", email: "existing@example.com", telefonoWhatsapp: "573001234567" }]);
+  } finally { await db.close(); }
+});
+
+test("solo central bloquea y reactiva acceso de un aliado comercial", async () => {
+  const ally = fixture({ id: 4, rolNombre: "ADMIN", aliadoAccesoCodigo: "PRUEBA", aliadoAccesoId: 10 });
+  for (const activo of [false, true]) {
+    const response = await ally.route.PATCH(ally.request("PATCH", { aliadoId: 10, activo }));
+    assert.equal(response.status, 403);
+  }
+  assert.equal(ally.writes.length, 0);
+  assert.equal(ally.records[0].activo, true);
+
+  const central = fixture();
+  for (const activo of [false, false, true]) {
+    const response = await central.route.PATCH(central.request("PATCH", { aliadoId: 10, activo }));
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.aliados.find(record => record.id === 10).activo, activo);
+    assert.match(body.mensaje, activo ? /reactivado/ : /bloqueado/);
+  }
+  assert.deepEqual(central.writes.map(data => Object.entries(data)), [
+    [["activo", false]], [["activo", false]], [["activo", true]],
+  ]);
+  assert.equal(central.records[0].email, "old@example.com");
+  assert.equal(central.records[1].activo, true);
+});
+
+test("cambio de acceso rechaza estado ambiguo, plataforma central y aliado inexistente", async () => {
+  const f = fixture();
+  for (const [payload, status] of [
+    [{ aliadoId: 10, activo: "false" }, 400],
+    [{ aliadoId: 10, activo: null }, 400],
+    [{ aliadoId: 10, activo: 0 }, 400],
+    [{ aliadoId: 99, activo: false }, 403],
+    [{ aliadoId: 99, activo: true }, 403],
+    [{ aliadoId: 100, activo: false }, 404],
+  ]) {
+    assert.equal((await f.route.PATCH(f.request("PATCH", payload))).status, status);
+  }
+  assert.equal(f.writes.length, 0);
+});
+
+test("el bootstrap conserva inactivo un aliado comercial existente", async () => {
+  const { ensureAliadoConectamos } = loadReissueModule("lib/aliados.ts");
+  const persisted = { id: 10, nombre: "CONECTAMOS", codigo: "CONECTAMOS", activo: false };
+  const prisma = {
+    aliado: {
+      upsert: async ({ update, create }) => {
+        assert.equal(create.activo, true);
+        Object.assign(persisted, update);
+        return persisted;
+      },
+    },
+    sede: { updateMany: async () => { throw new Error("No se asignan sedes a un aliado bloqueado"); } },
+  };
+  assert.equal((await ensureAliadoConectamos(prisma)).activo, false);
+  assert.equal((await ensureAliadoConectamos(prisma)).activo, false);
+});
+
+test("los scripts de inicialización conservan el bloqueo de CONECTAMOS", async () => {
+  const db = new PGlite();
+  try {
+    await db.exec(`
+      CREATE TABLE "Aliado" (
+        "nombre" text PRIMARY KEY, "codigo" text, "activo" boolean,
+        "createdAt" timestamptz, "updatedAt" timestamptz
+      );
+      INSERT INTO "Aliado" ("nombre", "codigo", "activo") VALUES
+        ('FINSER PAY', 'FINSERPAY', false), ('CONECTAMOS', 'CONECTAMOS', false);
+    `);
+    for (const file of ["setup-aliado-conectamos.sql", "seed-initial-data.sql"]) {
+      const sql = readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8");
+      const upsert = sql.match(/INSERT INTO "Aliado"[^;]+;/)?.[0];
+      assert.ok(upsert);
+      await db.exec(upsert);
+      const { rows } = await db.query('SELECT "codigo", "activo" FROM "Aliado" ORDER BY "codigo"');
+      assert.deepEqual(rows, [
+        { codigo: "CONECTAMOS", activo: false },
+        { codigo: "FINSERPAY", activo: true },
+      ]);
+    }
   } finally { await db.close(); }
 });

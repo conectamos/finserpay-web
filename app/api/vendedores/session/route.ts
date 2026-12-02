@@ -80,6 +80,17 @@ function serializeSede(item: { id: number; nombre: string; codigo: string | null
   };
 }
 
+function operationalSedeScope(aliadoScopeId: number | null) {
+  return aliadoScopeId
+    ? { aliadoId: aliadoScopeId, aliado: { activo: true } }
+    : { aliado: { activo: true, codigo: { not: ALIADO_FINSER_PAY.codigo } } };
+}
+
+const activeAccessSede = {
+  activa: true,
+  OR: [{ aliadoId: null }, { aliado: { activo: true } }],
+};
+
 async function getOperationalSedes(
   accessSedeId: number,
   aliadoScopeId: number | null
@@ -90,15 +101,7 @@ async function getOperationalSedes(
       NOT: {
         id: accessSedeId,
       },
-      ...(aliadoScopeId
-        ? { aliadoId: aliadoScopeId }
-        : {
-            aliado: {
-              codigo: {
-                not: ALIADO_FINSER_PAY.codigo,
-              },
-            },
-          }),
+      ...operationalSedeScope(aliadoScopeId),
     },
     select: {
       id: true,
@@ -125,6 +128,7 @@ async function getAssignedSellersForSede(sedeId: number) {
     where: {
       sedeId,
       activo: true,
+      sede: activeAccessSede,
       vendedor: {
         activo: true,
       },
@@ -294,6 +298,7 @@ export async function POST(req: Request) {
         sedeId: accessSedeId,
         vendedorId,
         activo: true,
+        sede: activeAccessSede,
         vendedor: {
           activo: true,
         },
@@ -350,13 +355,6 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!recovering) {
-      await prisma.vendedor.update({
-        where: { id: assignment.vendedor.id },
-        data: { ultimoIngresoAt: new Date() },
-      });
-    }
-
     const isVentasAccess = isVentasAccessSede(assignment.sede);
     const operationalSedeId = isVentasAccess
       ? requestedSedeId
@@ -385,15 +383,7 @@ export async function POST(req: Request) {
       where: {
         id: operationalSedeId,
         activa: true,
-        ...(aliadoScopeId
-          ? { aliadoId: aliadoScopeId }
-          : {
-              aliado: {
-                codigo: {
-                  not: ALIADO_FINSER_PAY.codigo,
-                },
-              },
-            }),
+        ...operationalSedeScope(aliadoScopeId),
       },
       select: {
         id: true,
@@ -443,11 +433,12 @@ export async function POST(req: Request) {
           { status: 403, headers: recoveryHeaders },
         );
       }
-      await prisma.vendedor.update({
-        where: { id: assignment.vendedor.id },
-        data: { ultimoIngresoAt: new Date() },
-      });
     }
+
+    await prisma.vendedor.update({
+      where: { id: assignment.vendedor.id },
+      data: { ultimoIngresoAt: new Date() },
+    });
 
     // A successful profile opening (including recovery) requires a fresh device
     // opt-in; the incoming browser might still belong to a different advisor.

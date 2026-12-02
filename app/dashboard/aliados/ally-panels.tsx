@@ -1,6 +1,7 @@
 "use client";
 
-import { MapPin, Plus, Save } from "lucide-react";
+import { LockKeyhole, LockKeyholeOpen, MapPin, Plus, Save } from "lucide-react";
+import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import type { FormEvent } from "react";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
 import { Button, Input, StatusPill } from "@/app/_components/finser-ui";
@@ -40,6 +41,10 @@ type NewAllyPanelProps = PanelProps & {
 type AllyDetailPanelProps = PanelProps & {
   ally: AliadoItem | null;
   canEditRediscounts: boolean;
+  accessChange: { activo: boolean } | null;
+  onRequestAccessChange?: () => void;
+  onCancelAccessChange: () => void;
+  onConfirmAccessChange: () => void;
   contact: ContactoAliado;
   rediscounts: Rediscounts;
   siteForm: NuevaSedeState;
@@ -184,6 +189,7 @@ export function NewAllyPanel({ open, busy, onClose, values, onChange, onSave, fe
 export function AllyDetailPanel({
   ally, canEditRediscounts, busy, onClose, contact, rediscounts, siteForm, siteUserPlaceholder,
   onContactChange, onRediscountChange, onSiteChange, onSaveContact, onSaveRediscounts, onCreateSite, feedback,
+  accessChange, onRequestAccessChange, onCancelAccessChange, onConfirmAccessChange,
 }: AllyDetailPanelProps) {
   if (!ally) return null;
 
@@ -201,6 +207,18 @@ export function AllyDetailPanel({
         <div><dt>Recaudos</dt><dd>{formatNumber(ally.totalRecaudos)}</dd></div>
       </dl>
       <PanelFeedback feedback={feedback} />
+      {onRequestAccessChange ? (
+        <section className={styles.section}>
+          <h3>Acceso a FINSER PAY</h3>
+          <p>{ally.activo
+            ? "Las cuentas habilitadas del aliado pueden entrar y operar sus sedes."
+            : "El acceso de los administradores, vendedores y sedes de este aliado está bloqueado."}</p>
+          <Button variant={ally.activo ? "danger" : "secondary"} disabled={busy} aria-haspopup="dialog" onClick={onRequestAccessChange}>
+            {ally.activo ? <LockKeyhole size={16} aria-hidden="true" /> : <LockKeyholeOpen size={16} aria-hidden="true" />}
+            {ally.activo ? "Desactivar aliado" : "Reactivar aliado"}
+          </Button>
+        </section>
+      ) : null}
       <section className={styles.section}>
         <h3>Redescuento por plataforma</h3>
         {canEditRediscounts ? (
@@ -285,6 +303,18 @@ export function AllyDetailPanel({
           </fieldset>
         </form>
       </section>
+      {onRequestAccessChange && accessChange ? <ConfirmDialog
+        open
+        title={accessChange.activo ? "Reactivar aliado" : "Desactivar aliado"}
+        description={accessChange.activo
+          ? `Las cuentas y sedes habilitadas de ${ally.nombre} podrán volver a operar en FINSER PAY.`
+          : `Se bloquearán el ingreso y las sesiones de administradores, vendedores y sedes de ${ally.nombre}. Sus créditos, recaudos e historial seguirán disponibles para la administración central.`}
+        confirmLabel={accessChange.activo ? "Confirmar reactivación" : "Confirmar desactivación"}
+        danger={!accessChange.activo}
+        busy={busy}
+        onCancel={onCancelAccessChange}
+        onConfirm={onConfirmAccessChange}
+      /> : null}
     </FinserSidePanel>
   );
 }
