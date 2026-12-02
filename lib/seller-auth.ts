@@ -63,16 +63,18 @@ export async function getSellerSessionUser(
   await ensureVendorProfileVisualColumns();
 
   const accesoSedeId = sellerSession.accesoSedeId ?? sellerSession.sedeId;
+  const activeAccess = {
+    sedeId: accesoSedeId,
+    activo: true,
+    sede: { activa: true, OR: [{ aliadoId: null }, { aliado: { activo: true } }] },
+  };
 
   const seller = await prisma.vendedor.findFirst({
     where: {
       id: sellerSession.vendedorId,
       activo: true,
       asignaciones: {
-        some: {
-          sedeId: accesoSedeId,
-          activo: true,
-        },
+        some: activeAccess,
       },
     },
     select: {
@@ -86,10 +88,7 @@ export async function getSellerSessionUser(
       telefono: true,
       email: true,
       asignaciones: {
-        where: {
-          sedeId: accesoSedeId,
-          activo: true,
-        },
+        where: activeAccess,
         select: {
           sede: {
             select: {
@@ -111,6 +110,7 @@ export async function getSellerSessionUser(
     where: {
       id: sellerSession.sedeId,
       activa: true,
+      OR: [{ aliadoId: null }, { aliado: { activo: true } }],
     },
     select: {
       id: true,

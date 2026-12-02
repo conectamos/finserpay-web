@@ -240,8 +240,23 @@
   text-align: right;
 }
 
+.rowActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
 .actionCell button {
   padding-inline: 13px;
+}
+
+.rowActions button.accessDanger {
+  color: var(--fp-danger);
+}
+
+.rowActions button.accessDanger:hover {
+  background: var(--fp-danger-soft);
 }
 
 .mobileLabel {
@@ -425,6 +440,10 @@
     font-weight: 500;
   }
 
+  .table tbody .actionCell {
+    grid-column: 1 / -1;
+  }
+
   .actionCell button {
     max-width: 100%;
     padding-inline: 8px;
@@ -490,7 +509,7 @@
     grid-column: 1 / -1;
   }
 
-  .actionCell button {
-    width: 100%;
+  .rowActions button {
+    flex: 1;
   }
 }

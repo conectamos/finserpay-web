@@ -112,7 +112,11 @@ function InternalOperations({ system }: { system: AliadoItem | null }) {
   );
 }
 
-function AllyTable({ allies, onOpen }: { allies: AliadoItem[]; onOpen: (id: number) => void }) {
+function AllyTable({ allies, onOpen, onManageAccess }: {
+  allies: AliadoItem[];
+  onOpen: (id: number) => void;
+  onManageAccess?: (ally: AliadoItem) => void;
+}) {
   return (
     <DataTable className={styles.tableWrap}>
       <table className={styles.table} aria-labelledby="registered-allies-title" role="table">
@@ -141,7 +145,18 @@ function AllyTable({ allies, onOpen }: { allies: AliadoItem[]; onOpen: (id: numb
             <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Android</span>{formatPercent(redescuentoPorPlataforma(ally, "android"))} %</td>
             <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">iPhone</span>{formatPercent(redescuentoPorPlataforma(ally, "iphone"))} %</td>
             <td role="cell" className={styles.actionCell}>
-              <Button variant="secondary" aria-haspopup="dialog" aria-label={`Ver detalle de ${ally.nombre}`} onClick={() => onOpen(ally.id)}>Ver detalle</Button>
+              <div className={styles.rowActions}>
+                <Button variant="secondary" aria-haspopup="dialog" aria-label={`Ver detalle de ${ally.nombre}`} onClick={() => onOpen(ally.id)}>Ver detalle</Button>
+                {onManageAccess && <Button
+                  variant="ghost"
+                  className={ally.activo ? styles.accessDanger : undefined}
+                  aria-haspopup="dialog"
+                  aria-label={(ally.activo ? "Desactivar " : "Reactivar ") + ally.nombre}
+                  onClick={() => onManageAccess(ally)}
+                >
+                  {ally.activo ? "Desactivar" : "Reactivar"}
+                </Button>}
+              </div>
             </td>
           </tr>)}
         </tbody>
@@ -163,6 +178,7 @@ export default function AliadosClient() {
   const [creating, setCreating] = useState(false);
   const [newAlly, setNewAlly] = useState(EMPTY_NEW_ALLY);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [accessChange, setAccessChange] = useState<{ aliadoId: number; activo: boolean } | null>(null);
   const [drafts, setDrafts] = useState<Record<number, Partial<DetailDraft>>>({});
   const [busy, setBusy] = useState(false);
   const writeInFlight = useRef(false);
@@ -209,7 +225,26 @@ export default function AliadosClient() {
 
   function openDetails(id: number) {
     setFeedback(null);
+    setAccessChange(null);
     setSelectedId(id);
+  }
+
+  function requestAccessChange(ally: AliadoItem) {
+    if (!central || loading || writeInFlight.current) return;
+    openDetails(ally.id);
+    setAccessChange({ aliadoId: ally.id, activo: !ally.activo });
+  }
+
+  async function updateAccess(ally: AliadoItem) {
+    if (!central || loading || writeInFlight.current || accessChange?.aliadoId !== ally.id) return;
+    const { activo } = accessChange;
+    await save({
+      method: "PATCH",
+      fail: activo ? "No se pudo reactivar el aliado." : "No se pudo desactivar el aliado.",
+      success: activo ? "Acceso del aliado reactivado." : "Acceso del aliado desactivado.",
+      body: () => ({ aliadoId: ally.id, activo }),
+    });
+    setAccessChange(null);
   }
 
   function editDraft<Key extends keyof DetailDraft>(id: number, key: Key, value: DetailDraft[Key] | undefined) {
@@ -220,7 +255,7 @@ export default function AliadosClient() {
     url = ALLIES_API, method, body, fail, success, onSaved, closeAfter,
   }: {
     url?: string; method: "POST" | "PATCH"; body: () => object; fail: string;
-    success: string; onSaved: () => void; closeAfter?: boolean;
+    success: string; onSaved?: () => void; closeAfter?: boolean;
   }) {
     if (writeInFlight.current || loading) return;
     writeInFlight.current = true;
@@ -235,7 +270,7 @@ export default function AliadosClient() {
         setData(result);
         setReadError("");
       }
-      onSaved();
+      onSaved?.();
       const upToDate = hasDirectory(result) || await reloadDirectory();
       const text = upToDate ? success : `${success} El listado está pendiente de actualización.`;
       if (closeAfter) {
@@ -356,7 +391,7 @@ export default function AliadosClient() {
                 </Select>
               </div>
             </div>
-            {visible.length ? <AllyTable allies={visible} onOpen={openDetails} /> : <EmptyState
+            {visible.length ? <AllyTable allies={visible} onOpen={openDetails} onManageAccess={central ? requestAccessChange : undefined} /> : <EmptyState
               className={styles.empty}
               title={allies.length ? "No hay aliados con estos filtros" : "Aún no hay aliados comerciales"}
               action={allies.length ? <Button variant="secondary" onClick={() => { setQuery(""); setStatus("todos"); setPage(1); }}>Limpiar filtros</Button> : undefined}
@@ -386,7 +421,11 @@ export default function AliadosClient() {
       <NewAllyPanel open={creating} busy={busy} values={newAlly} feedback={creating ? feedback : null}
         onClose={() => setCreating(false)} onChange={(field, value) => setNewAlly(previous => ({ ...previous, [field]: value }))} onSave={createAlly} />
       {selected && <AllyDetailPanel ally={selected} canEditRediscounts={central} busy={busy} feedback={feedback}
-        onClose={() => setSelectedId(null)}
+        accessChange={central && accessChange?.aliadoId === selected.id ? accessChange : null}
+        onRequestAccessChange={central ? () => requestAccessChange(selected) : undefined}
+        onCancelAccessChange={() => { if (!writeInFlight.current) setAccessChange(null); }}
+        onConfirmAccessChange={() => void updateAccess(selected)}
+        onClose={() => { setAccessChange(null); setSelectedId(null); }}
         contact={contact} rediscounts={rediscounts} siteForm={siteForm} siteUserPlaceholder={suggestedSiteUser(selected, "principal")}
         onContactChange={(field, value) => editDraft(selected.id, "contact", { ...contact, [field]: value })}
         onRediscountChange={(field, value) => editDraft(selected.id, "rediscounts", { ...rediscounts, [field]: value.replace(/[^0-9,.]/g, "").replace(",", ".") })}
