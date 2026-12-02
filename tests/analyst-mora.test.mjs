@@ -14,11 +14,14 @@ const dates = loadApprovalModule("lib/colombia-date.ts");
 const numbers = loadApprovalModule("lib/credit-display-number.ts");
 const actor = { id: 7, nombre: "Analista", centralAdmin: false };
 const now = new Date("2026-10-06T20:00:00Z");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 const valid = () => ({ action: "LLAMADA", actedAt: "2026-10-06T14:30:00-05:00", responsibleUserId: 7,
   result: "SIN_RESPUESTA", comment: "Se confirma fecha de abono", nextFollowUpAt: "2026-10-07T14:30:00-05:00",
   managementStatus: "SIN_RESPUESTA", idempotencyKey: randomUUID() });
 function management(prisma = {}, credit = {}) {
   return loadApprovalModule("lib/analyst-mora-management.ts", {
+    "@/lib/mora-extension-compliance": { readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
+    "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
     "@/lib/prisma": { default: prisma }, "@/lib/credit-approval-errors": approvalErrors,
     "@/lib/analyst-mora-access": { assertMoraActor: async (_db, input) => ({ ...input, nombre: `Usuario ${input.id}` }) },
     "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: value => value, ...credit },
@@ -252,7 +255,10 @@ test("Prisma real consulta cartera y detalle con la relación SADMIN del esquema
     "@/lib/ally-payments-core": products,
   });
   const realSummary = value => creditService.moraCreditSummary(value, now);
-  const service = management(client, { ...creditService, moraCreditSummary: realSummary });
+  // Keep generated Prisma selects on the embedded adapter. The isolated
+  // compliance reader is a dependency stub and needs no separate pg connection.
+  const service = management({ credito: client.credito, $queryRawUnsafe: (...values) => client.$queryRawUnsafe(...values),
+    $transaction: callback => callback(client) }, { ...creditService, moraCreditSummary: realSummary });
   const portfolio = await service.listMoraPortfolio(new URLSearchParams());
   assert.equal(portfolio.total, 1);
   assert.equal(portfolio.items[0].numeroCreditoVisible, "010081");
@@ -340,6 +346,7 @@ test("la migración conserva gestiones históricas y PostgreSQL exige resultados
   const adapter = {
     credito: { findUnique: async () => ({ enMora: true }) },
     $queryRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).rows,
+    $transaction: callback => callback(adapter),
   };
   const service = management({ $transaction: callback => callback(adapter) });
   const agreement = service.parseMoraManagement({ ...valid(), action: "MSJ_TEXTO", managementStatus: "ACUERDO_PAGO",
@@ -384,7 +391,8 @@ test("la migración conserva gestiones históricas y PostgreSQL exige resultados
     `DELETE FROM "CreditMoraManagementEvent"`, `TRUNCATE "CreditMoraManagementEvent"`]) {
     await assert.rejects(db.query(mutation), error => error.code === "23514");
   }
-  const history = management({ $queryRawUnsafe: async sql => sql.includes('FROM "Usuario"') ? [] : (await db.query(sql, [81])).rows },
+  const history = management({ $queryRawUnsafe: async sql => sql.includes('FROM "Usuario"') ? [] : (await db.query(sql, [81])).rows,
+    $transaction: callback => callback({}) },
     { readMoraCredit: async () => ({ id: 81, enMora: true }) });
   const old = (await history.getMoraManagement(81)).history.find(item => item.id === legacyId);
   assert.equal(old.action, "WHATSAPP");

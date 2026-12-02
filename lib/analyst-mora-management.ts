@@ -215,7 +215,11 @@ async function getManagement(id: number, now: Date, allCredits: boolean) {
   const events = await prisma.$queryRawUnsafe<StoredEvent[]>(eventSql+` WHERE "creditoId"=$1 ORDER BY "createdAt" DESC,"id" DESC`,id);
   const prorrogaActiva = summary.estadoCartera === "PAGADO" || summary.estadoCartera === "ANULADO" ? null : (await readActiveMoraExtensions([id], now)).get(id) || null;
   const credit = { ...summary, prorrogaActiva, estadoGestion: prorrogaActiva ? "PRORROGA" : events[0]?.managementStatus || "PENDIENTE" };
-  return { credit, history:events.map(eventDto), responsibles:await moraResponsibles() };
+  const {readMoraProrrogaCompliance}=await import("@/lib/mora-extension-compliance");
+  const {ensureMoraExceptionRequestSchema}=await import("@/lib/mora-exception-schema");
+  await ensureMoraExceptionRequestSchema();
+  const compliance=await prisma.$transaction(db=>readMoraProrrogaCompliance(db,id,now));
+  return { credit, compliance, history:events.map(eventDto), responsibles:await moraResponsibles() };
 }
 export async function createMoraManagement(id: number, input: MoraManagementInput, actor: MoraActor) {
   return createManagement(id, input, actor, false);

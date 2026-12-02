@@ -31,6 +31,8 @@ async function fixture(t) {
     INSERT INTO "Credito"(id,folio,"clienteNombre","clienteDocumento","clienteTelefono") VALUES(77,'FC-77','Cliente sintético','100000077','3001234567');`);
   await db.exec(readFileSync(path.join(root, "scripts/setup-atencion.sql"), "utf8"));
   await installDianaExtensionRequestSchema({ query: (sql, params = []) => db.query(sql, params) });
+  // Keep legacy request creation aligned with the injected historical clock.
+  await db.exec(`ALTER TABLE "CreditMoraExceptionRequest" ALTER COLUMN "createdAt" SET DEFAULT '${initial}'::timestamptz`);
   const id = randomUUID(), externalId = randomUUID();
   await db.query(`INSERT INTO "AttentionConversation"(id,"externalId",channel,phone,name) VALUES($1,$2,'whatsapp',$3,'Cliente sintético')`, [id, externalId, phone]);
   await db.query(`INSERT INTO "AttentionMetaBinding"(id,"conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4,$5)`, [randomUUID(), id, scope.phoneNumberId, scope.wabaId, phone.slice(1)]);
@@ -43,6 +45,18 @@ async function fixture(t) {
 }
 async function count(db, table) { return (await db.query(`SELECT count(*)::int n FROM "${table}"`)).rows[0].n; }
 const statusInput = { cedula: "100000077", folio: "FC-77" };
+
+test("la petición nativa de Diana no concede otra prórroga si existe incumplimiento vigente", async t => {
+  const f = await fixture(t);
+  await f.db.exec(`UPDATE "MoraExtensionCompliancePolicy" SET "effectiveFrom"='2026-10-31T00:00:00Z'`);
+  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+    VALUES($1,77,'PRORROGA','APPROVED','ANALYST_REQUEST',1,'2026-11-02','2026-11-03',100,'2026-11-03','Compromiso sujeto a política','Seguimiento registrado',1,'Administrador real',1,'Administrador real','2026-11-01T17:00:00Z',$2,$3,'2026-11-01T17:00:00Z')`, [randomUUID(), randomUUID(), "a".repeat(64)]);
+  f.setNow("2026-11-06T17:00:00Z");
+  const result = await f.store.consumeVerifiedRequest(f.proof({ kind: "days", days: 4 }, { messageAt: "2026-11-06T16:59:59Z" }));
+  assert.equal(result.outcome, "rejected");
+  assert.equal(await count(f.db, "CreditMoraExceptionRequest"), 1);
+  assert.equal(await count(f.db, "CreditMoraManagementEvent"), 0);
+});
 
 test("one native 1–4 day request commits actual CRM protection and history without a fabricated payment promise", async t => {
   for (const days of [1, 2, 3, 4]) {

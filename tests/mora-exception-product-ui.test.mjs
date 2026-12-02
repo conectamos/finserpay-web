@@ -9,7 +9,7 @@ const compiled = ts.transpileModule(readFileSync(new URL("../app/dashboard/aprob
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function harness({ centralAdmin = true, product = "IPHONE", detailProduct = product, deferDetails = false } = {}) {
+function harness({ centralAdmin = true, product = "IPHONE", detailProduct = product, deferDetails = false, compliance, detailComplianceById = {} } = {}) {
   const components = Object.fromEntries(["Badge", "Button", "Card", "DataTable", "EmptyState", "Input", "LoadingState", "PageHeader", "Select", "StatusPill", "Tabs"]
     .map(name => [name, Object.defineProperty(() => null, "name", { value: name })]));
   const ConfirmDialog = () => null, MoraSupports = () => null;
@@ -47,7 +47,7 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
     crypto: { randomUUID: () => "local-test-only" },
     window: { scrollY: 420, scrollTo: position => scrolls.push(position.top) },
     fetch: async (url, options = {}) => {
-      requests.push({ url, method: options.method || "GET" });
+      requests.push({ url, method: options.method || "GET", body: options.body });
       let payload;
       const target = items.find(entry => url === "/api/aprobaciones/excepciones-mora/" + entry.id);
       if (target) {
@@ -55,9 +55,9 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
           ? await new Promise(resolve => pendingDetails.set(target.id, { resolve, signal: options.signal }))
           : undefined;
         const result = items.find(entry => entry.id === replacement) ?? target;
-        payload = { ok: true, item: result, history: [], credit: result === item ? { ...credit, producto: detailProduct } : secondCredit };
+        payload = { ok: true, item: result, history: [], compliance: detailComplianceById[result.id], credit: result === item ? { ...credit, producto: detailProduct } : secondCredit };
       } else if (url.includes("/creditos?q=") || url.startsWith("/api/aprobaciones/cartera-mora?q=")) payload = { ok: true, items: [credit] };
-      else if (url.includes("?creditoId=")) payload = { ...list, credit, eligibility: { promise: { amount: 100000, date: "2026-10-21" }, excepcion: { canRequest: true }, prorroga: { canRequest: true } } };
+      else if (url.includes("?creditoId=")) payload = { ...list, credit, eligibility: { compliance, promise: { amount: 100000, date: "2026-10-21" }, excepcion: { canRequest: true }, prorroga: { canRequest: true } } };
       else if (url.startsWith("/api/aprobaciones/excepciones-mora?")) payload = list;
       else throw new Error("Petición inesperada: " + url);
       return { ok: true, json: async () => payload };
@@ -71,6 +71,7 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "@/app/_components/finser-side-panel") return { default: props => props.open ? node("aside", props) : null };
+      if (name === "@/app/_components/mora-prorroga-compliance") return { MoraProrrogaComplianceAlert: props => props.compliance && props.compliance.phase !== "NONE" ? node("section", { "data-compliance-request": props.compliance.requestId }) : null, MoraProrrogaComplianceSettings: () => null };
       if (name === "@/lib/colombia-date") return { colombiaDateKey: () => "2026-10-18" };
       if (name === "../mora-supports") return { default: MoraSupports };
       if (name.endsWith(".module.css")) return { default: new Proxy({}, { get: (_, key) => key }) };
@@ -200,6 +201,24 @@ test("la ficha y sus acciones siguen a la fila activa aunque la respuesta anteri
   assert.equal(search().props.value, "Cliente");
 });
 
+test("la alerta de cumplimiento conserva la identidad activa aunque llegue una respuesta antigua", async () => {
+  const ui = harness({ deferDetails: true, detailComplianceById: {
+    "request-77": { phase: "RESTRICTED", requestId: "breach-77" },
+    "request-88": { phase: "TOLERANCE", requestId: "extension-88" },
+  } });
+  await ui.start();
+  const shown = () => ui.nodes(ui.detail()).find(value => value.props["data-compliance-request"]);
+  ui.openDetail("Cliente de prueba");
+  ui.openDetail("Cliente pendiente");
+  assert.equal(shown(), undefined);
+  ui.pendingDetails.get("request-88").resolve(); await ui.settle();
+  assert.equal(shown().props["data-compliance-request"], "extension-88");
+  ui.pendingDetails.get("request-77").resolve(); await ui.settle();
+  assert.equal(shown().props["data-compliance-request"], "extension-88");
+  ui.openDetail("Cliente de prueba", false);
+  assert.equal(shown(), undefined);
+});
+
 test("un detalle con otro identificador solo muestra un error y no habilita gestiones", async () => {
   const ui = harness({ deferDetails: true });
   await ui.start();
@@ -227,3 +246,32 @@ for (const centralAdmin of [true, false]) {
     assert.ok(ui.requests.every(request => request.method === "GET"));
   });
 }
+
+for (const phase of ["TOLERANCE", "RESTRICTED"]) {
+  for (const centralAdmin of [true, false]) {
+    test(`${centralAdmin ? "central" : "analista"}: ${phase} deshabilita ambos tipos y no permite enviar por el formulario`, async () => {
+      const ui = harness({ centralAdmin, compliance: { phase, requestId: "prior-request" } }); await ui.start(); await ui.searchCandidates();
+      ui.nodes(ui.byClass("candidates")).find(node => node.type === "button").props.onClick(); ui.render(); await ui.settle();
+      for (const kind of ["EXCEPCION", "PRORROGA"]) {
+        const select = ui.find(node => node.type?.name === "Select" && ["EXCEPCION", "PRORROGA"].includes(node.props.value));
+        select.props.onChange({ target: { value: kind } }); ui.render();
+        const submit = ui.find(node => node.type?.name === "Button" && node.props.type === "submit" && ui.text(node).includes(centralAdmin ? kind === "PRORROGA" ? "Guardar prórroga" : "Guardar excepción" : "Enviar a revisión"));
+        assert.ok(submit); assert.equal(submit.props.disabled, true);
+        ui.byClass("form").props.onSubmit({ preventDefault() {} }); await ui.settle();
+        assert.ok(ui.requests.every(request => request.method === "GET"));
+      }
+    });
+  }
+}
+
+test("nueva prórroga central exige vencimiento aunque antes estuviera seleccionada excepción sin fecha", async () => {
+  const ui = harness(); await ui.start(); await ui.searchCandidates();
+  ui.nodes(ui.byClass("candidates")).find(node => node.type === "button").props.onClick(); ui.render(); await ui.settle();
+  assert.ok(ui.find(node => node.type === "input" && node.props.type === "checkbox"));
+  ui.find(node => node.type?.name === "Select" && node.props.value === "EXCEPCION").props.onChange({ target: { value: "PRORROGA" } }); ui.render();
+  assert.equal(ui.find(node => node.type === "input" && node.props.type === "checkbox"), undefined);
+  const expiry = ui.find(node => node.type?.name === "Input" && node.props.type === "date"); assert.ok(expiry); assert.equal(expiry.props.required, true);
+  ui.byClass("form").props.onSubmit({ preventDefault() {} }); await ui.settle();
+  const sent = ui.requests.find(request => request.method === "POST"); assert.ok(sent);
+  assert.equal(JSON.parse(sent.body).expiresOn, "2026-10-21"); assert.equal(JSON.parse(sent.body).type, "PRORROGA");
+});

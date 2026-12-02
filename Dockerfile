@@ -84,6 +84,7 @@ COPY --from=builder \
   /app/scripts/analyst-mora-schema.mjs \
   /app/scripts/ensure-analyst-mora-schema.mjs \
   /app/scripts/mora-exception-requests-schema.mjs \
+  /app/scripts/mora-extension-compliance-schema.mjs \
   /app/scripts/ensure-mora-exception-requests-schema.mjs \
   /app/scripts/ensure-firmaseguro-draft-dispatch-schema.mjs \
   /app/scripts/ensure-document-blacklist-schema.mjs \

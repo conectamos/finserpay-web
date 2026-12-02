@@ -75,6 +75,10 @@ async function eligibility(db: AttentionDb, credit: Credit, clock: Date) {
     WHERE "creditoId"=$1 AND status IN ('PENDING','APPROVED') FOR SHARE`, credit.id);
   if (open.length > 1) throw new AttentionError("El crédito requiere revisar sus protecciones vigentes.", 409);
   const planCredit = { ...credit, abonos: payments }, result = extensionEligibility(planCredit, open[0] || null, clock);
+  const {readMoraProrrogaCompliance,moraComplianceMessage}=await import("./mora-extension-compliance");
+  const compliance=await readMoraProrrogaCompliance(db,credit.id,clock);
+  if(compliance.phase!=='NONE'){result.canGrant=false;result.blockedReason=moraComplianceMessage(compliance);result.choices=[];}
+  result.compliance=compliance;
   return { payments, planCredit, result };
 }
 function verifiedProof(proof: DianaExtensionVerifiedMessage, scope: DaptaEventScope, clock: Date) {

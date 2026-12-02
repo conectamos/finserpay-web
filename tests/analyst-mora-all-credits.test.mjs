@@ -8,6 +8,7 @@ import { loadApprovalModule, approvalErrors } from "./credit-approval-test-loade
 import { installAnalystMoraSchema } from "../scripts/analyst-mora-schema.mjs";
 
 const now = new Date("2026-10-06T20:00:00Z");
+const emptyCompliance = { phase: "NONE", requestId: null, breachedOn: null, promiseAmount: null, enabledOn: null, remainingDays: 0, toleranceEndsOn: null, canRelease: false };
 const actor = { id: 7, nombre: "Analista sintético", centralAdmin: false };
 const types = loadApprovalModule("lib/analyst-mora-types.ts");
 const dates = loadApprovalModule("lib/colombia-date.ts");
@@ -59,6 +60,8 @@ async function fixture(t, rows = [source()]) {
     "@/lib/credit-display-number": numbers, "@/lib/credit-approval-errors": approvalErrors, "@/lib/ally-payments-core": products,
   });
   const service = loadApprovalModule("lib/analyst-mora-management.ts", {
+    "@/lib/mora-extension-compliance": { readMoraProrrogaCompliance: async () => ({ ...emptyCompliance }) },
+    "@/lib/mora-exception-schema": { ensureMoraExceptionRequestSchema: async () => {} },
     "@/lib/prisma": { default: prisma }, "@/lib/credit-approval-errors": approvalErrors,
     "@/lib/analyst-mora-access": { assertMoraActor: async () => {
       state.actorChecks++;

@@ -51,7 +51,8 @@ async function fixture(t, options = {}) {
     CREATE TABLE "Usuario"(id integer PRIMARY KEY,nombre text,"rolId" integer,"sedeId" integer,activo boolean);
     CREATE TABLE "Vendedor"(id integer PRIMARY KEY);
     CREATE TABLE "Credito"(id integer PRIMARY KEY,folio text,"clienteNombre" text,"clienteTelefono" text,estado text,
-      "montoCredito" numeric,"bloqueoMora" boolean,"fechaProximoPago" date);
+      "montoCredito" numeric,"bloqueoMora" boolean,"fechaProximoPago" date,"clienteDocumento" text);
+    CREATE TABLE "CreditoAbono"(id integer PRIMARY KEY,"creditoId" integer,estado text,"anuladoAt" timestamp,valor numeric,"fechaAbono" timestamp);
     INSERT INTO "Rol" VALUES(1,'ADMIN'),(2,'ANALISTA_APROBACION'),(3,'VENDEDOR');
     INSERT INTO "Aliado" VALUES(1,'FINSERPAY',true);
     INSERT INTO "Sede" VALUES(1,1,true);
@@ -82,8 +83,9 @@ async function fixture(t, options = {}) {
       if (options.beforeTemplateMetadata) await options.beforeTemplateMetadata({ db });
       const name = endpoint.searchParams.get("name");
       return reply({ data: [{ id: "123456789012345", name, language: "es",
-        status: "APPROVED", parameter_format: "POSITIONAL", components: [{ type: "BODY", text: name === "prorroga_activada_v2"
-          ? metaConfig.PRORROGA_ACTIVADA_V2_TEMPLATE_BODY : metaConfig.PRORROGA_ACTIVADA_TEMPLATE_BODY }] }] });
+        status: "APPROVED", parameter_format: "POSITIONAL", components: [{ type: "BODY", text: name === "prorroga_activada_v3"
+          ? metaConfig.PRORROGA_ACTIVADA_V3_TEMPLATE_BODY : name === "prorroga_activada_v2"
+            ? metaConfig.PRORROGA_ACTIVADA_V2_TEMPLATE_BODY : metaConfig.PRORROGA_ACTIVADA_TEMPLATE_BODY }] }] });
     }
     return reply({ id: scope.phoneNumberId, display_phone_number: "+573124085562" });
   };
@@ -99,8 +101,8 @@ async function fixture(t, options = {}) {
     await db.query(`INSERT INTO "Credito" VALUES($1,$2,'Cliente sintético',$3,'ACTIVO',700000,true,'2026-11-02')`, [creditId, `FNS-${creditId}`, phone]);
     await db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate",
       "expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName",
-      "decidedAt","createIdempotencyKey","createRequestHash")
-      VALUES($1::uuid,$2,$3,'APPROVED',$4,$5,$6::date,$7::date,$8,$9::date,'Acuerdo registrado','Condición original',1,'Administradora',1,'Administradora',$10::timestamptz,$11::uuid,$12)`,
+      "decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+      VALUES($1::uuid,$2,$3,'APPROVED',$4,$5,$6::date,$7::date,$8,$9::date,'Acuerdo registrado','Condición original',1,'Administradora',1,'Administradora',$10::timestamptz,$11::uuid,$12,$10::timestamptz)`,
     [id, creditId, type, source, direct ? null : 2, direct ? null : installmentDueDate, expiresOn, direct ? null : 120000,
       direct ? null : "2026-11-05", activatedAt, randomUUID(), "a".repeat(64)]);
     // Central creation freezes the verified plan's due date inside its transaction.
@@ -133,6 +135,30 @@ test("dos workers reclaman una activación una sola vez y el replay no toca cond
   assert.equal((await f.service().run()).selected, 0); assert.equal(f.messages, 1);
   assert.deepEqual(await f.conditions(row.id), before, "WhatsApp no altera versión, condiciones, mora ni pago");
   await assert.rejects(f.service().retry(row.id, actor), error => error.code === "WHATSAPP_RETRY_UNAVAILABLE");
+});
+
+test("activación v3 comunica tolerancia y restricción congeladas sin cambiar notificaciones históricas", async t => {
+  const f = await fixture(t), row = await f.insert();
+  await f.db.query(`UPDATE "CreditMoraExceptionRequest" SET "activationWhatsApp"="activationWhatsApp"||$2::jsonb WHERE id=$1::uuid`,
+    [row.id, JSON.stringify({ templateName: "prorroga_activada_v3", graceDays: 2, restrictionDays: 30 })]);
+  const before = await f.conditions(row.id);
+  assert.equal((await f.service().run()).sent, 1); assert.equal(f.messages, 1);
+  assert.equal(f.sends[0].template.name, "prorroga_activada_v3");
+  assert.deepEqual(f.sends[0].template.components[0].parameters.map(parameter => parameter.text), ["Cliente sintético", "4", "06/11/2026", "2", "30"]);
+  const [message] = (await f.db.query('SELECT text FROM "AttentionMessage"')).rows;
+  assert.match(message.text, /Dispone de 2 días calendario después del vencimiento/);
+  assert.match(message.text, /durante 30 días calendario desde la determinación/);
+  assert.doesNotMatch(message.text, /3 meses/);
+  assert.deepEqual(await f.conditions(row.id), before);
+});
+
+test("activación v3 sin snapshot no vuelve a la advertencia histórica de tres meses", async t => {
+  const f = await fixture(t), row = await f.insert();
+  await f.db.query(`UPDATE "CreditMoraExceptionRequest" SET "activationWhatsApp"="activationWhatsApp"||$2::jsonb WHERE id=$1::uuid`,
+    [row.id, JSON.stringify({ templateName: "prorroga_activada_v3" })]);
+  assert.equal((await f.service().run()).failed, 1); assert.equal(f.messages, 0);
+  assert.equal((await f.raw(row.id)).error, "MISSING_EXTENSION_COMPLIANCE_POLICY");
+  assert.equal((await f.service().read(row.id)).canRetry, false);
 });
 
 test("una excepción directa finita guarda intención y envía el WhatsApp una vez sin alterar su tipo ni sus reglas", async t => {

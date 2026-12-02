@@ -316,6 +316,17 @@ test("batched protection reader is read-only, distinguishes verified absence and
   }
 });
 
+test("Diana no ofrece prórrogas cuando el cliente está restringido o su pago requiere verificar fecha efectiva", async () => {
+  for(const extensionCompliance of [{phase:'RESTRICTED',enabledOn:'2031-01-04'},{phase:'TOLERANCE',paymentDateReview:true}]) {
+    const response=await handler([{...extensionCredit,extensionCompliance}])(request());
+    assert.equal(response.status,200);
+    const credit=(await response.json()).creditos[0];
+    assert.equal(credit.prorroga.disponible,false);
+    assert.deepEqual(credit.prorroga.opciones,[]);
+    assert.match(credit.prorroga.motivo,extensionCompliance.paymentDateReview?/fecha efectiva/:/RESTRINGIDO/);
+  }
+});
+
 test("production lookup batches real protections and filters the extension payment ledger without enabling writes", async () => {
   for (const protectionReadFails of [false, true]) {
     const calls = [], credit = { ...extensionCredit, extensionProtection: undefined, id: 7,
@@ -337,8 +348,11 @@ test("production lookup batches real protections and filters the extension payme
       if (protectionReadFails) throw new Error("private missing schema details");
       return [{ id: protectionId, creditoId: 8, type: "PRORROGA", status: "PENDING", expiresOn: null }];
     } };
+    prisma.$transaction=callback=>callback(prisma);
     const route = loadReissueModule("app/api/integraciones/diana/creditos/route.ts", {
       "@/lib/prisma": { default: prisma },
+      "@/lib/mora-exception-schema":{ensureMoraExceptionRequestSchema:async()=>{}},
+      "@/lib/mora-extension-compliance":{readMoraProrrogaCompliance:async()=>({phase:'NONE'})},
       "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => { calls.push("existing-audit-check"); } },
       "@/lib/diana-credit-api": { readDianaExtensionProtections,
         createDianaCreditHandler: deps => createDianaCreditHandler({ ...deps, now: () => new Date("2026-11-01T17:00:00Z") }) },

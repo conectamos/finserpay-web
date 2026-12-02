@@ -7,6 +7,8 @@ import { runCollectionVoice, runCollectionMessages } from "@/lib/collection-voic
 import { runCuotaVencidaWhatsApp } from "@/lib/cuotavencida-whatsapp-dispatch";
 import { runBloqueoWhatsApp } from "@/lib/bloqueo-whatsapp-dispatch";
 import { runMoraExtensionWhatsApp } from "@/lib/mora-extension-whatsapp";
+import { runMoraExtensionCompliance } from "@/lib/mora-extension-compliance";
+import { runMoraExtensionComplianceWhatsApp } from "@/lib/mora-extension-compliance-whatsapp";
 import {
   processPendingDeviceUnlockCommands,
   recoverRecentApprovedWompiUnlockCommands,
@@ -27,7 +29,7 @@ import {
 const BOGOTA_TIME_ZONE = "America/Bogota";
 const CHECK_INTERVAL_MS = 30_000;
 const MERCHANT_APPLICATION_INTERVAL_MINUTES = 5;
-type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "mora-extension-whatsapp";
+type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "mora-extension-whatsapp" | "mora-extension-compliance";
 
 type InternalCronState = {
   completed: Set<string>;
@@ -139,6 +141,12 @@ async function runScheduledTask(
   let completed = false;
 
   try {
+    if (taskName === "mora-extension-compliance") {
+      await runMoraExtensionCompliance({ limit: 100 });
+      await runMoraExtensionComplianceWhatsApp({ limit: 5 });
+      completed = true;
+      return;
+    }
     if (taskName === "mora-extension-whatsapp") {
       const summary = await runMoraExtensionWhatsApp({ limit: 5 });
       if (summary.selected > 0) logCron("WhatsApp de prórrogas activadas procesados.", summary);
@@ -263,6 +271,8 @@ async function runScheduledTask(
       console.error("[finserpay-cron] No se pudo procesar la campana de solicitudes pendientes.");
     } else if (taskName === "credit-welcome-voice") {
       console.error("[finserpay-cron] No se pudo procesar la cola de bienvenidas de voz.");
+    } else if (taskName === "mora-extension-compliance") {
+      console.error("[finserpay-cron] No se pudo evaluar el cumplimiento de prórrogas o procesar sus notificaciones.");
     } else if (taskName === "credit-overdue-data") {
       console.error("[finserpay-cron] No se pudo procesar la campana Datos de clientes en mora.");
     } else if (isCreditReminderTask(taskName)) {
@@ -308,6 +318,7 @@ async function tick() {
   void runScheduledTask("cuotavencida-whatsapp", `cuotavencida-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("bloqueo-whatsapp", `bloqueo-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("mora-extension-whatsapp", `mora-extension-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
+  void runScheduledTask("mora-extension-compliance", `mora-extension-compliance:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("draft-signature-recovery", `draft-signature-recovery:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
 
   await runScheduledTask(
@@ -336,6 +347,7 @@ async function runStartupRecovery() {
   void runScheduledTask("cuotavencida-whatsapp", `cuotavencida-whatsapp:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("bloqueo-whatsapp", `bloqueo-whatsapp:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("mora-extension-whatsapp", `mora-extension-whatsapp:startup:${dateKey}:${timeKey}`);
+  void runScheduledTask("mora-extension-compliance", `mora-extension-compliance:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("draft-signature-recovery", `draft-signature-recovery:startup:${dateKey}:${timeKey}`);
 
   try {

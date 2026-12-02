@@ -11,7 +11,8 @@ const plain = value => JSON.parse(JSON.stringify(value));
 function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = false, failTwoDays = false, initialBatchDate,
   welcomeEnabled = false, holdWelcome = false, failWelcome = false, cronEnabled = true,
   reviewEnabled = false, holdReview = false, failReview = false, holdCuota = false, failCuota = false,
-  holdBloqueo = false, failBloqueo = false, holdExtension = false, failExtension = false } = {}) {
+  holdBloqueo = false, failBloqueo = false, holdExtension = false, failExtension = false,
+  holdCompliance = false, failCompliance = false, failComplianceWhatsApp = false } = {}) {
   let clock = new Date(now);
   let timerCallback;
   let paused = hold;
@@ -21,6 +22,8 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
   let bloqueoPaused = holdBloqueo;
   let extensionPaused = holdExtension;
   const extensionCalls = [], extensionReleases = [];
+  let compliancePaused = holdCompliance;
+  const complianceCalls = [], complianceWhatsAppCalls = [], complianceReleases = [];
   const calls = [];
   const welcomeCalls = [];
   const reviewCalls = [];
@@ -48,6 +51,21 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
     return report;
   };
   const cron = loadReissueModule("lib/internal-cron.ts", {
+    "@/lib/mora-extension-compliance": {
+      runMoraExtensionCompliance: async options => {
+        complianceCalls.push(plain(options));
+        if (failCompliance) throw new Error("private customer document token credential");
+        if (compliancePaused) await new Promise(resolve => complianceReleases.push(resolve));
+        return { selected: 0 };
+      },
+    },
+    "@/lib/mora-extension-compliance-whatsapp": {
+      runMoraExtensionComplianceWhatsApp: async options => {
+        complianceWhatsAppCalls.push(plain(options));
+        if (failComplianceWhatsApp) throw new Error("private phone token credential");
+        return { configured: true, selected: 0, sent: 0, pending: 0, failed: 0, cancelled: 0 };
+      },
+    },
     "@/lib/mora-extension-whatsapp": {
       runMoraExtensionWhatsApp: async options => {
         extensionCalls.push(plain(options));
@@ -131,10 +149,52 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
     releaseCuota: () => { cuotaPaused = false; cuotaReleases.splice(0).forEach(resolve => resolve()); },
     releaseBloqueo: () => { bloqueoPaused = false; bloqueoReleases.splice(0).forEach(resolve => resolve()); },
     releaseExtension: () => { extensionPaused = false; extensionReleases.splice(0).forEach(resolve => resolve()); },
-    extensionCalls,
+    releaseCompliance: () => { compliancePaused = false; complianceReleases.splice(0).forEach(resolve => resolve()); },
+    extensionCalls, complianceCalls, complianceWhatsAppCalls,
     calls, welcomeCalls, reviewCalls, cuotaCalls, bloqueoCalls, operationalCalls, logs, errors, state: () => scope.__finserpayInternalCron,
   };
 }
+
+test("compliance evaluates before its notices at startup and keeps an independent thirty-second worker lock", async () => {
+  const f = cronFixture({ now: "2026-12-02T15:00:00Z", holdCompliance: true });
+  f.start(); await nextTurn();
+  assert.deepEqual(f.complianceCalls, [{ limit: 100 }]); assert.deepEqual(f.complianceWhatsAppCalls, []);
+  assert.equal(f.state().running.has("mora-extension-compliance"), true);
+  assert.deepEqual(f.calls.map(call => call.name), campaigns);
+  assert.ok(f.operationalCalls.some(call => call.name === "unlock"));
+  assert.ok(f.operationalCalls.some(call => call.name === "wompi"));
+  f.tick(); f.setClock("2026-12-02T15:00:30Z"); f.tick(); await nextTurn();
+  assert.equal(f.complianceCalls.length, 1, "an in-flight evaluation cannot overlap itself");
+  f.releaseCompliance(); await nextTurn();
+  assert.deepEqual(f.complianceWhatsAppCalls, [{ limit: 5 }]);
+  assert.equal(f.state().running.has("mora-extension-compliance"), false);
+  f.tick(); await nextTurn();
+  assert.equal(f.complianceCalls.length, 2); assert.equal(f.complianceWhatsAppCalls.length, 2);
+  f.tick(); await nextTurn(); assert.equal(f.complianceCalls.length, 2, "completed slot is deduplicated");
+});
+
+test("compliance recovery failures stay recoverable, sanitized and independent of device/payment jobs", async () => {
+  for (const options of [{ failCompliance: true }, { failComplianceWhatsApp: true }]) {
+    const f = cronFixture({ now: "2026-12-02T15:00:00Z", ...options });
+    f.start(); await nextTurn();
+    assert.equal(f.complianceCalls.length, 1);
+    assert.equal(f.complianceWhatsAppCalls.length, options.failCompliance ? 0 : 1);
+    assert.equal(f.state().running.has("mora-extension-compliance"), false);
+    assert.equal([...f.state().completed].some(key => key.startsWith("mora-extension-compliance:")), false);
+    assert.equal(f.errors.length, 1);
+    assert.doesNotMatch(JSON.stringify(f.errors), /private|customer|phone|document|token|credential/);
+    assert.ok(f.operationalCalls.some(call => call.name === "unlock"));
+    assert.ok(f.operationalCalls.some(call => call.name === "wompi"));
+    assert.deepEqual(f.calls.map(call => call.name), campaigns);
+    f.tick(); await nextTurn(); assert.equal(f.complianceCalls.length, 2);
+  }
+});
+
+test("disabling the internal cron prevents compliance evaluation and notification dispatch", async () => {
+  const f = cronFixture({ cronEnabled: false });
+  f.start(); await nextTurn();
+  assert.deepEqual(f.complianceCalls, []); assert.deepEqual(f.complianceWhatsAppCalls, []);
+});
 
 test("activation WhatsApp recovers at startup and drains every 30 seconds independently of payment jobs", async () => {
   const f = cronFixture({ holdExtension: true });

@@ -7,8 +7,9 @@ import { ArrowRight, ChevronLeft, ChevronRight, Plus, RefreshCw, Search, Smartph
 import { Badge, Button, Card, DataTable, EmptyState, Input, LoadingState, PageHeader, Select, StatusPill, Tabs } from "@/app/_components/finser-ui";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
+import { MoraProrrogaComplianceAlert, MoraProrrogaComplianceSettings } from "@/app/_components/mora-prorroga-compliance";
 import { colombiaDateKey } from "@/lib/colombia-date";
-import type { MoraExceptionCreditSummary, MoraExceptionEligibility, MoraExceptionEvent, MoraExceptionRequestItem, MoraExceptionStatus, MoraExceptionType, MoraExtensionWhatsApp } from "@/lib/mora-exception-types";
+import type { MoraExceptionCreditSummary, MoraExceptionEligibility, MoraExceptionEvent, MoraExceptionRequestItem, MoraExceptionStatus, MoraExceptionType, MoraExtensionWhatsApp, MoraProrrogaCompliance } from "@/lib/mora-exception-types";
 import MoraSupports from "../mora-supports";
 import styles from "./mora-exception-requests.module.css";
 
@@ -67,7 +68,7 @@ function eventChanges(payload: unknown) {
     .map(field => ({ key: field.key, label: field.label, before: field.format(before[field.key]), after: field.format(after[field.key]) }));
 }
 type List = { items: MoraExceptionRequestItem[]; total: number; page: number; pageSize: number; totalPages: number; credit?: MoraExceptionCreditSummary; eligibility?: MoraExceptionEligibility };
-type Detail = { item: MoraExceptionRequestItem; history: MoraExceptionEvent[]; credit?: MoraExceptionCreditSummary; eligibility?: MoraExceptionEligibility; whatsApp?: MoraExtensionWhatsApp | null };
+type Detail = { item: MoraExceptionRequestItem; history: MoraExceptionEvent[]; credit?: MoraExceptionCreditSummary; eligibility?: MoraExceptionEligibility; compliance?: MoraProrrogaCompliance; whatsApp?: MoraExtensionWhatsApp | null };
 type ListRead = { key: string; data: List | null; error?: string };
 type DetailRead = { id: string; reload: number; data: Detail | null; error?: string };
 type PreflightRead = { creditId: number; reload: number; data: List | null };
@@ -87,6 +88,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailRead, setDetailRead] = useState<DetailRead | null>(null);
   const [createOpen, setCreateOpen] = useState(Boolean(initialCreditId) || initialCreateOpen);
+  const [policyOpen, setPolicyOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [candidates, setCandidates] = useState<MoraExceptionCreditSummary[]>([]);
   const [candidateSearched, setCandidateSearched] = useState(false);
@@ -208,7 +210,9 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   }, [centralAdmin, query, searching]);
   const eligibility = preflight?.eligibility;
   const selectedCreditLoaded = Boolean(preflight?.credit && preflight.credit.id === creditId);
-  const allowed = selectedCreditLoaded && (centralAdmin || (kind === "PRORROGA" ? eligibility?.prorroga.canRequest : eligibility?.excepcion.canRequest));
+  const finiteAuthorization = kind === "PRORROGA" || !noExpiry;
+  const complianceBlocked = eligibility?.compliance?.phase === "TOLERANCE" || eligibility?.compliance?.phase === "RESTRICTED";
+  const allowed = selectedCreditLoaded && !complianceBlocked && (centralAdmin || (kind === "PRORROGA" ? eligibility?.prorroga.canRequest : eligibility?.excepcion.canRequest));
   const blockedReason = kind === "PRORROGA" ? eligibility?.prorroga.blockedReason : eligibility?.excepcion.blockedReason;
   const maxDate = !centralAdmin && kind === "PRORROGA" ? eligibility?.maxExpiresOn || undefined : undefined;
   const minDate = !centralAdmin && kind === "PRORROGA" ? eligibility?.minExpiresOn || today : today;
@@ -256,11 +260,11 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
     event.preventDefault(); if (submitting.current || !creditId || !allowed) return;
     submitting.current = true; setSaving(true); setError(""); setNotice(""); createKey.current ??= crypto.randomUUID();
     try {
-      const payload = centralAdmin ? { creditoId: creditId, type: kind, expiresOn: noExpiry ? null : expiresOn, reason, idempotencyKey: createKey.current } :
+      const payload = centralAdmin ? { creditoId: creditId, type: kind, expiresOn: finiteAuthorization ? expiresOn : null, reason, idempotencyKey: createKey.current } :
         { creditoId: creditId, type: kind, expiresOn, promiseAmount: Number(promiseAmount), promiseDate, reason, observation, idempotencyKey: createKey.current };
       const data = await request<{ item: MoraExceptionRequestItem; moraSync?: { ok: boolean; message: string } }>("/api/aprobaciones/excepciones-mora", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       createKey.current = null; resetDetailActions(); setCreateOpen(false); setDetailId(data.item.id); setReload(value => value + 1);
-      setNotice(centralAdmin ? "Excepción guardada y autorizada. La gestión quedó registrada en el historial." : "Solicitud enviada a revisión. Puedes adjuntar sus soportes en el detalle.");
+      setNotice(centralAdmin ? `${kind === "PRORROGA" ? "Prórroga" : "Excepción"} guardada y autorizada. La gestión quedó registrada en el historial.` : "Solicitud enviada a revisión. Puedes adjuntar sus soportes en el detalle.");
       if (data.moraSync && !data.moraSync.ok) setError(data.moraSync.message);
     } catch (e) { setError(e instanceof Error ? e.message : "No se pudo enviar la solicitud."); }
     finally { submitting.current = false; setSaving(false); }
@@ -334,6 +338,8 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const from = total ? (currentPage - 1) * (list?.pageSize || pageSize) + 1 : 0;
   const to = total ? from + (list?.items.length || 0) - 1 : 0;
   const detailCredit = detail?.credit || detail?.item.credit;
+  const detailCompliance = detail?.compliance || detail?.eligibility?.compliance || detail?.item.compliance;
+  const approvalBlocked = detailCompliance?.phase === "TOLERANCE" || detailCompliance?.phase === "RESTRICTED";
   const canAmend = centralAdmin && detail && ["PENDING", "APPROVED"].includes(detail.item.status);
   const confirmationTitle = confirm === "EDIT" ? "Guardar cambios de la solicitud" : confirm === "CANCEL" ? "Cancelar solicitud" : confirm === "APPROVE" ? "Aprobar solicitud" : "Rechazar solicitud";
   const confirmationDescription = confirm === "CANCEL" ? "La solicitud quedará cancelada y dejará de autorizar la excepción o prórroga. Su historial se conservará con tu usuario, fecha y hora." :
@@ -343,8 +349,11 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
 
   return <main className={styles.main} data-detail={detailId ? "open" : undefined}>
     <PageHeader className={styles.heading} title="Excepciones de mora" actions={
+      <div className={styles.headingActions}>
+      {centralAdmin && <Button variant="secondary" disabled={saving || Boolean(confirm)} onClick={() => setPolicyOpen(true)}>Política de cumplimiento</Button>}
       <Button className={styles.newRequest} aria-haspopup="dialog" disabled={saving || Boolean(confirm)}
         onClick={event => openCreate(event?.currentTarget)}><Plus size={18} aria-hidden="true" /> Nueva solicitud</Button>
+      </div>
     } />
     {error && !createOpen && !detailId && <p role="alert" className={styles.error}>{error}</p>}
     {notice && !detailId && <p role="status" className={styles.notice}>{notice}</p>}
@@ -395,7 +404,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
                   <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Producto</span><CreditProduct product={item.credit?.producto} /></td>
                   <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Tipo</span>{item.type === "PRORROGA" ? "Prórroga" : "Excepción"}</td>
                   <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Vencimiento</span><strong className={styles.expiry}>{displayExpiry(item.expiresOn)}</strong></td>
-                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Estado</span><StatusPill tone={tone(item.status)} className={styles.status}>{states[item.status]}</StatusPill></td>
+                  <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Estado</span><StatusPill tone={tone(item.status)} className={styles.status}>{states[item.status]}</StatusPill>{item.compliance && item.conditionStatus === "BREACHED" && <Badge tone="danger">INCUMPLIDA</Badge>}</td>
                 </tr>;
               })}</tbody>
             </table>
@@ -421,14 +430,17 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
         {searching ? <LoadingState label="Buscando créditos…" /> : candidateSearched && !candidates.length ? <p role="status" className={styles.muted}>No se encontraron créditos.</p> : candidates.length > 0 && <div className={styles.candidates}>{candidates.map(item => <button key={item.id} type="button" onClick={() => { setCreditId(item.id); setError(""); }} disabled={saving} className={creditId === item.id ? styles.selectedCandidate : ""}><strong>{item.clienteNombre}</strong><CreditProduct product={item.producto} /><span>CC {identifier(item.clienteDocumento)}</span><span>{item.numeroSadmin ? `Sadmin: ${item.numeroSadmin}` : "PENDIENTE SADMIN"}</span><span>Folio: {item.folio}</span></button>)}</div>}
         {preflightLoading ? <LoadingState label={centralAdmin ? "Cargando crédito…" : "Verificando cuota y reglas…"} /> : preflight?.credit && selectedCreditLoaded && <>
           <div className={styles.selectedCredit}><strong>{preflight.credit.clienteNombre}</strong><p>CC {identifier(preflight.credit.clienteDocumento)}</p><CreditNumber number={preflight.credit.numeroSadmin} /><p>Folio: {preflight.credit.folio}</p><div className={styles.productField}><span className={styles.muted}>Producto</span><CreditProduct product={preflight.credit.producto} /></div><p>{preflight.credit.aliadoNombre} · {preflight.credit.equipo}</p><p>IMEI: {identifier(preflight.credit.imei)}</p><p>Vencido: <strong>{money(preflight.credit.valorVencido)}</strong> · {preflight.credit.diasMora} días de mora</p></div>
+          <MoraProrrogaComplianceAlert compliance={eligibility?.compliance} allowRelease={centralAdmin} disabled={saving} onBusyChange={setSaving} onReleased={() => setReload(value => value + 1)} />
           <form onSubmit={submit} className={styles.form}>
             <label>Tipo<Select value={kind} onChange={event => setKind(event.target.value as MoraExceptionType)} disabled={saving}><option value="EXCEPCION">Excepción de mora</option><option value="PRORROGA">Prórroga de pago</option></Select></label>
             {centralAdmin ? <>
-              <label className={styles.checkbox}><input type="checkbox" checked={noExpiry} onChange={event => setNoExpiry(event.target.checked)} disabled={saving} /> Sin vencimiento</label>
-              {!noExpiry && <label>Vencimiento<Input type="date" value={expiresOn} onChange={event => setExpiresOn(event.target.value)} min={today} required disabled={saving} /></label>}
+              {kind === "EXCEPCION" && <label className={styles.checkbox}><input type="checkbox" checked={noExpiry} onChange={event => setNoExpiry(event.target.checked)} disabled={saving} /> Sin vencimiento</label>}
+              {finiteAuthorization && <label>Vencimiento<Input type="date" value={expiresOn} onChange={event => setExpiresOn(event.target.value)} min={today} required disabled={saving} /></label>}
+              {finiteAuthorization && <p>Compromiso: <strong>{money(eligibility?.promise.amount || 0)}</strong>. Corresponde al saldo pendiente de la cuota indicado al otorgar.</p>}
+              {blockedReason && <p className={styles.warning} role="status">{blockedReason}</p>}
               <label>Nota (opcional)<textarea className="fp-ui-input" placeholder="Agrega un motivo o una observación si lo necesitas" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={saving} /></label>
               <p className={styles.muted}>Se autoriza al guardar. Si existe una excepción vigente, se reemplaza y ambas quedan en el historial.</p>
-              <Button type="submit" disabled={saving || !allowed}>{saving ? "Guardando…" : "Guardar excepción"}</Button>
+              <Button type="submit" disabled={saving || !allowed}>{saving ? "Guardando…" : kind === "PRORROGA" ? "Guardar prórroga" : "Guardar excepción"}</Button>
             </> : <>
               {eligibility?.regularInstallment && <p>Cuota {eligibility.regularInstallment.number} · Fecha regular {date(eligibility.regularInstallment.dueDate)}</p>}
               {kind === "PRORROGA" && <p className={styles.notice}>Fecha máxima permitida: <strong>{date(eligibility?.maxExpiresOn || null)}</strong>. Puede solicitarse antes de vencer la cuota pendiente. Autoriza de 1 a 4 días desde su vencimiento del 02 o 17.</p>}
@@ -462,6 +474,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
             <div><h3>{detailCredit?.clienteNombre || "Sin nombre registrado"}</h3><CreditNumber number={detailCredit?.numeroSadmin} /></div>
             <StatusPill tone={tone(detail.item.status)}>{states[detail.item.status]}</StatusPill>
           </section>
+          <MoraProrrogaComplianceAlert compliance={detailCompliance} allowRelease={centralAdmin} disabled={saving} onBusyChange={setSaving} onReleased={() => setReload(value => value + 1)} />
           <dl className={styles.detailSummary}>
             <div><dt>Folio</dt><dd>{detailCredit?.folio || "Sin registro"}</dd></div>
             <div><dt>Cédula</dt><dd>{identifier(detailCredit?.clienteDocumento)}</dd></div>
@@ -488,7 +501,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
           <dl className={styles.details}><div><dt>Solicitada por</dt><dd>{detail.item.createdByName}</dd></div><div><dt>Solicitud</dt><dd>{date(detail.item.submittedAt || detail.item.createdAt, true)}</dd></div>{detail.item.decidedByName && <div><dt>Responsable de decisión</dt><dd>{detail.item.decidedByName}</dd></div>}{detail.item.decidedAt && <div><dt>Decisión</dt><dd>{date(detail.item.decidedAt, true)}</dd></div>}{detail.item.decisionReason && <div className={styles.fullWidth}><dt>Motivo de decisión</dt><dd>{detail.item.decisionReason}</dd></div>}</dl>
           {detail.item.cooldownBypassed && <p className={styles.warning}>Enfriamiento omitido por autorización: {detail.item.cooldownBypassReason}</p>}
           {detail.item.conditionStatus === "FULFILLED" && <Badge tone="positive">Compromiso cumplido</Badge>}
-          {detail.item.conditionStatus === "BREACHED" && <Badge tone="danger">Compromiso incumplido</Badge>}
+          {detail.item.conditionStatus === "BREACHED" && <Badge tone="danger">{detail.item.compliance ? "INCUMPLIDA" : "Compromiso incumplido"}</Badge>}
           {detail.whatsApp && <section className={styles.history} aria-labelledby="mora-whatsapp-title">
             <h3 id="mora-whatsapp-title">WhatsApp de prórroga activada</h3>
             <StatusPill tone={detail.whatsApp.status === "SENT" ? "positive" : detail.whatsApp.status === "FAILED" ? "danger" : "warning"}>
@@ -514,17 +527,17 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
           {amendment && <form className={`${styles.form} ${styles.amendment}`} aria-labelledby="mora-amendment-title" onSubmit={confirmAmendment}>
             <h3 id="mora-amendment-title">{amendment.action === "EDIT" ? "Editar solicitud" : "Cancelar solicitud"}</h3>
             {amendment.action === "EDIT" ? <>
-              {detail.item.centralDirect && <label className={styles.checkbox}><input type="checkbox" checked={amendment.noExpiry} onChange={event => updateAmendment({ noExpiry: event.target.checked })} disabled={saving} /> Sin vencimiento</label>}
+              {detail.item.centralDirect && !detail.item.compliance && <label className={styles.checkbox}><input type="checkbox" checked={amendment.noExpiry} onChange={event => updateAmendment({ noExpiry: event.target.checked })} disabled={saving} /> Sin vencimiento</label>}
               {!amendment.noExpiry && <label>Vencimiento<Input type="date" value={amendment.expiresOn} onChange={event => updateAmendment({ expiresOn: event.target.value })} required disabled={saving} /></label>}
               <label>Motivo de la solicitud (opcional)<textarea className="fp-ui-input" value={amendment.reason} onChange={event => updateAmendment({ reason: event.target.value })} maxLength={500} disabled={saving} /></label>
               <label>Observación (opcional)<textarea className="fp-ui-input" value={amendment.observation} onChange={event => updateAmendment({ observation: event.target.value })} maxLength={2000} disabled={saving} /></label>
-              {(!detail.item.centralDirect && detail.item.source !== "SYSTEM_DIANA_REQUEST") && <><label>Valor del compromiso<Input type="number" min="0.01" step="0.01" value={amendment.promiseAmount} onChange={event => updateAmendment({ promiseAmount: event.target.value })} required disabled={saving} /></label><label>Fecha del compromiso<Input type="date" value={amendment.promiseDate} onChange={event => updateAmendment({ promiseDate: event.target.value })} required disabled={saving} /></label></>}
+              {(!detail.item.centralDirect && detail.item.source !== "SYSTEM_DIANA_REQUEST") && <><label>Valor del compromiso<Input type="number" min="0.01" step="0.01" value={amendment.promiseAmount} onChange={event => { if (!detail.item.compliance) updateAmendment({ promiseAmount: event.target.value }); }} required disabled={saving} readOnly={Boolean(detail.item.compliance)} /></label>{detail.item.compliance && <p className={styles.muted}>El valor del compromiso aprobado se conserva para evaluar su cumplimiento.</p>}<label>Fecha del compromiso<Input type="date" value={amendment.promiseDate} onChange={event => updateAmendment({ promiseDate: event.target.value })} required disabled={saving} /></label></>}
             </> : <p>La cancelación desactiva esta autorización y conserva todos sus registros.</p>}
             <label>Motivo {amendment.action === "EDIT" ? "del cambio" : "de cancelación"} (opcional)<textarea className="fp-ui-input" value={amendment.auditReason} onChange={event => updateAmendment({ auditReason: event.target.value })} maxLength={1000} disabled={saving} /></label>
             <div className={styles.management}><Button type="submit" variant={amendment.action === "CANCEL" ? "danger" : "primary"} disabled={saving}>{saving ? "Guardando…" : amendment.action === "EDIT" ? "Revisar cambios" : "Revisar cancelación"}</Button><Button type="button" variant="secondary" disabled={saving} onClick={() => setAmendment(null)}>Volver al detalle</Button></div>
           </form>}
           {!amendment && <div className={styles.form}><label>{centralAdmin ? "Observación (opcional)" : "Observación o motivo de decisión"}<textarea className="fp-ui-input" value={decisionReason} onChange={event => { setDecisionReason(event.target.value); changeKey.current = null; }} minLength={centralAdmin ? undefined : 5} maxLength={1000} disabled={saving} /></label>
-            <div className={styles.management}><Button variant="secondary" disabled={saving || decisionReason.trim().length < (centralAdmin ? 1 : 5)} onClick={() => void change("OBSERVE")}>Guardar observación</Button>{centralAdmin && detail.item.status === "PENDING" && <><Button disabled={saving} onClick={() => setConfirm("APPROVE")}>Aprobar</Button><Button variant="danger" disabled={saving} onClick={() => setConfirm("REJECT")}>Rechazar</Button></>}</div>
+            <div className={styles.management}><Button variant="secondary" disabled={saving || decisionReason.trim().length < (centralAdmin ? 1 : 5)} onClick={() => void change("OBSERVE")}>Guardar observación</Button>{centralAdmin && detail.item.status === "PENDING" && <><Button disabled={saving || approvalBlocked} onClick={() => setConfirm("APPROVE")}>Aprobar</Button><Button variant="danger" disabled={saving} onClick={() => setConfirm("REJECT")}>Rechazar</Button></>}</div>
           </div>}
           {!centralAdmin && detail.item.status === "PENDING" && <p className={styles.muted}>La decisión corresponde al administrador central autorizado.</p>}
           <section className={styles.history}><h3>Historial de decisiones y responsables</h3><ol>{detail.history.map(item => <li key={item.id}><strong>{actions[item.action]}</strong><p>{date(item.createdAt, true)} · {item.actorName}</p><p>Resultado: {states[item.toStatus]}</p><p className={styles.muted}>{eventReason(item.payload)}</p>{eventChanges(item.payload).length > 0 && <dl className={styles.historyChanges}>{eventChanges(item.payload).map(change => <div key={change.key}><dt>{change.label}</dt><dd><span>Antes: {change.before}</span><span>Después: {change.after}</span></dd></div>)}</dl>}</li>)}</ol></section>
@@ -533,5 +546,6 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
     </aside>}
     </div>
     <ConfirmDialog open={Boolean(confirm)} title={confirmationTitle} description={confirmationDescription} confirmLabel={confirmationLabel} danger={confirm === "REJECT" || confirm === "CANCEL"} busy={saving} onCancel={() => { if (!submitting.current) setConfirm(null); }} onConfirm={() => { if (confirm === "EDIT" || confirm === "CANCEL") void amend(); else if (confirm) void change(confirm); }} />
+    {centralAdmin && <MoraProrrogaComplianceSettings open={policyOpen} onClose={() => setPolicyOpen(false)} />}
   </main>;
 }

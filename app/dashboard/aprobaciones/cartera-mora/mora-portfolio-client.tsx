@@ -40,9 +40,10 @@ import {
 } from "@/lib/analyst-mora-types";
 import MoraSupports from "../mora-supports";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
+import { MoraProrrogaComplianceAlert } from "@/app/_components/mora-prorroga-compliance";
 import styles from "./mora-portfolio.module.css";
 import MoraPortfolioExtensionActions, { type ExtensionChange } from "./mora-portfolio-extension-actions";
-import type { MoraExtensionActions } from "@/lib/mora-exception-types";
+import type { MoraExtensionActions, MoraProrrogaCompliance } from "@/lib/mora-exception-types";
 import CreditCommunications from "../gestion-cartera/credit-communications";
 import FollowupWorkspace, { FollowupTabs } from "../gestion-cartera/followup-workspace";
 
@@ -72,6 +73,7 @@ type DetailResponse = {
   history: MoraManagementEvent[];
   responsibles: NamedOption[];
   extensionActions: MoraExtensionActions;
+  compliance?: MoraProrrogaCompliance;
 };
 type SaveResponse = { ok: true; item: MoraManagementEvent; unchanged: boolean };
 type Filters = {
@@ -766,6 +768,7 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
             {detail ? <>
               <section className={styles.detailSummary} aria-labelledby="mora-credit-summary">
                 <div className={styles.detailHeading}><div><p className={styles.creditNumber}>{detail.credit.numeroCreditoVisible}</p><h3 id="mora-credit-summary">{detail.credit.clienteNombre}</h3><p>{detail.credit.aliadoNombre}</p></div><StatusPill tone={statusTone(portfolioStatus(detail.credit))}>{statusLabels[portfolioStatus(detail.credit)] || portfolioStatus(detail.credit)}</StatusPill></div>
+                <MoraProrrogaComplianceAlert compliance={detail.compliance} allowRelease={detail.extensionActions.centralAdmin} disabled={saving || extensionBusy} onBusyChange={extensionBusyChanged} onReleased={() => { setRefreshVersion(value => value + 1); if (selectedCreditId.current) void loadCredit(selectedCreditId.current, true); }} />
                 {detail.credit.prorrogaActiva ? <div className={styles.extensionBanner} role="status"><CalendarClock aria-hidden="true" /><div><strong>Prórroga activa</strong><p>{detail.credit.prorrogaActiva.expiresOn ? `Vigente hasta el ${displayDay(detail.credit.prorrogaActiva.expiresOn)}` : "Sin fecha límite"}</p>{detail.credit.prorrogaActiva.installmentNumber ? <p>Cuota {detail.credit.prorrogaActiva.installmentNumber}{detail.credit.prorrogaActiva.installmentDueDate ? ` · Fecha original: ${displayDay(detail.credit.prorrogaActiva.installmentDueDate)}` : ""}</p> : null}<p>{detail.credit.prorrogaActiva.reason}</p>{detail.credit.prorrogaActiva.approvedByName ? <small>Aprobada por {detail.credit.prorrogaActiva.approvedByName}{detail.credit.prorrogaActiva.approvedAt ? ` · ${displayDateTime(detail.credit.prorrogaActiva.approvedAt)}` : ""}</small> : null}</div></div> : null}
                 {extensionNotice ? <div role="status" className={styles.extensionNotice}><p>{extensionNotice.message}</p>{extensionNotice.warning ? <p className={styles.extensionWarning}>{extensionNotice.warning}</p> : null}</div> : null}
                 {detail.credit.prorrogaActiva && detail.extensionActions ? <MoraPortfolioExtensionActions

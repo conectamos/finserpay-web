@@ -5,6 +5,7 @@
 }
 
 .heading { align-items: center; padding: 0; border: 0; margin-bottom: 24px; }
+.headingActions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .heading h1 { margin: 0; font-size: clamp(1.8rem, 3.25vw, 2.85rem); line-height: 1.15; letter-spacing: -.03em; }
 .newRequest { min-height: 46px; padding-inline: 18px; white-space: nowrap; }
 .filters,

@@ -1,4 +1,15 @@
 export type MoraExceptionType = "EXCEPCION" | "PRORROGA";
+export type MoraProrrogaCompliance = {
+  phase: "NONE" | "TOLERANCE" | "RESTRICTED";
+  requestId: string | null;
+  breachedOn: string | null;
+  promiseAmount: number | null;
+  enabledOn: string | null;
+  remainingDays: number;
+  toleranceEndsOn: string | null;
+  canRelease: boolean;
+  paymentDateReview?: boolean;
+};
 export type MoraExtensionActions = {
   canEdit: boolean;
   canCancel: boolean;
@@ -55,6 +66,7 @@ export type MoraExceptionRequestItem = {
     clienteTelefono?: string | null; equipo?: string; producto?: MoraCreditProduct; imei?: string | null; aliadoId?: number; aliadoNombre?: string };
   paidTowardPromise: number;
   conditionStatus: MoraPromiseConditionStatus;
+  compliance?: MoraProrrogaCompliance;
 };
 
 export type MoraExceptionCreditSummary = {
@@ -78,6 +90,7 @@ export type MoraExceptionCreditSummary = {
 };
 
 export type MoraExceptionEligibility = {
+  compliance?: MoraProrrogaCompliance;
   regularInstallment: { number: number; dueDate: string; balance: number } | null;
   minExpiresOn?: string | null;
   maxExpiresOn: string | null;

@@ -13,7 +13,7 @@ const { parseDaptaAttentionEvent } = await jiti.import("../lib/atencion-dapta-ev
 const { createDianaExtensionHandler } = await jiti.import("../lib/diana-extension-api.ts");
 const asset = name => fs.readFileSync(path.join(root, "docs/integrations/diana-extensions", name), "utf8");
 const gate = asset("event-gate.draft.js");
-const normalizer = asset("normalize-action.js");
+const normalizer = asset("normalize-action.js").replace(/\r\n/g, "\n");
 const flow = JSON.parse(asset("flow.draft.json"));
 function run(code, body) {
   const context = { params: { trigger: { body } }, module: { exports: {} } };

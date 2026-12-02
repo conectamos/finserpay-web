@@ -32,6 +32,8 @@ async function fixture(t) {
     INSERT INTO "Credito"(id,folio,"clienteNombre","clienteDocumento","clienteTelefono") VALUES(77,'FC-77','Cliente sintético','100000077','3001234567');`);
   await db.exec(readFileSync(path.join(root, "scripts/setup-atencion.sql"), "utf8"));
   await installDianaExtensionSchema({ query: (sql, params = []) => db.query(sql, params) });
+  // These are historical grants, preceding the prospective compliance policy.
+  await db.exec(`ALTER TABLE "CreditMoraExceptionRequest" ALTER COLUMN "createdAt" SET DEFAULT '${initial}'::timestamptz`);
   const id = randomUUID(), externalId = randomUUID();
   await db.query(`INSERT INTO "AttentionConversation"(id,"externalId",channel,phone,name) VALUES($1,$2,'whatsapp',$3,'Cliente sintético')`, [id, externalId, phone]);
   await db.query(`INSERT INTO "AttentionMetaBinding"(id,"conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4,$5)`, [randomUUID(), id, scope.phoneNumberId, scope.wabaId, phone.slice(1)]);
@@ -51,6 +53,17 @@ test("proposal parser admits exact real terms and rejects model claims, invalid 
     { promiseDate: "2026-02-30" }, { promiseAmount: 0 }, { promiseAmount: 1.001 }, { reason: "a" }]) assert.throws(() => parseDianaExtensionProposal({ ...input, ...patch }));
   assert.equal(dianaExtensionMessageCode("sí confirmo PR-0123456789ABCDEF", "inbound"), null);
   assert.equal(dianaExtensionMessageCode("CONFIRMO PR-0123456789ABCDEF", "inbound"), "PR-0123456789ABCDEF");
+});
+
+test("Diana no propone una nueva prórroga a un cliente con restricción de cumplimiento activa", async t => {
+  const f = await fixture(t);
+  await f.db.exec(`UPDATE "MoraExtensionCompliancePolicy" SET "effectiveFrom"='2026-10-31T00:00:00Z'`);
+  await f.db.query(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,"createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
+    VALUES($1,77,'PRORROGA','APPROVED','ANALYST_REQUEST',1,'2026-11-02','2026-11-03',100,'2026-11-03','Compromiso sujeto a política','Seguimiento registrado',1,'Administrador real',1,'Administrador real','2026-11-01T17:00:00Z',$2,$3,'2026-11-01T17:00:00Z')`, [randomUUID(), randomUUID(), "a".repeat(64)]);
+  f.setNow("2026-11-06T17:00:00Z");
+  await assert.rejects(f.store.propose(input), error => error.status === 409 && /INCUMPLIMIENTO/.test(error.message));
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "DianaExtensionProposal"')).rows[0].n, 0);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditMoraExceptionRequest"')).rows[0].n, 1);
 });
 
 test("proposal is read-only for credit, private, immutable, bounded and idempotent without renewing its TTL", async t => {

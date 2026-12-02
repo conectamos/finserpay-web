@@ -14,6 +14,30 @@ export const PRORROGA_ACTIVADA_V2_TEMPLATE_BODY = PRORROGA_ACTIVADA_TEMPLATE_BOD
   "\n\n⚠️ *IMPORTANTE:*",
   "\n\n📅 *Fecha de vencimiento de la prórroga:* {{3}}\n\n⚠️ *IMPORTANTE:*",
 );
+export const PRORROGA_INCUMPLIDA_TEMPLATE_BODY = [
+  "Hola, {{1}}. Hemos identificado que no cumpliste con el compromiso de pago de tu última prórroga.",
+  "",
+  "Por este motivo, la posibilidad de solicitar nuevas prórrogas estará restringida durante {{2}} días, hasta el {{3}}.",
+  "",
+  "Recuerda que el cumplimiento de tus compromisos de pago te permite continuar disfrutando de nuestros beneficios.",
+  "",
+  "FINSER PAY.",
+].join("\n");
+export const PRORROGA_ACTIVADA_V3_TEMPLATE_BODY = [
+  "🔓 *FINSER PAY | PRÓRROGA ACTIVADA*",
+  "",
+  "Hola, *{{1}}* 👋",
+  "",
+  "✅ Su solicitud de prórroga por *{{2}} días* fue activada exitosamente.",
+  "",
+  "📅 *Fecha de vencimiento de la prórroga:* {{3}}",
+  "",
+  "Dispone de {{4}} días calendario después del vencimiento para cumplir el compromiso de pago completo. Durante ese período no podrá recibir una nueva prórroga.",
+  "",
+  "Si no cumple dentro de ese plazo, no podrá solicitar nuevas prórrogas durante {{5}} días calendario desde la determinación del incumplimiento, aunque pague después.",
+  "",
+  "💚 *FINSER PAY*",
+].join("\n");
 export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bienvenida: { language: "es", parameters: 1, imageEnv: null },
   "1_dia_falta": { language: "es", parameters: 2, imageEnv: null },
@@ -24,6 +48,8 @@ export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bloqueo: { language: "es", parameters: 0, imageEnv: "WHATSAPP_AUTOMATIONS_BLOQUEO_HEADER_IMAGE_URL" },
   prorroga_activada: { language: "es", parameters: 2, imageEnv: null },
   prorroga_activada_v2: { language: "es", parameters: 3, imageEnv: null },
+  prorroga_activada_v3: { language: "es", parameters: 5, imageEnv: null },
+  prorroga_incumplida: { language: "es", parameters: 3, imageEnv: null },
 } as const);
 export type MetaAutomationTemplate = keyof typeof META_AUTOMATION_TEMPLATES;
 export const META_AUTOMATION_SCOPE = Object.freeze({ phoneNumberId: "1162059967000416", wabaId: "2148284059050848" });

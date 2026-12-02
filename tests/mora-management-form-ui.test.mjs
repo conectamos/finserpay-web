@@ -129,6 +129,7 @@ function harness({ firstReference = "3001112233", secondReference = "3014445566"
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-side-panel") return { default: FinserSidePanel, FinserSidePanel };
+      if (name === "@/app/_components/mora-prorroga-compliance") return { MoraProrrogaComplianceAlert: () => null };
       if (name === "@/lib/analyst-mora-types") return typeModule.exports;
       if (name === "../mora-supports") return { default: MoraSupports };
       if (name === "./mora-portfolio-extension-actions") return { default: MoraPortfolioExtensionActions };

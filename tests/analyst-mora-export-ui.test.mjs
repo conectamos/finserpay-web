@@ -64,6 +64,7 @@ function harness({ scope = "overdue", total = 51, exportResponse = () => excel('
         },
       };
       if (name === "@/lib/analyst-mora-types") return types.exports;
+      if (name === "@/app/_components/mora-prorroga-compliance") return { MoraProrrogaComplianceAlert: () => null };
       if (name === "@/app/_components/finser-ui" || name === "lucide-react") return new Proxy({}, { get: (_, key) => String(key) });
       if (name.endsWith(".module.css")) return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       if (name.endsWith("mora-portfolio-extension-actions")) return { default: "ExtensionActions" };
