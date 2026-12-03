@@ -44,6 +44,7 @@ await import("./ensure-credit-welcome-voice-schema.mjs");
 await import("./ensure-cut-collection-schema.mjs");
 
 await import("./ensure-atencion-schema.mjs");
+await import("./ensure-atencion-payment-receipt-schema.mjs");
 // Preparing the native-request ledger does not activate automatic concessions.
 // The independent feature flag and activation floor are checked at runtime.
 const { ensureDianaExtensionRequestSchema } = await import("./ensure-diana-extension-request-schema.mjs");

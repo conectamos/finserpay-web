@@ -62,6 +62,26 @@ function userEnvelope(messages = [{ ...inbound, from: undefined, from_user_id: b
 function sign(body) { const raw = Buffer.from(typeof body === "string" ? body : JSON.stringify(body)); return [raw, `sha256=${createHmac("sha256", env.WHATSAPP_ATTENTION_APP_SECRET).update(raw).digest("hex")}`]; }
 function adapter(overrides = {}) { return createMetaAttentionAdapter({ env: { ...env }, now: () => now, fetch: async () => { throw new Error("Unexpected network request"); }, ...overrides }); }
 function json(body, status = 200) { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }); }
+
+test("botón o frase exacta firmada solicita comprobante; otros textos, listas y payloads no autorizan pagos ni identidad",()=>{
+  const a=adapter();
+  const parse=message=>a.parseWebhook(...sign(envelope([{...inbound,...message}]))).messages[0];
+  for(const message of [
+    {type:"button",button:{text:"YA REALICE EL PAGO",payload:"credito:999:documento:11111111"}},
+    {type:"interactive",interactive:{type:"button_reply",button_reply:{id:"untrusted",title:" Ya realicé el pago "}}},
+    {type:"text",text:{body:"YA REALICE EL PAGO"}},
+  ]){
+    const result=parse(message);assert.equal(result.paymentReceiptRequested,true);
+    assert.equal(result.from,phone);assert.equal(result.creditId,undefined);assert.equal(result.document,undefined);
+  }
+  for(const message of [
+    {type:"text",text:{body:"Ya realicé el pago, necesito ayuda"},paymentReceiptRequested:true},
+    {type:"button",button:{text:"Necesito ayuda",payload:"YA REALICE EL PAGO"}},
+    {type:"interactive",interactive:{type:"list_reply",list_reply:{id:"x",title:"YA REALICE EL PAGO"}}},
+  ])assert.equal(parse(message).paymentReceiptRequested,undefined);
+  const [raw]=sign(envelope([{...inbound,type:"button",button:{text:"YA REALICE EL PAGO"}}]));
+  assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
+});
 function transportMock(options = {}) {
   const requests = [];
   const transport = async (url, init) => {

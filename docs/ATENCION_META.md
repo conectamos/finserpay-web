@@ -20,6 +20,11 @@ pública sin cédula y reutilización de la ya consultada en la misma conversaci
 El reconocimiento automático por cédula del CRM y el envío de recibos por la IA
 requieren todavía un contexto autenticado y su propia integración.
 
+El flujo determinista del botón `YA REALICÉ EL PAGO` se documenta en
+[Recibo automático al confirmar pago](ATENCION_PAGO_RECIBO_AUTOMATICO.md).
+La comprobación y el envío corresponden al backend de FINSERPAY; Diana cede
+ese turno para evitar duplicar mensajes y mantiene sus demás reglas.
+
 El puente de eventos nativos y sus límites se describen en
 [ATENCION_DAPTA.md](ATENCION_DAPTA.md#respuestas-de-diana-mediante-eventos-nativos).
 
