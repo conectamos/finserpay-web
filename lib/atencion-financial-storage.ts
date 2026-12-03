@@ -19,6 +19,8 @@ type Credit = { id: number; folio: string; clienteNombre: string; clienteDocumen
   montoCredito: number; valorCuota: number; plazoMeses: number | null; frecuenciaPago: string | null; fechaPrimerPago: Date | string | null;
   fechaProximoPago: Date | string | null; planCapitalVigente: unknown; pazYSalvoEmitidoAt: Date | string | null };
 type Payment = { id: number; creditoId: number; valor: number; fechaAbono: Date | string; createdAt: Date | string; metodoPago: string; observacion: string | null };
+export type AttentionReceiptCredit = Credit;
+export type AttentionReceiptPayment = Payment;
 type OpenExtension = { id: string; creditoId: number; type: string; status: string; version: number; expiresOn: Date | string | null };
 type PrincipalQuote = { saldoCapitalAntes: number; saldoCapitalDespues: number; abonoCapital: number; cuotasEliminadas: number };
 const options = { isolationLevel: "ReadCommitted" as const, timeout: 30000, maxWait: 10000 };
@@ -113,6 +115,39 @@ async function receiptData(db: AttentionDb, actor: AttentionActor, conversationI
   if (!payment) throw new AttentionError("Este crédito no tiene un pago válido para generar el recibo.", 404);
   if (expectedPaymentId !== undefined && payment.id !== expectedPaymentId) throw new AttentionError("El último pago cambió. Revisa el recibo actualizado antes de enviarlo.", 409);
   return { ...scope, credit, payment, active };
+}
+
+/** Official receipt projection, shared by nominal readers and independently scoped system jobs. No actor or writes. */
+export async function buildAttentionPaymentReceiptPdfInput(db: AttentionDb, credit: Credit, payment: Payment, active: Payment[]) {
+  let principal: PrincipalQuote | null = null;
+  if (await optionalTable(db, "CreditPrincipalPaymentRevision")) {
+    const [revision] = await db.$queryRawUnsafe<{ resultado: { quote?: PrincipalQuote } }[]>(`SELECT resultado FROM "CreditPrincipalPaymentRevision" WHERE "creditoId"=$1 AND "abonoId"=$2 LIMIT 1`, credit.id, payment.id);
+    if (revision) {
+      principal = revision.resultado?.quote || null;
+      if (!principal || ![principal.saldoCapitalAntes, principal.saldoCapitalDespues, principal.abonoCapital, principal.cuotasEliminadas].every(v => typeof v === "number" && Number.isFinite(v) && v >= 0) || Math.round(principal.abonoCapital * 100) !== Math.round(payment.valor * 100)) throw new AttentionError("El recibo de capital requiere revisar su desglose registrado.", 409);
+    }
+  }
+  const audited = await readAuditedReceiptAllocation(db as Parameters<typeof readAuditedReceiptAllocation>[0], credit.id, payment.id, active.map(p => ({ id: p.id, valor: p.valor, fechaAbono: new Date(p.fechaAbono) })));
+  let earlyPayoff = /LIQUIDACI(?:O|Ó)N\s+ANTICIPADA/i.test(payment.observacion || "");
+  if (!earlyPayoff && await optionalTable(db, "WompiPaymentIntent")) {
+    const [intent] = await db.$queryRawUnsafe<{ cuotaNumeros: unknown; reference: string }[]>(`SELECT "cuotaNumeros",reference FROM "WompiPaymentIntent" WHERE "creditoId"=$1 AND "processedAbonoId"=$2 ORDER BY "createdAt" DESC LIMIT 1`, credit.id, payment.id);
+    earlyPayoff = !!intent && isWompiEarlyPayoffIntent(intent.cuotaNumeros, intent.reference);
+  }
+  const at = new Date(payment.fechaAbono).getTime();
+  const through = active.filter(p => new Date(p.fechaAbono).getTime() < at || new Date(p.fechaAbono).getTime() === at && p.id <= payment.id);
+  const last = [...active].sort((a,b) => new Date(b.fechaAbono).getTime()-new Date(a.fechaAbono).getTime() || b.id-a.id)[0];
+  const closesCredit = Boolean(last?.id === payment.id && credit.pazYSalvoEmitidoAt);
+  const pdf: ClientPaymentReceiptPdfInput = {
+    receiptNumber: `RP-${credit.folio}-${payment.id}`, documentCreatedAt: new Date(payment.createdAt), paymentDate: new Date(payment.fechaAbono), paymentMethod: payment.metodoPago, paymentAmount: payment.valor,
+    clientName: credit.clienteNombre, clientDocument: credit.clienteDocumento || "", creditFolio: credit.folio, numeroCreditoVisible: (await numbers(db, [credit])).get(credit.id),
+    totalPaidThroughPayment: through.reduce((sum,p) => sum+p.valor,0), paymentSequence: through.length,
+    paymentType: principal ? "PRINCIPAL" : audited ? "AUDITED_RECONCILIATION" : earlyPayoff ? "EARLY_PAYOFF" : "PAYMENT",
+    principalPayment: principal ? { capitalBefore: principal.saldoCapitalAntes, capitalAfter: principal.saldoCapitalDespues, capitalApplied: principal.abonoCapital, eliminatedInstallments: principal.cuotasEliminadas } : undefined,
+    auditedPayment: audited ? { document: audited.document, ordinaryInstallment: audited.ordinaryInstallment, extraordinaryPrincipal: audited.extraordinaryPrincipal,
+      additionalInterest: audited.additionalInterest, lateFee: audited.lateFee, otherCharges: audited.otherCharges, sourceType: audited.sourceType, sourceComponents: audited.sourceComponents } : undefined,
+    creditClosed: closesCredit, settledAt: closesCredit ? new Date(credit.pazYSalvoEmitidoAt!) : null,
+  };
+  return { pdf, fileName: `recibo-pago-${credit.id}-${payment.id}.pdf` };
 }
 
 export function createAttentionFinancialStore(database: AttentionDatabase, settings: { now?: () => Date } = {}) {
@@ -222,32 +257,9 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
     async receipt(actor: AttentionActor, conversationId: string, creditId: number, expectedPaymentId?: number, expectedVersion?: number) {
       return transact(async db => {
         const { credit, payment, active, actor: currentActor, conversation } = await receiptData(db, actor, conversationId, creditId, expectedPaymentId, expectedVersion);
-        let principal: PrincipalQuote | null = null;
-        if (await optionalTable(db, "CreditPrincipalPaymentRevision")) {
-          const [revision] = await db.$queryRawUnsafe<{ resultado: { quote?: PrincipalQuote } }[]>(`SELECT resultado FROM "CreditPrincipalPaymentRevision" WHERE "creditoId"=$1 AND "abonoId"=$2 LIMIT 1`, credit.id, payment.id);
-          if (revision) {
-            principal = revision.resultado?.quote || null;
-            if (!principal || ![principal.saldoCapitalAntes, principal.saldoCapitalDespues, principal.abonoCapital, principal.cuotasEliminadas].every(v => typeof v === "number" && Number.isFinite(v) && v >= 0) || Math.round(principal.abonoCapital * 100) !== Math.round(payment.valor * 100)) throw new AttentionError("El recibo de capital requiere revisar su desglose registrado.", 409);
-          }
-        }
-        const audited = await readAuditedReceiptAllocation(db as Parameters<typeof readAuditedReceiptAllocation>[0], credit.id, payment.id, active.map(p => ({ id: p.id, valor: p.valor, fechaAbono: new Date(p.fechaAbono) })));
-        let earlyPayoff = /LIQUIDACI(?:O|Ó)N\s+ANTICIPADA/i.test(payment.observacion || "");
-        if (!earlyPayoff && await optionalTable(db, "WompiPaymentIntent")) {
-          const [intent] = await db.$queryRawUnsafe<{ cuotaNumeros: unknown; reference: string }[]>(`SELECT "cuotaNumeros",reference FROM "WompiPaymentIntent" WHERE "creditoId"=$1 AND "processedAbonoId"=$2 ORDER BY "createdAt" DESC LIMIT 1`, credit.id, payment.id);
-          earlyPayoff = !!intent && isWompiEarlyPayoffIntent(intent.cuotaNumeros, intent.reference);
-        }
-        const pdf: ClientPaymentReceiptPdfInput = {
-          receiptNumber: `RP-${credit.folio}-${payment.id}`, documentCreatedAt: new Date(payment.createdAt), paymentDate: new Date(payment.fechaAbono), paymentMethod: payment.metodoPago, paymentAmount: payment.valor,
-          clientName: credit.clienteNombre, clientDocument: credit.clienteDocumento || "", creditFolio: credit.folio, numeroCreditoVisible: (await numbers(db, [credit])).get(credit.id),
-          totalPaidThroughPayment: active.reduce((sum, p) => sum + p.valor, 0), paymentSequence: active.length,
-          paymentType: principal ? "PRINCIPAL" : audited ? "AUDITED_RECONCILIATION" : earlyPayoff ? "EARLY_PAYOFF" : "PAYMENT",
-          principalPayment: principal ? { capitalBefore: principal.saldoCapitalAntes, capitalAfter: principal.saldoCapitalDespues, capitalApplied: principal.abonoCapital, eliminatedInstallments: principal.cuotasEliminadas } : undefined,
-          auditedPayment: audited ? { document: audited.document, ordinaryInstallment: audited.ordinaryInstallment, extraordinaryPrincipal: audited.extraordinaryPrincipal,
-            additionalInterest: audited.additionalInterest, lateFee: audited.lateFee, otherCharges: audited.otherCharges, sourceType: audited.sourceType, sourceComponents: audited.sourceComponents } : undefined,
-          creditClosed: Boolean(credit.pazYSalvoEmitidoAt), settledAt: credit.pazYSalvoEmitidoAt ? new Date(credit.pazYSalvoEmitidoAt) : null,
-        };
+        const receipt = await buildAttentionPaymentReceiptPdfInput(db,credit,payment,active);
         await financialAudit(db, currentActor, conversationId, "PAYMENT_RECEIPT_VIEWED", { creditId: credit.id, paymentId: payment.id });
-        return { pdf, paymentId: payment.id, version: conversation.version, fileName: `recibo-pago-${credit.id}-${payment.id}.pdf` };
+        return { ...receipt, paymentId: payment.id, version: conversation.version };
       });
     },
     async revalidateReceiptSend(db: AttentionDb, actor: AttentionActor, row: MetaReply, creditId: number, paymentId: number) {

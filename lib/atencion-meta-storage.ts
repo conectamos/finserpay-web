@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AttentionError, assertAttentionActor, attentionText, attentionUuid } from "./atencion-core";
 import type { AttentionActor, AttentionMessage } from "./atencion-types";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
-import type { MetaScope, MetaWebhookEvents, MetaDeliveryStatus } from "./atencion-meta";
+import type { MetaScope, MetaWebhookEvents, MetaDeliveryStatus, MetaInboundMessage } from "./atencion-meta";
 import { META_ATTENTION_LINE } from "./atencion-meta";
 import { applyWhatsAppAutomationDelivery } from "./whatsapp-automation-meta-storage";
 import { compileMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -55,6 +55,8 @@ export type MetaReply = {
   createdAt: Date | string; updatedAt: Date | string; attempts: number;
 };
 export type AttentionMetaStorageOptions = { scope: MetaScope; sendingEnabled?: boolean; cutoverConfirmed?: boolean; now?: () => Date;
+  onPaymentReceiptRequested?: (db: AttentionDb, input: {conversationId:string;message:MetaInboundMessage;scope:MetaScope}) => Promise<void | boolean>;
+  onPaymentReceiptDelivery?: (db: AttentionDb, event: MetaDeliveryStatus, scope: MetaScope) => Promise<boolean>;
   beforeReplySend?: (db: AttentionDb, actor: AttentionActor, reply: MetaReply) => Promise<void> };
 const transactionOptions = { isolationLevel: "ReadCommitted" as const, timeout: 30000, maxWait: 10000 };
 const rank: Record<string, number> = { queued: 0, sending: 0, uncertain: 0, failed: 0, accepted: 1, sent: 2, delivered: 3, read: 4 };
@@ -337,7 +339,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
     let applied=0;
     for(const row of receipts.reverse()){
       const event={...row,timestamp:date(row.timestamp),errorCodes:row.errorCode?[Number(row.errorCode)]:[],requestId:row.requestId??undefined};
-      if(await applyDelivery(db,event)||await applyAutomationDelivery(db,event)||await applyEchoDelivery(db,event))applied++;
+      if(await applyDelivery(db,event)||await applyAutomationDelivery(db,event)||await options.onPaymentReceiptDelivery?.(db,event,scope)||await applyEchoDelivery(db,event))applied++;
     }
     return applied;
   }
@@ -469,6 +471,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             "closedAt"=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN NULL ELSE "closedAt" END,
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
+          if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);
           if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);
         }
@@ -492,7 +495,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           await db.$queryRawUnsafe(`INSERT INTO "AttentionMetaDelivery"(id,"phoneNumberId","wabaId",wamid,recipient,status,"eventAt","errorCode","requestId")
             VALUES($1::uuid,$2,$3,$4,$5,$6,$7::timestamptz,$8,$9::uuid) ON CONFLICT("phoneNumberId",wamid,status,"eventAt") DO NOTHING RETURNING id`,
           randomUUID(),scope.phoneNumberId,scope.wabaId,event.id,persistedRecipient,event.status,event.timestamp,event.errorCodes?.[0]?.toString() ?? null,event.requestId ?? null);
-          if(await applyDelivery(db,event) || await applyAutomationDelivery(db,event) || await applyEchoDelivery(db,event)) statusesApplied++;
+          if(await applyDelivery(db,event) || await applyAutomationDelivery(db,event) || await options.onPaymentReceiptDelivery?.(db,event,scope) || await applyEchoDelivery(db,event)) statusesApplied++;
         }
         return {messagesImported,echoesImported,statusesApplied};
       });

@@ -21,6 +21,7 @@ export type MetaInboundMessage = {
   id: string; from: string; phone: string | null; name: string | null; timestamp: string;
   userId?: string | null; username?: string | null;
   type: "text" | MetaMediaKind; text?: string; replyToId?: string;
+  paymentReceiptRequested?: true;
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
 };
 /** A message sent from the business app, not a customer message or a CRM actor. */
@@ -163,20 +164,24 @@ function mediaHash(value: unknown): string | undefined {
   const hash = str(value);
   return /^(?:[a-f0-9]{64}|[A-Za-z0-9+/]{43}=)$/i.test(hash) ? hash : undefined;
 }
-function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId"> | null {
+function paymentReceiptLabel(text: string | undefined) {
+  return typeof text==="string"&&text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase()==="YA REALICE EL PAGO";
+}
+function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested"> | null {
   const context = WAMID.test(str(dict(message.context).id)) ? { replyToId: str(dict(message.context).id) } : {};
   if (message.type === "text") {
     const text = safeText(dict(message.text).body, 16_000);
-    return text ? { ...context, type: "text", text } : null;
+    return text ? { ...context, type: "text", text,...(paymentReceiptLabel(text)?{paymentReceiptRequested:true as const}:{}) } : null;
   }
-  // Display the customer's visible reply only. Button payloads/IDs never become
-  // commands, actor identity or application actions.
+  // Payloads and IDs never supply identity, credit IDs or payment facts. Only
+  // this explicit customer button requests a server-side receipt lookup.
   if (message.type === "button" || message.type === "interactive") {
     const interactive=dict(message.interactive),kind=str(interactive.type);
     const label=message.type === "button" ? dict(message.button).text
       : ["button_reply","list_reply"].includes(kind) ? dict(interactive[kind]).title : undefined;
     const text=safeText(label,4096);
-    return text ? {...context,type:"text",text} : null;
+    const paymentReceiptRequested=(message.type==="button"||kind==="button_reply")&&paymentReceiptLabel(text);
+    return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{})} : null;
   }
   if (!["image", "audio", "video", "document", "sticker"].includes(str(message.type))) return null;
   const type = message.type as MetaMediaKind, media = dict(message[type]), mimeType = mime(media.mime_type);

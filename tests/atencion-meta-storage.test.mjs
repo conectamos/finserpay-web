@@ -117,6 +117,31 @@ async function fixture(t,opts={}){
   return {db,database,meta,legacy,ingest,assign,input,queue,queries,advance:ms=>{clock=new Date(clock.getTime()+ms)}};
 }
 
+test("el botón encola dentro de la misma transacción y un webhook duplicado no encola otra solicitud",async t=>{
+  const queued=[];const f=await fixture(t,{onPaymentReceiptRequested:async(db,input)=>{
+    const [message]=await db.$queryRawUnsafe('SELECT id FROM "AttentionMessage" WHERE "metaWamid"=$1',input.message.id);
+    assert.ok(message);queued.push(input);
+  }});
+  const click=inbound({text:"YA REALICE EL PAGO",paymentReceiptRequested:true});
+  const conversation=await f.ingest(click);await f.ingest(click);
+  await f.ingest(inbound({text:"YA REALICE EL PAGO"}));
+  assert.equal(queued.length,1);assert.equal(queued[0].conversationId,conversation.id);assert.deepEqual(queued[0].scope,scope);
+});
+
+test("un fallo al encolar el recibo revierte el ingreso para permitir el reintento firmado de Meta",async t=>{
+  const f=await fixture(t,{onPaymentReceiptRequested:async()=>{throw new Error("Queue unavailable");}});
+  await assert.rejects(f.ingest(inbound({text:"YA REALICE EL PAGO",paymentReceiptRequested:true})),/Queue unavailable/);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "AttentionMessage"')).rows[0].n,0);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "AttentionConversation"')).rows[0].n,0);
+});
+
+test("el acuse de recibo llega al hook de automatización con el scope firmado",async t=>{
+  const statuses=[];const f=await fixture(t,{onPaymentReceiptDelivery:async(_db,event,currentScope)=>{statuses.push({event,currentScope});return true;}});
+  const event={id:"wamid.payment-receipt-ack",recipient:contact,timestamp:instant,status:"delivered",errorCodes:[]};
+  const result=await f.meta.ingest({...events([]),statuses:[event]});
+  assert.equal(result.statusesApplied,1);assert.equal(statuses.length,1);assert.deepEqual(statuses[0].currentScope,scope);
+});
+
 test("webhook enlaza solo teléfono exacto único, preserva asignación y deduplica wamid",async t=>{
   const f=await fixture(t);await f.legacy.importAttentionSnapshots(central,[snapshot()]);
   const id=(await f.db.query('SELECT id FROM "AttentionConversation"')).rows[0].id;await f.assign(id);

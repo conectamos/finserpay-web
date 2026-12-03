@@ -185,7 +185,10 @@ export async function attentionMetaRuntime() {
   if (!scope) throw new AttentionError("La conexión de Meta para Atención está pendiente de configurar.", 503);
   const status = adapter.status();
   const { default: prisma } = await import("./prisma");
+  const receipts=process.env.ATENCION_PAYMENT_RECEIPT_AUTOMATION_ENABLED==="true"
+    ?await import("./atencion-payment-receipt-storage"):null;
   const store = createAttentionMetaStore(prisma as unknown as AttentionDatabase, { scope,
-    sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed });
+    sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
+    ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt,onPaymentReceiptDelivery:receipts.applyAttentionPaymentReceiptDelivery}:{}) });
   return { adapter, store, service: createAttentionMetaService(store, adapter,createAttentionCollectionTemplateStore(prisma as unknown as AttentionDatabase)) };
 }
