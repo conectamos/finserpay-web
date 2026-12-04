@@ -7,28 +7,33 @@ import { installMoraExceptionRequestSchema } from "../scripts/mora-exception-req
 async function fixture(t) {
   const db = new PGlite();
   t.after(() => db.close());
-  await db.exec(`CREATE TABLE "Credito" (id INTEGER PRIMARY KEY, folio TEXT, "clienteNombre" TEXT, "clienteTelefono" TEXT, estado TEXT);
+  await db.exec(`CREATE TABLE "Credito" (id INTEGER PRIMARY KEY, folio TEXT, "clienteNombre" TEXT, "clienteTelefono" TEXT, estado TEXT,"clienteDocumento" TEXT);
+    CREATE TABLE "CreditoAbono" (id SERIAL PRIMARY KEY,"creditoId" INTEGER REFERENCES "Credito"(id),valor NUMERIC(20,2),
+      estado TEXT DEFAULT 'ACTIVO',"fechaAbono" TIMESTAMP,"anuladoAt" TIMESTAMP);
     CREATE TABLE "Usuario" (id INTEGER PRIMARY KEY, nombre TEXT);
     INSERT INTO "Usuario" VALUES (1,'Administradora real'),(2,'Analista real');`);
   const client = { query: (sql, values = []) => db.query(sql, values) };
   await installMoraExceptionRequestSchema(client);
+  // These notification contracts intentionally precede the prospective V3
+  // compliance policy. Keep both the rollout and request creation dates fixed.
+  await db.exec(`UPDATE "MoraExtensionCompliancePolicy" SET "effectiveFrom"='2026-12-01T00:00:00Z'`);
   let nextCreditId = 77;
   async function insert({ status = "APPROVED", type = "PRORROGA", source = "ANALYST_REQUEST",
     at = "2026-10-03T17:00:00.000Z", expiresOn = "2026-10-06", installmentDueDate = "2026-10-02", system = false, userId = 1 } = {}, connection = db) {
     const id = randomUUID(), creditId = nextCreditId++;
-    await connection.query(`INSERT INTO "Credito" VALUES ($1,$2,'Cliente sintético','3001234567','ACTIVO')`, [creditId, `FC-${creditId}`]);
+    await connection.query(`INSERT INTO "Credito"(id,folio,"clienteNombre","clienteTelefono",estado) VALUES ($1,$2,'Cliente sintético','3001234567','ACTIVO')`, [creditId, `FC-${creditId}`]);
     const pending = status === "PENDING", direct = source === "CENTRAL_DIRECT", systemKey = system ? "SYSTEM_DIANA" : null;
     await connection.query(`INSERT INTO "CreditMoraExceptionRequest"
       (id,"creditoId",type,status,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,
-       "createdByUserId","createdBySystemKey","createdByName","decidedByUserId","decidedBySystemKey","decidedByName","decidedAt","createIdempotencyKey","createRequestHash")
+       "createdByUserId","createdBySystemKey","createdByName","decidedByUserId","decidedBySystemKey","decidedByName","decidedAt","createIdempotencyKey","createRequestHash","createdAt")
       VALUES ($1::uuid,$2,$3,$4,$5,$6,$7::date,$8::date,$9,$10::date,'Compromiso confirmado','Seguimiento documentado',
-        $11,$12,$13,$14,$15,$16,$17::timestamptz,$18::uuid,$19)`,
+        $11,$12,$13,$14,$15,$16,$17::timestamptz,$18::uuid,$19,$20::timestamptz)`,
     [id, creditId, type, status, source, direct ? null : 1, direct ? null : installmentDueDate, expiresOn,
       direct || source === "SYSTEM_DIANA_REQUEST" ? null : 100,
       direct || source === "SYSTEM_DIANA_REQUEST" ? null : expiresOn,
       system ? null : userId, systemKey, system ? "Diana" : userId === 2 ? "Analista real" : "Administradora real",
       pending || system ? null : userId, pending ? null : systemKey,
-      pending ? null : system ? "Diana" : userId === 2 ? "Analista real" : "Administradora real", pending ? null : at, randomUUID(), "a".repeat(64)]);
+      pending ? null : system ? "Diana" : userId === 2 ? "Analista real" : "Administradora real", pending ? null : at, randomUUID(), "a".repeat(64), at]);
     return { id, creditId };
   }
   const read = async (id, connection = db) => (await connection.query(`SELECT "activationWhatsApp" FROM "CreditMoraExceptionRequest" WHERE id=$1::uuid`, [id])).rows[0]?.activationWhatsApp;
