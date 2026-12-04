@@ -9,15 +9,15 @@ const compiled = ts.transpileModule(readFileSync(new URL("../app/dashboard/aprob
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function harness({ centralAdmin = true, product = "IPHONE", detailProduct = product, deferDetails = false, compliance, detailComplianceById = {} } = {}) {
+function harness({ centralAdmin = true, product = "IPHONE", detailProduct = product, deferDetails = false, compliance, detailComplianceById = {}, extraCandidates = false, deferCreates = false, createFailures = 0 } = {}) {
   const components = Object.fromEntries(["Badge", "Button", "Card", "DataTable", "EmptyState", "Input", "LoadingState", "PageHeader", "Select", "StatusPill", "Tabs"]
     .map(name => [name, Object.defineProperty(() => null, "name", { value: name })]));
   const ConfirmDialog = () => null, MoraSupports = () => null;
   const stubs = new Set([...Object.values(components), ConfirmDialog, MoraSupports]);
   const node = (type, props) => typeof type === "function" && !stubs.has(type) ? type(props) : { type, props };
   const slots = [], effects = [], requests = [], scrolls = [];
-  const pendingDetails = new Map();
-  let cursor = 0, dirty = false, tree;
+  const pendingDetails = new Map(), pendingCreates = [];
+  let cursor = 0, dirty = false, tree, createCount = 0, uuid = 0;
   const same = (before, after) => before?.length === after?.length && before.every((value, index) => Object.is(value, after[index]));
   const hooks = {
     useState(initial) {
@@ -44,11 +44,17 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
   const loaded = { exports: {} };
   runInNewContext(compiled, {
     module: loaded, exports: loaded.exports, AbortController, URLSearchParams, Intl, Date, Number, Error,
-    crypto: { randomUUID: () => "local-test-only" },
+    crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}` },
     window: { scrollY: 420, scrollTo: position => scrolls.push(position.top) },
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method || "GET", body: options.body });
       let payload;
+      if (url === "/api/aprobaciones/excepciones-mora" && options.method === "POST") {
+        const attempt = ++createCount, body = JSON.parse(options.body);
+        if (deferCreates) await new Promise(resolve => pendingCreates.push(resolve));
+        if (attempt <= createFailures) return { ok: false, status: 409, json: async () => ({ ok: false, error: "El bloqueo cambió. Actualiza el expediente antes de autorizar." }) };
+        return { ok: true, json: async () => ({ ok: true, item: { ...item, creditoId: body.creditoId, type: body.type, expiresOn: body.expiresOn } }) };
+      }
       const target = items.find(entry => url === "/api/aprobaciones/excepciones-mora/" + entry.id);
       if (target) {
         const replacement = deferDetails
@@ -56,8 +62,11 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
           : undefined;
         const result = items.find(entry => entry.id === replacement) ?? target;
         payload = { ok: true, item: result, history: [], compliance: detailComplianceById[result.id], credit: result === item ? { ...credit, producto: detailProduct } : secondCredit };
-      } else if (url.includes("/creditos?q=") || url.startsWith("/api/aprobaciones/cartera-mora?q=")) payload = { ok: true, items: [credit] };
-      else if (url.includes("?creditoId=")) payload = { ...list, credit, eligibility: { compliance, promise: { amount: 100000, date: "2026-10-21" }, excepcion: { canRequest: true }, prorroga: { canRequest: true } } };
+      } else if (url.includes("/creditos?q=") || url.startsWith("/api/aprobaciones/cartera-mora?q=")) payload = { ok: true, items: extraCandidates ? [credit, secondCredit] : [credit] };
+      else if (url.includes("?creditoId=")) {
+        const selected = new URLSearchParams(url.split("?")[1]).get("creditoId") === "88" ? secondCredit : credit;
+        payload = { ...list, credit: selected, eligibility: { compliance, promise: { amount: 100000, date: "2026-10-21" }, excepcion: { canRequest: true }, prorroga: { canRequest: true } } };
+      }
       else if (url.startsWith("/api/aprobaciones/excepciones-mora?")) payload = list;
       else throw new Error("Petición inesperada: " + url);
       return { ok: true, json: async () => payload };
@@ -108,7 +117,14 @@ function harness({ centralAdmin = true, product = "IPHONE", detailProduct = prod
     input.props.onChange({ target: { value: "00111222333" } }); render();
     byClass("candidateSearch").props.onSubmit({ preventDefault() {} }); await settle();
   };
-  return { start, settle, click, find, byClass, nodes, text, requests, searchCandidates, render, openDetail, rowButton, rowTriggers, detail, pendingDetails, button, scrolls };
+  const label = name => find(value => value.type === "label" && text(value).trim().startsWith(name));
+  const field = name => nodes(label(name)).find(value => value.type === components.Input || value.type === "textarea" || value.type === "input");
+  const change = (name, value) => { const input = field(name); assert.ok(input, name); input.props.onChange({ target: input.props.type === "checkbox" ? { checked: value } : { value } }); render(); };
+  const dialog = () => find(value => value.type === ConfirmDialog && value.props.open);
+  const selectCandidate = async (index = 0) => { nodes(byClass("candidates")).filter(value => value.type === "button")[index].props.onClick(); render(); await settle(); };
+  const submitCreate = async () => { byClass("form").props.onSubmit({ preventDefault() {} }); render(); await settle(); };
+  return { start, settle, click, find, byClass, nodes, text, requests, searchCandidates, render, openDetail, rowButton, rowTriggers, detail, pendingDetails, button, scrolls,
+    field, change, dialog, selectCandidate, submitCreate, pendingCreates, setCompliance(value) { compliance = value; } };
 }
 
 for (const [product, label, icon] of [["IPHONE", "iPhone", "/assets/dashboard/apple.svg"], ["ANDROID", "Android", "/assets/dashboard/android.svg"], [null, "Sin identificar", null]]) {
@@ -274,4 +290,105 @@ test("nueva prórroga central exige vencimiento aunque antes estuviera seleccion
   ui.byClass("form").props.onSubmit({ preventDefault() {} }); await ui.settle();
   const sent = ui.requests.find(request => request.method === "POST"); assert.ok(sent);
   assert.equal(JSON.parse(sent.body).expiresOn, "2026-10-21"); assert.equal(JSON.parse(sent.body).type, "PRORROGA");
+});
+
+const overrideLabel = "Autorizar esta solicitud durante el bloqueo";
+const overrideReasonLabel = "Motivo de la autorización excepcional";
+const overrideReason = "Autorización excepcional central con soporte revisado";
+const blockedCompliance = (phase = "TOLERANCE", patch = {}) => ({ phase, requestId: "prior-compliance-77", canAuthorize: true, canRelease: phase === "RESTRICTED", paymentDateReview: false, ...patch });
+const createButton = ui => ui.nodes(ui.byClass("form")).find(node => node.type?.name === "Button" && node.props.type === "submit");
+function chooseKind(ui, value) {
+  ui.find(node => node.type?.name === "Select" && ["EXCEPCION", "PRORROGA"].includes(node.props.value)).props.onChange({ target: { value } });
+  ui.render();
+}
+async function readyOverride(options = {}) {
+  const ui = harness({ compliance: blockedCompliance(), ...options });
+  await ui.start(); await ui.searchCandidates(); await ui.selectCandidate();
+  return ui;
+}
+function agreeOverride(ui) { ui.change(overrideLabel, true); ui.change(overrideReasonLabel, overrideReason); }
+
+for (const phase of ["TOLERANCE", "RESTRICTED"]) for (const kind of ["EXCEPCION", "PRORROGA"]) {
+  test(`central: ${phase} permite ${kind} sólo con aceptación, motivo y confirmación de esta solicitud`, async () => {
+    const compliance = blockedCompliance(phase), before = structuredClone(compliance);
+    const ui = await readyOverride({ compliance }); chooseKind(ui, kind);
+    assert.ok(ui.field(overrideLabel)); assert.equal(ui.field(overrideLabel).props.checked, false);
+    assert.equal(createButton(ui).props.disabled, true);
+    await ui.submitCreate(); assert.equal(ui.dialog(), undefined);
+    ui.change(overrideLabel, true);
+    const reason = ui.field(overrideReasonLabel); assert.ok(reason); assert.equal(reason.props.minLength, 5); assert.equal(reason.props.maxLength, 1000);
+    ui.change(overrideReasonLabel, "abc"); assert.equal(createButton(ui).props.disabled, true);
+    await ui.submitCreate(); assert.equal(ui.dialog(), undefined);
+    ui.change(overrideReasonLabel, overrideReason); assert.equal(createButton(ui).props.disabled, false);
+    await ui.submitCreate(); const confirmation = ui.dialog(); assert.ok(confirmation);
+    assert.ok(ui.requests.every(request => request.method === "GET"));
+    assert.match(confirmation.props.description, /historial/i);
+    assert.ok(ui.find(node => node.props["data-compliance-request"] === compliance.requestId));
+    confirmation.props.onConfirm(); await ui.settle();
+    const writes = ui.requests.filter(request => request.method !== "GET"); assert.equal(writes.length, 1);
+    assert.equal(writes[0].url, "/api/aprobaciones/excepciones-mora"); assert.equal(writes[0].method, "POST");
+    const sent = JSON.parse(writes[0].body);
+    assert.deepEqual(sent.complianceOverride, { requestId: compliance.requestId, reason: overrideReason });
+    assert.equal(sent.creditoId, 77); assert.equal(sent.type, kind); assert.equal(sent.expiresOn, kind === "PRORROGA" ? "2026-10-21" : null);
+    assert.match(sent.idempotencyKey, /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i);
+    assert.deepEqual(compliance, before); assert.ok(ui.detail());
+    assert.ok(!ui.requests.some(request => request.url.includes("levantar-restriccion")));
+  });
+}
+
+for (const scenario of [
+  { label: "analista aunque el dato de capability esté presente", centralAdmin: false, compliance: blockedCompliance() },
+  { label: "central sin capability del servidor", compliance: blockedCompliance("RESTRICTED", { canAuthorize: false }) },
+  { label: "central con fecha efectiva pendiente", compliance: blockedCompliance("TOLERANCE", { paymentDateReview: true }) },
+]) test(`no autoriza: ${scenario.label}`, async () => {
+  const ui = await readyOverride(scenario);
+  assert.equal(ui.field(overrideLabel), undefined); assert.equal(ui.field(overrideReasonLabel), undefined);
+  for (const kind of ["EXCEPCION", "PRORROGA"]) {
+    chooseKind(ui, kind); assert.equal(createButton(ui).props.disabled, true);
+    await ui.submitCreate(); assert.equal(ui.dialog(), undefined);
+  }
+  assert.ok(ui.requests.every(request => request.method === "GET"));
+});
+
+test("confirmación excepcional pendiente no duplica la autorización ni habilita otras gestiones", async () => {
+  const ui = await readyOverride({ deferCreates: true }); agreeOverride(ui);
+  await ui.submitCreate(); const confirm = ui.dialog().props.onConfirm;
+  confirm(); confirm(); await ui.settle();
+  assert.equal(ui.requests.filter(request => request.method === "POST").length, 1);
+  assert.equal(ui.dialog().props.busy, true); assert.equal(createButton(ui).props.disabled, true);
+  ui.pendingCreates.shift()(); await ui.settle();
+  assert.ok(ui.detail()); assert.equal(ui.dialog(), undefined);
+});
+
+test("rechazo por bloqueo cambiado no simula una autorización ni levanta el cumplimiento", async () => {
+  const ui = await readyOverride({ createFailures: 1 }); agreeOverride(ui);
+  await ui.submitCreate(); ui.dialog().props.onConfirm(); await ui.settle();
+  assert.match(ui.text(ui.byClass("panelContent")), /El bloqueo cambió/);
+  assert.equal(ui.detail(), undefined); assert.equal(ui.dialog(), undefined);
+  assert.ok(ui.find(node => node.props["data-compliance-request"] === "prior-compliance-77"));
+  assert.equal(ui.requests.filter(request => request.method === "POST").length, 1);
+  assert.ok(!ui.requests.some(request => request.url.includes("levantar-restriccion")));
+});
+
+for (const change of ["tipo", "fecha", "crédito", "bloqueo"]) test(`la autorización explícita no se reutiliza al cambiar ${change}`, async () => {
+  const ui = await readyOverride({ extraCandidates: true }); chooseKind(ui, "PRORROGA"); agreeOverride(ui);
+  assert.equal(createButton(ui).props.disabled, false);
+  if (change === "tipo") chooseKind(ui, "EXCEPCION");
+  else if (change === "fecha") ui.change("Vencimiento", "2026-10-22");
+  else if (change === "crédito") await ui.selectCandidate(1);
+  else { ui.setCompliance(blockedCompliance("TOLERANCE", { requestId: "new-compliance-77" })); ui.click("Actualizar"); await ui.settle(); }
+  assert.equal(ui.field(overrideLabel).props.checked, false);
+  const reason = ui.field(overrideReasonLabel); if (reason) assert.equal(reason.props.value, "");
+  assert.equal(createButton(ui).props.disabled, true);
+  await ui.submitCreate(); assert.equal(ui.dialog(), undefined);
+  assert.ok(ui.requests.every(request => request.method === "GET"));
+});
+
+test("una confirmación obsoleta no aplica el consentimiento a una fecha distinta", async () => {
+  const ui = await readyOverride(); chooseKind(ui, "PRORROGA"); agreeOverride(ui);
+  await ui.submitCreate(); const staleConfirm = ui.dialog().props.onConfirm;
+  ui.change("Vencimiento", "2026-10-22"); assert.equal(ui.dialog(), undefined);
+  staleConfirm(); await ui.settle();
+  assert.ok(ui.requests.every(request => request.method === "GET"));
+  assert.equal(createButton(ui).props.disabled, true);
 });

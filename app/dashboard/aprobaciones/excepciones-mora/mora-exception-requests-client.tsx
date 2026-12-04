@@ -106,7 +106,11 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const [searching, setSearching] = useState(false);
   const [confirm, setConfirm] = useState<"APPROVE" | "REJECT" | "EDIT" | "CANCEL" | null>(null);
   const [amendment, setAmendment] = useState<AmendmentDraft | null>(null);
+  const [complianceConsent, setComplianceConsent] = useState(false);
+  const [complianceReason, setComplianceReason] = useState("");
+  const [complianceConfirmation, setComplianceConfirmation] = useState<string | null>(null);
   const createKey = useRef<string | null>(null);
+  const currentComplianceReview = useRef<string | null>(null);
   const changeKey = useRef<{ intent: string; key: string } | null>(null);
   const submitting = useRef(false);
   const candidateController = useRef<AbortController | null>(null);
@@ -212,7 +216,17 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   const selectedCreditLoaded = Boolean(preflight?.credit && preflight.credit.id === creditId);
   const finiteAuthorization = kind === "PRORROGA" || !noExpiry;
   const complianceBlocked = eligibility?.compliance?.phase === "TOLERANCE" || eligibility?.compliance?.phase === "RESTRICTED";
-  const allowed = selectedCreditLoaded && !complianceBlocked && (centralAdmin || (kind === "PRORROGA" ? eligibility?.prorroga.canRequest : eligibility?.excepcion.canRequest));
+  const canAuthorizeCompliance = centralAdmin && complianceBlocked && eligibility?.compliance?.canAuthorize === true
+    && !eligibility.compliance.paymentDateReview && Boolean(eligibility.compliance.requestId);
+  const complianceScope = JSON.stringify({ creditId, kind, expiresOn, noExpiry, amount: eligibility?.promise.amount,
+    requestId: eligibility?.compliance?.requestId, phase: eligibility?.compliance?.phase,
+    toleranceEndsOn: eligibility?.compliance?.toleranceEndsOn, enabledOn: eligibility?.compliance?.enabledOn,
+    canAuthorizeCompliance });
+  useEffect(() => { setComplianceConsent(false); setComplianceReason(""); setComplianceConfirmation(null); }, [complianceScope]);
+  const complianceAuthorized = canAuthorizeCompliance && complianceConsent && complianceReason.trim().length >= 5 && complianceReason.trim().length <= 1000;
+  const complianceReview = JSON.stringify({ scope: complianceScope, consent: complianceConsent, reason: complianceReason.trim() });
+  currentComplianceReview.current = complianceAuthorized ? complianceReview : null;
+  const allowed = selectedCreditLoaded && (!complianceBlocked || complianceAuthorized) && (centralAdmin || (kind === "PRORROGA" ? eligibility?.prorroga.canRequest : eligibility?.excepcion.canRequest));
   const blockedReason = kind === "PRORROGA" ? eligibility?.prorroga.blockedReason : eligibility?.excepcion.blockedReason;
   const maxDate = !centralAdmin && kind === "PRORROGA" ? eligibility?.maxExpiresOn || undefined : undefined;
   const minDate = !centralAdmin && kind === "PRORROGA" ? eligibility?.minExpiresOn || today : today;
@@ -258,16 +272,22 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
   }
   async function submit(event: FormEvent) {
     event.preventDefault(); if (submitting.current || !creditId || !allowed) return;
+    if (canAuthorizeCompliance) { setComplianceConfirmation(complianceReview); return; }
+    await createRequest();
+  }
+  async function createRequest(confirmedScope?: string) {
+    if (submitting.current || !creditId || !allowed || (complianceBlocked && (!complianceAuthorized || confirmedScope !== complianceReview || currentComplianceReview.current !== confirmedScope))) return;
     submitting.current = true; setSaving(true); setError(""); setNotice(""); createKey.current ??= crypto.randomUUID();
     try {
-      const payload = centralAdmin ? { creditoId: creditId, type: kind, expiresOn: finiteAuthorization ? expiresOn : null, reason, idempotencyKey: createKey.current } :
+      const payload = centralAdmin ? { creditoId: creditId, type: kind, expiresOn: finiteAuthorization ? expiresOn : null, reason, idempotencyKey: createKey.current,
+        ...(complianceAuthorized ? { complianceOverride: { requestId: eligibility!.compliance!.requestId, reason: complianceReason.trim() } } : {}) } :
         { creditoId: creditId, type: kind, expiresOn, promiseAmount: Number(promiseAmount), promiseDate, reason, observation, idempotencyKey: createKey.current };
       const data = await request<{ item: MoraExceptionRequestItem; moraSync?: { ok: boolean; message: string } }>("/api/aprobaciones/excepciones-mora", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       createKey.current = null; resetDetailActions(); setCreateOpen(false); setDetailId(data.item.id); setReload(value => value + 1);
       setNotice(centralAdmin ? `${kind === "PRORROGA" ? "Prórroga" : "Excepción"} guardada y autorizada. La gestión quedó registrada en el historial.` : "Solicitud enviada a revisión. Puedes adjuntar sus soportes en el detalle.");
       if (data.moraSync && !data.moraSync.ok) setError(data.moraSync.message);
     } catch (e) { setError(e instanceof Error ? e.message : "No se pudo enviar la solicitud."); }
-    finally { submitting.current = false; setSaving(false); }
+    finally { submitting.current = false; setSaving(false); setComplianceConfirmation(null); }
   }
   async function change(action: "APPROVE" | "REJECT" | "OBSERVE") {
     if (!detail || submitting.current) return;
@@ -437,10 +457,15 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
               {kind === "EXCEPCION" && <label className={styles.checkbox}><input type="checkbox" checked={noExpiry} onChange={event => setNoExpiry(event.target.checked)} disabled={saving} /> Sin vencimiento</label>}
               {finiteAuthorization && <label>Vencimiento<Input type="date" value={expiresOn} onChange={event => setExpiresOn(event.target.value)} min={today} required disabled={saving} /></label>}
               {finiteAuthorization && <p>Compromiso: <strong>{money(eligibility?.promise.amount || 0)}</strong>. Corresponde al saldo pendiente de la cuota indicado al otorgar.</p>}
-              {blockedReason && <p className={styles.warning} role="status">{blockedReason}</p>}
+              {canAuthorizeCompliance ? <section className={styles.complianceAuthorization} aria-label="Autorización excepcional del administrador central">
+                <p>El bloqueo sigue vigente. Solo el administrador central puede autorizar esta solicitud; los demás usuarios y Diana conservarán la restricción.</p>
+                <label className={styles.checkbox}><input type="checkbox" checked={complianceConsent} onChange={event => setComplianceConsent(event.target.checked)} disabled={saving} /> Autorizar esta solicitud durante el bloqueo</label>
+                <label>Motivo de la autorización excepcional<textarea className="fp-ui-input" value={complianceReason} onChange={event => setComplianceReason(event.target.value)} required minLength={5} maxLength={1000} disabled={saving} /></label>
+                <p className={styles.muted}>La autorización se limita a esta gestión y conserva el historial de cumplimiento, tu usuario, el motivo y la fecha.</p>
+              </section> : blockedReason && <p className={styles.warning} role="status">{blockedReason}</p>}
               <label>Nota (opcional)<textarea className="fp-ui-input" placeholder="Agrega un motivo o una observación si lo necesitas" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={saving} /></label>
               <p className={styles.muted}>Se autoriza al guardar. Si existe una excepción vigente, se reemplaza y ambas quedan en el historial.</p>
-              <Button type="submit" disabled={saving || !allowed}>{saving ? "Guardando…" : kind === "PRORROGA" ? "Guardar prórroga" : "Guardar excepción"}</Button>
+              <Button type="submit" disabled={saving || !allowed}>{saving ? "Guardando…" : canAuthorizeCompliance ? "Revisar autorización excepcional" : kind === "PRORROGA" ? "Guardar prórroga" : "Guardar excepción"}</Button>
             </> : <>
               {eligibility?.regularInstallment && <p>Cuota {eligibility.regularInstallment.number} · Fecha regular {date(eligibility.regularInstallment.dueDate)}</p>}
               {kind === "PRORROGA" && <p className={styles.notice}>Fecha máxima permitida: <strong>{date(eligibility?.maxExpiresOn || null)}</strong>. Puede solicitarse antes de vencer la cuota pendiente. Autoriza de 1 a 4 días desde su vencimiento del 02 o 17.</p>}
@@ -546,6 +571,7 @@ export default function MoraExceptionRequestsClient({ centralAdmin, initialCredi
     </aside>}
     </div>
     <ConfirmDialog open={Boolean(confirm)} title={confirmationTitle} description={confirmationDescription} confirmLabel={confirmationLabel} danger={confirm === "REJECT" || confirm === "CANCEL"} busy={saving} onCancel={() => { if (!submitting.current) setConfirm(null); }} onConfirm={() => { if (confirm === "EDIT" || confirm === "CANCEL") void amend(); else if (confirm) void change(confirm); }} />
+    <ConfirmDialog open={complianceConfirmation === complianceReview && complianceAuthorized && Boolean(complianceConfirmation)} title="Autorizar solicitud durante el bloqueo" description={`Se autorizará únicamente esta ${kind === "PRORROGA" ? "prórroga" : "excepción"}${finiteAuthorization ? ` hasta el ${date(expiresOn)}` : " sin vencimiento"}. El bloqueo y el historial anteriores se conservan para los demás canales. Motivo: ${complianceReason.trim()}`} confirmLabel="Confirmar autorización excepcional" busy={saving} onCancel={() => { if (!submitting.current) setComplianceConfirmation(null); }} onConfirm={() => { if (complianceConfirmation === complianceReview && currentComplianceReview.current === complianceConfirmation) void createRequest(complianceConfirmation); }} />
     {centralAdmin && <MoraProrrogaComplianceSettings open={policyOpen} onClose={() => setPolicyOpen(false)} />}
   </main>;
 }

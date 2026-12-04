@@ -64,3 +64,22 @@ históricas; las nuevas solicitudes deben pasar por el módulo por crédito.
 Ejecutar `npm run test:mora-analista`, `npm run test:aprobaciones`, las pruebas de
 SADMIN, TypeScript y build. Las pruebas de PostgreSQL embebido usan únicamente
 fixtures sintéticos; no contactan clientes ni proveedores de bloqueo o firma.
+
+## Autorización central durante un bloqueo de cumplimiento
+
+Cuando un cliente está en tolerancia de cumplimiento o restringido por una
+prórroga anterior, únicamente el administrador central nominal de FINSERPAY
+puede autorizar una nueva solicitud de forma excepcional. En **Nueva solicitud**
+debe marcar **Autorizar esta solicitud durante el bloqueo**, escribir el motivo
+y confirmar la operación. El motivo es obligatorio y se registra con el usuario,
+la fecha y los antecedentes que impedían la nueva autorización.
+
+Este consentimiento sirve para una sola autorización directa. Se vuelve a
+solicitar si cambian el crédito, tipo, vencimiento o bloqueo. El servidor
+revalida el rol, los antecedentes vigentes y los datos financieros dentro de la
+transacción; el trigger de la base de datos conserva la misma restricción.
+
+No se levanta globalmente la restricción anterior, no se elimina el historial y
+no se permite que analistas o Diana concedan nuevas prórrogas durante ese
+bloqueo. La revisión de una fecha efectiva de pago sin verificar continúa
+bloqueada. El levantamiento anticipado existente conserva su flujo independiente.

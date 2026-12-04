@@ -8,6 +8,7 @@ export function moraExtensionComplianceSchemaStatements() {
       "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
     `INSERT INTO "MoraExtensionCompliancePolicy"(id,"graceDays","restrictionDays") VALUES(1,2,30) ON CONFLICT DO NOTHING`,
     `ALTER TABLE "CreditMoraExceptionRequest" ADD COLUMN IF NOT EXISTS "compliancePromiseAmount" NUMERIC(20,2)`,
+    `ALTER TABLE "CreditMoraExceptionRequest" ADD COLUMN IF NOT EXISTS "centralComplianceAuthorization" JSONB`,
     `ALTER TABLE "CreditoAbono" ADD COLUMN IF NOT EXISTS "fechaEfectivaPagoVerificada" BOOLEAN NOT NULL DEFAULT TRUE`,
     `CREATE TABLE IF NOT EXISTS "CreditMoraExtensionCompliance" (
       "requestId" UUID PRIMARY KEY REFERENCES "CreditMoraExceptionRequest"(id) ON DELETE RESTRICT,
@@ -92,9 +93,13 @@ export function moraExtensionComplianceSchemaStatements() {
         END LOOP;
       END; $$ LANGUAGE plpgsql`,
     `CREATE OR REPLACE FUNCTION public.mora_compliance_request_guard() RETURNS trigger AS $$
-      DECLARE key TEXT; policy RECORD;
+      DECLARE key TEXT; policy RECORD; blocking_ids TEXT[]; primary_blocker TEXT; blocking_phase TEXT;
+        payment_review BOOLEAN; central_authorization JSONB; authorized_ids TEXT[]; actor_name TEXT; authorized_at TIMESTAMPTZ;
       BEGIN
         IF TG_OP='UPDATE' THEN
+          IF OLD."centralComplianceAuthorization" IS DISTINCT FROM NEW."centralComplianceAuthorization" THEN
+            RAISE EXCEPTION 'La autorización central de cumplimiento es inmutable' USING ERRCODE='23514';
+          END IF;
           IF EXISTS(SELECT 1 FROM "CreditMoraExtensionCompliance" WHERE "requestId"=OLD.id)
             AND (OLD."promiseAmount" IS DISTINCT FROM NEW."promiseAmount"
               OR OLD."compliancePromiseAmount" IS DISTINCT FROM NEW."compliancePromiseAmount"
@@ -102,17 +107,83 @@ export function moraExtensionComplianceSchemaStatements() {
             RAISE EXCEPTION 'El compromiso aprobado se conserva en el historial de cumplimiento' USING ERRCODE='23514';
           END IF;
         END IF;
+        IF TG_OP='INSERT' AND NEW."centralComplianceAuthorization" IS NOT NULL
+          AND (NEW.status<>'APPROVED' OR NEW.source<>'CENTRAL_DIRECT') THEN
+          RAISE EXCEPTION 'La autorización de cumplimiento sólo corresponde a una nueva decisión central' USING ERRCODE='23514';
+        END IF;
         IF NEW.status NOT IN ('PENDING','APPROVED') THEN RETURN NEW; END IF;
         IF TG_OP='UPDATE' THEN
           IF OLD.status=NEW.status AND OLD."expiresOn" IS NOT DISTINCT FROM NEW."expiresOn" THEN RETURN NEW; END IF;
         END IF;
         key=public.mora_compliance_customer_key(NEW."creditoId");
         PERFORM public.mora_compliance_refresh(key);
-        IF EXISTS(SELECT 1 FROM "CreditMoraExtensionCompliance" c WHERE c."customerKey"=key AND c.state NOT IN ('WAIVED','CANCELLED')
+        SELECT COALESCE(array_agg(c."requestId"::text ORDER BY c."requestId"),'{}'::text[]),COALESCE(bool_or(c."paymentDateReview"),FALSE)
+          INTO blocking_ids,payment_review FROM "CreditMoraExtensionCompliance" c WHERE c."customerKey"=key AND c.state NOT IN ('WAIVED','CANCELLED')
           AND ((c."paymentDateReview" AND (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date<COALESCE(c."enabledOn",c."toleranceEndsOn"+1+c."restrictionDays"))
             OR (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date>c."expiresOn" AND (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date<=c."toleranceEndsOn"
-            OR c.state='BREACHED' AND (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date<c."enabledOn")) THEN
-          RAISE EXCEPTION 'MORA_PRORROGA_RESTRICTED: El cliente tiene una restricción o tolerancia de cumplimiento vigente' USING ERRCODE='23514';
+            OR c.state='BREACHED' AND (CURRENT_TIMESTAMP AT TIME ZONE 'America/Bogota')::date<c."enabledOn");
+        central_authorization=NEW."centralComplianceAuthorization";
+        IF cardinality(blocking_ids)>0 THEN
+          IF TG_OP<>'INSERT' OR NEW.source<>'CENTRAL_DIRECT' OR NEW.status<>'APPROVED' OR central_authorization IS NULL OR payment_review THEN
+            RAISE EXCEPTION 'MORA_PRORROGA_RESTRICTED: El cliente tiene una restricción o tolerancia de cumplimiento vigente' USING ERRCODE='23514';
+          END IF;
+          SELECT c."requestId"::text,CASE WHEN c.state='BREACHED' THEN 'RESTRICTED' ELSE 'TOLERANCE' END
+            INTO primary_blocker,blocking_phase FROM "CreditMoraExtensionCompliance" c WHERE c."requestId"::text=ANY(blocking_ids)
+            ORDER BY CASE WHEN c.state='BREACHED' THEN 0 ELSE 1 END,c."enabledOn" DESC NULLS LAST,c."requestId" LIMIT 1;
+          IF jsonb_typeof(central_authorization) IS DISTINCT FROM 'object' THEN
+            RAISE EXCEPTION 'La autorización central de cumplimiento es inválida' USING ERRCODE='23514';
+          END IF;
+          IF (SELECT count(*) FROM jsonb_object_keys(central_authorization))<>10
+            OR NOT (central_authorization ?& ARRAY['newRequestId','creditId','blockedRequestId','blockingRequestIds','phase','reason','requestReason','authorizedByUserId','authorizedByName','authorizedAt'])
+            OR jsonb_typeof(central_authorization->'newRequestId') IS DISTINCT FROM 'string'
+            OR central_authorization->>'newRequestId' IS DISTINCT FROM NEW.id::text
+            OR jsonb_typeof(central_authorization->'creditId') IS DISTINCT FROM 'number'
+            OR central_authorization->>'creditId' IS DISTINCT FROM NEW."creditoId"::text
+            OR jsonb_typeof(central_authorization->'blockedRequestId') IS DISTINCT FROM 'string'
+            OR central_authorization->>'blockedRequestId' IS DISTINCT FROM primary_blocker
+            OR central_authorization->>'phase' IS DISTINCT FROM blocking_phase
+            OR jsonb_typeof(central_authorization->'reason') IS DISTINCT FROM 'string'
+            OR length(trim(central_authorization->>'reason')) NOT BETWEEN 5 AND 1000
+            OR central_authorization->>'reason' IS DISTINCT FROM trim(central_authorization->>'reason')
+            OR jsonb_typeof(central_authorization->'requestReason') IS DISTINCT FROM 'string'
+            OR central_authorization->>'requestReason' IS DISTINCT FROM NEW.reason
+            OR jsonb_typeof(central_authorization->'authorizedByUserId') IS DISTINCT FROM 'number'
+            OR central_authorization->>'authorizedByUserId' IS DISTINCT FROM NEW."createdByUserId"::text
+            OR NEW."createdByUserId" IS DISTINCT FROM NEW."decidedByUserId"
+            OR jsonb_typeof(central_authorization->'authorizedByName') IS DISTINCT FROM 'string'
+            OR central_authorization->>'authorizedByName' IS DISTINCT FROM NEW."createdByName"
+            OR NEW."createdByName" IS DISTINCT FROM NEW."decidedByName"
+            OR jsonb_typeof(central_authorization->'authorizedAt') IS DISTINCT FROM 'string'
+            OR (central_authorization->>'authorizedAt') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{6}Z$'
+            OR jsonb_typeof(central_authorization->'blockingRequestIds') IS DISTINCT FROM 'array' THEN
+            RAISE EXCEPTION 'La autorización central no corresponde a esta operación' USING ERRCODE='23514';
+          END IF;
+          IF EXISTS(SELECT 1 FROM jsonb_array_elements(central_authorization->'blockingRequestIds') v
+            WHERE jsonb_typeof(v) IS DISTINCT FROM 'string') THEN
+            RAISE EXCEPTION 'Los antecedentes de la autorización central son inválidos' USING ERRCODE='23514';
+          END IF;
+          SELECT array_agg(v#>>'{}' ORDER BY v#>>'{}') INTO authorized_ids
+            FROM jsonb_array_elements(central_authorization->'blockingRequestIds') v;
+          IF authorized_ids IS DISTINCT FROM blocking_ids THEN
+            RAISE EXCEPTION 'Los antecedentes de cumplimiento cambiaron; se requiere nueva autorización' USING ERRCODE='23514';
+          END IF;
+          BEGIN authorized_at=(central_authorization->>'authorizedAt')::timestamptz;
+          EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+            RAISE EXCEPTION 'La fecha de autorización central es inválida' USING ERRCODE='23514';
+          END;
+          IF authorized_at IS DISTINCT FROM CURRENT_TIMESTAMP OR authorized_at IS DISTINCT FROM NEW."createdAt"
+            OR authorized_at IS DISTINCT FROM NEW."decidedAt" THEN
+            RAISE EXCEPTION 'La autorización central no corresponde al momento de esta operación' USING ERRCODE='23514';
+          END IF;
+          SELECT u.nombre INTO actor_name FROM "Usuario" u JOIN "Rol" r ON r.id=u."rolId"
+            JOIN "Sede" s ON s.id=u."sedeId" JOIN "Aliado" a ON a.id=s."aliadoId"
+            WHERE u.id=NEW."createdByUserId" AND u.activo=TRUE AND s.activa=TRUE AND a.activo=TRUE
+              AND upper(trim(r.nombre))='ADMIN' AND upper(trim(a.codigo))='FINSERPAY' FOR SHARE OF u,r,s,a;
+          IF actor_name IS NULL OR actor_name IS DISTINCT FROM NEW."createdByName" THEN
+            RAISE EXCEPTION 'La autorización requiere administrador central vigente de FINSER PAY' USING ERRCODE='23514';
+          END IF;
+        ELSIF central_authorization IS NOT NULL AND TG_OP='INSERT' THEN
+          RAISE EXCEPTION 'La autorización ya no corresponde a un bloqueo vigente' USING ERRCODE='23514';
         END IF;
         -- Keep the notice and the compliance snapshot on the same policy
         -- version even when the central configuration changes concurrently.
@@ -128,7 +199,7 @@ export function moraExtensionComplianceSchemaStatements() {
         RETURN NEW;
       END; $$ LANGUAGE plpgsql`,
     `DROP TRIGGER IF EXISTS "CreditMoraExceptionRequest_compliance_guard" ON "CreditMoraExceptionRequest"`,
-    `CREATE TRIGGER "CreditMoraExceptionRequest_compliance_guard" BEFORE INSERT OR UPDATE OF status,"expiresOn","promiseAmount","compliancePromiseAmount"
+    `CREATE TRIGGER "CreditMoraExceptionRequest_compliance_guard" BEFORE INSERT OR UPDATE OF status,"expiresOn","promiseAmount","compliancePromiseAmount","centralComplianceAuthorization"
       ON "CreditMoraExceptionRequest" FOR EACH ROW EXECUTE FUNCTION public.mora_compliance_request_guard()`,
     `CREATE OR REPLACE FUNCTION public.mora_compliance_capture() RETURNS trigger AS $$
       DECLARE policy RECORD; key TEXT;
