@@ -88,11 +88,18 @@ test("el worker real de WhatsApp atraviesa claim y guard final con PrismaPg sin 
   await f.client.$transaction(db=>f.service.readMoraProrrogaCompliance(db,1,clock));
   await f.database.exec(`CREATE TABLE "WhatsAppAutomationMetaOutbox"("operationKey" TEXT PRIMARY KEY,status TEXT,wamid TEXT,"acceptedAt" TIMESTAMPTZ,"errorCode" TEXT)`);
   const config=loadApprovalModule('lib/whatsapp-automation-meta-config.ts');
+  let pauseChecks=0;
   const {createMoraExtensionComplianceWhatsAppService}=loadApprovalModule('lib/mora-extension-compliance-whatsapp.ts',{
     '@/lib/colombia-date':dates,'@/lib/credit-approval-errors':errors,
     '@/lib/whatsapp':loadApprovalModule('lib/whatsapp.ts'),
     '@/lib/whatsapp-automation-provider':{isMetaAutomationConfigured:config.isMetaAutomationConfigured},
     '@/lib/collection-contact-restriction':loadApprovalModule('lib/collection-contact-restriction.ts'),
+    // This transport fixture has no pause-listed customer. Keep only that
+    // independent policy isolated; claim and final guard still use PrismaPg.
+    '@/lib/collection-message-pause-eligibility':{isCollectionMessagePausedForCredit:async(db,creditId,at)=>{
+      assert.equal(typeof db.$queryRawUnsafe,'function');assert.equal(creditId,1);assert.equal(+at,+clock);
+      pauseChecks++;return false;
+    }},
   });
   const env={WHATSAPP_AUTOMATIONS_PROVIDER:'meta',WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',
     WHATSAPP_GRAPH_API_VERSION:'v25.0',WHATSAPP_ATTENTION_ACCESS_TOKEN:'synthetic-not-a-real-token',
@@ -105,5 +112,6 @@ test("el worker real de WhatsApp atraviesa claim y guard final con PrismaPg sin 
   assert.equal(result.configured,true);assert.equal(result.selected,1);
   assert.equal(result.sent,1);assert.equal(result.failed,0);assert.equal(result.pending,0);
   assert.equal(simulatedPosts,1,'the only provider response is simulated inside the real send guard');
+  assert.ok(pauseChecks>=2,'claim and the final send guard both check the pause policy');
   assert.equal((await f.compliance(request.id)).notification.status,'SENT');
 });
