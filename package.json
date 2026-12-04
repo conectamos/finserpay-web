@@ -20,6 +20,7 @@
     "test:cuotavencida": "node --test tests/cuotavencida-whatsapp*.test.mjs tests/cartera-cuotavencida-ui.test.mjs tests/internal-cron-schedule.test.mjs",
     "test:collection-message-pause": "node --experimental-strip-types --test --test-concurrency=2 tests/collection-message-pause*.test.mjs",
     "test:payment-receipts": "node --experimental-strip-types --test --test-concurrency=2 tests/atencion-payment-receipt*.test.mjs tests/atencion-meta.test.mjs tests/atencion-meta-storage.test.mjs tests/atencion-meta-webhook-http.test.mjs",
+    "test:payment-applied-receipts": "node --experimental-strip-types --test --test-concurrency=2 tests/payment-applied-receipt*.test.mjs tests/railway-predeploy-packaging.test.mjs",
     "test:approval-call": "node --experimental-strip-types --test tests/credit-approval-call-*.test.mjs",
     "test:cut-collection": "node --test tests/cut-collection*.test.mjs",
     "db:setup-cut-collection": "node scripts/ensure-cut-collection-schema.mjs",
