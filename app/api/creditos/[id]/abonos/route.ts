@@ -36,6 +36,7 @@ import {
   processDeviceUnlockCommand,
 } from "@/lib/device-unlock-queue";
 import { resolveSelectedPaymentAmount } from "@/lib/manual-payment-amount";
+import { enqueuePaymentAppliedReceipt } from "@/lib/payment-applied-receipt-queue";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -1084,6 +1085,7 @@ export async function POST(
         },
       });
 
+      await enqueuePaymentAppliedReceipt(tx,{paymentId:created.id,creditId:credit.id,source:"MANUAL"});
       return {
         finalized: paymentCompletesCredit,
         payment: created,

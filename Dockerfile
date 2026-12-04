@@ -76,6 +76,8 @@ COPY --from=builder \
   /app/scripts/ensure-atencion-schema.mjs \
   /app/scripts/atencion-payment-receipt-schema.mjs \
   /app/scripts/ensure-atencion-payment-receipt-schema.mjs \
+  /app/scripts/payment-applied-receipt-schema.mjs \
+  /app/scripts/ensure-payment-applied-receipt-schema.mjs \
   /app/scripts/diana-extension-request-schema.mjs \
   /app/scripts/ensure-diana-extension-request-schema.mjs \
   /app/scripts/setup-whatsapp-automation-meta.sql \

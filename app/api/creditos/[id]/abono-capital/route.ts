@@ -12,6 +12,7 @@ import { CapitalPaymentValidationError, createPrincipalPaymentQuote } from "@/li
 import { resolvePrincipalPaymentContext } from "@/lib/credit-principal-payment-context";
 import { ensureCreditPlanRevisionSchema, getLatestCreditPlanAmortization } from "@/lib/credit-plan-revision";
 import { findPrincipalPaymentRevision, hashPrincipalPayment, persistPrincipalPaymentRevision } from "@/lib/credit-principal-payment-storage";
+import { enqueuePaymentAppliedReceipt } from "@/lib/payment-applied-receipt-queue";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -221,6 +222,7 @@ export async function POST(req: Request, context: Context) {
         snapshotAfter: snapshot, conciliacion: snapshot.parametros,
         resultado: response, usuarioId: access.user.id,
       });
+      await enqueuePaymentAppliedReceipt(tx,{paymentId:payment.id,creditId:credit.id,source:"CAPITAL"});
       return response;
     }, { timeout: 20_000 });
     return NextResponse.json(result);

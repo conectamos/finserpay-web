@@ -63,6 +63,7 @@ function fixture(options = {}) {
     "@/lib/roles": { isAdminRole: role => role === "ADMIN" },
     "@/lib/aliados": { isFinserPayCentralAlly: code => code === "FINSERPAY" },
     "@/lib/credit-route-lookup": { buildCreditAccessWhere: () => ({}) },
+    "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async () => false },
     "@/lib/prisma": { default: prisma },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/credit-plan-revision": {

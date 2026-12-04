@@ -68,7 +68,10 @@ async function fixture(t, settings = {}) {
     const inserted = await tx.$queryRawUnsafe('INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId") VALUES($1,$2,$3,\'inbound\',$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING id',
       randomUUID(), conversationId, `meta:${message.id}`, message.text, message.timestamp, message.id, scope.phoneNumberId);
     if (inserted.length) await tx.$queryRawUnsafe('UPDATE "AttentionConversation" SET version=version+1 WHERE id=$1 RETURNING id', conversationId);
-    return enqueueAttentionPaymentReceipt(tx, { conversationId, message, scope });
+    const created = await enqueueAttentionPaymentReceipt(tx, { conversationId, message, scope });
+    // Match the fixture's frozen worker clock, rather than PGlite's wall clock.
+    if (created) await tx.$queryRawUnsafe('UPDATE "AttentionPaymentReceiptJob" SET "nextAttemptAt"=$3 WHERE "phoneNumberId"=$1 AND "inboundWamid"=$2 RETURNING id', scope.phoneNumberId, message.id, clock);
+    return created;
   });
   const jobs = () => pg.query('SELECT *,day::text FROM "AttentionPaymentReceiptJob" ORDER BY "inboundVersion"').then(r => r.rows);
   const outboxes = () => pg.query('SELECT * FROM "AttentionPaymentReceiptOutbox" ORDER BY "createdAt",id').then(r => r.rows);

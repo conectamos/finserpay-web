@@ -187,8 +187,13 @@ export async function attentionMetaRuntime() {
   const { default: prisma } = await import("./prisma");
   const receipts=process.env.ATENCION_PAYMENT_RECEIPT_AUTOMATION_ENABLED==="true"
     ?await import("./atencion-payment-receipt-storage"):null;
+  const appliedReceipts=process.env.PAYMENT_APPLIED_RECEIPT_ENABLED==="true"
+    ?await import("./payment-applied-receipt-store"):null;
   const store = createAttentionMetaStore(prisma as unknown as AttentionDatabase, { scope,
     sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
-    ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt,onPaymentReceiptDelivery:receipts.applyAttentionPaymentReceiptDelivery}:{}) });
+    ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
+    ...(receipts||appliedReceipts?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
+      !!(await receipts?.applyAttentionPaymentReceiptDelivery(db,event,deliveryScope)
+        || await appliedReceipts?.applyPaymentAppliedReceiptDelivery(db,event,deliveryScope))}:{}) });
   return { adapter, store, service: createAttentionMetaService(store, adapter,createAttentionCollectionTemplateStore(prisma as unknown as AttentionDatabase)) };
 }

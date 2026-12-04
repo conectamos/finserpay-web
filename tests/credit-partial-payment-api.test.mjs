@@ -71,6 +71,7 @@ function harness(options = {}) {
   const dependencies = {
     ...modules,
     "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
+    "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async () => false },
     "@/lib/prisma": { default: prisma },
     "@/lib/auth": { getSessionUser: async () => session },
     "@/lib/seller-auth": { getSellerSessionUser: async () => options.sellerSession || null },

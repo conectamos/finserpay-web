@@ -19,4 +19,6 @@ export async function register() {
   startAttentionDaptaEventWorker();
   const { startAttentionPaymentReceiptWorker } = await import("./lib/atencion-payment-receipt-runtime");
   startAttentionPaymentReceiptWorker();
+  const { startPaymentAppliedReceiptWorker } = await import("./lib/payment-applied-receipt-runtime");
+  startPaymentAppliedReceiptWorker();
 }

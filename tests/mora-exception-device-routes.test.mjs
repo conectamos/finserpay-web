@@ -98,6 +98,7 @@ function fixture({ protectedCredit = true, blockedForMora = false, blockedForThe
     "@/lib/seller-auth": { getSellerSessionUser: async () => role === "VENDEDOR" ? { id: 2, tipoPerfil: "VENDEDOR" } : null },
     "@/lib/roles": { isAdminRole: value => value === "ADMIN" },
     "@/lib/aliados": { isFinserPayCentralAlly: value => value === "FINSERPAY" },
+    "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async () => false },
     "@/lib/prisma": { default: db }, "@/lib/credit-factory": factory, "@/lib/credit-payment-plan": plan,
     "@/lib/credit-early-payoff": payoff, "@/lib/credit-next-payment-date": nextPayment, "@/lib/manual-payment-amount": amounts,
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
