@@ -13,7 +13,7 @@ import { ensureMoraExceptionRequestSchema } from "@/lib/mora-exception-schema";
 import { confirmedSadminNumber } from "@/lib/credit-display-number";
 import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { readActiveMoraExtensions } from "@/lib/analyst-mora-extension";
-import { assertMoraProrrogaCompliance, readMoraProrrogaCompliance, moraComplianceMessage, EMPTY_MORA_COMPLIANCE } from "@/lib/mora-extension-compliance";
+import { assertMoraProrrogaCompliance, readMoraProrrogaCompliance, readMoraProrrogaComplianceDetails, moraComplianceMessage, EMPTY_MORA_COMPLIANCE } from "@/lib/mora-extension-compliance";
 import type { MoraExceptionStatus as ExceptionStatus, MoraExceptionType as ExceptionType, MoraExtensionActions } from "@/lib/mora-exception-types";
 
 export const MORA_EXCEPTION_TYPES = ["EXCEPCION", "PRORROGA"] as const;
@@ -42,6 +42,7 @@ type CentralCreateInput = {
   observation: string;
   idempotencyKey: string;
   source: "CENTRAL_DIRECT";
+  complianceOverride?: { requestId: string; reason: string };
 };
 type DecisionInput = {
   action: "APPROVE" | "REJECT" | "OBSERVE";
@@ -177,7 +178,7 @@ export function parseMoraExceptionCreate(value: unknown): CreateInput {
 export function parseCentralMoraExceptionCreate(value: unknown): CentralCreateInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
   const body = value as Record<string, unknown>;
-  const allowed = ["creditoId", "type", "expiresOn", "reason", "observation", "idempotencyKey"];
+  const allowed = ["creditoId", "type", "expiresOn", "reason", "observation", "idempotencyKey", "complianceOverride"];
   if (Object.keys(body).some(key => !allowed.includes(key))) throw invalid("La excepción contiene campos no permitidos.");
   const creditoId = Number(body.creditoId);
   const type = body.type === undefined ? "EXCEPCION" : body.type;
@@ -185,6 +186,7 @@ export function parseCentralMoraExceptionCreate(value: unknown): CentralCreateIn
     !uuid.test(String(body.idempotencyKey || ""))) throw invalid();
   const expiresOn = body.expiresOn === null || body.expiresOn === undefined || body.expiresOn === ""
     ? null : exactDate(body.expiresOn);
+  const complianceOverride = body.complianceOverride === undefined ? undefined : parseCentralComplianceOverride(body.complianceOverride);
   return {
     creditoId, type: type as ExceptionType, expiresOn,
     reason: body.reason === null || body.reason === undefined || body.reason === ""
@@ -193,7 +195,16 @@ export function parseCentralMoraExceptionCreate(value: unknown): CentralCreateIn
     observation: body.observation === null || body.observation === undefined || body.observation === ""
       ? "" : normalizedText(body.observation, 0, 2000, "La observación admite hasta 2000 caracteres."),
     idempotencyKey: String(body.idempotencyKey), source: "CENTRAL_DIRECT",
+    ...(complianceOverride ? { complianceOverride } : {}),
   };
+}
+
+function parseCentralComplianceOverride(value: unknown): { requestId: string; reason: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid("La autorización de cumplimiento es inválida.");
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).some(key => !["requestId", "reason"].includes(key)) || typeof body.requestId !== "string" || !uuid.test(body.requestId))
+    throw invalid("La autorización de cumplimiento es inválida.");
+  return { requestId: body.requestId.toLowerCase(), reason: normalizedText(body.reason, 5, 1000, "Explica la autorización excepcional (5 a 1000 caracteres).") };
 }
 
 export function parseMoraExceptionDecision(value: unknown): DecisionInput {
@@ -508,8 +519,8 @@ export async function getMoraExceptionPreflight(creditoId: number, actor: MoraAc
       regularInstallment:installment?{number:installment.numero,dueDate,balance:installment.saldoPendiente}:null,
       minExpiresOn:centralAdmin?null:minExpiresOn,
       maxExpiresOn:centralAdmin?null:maxExpiresOn,
-      prorroga:{canRequest:compliance.phase==='NONE'&&(centralAdmin||!extensionBlocked),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:extensionBlocked},
-      excepcion:{canRequest:compliance.phase==='NONE'&&(centralAdmin||!(exceptionBlocked||cooldownBlocked)),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:exceptionBlocked||cooldownBlocked,cooldownEnabledOn:centralAdmin?null:cooldownEnabledOn},
+      prorroga:{canRequest:(compliance.phase==='NONE'||compliance.canAuthorize===true)&&(centralAdmin||!extensionBlocked),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:extensionBlocked},
+      excepcion:{canRequest:(compliance.phase==='NONE'||compliance.canAuthorize===true)&&(centralAdmin||!(exceptionBlocked||cooldownBlocked)),blockedReason:compliance.phase!=='NONE'?moraComplianceMessage(compliance):centralAdmin?null:exceptionBlocked||cooldownBlocked,cooldownEnabledOn:centralAdmin?null:cooldownEnabledOn},
       canBypassCooldown,
       promise:{amount:centralAdmin?centralCommitment:installment?Math.min(installment.saldoPendiente,Number(credit.valorCuota||installment.saldoPendiente)):0,date:today},
     },
@@ -628,7 +639,7 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
   const requestHash=createHash("sha256").update(JSON.stringify({input,actorId:actor.id})).digest("hex");
   return prisma.$transaction(async db=>{
     const verified=await assertMoraActor(db,actor);
-    if ("source" in input && !verified.centralAdmin)
+    if (("source" in input || "complianceOverride" in input) && !verified.centralAdmin)
       throw new CreditApprovalError("FORBIDDEN","Solo el administrador central puede registrar una excepción directa.",403);
     await db.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`,input.creditoId);
     await expireApproved(db,now,input.creditoId);
@@ -642,7 +653,20 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
     const credit=await db.credito.findUnique({where:{id:input.creditoId},select:moraCreditSelect});
     if(!credit || ["ANULADO","ANULADA","CANCELADO","CANCELADA"].includes(credit.estado.trim().toUpperCase()))
       throw new CreditApprovalError("CREDIT_NOT_FOUND","Crédito no encontrado.",404);
-    await assertMoraProrrogaCompliance(db,input.creditoId,now);
+    const compliance = verified.centralAdmin ? await readMoraProrrogaCompliance(db,input.creditoId,now,true)
+      : await assertMoraProrrogaCompliance(db,input.creditoId,now);
+    const override = "complianceOverride" in input && input.complianceOverride !== undefined
+      ? parseCentralComplianceOverride(input.complianceOverride) : null;
+    let authorizationScope: Awaited<ReturnType<typeof readMoraProrrogaComplianceDetails>> | null = null;
+    if (compliance.phase !== "NONE") {
+      if (!verified.centralAdmin || !compliance.canAuthorize || !override)
+        throw new CreditApprovalError("MORA_PRORROGA_RESTRICTED",moraComplianceMessage(compliance),409);
+      authorizationScope = await readMoraProrrogaComplianceDetails(db,input.creditoId,now,true);
+      if (authorizationScope.compliance.canAuthorize !== true || authorizationScope.compliance.requestId !== override.requestId)
+        throw new CreditApprovalError("MORA_COMPLIANCE_CHANGED","El cumplimiento cambió. Actualiza el crédito antes de autorizar.",409);
+    } else if (override) {
+      throw new CreditApprovalError("MORA_COMPLIANCE_CHANGED","La autorización ya no corresponde a una tolerancia o restricción vigente. Actualiza el crédito.",409);
+    }
     if(verified.centralAdmin){
       const {financialPlan}=await import("@/lib/atencion-financial-core");
       const validatedPayments=await db.$queryRawUnsafe<Array<{valor:number;fechaAbono:Date|string}>>(`SELECT valor,"fechaAbono" FROM "CreditoAbono" WHERE "creditoId"=$1 AND upper(trim(estado))='ACTIVO' AND "anuladoAt" IS NULL AND valor>0`,input.creditoId);
@@ -653,6 +677,14 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
       if(input.expiresOn!==null && input.expiresOn<colombiaDateKey(now))
         throw invalid("La fecha de vencimiento ya pasó. Puedes dejarla vacía para registrar la excepción sin vencimiento.");
       const id=randomUUID();
+      let centralComplianceAuthorization: Record<string,unknown> | null = null;
+      if (authorizationScope && override) {
+        const [clock] = await db.$queryRawUnsafe<Array<{ authorizedAt: string }>>(`SELECT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "authorizedAt"`);
+        centralComplianceAuthorization = { newRequestId: id, creditId: input.creditoId, blockedRequestId: override.requestId,
+          blockingRequestIds: authorizationScope.blockingRequestIds, phase: authorizationScope.compliance.phase,
+          reason: override.reason, requestReason: input.reason, authorizedByUserId: verified.id, authorizedByName: verified.nombre,
+          authorizedAt: clock.authorizedAt };
+      }
       const previous=await db.$queryRawUnsafe<StoredRequest[]>(`SELECT * FROM "CreditMoraExceptionRequest"
         WHERE "creditoId"=$1 AND "status" IN ('PENDING','APPROVED') ORDER BY "id" FOR UPDATE`,input.creditoId);
       for(const priorRequest of previous){
@@ -671,9 +703,10 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
       await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionRequest"
         ("id","creditoId","type","status","version","source","expiresOn","reason","observation",
          "createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","decisionReason",
-         "createIdempotencyKey","createRequestHash","compliancePromiseAmount")
-        VALUES ($1::uuid,$2,$3,'APPROVED',1,'CENTRAL_DIRECT',$4::date,$5,$6,$7,$8,$7,$8,CURRENT_TIMESTAMP,$5,$9::uuid,$10,$11)`,
-      id,input.creditoId,input.type,input.expiresOn,input.reason,input.observation,verified.id,verified.nombre,input.idempotencyKey,requestHash,commitment||null);
+         "createIdempotencyKey","createRequestHash","compliancePromiseAmount","centralComplianceAuthorization")
+        VALUES ($1::uuid,$2,$3,'APPROVED',1,'CENTRAL_DIRECT',$4::date,$5,$6,$7,$8,$7,$8,CURRENT_TIMESTAMP,$5,$9::uuid,$10,$11,$12::jsonb)`,
+      id,input.creditoId,input.type,input.expiresOn,input.reason,input.observation,verified.id,verified.nombre,input.idempotencyKey,requestHash,commitment||null,
+      centralComplianceAuthorization ? JSON.stringify(centralComplianceAuthorization) : null);
       // Direct authorizations intentionally keep the contractual installment
       // columns empty. Freeze only the notice's reference from the same locked
       // credit and existing payment-plan evaluator, without restricting approval.
@@ -701,7 +734,8 @@ export async function createMoraExceptionRequest(input: CreateInput | CentralCre
             AND "activationWhatsApp"->>'operationKey' IS NULL RETURNING "id"`, id, notificationDueDate);
       }
       const payload={source:"CENTRAL_DIRECT",type:input.type,expiresOn:input.expiresOn,reason:input.reason,
-        observation:input.observation,replacedRequestIds:previous.map(row=>row.id)};
+        observation:input.observation,replacedRequestIds:previous.map(row=>row.id),
+        ...(centralComplianceAuthorization ? { centralComplianceAuthorization } : {})};
       await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionEvent"
         ("id","requestId","creditoId","version","action","fromStatus","toStatus","payload","actorUserId","actorName","idempotencyKey","requestHash")
         VALUES ($1::uuid,$2::uuid,$3,1,'APPROVED',NULL,'APPROVED',$4::jsonb,$5,$6,$7::uuid,$8)`,

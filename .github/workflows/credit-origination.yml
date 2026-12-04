@@ -121,6 +121,20 @@ jobs:
       - run: npm run prisma:generate && npm run test:payment-applied-receipts
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/build_only?schema=public
+  mora-compliance:
+    name: Cumplimiento y autorización central de prórrogas
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate && npm run test:mora-cumplimiento && node --test tests/mora-exception-product-ui.test.mjs
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/build_only?schema=public
   verify:
     runs-on: ubuntu-latest
     # Full financial, document and UI suites can use twenty minutes before build.

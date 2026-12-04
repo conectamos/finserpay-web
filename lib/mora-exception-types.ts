@@ -8,6 +8,7 @@ export type MoraProrrogaCompliance = {
   remainingDays: number;
   toleranceEndsOn: string | null;
   canRelease: boolean;
+  canAuthorize?: boolean;
   paymentDateReview?: boolean;
 };
 export type MoraExtensionActions = {

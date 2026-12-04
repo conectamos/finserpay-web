@@ -22,22 +22,30 @@ type ComplianceRow = {
 };
 
 /** Same customer lock and SQL evaluator are also used by every writer's database trigger. */
-export async function readMoraProrrogaCompliance(db: AttentionDb, creditoId: number, now = new Date(), centralAdmin = false): Promise<MoraProrrogaCompliance> {
+export async function readMoraProrrogaComplianceDetails(db: AttentionDb, creditoId: number, now = new Date(), centralAdmin = false): Promise<{
+  compliance: MoraProrrogaCompliance; blockingRequestIds: string[];
+}> {
   const [identity] = await db.$queryRawUnsafe<{ key: string }[]>(`SELECT public.mora_compliance_customer_key($1::integer) AS key`, creditoId);
-  if (!identity?.key) return { ...EMPTY_MORA_COMPLIANCE };
+  if (!identity?.key) return { compliance: { ...EMPTY_MORA_COMPLIANCE }, blockingRequestIds: [] };
   await db.$queryRawUnsafe(`SELECT public.mora_compliance_refresh($1,$2::timestamptz)::text`, identity.key, now.toISOString());
   const rows = await db.$queryRawUnsafe<ComplianceRow[]>(`SELECT "requestId"::text,"customerKey",state,"expiresOn","toleranceEndsOn","breachedOn","enabledOn","promiseAmount","paymentDateReview"
     FROM "CreditMoraExtensionCompliance" WHERE "customerKey"=$1 AND state NOT IN ('WAIVED','CANCELLED')
       AND (("paymentDateReview" AND $2::date<COALESCE("enabledOn","toleranceEndsOn"+1+"restrictionDays"))
         OR (state='BREACHED' AND "enabledOn">$2::date) OR ("expiresOn"<$2::date AND "toleranceEndsOn">=$2::date))
-    ORDER BY CASE WHEN state='BREACHED' THEN 0 ELSE 1 END,"enabledOn" DESC NULLS LAST,"requestId" LIMIT 1`, identity.key, colombiaDateKey(now));
+    ORDER BY CASE WHEN state='BREACHED' THEN 0 ELSE 1 END,"enabledOn" DESC NULLS LAST,"requestId"`, identity.key, colombiaDateKey(now));
   const row = rows[0];
-  if (!row) return { ...EMPTY_MORA_COMPLIANCE };
+  if (!row) return { compliance: { ...EMPTY_MORA_COMPLIANCE }, blockingRequestIds: [] };
   const enabledOn = day(row.enabledOn), restricted = row.state === "BREACHED";
-  return { phase: restricted ? "RESTRICTED" : "TOLERANCE", requestId: row.requestId,
+  const paymentDateReview = rows.some(item => item.paymentDateReview);
+  return { compliance: { phase: restricted ? "RESTRICTED" : "TOLERANCE", requestId: row.requestId,
     breachedOn: day(row.breachedOn), promiseAmount: Number(row.promiseAmount), enabledOn,
     remainingDays: restricted && enabledOn ? daysBetween(colombiaDateKey(now), enabledOn) : 0,
-    toleranceEndsOn: day(row.toleranceEndsOn), canRelease: restricted && centralAdmin, paymentDateReview: row.paymentDateReview };
+    toleranceEndsOn: day(row.toleranceEndsOn), canRelease: restricted && centralAdmin, paymentDateReview,
+    ...(centralAdmin ? { canAuthorize: !paymentDateReview } : {}) }, blockingRequestIds: rows.map(item => item.requestId).sort() };
+}
+
+export async function readMoraProrrogaCompliance(db: AttentionDb, creditoId: number, now = new Date(), centralAdmin = false): Promise<MoraProrrogaCompliance> {
+  return (await readMoraProrrogaComplianceDetails(db, creditoId, now, centralAdmin)).compliance;
 }
 
 export async function assertMoraProrrogaCompliance(db: AttentionDb, creditoId: number, now = new Date()) {
