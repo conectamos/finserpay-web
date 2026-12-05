@@ -32,6 +32,14 @@ const react = {
   },
   useCallback(callback) { return callback; },
   useMemo(callback) { return callback(); },
+  useImperativeHandle(ref, create, dependencies) {
+    react.useEffect(() => {
+      if (!ref) return;
+      const value = create();
+      if (typeof ref === "function") ref(value); else ref.current = value;
+      return () => { if (typeof ref === "function") ref(null); else ref.current = null; };
+    }, dependencies);
+  },
   useEffect(effect, dependencies) {
     const instance = active, index = instance.index++;
     const previous = instance.effects[index];
@@ -176,6 +184,136 @@ function workspaceProps(current = detail(), overrides = {}) {
 const button = (h, label) => h.find(node => (node.type === "button" || node.type === ui.Button) && (node.props["aria-label"] === label || text(node).trim() === label));
 const mainPhoto = h => h.find(node => typeof node.type === "function" && node.props?.item && !node.props.thumbnail);
 const viewerProps = (current = detail(), overrides = {}) => ({ detail: current, readOnly: false, disabled: false, onUpdated: async () => {}, onBusyChange() {}, ...overrides });
+
+test("Editar referencia abre el corrector del mismo expediente y respeta el bloqueo de edición", () => {
+  const current = detail(), h = mount(Workspace, workspaceProps(current), { createHost: () => ({ open: false }) });
+  button(h, "Abrir gestión").props.onClick(); h.render();
+  const editor = h.find(node => node.type === DataCorrection), opened = [];
+  editor.props.editorRef.current = { editEquipment: () => opened.push(editor.props.detail.id) };
+  const disclosure = h.find(node => node.type === "details");
+  assert.equal(disclosure.props.ref.current.open, false);
+  button(h, "Editar referencia").props.onClick();
+  assert.equal(disclosure.props.ref.current.open, true);
+  assert.deepEqual(opened, [81]);
+  h.render(workspaceProps(current, { correctionDisabled: true }));
+  assert.equal(button(h, "Editar referencia").props.disabled, true);
+
+  const locked = { ...current, capabilities: { ...current.capabilities, canEditData: false, dataCorrectionBlockedReason: "Crédito liquidado" } };
+  h.render(workspaceProps(locked));
+  assert.equal(h.all(node => node.type === ui.Button && text(node).trim() === "Editar referencia").length, 0);
+  assert.equal(h.all(node => node.type === DataCorrection).length, 0);
+  assert.match(h.text(), /Crédito liquidado/);
+  h.unmount();
+});
+
+function equipmentEditorFixture(overrides = {}) {
+  const current = detail(), reads = [], writes = [], frames = [], focus = [], busy = [];
+  const dialog = placeholder("ConfirmDialog");
+  const editable = {
+    ...current, plataforma: "IPHONE", clienteDepartamento: "BOGOTA_DC",
+    capabilities: { canEditData: true, correctionBlockedReason: null },
+    ...overrides.editable,
+  };
+  const catalog = [
+    { id: 10, referenciaEquipo: "IPHONE 13 128GB", plataforma: "IPHONE" },
+    { id: 11, referenciaEquipo: "SAMSUNG A55", plataforma: "ANDROID" },
+  ];
+  let h, updated = 0, history = 0;
+  const Editor = load("app/revision-creditos/shared-data-correction.tsx", {
+    "@/app/_components/finser-confirm-dialog": { default: dialog },
+    "@/app/dashboard/aprobaciones/approval-client": {
+      ApprovalRequestError: class ApprovalRequestError extends Error {},
+      async readApprovalData(id) { reads.push(["data", id]); return { item: editable }; },
+      async readApprovalEquipmentCatalog() { reads.push(["catalog"]); return catalog; },
+      async updateApprovalData(id, input) { writes.push({ id, input }); return { replayed: false, unchanged: false }; },
+    },
+    "@/lib/colombia-locations": {
+      COLOMBIA_DEPARTMENT_OPTIONS: [{ value: "BOGOTA_DC", label: "Bogotá" }],
+      getColombiaCityOptions: () => ["Bogotá"],
+      getColombiaDepartmentLabel: value => value === "BOGOTA_DC" ? "Bogotá" : value,
+    },
+  }, {
+    AbortController, crypto: { randomUUID: () => "10000000-0000-4000-8000-000000000001" },
+    window: { requestAnimationFrame: callback => frames.push(callback) },
+    document: { getElementById(id) {
+      if (!h.all(node => node.props?.id === id).length) return null;
+      return { scrollIntoView() {}, focus: () => focus.push(id) };
+    } },
+  });
+  const ref = { current: null };
+  const props = { detail: current, editorRef: ref, disabled: false,
+    onBusyChange: value => busy.push(value), onUpdated: async () => { updated++; }, onOpenHistory: () => { history++; },
+    ...overrides.props };
+  h = mount(Editor, props);
+  return {
+    h, props, ref, reads, writes, focus, busy, dialog,
+    async settle() { await new Promise(resolve => setImmediate(resolve)); h.render(); while (frames.length) frames.shift()(); },
+    counts: () => ({ updated, history }),
+  };
+}
+
+test("el acceso directo carga y enfoca la referencia sin guardar, conserva lo editado y filtra la plataforma", async () => {
+  const fixture = equipmentEditorFixture(), { h, ref, reads, writes, focus } = fixture;
+  ref.current.editEquipment();
+  h.render();
+  assert.deepEqual(reads, [["data", 81], ["catalog"]]);
+  assert.equal(writes.length, 0);
+  ref.current.editEquipment();
+  assert.equal(reads.length, 2, "Un clic repetido durante la carga no inicia otra lectura");
+  await fixture.settle();
+  assert.deepEqual(focus, ["approval-data-reference-81"]);
+  const selectors = h.all(node => node.type === ui.Select);
+  assert.equal(selectors[0].props.id, "approval-data-reference-81");
+  assert.deepEqual(nodes(selectors[0]).filter(node => node.type === "option").map(node => node.props.value), ["", 10]);
+  selectors[0].props.onChange({ target: { value: "10" } }); h.render();
+  ref.current.editEquipment(); await fixture.settle();
+  assert.equal(reads.length, 2, "Volver a enfocar un editor abierto conserva sus datos");
+  assert.equal(h.find(node => node.props?.id === "approval-data-reference-81").props.value, "10");
+  assert.equal(writes.length, 0);
+  h.unmount();
+});
+
+test("una corrección de solo referencia requiere confirmar y guarda una vez con motivo y revisión vigentes", async () => {
+  const fixture = equipmentEditorFixture(), { h, ref, writes, dialog } = fixture;
+  ref.current.editEquipment(); await fixture.settle();
+  h.find(node => node.props?.id === "approval-data-reference-81").props.onChange({ target: { value: "10" } });
+  h.find(node => node.props?.id === "approval-data-reason-81").props.onChange({ target: { value: "Referencia confirmada con el equipo entregado" } });
+  h.render();
+  h.find(node => node.type === "form").props.onSubmit({ preventDefault() {} }); h.render();
+  const confirmation = h.find(node => node.type === dialog);
+  assert.equal(confirmation.props.open, true);
+  assert.match(confirmation.props.description, /Equipo de prueba.*IPHONE 13 128GB/);
+  assert.equal(writes.length, 0);
+  confirmation.props.onConfirm(); confirmation.props.onConfirm();
+  await fixture.settle();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0])), {
+    id: 81, input: { changes: { catalogItemId: 10 }, reason: "Referencia confirmada con el equipo entregado",
+      revision: 4, reviewHash: "a".repeat(64), idempotencyKey: "10000000-0000-4000-8000-000000000001" },
+  });
+  assert.deepEqual(fixture.counts(), { updated: 1, history: 1 });
+  h.unmount();
+});
+
+test("el acceso programático no carga ni modifica datos sin permisos o durante otro bloqueo", async () => {
+  for (const props of [
+    { disabled: true },
+    { detail: { ...detail(), capabilities: { ...detail().capabilities, canEditData: false } } },
+  ]) {
+    const fixture = equipmentEditorFixture({ props });
+    fixture.ref.current.editEquipment(); await fixture.settle();
+    assert.equal(fixture.reads.length, 0);
+    assert.equal(fixture.writes.length, 0);
+    assert.equal(fixture.focus.length, 0);
+    fixture.h.unmount();
+  }
+  const revoked = equipmentEditorFixture({ editable: { capabilities: { canEditData: false, correctionBlockedReason: "Crédito liquidado" } } });
+  revoked.ref.current.editEquipment(); await revoked.settle();
+  assert.match(revoked.h.text(), /Crédito liquidado/);
+  assert.equal(revoked.h.all(node => node.type === "form").length, 0);
+  assert.equal(revoked.writes.length, 0);
+  revoked.h.unmount();
+});
 
 test("una respuesta de otro cliente no presenta identidad, imágenes ni acciones del expediente anterior", () => {
   const h = mount(Workspace, workspaceProps(detail(), { selectedId: 82, selectedItem: queueItem(detail(82, "Cliente Dos")) }));

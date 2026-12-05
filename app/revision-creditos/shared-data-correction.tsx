@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type Ref } from "react";
 import { Pencil, RefreshCw, X } from "lucide-react";
 import { Button, Card, Input, LoadingState, Select } from "@/app/_components/finser-ui";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
@@ -20,7 +20,10 @@ import {
   getColombiaDepartmentLabel,
 } from "@/lib/colombia-locations";
 
+export type SharedDataCorrectionHandle = { editEquipment: () => void };
+
 type Props = {
+  editorRef?: Ref<SharedDataCorrectionHandle>;
   detail: ApprovalDetail;
   disabled: boolean;
   onUpdated: () => Promise<void>;
@@ -91,6 +94,7 @@ function confirmationText(rows: SummaryRow[]) {
 }
 
 export default function SharedDataCorrection({
+  editorRef,
   detail,
   disabled,
   onUpdated,
@@ -159,7 +163,23 @@ export default function SharedDataCorrection({
     return platform ? catalog.filter((item) => comparable(item.plataforma) === platform) : catalog;
   }, [catalog, data?.plataforma]);
 
-  async function loadEditor() {
+  function focusField(field: "name" | "reference") {
+    window.requestAnimationFrame(() => {
+      const control = document.getElementById(`approval-data-${field}-${detail.id}`);
+      control?.scrollIntoView({ block: "nearest" });
+      control?.focus({ preventScroll: true });
+    });
+  }
+
+  useImperativeHandle(editorRef, () => ({
+    editEquipment() {
+      if (disabled || loading || saving || submitting.current || !detail.capabilities.canEditData) return;
+      if (editing && data?.capabilities.canEditData) focusField("reference");
+      else void loadEditor("reference");
+    },
+  }));
+
+  async function loadEditor(field: "name" | "reference" = "name") {
     loadController.current?.abort();
     const controller = new AbortController();
     loadController.current = controller;
@@ -179,7 +199,7 @@ export default function SharedDataCorrection({
       setCatalog(catalogItems);
       setValues(initialValues(dataResponse.item));
       setReason("");
-      window.requestAnimationFrame(() => document.getElementById(`approval-data-name-${detail.id}`)?.focus());
+      focusField(field);
     } catch (cause) {
       if (!controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : "No fue posible preparar la edición.");
@@ -328,7 +348,7 @@ export default function SharedDataCorrection({
     <Card className="min-w-0 space-y-3" aria-labelledby={`approval-data-title-${detail.id}`}>
       <div>
         <h2 id={`approval-data-title-${detail.id}`} className="font-semibold">Información del expediente</h2>
-        <p className="mt-2 text-sm text-[var(--fp-muted)]">Corrige el nombre y los datos operativos. La cédula permanece protegida.</p>
+        <p className="mt-2 text-sm text-[var(--fp-muted)]">Corrige la referencia del equipo y los datos del cliente. La cédula permanece protegida.</p>
       </div>
 
       {!editing ? (
@@ -353,6 +373,13 @@ export default function SharedDataCorrection({
         <form className="space-y-4" onSubmit={prepareConfirmation}>
           <fieldset disabled={saving} className="space-y-3">
             <legend className="sr-only">Datos que se pueden corregir</legend>
+            <label className="block text-sm font-medium" htmlFor={`approval-data-reference-${detail.id}`}>Referencia del equipo
+              <Select id={`approval-data-reference-${detail.id}`} className="mt-1" value={values.catalogItemId} onChange={(event) => setValues((current) => ({ ...current, catalogItemId: event.target.value }))}>
+                <option value="">Conservar: {shown(data.referenciaEquipo)}</option>
+                {compatibleCatalog.map((item) => <option key={item.id} value={item.id}>{item.referenciaEquipo}</option>)}
+              </Select>
+              <span className="mt-1 block text-xs font-normal text-[var(--fp-muted)]">{compatibleCatalog.length ? "Selecciona el modelo correcto del catálogo." : "No hay referencias activas compatibles; puedes conservar el valor actual."}</span>
+            </label>
             <label className="block text-sm font-medium" htmlFor={`approval-data-name-${detail.id}`}>Nombre
               <Input id={`approval-data-name-${detail.id}`} className="mt-1" type="text" autoComplete="name" required minLength={2} maxLength={180} value={values.clienteNombre} onChange={(event) => setValues((current) => ({ ...current, clienteNombre: event.target.value }))} />
             </label>
@@ -387,13 +414,6 @@ export default function SharedDataCorrection({
             </label>
             <label className="block text-sm font-medium" htmlFor={`approval-data-address-${detail.id}`}>Dirección
               <Input id={`approval-data-address-${detail.id}`} className="mt-1" type="text" autoComplete="street-address" maxLength={220} value={values.clienteDireccion} onChange={(event) => setValues((current) => ({ ...current, clienteDireccion: event.target.value }))} />
-            </label>
-            <label className="block text-sm font-medium" htmlFor={`approval-data-reference-${detail.id}`}>Referencia del equipo
-              <Select id={`approval-data-reference-${detail.id}`} className="mt-1" value={values.catalogItemId} onChange={(event) => setValues((current) => ({ ...current, catalogItemId: event.target.value }))}>
-                <option value="">Conservar: {shown(data.referenciaEquipo)}</option>
-                {compatibleCatalog.map((item) => <option key={item.id} value={item.id}>{item.referenciaEquipo}</option>)}
-              </Select>
-              {!compatibleCatalog.length ? <span className="mt-1 block text-xs font-normal text-[var(--fp-muted)]">No hay referencias activas compatibles; puedes conservar el valor actual.</span> : null}
             </label>
             <label className="block text-sm font-medium" htmlFor={`approval-data-reason-${detail.id}`}>Motivo de la corrección
               <Input id={`approval-data-reason-${detail.id}`} className="mt-1" required minLength={5} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Explica por qué se corrigen los datos" />
