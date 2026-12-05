@@ -132,7 +132,7 @@ test("la interfaz permite editar el nombre y mantiene la cédula protegida", () 
   assert.match(documentField, /value=\{data\.clienteDocumento/);
   assert.match(documentField, /readOnly/);
   assert.match(documentField, /aria-readonly="true"/);
-  assert.match(source, /Corrige el nombre y los datos operativos\. La cédula permanece protegida\./);
+  assert.match(source, /Corrige la referencia del equipo y los datos del cliente\. La cédula permanece protegida\./);
 });
 
 test("el historial sigue visible después de liquidar y el refresco conserva el aviso de cambio de vista", () => {

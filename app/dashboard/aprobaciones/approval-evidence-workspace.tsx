@@ -6,7 +6,7 @@ import { ArrowLeft, ChevronLeft, ChevronRight, CheckCircle2, FolderOpen, ListChe
 import { Badge, Button, Card, EmptyState, Input, LoadingState, Tabs } from "@/app/_components/finser-ui";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
 import type SharedApprovalWorkspace from "@/app/revision-creditos/shared-approval-workspace";
-import SharedDataCorrection from "@/app/revision-creditos/shared-data-correction";
+import SharedDataCorrection, { type SharedDataCorrectionHandle } from "@/app/revision-creditos/shared-data-correction";
 import SharedNoveltyHistory from "@/app/revision-creditos/shared-novelty-history";
 import { creditDisplayNumber } from "@/lib/credit-display-number";
 import { PAYMENT_FREQUENCY_OPTIONS } from "@/lib/credit-factory";
@@ -31,6 +31,8 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
   const [managementOpen, setManagementOpen] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [tab, setTab] = useState("management");
+  const dataEditor = useRef<SharedDataCorrectionHandle | null>(null);
+  const dataEditorDetails = useRef<HTMLDetailsElement | null>(null);
   const selectedItem = props.selectedItem?.id === detail.id ? props.selectedItem : null;
   const frequency = PAYMENT_FREQUENCY_OPTIONS.find(item => item.value === detail.frecuenciaPago?.trim().toUpperCase())?.label || "No disponible";
   const approved = detail.review.status === "APPROVED";
@@ -78,8 +80,11 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
       <Tabs aria-label="Gestión del expediente" className={styles.managementTabs}>{[{ id: "management", label: "Gestión" }, { id: "document", label: "Contrato" }, { id: "full", label: "Expediente" }, { id: "history", label: "Historial" }].map(item => <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}>{item.label}</button>)}</Tabs>
       <div hidden={tab !== "management"} className={styles.managementSections}>{props.callPanel}{props.noveltyPanel}{props.signaturePanel}</div>
       <div hidden={tab !== "document"}>{tab === "document" ? detail.document.available ? <LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}:${detail.document.processUuid}:${detail.document.href}`} href={detail.document.href} folio={creditDisplayNumber(detail)} compact /> : props.documentRecoveryPanel || <EmptyState title="Contrato no disponible" description="Revisa la firma vigente antes del OK para liquidación." /> : null}</div>
-      <div hidden={tab !== "full"}><dl className={styles.fullFacts}>{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "No disponible"}</dd></div>)}</dl>{props.operationLinks}
-        {detail.capabilities.canEditData ? <details className={styles.editDetails}><summary><Pencil size={17} aria-hidden="true" />Editar información del expediente</summary><SharedDataCorrection key={`${detail.id}:${detail.review.reviewHash}`} detail={detail} disabled={props.correctionDisabled} onUpdated={props.onUpdated} onBusyChange={props.onCorrectionBusy} onOpenHistory={() => { setHistoryVersion(value => value + 1); setTab("history"); }} /></details> : detail.capabilities.dataCorrectionBlockedReason ? <p className={styles.help}>{detail.capabilities.dataCorrectionBlockedReason}</p> : null}
+      <div hidden={tab !== "full"}><dl className={styles.fullFacts}>{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "No disponible"}{label === "Equipo" && detail.capabilities.canEditData ? <Button variant="ghost" className={styles.editReference} disabled={props.correctionDisabled} onClick={() => {
+          if (dataEditorDetails.current) dataEditorDetails.current.open = true;
+          dataEditor.current?.editEquipment();
+        }}><Pencil size={14} aria-hidden="true" />Editar referencia</Button> : null}</dd></div>)}</dl>{props.operationLinks}
+        {detail.capabilities.canEditData ? <details ref={dataEditorDetails} className={styles.editDetails}><summary><Pencil size={17} aria-hidden="true" />Editar información del expediente</summary><SharedDataCorrection key={`${detail.id}:${detail.review.reviewHash}`} editorRef={dataEditor} detail={detail} disabled={props.correctionDisabled} onUpdated={props.onUpdated} onBusyChange={props.onCorrectionBusy} onOpenHistory={() => { setHistoryVersion(value => value + 1); setTab("history"); }} /></details> : detail.capabilities.dataCorrectionBlockedReason ? <p className={styles.help}>{detail.capabilities.dataCorrectionBlockedReason}</p> : null}
       </div>
       {tab === "history" ? <SharedNoveltyHistory key={`${detail.id}:${detail.review.reviewHash}:${historyVersion}`} creditId={detail.id} evidence={detail.evidence} /> : null}
     </FinserSidePanel>
