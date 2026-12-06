@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Filter, X } from "lucide-react";
+import { X } from "lucide-react";
 import { notFound, redirect } from "next/navigation";
 import { Button, Card, Select } from "@/app/_components/finser-ui";
 import { requireAdminDashboardAccess } from "@/lib/dashboard-access";
@@ -8,10 +8,8 @@ import { DelinquencyScopeError, delinquencyDetailHref, resolveDelinquencyDetailS
 import { ensureCreditAbonoAuditColumns } from "@/lib/credit-abono-audit";
 import { getCreditDisplayNumbers } from "@/lib/credit-display-number-server";
 import prisma from "@/lib/prisma";
-import FinserNavigation from "../../_components/finser-navigation";
 import { getDelinquencyDetailData } from "../../_lib/delinquency-detail-data";
 import DelinquencyWorkspace from "./delinquency-workspace";
-import portfolioStyles from "../cartera.module.css";
 import styles from "./mora.module.css";
 
 export const dynamic = "force-dynamic";
@@ -52,18 +50,17 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
   const exportParams = scope.aliadoId ? `?aliadoId=${scope.aliadoId}` : "";
 
   return (
-    <div className={portfolioStyles.page}>
-      <FinserNavigation
-        admin
-        adminCentral={scope.adminCentral}
-        nombreUsuario={session.nombre}
-        rolUsuario={session.rolNombre}
-        variant="requests"
-        activeSection="portfolio"
-        originalWordmark
-      />
+    <div className={styles.page}>
+      <header className={styles.brandBar}>
+        <div className={styles.frame + " " + styles.brandInner}>
+          <Link href="/dashboard" className={styles.brand} aria-label="FINSER PAY, inicio">
+            <span role="img" aria-label="FINSER PAY" className={styles.wordmark} />
+          </Link>
+          <span className={styles.country}>Colombia</span>
+        </div>
+      </header>
 
-      <main className={portfolioStyles.content}>
+      <main className={styles.frame + " " + styles.content}>
         <DelinquencyWorkspace
           key={scope.aliadoId ?? "consolidado"}
           detail={detail}
@@ -74,26 +71,25 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
           creditLinks={creditLinks}
           initialMode={requestedType === "vendedor" ? "vendedores" : "sedes"}
           filters={scope.adminCentral ? (
-            <form action="/dashboard/cartera/detalle-mora" method="get" className={portfolioStyles.filterForm}>
+            <form key="ally-filter" action="/dashboard/cartera/detalle-mora" method="get" className={styles.filterForm}>
               <label>
                 <span>Aliado</span>
-                <Select name="aliadoId" defaultValue={scope.aliadoId || ""} className={portfolioStyles.allySelect}>
+                <Select name="aliadoId" defaultValue={scope.aliadoId || ""} className={styles.allySelect}>
                   <option value="">Todos los aliados</option>
                   {allies.map(ally => <option key={ally.id} value={ally.id}>{ally.nombre}</option>)}
                 </Select>
               </label>
               <Button type="submit">
-                <Filter size={16} aria-hidden="true" />
                 Consultar
               </Button>
             </form>
           ) : undefined}
         >
           {selectedGroup ? (
-            <Card id="creditos-en-mora" className={styles.detail} aria-labelledby="creditos-en-mora-titulo">
+            <Card key={selectedGroup.key} id="creditos-en-mora" className={styles.detail} aria-labelledby="creditos-en-mora-titulo">
               <div className={styles.detailHeader}>
                 <div>
-                  <h2 id="creditos-en-mora-titulo" className={portfolioStyles.sectionTitle}>Créditos en mora · {selectedGroup.name}</h2>
+                  <h2 id="creditos-en-mora-titulo">Créditos en mora · {selectedGroup.name}</h2>
                   <p>{selectedCredits.length} créditos · {scope.scopeLabel}</p>
                 </div>
                 <Link href={delinquencyDetailHref(scope.aliadoId)} className="fp-ui-button is-secondary">
