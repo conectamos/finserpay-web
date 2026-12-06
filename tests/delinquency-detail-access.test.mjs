@@ -13,7 +13,6 @@ const central = { nombre: "Central", rolNombre: "ADMIN", aliadoAccesoCodigo: "FI
 const ally = { nombre: "Aliado", rolNombre: "ADMIN", aliadoAccesoCodigo: "JG", aliadoAccesoId: 7, aliadoAccesoNombre: "JG COMPANY" };
 const allies = [{ id: 7, nombre: "JG COMPANY", codigo: "JG" }, { id: 8, nombre: "Otro aliado", codigo: "OTRO" }];
 const Empty = () => null;
-const Navigation = () => null;
 const styles = new Proxy({}, { get: (_, name) => String(name) });
 function load(file, dependencies) {
   const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -28,6 +27,8 @@ const allyRules = { isFinserPayCentralAlly: code => code === "FINSERPAY" };
 const access = load("lib/delinquency-detail-access.ts", { "@/lib/roles": roles, "@/lib/aliados": allyRules });
 const group = { key: "sede:70", name: "Sede Centro", context: "JG COMPANY", unassigned: false, activeCredits: 3, overdueCredits: 1, overdueBalance: 84_661_777, overduePercent: 33, overdueSharePercent: 100, overduePortfolioPercent: 6 };
 const raw = { activeCredits: 3, overdueCredits: 1, overduePercent: 33, totalBalance: 1_400_000_000, overdueBalance: 84_661_777, overduePortfolioPercent: 6, sites: [group], sellers: [{ ...group, key: "vendedor:2", name: "Ana" }] };
+const otherGroup = { ...group, key: "sede:80", name: "Sede Norte", context: "Otro aliado", overdueCredits: 2, overdueBalance: 5_000_000, overduePortfolioPercent: 2.5 };
+const otherRaw = { ...raw, overdueCredits: 2, totalBalance: 200_000_000, overdueBalance: 5_000_000, overduePortfolioPercent: 2.5, sites: [otherGroup], sellers: [{ ...otherGroup, key: "vendedor:3", name: "Carlos" }] };
 const credit = { id: 21, folio: "FC-21", clienteNombre: "Cliente", clienteDocumento: "100", sedeKey: "sede:70", sedeNombre: "Sede Centro", sellerKey: "vendedor:2", sellerNombre: "Ana", aliadoNombre: "JG COMPANY", diasMora: 8 };
 function harness(session = ally) {
   const calls = { data: [], catalog: [], workbook: [], numbers: [] };
@@ -36,7 +37,7 @@ function harness(session = ally) {
     "next/navigation": { notFound() { throw new Error("NOT_FOUND"); }, redirect() { throw new Error("REDIRECT"); } },
     "next/server": { NextResponse: { json: (body, init) => new Response(JSON.stringify(body), init) } },
     "@/app/_components/finser-ui": { Button: Empty, Card: Empty, DataTable: Empty, Select: Empty },
-    "lucide-react": { Filter: Empty, X: Empty },
+    "lucide-react": { X: Empty },
     "@/lib/dashboard-access": { requireAdminDashboardAccess: async () => { if (!session) throw new Error("REDIRECT"); return { session }; } },
     "@/lib/auth": { getSessionUser: async () => session }, "@/lib/roles": roles,
     "@/lib/aliados": allyRules, "@/lib/delinquency-detail-access": access,
@@ -44,14 +45,12 @@ function harness(session = ally) {
     "@/lib/prisma": { default: { aliado: { findMany: async args => { calls.catalog.push(args); return allies; } } } },
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async ids => { calls.numbers.push([...ids]); return new Map([[21, "0100000021"]]); } },
     "@/lib/dashboard-delinquency-view": { exportDashboardDelinquencyWorkbook: async (detail, permission) => { calls.workbook.push({ detail, permission }); return Buffer.from("fixture XLSX"); } },
-    "../../_components/finser-navigation": { default: Navigation },
     "./delinquency-workspace": { default: Empty },
-    "../cartera.module.css": { default: styles },
     "./mora.module.css": { default: styles },
   };
   const data = { getDelinquencyDetailData: async (aliadoId, viewingCentral) => {
     calls.data.push({ aliadoId, viewingCentral });
-    return { detail: projectDashboardDelinquency(raw, { viewingCentral }), credits: [credit], updatedAt: "2026-10-07T00:00:00.000Z" };
+    return { detail: projectDashboardDelinquency(aliadoId === 8 ? otherRaw : raw, { viewingCentral }), credits: [credit], updatedAt: "2026-10-07T00:00:00.000Z" };
   } };
   dependencies["../../_lib/delinquency-detail-data"] = data;
   dependencies["@/app/dashboard/_lib/delinquency-detail-data"] = data;
@@ -71,10 +70,9 @@ test("scope aliado ignora URL ajena y falla cerrado sin aliado; roles no admin d
 test("pantalla aliado recibe DTO sin saldos aunque fuerce permiso o alias central", async () => {
   const f = harness(); const tree = await f.render({ aliadoId: "8", includeAmounts: "true" });
   assert.deepEqual(f.calls.data, [{ aliadoId: 7, viewingCentral: false }]); assert.equal(f.calls.catalog.length, 0);
-  const navigation = nodes(tree).find(node => node.type === Navigation);
-  assert.equal(navigation.props.adminCentral, false);
   const workspace = nodes(tree).find(node => node.props?.detail && node.props?.exportHref);
   assert.equal(workspace.props.canViewBalances, false);
+  assert.equal(workspace.props.filters, undefined);
   assert.doesNotMatch(JSON.stringify(workspace.props), /overdueBalance|totalBalance|84661777|1400000000/);
   assert.match(workspace.props.creditLinks["sede:70"], /aliadoId=7.*tipo=sede.*grupo=sede%3A70#creditos-en-mora/);
   assert.match(workspace.props.creditLinks["seller:vendedor:2"], /tipo=vendedor.*grupo=vendedor%3A2/);
@@ -84,13 +82,32 @@ test("central con aliado seleccionado conserva importes y central sin filtro ve 
   for (const params of [{ aliadoId: "7" }, {}]) {
     const f = harness(central); const tree = await f.render(params);
     assert.deepEqual(f.calls.data, [{ aliadoId: params.aliadoId ? 7 : null, viewingCentral: true }]);
-    const navigation = nodes(tree).find(node => node.type === Navigation);
-    assert.equal(navigation.props.adminCentral, true);
-    assert.equal(navigation.props.activeSection, "portfolio");
-    assert.equal(navigation.props.originalWordmark, true);
+    const header = nodes(tree).find(node => node.type === "header");
+    assert.ok(nodes(header).some(node => node.props?.href === "/dashboard" && node.props?.["aria-label"] === "FINSER PAY, inicio"));
+    assert.ok(nodes(header).some(node => node.props?.role === "img" && node.props?.["aria-label"] === "FINSER PAY"));
     const workspace = nodes(tree).find(node => node.props?.detail && node.props?.exportHref);
     assert.equal(workspace.props.detail.overdueBalance, 84_661_777); assert.equal(workspace.props.canViewBalances, true);
   }
+});
+
+test("consultar otro aliado actualiza cifras, líderes y enlaces con el mismo alcance", async () => {
+  const f = harness(central);
+  const first = nodes(await f.render({ aliadoId: "7" })).find(node => node.props?.detail && node.props?.exportHref);
+  const second = nodes(await f.render({ aliadoId: "8" })).find(node => node.props?.detail && node.props?.exportHref);
+
+  assert.notEqual(first.key, second.key);
+  assert.equal(first.props.detail.overdueBalance, 84_661_777);
+  assert.equal(second.props.detail.overdueCredits, 2);
+  assert.equal(second.props.detail.overdueBalance, 5_000_000);
+  assert.equal(second.props.detail.overduePortfolioPercent, 2.5);
+  assert.deepEqual(second.props.detail.leadingSiteKeys, ["sede:80"]);
+  assert.deepEqual(second.props.detail.leadingSellerKeys, ["vendedor:3"]);
+  assert.equal(String(nodes(second.props.filters).find(node => node.props?.name === "aliadoId").props.defaultValue), "8");
+  assert.equal(second.props.exportHref, "/api/dashboard/cartera/detalle-mora/export?aliadoId=8");
+  assert.match(second.props.creditLinks["seller:vendedor:3"], /aliadoId=8.*tipo=vendedor.*grupo=vendedor%3A3/);
+  const response = await f.get("?aliadoId=8");
+  assert.equal(response.status, 200);
+  assert.deepEqual(f.calls.workbook[0].detail, second.props.detail);
 });
 
 test("drilldown devuelve sólo créditos del grupo de su scope con número visible; grupo ajeno404", async () => {

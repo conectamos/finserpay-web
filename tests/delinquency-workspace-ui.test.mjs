@@ -11,6 +11,33 @@ test('central mantiene saldos y exportación autorizada; la actualización usa B
 test('buscador, filtros desplegables y ordenamiento conservan el resumen del comercio',()=>{const f=flow();f.render();assert.match(f.search('Norte'),/Norte/);assert.doesNotMatch(f.render(),/<strong>Centro<\/strong><small/);f.search('');f.click('Filtros');assert.match(f.filter('Sede','sede:2'),/25,00%/);assert.match(f.render(),/6,00%/);f.click('Limpiar filtros');f.click('Aporte a cartera');assert.match(f.render(),/aria-sort="ascending"/);});
 test('grupos sin mora y cartera vacía no producen NaN ni líderes ficticios',()=>{const html=flow({detail:{...detail,overdueCredits:0,overduePortfolioPercent:0,sites:[],sellers:[],leadingSiteKeys:[],leadingSellerKeys:[]}}).render();assert.match(html,/Sin créditos en mora/);assert.match(html,/Sin grupos/);assert.doesNotMatch(html,/NaN|Infinity/);});
 
+test("la concentración por vendedor usa el líder del cálculo aunque se ordene o filtre la tabla", () => {
+  const f = flow({ detail: {
+    ...detail,
+    sellers: [
+      group("vendedor:1", "Ana", 25, { overdueCredits: 5 }),
+      group("vendedor:3", "Lucía", 60),
+      group("vendedor:2", "Juan", 15),
+    ],
+    leadingSellerKeys: ["vendedor:3"],
+  } });
+  const assertLeaders = html => {
+    assert.match(html, /Mayor concentración por sede[\s\S]*?<strong[^>]*>Centro \(75,00%\)<\/strong>/);
+    assert.match(html, /Mayor concentración por vendedor[\s\S]*?<strong[^>]*>Lucía \(60,00%\)<\/strong>/);
+  };
+
+  assertLeaders(f.render());
+  f.click("Por vendedor");
+  f.click("Créditos en mora");
+  const filtered = f.search("Ana");
+  assert.match(filtered, /<strong>Ana<\/strong><small/);
+  assert.doesNotMatch(filtered, /<strong>Lucía<\/strong><small/);
+  assertLeaders(filtered);
+  const explanation = nodes(f.tree(), node => node.type === "details")[0];
+  assert.ok(explanation);
+  assert.ok(!explanation.props.open);
+});
+
 test('central muestra el selector por aliado sin abrir Filtros y no lo duplica',()=>{
  const filters=createElement('form',{action:'/dashboard/cartera/detalle-mora',method:'get'},createElement('select',{name:'aliadoId',defaultValue:'7'},createElement('option',{value:'7'},'Comercio elegido')));
  const f=flow({canViewBalances:true,filters});

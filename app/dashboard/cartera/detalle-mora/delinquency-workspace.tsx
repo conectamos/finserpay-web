@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, Download, Filter, History, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, FileSpreadsheet, Filter, History, Search } from "lucide-react";
 import { Button, Card, EmptyState, Input, PageHeader, Select, Tabs } from "@/app/_components/finser-ui";
 import type { DashboardDelinquencyView, DashboardDelinquencyGroupView } from "@/lib/dashboard-delinquency-view";
 import styles from "./mora.module.css";
@@ -41,8 +41,7 @@ function Concentration({ items, keys, label }: { items: Group[]; keys: string[];
   return (
     <div>
       <h2>{label}</h2>
-      <strong>{leader ? leader.nombre + " · " + count(leader.cantidad) + " créditos" : "Sin créditos en mora"}</strong>
-      {leader ? <p><span className={styles.danger}>{percent(leader.participacion)}%</span> de participación en el saldo en mora</p> : null}
+      <strong>{leader ? leader.nombre + " (" + percent(leader.participacion) + "%)" : "Sin créditos en mora"}</strong>
     </div>
   );
 }
@@ -144,25 +143,27 @@ export default function DelinquencyWorkspace({
 
   return (
     <div className={styles.workspace}>
-      <PageHeader
-        className={styles.heading}
-        title="Detalle de mora"
-        description={ally + " · Cartera actual"}
-        actions={<>
-          <a href="/dashboard/cartera" className="fp-ui-button is-secondary">
-            <ArrowLeft size={16} aria-hidden="true" />Volver a Cartera
-          </a>
-          <a href={exportHref} className="fp-ui-button is-secondary">
-            <Download size={16} aria-hidden="true" />Exportar Excel
-          </a>
-        </>}
-      />
-      {central && filters ? (
-        <Card className={styles.allyFilter} role="region" aria-label="Filtrar por aliado">
-          {filters}
-          {updatedLabel}
-        </Card>
-      ) : updatedLabel}
+      <div className={styles.intro}>
+        <a href="/dashboard/cartera" className={styles.back}>
+          <ArrowLeft size={17} aria-hidden="true" />Volver a cartera
+        </a>
+        <PageHeader
+          className={styles.heading}
+          title="Detalle de mora"
+          description={central ? undefined : ally}
+          actions={
+            <a href={exportHref} className={"fp-ui-button is-secondary " + styles.export}>
+              <FileSpreadsheet size={18} aria-hidden="true" />Exportar Excel
+            </a>
+          }
+        />
+        {central && filters ? (
+          <div className={styles.allyFilter} role="region" aria-label="Filtrar por aliado">
+            {filters}
+            {updatedLabel}
+          </div>
+        ) : updatedLabel}
+      </div>
 
       <dl className={styles.summary} aria-label="Resumen de mora de cartera">
         <div>
@@ -182,41 +183,40 @@ export default function DelinquencyWorkspace({
       </dl>
 
       <div className={styles.list}>
-        <Tabs aria-label="Agrupar mora" className={styles.tabs}>
-          {(Object.keys(modes) as Mode[]).map(tab => (
-            <button
-              key={tab}
-              id={"mora-tab-" + tab}
-              type="button"
-              role="tab"
-              aria-selected={mode === tab}
-              aria-controls="mora-group-list"
-              tabIndex={mode === tab ? 0 : -1}
-              onClick={() => selectMode(tab)}
-              onKeyDown={handleTabKey}
-            >
-              {modes[tab]}
-            </button>
-          ))}
-        </Tabs>
-        <Card id="mora-group-list" role="tabpanel" aria-labelledby={"mora-tab-" + mode} className={styles.tableCard}>
-          <div className={styles.toolbar}>
-            <h2>{mode === "sedes" ? "Mora por sede" : "Mora por vendedor"}</h2>
-            <div className={styles.controls}>
-              <label className={styles.search}>
-                <Search size={18} aria-hidden="true" />
-                <Input
-                  aria-label={searchLabel}
-                  placeholder={searchLabel + "…"}
-                  value={search}
-                  onChange={event => { setSearch(event.target.value); setPage(1); }}
-                />
-              </label>
-              <Button variant="secondary" aria-expanded={expanded} aria-controls="mora-filters" onClick={() => setExpanded(!expanded)}>
-                <Filter size={16} aria-hidden="true" />Filtros
-              </Button>
-            </div>
+        <div className={styles.toolbar}>
+          <Tabs aria-label="Agrupar mora" className={styles.tabs}>
+            {(Object.keys(modes) as Mode[]).map(tab => (
+              <button
+                key={tab}
+                id={"mora-tab-" + tab}
+                type="button"
+                role="tab"
+                aria-selected={mode === tab}
+                aria-controls="mora-group-list"
+                tabIndex={mode === tab ? 0 : -1}
+                onClick={() => selectMode(tab)}
+                onKeyDown={handleTabKey}
+              >
+                {modes[tab]}
+              </button>
+            ))}
+          </Tabs>
+          <div className={styles.controls}>
+            <label className={styles.search}>
+              <Search size={18} aria-hidden="true" />
+              <Input
+                aria-label={searchLabel}
+                placeholder={searchLabel + "…"}
+                value={search}
+                onChange={event => { setSearch(event.target.value); setPage(1); }}
+              />
+            </label>
+            <Button variant="secondary" aria-expanded={expanded} aria-controls="mora-filters" onClick={() => setExpanded(!expanded)}>
+              <Filter size={16} aria-hidden="true" />Filtros
+            </Button>
           </div>
+        </div>
+        <Card id="mora-group-list" role="tabpanel" aria-labelledby={"mora-tab-" + mode} className={styles.tableCard}>
           <section id="mora-filters" hidden={!expanded} className={styles.filters} aria-label="Filtros de detalle">
             <label>{singular}
               <Select value={group} onChange={event => { setGroup(event.target.value); setPage(1); }}>
@@ -243,6 +243,7 @@ export default function DelinquencyWorkspace({
                       <th
                         key={key}
                         scope="col"
+                        className={key === "nombre" ? undefined : styles.numeric}
                         aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"}
                       >
                         <button type="button" onClick={() => { setSort({ key, desc: sort.key === key && !sort.desc }); setPage(1); }}>
@@ -257,18 +258,18 @@ export default function DelinquencyWorkspace({
                   {visible.map(row => (
                     <tr key={row.id}>
                       <td><strong>{row.nombre}</strong>{row.context ? <small className={styles.context}>{row.context}</small> : null}</td>
-                      <td>{count(row.cantidad)}</td>
-                      {central ? <td>{money(row.saldoPendiente ?? 0)}</td> : null}
+                      <td className={styles.numeric}>{count(row.cantidad)}</td>
+                      {central ? <td className={styles.numeric}>{money(row.saldoPendiente ?? 0)}</td> : null}
                       <td>
                         <div className={styles.rate}>
-                          <span className={row.cantidad ? styles.danger : undefined}>{percent(row.participacion)}%</span>
+                          <span>{percent(row.participacion)}%</span>
                           <span className={styles.track} aria-hidden="true"><span style={{ width: row.participacion + "%" }} /></span>
                         </div>
                       </td>
-                      <td>{percent(row.aporte)} pp</td>
+                      <td className={styles.numeric}>{percent(row.aporte)} pp</td>
                       <td>
                         <a
-                          className={"fp-ui-button is-secondary " + styles.detailButton}
+                          className={styles.detailLink}
                           aria-label={"Ver créditos en mora de " + row.nombre}
                           href={creditLinks[mode === "sedes" ? row.id : "seller:" + row.id]}
                         >
@@ -283,7 +284,7 @@ export default function DelinquencyWorkspace({
           ) : <EmptyState title="Sin grupos para esta selección" description="Prueba otra búsqueda o limpia los filtros." />}
 
           <footer className={styles.footer}>
-            <p aria-live="polite">{rows.length ? (start + 1) + "–" + Math.min(start + pageSize, rows.length) : "0"} de {count(rows.length)} {mode}</p>
+            <p aria-live="polite">Mostrando {rows.length ? (start + 1) + "–" + Math.min(start + pageSize, rows.length) : "0"} de {count(rows.length)} {mode}</p>
             <nav aria-label="Paginación de mora">
               <Button variant="secondary" aria-label="Página anterior" disabled={current === 1} onClick={() => setPage(current - 1)}>
                 <ChevronLeft size={16} aria-hidden="true" />
@@ -298,13 +299,13 @@ export default function DelinquencyWorkspace({
       </div>
       {children}
 
-      <Card className={styles.concentration}>
+      <section className={styles.concentration} aria-label="Concentración de la mora">
         <Concentration items={data.sedes} keys={detail.leadingSiteKeys} label="Mayor concentración por sede" />
         <Concentration items={data.vendedores} keys={detail.leadingSellerKeys} label="Mayor concentración por vendedor" />
-      </Card>
+      </section>
 
       <details className={styles.notes}>
-        <summary>Cómo se calcula la mora</summary>
+        <summary><ChevronDown size={18} aria-hidden="true" />Cómo se calcula la mora</summary>
         <p>El saldo pendiente en mora es el saldo total de los créditos en mora. La participación mide qué proporción de ese saldo corresponde al grupo. El aporte a cartera divide el saldo pendiente en mora del grupo por el saldo pendiente de toda la cartera y se expresa en puntos porcentuales.</p>
         <p>La búsqueda y los filtros de grupo se aplican a la tabla. El resumen y el Excel abarcan el aliado consultado.</p>
       </details>
