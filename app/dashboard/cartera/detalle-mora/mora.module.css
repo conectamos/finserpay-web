@@ -151,9 +151,6 @@
   .search { flex: 1; }
   .filters label { min-width: 0; flex: 1 1 160px; }
   .filters label select { width: 100%; }
-  .groupTable { min-width: 680px; }
-  .groupTable th, .groupTable td, .creditTable th, .creditTable td { padding-inline: 10px; }
-  .groupTable tbody td:first-child, .creditTable tbody th { min-width: 112px; }
 }
 
 @media (max-width: 390px) {
@@ -162,4 +159,58 @@
   .concentration { gap: 8px 10px; }
   .concentration > div + div { padding-inline-start: 10px; }
   .concentration strong { font-size: 14px; }
+}
+
+.mobileLabel, .mobileOrder { display: none; }
+
+@media (max-width: 900px) {
+  .tableScroll { overflow: visible; }
+  .groupTable, .creditTable { display: block; min-width: 0; }
+  .groupTable thead, .creditTable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .groupTable thead button { display: none; }
+  .groupTable tbody, .creditTable tbody { display: block; }
+  .groupTable tbody tr, .creditTable tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 8px 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--fp-border);
+  }
+  .groupTable tbody tr:last-child, .creditTable tbody tr:last-child { border-bottom: 0; }
+  .groupTable tbody td, .creditTable tbody td, .creditTable tbody th {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+  .groupTable tbody td.numeric, .creditTable tbody td:last-child { white-space: normal; text-align: left; }
+  .groupTable tbody td:first-child, .creditTable tbody th {
+    position: static;
+    min-width: 0;
+    background: transparent;
+  }
+  .groupTable tbody tr:hover > *, .creditTable tbody tr:hover > * { background: transparent; }
+  .groupTable tbody td:first-child { align-self: center; }
+  .groupTable .groupAction { grid-area: 1 / 2; justify-self: end; }
+  .groupTable .detailLink { min-height: 44px; padding-inline: 6px; }
+  .groupTable .detailLink svg { flex: none; }
+  .groupTable .numeric, .groupTable .participation { font-weight: 650; }
+  .mobileLabel { display: block; margin-bottom: 2px; color: var(--fp-muted); font-size: 12px; font-weight: 550; line-height: 1.25; }
+  .rate { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: start; gap: 3px; width: min(100%, 150px); }
+  .rate > span:first-child { text-align: left; white-space: normal; }
+  .track { height: 5px; }
+  .creditTable tbody .creditCustomer { grid-area: 1 / 1 / 2 / -1; font-weight: 750; }
+  .creditTable tbody .emptyCredits { grid-column: 1 / -1; padding: 4px 0; }
+  .creditTable tbody tr:first-child { border-top: 1px solid var(--fp-border); }
+  .mobileOrder { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; width: min(100%, 360px); }
+  .mobileOrder label, .mobileOrder select { min-width: 0; width: 100%; }
 }

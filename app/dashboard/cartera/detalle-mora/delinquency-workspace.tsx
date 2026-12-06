@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, FileSpreadsheet, Filter, History, Search } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, FileSpreadsheet, Filter, History, Search } from "lucide-react";
 import { Button, Card, EmptyState, Input, PageHeader, Select, Tabs } from "@/app/_components/finser-ui";
 import type { DashboardDelinquencyView, DashboardDelinquencyGroupView } from "@/lib/dashboard-delinquency-view";
 import styles from "./mora.module.css";
@@ -130,6 +130,11 @@ export default function DelinquencyWorkspace({
     event.currentTarget.parentElement?.querySelector<HTMLButtonElement>("#mora-tab-" + next)?.focus();
   }
 
+  function orderBy(key: SortKey, desc = sort.key === key && !sort.desc) {
+    setSort({ key, desc });
+    setPage(1);
+  }
+
   function clearFilters() {
     setGroup("");
     setState("");
@@ -231,43 +236,74 @@ export default function DelinquencyWorkspace({
                 <option value="sinMora">Sin créditos en mora</option>
               </Select>
             </label>
+            <div className={styles.mobileOrder}>
+              <label>Ordenar por
+                <Select value={sort.key} onChange={event => orderBy(event.target.value as SortKey, false)}>
+                  {columns.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </Select>
+              </label>
+              <Button
+                variant="secondary"
+                aria-label={sort.desc ? "Cambiar a orden ascendente" : "Cambiar a orden descendente"}
+                onClick={() => orderBy(sort.key)}
+              >
+                {sort.desc ? <ArrowDown size={16} aria-hidden="true" /> : <ArrowUp size={16} aria-hidden="true" />}
+                {sort.desc ? "Descendente" : "Ascendente"}
+              </Button>
+            </div>
             <Button variant="secondary" onClick={clearFilters}>Limpiar filtros</Button>
           </section>
 
           {rows.length ? (
-            <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Grupos de mora, desplaza para consultar todas las columnas">
-              <table className={styles.groupTable}>
-                <thead>
-                  <tr>
+            <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Grupos de mora">
+              <table className={styles.groupTable} role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
                     {columns.map(([key, label]) => (
                       <th
                         key={key}
                         scope="col"
+                        role="columnheader"
                         className={key === "nombre" ? undefined : styles.numeric}
                         aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"}
                       >
-                        <button type="button" onClick={() => { setSort({ key, desc: sort.key === key && !sort.desc }); setPage(1); }}>
+                        <span className={styles.mobileLabel}>{label}</span>
+                        <button type="button" onClick={() => orderBy(key)}>
                           {label}<span aria-hidden="true">{sort.key === key ? (sort.desc ? " ↓" : " ↑") : " ↕"}</span>
                         </button>
                       </th>
                     ))}
-                    <th scope="col">Detalle</th>
+                    <th scope="col" role="columnheader">Detalle</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {visible.map(row => (
-                    <tr key={row.id}>
-                      <td><strong>{row.nombre}</strong>{row.context ? <small className={styles.context}>{row.context}</small> : null}</td>
-                      <td className={styles.numeric}>{count(row.cantidad)}</td>
-                      {central ? <td className={styles.numeric}>{money(row.saldoPendiente ?? 0)}</td> : null}
-                      <td>
+                    <tr key={row.id} role="row">
+                      <td role="rowheader">
+                        <strong>{row.nombre}</strong>{row.context ? <small className={styles.context}>{row.context}</small> : null}
+                      </td>
+                      <td role="cell" className={styles.numeric}>
+                        <span className={styles.mobileLabel} aria-hidden="true">Créditos en mora</span>
+                        {count(row.cantidad)}
+                      </td>
+                      {central ? (
+                        <td role="cell" className={styles.numeric}>
+                          <span className={styles.mobileLabel} aria-hidden="true">Saldo pendiente en mora</span>
+                          {money(row.saldoPendiente ?? 0)}
+                        </td>
+                      ) : null}
+                      <td role="cell" className={styles.participation}>
+                        <span className={styles.mobileLabel} aria-hidden="true">Participación en la mora</span>
                         <div className={styles.rate}>
                           <span>{percent(row.participacion)}%</span>
                           <span className={styles.track} aria-hidden="true"><span style={{ width: row.participacion + "%" }} /></span>
                         </div>
                       </td>
-                      <td className={styles.numeric}>{percent(row.aporte)} pp</td>
-                      <td>
+                      <td role="cell" className={styles.numeric}>
+                        <span className={styles.mobileLabel} aria-hidden="true">Aporte a cartera</span>
+                        {percent(row.aporte)} pp
+                      </td>
+                      <td role="cell" className={styles.groupAction}>
                         <a
                           className={styles.detailLink}
                           aria-label={"Ver créditos en mora de " + row.nombre}

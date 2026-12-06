@@ -98,26 +98,44 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
                 </Link>
               </div>
               <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora del grupo">
-                <table className={styles.creditTable}>
-                  <thead>
-                    <tr>
+                <table className={styles.creditTable} role="table">
+                  <thead role="rowgroup">
+                    <tr role="row">
                       {["Número de crédito", "Cliente", "Cédula", "Sede", "Vendedor", "Días de mora"].map(label => (
-                        <th key={label} scope="col">{label}</th>
+                        <th key={label} scope="col" role="columnheader">{label}</th>
                       ))}
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody role="rowgroup">
                     {selectedCredits.length ? selectedCredits.map(credit => (
-                      <tr key={credit.id}>
-                        <th scope="row">{displayNumbers.get(credit.id) || credit.folio}</th>
-                        <td>{credit.clienteNombre}</td>
-                        <td>{credit.clienteDocumento || "—"}</td>
-                        <td>{credit.sedeNombre}</td>
-                        <td>{credit.sellerNombre}</td>
-                        <td className={styles.danger}>{credit.diasMora}</td>
+                      <tr key={credit.id} role="row">
+                        <th scope="row" role="rowheader">
+                          <span className={styles.mobileLabel} aria-hidden="true">Número de crédito</span>
+                          {displayNumbers.get(credit.id) || credit.folio}
+                        </th>
+                        <td role="cell" className={styles.creditCustomer}>
+                          <span className={styles.mobileLabel} aria-hidden="true">Cliente</span>
+                          {credit.clienteNombre}
+                        </td>
+                        <td role="cell">
+                          <span className={styles.mobileLabel} aria-hidden="true">Cédula</span>
+                          {credit.clienteDocumento || "—"}
+                        </td>
+                        <td role="cell">
+                          <span className={styles.mobileLabel} aria-hidden="true">Sede</span>
+                          {credit.sedeNombre}
+                        </td>
+                        <td role="cell">
+                          <span className={styles.mobileLabel} aria-hidden="true">Vendedor</span>
+                          {credit.sellerNombre}
+                        </td>
+                        <td role="cell" className={styles.danger}>
+                          <span className={styles.mobileLabel} aria-hidden="true">Días de mora</span>
+                          {credit.diasMora}
+                        </td>
                       </tr>
                     )) : (
-                      <tr><td colSpan={6} className={styles.emptyCredits}>Este grupo no tiene créditos en mora.</td></tr>
+                      <tr role="row"><td role="cell" colSpan={6} className={styles.emptyCredits}>Este grupo no tiene créditos en mora.</td></tr>
                     )}
                   </tbody>
                 </table>
