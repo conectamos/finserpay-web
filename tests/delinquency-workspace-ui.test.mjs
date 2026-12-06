@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
-import { harness, nodes } from "./cartera-ui-harness.mjs";
+import { harness, nodes, text, ui } from "./cartera-ui-harness.mjs";
 const group=(key,name,share,extra={})=>({key,name,context:'Comercio',unassigned:false,activeCredits:10,overdueCredits:2,overdueSharePercent:share,overduePortfolioPercent:share*.06,...extra});
 const detail={activeCredits:100,overdueCredits:20,overduePortfolioPercent:6,sites:[group('sede:1','Centro',75),group('sede:2','Norte',25)],sellers:[group('vendedor:1','Ana',70),group('vendedor:2','Juan',30)],leadingSiteKeys:['sede:1'],leadingSellerKeys:['vendedor:1']};
 const flow=(props={})=>harness('../app/dashboard/cartera/detalle-mora/delinquency-workspace.tsx',{detail,canViewBalances:false,scopeLabel:'Propio',updatedAt:'2026-10-06T19:12:00.000Z',exportHref:'/api/dashboard/cartera/detalle-mora/export?aliadoId=7',creditLinks:{'sede:1':'/detalle?grupo=sede1','seller:vendedor:1':'/detalle?grupo=ana'},...props});
@@ -45,4 +45,71 @@ test('central muestra el selector por aliado sin abrir Filtros y no lo duplica',
  assert.equal(nodes(f.tree(),n=>n.type==='select'&&n.props.name==='aliadoId').length,1);
  f.click('Filtros');assert.equal(nodes(f.tree(),n=>n.type==='select'&&n.props.name==='aliadoId').length,1);
  const ally=flow({filters});assert.doesNotMatch(ally.render(),/Filtrar por aliado|Comercio elegido/);
+});
+
+test("el orden móvil comparte la columna y la dirección con la tabla", () => {
+  const f = flow({
+    detail: {
+      ...detail,
+      sites: [
+        group("sede:1", "Centro", 75, { overdueCredits: 2 }),
+        group("sede:2", "Norte", 25, { overdueCredits: 7 }),
+      ],
+    },
+  });
+  const siteNames = () => {
+    const body = nodes(f.tree(), node => node.type === "tbody")[0];
+    return nodes(body, node => node.type === "tr").map(row => text(nodes(row, node => node.type === "strong")[0]));
+  };
+  const orderSelect = () => {
+    const explicitlyNamed = nodes(f.tree(), node => node.type === ui.Select && node.props["aria-label"] === "Ordenar por");
+    const wrappingLabel = nodes(f.tree(), node => node.type === "label" && text(node).startsWith("Ordenar por"))[0];
+    return explicitlyNamed[0] ?? nodes(wrappingLabel, node => node.type === ui.Select)[0];
+  };
+
+  f.render();
+  f.click("Filtros");
+  assert.deepEqual(siteNames(), ["Centro", "Norte"]);
+  assert.equal(orderSelect()?.props.value, "participacion");
+  assert.ok(!nodes(orderSelect(), node => node.type === "option" && node.props.value === "saldoPendiente").length);
+
+  orderSelect().props.onChange({ target: { value: "cantidad" } });
+  f.render();
+  const sortedHeader = () => nodes(f.tree(), node =>
+    node.type === "th" && text(node).startsWith("Créditos en mora")
+  )[0];
+  const direction = sortedHeader().props["aria-sort"];
+  assert.ok(direction === "ascending" || direction === "descending");
+  const descending = direction === "descending";
+  assert.deepEqual(siteNames(), descending ? ["Norte", "Centro"] : ["Centro", "Norte"]);
+
+  const changeDirection = nodes(f.tree(), node =>
+    (node.type === ui.Button || node.type === "button") &&
+    node.props["aria-label"] === (descending ? "Cambiar a orden ascendente" : "Cambiar a orden descendente")
+  )[0];
+  assert.ok(changeDirection);
+  changeDirection.props.onClick();
+  f.render();
+  assert.equal(sortedHeader().props["aria-sort"], descending ? "ascending" : "descending");
+  assert.deepEqual(siteNames(), descending ? ["Centro", "Norte"] : ["Norte", "Centro"]);
+
+  f.click("Aporte a cartera");
+  assert.equal(orderSelect()?.props.value, "aporte");
+});
+
+test("cada fila expone los rótulos de las cifras y un solo enlace a sus créditos", () => {
+  const f = flow({
+    canViewBalances: true,
+    detail: { ...detail, sites: [group("sede:1", "Centro", 75, { overdueBalance: 123456789 })] },
+  });
+  f.render();
+  const body = nodes(f.tree(), node => node.type === "tbody")[0];
+  const row = nodes(body, node => node.type === "tr")[0];
+  for (const label of ["Créditos en mora", "Saldo pendiente en mora", "Participación en la mora", "Aporte a cartera"]) {
+    assert.ok(text(row).includes(label), label);
+  }
+  assert.match(text(row), /123\.456\.789/);
+  const links = nodes(f.tree(), node => node.type === "a" && node.props.href === "/detalle?grupo=sede1");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].props["aria-label"], "Ver créditos en mora de Centro");
 });
