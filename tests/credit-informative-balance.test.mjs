@@ -46,6 +46,22 @@ function massCredit() {
     saldoPendiente: components.total - 119_350, totalAbonado: 119_350,
     contratoSnapshot: { financiero: { componentesMasivos: components } } };
 }
+function legacyEmbeddedCredit() {
+  // Synthetic terms, with the exact snapshot shape written by the old importer.
+  const capital = 2_800_000, cuota = 119_550, plazo = 48, total = cuota * plazo;
+  return { saldoBaseFinanciado: capital, valorEquipoTotal: capital, cuotaInicial: 0,
+    montoCredito: total, valorCuota: cuota, plazoMeses: plazo, frecuenciaPago: "QUINCENAL",
+    tasaInteresEa: 0, fianzaPorcentaje: 0, valorFianza: 0, valorInteres: total - capital,
+    saldoPendiente: cuota * 43, totalAbonado: cuota * 5, planCapitalVigente: null, amortizacion: null,
+    contratoSnapshot: {
+      origen: { tipo: "IMPORTACION_MASIVA", batchId: "synthetic-batch", creadoAt: "2030-01-01T15:00:00.000Z",
+        creadoPorUsuarioId: 1, creadoPor: "Importación de prueba", sinBloqueo: true,
+        sinValidacionEntrega: true, sinFirmaDigital: true },
+      financiero: { cuotaInicial: 0, saldoBaseFinanciado: capital, montoCredito: total,
+        cargosIncorporados: total - capital, valorCuota: cuota, plazo, frecuenciaPago: "QUINCENAL",
+        fechaCredito: "2030-01-01T15:00:00.000Z", fechaPrimerPago: "2030-01-17T05:00:00.000Z" },
+    } };
+}
 function capitalPlan() {
   return { version: "CAPITAL_REDUCCION_PLAZO_V1", revision: 1, numeroCuotasOriginal: 3,
     totalAbonadoAlCorte: 250, abonosAlCorte: [{ id: 10, valor: 80 }, { id: 11, valor: 170 }], saldoCapitalAlCorte: 250,
@@ -234,6 +250,107 @@ test("los cargos positivos registrados no se sobrescriben con la política infor
     assert.equal(result.source, "RECONSTRUIDO", "un interés registrado puede incluir el seguro legado");
     assert.equal(result.originalComponents.seguro, 40_930.56);
   }
+});
+
+test("los cargos legados agrupados de una importación sin firma se reconstruyen solo en la presentación", () => {
+  const input = freeze(legacyEmbeddedCredit());
+  const before = structuredClone(input);
+  const result = resolveCreditInformativeBalance(input);
+  assert.equal(policy(input).cuotaComercial, input.valorCuota);
+  assert.equal(result.source, "RECONSTRUIDO");
+  assert.equal(result.estimated, false);
+  assert.deepEqual(result.originalComponents, { capital: 2_800_000, fianza: 2_100_000,
+    intereses: 798_080, seguro: 40_320, total: 5_738_400, cuota: 119_550, numeroCuotas: 48 });
+  assert.deepEqual(result.balances, { saldoCapital: 2_508_333.33, saldoFianza: 1_881_250,
+    saldoIntereses: 714_946.67, saldoSeguro: 36_120 });
+  assert.match(result.note, /cargos legados agrupados/i);
+  assert.match(result.note, /reconstrucción informativa/i);
+  assert.match(result.note, /no modifica la deuda, las cuotas ni los pagos/i);
+  conserved(result, input.saldoPendiente);
+  assert.deepEqual(input, before);
+});
+
+test("el agregado importado mantiene los centavos existentes en pagos parciales y cierres", () => {
+  for (const pending of [5_738_400, 5_140_650, 5_140_649.99, 123.45, 0.03, 0.02, 0.01, 0]) {
+    const input = legacyEmbeddedCredit();
+    input.saldoPendiente = pending;
+    const before = structuredClone(input);
+    const result = resolveCreditInformativeBalance(freeze(input));
+    assert.equal(result.source, pending ? "RECONSTRUIDO" : "SALDADO");
+    conserved(result, pending);
+    assert.deepEqual(input, before);
+  }
+});
+
+test("el agregado requiere el marcador exacto y no reemplaza firma, tasas, sellos ni componentes explícitos", () => {
+  const changes = [
+    ["sin origen", input => delete input.contratoSnapshot.origen],
+    ["otro marcador", input => { input.contratoSnapshot.origen.tipo = "OTRA_IMPORTACION"; }],
+    ["marcador parcial", input => { input.contratoSnapshot.origen.tipo = "IMPORTACION_MASIVA_OTRA"; }],
+    ["sin indicador de firma", input => delete input.contratoSnapshot.origen.sinFirmaDigital],
+    ["firma habilitada", input => { input.contratoSnapshot.origen.sinFirmaDigital = false; }],
+    ...["firma", "firmaSeguro", "firmaseguro", "firmaDigital", "signature", "selloFinanciero", "firmadoAt", "signedAt"]
+      .map(field => [field, input => { input.contratoSnapshot[field] = { firmadoAt: "2030-01-01" }; }]),
+    ["autenticidad firmada", input => { input.contratoSnapshot.evidencia = { autenticidad: { firmadoAt: "2030-01-01" } }; }],
+    ...["valorFianza", "valorInteres", "valorSeguro", "tasaInteresEa", "tasaInteresEaPorcentaje", "fianzaPorcentaje",
+      "seguroCuotaPorcentaje", "selloFinanciero", "componentesMasivos"]
+      .map(field => ["financiero " + field, input => { input.contratoSnapshot.financiero[field] = 0; }]),
+    ["tasa directa positiva", input => { input.tasaInteresEa = 25; }],
+    ["fianza directa positiva", input => { input.fianzaPorcentaje = 50; }],
+    ["tasa directa positiva de alta precisión", input => { input.tasaInteresEa = 0.001; }],
+    ["fianza directa positiva de alta precisión", input => { input.fianzaPorcentaje = 0.001; }],
+    ["amortización con tasa explícita", input => { input.amortizacion = { tasaInteresEaPorcentaje: 25 }; }],
+    ["fianza real positiva", input => { input.valorFianza = 0.01; }],
+  ];
+  for (const [label, change] of changes) {
+    const input = legacyEmbeddedCredit(); change(input);
+    const before = structuredClone(input);
+    const result = resolveCreditInformativeBalance(freeze(input));
+    assert.equal(result.source, "REQUIERE_CONCILIACION", label);
+    assert.equal(result.originalComponents, undefined, label);
+    assert.deepEqual(result.balances, { ...splitOutstandingBalance(input), saldoSeguro: 0 }, label);
+    conserved(result, input.saldoPendiente);
+    assert.deepEqual(input, before, label);
+  }
+});
+
+test("el agregado importado concilia capital, total, cuota, plazo, frecuencia y cargos al centavo", () => {
+  const changes = [
+    ["capital", input => { input.contratoSnapshot.financiero.saldoBaseFinanciado += 0.01; }],
+    ["total", input => { input.contratoSnapshot.financiero.montoCredito += 0.01; }],
+    ["cuota", input => { input.contratoSnapshot.financiero.valorCuota += 0.01; }],
+    ["plazo", input => { input.contratoSnapshot.financiero.plazo--; }],
+    ["frecuencia", input => { input.contratoSnapshot.financiero.frecuenciaPago = "CATORCENAL"; }],
+    ["frecuencia ausente", input => delete input.contratoSnapshot.financiero.frecuenciaPago],
+    ["inicial", input => { input.contratoSnapshot.financiero.cuotaInicial += 0.01; }],
+    ["cargos snapshot", input => { input.contratoSnapshot.financiero.cargosIncorporados += 0.01; }],
+    ["cargos actuales", input => { input.valorInteres += 0.01; }],
+    ["capital actual", input => { input.saldoBaseFinanciado += 0.01; }],
+    ["capital desconocido", input => { input.saldoBaseFinanciado = input.valorEquipoTotal = 0; }],
+  ];
+  for (const [label, change] of changes) {
+    const input = legacyEmbeddedCredit(); change(input);
+    const before = structuredClone(input);
+    const result = resolveCreditInformativeBalance(freeze(input));
+    assert.equal(result.source, "REQUIERE_CONCILIACION", label);
+    assert.equal(result.originalComponents, undefined, label);
+    conserved(result, input.saldoPendiente);
+    assert.deepEqual(input, before, label);
+  }
+});
+
+test("la excepción del agregado no cambia fuentes documentadas ni otras reconstrucciones", () => {
+  const documented = massCredit();
+  documented.contratoSnapshot.origen = legacyEmbeddedCredit().contratoSnapshot.origen;
+  documented.contratoSnapshot.financiero.cargosIncorporados = documented.montoCredito - documented.saldoBaseFinanciado;
+  documented.tasaInteresEa = 25;
+  const result = resolveCreditInformativeBalance(freeze(documented));
+  assert.equal(result.source, "MASIVO_DOCUMENTADO");
+  assert.equal(result.note, null);
+  conserved(result, documented.saldoPendiente);
+  const ordinary = resolveCreditInformativeBalance(freeze(case629({ tasaInteresEa: 25, fianzaPorcentaje: 50 })));
+  assert.equal(ordinary.source, "RECONSTRUIDO");
+  assert.doesNotMatch(ordinary.note, /legados agrupados/i);
 });
 
 test("un snapshot financiero explícito conciliado conserva su desglose aunque tenga otras tasas", () => {

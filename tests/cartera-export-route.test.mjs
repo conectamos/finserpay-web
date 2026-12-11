@@ -474,6 +474,44 @@ function informativeLegacyCredit(changes = {}) {
   });
 }
 
+test("Excel separa el agregado legado documentado sin modificar importes contractuales o pagos", async () => {
+  const credit = informativeLegacyCredit({ valorInteres: 2_982_400, contratoSnapshot: {
+    origen: { tipo: "IMPORTACION_MASIVA", sinFirmaDigital: true },
+    financiero: { cuotaInicial: 0, saldoBaseFinanciado: 2_842_400, montoCredito: 5_824_800,
+      cargosIncorporados: 2_982_400, valorCuota: 121_350, plazo: 48, frecuenciaPago: "QUINCENAL" },
+  } });
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const f = actualPlanRoute({ credits: [credit] });
+  const result = await f.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 5_218_050);
+  for (const [heading, expected] of Object.entries({
+    "Saldo capital": "2546316.67", "Saldo fianza": "1909737.50",
+    "Saldo intereses": "725328.87", "Saldo seguro": "36666.96",
+  })) assert.equal(cells.get(heading).value, expected, heading);
+  assertReferenceRateCells(result, cells);
+  assert.equal(cells.get("Total cuota × plazo (informativo)").value, "5824800.00");
+  assert.equal(cells.get("Valor cuota").value, "121350");
+  assert.equal(cells.get("Cuotas pagadas").value, "5");
+  assert.equal(cells.get("Cuotas pendientes").value, "43");
+  assert.equal(f.calls.informative[0].value.source, "RECONSTRUIDO");
+  assert.match(cells.get("Observación del desglose informativo").value, /cargos.*agrupados/i);
+  assert.equal(f.calls.informative[0].input.valorInteres, 2_982_400);
+  assert.deepEqual(credit, before);
+  const allied = actualPlanRoute({ credits: [credit], central: false });
+  await allied.get("cartera");
+  assert.equal(allied.calls.informative.length, 0);
+  assert.deepEqual(credit, before);
+  for (const field of ["tasaInteresEa", "fianzaPorcentaje"]) {
+    const priced = actualPlanRoute({ credits: [{ ...credit, [field]: 0.001 }] });
+    const guarded = await priced.get("cartera");
+    assert.equal(priced.calls.informative[0].input[field], 0.001, `se entrega ${field} sin redondear`);
+    assert.equal(priced.calls.informative[0].value.source, "REQUIERE_CONCILIACION");
+    assertMoneyPartition(numericWorkbookCells(guarded), 5_218_050);
+  }
+});
+
 function numericWorkbookCells(result, rowIndex = 0) {
   const cells = [...result.rows[rowIndex].matchAll(/<td([^>]*)>([\s\S]*?)<\/td>/g)]
     .map(match => ({ attrs: match[1], value: match[2] }));

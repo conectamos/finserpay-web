@@ -16,6 +16,8 @@ export const CREDIT_INFORMATIVE_REFERENCE_RATES = Object.freeze({
 
 export type CreditInformativeBalanceInput = OutstandingBalanceInput & {
   frecuenciaPago?: string | null;
+  tasaInteresEa?: number | null;
+  fianzaPorcentaje?: number | null;
   amortizacion?: unknown;
   settled?: boolean;
 };
@@ -164,6 +166,45 @@ function snapshotComponents(input: CreditInformativeBalanceInput): CreditInforma
   return { capital, fianza, intereses, seguro, total, cuota, numeroCuotas: count };
 }
 
+/** The old unsigned importer stored all embedded charges in valorInteres. */
+function hasReconciledLegacyEmbeddedCharges(
+  input: CreditInformativeBalanceInput,
+  terms: { capital: number; cuota: number; numeroCuotas: number; total: number },
+): boolean {
+  const root = record(input.contratoSnapshot);
+  const origin = record(root?.origen);
+  const financial = record(root?.financiero);
+  if (!root || !financial || origin?.tipo !== "IMPORTACION_MASIVA" || origin.sinFirmaDigital !== true ||
+      input.amortizacion != null || amount(input.valorFianza) !== 0 ||
+      [input.tasaInteresEa, input.fianzaPorcentaje]
+        .some(value => value != null && (!Number.isFinite(Number(value)) || Number(value) !== 0))) return false;
+  // A signed contract or any explicit pricing source must never be reclassified
+  // through the historical aggregate exception, even if its totals happen to fit.
+  if (["firma", "firmaSeguro", "firmaseguro", "firmaDigital", "signature", "selloFinanciero", "firmadoAt", "signedAt"]
+    .some(field => root[field] != null) || record(root.evidencia)?.autenticidad != null) return false;
+  const importerFields = new Set(["cuotaInicial", "saldoBaseFinanciado", "montoCredito", "cargosIncorporados",
+    "valorCuota", "plazo", "frecuenciaPago", "fechaCredito", "fechaPrimerPago"]);
+  if (Object.keys(financial).some(field => !importerFields.has(field))) return false;
+  const matchesMoney = (value: unknown, expected: number) => {
+    const parsed = amount(value);
+    return parsed !== null && cents(parsed) === cents(expected);
+  };
+  const embedded = amount(financial.cargosIncorporados);
+  const original = amount(input.montoCredito);
+  const initial = amount(input.cuotaInicial);
+  const frequency = String(input.frecuenciaPago ?? "").trim().toUpperCase();
+  return embedded !== null && embedded > 0 && original !== null && initial !== null &&
+    knownCapital(input) !== null && cents(original) === cents(terms.total) &&
+    cents(embedded) === cents(terms.total) - cents(terms.capital) &&
+    matchesMoney(input.valorInteres, embedded) &&
+    matchesMoney(financial.saldoBaseFinanciado, terms.capital) &&
+    matchesMoney(financial.cuotaInicial, initial) &&
+    matchesMoney(financial.montoCredito, terms.total) && matchesMoney(financial.valorCuota, terms.cuota) &&
+    Number(financial.plazo) === terms.numeroCuotas &&
+    PAYMENT_FREQUENCY_OPTIONS.some(option => option.value === frequency) &&
+    String(financial.frecuenciaPago ?? "").trim().toUpperCase() === frequency;
+}
+
 /**
  * Presentation only. Never pass these estimates into payments, payoff, principal
  * conciliation, signed snapshots or persisted credit terms.
@@ -230,9 +271,11 @@ export function resolveCreditInformativeBalance(input: CreditInformativeBalanceI
       fianzaPorcentaje: 75, seguroCuotaPorcentaje: 0.03 });
     const recordedSurety = amount(input.valorFianza);
     const recordedInterest = amount(input.valorInteres);
+    const legacyEmbeddedCharges = hasReconciledLegacyEmbeddedCharges(input,
+      { capital, cuota: quota, numeroCuotas: count, total });
     if ((recordedSurety !== null && recordedSurety > 0 && cents(recordedSurety) !== cents(calculated.fianza)) ||
         (recordedInterest !== null && recordedInterest > 0 && cents(recordedInterest) !== cents(calculated.intereses) &&
-          cents(recordedInterest) !== cents(calculated.intereses) + cents(calculated.seguro))) {
+          cents(recordedInterest) !== cents(calculated.intereses) + cents(calculated.seguro) && !legacyEmbeddedCharges)) {
       return baseline(input, pending, "Los cargos positivos registrados no coinciden con el desglose de referencia. No se reemplazan por una estimación; requieren conciliación.");
     }
     const components: CreditInformativeComponents = { capital, fianza: calculated.fianza, intereses: calculated.intereses,
@@ -244,7 +287,8 @@ export function resolveCreditInformativeBalance(input: CreditInformativeBalanceI
       ? `Capital estimado a partir de la cuota, el plazo y las tasas de referencia; no es capital original documentado. ${INFORMATIVE_NOTE}`
       : compatible ? INFORMATIVE_NOTE
         : `Se conserva el capital registrado; la cuota o la frecuencia no permiten certificar la tasa de referencia. ${INFORMATIVE_NOTE}`;
-    return result(compatible ? "RECONSTRUIDO" : "ESTIMADO", partition(pending, componentWeights(components)), note, components);
+    return result(compatible ? "RECONSTRUIDO" : "ESTIMADO", partition(pending, componentWeights(components)),
+      legacyEmbeddedCharges ? `Cargos legados agrupados en intereses; reconstrucción informativa de sus componentes. ${note}` : note, components);
   } catch {
     return baseline(input, pending, "La obligación pactada no permite separar capital, fianza y seguro sin generar intereses negativos. Se conserva el desglose existente para conciliación.");
   }

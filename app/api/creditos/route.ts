@@ -1026,6 +1026,7 @@ export async function GET(req: Request) {
             frecuenciaPago: item.frecuenciaPago, saldoBaseFinanciado: Number(item.saldoBaseFinanciado || 0),
             valorEquipoTotal: Number(item.valorEquipoTotal || 0), cuotaInicial: Number(item.cuotaInicial || 0),
             valorFianza: Number(item.valorFianza || 0), valorInteres: Number(item.valorInteres || 0),
+            tasaInteresEa: Number(item.tasaInteresEa || 0), fianzaPorcentaje: Number(item.fianzaPorcentaje || 0),
             saldoPendiente: plan.saldoPendiente, totalAbonado: totalPaid,
             amortizacion: item.amortizacion, settled: Boolean(item.pazYSalvoEmitidoAt),
           }) };
