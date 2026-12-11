@@ -123,6 +123,49 @@ test("GET central añade el desglose legacy separado y conserva serialización, 
   assert.deepEqual(json([...f.paymentMap]), paymentsBefore);
 });
 
+test("GET central separa cargos agrupados de importación sin reescribir el interés legado ni los pagos", async () => {
+  const item = freeze(record({ valorInteres: 2_982_400, contratoSnapshot: {
+    origen: { tipo: "IMPORTACION_MASIVA", sinFirmaDigital: true },
+    financiero: { cuotaInicial: 0, saldoBaseFinanciado: 2_842_400, montoCredito: 5_824_800,
+      cargosIncorporados: 2_982_400, valorCuota: 121_350, plazo: 48, frecuenciaPago: "QUINCENAL" },
+  } }));
+  const before = json(item);
+  const f = harness({ item });
+  const paymentsBefore = json([...f.paymentMap]);
+  const original = json({ ...f.serializeCredit(item, f.paymentMap), numeroCreditoVisible: item.folio, numeroSadmin: null });
+  const response = await f.GET(new Request("https://fixture.test/api/creditos?id=629"));
+  assert.equal(response.status, 200);
+  const { items: [{ desgloseInformativo, ...serialized }] } = await response.json();
+  assert.deepEqual(serialized, original);
+  assert.equal(desgloseInformativo.source, "RECONSTRUIDO");
+  assert.deepEqual(desgloseInformativo.balances, {
+    saldoCapital: 2546316.67, saldoFianza: 1909737.50, saldoIntereses: 725328.87, saldoSeguro: 36666.96,
+  });
+  assert.match(desgloseInformativo.note, /cargos.*agrupados/i);
+  assert.equal(serialized.valorInteres, 2_982_400, "el importe legado persistido sigue intacto");
+  assert.equal(serialized.saldoPendiente, 5_218_050);
+  assert.equal(serialized.valorCuota, 121_350);
+  assert.equal(f.calls.writes, 0);
+  assert.deepEqual(json(item), before);
+  assert.deepEqual(json([...f.paymentMap]), paymentsBefore);
+  const allied = harness({ item, central: false });
+  const alliedResponse = await allied.GET(new Request("https://fixture.test/api/creditos?id=629"));
+  const { items: [alliedResult] } = await alliedResponse.json();
+  assert(!("desgloseInformativo" in alliedResult));
+  assert.equal(alliedResult.valorInteres, 2_982_400);
+  assert.deepEqual(allied.calls.imports, []);
+  assert.equal(allied.calls.writes, 0);
+  for (const field of ["tasaInteresEa", "fianzaPorcentaje"]) {
+    const priced = freeze({ ...item, [field]: 0.001 });
+    const guarded = harness({ item: priced });
+    const guardedResponse = await guarded.GET(new Request("https://fixture.test/api/creditos?id=629"));
+    const { items: [guardedResult] } = await guardedResponse.json();
+    assert.equal(guarded.calls.informative[0][field], 0.001, `se entrega la tasa directa ${field} sin redondear`);
+    assert.equal(guardedResult.desgloseInformativo.source, "REQUIERE_CONCILIACION");
+    assert.equal(guarded.calls.writes, 0);
+  }
+});
+
 for (const role of ["ADMIN", "VENDEDOR", "SUPERVISOR"]) {
   test(`GET ${role} no central omite metadata informativa incluso si la URL la solicita`, async () => {
     const item = freeze(record());

@@ -311,6 +311,8 @@ export async function GET(req: Request) {
           valorEquipoTotal: Number(credito.valorEquipoTotal || 0),
           valorFianza: Number(credito.valorFianza || 0),
           valorInteres: Number(credito.valorInteres || 0),
+          tasaInteresEa: Number(credito.tasaInteresEa || 0),
+          fianzaPorcentaje: Number(credito.fianzaPorcentaje || 0),
           contratoSnapshot: credito.contratoSnapshot,
           valorCuota: Number(credito.valorCuota || 0),
           plazoMeses: credito.plazoMeses,
