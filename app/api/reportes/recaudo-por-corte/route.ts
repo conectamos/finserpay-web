@@ -1,4 +1,4 @@
-import { CutCollectionError, getCutCollectionAccess, parseCutFilters } from "@/lib/cut-collection-access";
+import { CutCollectionError, getCutCollectionAccess, parseCutFilters, parseCutRiskPlatform } from "@/lib/cut-collection-access";
 import { buildCutCollectionWorkbook } from "@/lib/cut-collection-excel";
 import { getDirectCutAutomaticAnalysis, getDirectCutCollectionReport, getDirectCutRiskComparison } from "@/lib/cut-collection-storage";
 
@@ -78,7 +78,9 @@ export async function GET(request: Request) {
     if (format !== null && format !== "xlsx" && format !== "pdf" && format !== "risk") throw new CutCollectionError("Formato de exportación no válido.", 400);
     if (format === "risk") {
       const selectedCut = `${filters.year}-${String(filters.month).padStart(2, "0")}-${String(filters.day).padStart(2, "0")}`;
-      return json({ reports: await getDirectCutRiskComparison(access, filters, cutDates ?? [selectedCut], { includeMaturityApproval: true }) });
+      return json({ reports: await getDirectCutRiskComparison(access, filters, cutDates ?? [selectedCut], {
+        includeMaturityApproval: true, platform: parseCutRiskPlatform(query.get("riskPlatform")),
+      }) });
     }
     const report = await getDirectCutCollectionReport(access, filters);
     if (format === "pdf") {

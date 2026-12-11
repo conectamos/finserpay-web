@@ -22,6 +22,9 @@
 .feedbackError { border-color: var(--fp-danger); background: var(--fp-danger-soft); color: var(--fp-danger); }
 .feedbackSuccess { background: var(--fp-lime-soft); }
 .feedback > p { margin: 0 0 12px; }
+.platformRow { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; min-width: 0; }
+.platformSelector { display: flex; flex-wrap: wrap; gap: 8px; }
+.platformSelector button { min-height: 44px; min-width: 88px; }
 
 .selector { display: grid; gap: 12px; padding: 16px; min-width: 0; box-shadow: none; }
 .selectorHeading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }

@@ -1,5 +1,5 @@
 import { getColombiaDateParts } from "./colombia-date";
-import type { CutFilters, CutStatus } from "./cut-collection-types";
+import type { CutFilters, CutRiskPlatform, CutStatus } from "./cut-collection-types";
 
 export class CutCollectionError extends Error {
   constructor(message: string, public status = 400) { super(message); this.name = "CutCollectionError"; }
@@ -59,6 +59,12 @@ export function parseCutFilters(input: URLSearchParams | Record<string, unknown>
     year: integer("year", defaultDate.getUTCFullYear(), 2000, 2200)!,
     aliadoId: integer("aliadoId", null, 1, 2147483647), sedeId: integer("sedeId", null, 1, 2147483647), status: status as CutStatus,
   };
+}
+
+export function parseCutRiskPlatform(value: unknown): CutRiskPlatform {
+  if (value == null) return "GENERAL";
+  if (value === "GENERAL" || value === "ANDROID" || value === "IPHONE") return value;
+  throw new CutCollectionError("Plataforma FPD inválida. Selecciona General, Android o iPhone.", 400);
 }
 
 export function cutDateFromFilters(filters: CutFilters) {

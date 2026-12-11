@@ -1,6 +1,8 @@
 import type { CreditPaymentPlanInput } from "./credit-payment-plan";
 
 export type CutStatus = "todos" | "pendiente" | "parcial" | "pagado";
+export type CutRiskPlatform = "GENERAL" | "ANDROID" | "IPHONE";
+export type CutRiskComparisonOptions = { includeMaturityApproval?: boolean; platform?: CutRiskPlatform };
 export type CutFilters = { day: 2 | 17; month: number; year: number; aliadoId: number | null; sedeId: number | null; status: CutStatus };
 export type CutPayment = { id: number; value: number; paidAt: string; createdAt: string; state: string; annulledAt: string | null; method: string };
 export type CutCredit = {
@@ -8,6 +10,7 @@ export type CutCredit = {
   aliado: string; sedeId: number; sede: string; state: string;
   settledAt?: string | null;
   originatedAt?: string;
+  platform?: Exclude<CutRiskPlatform, "GENERAL"> | null;
   plan: Omit<CreditPaymentPlanInput, "abonos" | "today">;
   payments: CutPayment[];
 };
@@ -45,6 +48,7 @@ export type CutMaturityMetric = {
 };
 export type CutRiskComparisonItem = {
   cutDate: string; queriedAt: string; earlyRisk: CutRiskMetric[];
+  platform?: CutRiskPlatform;
   maturityApproval?: CutMaturityMetric[];
 };
 export type CutAnalysisPriority = {

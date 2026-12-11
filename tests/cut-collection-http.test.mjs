@@ -30,8 +30,9 @@ const registeredWhatsApp = "573001234567";
 const requestKey = "1d34cc6f-8bf8-4277-b1a4-2f908a6ca9ab";
 const riskCuts = ["2026-08-02", "2026-10-17", "2026-09-17"];
 const sixRiskCuts = [...riskCuts, "2000-01-02", "2200-12-17", "2026-07-02"];
-const comparisonFor = dates => dates.map((cutDate, index) => ({ cutDate, queriedAt: "2026-11-06T20:00:00.000Z",
-  earlyRisk: [{ label: "FPD 7", cases: index + 1, eligible: 10, pending: 2, unavailable: 0 }] }));
+const comparisonFor = (dates, platform) => dates.map((cutDate, index) => ({ cutDate, queriedAt: "2026-11-06T20:00:00.000Z",
+  earlyRisk: [{ label: "FPD 7", cases: index + 1, eligible: 10, pending: 2, unavailable: 0 }],
+  ...(platform !== undefined ? { platform } : {}) }));
 class CutCollectionEmailError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
@@ -108,7 +109,7 @@ function harness(overrides = {}) {
       getDirectCutRiskComparison: async (...args) => {
         calls.risk.push(args); calls.order.push("risk");
         if (overrides.riskError) raise(overrides.riskError);
-        return comparisonFor(args[2]);
+        return comparisonFor(args[2], args[3]?.platform);
       },
       getCutCollectionReport: async (...args) => { calls.legacyRead.push(args); throw new Error("No se debe consultar una proyección"); },
       saveCutCollectionProjection: async (...args) => { calls.save.push(args); throw new Error("No se debe guardar una proyección"); },
@@ -304,16 +305,63 @@ test("format=risk consulta hasta seis cortes en orden manual con alcance y filtr
     params.set("historyPage", "old-invalid-page");
     const response = await handler.GET(new Request(`${url}?${params}`));
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { reports: comparisonFor(dates) });
-    assert.deepEqual(handler.calls.risk, [[access, { ...filters, status }, dates, { includeMaturityApproval: true }]]);
+    assert.deepEqual(await response.json(), { reports: comparisonFor(dates, "GENERAL") });
+    assert.deepEqual(handler.calls.risk, [[access, { ...filters, status }, dates, { includeMaturityApproval: true, platform: "GENERAL" }]]);
     for (const stage of ["read", "pdf", "excel", "email", "whatsapp", "legacyRead", "save"]) assert.equal(handler.calls[stage].length, 0, stage);
     assert.equal("projectionId" in handler.calls.parse[0], false);
     assertPrivate(response);
   }
   const selected = harness();
   const response = await selected.GET(new Request(`${url}?${query}&format=risk`));
-  assert.deepEqual(await response.json(), { reports: comparisonFor([report.cutDate]) });
-  assert.deepEqual(selected.calls.risk, [[access, filters, [report.cutDate], { includeMaturityApproval: true }]]);
+  assert.deepEqual(await response.json(), { reports: comparisonFor([report.cutDate], "GENERAL") });
+  assert.deepEqual(selected.calls.risk, [[access, filters, [report.cutDate], { includeMaturityApproval: true, platform: "GENERAL" }]]);
+});
+
+test("FPD de vista central admite solo General, Android e iPhone con filtros y orden conservados", async () => {
+  for (const platform of ["GENERAL", "ANDROID", "IPHONE"]) {
+    const handler = harness();
+    const response = await handler.GET(new Request(`${url}?${query}&format=risk&riskCuts=${riskCuts.join(",")}&riskPlatform=${platform}`));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { reports: comparisonFor(riskCuts, platform) });
+    assert.deepEqual(handler.calls.risk, [[access, filters, riskCuts, { includeMaturityApproval: true, platform }]]);
+    for (const stage of ["read", "pdf", "excel", "email", "whatsapp"]) assert.equal(handler.calls[stage].length, 0);
+    assertPrivate(response);
+  }
+  for (const value of ["", "android", "iphone", "General", "ALL", "WINDOWS", "ANDROID,IPHONE", " IPHONE "]) {
+    const handler = harness();
+    const params = new URLSearchParams(query);
+    params.set("format", "risk");
+    params.set("riskPlatform", value);
+    const response = await handler.GET(new Request(`${url}?${params}`));
+    assert.equal(response.status, 400, JSON.stringify(value));
+    assert.equal(handler.calls.risk.length + handler.calls.read.length, 0);
+    assertPrivate(response);
+  }
+  const repeated = harness();
+  const response = await repeated.GET(new Request(`${url}?${query}&format=risk&riskPlatform=ANDROID&riskPlatform=IPHONE`));
+  assert.equal(response.status, 400);
+  assert.equal(repeated.calls.risk.length, 0);
+});
+
+test("la plataforma seleccionada en pantalla no segmenta PDF, correo, WhatsApp, Excel ni el reporte financiero", async () => {
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    const params = `${query}&riskCuts=${riskCuts.join(",")}&riskPlatform=${platform}`;
+    for (const mode of ["pdf", "email", "whatsapp", "xlsx", "json"]) {
+      const handler = harness();
+      const response = mode === "email" || mode === "whatsapp"
+        ? await handler.POST(deliveryRequest({ action: mode, params, body: { riskPlatform: platform } }))
+        : await handler.GET(new Request(`${url}?${params}${mode === "json" ? "" : `&format=${mode}`}`));
+      assert.equal(response.status, 200, `${platform}: ${mode}`);
+      assert.deepEqual(handler.calls.read, [[access, filters]]);
+      assert.deepEqual(handler.calls.risk, ["xlsx", "json"].includes(mode) ? [] : [[access, filters, riskCuts]]);
+      if (mode === "whatsapp") {
+        assert.deepEqual(handler.calls.whatsapp[0].comparison, comparisonFor(riskCuts));
+      } else if (["pdf", "email"].includes(mode)) {
+        assert.deepEqual(handler.calls.pdfComparisons, [comparisonFor(riskCuts)]);
+      }
+      assertPrivate(response);
+    }
+  }
 });
 
 test("riskCuts inválidos o repetidos se rechazan antes de consultar o enviar en todos los formatos de riesgo", async () => {
@@ -409,7 +457,7 @@ test("un alcance denegado en la comparación bloquea PDF y ambos envíos antes d
       : await handler.POST(deliveryRequest({ action: mode, params }));
     assert.equal(response.status, 403);
     assert.deepEqual(await response.json(), { error: "Sede no autorizada." });
-    assert.deepEqual(handler.calls.risk, [[access, filters, riskCuts, ...(mode === "risk" ? [{ includeMaturityApproval: true }] : [])]]);
+    assert.deepEqual(handler.calls.risk, [[access, filters, riskCuts, ...(mode === "risk" ? [{ includeMaturityApproval: true, platform: "GENERAL" }] : [])]]);
     for (const stage of ["recipient", "pdf", "email", "whatsapp", "save"]) assert.equal(handler.calls[stage].length, 0, stage);
     assertPrivate(response);
   }

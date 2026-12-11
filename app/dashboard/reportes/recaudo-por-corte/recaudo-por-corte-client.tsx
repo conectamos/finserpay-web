@@ -8,7 +8,7 @@ import {
   PageHeader, ProgressBar, Select, Tabs,
 } from "@/app/_components/finser-ui";
 import { colombiaDateKey } from "@/lib/colombia-date";
-import type { CutFilters, CutReport, CutRow, CutStatus } from "@/lib/cut-collection-types";
+import type { CutFilters, CutReport, CutRiskPlatform, CutRow, CutStatus } from "@/lib/cut-collection-types";
 import CutAutomaticAnalysisPanel from "./cut-automatic-analysis";
 import CutInstallmentDetail from "./cut-installment-detail";
 import CutRiskComparison from "./cut-risk-comparison";
@@ -289,6 +289,7 @@ export default function RecaudoPorCorteClient({ initialFilters }: { initialFilte
   const [selectedRow, setSelectedRow] = useState<CutRow | null>(null);
   const [selectedRiskCuts, setSelectedRiskCuts] = useState<string[] | null>(null);
   const [manualRiskOrder, setManualRiskOrder] = useState(false);
+  const [riskPlatform, setRiskPlatform] = useState<CutRiskPlatform>("GENERAL");
   const query = paramsFor(selection).toString();
   const draftChanged = paramsFor(draft).toString() !== query;
   const fetchKey = `${query}#${reload}`;
@@ -431,6 +432,8 @@ export default function RecaudoPorCorteClient({ initialFilters }: { initialFilte
           report={visibleReport}
           filtersQuery={query}
           riskCuts={riskCuts}
+          riskPlatform={riskPlatform}
+          onRiskPlatformChange={setRiskPlatform}
           explicitSelection={selectedRiskCuts !== null}
           manualOrder={manualRiskOrder}
           onChange={setSelectedRiskCuts}
