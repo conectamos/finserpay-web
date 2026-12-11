@@ -16,7 +16,6 @@ export default function PortfolioProfitBreakdown({ input, total, estimatedInvest
     ["Recaudo acumulado", input.accumulatedCollections, "+"],
     ["Inversión acumulada", input.accumulatedInvestment, "−"],
     ["Gastos", input.operatingExpenses, "−"],
-    ["Capital comprometido", input.committedCapital, "−"],
     ["Ganancia reconocida", input.recognizedProfit, "−"],
   ] as const;
   return (
@@ -37,7 +36,7 @@ export default function PortfolioProfitBreakdown({ input, total, estimatedInvest
       <div className="mt-2 max-w-3xl space-y-2 text-sm text-[var(--fp-muted)]">
         <p>La inversión incluye créditos activos y pagados, netos de respaldo y antes de compensar recaudos. El recaudo se cuenta completo. El respaldo ya está incluido en la menor inversión; no se suma otra vez.</p>
         {estimatedCount > 0 ? <p>Inversión estimada: {money(estimatedInvestment)} en {estimatedCount} créditos sin liquidación registrada, calculada como capital autorizado menos respaldo según el porcentaje configurado del aliado.</p> : null}
-        <p>El capital comprometido descuenta preventivamente el capital pendiente de créditos en mora y deja de descontarse cuando se ponen al día. La reconocida conserva el margen contractual de los créditos finalizados.</p>
+        <p>El saldo por cobrar incluye solo créditos al día. Los pagos ya recibidos de los créditos en mora se incluyen en el recaudo acumulado. La ganancia reconocida corresponde al margen contractual de los créditos finalizados.</p>
         {productFiltered ? <p>Los gastos se registran por sede, sin distribución por producto. Se descuentan los gastos generales del alcance seleccionado; los resultados por producto no deben sumarse entre sí.</p> : null}
       </div>
     </Card>

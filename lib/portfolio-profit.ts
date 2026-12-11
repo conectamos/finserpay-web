@@ -3,11 +3,10 @@ export type PortfolioProfitInput = {
   accumulatedCollections: number;
   accumulatedInvestment: number;
   operatingExpenses: number;
-  committedCapital: number;
   recognizedProfit: number;
 };
 
-/** Projection agreed for the portfolio panel; backing is already netted from investment. */
+/** Outstanding balance includes current credits only. Backing is netted from investment. */
 export function calculatePortfolioProfit(input: PortfolioProfitInput) {
   const cents = (value: number) => {
     if (!Number.isFinite(value)) throw new RangeError("El cálculo requiere importes válidos.");
@@ -16,7 +15,7 @@ export function calculatePortfolioProfit(input: PortfolioProfitInput) {
   return (
     cents(input.outstandingBalance) + cents(input.accumulatedCollections)
     - cents(input.accumulatedInvestment) - cents(input.operatingExpenses)
-    - cents(input.committedCapital) - cents(input.recognizedProfit)
+    - cents(input.recognizedProfit)
   ) / 100;
 }
 

@@ -3,17 +3,17 @@ import test from "node:test";
 import { calculatePortfolioProfit, resolvePortfolioInvestment } from "../lib/portfolio-profit.ts";
 
 const base = { outstandingBalance: 0, accumulatedCollections: 0, accumulatedInvestment: 0,
-  operatingExpenses: 0, committedCapital: 0, recognizedProfit: 0 };
+  operatingExpenses: 0, recognizedProfit: 0 };
 
 test("el respaldo ya queda incluido al restar el desembolso neto de 1.800.000", () => {
   assert.equal(calculatePortfolioProfit({...base, outstandingBalance:2_000_000, accumulatedInvestment:1_800_000}),200_000);
 });
-test("descuenta gastos, capital comprometido y reconocida una sola vez", () => {
-  assert.equal(calculatePortfolioProfit({...base, outstandingBalance:2_000_000,accumulatedCollections:500_000,accumulatedInvestment:1_800_000,operatingExpenses:50_000,committedCapital:200_000,recognizedProfit:100_000}),350_000);
+test("proyecta desde el saldo al día y descuenta gastos y ganancia reconocida una sola vez", () => {
+  assert.equal(calculatePortfolioProfit({...base, outstandingBalance:1_800_000,accumulatedCollections:500_000,accumulatedInvestment:1_800_000,operatingExpenses:50_000,recognizedProfit:100_000}),350_000);
 });
-test("el capital que vuelve a estar al día deja de reducir la proyección", () => {
+test("el saldo de un crédito vuelve a la proyección al ponerse al día", () => {
   const credit={...base,outstandingBalance:2_000_000,accumulatedInvestment:1_800_000};
-  assert.equal(calculatePortfolioProfit({...credit,committedCapital:300_000}),-100_000);
+  assert.equal(calculatePortfolioProfit({...credit,outstandingBalance:1_700_000}),-100_000);
   assert.equal(calculatePortfolioProfit(credit),200_000);
 });
 test("la inversión de créditos pagados permanece y se descuenta su ganancia reconocida", () => {
