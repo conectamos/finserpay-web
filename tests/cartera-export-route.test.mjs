@@ -19,6 +19,7 @@ const carteraExport = await jiti.import("../lib/cartera-export.ts");
 const carteraDueDays = await jiti.import("../lib/cartera-due-days.ts");
 const displayNumber = await jiti.import("../lib/credit-display-number.ts");
 const paymentPlan = await jiti.import("../lib/credit-payment-plan.ts");
+const informativeBalance = await jiti.import("../lib/credit-informative-balance.ts");
 const outstandingBalance = await jiti.import("../lib/credit-outstanding-balance.ts");
 const creditFactory = await jiti.import("../lib/credit-factory.ts");
 const allyPayments = await jiti.import("../lib/ally-payments-core.ts");
@@ -26,6 +27,7 @@ const roles = await jiti.import("../lib/roles.ts");
 const allies = await jiti.import("../lib/aliados.ts");
 const colombiaDates = await jiti.import("../lib/colombia-date.ts");
 const EXTENSION_HEADER = "Prórroga activa";
+const REFERENCE_RATE_HEADERS = ["Interés E.A. de referencia (%)", "Fianza total de referencia (%)", "Seguro por cuota de referencia (%)"];
 
 function loadRoute(dependencies, routePath = "app/api/dashboard/cartera/export/route.ts", clock = Date) {
   const source = readFileSync(path.join(projectRoot, routePath), "utf8");
@@ -118,7 +120,7 @@ function rowCells(row) {
 
 function actualPlanRoute({ credits = [], central = true, now = "2026-11-14T04:30:00.000Z",
   readCarteraActiveExtensionIds = async candidates => new Set(candidates.some(credit => credit.id === 101) ? [101] : []) } = {}) {
-  const calls = { queries: [], plans: [], extensions: [], currentInstants: 0 };
+  const calls = { queries: [], plans: [], extensions: [], informative: [], baseline: [], currentInstants: 0 };
   class ExportDate extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); if (!args.length) calls.currentInstants++; }
     static now() { return Date.parse(now); }
@@ -127,7 +129,17 @@ function actualPlanRoute({ credits = [], central = true, now = "2026-11-14T04:30
     "next/server": { NextResponse: Response },
     "@/lib/cartera-due-days": carteraDueDays,
     "@/lib/credit-payment-plan": { buildCreditPaymentPlan(input) { calls.plans.push(input); return paymentPlan.buildCreditPaymentPlan(input); } },
-    "@/lib/credit-outstanding-balance": outstandingBalance,
+    "@/lib/credit-informative-balance": { CREDIT_INFORMATIVE_REFERENCE_RATES: informativeBalance.CREDIT_INFORMATIVE_REFERENCE_RATES,
+      resolveCreditInformativeBalance(input) {
+      const value = informativeBalance.resolveCreditInformativeBalance(input);
+      calls.informative.push({ input, value });
+      return value;
+    } },
+    "@/lib/credit-outstanding-balance": { splitOutstandingBalance(input) {
+      const value = outstandingBalance.splitOutstandingBalance(input);
+      calls.baseline.push({ input, value });
+      return value;
+    } },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/credit-factory": creditFactory,
     "@/lib/ally-payments-core": allyPayments,
@@ -359,7 +371,7 @@ test("Excel mora calcula cuotas vencidas parcialmente pagadas sin incluir hoy, f
     assert.ok(f.calls.plans.every(input => input.today === f.calls.extensions[0].today));
     assert.equal(f.calls.queries[0].include.abonos.where.estado.not, "ANULADO");
     assert.equal(f.calls.queries[0].where.sede.aliadoId, central ? 99 : 7);
-    for (const label of ["Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro"]) {
+    for (const label of [...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro"]) {
       assert.equal(result.headers.includes(label), central, `${label} sigue reservado`);
     }
     const general = await f.get("cartera");
@@ -443,6 +455,215 @@ test("la cuota reducida del plan de capital suma su valor real y la eliminada no
   assert.equal(JSON.stringify(credit), before);
 });
 
+function freezeFinancialFixture(value) {
+  if (value && typeof value === "object") {
+    Object.values(value).forEach(freezeFinancialFixture);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function informativeLegacyCredit(changes = {}) {
+  return creditFixture(629, "ACTIVO", {
+    montoCredito: 5_824_800, saldoBaseFinanciado: 2_842_400, valorEquipoTotal: 2_842_400,
+    cuotaInicial: 0, valorCuota: 121_350, plazoMeses: 48, frecuenciaPago: "QUINCENAL",
+    tasaInteresEa: 0, fianzaPorcentaje: 0, valorFianza: 0, valorInteres: 0,
+    fechaPrimerPago: new Date("2026-09-02T00:00:00.000Z"), fechaProximoPago: null,
+    abonos: [{ valor: 606_750, estado: "ACTIVO", metodoPago: "EFECTIVO", fechaAbono: new Date("2026-10-17T15:00:00.000Z") }],
+    ...changes,
+  });
+}
+
+function numericWorkbookCells(result, rowIndex = 0) {
+  const cells = [...result.rows[rowIndex].matchAll(/<td([^>]*)>([\s\S]*?)<\/td>/g)]
+    .map(match => ({ attrs: match[1], value: match[2] }));
+  assert.equal(cells.length, result.headers.length);
+  return new Map(result.headers.map((heading, index) => [heading, cells[index]]));
+}
+
+function assertMoneyPartition(cells, expectedPending) {
+  const headings = ["Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro"];
+  for (const heading of ["Saldo obligacion", ...headings]) {
+    const cell = cells.get(heading);
+    assert.match(cell.value, /^\d+\.\d{2}$/, heading);
+    assert.ok(cell.attrs.includes(`x:num="${cell.value}"`), `${heading}: número nativo de Excel`);
+    assert.match(cell.attrs, /mso-number-format:"#,##0\.00"/);
+    assert.doesNotMatch(cell.attrs, /\\@/);
+  }
+  assert.equal(cells.get("Saldo obligacion").value, expectedPending.toFixed(2));
+  assert.equal(headings.reduce((total, heading) => total + Math.round(Number(cells.get(heading).value) * 100), 0),
+    Math.round(expectedPending * 100), "los cuatro componentes conservan el saldo exacto hasta el centavo");
+}
+
+function assertReferenceRateCells(result, cells) {
+  assert.deepEqual(REFERENCE_RATE_HEADERS.map(heading => cells.get(heading).value), ["0.2924", "0.75", "0.0003"]);
+  for (const heading of REFERENCE_RATE_HEADERS) assert.match(cells.get(heading).attrs, /mso-number-format:"0\.0000%"/);
+  const index = result.headers.indexOf(REFERENCE_RATE_HEADERS[0]);
+  assert.equal(result.headers[index - 1], "Seguro por cuota (%)");
+  assert.deepEqual(result.headers.slice(index, index + 3), REFERENCE_RATE_HEADERS);
+  assert.equal(result.headers[index + 3], "ALIADO");
+}
+
+test("Excel reconstruye el crédito legacy629 sobre su saldo vigente sin modificar deuda ni pagos", async () => {
+  const credit = informativeLegacyCredit();
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const f = actualPlanRoute({ credits: [credit] });
+  const result = await f.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 5_218_050);
+  assertReferenceRateCells(result, cells);
+  for (const [heading, expected] of Object.entries({
+    "Saldo capital": "2546316.67", "Saldo fianza": "1909737.50",
+    "Saldo intereses": "725328.87", "Saldo seguro": "36666.96",
+  })) assert.equal(cells.get(heading).value, expected, heading);
+  assert.equal(cells.get("Interés efectivo anual (%)").value, "0", "la referencia no reemplaza la EA registrada en cero");
+  assert.equal(cells.get("Interés mensual efectivo (%)").value, "0");
+  assert.equal(cells.get("Fianza total del crédito (%)").value, "0");
+  assert.equal(cells.get("Seguro por cuota (%)").value, "", "no se inventa un seguro contractual no documentado");
+  for (const heading of ["Interés efectivo anual (%)", "Interés mensual efectivo (%)", "Fianza total del crédito (%)"])
+    assert.match(cells.get(heading).attrs, /mso-number-format:"0\.0000%"/);
+  assert.equal(f.calls.informative[0].value.source, "RECONSTRUIDO");
+  assert.equal(f.calls.informative[0].value.estimated, false);
+  assert.match(cells.get("Origen del desglose").value, /reconstruido.*informativo/i);
+  assert.match(cells.get("Observación del desglose informativo").value, /no modifica.*deuda.*cuotas.*pagos/i);
+  assert.deepEqual(result.headers.slice(-3), ["Origen del desglose", "Observación del desglose informativo", EXTENSION_HEADER]);
+  assert.equal(cells.get("Valor cuota").value, "121350");
+  const reference = cells.get("Total cuota × plazo (informativo)");
+  assert.equal(reference.value, "5824800.00");
+  assert.ok(reference.attrs.includes('x:num="5824800.00"'));
+  assert.match(reference.attrs, /mso-number-format:"#,##0\.00"/);
+  const referenceIndex = result.headers.indexOf("Total cuota × plazo (informativo)");
+  assert.equal(result.headers[referenceIndex - 1], "Valor cuota");
+  assert.equal(result.headers[referenceIndex + 1], "Saldo obligacion");
+  assert.notEqual(reference.value, cells.get("Saldo obligacion").value,
+    "la referencia cuota por plazo no reemplaza el saldo vigente ni resucita pagos");
+  assert.equal(Number(reference.value) - Number(cells.get("Saldo obligacion").value), 606_750);
+  assert.equal(cells.get("Cuotas pagadas").value, "5");
+  assert.equal(cells.get("Cuotas pendientes").value, "43");
+  assert.equal(f.calls.plans[0].montoCredito, 5_824_800);
+  assert.equal(f.calls.informative[0].input.totalAbonado, 606_750);
+  assert.equal(f.calls.queries.length, 1, "el adaptador solo permite findMany; cualquier DML abortaría la descarga");
+  for (const field of ["valorFinanciado", "totalFianza", "totalInteres", "totalSeguro", "totalPagar"])
+    assert.equal(f.calls.queries[0].include.amortizacion.select[field], true, `selecciona ${field} documentado`);
+  const allied = actualPlanRoute({ credits: [credit], central: false });
+  const own = await allied.get("cartera", "&includeFinancial=true&central=true");
+  const ownCells = numericWorkbookCells(own);
+  const previous = outstandingBalance.splitOutstandingBalance({ ...credit, saldoPendiente: 5_218_050, totalAbonado: 606_750 });
+  assert.equal(ownCells.get("Saldo capital").value, previous.saldoCapital.toFixed(2),
+    "el aliado conserva su capital anterior sin aplicar la reconstrucción central");
+  assert.notEqual(ownCells.get("Saldo capital").value, cells.get("Saldo capital").value);
+  assert.equal(allied.calls.informative.length, 0, "no se calcula metadata ni estimaciones para el aliado");
+  assert.equal(allied.calls.baseline.length, 1);
+  assert.equal(ownCells.get("Interés efectivo anual (%)").value, "0");
+  assert.equal(ownCells.get("Fianza total del crédito (%)").value, "0");
+  for (const heading of [...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", "Origen del desglose", "Observación del desglose informativo"])
+    assert.equal(own.headers.includes(heading), false);
+  assert.deepEqual(credit, before);
+});
+
+test("Excel identifica capital estimado cuando falta la base y mantiene suma, tasas y permisos", async () => {
+  const credit = informativeLegacyCredit({ saldoBaseFinanciado: 0, valorEquipoTotal: 0 });
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const central = actualPlanRoute({ credits: [credit] });
+  const result = await central.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 5_218_050);
+  assertReferenceRateCells(result, cells);
+  assert.equal(central.calls.informative[0].value.source, "ESTIMADO");
+  assert.equal(central.calls.informative[0].value.estimated, true);
+  assert.match(cells.get("Origen del desglose").value, /estimado.*informativo/i);
+  assert.match(cells.get("Observación del desglose informativo").value, /no es capital original documentado/i);
+  assert.equal(cells.get("Interés efectivo anual (%)").value, "0");
+  assert.equal(cells.get("Fianza total del crédito (%)").value, "0");
+  assert.equal(cells.get("Seguro por cuota (%)").value, "");
+  const allied = actualPlanRoute({ credits: [credit], central: false });
+  const own = await allied.get("cartera", "&includeFinancial=true&rolNombre=ADMIN&central=true");
+  const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", "Origen del desglose", "Observación del desglose informativo"]);
+  assert.deepEqual(own.headers, result.headers.filter(heading => !reserved.has(heading)));
+  const ownCells = numericWorkbookCells(own);
+  const previous = outstandingBalance.splitOutstandingBalance({ ...credit, saldoPendiente: 5_218_050, totalAbonado: 606_750 });
+  assert.equal(ownCells.get("Saldo capital").value, previous.saldoCapital.toFixed(2),
+    "sin capital documentado el aliado conserva el desglose previo y no recibe capital estimado sin una advertencia");
+  assert.notEqual(ownCells.get("Saldo capital").value, cells.get("Saldo capital").value);
+  assert.equal(allied.calls.informative.length, 0);
+  assert.equal(allied.calls.baseline.length, 1);
+  assert.equal(ownCells.get("Interés efectivo anual (%)").value, "0");
+  assert.equal(ownCells.get("Seguro por cuota (%)").value, "");
+  assert.equal(allied.calls.queries[0].where.sede.aliadoId, 7);
+  assert.doesNotMatch(own.html, /Desglose estimado|capital original documentado|Observación del desglose informativo/i);
+  assert.deepEqual(credit, before);
+});
+
+test("Excel conserva EA legacy25 y su mensual registrada aunque el desglose se estime con otra referencia", async () => {
+  const credit = informativeLegacyCredit({ saldoBaseFinanciado: 0, valorEquipoTotal: 0, tasaInteresEa: 25 });
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const f = actualPlanRoute({ credits: [credit] });
+  const result = await f.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 5_218_050);
+  assertReferenceRateCells(result, cells);
+  assert.equal(f.calls.informative[0].value.source, "ESTIMADO");
+  assert.equal(f.calls.informative[0].value.estimated, true);
+  assert.equal(cells.get("Interés efectivo anual (%)").value, "0.25");
+  assert.equal(Number(cells.get("Interés mensual efectivo (%)").value),
+    Math.round(((1 + 0.25) ** (1 / 12) - 1) * 1_000_000) / 1_000_000);
+  assert.notEqual(cells.get("Interés efectivo anual (%)").value, cells.get("Interés E.A. de referencia (%)").value);
+  assert.equal(cells.get("Fianza total del crédito (%)").value, "0");
+  assert.equal(cells.get("Seguro por cuota (%)").value, "");
+  assert.equal(cells.get("Valor cuota").value, "121350");
+  assert.equal(cells.get("Cuotas pagadas").value, "5");
+  assert.deepEqual(credit, before);
+});
+
+test("Excel preserva los componentes y la tasa anual de la amortización documentada", async () => {
+  const credit = creditFixture(630, "ACTIVO", {
+    montoCredito: 1000, saldoBaseFinanciado: 600, valorEquipoTotal: 600, cuotaInicial: 0,
+    plazoMeses: 10, frecuenciaPago: "MENSUAL", valorCuota: 100, valorFianza: 200, valorInteres: 150,
+    tasaInteresEa: 0, fianzaPorcentaje: 0,
+    abonos: [{ valor: 200, estado: "ACTIVO", metodoPago: "EFECTIVO", fechaAbono: new Date("2026-10-17T15:00:00Z") }],
+    amortizacion: { calculoVersion: "FRANCES_V1", numeroCuotas: 10, frecuenciaPago: "MENSUAL",
+      valorFinanciado: 600, totalFianza: 200, totalInteres: 150, totalSeguro: 50, totalPagar: 1000,
+      tasaInteresEaPorcentaje: 25, fianzaCuotaPorcentaje: 2, seguroCuotaPorcentaje: 0.05 },
+  });
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const f = actualPlanRoute({ credits: [credit] });
+  const result = await f.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 800);
+  assertReferenceRateCells(result, cells);
+  assert.deepEqual(["Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro"].map(heading => cells.get(heading).value),
+    ["480.00", "160.00", "120.00", "40.00"]);
+  assert.equal(f.calls.informative[0].value.source, "AMORTIZACION_DOCUMENTADA");
+  assert.equal(cells.get("Interés efectivo anual (%)").value, "0.25", "EA documentada conserva el valor exacto sin reconvertir la EM redondeada");
+  assert.equal(cells.get("Fianza total del crédito (%)").value, "0.2");
+  assert.equal(cells.get("Seguro por cuota (%)").value, "0.0005");
+  assert.deepEqual(credit, before);
+});
+
+test("Excel mantiene referencias explícitas en créditos saldados sin reemplazar las tasas registradas ni revivir saldo", async () => {
+  const credit = informativeLegacyCredit({ pazYSalvoEmitidoAt: new Date("2026-10-17T15:00:00Z"),
+    abonos: [{ valor: 5_824_800, estado: "ACTIVO", metodoPago: "EFECTIVO", fechaAbono: new Date("2026-10-17T15:00:00Z") }] });
+  const before = structuredClone(credit);
+  freezeFinancialFixture(credit);
+  const f = actualPlanRoute({ credits: [credit] });
+  const result = await f.get("cartera");
+  const cells = numericWorkbookCells(result);
+  assertMoneyPartition(cells, 0);
+  assertReferenceRateCells(result, cells);
+  assert.equal(f.calls.informative[0].value.source, "SALDADO");
+  assert.equal(cells.get("Origen del desglose").value, "Sin saldo pendiente");
+  assert.equal(cells.get("Interés efectivo anual (%)").value, "0");
+  assert.equal(cells.get("Fianza total del crédito (%)").value, "0");
+  assert.equal(cells.get("Seguro por cuota (%)").value, "");
+  assert.equal(cells.get("Total cuota × plazo (informativo)").value, "5824800.00");
+  assert.equal(cells.get("Cuotas pendientes").value, "0");
+  assert.deepEqual(credit, before);
+});
+
 test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas porcentuales numericas", async (t) => {
   const credits = [
     creditFixture(1, "INSCRITO", {
@@ -519,6 +740,21 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
         };
       },
     },
+    "@/lib/credit-informative-balance": {
+      CREDIT_INFORMATIVE_REFERENCE_RATES: informativeBalance.CREDIT_INFORMATIVE_REFERENCE_RATES,
+      resolveCreditInformativeBalance({ saldoPendiente }) {
+        return {
+          balances: {
+            saldoCapital: saldoPendiente > 0 ? 234_567 : 0,
+            saldoFianza: saldoPendiente > 0 ? 81_234 : 0,
+            saldoIntereses: saldoPendiente > 0 ? 75_000 : 0,
+            saldoSeguro: saldoPendiente > 0 ? 9_199 : 0,
+          },
+          source: "COMPONENTES_DOCUMENTADOS", sourceLabel: "Componentes financieros registrados", note: null,
+          ratesReference: informativeBalance.CREDIT_INFORMATIVE_REFERENCE_RATES,
+        };
+      },
+    },
     "@/lib/credit-outstanding-balance": {
       splitOutstandingBalance({ saldoPendiente }) {
         return {
@@ -534,6 +770,7 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
     },
     "@/lib/credit-factory": {
       getPaymentFrequencyLabel: (value) => String(value || ""),
+      annualEffectiveToMonthlyEffectiveRate: creditFactory.annualEffectiveToMonthlyEffectiveRate,
       normalizeCreditDevicePlatform(value) {
         const normalized = String(value || "").trim().toUpperCase();
         return normalized === "ANDROID" || normalized === "IPHONE"
@@ -671,13 +908,13 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
     const centralHeaders = [
       "Fecha apertura", "Número crédito", "Folio original", "Nombre del cliente", "Cedula",
       "Telefono del cliente", "DIRECCION", "FECHA DE NACIMIENTO", "CORREO", "SEXO", "IMEI",
-      "Referencia", "Plataforma", "Plazo credito", "Frecuencia de pago", "Interés mensual efectivo (%)",
-      "Fianza total del crédito (%)", "Seguro por cuota (%)", "ALIADO", "SEDE",
+      "Referencia", "Plataforma", "Plazo credito", "Frecuencia de pago", "Interés efectivo anual (%)", "Interés mensual efectivo (%)",
+      "Fianza total del crédito (%)", "Seguro por cuota (%)", ...REFERENCE_RATE_HEADERS, "ALIADO", "SEDE",
       "Fecha proxima cuota a pagar", "Cuotas pagadas", "Cuotas pendientes", "Valor cuota",
-      "Saldo obligacion", "Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro",
-      "Dias vencidos", "Ultimo pago que ha realizado",
+      "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro",
+      "Dias vencidos", "Ultimo pago que ha realizado", "Origen del desglose", "Observación del desglose informativo",
     ];
-    const reserved = new Set(["Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro"]);
+    const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", "Origen del desglose", "Observación del desglose informativo"]);
     try {
       overdue = true;
       for (const scope of ["cartera", "mora", "central"]) {
@@ -694,7 +931,7 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
         assert.deepEqual(headers, [...expectedHeaders, EXTENSION_HEADER]);
         assert.equal(centralRows.length, 1);
         assert.equal(rowCells(centralRows[0]).length, headers.length);
-        for (const value of [400_000, 81_234, 75_000, 9_199]) assert.match(centralHtml, new RegExp(`>${value}</td>`));
+        for (const value of [400_000, 81_234, 75_000, 9_199]) assert.match(centralHtml, new RegExp(`>${value}\\.00</td>`));
 
         sessionUser = { id: 8, rolNombre: "ADMIN", aliadoAccesoCodigo: "ALIADO_PRUEBA", aliadoAccesoId: 7 };
         const allyResponse = await route.GET(new Request(
@@ -719,7 +956,7 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
         // is authorized only in the new mora column, never as a private column.
         assert.doesNotMatch(allyHtml, scope === "mora" ? /81234|75000|9199/ : /400000|81234|75000|9199/,
           "Los cargos reservados no aparecen en texto, atributos ni metadatos");
-        assert.match(allyHtml, />234567<\/td>/);
+        assert.match(allyHtml, />234567\.00<\/td>/);
         assert.match(allyHtml, />100000<\/td>/);
         assert.doesNotMatch(allyHtml, /CLIENTE_PAGADO_EXPORTADO/, "Se conserva el filtro de plataforma");
       }

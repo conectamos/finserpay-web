@@ -10,6 +10,7 @@ import * as operationAccess from "../lib/solicitud-operation-access.ts";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": path.resolve(import.meta.dirname, "..") } });
 const snapshots = await jiti.import("../lib/credit-factory-snapshot.ts");
+const informativeBalances = await jiti.import("../lib/credit-informative-balance.ts");
 const roles = await jiti.import("../lib/roles.ts");
 const allies = await jiti.import("../lib/aliados.ts");
 const lookup = await jiti.import("../lib/credit-route-lookup.ts");
@@ -75,12 +76,16 @@ function actor(role, central = false) {
 
 const core = {
   NextResponse, CREDIT_CLIENT_REDACTED_FIELDS, ...snapshots, ...roles, ...allies, ...lookup,
+  require: name => {
+    assert.equal(name, "@/lib/credit-informative-balance", "Only the central read projection may be imported here");
+    return informativeBalances;
+  },
   ...operationAccess, canOperateSolicitudContext: operationAccess.canOperateSolicitud,
   sanitizeText: value => String(value ?? "").trim(), sanitizeSearch: value => String(value ?? "").trim(),
   toNullableDate: value => value ? new Date(value) : null,
   documentValuesMatch: (left, right) => String(left).replace(/\D/g, "") === String(right).replace(/\D/g, ""),
   resolveCreditPaymentSummary: () => ({ totalAbonado: 0, saldoPendiente: 1000000, abonosCount: 0 }),
-  buildCreditPaymentPlan: () => ({ estadoPago: "AL_DIA", paidCount: 0, pendingCount: 10, overdueCount: 0 }),
+  buildCreditPaymentPlan: () => ({ estadoPago: "AL_DIA", paidCount: 0, pendingCount: 10, overdueCount: 0, saldoPendiente: 1000000 }),
   calculateCreditEarlyPayoff: () => ({ eligible: false }), readMassCreditComponents: () => null,
   resolveCreditSellerDisplay: item => item.usuario,
   withCreditDisplayNumber: item => ({ ...item, numeroCreditoVisible: display.creditDisplayNumber(item) }),
@@ -148,6 +153,7 @@ for (const [role, central] of [["ADMIN", true], ["ADMIN", false], ["VENDEDOR", f
     const body = await response.json();
     assert.equal(body.recovered, true);
     assert.deepEqual(body.solicitud, { id: 12, estado: "CERRADO", creditoId: 81 });
+    assert.equal("desgloseInformativo" in body.item, false, "POST recovery retains its operational response");
     assertVisibility(body.item, fixture.record, !central);
     assert.equal(fixture.calls.writes, 0);
   });

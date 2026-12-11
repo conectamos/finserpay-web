@@ -37,6 +37,7 @@ test("la exportacion general incluye pagados y presenta las tasas contractuales"
   );
 
   for (const heading of [
+    "Interés efectivo anual (%)",
     "Interés mensual efectivo (%)",
     "Fianza total del crédito (%)",
     "Seguro por cuota (%)",

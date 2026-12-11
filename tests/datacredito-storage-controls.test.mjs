@@ -775,7 +775,7 @@ test("la oferta persiste y serializa monto, plazo y tope de cuota", () => {
 test("separa la cuota exacta contable de la cuota comercial postventa", () => {
   assert.match(
     creditRoute,
-    /amortizacion:\s*\{\s*select:\s*\{\s*cuotaComercial: true/
+    /amortizacion:\s*\{\s*select:\s*\{[^}]*\bcuotaComercial:\s*true\b/
   );
   assert.match(
     creditRoute,
