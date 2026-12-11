@@ -13,6 +13,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
 const modules = Object.fromEntries(await Promise.all([
   "portfolio-profit", "credit-capital", "credit-payment-plan", "credit-outstanding-balance",
+  "credit-informative-balance", "cartera-due-days", "cartera-export",
   "ally-payments-core", "credit-factory", "cartera-access", "credit-display-number", "aliados",
 ].map(async name => [`@/lib/${name}`, await jiti.import(`../lib/${name}.ts`)])));
 const output = ts.transpileModule(readFileSync(new URL("../app/dashboard/cartera/page.tsx", import.meta.url), "utf8"), {

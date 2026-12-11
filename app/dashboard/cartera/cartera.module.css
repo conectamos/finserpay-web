@@ -47,7 +47,7 @@
   background: var(--fp-surface);
 }
 
-.financialMetrics { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 18px; }
+.financialMetrics { margin-top: 18px; }
 .metric { min-width: 0; padding: 4px clamp(12px, 2.2vw, 28px); border-inline-start: 1px solid var(--fp-border); }
 .metric:first-child { border-inline-start: 0; }
 .metricLabel { color: var(--fp-muted); font-size: 14px; font-weight: 600; line-height: 1.3; }
@@ -61,6 +61,13 @@
 .riskPanel, .profitPreview, .financialPanel { min-width: 0; padding: clamp(14px, 1.7vw, 24px); }
 .panelHeading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .sectionTitle { font-size: clamp(17px, 1.6vw, 23px); font-weight: 750; line-height: 1.25; letter-spacing: -.025em; }
+.committedPanel { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--fp-border); }
+.committedTitle { font-size: clamp(16px, 1.4vw, 20px); font-weight: 750; line-height: 1.25; letter-spacing: -.02em; }
+.committedScope, .committedSourceNote { margin-top: 6px; color: var(--fp-muted); font-size: 13px; line-height: 1.45; }
+.committedSourceNote { margin-top: 16px; }
+.committedTotal { text-align: right; }
+.committedTotal .metric { padding: 4px 0; }
+.committedTotal .metricValue { font-size: clamp(22px, 2.2vw, 30px); }
 .health { border-width: 1px; border-radius: 999px; padding: 3px 9px; line-height: 1.25; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .panelNote { margin-top: 10px; color: var(--fp-muted); font-size: 12px; line-height: 1.45; }
 
@@ -97,11 +104,6 @@
 .table td:first-child { min-width: 170px; border-right: 1px solid var(--fp-border); background: var(--fp-surface); }
 .table td p + p { font-size: 12px; line-height: 18px; }
 
-@media (max-width: 1050px) {
-  .financialMetrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 0; }
-  .financialMetrics .metric:nth-child(4) { border-inline-start: 0; }
-}
-
 @media (max-width: 790px) {
   .content { padding-top: 20px; }
   .heading { gap: 10px; }
@@ -112,8 +114,8 @@
   .metrics, .financialMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 0; gap: 0; }
   .metrics .metric, .financialMetrics .metric { padding: 12px 10px; }
   .metrics .metric:nth-child(odd), .financialMetrics .metric:nth-child(odd) { border-inline-start: 0; }
-  .financialMetrics .metric:nth-child(4) { border-inline-start: 1px solid var(--fp-border); }
   .metrics .metric:nth-child(n+3), .financialMetrics .metric:nth-child(n+3) { border-top: 1px solid var(--fp-border); }
+  .committedTotal { text-align: left; }
   .metricValue { font-size: clamp(19px, 5.2vw, 29px); }
   .metricLabel, .metricDetail { font-size: 12px; }
   .summaryGrid { grid-template-columns: minmax(0, 1fr); }

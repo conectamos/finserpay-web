@@ -23,8 +23,11 @@ import {
 } from "@/lib/aliados";
 import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { resolveCarteraAliadoId } from "@/lib/cartera-access";
+import { resolveCarteraDaysPastDue } from "@/lib/cartera-due-days";
+import { isExcludedCarteraCreditState } from "@/lib/cartera-export";
 import { normalizeCreditDevicePlatform } from "@/lib/credit-factory";
 import { resolveCapitalOriginal } from "@/lib/credit-capital";
+import { resolveCreditInformativeBalance } from "@/lib/credit-informative-balance";
 import { splitOutstandingBalance } from "@/lib/credit-outstanding-balance";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { calculatePortfolioProfit, resolvePortfolioInvestment } from "@/lib/portfolio-profit";
@@ -81,23 +84,6 @@ function money(value: number) {
 
 function percent(value: number) {
   return `${percentFormatter.format(Number.isFinite(value) ? value : 0)}%`;
-}
-
-function isAnnulled(value: string | null | undefined) {
-  return String(value || "").toUpperCase().includes("ANUL");
-}
-
-function dateFromIso(value: string) {
-  const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(year, (month || 1) - 1, day || 1, 12, 0, 0, 0);
-  return Number.isNaN(date.getTime()) ? new Date() : date;
-}
-
-function daysLate(dueDateIso: string, today: Date) {
-  const due = dateFromIso(dueDateIso);
-  const base = new Date(today);
-  base.setHours(12, 0, 0, 0);
-  return Math.max(0, Math.floor((base.getTime() - due.getTime()) / 86_400_000));
 }
 
 function bucketFromDays(days: number, saldoPendiente: number): RiskBucket {
@@ -293,6 +279,19 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
     prisma.credito.findMany({
       where: filteredCreditWhere,
       include: {
+        amortizacion: adminCentral ? {
+          select: {
+            calculoVersion: true,
+            frecuenciaPago: true,
+            valorFinanciado: true,
+            cuotaComercial: true,
+            totalPagar: true,
+            totalInteres: true,
+            totalFianza: true,
+            totalSeguro: true,
+            numeroCuotas: true,
+          },
+        } : false,
         liquidacionAliadoCredito: {
           select: {
             valorPagar: true,
@@ -350,7 +349,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
 
   const displayNumbers = await getCreditDisplayNumbers(creditos.map(credito => credito.id));
   const cartera = creditos
-    .filter((credito) => !isAnnulled(credito.estado))
+    .filter((credito) => !isExcludedCarteraCreditState(credito.estado))
     .filter(
       (credito) =>
         !selectedPlatform ||
@@ -375,10 +374,9 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
       const overdueInstallments = plan.installments.filter(
         (installment) => installment.estaEnMora && installment.saldoPendiente > 0
       );
-      const diasMora = overdueInstallments.reduce(
-        (max, installment) => Math.max(max, daysLate(installment.fechaVencimiento, today)),
-        0
-      );
+      const diasMora = overdueInstallments.length
+        ? resolveCarteraDaysPastDue({ installments: overdueInstallments, nextInstallment: null }, today)
+        : 0;
       const bucket = bucketFromDays(diasMora, plan.saldoPendiente);
       const saldoMora = overdueInstallments.reduce(
         (sum, installment) => sum + installment.saldoPendiente,
@@ -387,7 +385,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
       const creditoAutorizado =
         Number(credito.saldoBaseFinanciado || 0) ||
         Math.max(0, Number(credito.valorEquipoTotal || 0) - Number(credito.cuotaInicial || 0));
-      const balances = splitOutstandingBalance({
+      const balanceInput = {
         planCapitalVigente: credito.planCapitalVigente,
         totalAbonado: plan.totalPaid,
         cuotaInicial: Number(credito.cuotaInicial || 0),
@@ -400,7 +398,16 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         contratoSnapshot: credito.contratoSnapshot,
         valorCuota: Number(credito.valorCuota || 0),
         plazoMeses: credito.plazoMeses,
-      });
+      };
+      const committedBalance = adminCentral && diasMora > 0 && plan.saldoPendiente > 0
+        ? resolveCreditInformativeBalance({
+            ...balanceInput,
+            frecuenciaPago: credito.frecuenciaPago,
+            tasaInteresEa: Number(credito.tasaInteresEa || 0),
+            fianzaPorcentaje: Number(credito.fianzaPorcentaje || 0),
+            amortizacion: credito.amortizacion,
+          })
+        : null;
       const plataforma = resolveAllyPaymentPlatform(
         credito.contratoSnapshot,
         credito.equipoMarca
@@ -448,7 +455,8 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           Number(credito.montoCredito || 0) - creditoAutorizado
         ),
         saldoPendiente: plan.saldoPendiente,
-        saldoCapital: balances.saldoCapital,
+        saldoCapital: committedBalance?.balances.saldoCapital ?? splitOutstandingBalance(balanceInput).saldoCapital,
+        committedBalance,
         totalPaid: plan.totalPaid,
         paidCount: plan.paidCount,
         pendingCount: plan.pendingCount,
@@ -463,6 +471,9 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
 
   const activeCredits = cartera.filter((item) => item.saldoPendiente > 0);
   const overdueCredits = activeCredits.filter((item) => item.bucket !== "alDia");
+  const healthyCredits = activeCredits.filter((item) => item.bucket === "alDia");
+  const healthyCreditsCount = healthyCredits.length;
+  const totalSano = healthyCredits.reduce((cents, item) => cents + Math.round(item.saldoPendiente * 100), 0) / 100;
   const paidCredits = cartera.filter((item) => item.saldoPendiente <= 0);
   const totalPendiente = activeCredits.reduce((sum, item) => sum + item.saldoPendiente, 0);
   const totalMora = activeCredits.reduce((sum, item) => sum + item.saldoMora, 0);
@@ -471,10 +482,26 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
   const totalInvertido = cartera.reduce((sum, item) => sum + item.inversionNeta, 0);
   const estimatedInvestments = cartera.filter((item) => item.inversionEstimada);
   const totalInversionEstimada = estimatedInvestments.reduce((sum, item) => sum + item.inversionNeta, 0);
-  const totalCapitalComprometidoMora = overdueCredits.reduce(
-    (sum, item) => sum + item.saldoCapital,
-    0
-  );
+  const totalComprometidoMora = overdueCredits.reduce((cents, item) => cents + Math.round(item.saldoPendiente * 100), 0) / 100;
+  const committedBalanceCents = { saldoCapital: 0, saldoIntereses: 0, saldoFianza: 0, saldoSeguro: 0 };
+  let moraBalanceNeedsReview = false;
+  let moraBalanceEstimated = false;
+  for (const { committedBalance } of overdueCredits) {
+    if (!committedBalance) continue;
+    const { balances, source } = committedBalance;
+    committedBalanceCents.saldoCapital += Math.round(balances.saldoCapital * 100);
+    committedBalanceCents.saldoIntereses += Math.round(balances.saldoIntereses * 100);
+    committedBalanceCents.saldoFianza += Math.round(balances.saldoFianza * 100);
+    committedBalanceCents.saldoSeguro += Math.round(balances.saldoSeguro * 100);
+    moraBalanceNeedsReview ||= source === "REQUIERE_CONCILIACION";
+    moraBalanceEstimated ||= source === "ESTIMADO" || source === "RECONSTRUIDO";
+  }
+  const committedBalances = {
+    saldoCapital: committedBalanceCents.saldoCapital / 100,
+    saldoIntereses: committedBalanceCents.saldoIntereses / 100,
+    saldoFianza: committedBalanceCents.saldoFianza / 100,
+    saldoSeguro: committedBalanceCents.saldoSeguro / 100,
+  };
   const bolsaRespaldoMora = activeCredits.reduce(
     (sum, item) =>
       sum + item.respaldo,
@@ -489,17 +516,13 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
     0
   );
   const profitInput = {
-    outstandingBalance: totalPendiente,
+    outstandingBalance: totalSano,
     accumulatedCollections: totalPagado,
     accumulatedInvestment: totalInvertido,
     operatingExpenses: totalGastosOperacion,
-    committedCapital: totalCapitalComprometidoMora,
     recognizedProfit: gananciaReconocida,
   };
   const totalGanancias = calculatePortfolioProfit(profitInput);
-  const totalSano = activeCredits
-    .filter((item) => item.bucket === "alDia")
-    .reduce((sum, item) => sum + item.saldoPendiente, 0);
 
   const bucketValues = {
     temprana: activeCredits
@@ -644,7 +667,11 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
             <>
               {adminCentral ? (
                 <dl className={styles.metrics} aria-label="Resumen de cartera">
-                  <Metric label="Saldo por cobrar" value={money(totalPendiente)} detail={percentFormatter.format(activeCredits.length) + " créditos con saldo"} />
+                  <Metric
+                    label="Saldo por cobrar"
+                    value={money(totalSano)}
+                    detail={`${percentFormatter.format(healthyCreditsCount)} ${healthyCreditsCount === 1 ? "crédito al día" : "créditos al día"}`}
+                  />
                   <Metric label="Cartera al día" value={percent(pctSana)} detail={money(totalSano) + " sin mora"} className={styles.positive} />
                   <Metric label="Cartera en mora" value={money(totalMora)} detail={percent(pctMora) + " del saldo pendiente"} className={styles.negative} />
                   <Metric label="Recuperado" value={percent(pctRecuperado)} detail={money(totalPagado)} />
@@ -809,11 +836,17 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
 
                 <dl className={styles.financialMetrics} aria-label="Indicadores financieros">
                   <Metric label="Inversión acumulada" value={money(totalInvertido)} detail="Neto por crédito · activos y pagados" />
-                  <Metric label="Capital comprometido" value={money(totalCapitalComprometidoMora)} detail={percentFormatter.format(clientsMora) + " clientes en mora"} />
                   <Metric label="Respaldo" value={money(bolsaRespaldoMora)} detail="Retención activa · ya descontada de la inversión" />
                   <Metric label="Créditos pagados" value={percent(pctPagados)} detail={percentFormatter.format(paidCredits.length) + " cerrados"} />
                   <Metric label="Clientes en mora" value={percentFormatter.format(clientsMora)} detail={health.label} />
                 </dl>
+
+                <CommittedBalanceBreakdown
+                  balances={committedBalances}
+                  total={totalComprometidoMora}
+                  needsReview={moraBalanceNeedsReview}
+                  estimated={moraBalanceEstimated}
+                />
               </Card>
 
               <PortfolioProfitBreakdown
@@ -873,6 +906,49 @@ function Metric({ label, value, detail, className }: {
       <dd className={className ? styles.metricValue + " " + className : styles.metricValue}>{value}</dd>
       {detail ? <dd className={styles.metricDetail}>{detail}</dd> : null}
     </div>
+  );
+}
+
+function CommittedBalanceBreakdown({ balances, total, needsReview, estimated }: {
+  balances: { saldoCapital: number; saldoIntereses: number; saldoFianza: number; saldoSeguro: number };
+  total: number;
+  needsReview: boolean;
+  estimated: boolean;
+}) {
+  const amount = new Intl.NumberFormat("es-CO", {
+    style: "currency",
+    currency: "COP",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+  return (
+    <section className={styles.committedPanel} aria-labelledby="cartera-committed-balance">
+      <div className={styles.panelHeading}>
+        <div>
+          <h3 id="cartera-committed-balance" className={styles.committedTitle}>Saldo comprometido en mora</h3>
+          <p className={styles.committedScope}>Incluye todo el saldo pendiente de los créditos en mora.</p>
+        </div>
+        <dl className={styles.committedTotal}>
+          <Metric label="Total comprometido" value={amount.format(total)} />
+        </dl>
+      </div>
+
+      <dl className={styles.financialMetrics} aria-label="Componentes del saldo comprometido en mora">
+        <Metric label="Capital comprometido" value={amount.format(balances.saldoCapital)} />
+        <Metric label="Intereses comprometidos" value={amount.format(balances.saldoIntereses)} />
+        <Metric label="Fianza comprometida" value={amount.format(balances.saldoFianza)} />
+        <Metric label="Seguro comprometido" value={amount.format(balances.saldoSeguro)} />
+      </dl>
+
+      {estimated || needsReview ? (
+        <p className={styles.committedSourceNote}>
+          {estimated ? "Incluye desgloses informativos reconstruidos o estimados." : null}
+          {estimated && needsReview ? " " : null}
+          {needsReview ? "Parte del desglose requiere conciliación." : null}
+        </p>
+      ) : null}
+    </section>
   );
 }
 

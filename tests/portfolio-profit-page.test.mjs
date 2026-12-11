@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { load, nodes, ui } from "./cartera-ui-harness.mjs";
 const root=fileURLToPath(new URL("../",import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{"@":root}});
-const modules=Object.fromEntries(await Promise.all(["portfolio-profit","credit-capital","credit-payment-plan","credit-outstanding-balance","ally-payments-core","credit-factory","cartera-access","credit-display-number"].map(async n=>[`@/lib/${n}`,await jiti.import(`../lib/${n}.ts`)])));
+const modules=Object.fromEntries(await Promise.all(["portfolio-profit","credit-capital","credit-payment-plan","credit-outstanding-balance","credit-informative-balance","ally-payments-core","credit-factory","cartera-access","cartera-due-days","cartera-export","credit-display-number"].map(async n=>[`@/lib/${n}`,await jiti.import(`../lib/${n}.ts`)])));
 const source=readFileSync(new URL("../app/dashboard/cartera/page.tsx",import.meta.url),"utf8");
 const output=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const now=new Date("2026-09-26T17:00:00Z");
@@ -23,6 +23,9 @@ const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", 
  "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
 });
 const PortfolioTabs = portfolioTabsModule.default;
+const PortfolioProfitBreakdown = load("../app/dashboard/cartera/portfolio-profit-breakdown.tsx", {
+ "@/app/_components/finser-ui": ui,
+}).default;
 const PortfolioCollections = load("../app/dashboard/cartera/portfolio-collections.tsx", {
  "@/app/_components/finser-ui": ui, "./portfolio-collections.module.css": { default: styles },
  "lucide-react": new Proxy({}, { get: () => Icon }),
@@ -56,22 +59,24 @@ async function render({rows,params={},central=true,ownAlly=1}={}){
   "@/lib/aliados":{ALIADO_FINSER_PAY:{codigo:"FINSERPAY"},ensureAliadoSchema:async()=>{},isFinserPayCentralAlly:x=>x==="FINSERPAY",resolveRedescuentoPercentageByPlatform:(ally,platform)=>platform==="IPHONE"?ally.redescuentoIphonePorcentaje:ally.redescuentoAndroidPorcentaje},
   "@/app/_components/finser-ui":ui, "../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},
   "./cartera.module.css":{default:styles}, "./portfolio-tabs":portfolioTabsModule,
-  "./portfolio-collections":{default:PortfolioCollections}, "./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return null;}},
+  "./portfolio-collections":{default:PortfolioCollections}, "./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return jsxRuntime.jsx(PortfolioProfitBreakdown,props);}},
  };
  const loaded={exports:{}};runInNewContext(output,{module:loaded,exports:loaded.exports,require:name=>{assert.ok(name in deps,`Missing dependency ${name}`);return deps[name];},Date:FixedDate,Intl,URLSearchParams});
  const element=await loaded.exports.default({searchParams:Promise.resolve(params)});
  const html=renderToStaticMarkup(element);
  const panels=nodes(element,node=>node.type===PortfolioTabs)[0]?.props;
- return {captured,calls,html,element,navigation,summary:panels?.summary??element,investment:findMetric(panels?.financial??element,"Inversión acumulada")};
+ return {captured,calls,html,element,navigation,summary:panels?.summary??element,financial:panels?.financial,investment:findMetric(panels?.financial??element,"Inversión acumulada")};
 }
 const fixtures=()=>[credit(1),credit(2,{paid:true}),credit(3,{historical:true,late:true,ally:2,platform:"ANDROID"}),credit(4,{annulled:true})];
 
 test("usa netos registrados sin compensar recaudos, conserva pagados y estima históricos",async()=>{
  const {captured,calls,html}=await render({rows:fixtures()});
- assert.deepEqual({...captured.input},{outstandingBalance:3_400_000,accumulatedCollections:2_600_000,accumulatedInvestment:4_400_000,operatingExpenses:100_000,committedCapital:1_000_000,recognizedProfit:400_000});
- assert.equal(captured.total,100_000);assert.equal(captured.estimatedInvestment,900_000);assert.equal(captured.estimatedCount,1);
+ assert.deepEqual({...captured.input},{outstandingBalance:2_200_000,accumulatedCollections:2_600_000,accumulatedInvestment:4_400_000,operatingExpenses:100_000,recognizedProfit:400_000});
+ assert.equal(captured.total,-100_000);assert.equal(captured.estimatedInvestment,900_000);assert.equal(captured.estimatedCount,1);
  assert.equal(calls.credit.include.liquidacionAliadoCredito.select.valorPagar,true);assert.equal(calls.credit.take,undefined);
  assert.match(html,/Inversión acumulada/);assert.doesNotMatch(html,/Inversion activa/);
+ assert.match(html,/<dt>Saldo por cobrar<\/dt><dd[^>]*>\+\s+\$[^<]*2\.200\.000<\/dd>/);
+ assert.doesNotMatch(html,/<dt>Capital comprometido<\/dt><dd[^>]*>−/);
 });
 test("los filtros conservan el mismo alcance de créditos e inversión y no omiten gastos por producto",async()=>{
  const {captured,calls}=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
@@ -82,7 +87,7 @@ test("el resumen filtrado conserva montos, conteos y bases de porcentajes",async
  const rows=[credit(1,{late:true}),credit(2),credit(3,{paid:true}),credit(99,{ally:2,late:true}),credit(100,{platform:"ANDROID",late:true})];
  const rendered=await render({rows,params:{aliadoId:"1",plataforma:"IPHONE"}});
  for(const [label,value,detail] of [
-  ["Saldo por cobrar",money(4_400_000),"2 créditos con saldo"],
+  ["Saldo por cobrar",money(2_200_000),"1 crédito al día"],
   ["Cartera al día","50%",`${money(2_200_000)} sin mora`],
   ["Cartera en mora",money(2_200_000),"50% del saldo pendiente"],
   ["Recuperado","38,9%",money(2_800_000)],
@@ -97,12 +102,42 @@ test("el resumen filtrado conserva montos, conteos y bases de porcentajes",async
  assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE"));
  assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE&scope=mora"));
 });
-test("al normalizar la mora desaparece el descuento preventivo",async()=>{
+test("al normalizar la mora el saldo vuelve a la proyección una sola vez",async()=>{
  const rows=fixtures();rows[2].fechaPrimerPago="2026-10-26";rows[2].fechaProximoPago="2026-10-26";
- const {captured}=await render({rows});assert.equal(captured.input.committedCapital,0);assert.equal(captured.total,1_100_000);
+ const {captured}=await render({rows});assert.equal(captured.input.outstandingBalance,3_400_000);assert.equal(captured.total,1_100_000);
 });
-test("el administrador aliado no recibe el desglose de ganancia",async()=>{
- const {captured,html}=await render({rows:fixtures(),central:false});assert.equal(captured.input,undefined);assert.doesNotMatch(html,/Ganancia estimada/);
+test("discrimina el saldo completo de créditos en mora, conserva el abono y excluye cancelados y cuotas que vencen hoy",async()=>{
+ const overdue=credit(1,{late:true});
+ Object.assign(overdue,{
+  saldoBaseFinanciado:1_000_000,valorEquipoTotal:1_000_000,montoCredito:1_600_000,valorCuota:400_000,plazoMeses:4,
+  valorFianza:300_000,valorInteres:200_000,abonos:[{valor:100_000,fechaAbono:now}],
+  contratoSnapshot:{equipo:{plataforma:"IPHONE"},financiero:{saldoBaseFinanciado:1_000_000,montoCredito:1_600_000,
+   valorCuota:400_000,plazo:4,valorInteres:200_000,valorFianza:300_000,valorSeguro:100_000}},
+ });
+ const today={...credit(2),fechaPrimerPago:"2026-09-26",fechaProximoPago:"2026-09-26"};
+ const inactive=[{...credit(3),estado:"CANCELADA"},{...credit(4,{late:true}),estado:"ANULADO"}];
+ const rendered=await render({rows:[overdue,today,...inactive],params:{aliadoId:"1",plataforma:"IPHONE"}});
+ const precise=value=>new Intl.NumberFormat("es-CO",{style:"currency",currency:"COP",minimumFractionDigits:2,maximumFractionDigits:2}).format(value);
+ for(const [label,value] of [
+  ["Capital comprometido",937_500],["Intereses comprometidos",187_500],["Fianza comprometida",281_250],
+  ["Seguro comprometido",93_750],["Total comprometido",1_500_000],
+ ]) {
+  const metric=rendered.html.match(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>([^<]+)</dd>`));
+  assert.equal(metric?.[1],precise(value),label);
+ }
+ assert.equal(findMetric(rendered.summary,"Saldo por cobrar").value,money(2_200_000));
+ assert.equal(findMetric(rendered.summary,"Cartera en mora").value,money(300_000),"solo la primera cuota tiene saldo vencido");
+ assert.equal(rendered.captured.input.outstandingBalance,2_200_000);
+ assert.equal(rendered.captured.input.accumulatedCollections,300_000);
+ assert.equal(rendered.captured.total,-1_200_000,"el saldo comprometido no se descuenta otra vez");
+ assert.equal(rendered.calls.credit.include.amortizacion.select.totalSeguro,true);
+});
+test("el administrador aliado no recibe el desglose de ganancia ni los componentes comprometidos",async()=>{
+ const debt=credit(9,{late:true});
+ const {captured,html,calls}=await render({rows:[...fixtures(),debt],central:false});
+ assert.equal(captured.input,undefined);
+ assert.equal(calls.credit.include.amortizacion,false);
+ assert.doesNotMatch(html,/Ganancia estimada|Saldo comprometido en mora|Intereses comprometidos|Fianza comprometida|Seguro comprometido/);
 });
 test("incluye inversión histórica más allá de los 1000 registros",async()=>{
  const rows=Array.from({length:1001},(_,i)=>credit(i+1,{historical:true,paid:true}));
@@ -126,7 +161,7 @@ function expectInvestment(rendered,amount,detail){
  assert.equal(rendered.investment.detail,detail);
  assert.ok(rendered.html.includes(money(amount)),"El monto calculado debe aparecer en el HTML SSR");
  assert.match(rendered.html,/Inversión acumulada/);
- assert.doesNotMatch(rendered.html,/estimada ·|créditos sin liquidación/);
+ assert.doesNotMatch(rendered.investment.detail,/estimada ·|créditos sin liquidación/);
 }
 function expectAllyFinancialHidden(rendered){
  assert.equal(rendered.investment,null,"El aliado no recibe la tarjeta de inversión en el árbol RSC");
@@ -179,7 +214,7 @@ test("central conserva inversión neta de ganancia y detalle sin texto de estima
  const rendered=await render({rows:fixtures()});
  expectInvestment(rendered,4_400_000,"Neto por crédito · activos y pagados");
  assert.equal(rendered.captured.input.accumulatedInvestment,4_400_000);
- assert.equal(rendered.captured.total,100_000);
+ assert.equal(rendered.captured.total,-100_000);
  assert.equal(rendered.captured.estimatedInvestment,900_000);
  assert.equal(rendered.captured.estimatedCount,1);
 });
