@@ -135,9 +135,22 @@ jobs:
       - run: npm run prisma:generate && npm run test:mora-cumplimiento && node --test tests/mora-exception-product-ui.test.mjs
         env:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/build_only?schema=public
+  credit-origination:
+    name: Originación y firma de créditos
+    runs-on: ubuntu-latest
+    # The embedded PostgreSQL fixtures run on their own runner.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # All provider responses are local fixtures; no paid queries or signatures.
+      - run: npm run test:credit-origination
   verify:
     runs-on: ubuntu-latest
-    # Full financial, document and UI suites can use twenty minutes before build.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -150,8 +163,6 @@ jobs:
       - run: npm run test:welcome-voice
       - run: npm run test:cuotavencida
       - run: npm run test:commissions
-      # All provider responses are local fixtures; no paid queries or signatures.
-      - run: npm run test:credit-origination
       - run: npm run test:pagos-aliados
       - run: npm run test:settlement-delivery
       - run: npm run prisma:generate && npm run test:mora-analista
