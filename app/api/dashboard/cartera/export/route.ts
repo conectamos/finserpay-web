@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { resolveCarteraDaysPastDue } from "@/lib/cartera-due-days";
+import { CREDIT_INFORMATIVE_REFERENCE_RATES, resolveCreditInformativeBalance } from "@/lib/credit-informative-balance";
 import { splitOutstandingBalance } from "@/lib/credit-outstanding-balance";
 import { ensureCreditAbonoAuditColumns } from "@/lib/credit-abono-audit";
 import { resolveCarteraAliadoId } from "@/lib/cartera-access";
@@ -17,6 +18,7 @@ import {
   formatCarteraPercentageCell,
   isExcludedCarteraCreditState,
   resolveCarteraExportRates,
+  resolveCarteraExportAnnualRate,
   shouldIncludeCarteraExportCredit,
 } from "@/lib/cartera-export";
 import { isAdminRole } from "@/lib/roles";
@@ -67,7 +69,7 @@ function moneyCell(value: number) {
   return `<td style='mso-number-format:"#,##0";'>${Math.round(Number(value || 0))}</td>`;
 }
 
-function overdueAmountCell(value: number) {
+function decimalMoneyCell(value: number) {
   const amount = value.toFixed(2);
   return `<td x:num="${amount}" style='mso-number-format:"#,##0.00";'>${amount}</td>`;
 }
@@ -106,9 +108,11 @@ function buildWorkbookHtml(rows: string, adminCentral: boolean, includeOverdueCo
         <th>Plataforma</th>
         <th>Plazo credito</th>
         <th>Frecuencia de pago</th>
+        <th>Interés efectivo anual (%)</th>
         <th>Interés mensual efectivo (%)</th>
         <th>Fianza total del crédito (%)</th>
         <th>Seguro por cuota (%)</th>
+        ${adminCentral ? "<th>Interés E.A. de referencia (%)</th><th>Fianza total de referencia (%)</th><th>Seguro por cuota de referencia (%)</th>" : ""}
         <th>ALIADO</th>
         <th>SEDE</th>
         <th>Fecha proxima cuota a pagar</th>
@@ -116,6 +120,7 @@ function buildWorkbookHtml(rows: string, adminCentral: boolean, includeOverdueCo
         <th>Cuotas pendientes</th>
         ${includeOverdueColumns ? "<th>Cuotas en mora</th><th>Valor de cuotas en mora</th>" : ""}
         <th>Valor cuota</th>
+        ${adminCentral ? "<th>Total cuota × plazo (informativo)</th>" : ""}
         ${adminCentral ? "<th>Saldo obligacion</th>" : ""}
         <th>Saldo capital</th>
         ${adminCentral ? "<th>Saldo fianza</th>" : ""}
@@ -123,6 +128,7 @@ function buildWorkbookHtml(rows: string, adminCentral: boolean, includeOverdueCo
         ${adminCentral ? "<th>Saldo seguro</th>" : ""}
         <th>Dias vencidos</th>
         <th>Ultimo pago que ha realizado</th>
+        ${adminCentral ? "<th>Origen del desglose</th><th>Observación del desglose informativo</th>" : ""}
         <th>Prórroga activa</th>
       </tr>
     </thead>
@@ -203,6 +209,14 @@ export async function GET(req: Request) {
         },
         amortizacion: {
           select: {
+            calculoVersion: true,
+            frecuenciaPago: true,
+            valorFinanciado: true,
+            cuotaComercial: true,
+            totalPagar: true,
+            totalInteres: true,
+            totalFianza: true,
+            totalSeguro: true,
             tasaInteresEaPorcentaje: true,
             fianzaCuotaPorcentaje: true,
             seguroCuotaPorcentaje: true,
@@ -287,7 +301,7 @@ export async function GET(req: Request) {
           (cents, installment) => cents + Math.round(installment.saldoPendiente * 100), 0
         ) / 100;
         const lastPayment = credito.abonos[credito.abonos.length - 1] || null;
-        const balances = splitOutstandingBalance({
+        const balanceInput = {
           planCapitalVigente: credito.planCapitalVigente,
           totalAbonado: plan.totalPaid,
           cuotaInicial: Number(credito.cuotaInicial || 0),
@@ -300,8 +314,15 @@ export async function GET(req: Request) {
           contratoSnapshot: credito.contratoSnapshot,
           valorCuota: Number(credito.valorCuota || 0),
           plazoMeses: credito.plazoMeses,
-        });
-        const rates = resolveCarteraExportRates({
+          frecuenciaPago: credito.frecuenciaPago,
+          amortizacion: credito.amortizacion,
+          settled: Boolean(credito.pazYSalvoEmitidoAt),
+        };
+        // New reconstructions stay in the central export, where their source
+        // and estimation notice are visible. Ally exports retain their prior values.
+        const informative = adminCentral ? resolveCreditInformativeBalance(balanceInput) : null;
+        const balances = informative?.balances ?? splitOutstandingBalance(balanceInput);
+        const rateInput = {
           tasaInteresEa: credito.tasaInteresEa,
           fianzaPorcentaje: credito.fianzaPorcentaje,
           plazoMeses: credito.plazoMeses,
@@ -309,7 +330,15 @@ export async function GET(req: Request) {
           saldoBaseFinanciado: credito.saldoBaseFinanciado,
           contratoSnapshot: credito.contratoSnapshot,
           amortizacion: credito.amortizacion,
-        });
+        };
+        // Recorded contractual rates stay recorded. The explicitly labelled
+        // reference columns apply to informative reconstructions and estimates.
+        const rates = resolveCarteraExportRates(rateInput);
+        const annualRate = resolveCarteraExportAnnualRate(rateInput);
+        const scheduledQuota = Number(credito.valorCuota || 0);
+        const scheduledCount = Number(credito.plazoMeses || 0);
+        const scheduledTotal = Number.isFinite(scheduledQuota) && scheduledQuota > 0 && Number.isSafeInteger(scheduledCount) && scheduledCount > 0
+          ? Math.round(scheduledQuota * 100) * scheduledCount / 100 : null;
         const ultimoPago = lastPayment
           ? [
               formatDate(lastPayment.fechaAbono),
@@ -347,23 +376,29 @@ export async function GET(req: Request) {
           ${textCell(plataforma || "")}
           ${numberCell(Number(credito.plazoMeses || 0))}
           ${textCell(getPaymentFrequencyLabel(credito.frecuenciaPago))}
+          ${formatCarteraPercentageCell(annualRate)}
           ${formatCarteraPercentageCell(rates.interesMensual)}
           ${formatCarteraPercentageCell(rates.fianza)}
           ${formatCarteraPercentageCell(rates.seguro)}
+          ${adminCentral ? formatCarteraPercentageCell(CREDIT_INFORMATIVE_REFERENCE_RATES.tasaInteresEa / 100)
+            + formatCarteraPercentageCell(CREDIT_INFORMATIVE_REFERENCE_RATES.fianzaTotalPorcentaje / 100)
+            + formatCarteraPercentageCell(CREDIT_INFORMATIVE_REFERENCE_RATES.seguroCuotaPorcentaje / 100) : ""}
           ${textCell(credito.sede.aliado?.nombre || "")}
           ${textCell(credito.sede.nombre)}
           ${textCell(plan.nextInstallment?.fechaVencimiento || "")}
           ${numberCell(plan.paidCount)}
           ${numberCell(plan.pendingCount)}
-          ${exportScope === "mora" ? numberCell(overdueInstallments.length) + overdueAmountCell(overdueAmount) : ""}
+          ${exportScope === "mora" ? numberCell(overdueInstallments.length) + decimalMoneyCell(overdueAmount) : ""}
           ${moneyCell(Number(credito.valorCuota || 0))}
-          ${adminCentral ? moneyCell(plan.saldoPendiente) : ""}
-          ${moneyCell(balances.saldoCapital)}
-          ${adminCentral ? moneyCell(balances.saldoFianza) : ""}
-          ${adminCentral ? moneyCell(balances.saldoIntereses) : ""}
-          ${adminCentral ? moneyCell(balances.saldoSeguro ?? 0) : ""}
+          ${adminCentral ? scheduledTotal === null ? "<td></td>" : decimalMoneyCell(scheduledTotal) : ""}
+          ${adminCentral ? decimalMoneyCell(plan.saldoPendiente) : ""}
+          ${decimalMoneyCell(balances.saldoCapital)}
+          ${adminCentral ? decimalMoneyCell(balances.saldoFianza) : ""}
+          ${adminCentral ? decimalMoneyCell(balances.saldoIntereses) : ""}
+          ${adminCentral ? decimalMoneyCell(balances.saldoSeguro ?? 0) : ""}
           ${numberCell(diasVencidos)}
           ${textCell(ultimoPago)}
+          ${adminCentral ? textCell(informative?.sourceLabel || "Sin datos") + textCell(informative?.note || "") : ""}
           ${textCell(prorrogaActiva ? "SI" : "NO")}
         </tr>`;
       })

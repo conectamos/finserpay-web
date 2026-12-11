@@ -468,6 +468,14 @@ const creditListInclude = {
   },
   amortizacion: {
     select: {
+      calculoVersion: true,
+      valorFinanciado: true,
+      totalInteres: true,
+      totalFianza: true,
+      totalSeguro: true,
+      tasaInteresEaPorcentaje: true,
+      fianzaCuotaPorcentaje: true,
+      seguroCuotaPorcentaje: true,
       cuotaComercial: true,
       numeroCuotas: true,
       frecuenciaPago: true,
@@ -987,6 +995,11 @@ export async function GET(req: Request) {
       buildPaymentSummaryMap(items.map((item) => item.id)),
       getCreditDisplayNumbers(items.map((item) => item.id)),
     ]);
+    // This projection is attached only to central read responses. Operational
+    // serializers, signed terms, commands and payoff calculations remain separate.
+    const informativeBalance = adminCentral
+      ? (await import("@/lib/credit-informative-balance")).resolveCreditInformativeBalance
+      : null;
 
     return NextResponse.json({
       canAdmin: admin,
@@ -998,6 +1011,25 @@ export async function GET(req: Request) {
       search,
       items: items.map((item) => {
         const serialized = { ...withCreditDisplayNumber(serializeCredit(item, paymentMap), displayNumbers), numeroSadmin: displayNumbers.get(item.id) || null };
+        if (informativeBalance && !/^(ANULAD[OA]|CANCELAD[OA])$/i.test(String(item.estado).trim())) {
+          const totalPaid = paymentMap.get(item.id)?.totalAbonado || 0;
+          const plan = buildCreditPaymentPlan({
+            planCapitalVigente: item.planCapitalVigente,
+            montoCredito: Number(item.montoCredito || 0), valorCuota: Number(item.valorCuota || 0),
+            plazoMeses: Number(item.plazoMeses || 1), frecuenciaPago: item.frecuenciaPago,
+            fechaPrimerPago: item.fechaPrimerPago || item.fechaProximoPago, fechaProximoPago: item.fechaProximoPago,
+            abonos: totalPaid > 0 ? [{ valor: totalPaid }] : [], settled: Boolean(item.pazYSalvoEmitidoAt),
+          });
+          return { ...serialized, desgloseInformativo: informativeBalance({
+            contratoSnapshot: item.contratoSnapshot, planCapitalVigente: item.planCapitalVigente,
+            montoCredito: Number(item.montoCredito || 0), valorCuota: Number(item.valorCuota || 0), plazoMeses: item.plazoMeses,
+            frecuenciaPago: item.frecuenciaPago, saldoBaseFinanciado: Number(item.saldoBaseFinanciado || 0),
+            valorEquipoTotal: Number(item.valorEquipoTotal || 0), cuotaInicial: Number(item.cuotaInicial || 0),
+            valorFianza: Number(item.valorFianza || 0), valorInteres: Number(item.valorInteres || 0),
+            saldoPendiente: plan.saldoPendiente, totalAbonado: totalPaid,
+            amortizacion: item.amortizacion, settled: Boolean(item.pazYSalvoEmitidoAt),
+          }) };
+        }
         return admin ? serialized : redactCreditForNonAdmin(serialized);
       }),
     });

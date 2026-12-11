@@ -79,6 +79,16 @@ export function isExcludedCarteraCreditState(value: unknown) {
   return EXCLUDED_CREDIT_STATES.has(String(value ?? "").trim().toUpperCase());
 }
 
+function annualEffectivePercentage(input: CarteraExportRatesInput) {
+  const financiero = objectRecord(objectRecord(input.contratoSnapshot)?.financiero);
+  return firstNumber(input.amortizacion?.tasaInteresEaPorcentaje, financiero?.tasaInteresEa, input.tasaInteresEa);
+}
+
+/** Annual rate from its recorded source; never invert the rounded monthly display. */
+export function resolveCarteraExportAnnualRate(input: CarteraExportRatesInput) {
+  return percentageFraction(annualEffectivePercentage(input));
+}
+
 export function resolveCarteraExportRates(input: CarteraExportRatesInput) {
   const financiero = objectRecord(
     objectRecord(input.contratoSnapshot)?.financiero
@@ -94,11 +104,7 @@ export function resolveCarteraExportRates(input: CarteraExportRatesInput) {
   const snapshotFianzaCuota = nonNegativeNumber(
     financiero?.fianzaCuotaPorcentaje
   );
-  const tasaInteresEa = firstNumber(
-    amortizacion?.tasaInteresEaPorcentaje,
-    financiero?.tasaInteresEa,
-    input.tasaInteresEa
-  );
+  const tasaInteresEa = annualEffectivePercentage(input);
   const currentInstallments = positiveNumber(input.plazoMeses);
   const currentSurety = nonNegativeNumber(input.valorFianza);
   const financedBase = positiveNumber(input.saldoBaseFinanciado);

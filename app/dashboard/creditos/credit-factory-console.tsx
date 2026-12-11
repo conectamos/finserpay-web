@@ -74,6 +74,8 @@ import FinserBrand from "@/app/_components/finser-brand";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import CreditPrincipalPaymentPanel from "@/app/dashboard/creditos/credit-principal-payment-panel";
 import CreditHistoricalPlanCorrectionPanel from "@/app/dashboard/creditos/credit-historical-plan-correction-panel";
+import CreditInformativeBalancePanel from "./credit-informative-balance-panel";
+import type { CreditInformativeBalanceResult } from "@/lib/credit-informative-balance";
 import {
   Button,
   Card,
@@ -645,6 +647,7 @@ type CreditItem = {
   resumenFabrica?: {
     paso2: CreditFactoryStepTwoSummary;
   } | null;
+  desgloseInformativo?: CreditInformativeBalanceResult;
   valorEquipoTotal: number;
   saldoBaseFinanciado: number;
   montoCredito: number;
@@ -19846,6 +19849,9 @@ export default function CreditFactoryConsole({
                                 <DossierInfoField label="Fecha de creación" value={dateTime(selectedCredit.createdAt)} className="sm:col-span-2 lg:col-span-3" />
                               </dl>
                             </section>
+                            {canSeeInternalPricing && selectedCredit.desgloseInformativo ? (
+                              <CreditInformativeBalancePanel breakdown={selectedCredit.desgloseInformativo} />
+                            ) : null}
                             </div>
                           </details>
                         </section>
