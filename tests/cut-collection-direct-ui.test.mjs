@@ -133,6 +133,7 @@ function harness(respond = () => reportFixture()) {
   }, {
     fetch: async (url, options) => {
       requests.push({ url, method: options?.method || "GET", cache: options?.cache,
+        ...(url.includes("format=risk") ? { signal: options?.signal } : {}),
         ...(options?.method === "POST" ? { headers: options.headers, body: options.body } : {}) });
       if (url.includes("format=xlsx")) return { ok: true, blob: async () => new Blob(["local test workbook"]) };
       if (url.includes("format=pdf")) return { ok: true, blob: async () => new Blob(["%PDF-QA local fixture"], { type: "application/pdf" }) };
@@ -257,7 +258,7 @@ function comparisonForUrl(url) {
   const query = new URL(url, "https://finserpay.test").searchParams;
   const report = reportWithRiskForUrl(url);
   return { reports: query.get("riskCuts").split(",").map((cutDate, index) => ({
-    cutDate, queriedAt: report.asOf,
+    cutDate, queriedAt: report.asOf, platform: query.get("riskPlatform") || "GENERAL",
     earlyRisk: report.earlyRisk.map(metric => ({ ...metric, cases: index + 1, eligible: 10 })),
     maturityApproval: ["FPD INICIAL", "FPD PRE MADURO", "FPD MADURO"].map(label => ({
       label, approved: 20, eligible: 30, pending: 0, unavailable: 0,
@@ -282,6 +283,141 @@ function riskMatrixDates(app) {
 function riskChip(app, cut) {
   return app.find(node => node.type === "li" && nodes(node, child => child.type === "time" && child.props.dateTime === cut).length)[0];
 }
+
+function platformComparison(url) {
+  const result = comparisonForUrl(url);
+  const platform = new URL(url, "https://finserpay.test").searchParams.get("riskPlatform") || "GENERAL";
+  const values = { GENERAL: { cases: 5, eligible: 20, approved: 15 }, ANDROID: { cases: 1, eligible: 8, approved: 7 }, IPHONE: { cases: 4, eligible: 12, approved: 8 } }[platform];
+  for (const report of result.reports) {
+    report.earlyRisk = report.earlyRisk.map(metric => ({ ...metric, cases: values.cases, eligible: values.eligible }));
+    report.maturityApproval = report.maturityApproval.map(metric => ({ ...metric, approved: values.approved, eligible: values.eligible }));
+  }
+  return result;
+}
+
+function firstPlatformCell(app, approval = false) {
+  const label = approval ? "Comparación de clientes que aprobaron por corte" : "Comparación de riesgo por corte";
+  const region = app.find(node => node.props.role === "region" && node.props["aria-label"]?.startsWith(label))[0];
+  return region ? normalized(text(nodes(region, node => node.type === "td")[0])) : null;
+}
+
+test("General, Android e iPhone consultan sus propias bases de riesgo y aprobación y se pueden recorrer con teclado", async () => {
+  const app = harness(url => url.includes("format=risk") ? platformComparison(url) : reportWithRiskForUrl(url));
+  await app.settle();
+  await app.click(/^Riesgo temprano$/);
+  const group = () => app.find(node => node.props.role === "radiogroup" && node.props["aria-label"] === "Plataforma de indicadores")[0];
+  const radios = () => nodes(group(), node => node.props.role === "radio");
+  assert.deepEqual(radios().map(node => [name(node), node.props["aria-checked"], node.props.tabIndex]),
+    [["General", true, 0], ["Android", false, -1], ["iPhone", false, -1]]);
+  assert.equal(new URL(app.requests.find(request => request.url.includes("format=risk")).url, "https://finserpay.test").searchParams.get("riskPlatform"), "GENERAL");
+  assert.equal(firstPlatformCell(app), "25 % Malo");
+  assert.equal(firstPlatformCell(app, true), "75 % 15 de 20 aprobaron");
+  assert.doesNotMatch(app.text(), /El informe para aliados es general/);
+  await app.click(/^Android$/);
+  assert.equal(firstPlatformCell(app), null, "No presenta cifras generales mientras carga Android");
+  await app.settle();
+  assert.equal(firstPlatformCell(app), "12,5 % Malo");
+  assert.equal(firstPlatformCell(app, true), "87,5 % 7 de 8 aprobaron");
+  assert.match(app.text(), /Riesgo temprano · Android/);
+  assert.match(app.text(), /Porcentaje de clientes que aprobaron · Android/);
+  assert.match(app.text(), /El informe para aliados es general/);
+  const focused = [];
+  let prevented = false;
+  radios()[1].props.onKeyDown({ key: "ArrowRight", preventDefault() { prevented = true; }, currentTarget: {
+    parentElement: { querySelectorAll: selector => {
+      assert.equal(selector, '[role="radio"]');
+      return radios().map(node => ({ focus() { focused.push(name(node)); } }));
+    } },
+  } });
+  app.render();
+  await app.settle();
+  assert.equal(prevented, true);
+  assert.deepEqual(focused, ["iPhone"]);
+  assert.equal(firstPlatformCell(app), "33,3 % Malo");
+  assert.equal(firstPlatformCell(app, true), "66,7 % 8 de 12 aprobaron");
+  assert.deepEqual(radios().map(node => node.props["aria-checked"]), [false, false, true]);
+  assert.match(app.text(), /Porcentaje de riesgo por corte · iPhone/);
+  assert.match(app.text(), /Cumplimiento de cuotas · iPhone/);
+});
+
+test("la plataforma conserva filtros y orden de cortes al actualizar, mientras PDF y envíos permanecen generales", async () => {
+  const app = harness((url, options) => options?.method === "POST" ? { ok: true, recipient: "+573001234567" }
+    : url.includes("format=risk") ? platformComparison(url) : reportWithRiskForUrl(url));
+  await app.settle();
+  await app.click(/^Riesgo temprano$/);
+  app.change("Aliado", "4"); app.change("Sede", "8"); app.change("Estado", "parcial");
+  await app.click(/^Consultar corte$/); await app.settle();
+  app.change("Mes para comparar", "10"); await app.click(/^Agregar corte$/); await app.settle();
+  const move = nodes(riskChip(app, "2026-11-02"), node => node.type === "button" && name(node).endsWith(" antes"))[0];
+  move.props.onClick(); app.render(); await app.settle();
+  const expected = ["2026-11-02", "2026-10-02"];
+  await app.click(/^Android$/); await app.settle();
+  await app.click(/^Actualizar recaudo$/); await app.settle();
+  assert.deepEqual(riskCutDates(app), expected);
+  assert.deepEqual(riskMatrixDates(app), expected);
+  assert.equal(app.find(node => node.props.role === "radio" && name(node) === "Android")[0].props["aria-checked"], true);
+  app.change("Estado", "pagado"); await app.click(/^Consultar corte$/); await app.settle();
+  assert.deepEqual(riskCutDates(app), expected);
+  assert.equal(app.find(node => node.props.role === "radio" && name(node) === "Android")[0].props["aria-checked"], true);
+  const riskRequest = app.requests.filter(request => request.url.includes("format=risk")).at(-1);
+  const selectedQuery = new URL(riskRequest.url, "https://finserpay.test").searchParams;
+  for (const [key, value] of Object.entries({ riskPlatform: "ANDROID", riskCuts: expected.join(","), aliadoId: "4", sedeId: "8", status: "pagado" })) assert.equal(selectedQuery.get(key), value);
+  await app.click(/^Descargar informe PDF$/);
+  await app.click(/^Enviar por WhatsApp$/);
+  await app.click(/^Enviar por correo$/); await app.click(/^Confirmar envío$/);
+  const deliveries = app.requests.filter(request => request.url.includes("format=pdf") || request.method === "POST");
+  assert.equal(deliveries.length, 3);
+  for (const request of deliveries) {
+    const query = new URL(request.url, "https://finserpay.test").searchParams;
+    assert.equal(query.has("riskPlatform"), false, "El informe del aliado mantiene la medición General");
+    assert.equal(query.get("riskCuts"), expected.join(","));
+    assert.equal(query.get("aliadoId"), "4"); assert.equal(query.get("sedeId"), "8");
+  }
+});
+
+test("una respuesta de Android que llega después de cambiar a iPhone queda abortada y no reemplaza sus cifras", async () => {
+  let releaseAndroid;
+  let androidUrl;
+  const app = harness(url => {
+    if (!url.includes("format=risk")) return reportWithRiskForUrl(url);
+    const platform = new URL(url, "https://finserpay.test").searchParams.get("riskPlatform");
+    if (platform === "ANDROID") {
+      androidUrl = url;
+      return new Promise(resolve => { releaseAndroid = resolve; });
+    }
+    return platformComparison(url);
+  });
+  await app.settle(); await app.click(/^Riesgo temprano$/);
+  await app.click(/^Android$/); await app.settle();
+  assert.equal(firstPlatformCell(app), null);
+  const android = app.requests.find(request => request.url === androidUrl);
+  assert.equal(android.signal.aborted, false);
+  await app.click(/^iPhone$/); await app.settle();
+  assert.equal(android.signal.aborted, true);
+  assert.equal(firstPlatformCell(app, true), "66,7 % 8 de 12 aprobaron");
+  releaseAndroid(platformComparison(androidUrl)); await app.settle();
+  assert.equal(firstPlatformCell(app, true), "66,7 % 8 de 12 aprobaron");
+  assert.match(app.text(), /Cumplimiento de cuotas · iPhone/);
+});
+
+test("una comparación sin plataforma o de otra plataforma se rechaza sin conservar porcentajes anteriores", async () => {
+  for (const returnedPlatform of [undefined, "GENERAL"]) {
+    const app = harness(url => {
+      if (!url.includes("format=risk")) return reportWithRiskForUrl(url);
+      const result = platformComparison(url);
+      if (new URL(url, "https://finserpay.test").searchParams.get("riskPlatform") === "ANDROID") {
+        for (const report of result.reports) report.platform = returnedPlatform;
+      }
+      return result;
+    });
+    await app.settle(); await app.click(/^Riesgo temprano$/);
+    await app.click(/^Android$/); await app.settle();
+    assert.match(app.text(), /La comparación recibida está incompleta/);
+    assert.equal(firstPlatformCell(app), null);
+    assert.equal(firstPlatformCell(app, true), null);
+    assert.equal(app.find(node => node.type === "button" && name(node) === "Descargar informe PDF")[0].props.disabled, true);
+  }
+});
 
 test("tres cortes agregados fuera de orden se comparan y se envían en el mismo orden cronológico", async () => {
   const app = harness((url, options) => {
@@ -353,7 +489,7 @@ test("la vista central separa riesgo y aprobación con clientes evaluados y plaz
   assert.equal(normalized(text(cells[0])), "66,7 % 20 de 30 aprobaron");
   assert.equal(normalized(text(cells[1])), "25 % Base parcial 1 de 4 aprobaron");
   assert.equal(normalized(text(cells[2])), "Pendiente 0 clientes evaluados");
-  assert.match(text(tables[1]), /Porcentaje de clientes que aprobaron. Cuanto más alto, mejor/);
+  assert.match(normalized(text(tables[1])), /Porcentaje de clientes que aprobaron · General\s*\. Cuanto más alto, mejor/);
   for (const cell of cells) assert.doesNotMatch(text(cell), /Excelente|Bueno|Regular|Malo|0 %/);
   assert.doesNotMatch(text(riskSection), /40\/60|Última consulta|0 de 0 aprobaron/);
   assert.ok(nodes(riskSection, node => node.type === "time").every(node => /^\d{4}-\d{2}-\d{2}$/.test(node.props.dateTime)),

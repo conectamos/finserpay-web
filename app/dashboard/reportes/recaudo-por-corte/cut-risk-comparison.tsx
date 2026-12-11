@@ -1,15 +1,20 @@
 "use client";
 
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, GripVertical, Plus, X } from "lucide-react";
 import { Badge, Button, Card, DataTable, EmptyState, Input, LoadingState, Select } from "@/app/_components/finser-ui";
 import { CUT_RISK_INDICATORS, getCutFpdLevel } from "@/lib/cut-risk-presentation";
-import type { CutReport, CutRiskComparisonItem } from "@/lib/cut-collection-types";
+import type { CutReport, CutRiskComparisonItem, CutRiskPlatform } from "@/lib/cut-collection-types";
 import styles from "./cut-early-risk.module.css";
 
 const MONTHS = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
 const LEVEL_LABELS = { EXCELENTE: "Excelente", BUENO: "Bueno", REGULAR: "Regular", MALO: "Malo" };
 const EARLY_RISK_INDICATORS = CUT_RISK_INDICATORS.filter(indicator => indicator.hasFpdLevel);
+const PLATFORMS: { value: CutRiskPlatform; label: string }[] = [
+  { value: "GENERAL", label: "General" },
+  { value: "ANDROID", label: "Android" },
+  { value: "IPHONE", label: "iPhone" },
+];
 const MATURITY_INDICATORS = [
   { label: "FPD INICIAL", requirement: "4 cuotas · 75 días" },
   { label: "FPD PRE MADURO", requirement: "6 cuotas · 105 días" },
@@ -27,6 +32,8 @@ type Props = {
   riskCuts: string[];
   explicitSelection: boolean;
   manualOrder: boolean;
+  riskPlatform: CutRiskPlatform;
+  onRiskPlatformChange: (platform: CutRiskPlatform) => void;
   onChange: (cuts: string[]) => void;
   onReorder: (cuts: string[]) => void;
   onReset: () => void;
@@ -35,7 +42,7 @@ type Props = {
 
 type CutDrag = { kind: "pointer"; cut: string; pointerId: number } | { kind: "native"; cut: string };
 
-export default function CutRiskComparison({ report, filtersQuery, riskCuts, explicitSelection, manualOrder, onChange, onReorder, onReset, renderActions }: Props) {
+export default function CutRiskComparison({ report, filtersQuery, riskCuts, explicitSelection, manualOrder, riskPlatform, onRiskPlatformChange, onChange, onReorder, onReset, renderActions }: Props) {
   const [draft, setDraft] = useState({ day: report.filters.day, month: report.filters.month, year: report.filters.year });
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [orderMessage, setOrderMessage] = useState<string | null>(null);
@@ -50,6 +57,8 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
   const params = new URLSearchParams(filtersQuery);
   params.set("riskCuts", datesKey);
   params.set("format", "risk");
+  params.set("riskPlatform", riskPlatform);
+  const platformLabel = PLATFORMS.find(platform => platform.value === riskPlatform)!.label;
   const requestQuery = params.toString();
   const requestKey = `${requestQuery}#${report.asOf}#${retry}`;
   const loading = result.key !== requestKey;
@@ -68,7 +77,7 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
         }
         const items = payload.reports as CutRiskComparisonItem[];
         if (items.length !== selectedDates.length || selectedDates.some(cut => items.filter(item => item?.cutDate === cut).length !== 1) ||
-          items.some(item => !Number.isFinite(Date.parse(item.queriedAt)) || !Array.isArray(item.earlyRisk) || item.earlyRisk.some(metric => !metric || typeof metric.label !== "string" ||
+          items.some(item => item.platform !== riskPlatform || !Number.isFinite(Date.parse(item.queriedAt)) || !Array.isArray(item.earlyRisk) || item.earlyRisk.some(metric => !metric || typeof metric.label !== "string" ||
             [metric.cases, metric.eligible, metric.pending, metric.unavailable].some(value => !Number.isSafeInteger(value) || value < 0) || metric.cases > metric.eligible) ||
             !Array.isArray(item.maturityApproval) || item.maturityApproval.length !== MATURITY_INDICATORS.length ||
             MATURITY_INDICATORS.some(indicator => item.maturityApproval!.filter(metric => metric?.label === indicator.label).length !== 1) ||
@@ -83,7 +92,22 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
         if (!controller.signal.aborted) setResult({ key: requestKey, reports: [], error: cause instanceof Error ? cause.message : "No fue posible comparar el riesgo de los cortes seleccionados." });
       });
     return () => controller.abort();
-  }, [datesKey, requestKey, requestQuery]);
+  }, [datesKey, requestKey, requestQuery, riskPlatform]);
+
+  function movePlatformFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const nextIndex = {
+      ArrowLeft: (index + PLATFORMS.length - 1) % PLATFORMS.length,
+      ArrowRight: (index + 1) % PLATFORMS.length,
+      ArrowUp: (index + PLATFORMS.length - 1) % PLATFORMS.length,
+      ArrowDown: (index + 1) % PLATFORMS.length,
+      Home: 0,
+      End: PLATFORMS.length - 1,
+    }[event.key];
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    onRiskPlatformChange(PLATFORMS[nextIndex].value);
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]?.focus();
+  }
 
   function addCut() {
     if (!Number.isInteger(draft.year) || draft.year < 2000 || draft.year > 2200) {
@@ -161,9 +185,20 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
 
   return <section className={styles.section} aria-labelledby="early-risk-title">
     <header className={styles.header}>
-      <div className={styles.headerTitle}><h2 id="early-risk-title">Riesgo temprano</h2></div>
+      <div className={styles.headerTitle}><h2 id="early-risk-title">Riesgo temprano · {platformLabel}</h2></div>
       {renderActions(loading || Boolean(error) || reports.length === 0)}
     </header>
+
+    <div className={styles.platformRow}>
+      <div className={styles.platformSelector} role="radiogroup" aria-label="Plataforma de indicadores">
+        {PLATFORMS.map((platform, index) => <Button key={platform.value}
+          variant={riskPlatform === platform.value ? "primary" : "secondary"}
+          role="radio" aria-checked={riskPlatform === platform.value} tabIndex={riskPlatform === platform.value ? 0 : -1}
+          onClick={() => onRiskPlatformChange(platform.value)} onKeyDown={event => movePlatformFocus(event, index)}
+        >{platform.label}</Button>)}
+      </div>
+      {riskPlatform !== "GENERAL" && <p className={styles.hint}>El informe para aliados es general.</p>}
+    </div>
 
     <Card className={styles.selector}>
       <div className={styles.selectorHeading}>
@@ -215,7 +250,7 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
     {!loading && !error && !hasMetrics && <EmptyState title="Sin indicadores disponibles" description="No hay datos de riesgo temprano para los cortes seleccionados." />}
     {hasMetrics && <DataTable className={styles.matrixFrame}><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de riesgo por corte; desplaza la tabla para ver todos los indicadores">
       <table>
-        <caption>Porcentaje de riesgo por corte.</caption>
+        <caption>Porcentaje de riesgo por corte · {platformLabel}.</caption>
         <thead><tr><th scope="col">Corte</th>{EARLY_RISK_INDICATORS.map(indicator => <th key={indicator.key} scope="col">{indicator.label}</th>)}</tr></thead>
         <tbody>{reports.map(item => <tr key={item.cutDate}>
           <th scope="row"><time dateTime={item.cutDate}>{dateLabel(item.cutDate)}</time></th>
@@ -238,12 +273,12 @@ export default function CutRiskComparison({ report, filtersQuery, riskCuts, expl
     </div></DataTable>}
     {hasMetrics && <section className={styles.maturitySection} aria-labelledby="maturity-approval-title">
       <header className={styles.maturityHeader}>
-        <h3 id="maturity-approval-title">Cumplimiento de cuotas</h3>
+        <h3 id="maturity-approval-title">Cumplimiento de cuotas · {platformLabel}</h3>
         <Badge>Vista del administrador central</Badge>
       </header>
       <DataTable className={styles.matrixFrame}><div className={styles.matrix} role="region" tabIndex={0} aria-label="Comparación de clientes que aprobaron por corte">
         <table>
-          <caption>Porcentaje de clientes que aprobaron. Cuanto más alto, mejor.</caption>
+          <caption>Porcentaje de clientes que aprobaron · {platformLabel}. Cuanto más alto, mejor.</caption>
           <thead><tr><th scope="col">Corte</th>{MATURITY_INDICATORS.map(indicator => <th key={indicator.label} scope="col">{indicator.label}<span className={styles.requirement}>{indicator.requirement}</span></th>)}</tr></thead>
           <tbody>{reports.map(item => <tr key={item.cutDate}>
             <th scope="row"><time dateTime={item.cutDate}>{dateLabel(item.cutDate)}</time></th>

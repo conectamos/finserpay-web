@@ -12,6 +12,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const require = createRequire(import.meta.url);
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
 const engine = await jiti.import("../lib/cut-collection.ts");
+const platformRules = await jiti.import("../lib/ally-payments-core.ts");
 const accessModule = await jiti.import("../lib/cut-collection-access.ts");
 const { buildCutCollectionWorkbook } = await jiti.import("../lib/cut-collection-excel.ts");
 const { cutAccessFromDashboard, parseCutFilters } = accessModule;
@@ -31,6 +32,7 @@ const loadedModule = { exports: {} };
 const mocks = {
   "./cut-collection": engine, "./cut-collection-access": accessModule,
   "./credit-display-number-server": numberModule.exports,
+  "./ally-payments-core": platformRules, "@/lib/ally-payments-core": platformRules,
 };
 new Function("require", "module", "exports", compiled)(name => {
   if (name in mocks) return mocks[name];
@@ -51,7 +53,8 @@ CREATE TABLE "Aliado"(id integer PRIMARY KEY,nombre text);
 CREATE TABLE "Sede"(id integer PRIMARY KEY,nombre text,"aliadoId" integer);
 CREATE TABLE "Credito"(id serial PRIMARY KEY,folio text,"clienteNombre" text,"clienteDocumento" text,
   "sedeId" integer,estado text,"montoCredito" float,"valorCuota" float,"plazoMeses" integer,
-  "frecuenciaPago" text,"fechaPrimerPago" timestamp,"fechaProximoPago" timestamp,"pazYSalvoEmitidoAt" timestamp);
+  "frecuenciaPago" text,"fechaPrimerPago" timestamp,"fechaProximoPago" timestamp,"pazYSalvoEmitidoAt" timestamp,
+  "equipoMarca" text,"contratoSnapshot" jsonb);
 CREATE TABLE "CreditoAbono"(id serial PRIMARY KEY,"creditoId" integer,valor float,estado text,"metodoPago" text,
   "sedeId" integer,"fechaAbono" timestamp,"createdAt" timestamp,"anuladoAt" timestamp);
 CREATE TABLE "CreditSadminRegistration"("creditoId" integer PRIMARY KEY,"numeroCredito" text,"numeroCreditoConfirmado" boolean);
@@ -317,6 +320,96 @@ test("aprobación interna cuenta clientes en alcance y no se incorpora a informe
     assert.equal(f.calls.length, 0, "rechaza antes de leer datos");
   }
   assert.deepEqual(await f.financialData(), before);
+});
+
+test("FPD separa plataformas contractuales e históricas sin mezclar clientes, bases ni sedes", async t => {
+  const f = await fixture(t, false);
+  await f.pg.exec('ALTER TABLE "Credito" ADD COLUMN "fechaCredito" timestamp');
+  const date = "2020-02-02";
+  const selected = { ...filters, day: 2, month: 2, year: 2020, aliadoId: 2 };
+  for (const input of [
+    { document: "MISMO", snapshot: { equipo: { plataforma: " android " } }, brand: "Apple", paid: 1000 },
+    { document: "mismo", snapshot: { equipo: { plataforma: "IPHONE" } }, brand: "Samsung", paid: 0 },
+    { document: "LEGACY-ANDROID", snapshot: null, brand: "Samsung", paid: 1000 },
+    { document: "LEGACY-IPHONE", snapshot: {}, brand: "Apple iPhone", paid: 0 },
+    { document: "SIN-PLATAFORMA", snapshot: {}, brand: "", paid: 1000 },
+    { document: "OTRO-ALIADO", snapshot: { equipo: { plataforma: "IPHONE" } }, brand: "Apple", paid: 1000, sedeId: 30 },
+    { document: "OTRA-SEDE", snapshot: { equipo: { plataforma: "ANDROID" } }, brand: "Samsung", paid: 0, sedeId: 21 },
+    { document: "PLATAFORMA-INVALIDA", snapshot: { equipo: { plataforma: "WINDOWS" } }, brand: "", paid: 0 },
+  ]) {
+    const id = await f.credit({ ...input, first: date, total: 1000, count: 10 });
+    await f.pg.query('UPDATE "Credito" SET "fechaCredito"=$1,"contratoSnapshot"=$2::jsonb,"equipoMarca"=$3 WHERE id=$4',
+      ["2020-01-10T15:00:00Z", JSON.stringify(input.snapshot), input.brand, id]);
+    if (input.paid) await f.payment(id, input.paid, { paidAt: "2020-02-01T15:00:00Z", sedeId: 99 });
+  }
+  const before = await f.financialData();
+  const compare = async (platform, applied = selected) => (await f.store.directRiskComparison(
+    central, applied, [date], { includeMaturityApproval: true, platform }))[0];
+  f.calls.length = 0;
+  const general = await compare("GENERAL");
+  assert.equal(f.calls.length, 4, "se conserva una lectura de créditos y pagos por consulta");
+  const android = await compare("ANDROID");
+  const iphone = await compare("IPHONE");
+  for (const [result, platform, cases, eligible, approved, clients] of [
+    [general, "GENERAL", 4, 7, 2, 6],
+    [android, "ANDROID", 1, 3, 2, 3],
+    [iphone, "IPHONE", 2, 2, 0, 2],
+  ]) {
+    assert.equal(result.platform, platform);
+    assert.deepEqual(result.earlyRisk[0], { label: "DPF 3", cases, eligible, pending: 0, unavailable: 0 });
+    assert.deepEqual(result.maturityApproval, ["FPD INICIAL", "FPD PRE MADURO", "FPD MADURO"].map(label =>
+      ({ label, approved, eligible: clients, pending: 0, unavailable: 0 })));
+  }
+  assert.equal(android.maturityApproval[0].eligible + iphone.maturityApproval[0].eligible, 5,
+    "un cliente con Android e iPhone aparece en cada segmento sin trasladar cuotas");
+  const scoped = await compare("ANDROID", { ...selected, sedeId: 20 });
+  assert.equal(scoped.earlyRisk[0].eligible, 2);
+  assert.equal(scoped.earlyRisk[0].cases, 0);
+  assert.equal(scoped.maturityApproval[0].approved, 2);
+  const allAllies = await compare("IPHONE", { ...selected, aliadoId: null });
+  assert.equal(allAllies.earlyRisk[0].eligible, 3);
+  assert.equal(allAllies.maturityApproval[0].approved, 1);
+  for (const status of ["pagado", "parcial", "pendiente"]) {
+    const filtered = await compare("GENERAL", { ...selected, status });
+    assert.deepEqual(filtered.earlyRisk, general.earlyRisk);
+    assert.deepEqual(filtered.maturityApproval, general.maturityApproval);
+  }
+  const [defaultInternal] = await f.store.directRiskComparison(central, selected, [date], { includeMaturityApproval: true });
+  assert(!("platform" in defaultInternal));
+  assert.deepEqual(defaultInternal.earlyRisk, general.earlyRisk);
+  assert.deepEqual(defaultInternal.maturityApproval, general.maturityApproval);
+  const [exported] = await f.store.directRiskComparison(central, selected, [date]);
+  const [ally] = await f.store.directRiskComparison(allied, selected, [date]);
+  assert.deepEqual(Object.keys(exported).sort(), ["cutDate", "earlyRisk", "queriedAt"]);
+  assert.deepEqual(exported.earlyRisk, general.earlyRisk);
+  assert.deepEqual(ally.earlyRisk, general.earlyRisk);
+  assert(!("platform" in ally) && !("maturityApproval" in ally));
+  assert(f.calls.every(({ sql }) => /^\s*SELECT\b/i.test(sql)));
+  assert.deepEqual(await f.financialData(), before);
+});
+
+test("segmentación FPD requiere administrador central y conserva el alcance General del aliado", async t => {
+  const f = await fixture(t, false);
+  const date = "2020-10-02";
+  await f.credit({ first: date });
+  await f.credit({ first: date, sedeId: 21 });
+  await f.credit({ first: date, sedeId: 30 });
+  for (const access of [allied, supervisor]) {
+    for (const platform of ["ANDROID", "IPHONE"]) {
+      f.calls.length = 0;
+      await assert.rejects(f.store.directRiskComparison(access, filters, [date], { platform }), error => error.status === 403);
+      assert.deepEqual(f.calls, [], "se rechaza la segmentación antes de consultar datos");
+    }
+    const [defaultResult] = await f.store.directRiskComparison(access, filters, [date]);
+    const [general] = await f.store.directRiskComparison(access, filters, [date], { platform: "GENERAL" });
+    assert.equal(general.platform, "GENERAL");
+    assert(!("platform" in defaultResult));
+    assert.deepEqual(general.earlyRisk, defaultResult.earlyRisk);
+    assert.equal(general.earlyRisk[0].eligible, access === allied ? 2 : 1);
+  }
+  for (const applied of [{ ...filters, aliadoId: 3 }, { ...filters, sedeId: 30 }]) {
+    await assert.rejects(f.store.directRiskComparison(allied, applied, [date], { platform: "GENERAL" }), error => error.status === 403);
+  }
 });
 
 test("comparación y reporte unitario miden seis cuotas al cierre del tercer mes calendario", async t => {

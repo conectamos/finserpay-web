@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { assertCutUuid, CutCollectionError, cutDateFromFilters, type CutAccess } from "./cut-collection-access";
+import { assertCutUuid, CutCollectionError, cutDateFromFilters, parseCutRiskPlatform, type CutAccess } from "./cut-collection-access";
+import { resolveAllyPaymentPlatform } from "./ally-payments-core";
 import { captureCutSnapshot, buildCutRows, buildDirectCutRows, summarizeCutRows, measureEarlyRisk, measureMaturityApproval, buildCutAutomaticAnalysis } from "./cut-collection";
-import type { CutAutomaticAnalysis, CutCredit, CutFilters, CutHistory, CutReport, CutRiskComparisonItem, CutSnapshot } from "./cut-collection-types";
+import type { CutAutomaticAnalysis, CutCredit, CutFilters, CutHistory, CutReport, CutRiskComparisonItem, CutRiskComparisonOptions, CutSnapshot } from "./cut-collection-types";
 
 export interface CutDb {
   $queryRawUnsafe<T = unknown>(sql: string, ...values: unknown[]): Promise<T>;
@@ -17,6 +18,7 @@ type RawCredit = {
   montoCredito: number; valorCuota: number; plazoMeses: number | null; frecuenciaPago: string;
   fechaPrimerPago: Date | string | null; fechaProximoPago: Date | string | null;
   originatedAt?: Date | string | null;
+  contractPlatform?: string | null; equipmentBrand?: string | null;
   pazYSalvoEmitidoAt: Date | string | null; planCapitalVigente: unknown;
 };
 type RawPayment = { id: number; creditoId: number; valor: number; estado: string; metodoPago: string; fechaAbono: Date | string; createdAt: Date | string; anuladoAt: Date | string | null };
@@ -45,7 +47,8 @@ async function readCredits(tx: CutDb, sedeIds: number[], firstCutDates?: readonl
   const parameters = firstCutDates ? [sedeIds, firstCutDates] : [sedeIds];
   const credits = await tx.$queryRawUnsafe<RawCredit[]>(`SELECT c.id,c.folio,c."clienteNombre",c."clienteDocumento",c."sedeId",
     s.nombre AS sede,s."aliadoId",a.nombre AS aliado,c.estado,c."montoCredito",c."valorCuota",c."plazoMeses",c."frecuenciaPago",
-    c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",(to_jsonb(c)->>'fechaCredito')::timestamp AS "originatedAt",to_jsonb(c)->'planCapitalVigente' AS "planCapitalVigente"
+    c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",(to_jsonb(c)->>'fechaCredito')::timestamp AS "originatedAt",to_jsonb(c)->'planCapitalVigente' AS "planCapitalVigente",
+    to_jsonb(c)->'contratoSnapshot'->'equipo'->>'plataforma' AS "contractPlatform",to_jsonb(c)->>'equipoMarca' AS "equipmentBrand"
     FROM "Credito" c JOIN "Sede" s ON s.id=c."sedeId" LEFT JOIN "Aliado" a ON a.id=s."aliadoId"
     WHERE c."sedeId"=ANY($1::integer[])${cohortClause} ORDER BY c.id`, ...parameters);
   const payments = await tx.$queryRawUnsafe<RawPayment[]>(`SELECT p.id,p."creditoId",p.valor,p.estado,p."metodoPago",p."fechaAbono",p."createdAt",p."anuladoAt"
@@ -76,6 +79,8 @@ async function readCredits(tx: CutDb, sedeIds: number[], firstCutDates?: readonl
     sedeId: row.sedeId, sede: row.sede, state: row.estado,
     settledAt: row.pazYSalvoEmitidoAt ? iso(row.pazYSalvoEmitidoAt) : null,
     originatedAt: row.originatedAt ? iso(row.originatedAt) : undefined,
+    // Use the same contractual platform and legacy brand rule as portfolio reports.
+    platform: resolveAllyPaymentPlatform({ equipo: { plataforma: row.contractPlatform } }, row.equipmentBrand),
     plan: { montoCredito: Number(row.montoCredito), valorCuota: Number(row.valorCuota), plazoMeses: row.plazoMeses,
       frecuenciaPago: row.frecuenciaPago, fechaPrimerPago: row.fechaPrimerPago ? calendar(row.fechaPrimerPago) : null,
       fechaProximoPago: row.fechaProximoPago ? calendar(row.fechaProximoPago) : null,
@@ -221,22 +226,26 @@ export function createCutCollectionStore(database: CutDatabase) {
         catch { throw new CutCollectionError("No se pudo calcular el análisis del corte con los datos disponibles.", 409); }
       }, transactionOptions);
     },
-    async directRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: { includeMaturityApproval?: boolean }): Promise<CutRiskComparisonItem[]> {
-      if (options?.includeMaturityApproval && access.central !== true) {
-        throw new CutCollectionError("Solo el administrador central puede consultar el cumplimiento por maduración.", 403);
+    async directRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: CutRiskComparisonOptions): Promise<CutRiskComparisonItem[]> {
+      const platform = options?.platform === undefined ? undefined : parseCutRiskPlatform(options.platform);
+      if ((options?.includeMaturityApproval || (platform && platform !== "GENERAL")) && access.central !== true) {
+        throw new CutCollectionError("Solo el administrador central puede consultar estos indicadores internos.", 403);
       }
       const dates = comparisonDates(cutDates);
       return database.$transaction(async tx => {
         const scope = await branches(tx, access, filters);
         const [{ now }] = await tx.$queryRawUnsafe<{ now: Date | string }[]>(`SELECT CURRENT_TIMESTAMP AS now`);
         const queriedAt = iso(now);
-        const credits = await readCredits(tx, scope.selected.map(branch => branch.id), dates);
+        const scopedCredits = await readCredits(tx, scope.selected.map(branch => branch.id), dates);
+        // Filter loans before measuring; each platform gets its own base of customers.
+        // General preserves all loans, including legacy records without a known platform.
+        const credits = !platform || platform === "GENERAL" ? scopedCredits : scopedCredits.filter(credit => credit.platform === platform);
         const cohorts = new Map(dates.map(cutDate => [cutDate, [] as CutCredit[]]));
         for (const credit of credits) cohorts.get(String(credit.plan.fechaPrimerPago))?.push(credit);
         try {
           // Match the main report: risk uses ally/site scope, independently of
           // the current installment status. All cuts share this database snapshot.
-          return dates.map(cutDate => ({ cutDate, queriedAt,
+          return dates.map(cutDate => ({ cutDate, queriedAt, ...(platform ? { platform } : {}),
             earlyRisk: measureEarlyRisk(cohorts.get(cutDate)!, cutDate, queriedAt),
             ...(options?.includeMaturityApproval ? { maturityApproval: measureMaturityApproval(cohorts.get(cutDate)!, cutDate, queriedAt) } : {}) }));
         } catch (error) {
@@ -296,7 +305,7 @@ export async function getCutCollectionReport(access: CutAccess, filters: CutFilt
 export async function getDirectCutCollectionReport(access: CutAccess, filters: CutFilters) {
   return (await defaultStore()).directReport(access, filters);
 }
-export async function getDirectCutRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: { includeMaturityApproval?: boolean }): Promise<CutRiskComparisonItem[]> {
+export async function getDirectCutRiskComparison(access: CutAccess, filters: CutFilters, cutDates: string[], options?: CutRiskComparisonOptions): Promise<CutRiskComparisonItem[]> {
   return (await defaultStore()).directRiskComparison(access, filters, cutDates, options);
 }
 export async function getDirectCutAutomaticAnalysis(access: CutAccess, filters: CutFilters): Promise<CutAutomaticAnalysis> {
