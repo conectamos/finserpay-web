@@ -197,7 +197,7 @@ test("las rutas aplican alcance por aliado y reservan escritura al central", () 
   assert.match(getHandler, /await\s+getAllyPaymentAccess\(\)/);
   assert.match(
     getHandler,
-    /listAllyPaymentPending\(\s*{\s*allyId:\s*scope\.allyId\s*}\s*\)/
+    /listAllyPaymentPending\(\s*{\s*allyId:\s*scope\.allyId,\s*includeLegacyAnnulments:\s*access\.kind === "CENTRAL_ADMIN",\s*}\s*\)/
   );
   assert.match(
     getHandler,

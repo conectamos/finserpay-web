@@ -38,12 +38,14 @@ export async function withSettlementDisplayNumbers<T extends {
   recaudos: Array<{ creditoId: number; folio: string }>;
   ajustesAnulacion?: Array<{ creditoId: number; folio: string }>;
   ajustesRecaudoCentral?: Array<{ creditoId: number; folio: string }>;
+  anulacionesPorConciliar?: Array<{ creditoId: number; folio: string }>;
 }>(settlements: T[]) {
   const numbers = await getCreditDisplayNumbers(settlements.flatMap(item => [
     ...item.items,
     ...item.recaudos,
     ...(item.ajustesAnulacion || []),
     ...(item.ajustesRecaudoCentral || []),
+    ...(item.anulacionesPorConciliar || []),
   ].map(line => line.creditoId)));
   return settlements.map(settlement => ({
     ...settlement,
@@ -57,6 +59,12 @@ export async function withSettlementDisplayNumbers<T extends {
       ...line,
       numeroCreditoVisible: numbers.get(line.creditoId) || line.folio,
     })),
+    ...(settlement.anulacionesPorConciliar ? {
+      anulacionesPorConciliar: settlement.anulacionesPorConciliar.map(line => ({
+        ...line,
+        numeroCreditoVisible: numbers.get(line.creditoId) || line.folio,
+      })),
+    } : {}),
   }));
 }
 

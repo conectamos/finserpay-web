@@ -42,7 +42,7 @@ import {
 import { PendingPaymentsView, PlatformIcon, ReceivedPaymentsView } from "./ally-payment-views";
 import styles from "./ally-payments-console.module.css";
 import HistoricalSettlementDetail from "./historical-settlement-detail";
-import type { AllyOption, PaymentAnnulmentAdjustmentItem, PaymentCentralCollectionAdjustmentItem, PaymentCreditItem, PaymentCollectionItem, PaymentSummaryBucket, PaymentSummary, Settlement, PaymentPreview, AllyPaymentsResponse } from "./ally-payment-types";
+import type { AllyOption, PaymentAnnulmentAdjustmentItem, PaymentAnnulmentReconciliationItem, PaymentCentralCollectionAdjustmentItem, PaymentCreditItem, PaymentCollectionItem, PaymentSummaryBucket, PaymentSummary, Settlement, PaymentPreview, AllyPaymentsResponse } from "./ally-payment-types";
 import { numberValue, formatMoney, formatNumber, formatPercent, formatDate, formatDateTime, statusTone, platformLabel } from "./ally-payment-format";
 import {
   emptyAllyPaymentViewFilters, filterPendingAllyAnnulmentAdjustments, filterPendingAllyCentralCollectionAdjustments, filterPendingAllyCollections, filterPendingAllyCredits,
@@ -692,6 +692,43 @@ function AnnulmentAdjustmentItems({
   );
 }
 
+function AnnulmentsToReconcile({ items }: { items: PaymentAnnulmentReconciliationItem[] }) {
+  return (
+    <section className={styles.annulmentReconciliation} aria-labelledby="ally-annulment-reconciliation-title">
+      <header className={styles.collectionHeader}>
+        <h2 id="ally-annulment-reconciliation-title">Anulaciones por conciliar</h2>
+      </header>
+      <DataTable>
+        <table className={styles.annulmentReconciliationTable} aria-labelledby="ally-annulment-reconciliation-title">
+          <thead>
+            <tr>
+              <th scope="col">Crédito</th>
+              <th scope="col">Aliado actual / sede</th>
+              <th scope="col">Fecha de anulación</th>
+              <th scope="col">Plataforma</th>
+              <th scope="col">Estado</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item) => (
+              <tr key={item.creditoId}>
+                <td><strong>{creditDisplayNumber(item)}</strong></td>
+                <td>
+                  <strong>{item.aliadoNombre}</strong>
+                  <small>{item.sedeNombre}</small>
+                </td>
+                <td className={styles.dateCell}>{formatDate(item.fechaAnulacion)}</td>
+                <td>{platformLabel(item.plataforma)}</td>
+                <td><StatusPill tone="warning">Pendiente de confirmar el pago al aliado</StatusPill></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </DataTable>
+    </section>
+  );
+}
+
 function CentralCollectionAdjustmentItems({
   items,
 }: {
@@ -1000,6 +1037,9 @@ export default function AllyPaymentsConsole({
         summary: payload.pending?.summary || null,
         recaudos: Array.isArray(payload.pending?.recaudos) ? payload.pending.recaudos : [],
         ajustesAnulacion: Array.isArray(payload.pending?.ajustesAnulacion) ? payload.pending.ajustesAnulacion : [],
+        anulacionesPorConciliar: Array.isArray(payload.pending?.anulacionesPorConciliar)
+          ? payload.pending.anulacionesPorConciliar
+          : [],
         ajustesRecaudoCentral: Array.isArray(payload.pending?.ajustesRecaudoCentral) ? payload.pending.ajustesRecaudoCentral : [],
         numeroAjustesAnulacion: payload.pending?.numeroAjustesAnulacion ?? 0,
         totalAjustesAnulacion: payload.pending?.totalAjustesAnulacion ?? 0,
@@ -1271,6 +1311,12 @@ export default function AllyPaymentsConsole({
   const filteredPendingAnnulments = useMemo(
     () => filterPendingAllyAnnulmentAdjustments(annulmentAdjustmentItems(pending), pendingFilters),
     [pending, pendingFilters]
+  );
+  const filteredAnnulmentsToReconcile = useMemo(
+    () => adminCentral
+      ? filterPendingAllyAnnulmentAdjustments(pending.anulacionesPorConciliar || [], pendingFilters)
+      : [],
+    [adminCentral, pending.anulacionesPorConciliar, pendingFilters]
   );
   const filteredPendingAnnulmentTotal = useMemo(
     () => filteredPendingAnnulments.reduce(
@@ -1612,10 +1658,15 @@ export default function AllyPaymentsConsole({
             centralCollectionAdjustmentTotal={filteredPendingCentralCollectionAdjustmentTotal}
             onPlatformChange={platform => { const value = platform === "ANDROID" || platform === "IPHONE" ? platform : "ALL"; setPendingFilters(current => ({ ...current, platform: value })); setPendingDraft(current => ({ ...current, platform: value })); }}
             onReviewCollections={() => { setShowPendingCollections(true); requestAnimationFrame(() => collectionsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })); }} />
-          <AnnulmentAdjustmentItems
-            items={filteredPendingAnnulments}
-            emptyDescription="No existen créditos anulados pendientes de descuento con los filtros aplicados."
-          />
+          {filteredPendingAnnulments.length > 0 || filteredAnnulmentsToReconcile.length === 0 ? (
+            <AnnulmentAdjustmentItems
+              items={filteredPendingAnnulments}
+              emptyDescription="No existen créditos anulados pendientes de descuento con los filtros aplicados."
+            />
+          ) : null}
+          {filteredAnnulmentsToReconcile.length > 0 ? (
+            <AnnulmentsToReconcile items={filteredAnnulmentsToReconcile} />
+          ) : null}
           <CentralCollectionAdjustmentItems
             items={filteredPendingCentralCollectionAdjustments}
           />

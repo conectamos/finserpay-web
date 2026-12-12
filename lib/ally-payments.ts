@@ -21,6 +21,7 @@ import {
 import { colombiaDateKey } from "@/lib/colombia-date";
 import { buildAllyPaymentEligibilityQuery } from "@/lib/ally-payment-eligibility";
 import {
+  loadLegacyAllyPaymentAnnulmentsToReconcile,
   loadPendingAllyPaymentAnnulmentAdjustments,
   lockAllyPaymentAlly,
   serializeStoredAllyPaymentAnnulmentAdjustment,
@@ -778,13 +779,17 @@ export async function listAllyPaymentAllies() {
 
 export async function listAllyPaymentPending(input: {
   allyId: number | null;
+  includeLegacyAnnulments?: boolean;
 }) {
   const allyId = input.allyId === null ? null : positiveId(input.allyId, "El aliado");
-  const [items, recaudos, ajustesAnulacion, ajustesRecaudoCentral] = await Promise.all([
+  const [items, recaudos, ajustesAnulacion, ajustesRecaudoCentral, anulacionesPorConciliar] = await Promise.all([
     loadEligibleLines(prisma, { allyId }),
     loadEligibleCollections(prisma, { allyId }),
     loadPendingAllyPaymentAnnulmentAdjustments(prisma, { allyId }),
     loadPendingAllyPaymentCentralCollectionAdjustments(prisma, { allyId }),
+    input.includeLegacyAnnulments
+      ? loadLegacyAllyPaymentAnnulmentsToReconcile(prisma, { allyId })
+      : Promise.resolve([]),
   ]);
   const summary = serializeSummary(summarizeAllyPayments(items));
   const balance = calculateAllySettlementBalance(
@@ -799,6 +804,7 @@ export async function listAllyPaymentPending(input: {
     recaudos,
     ajustesAnulacion,
     numeroAjustesAnulacion: ajustesAnulacion.length,
+    anulacionesPorConciliar,
     ajustesRecaudoCentral,
     numeroAjustesRecaudoCentral: ajustesRecaudoCentral.length,
     summary,

@@ -75,6 +75,18 @@ export type PaymentAnnulmentAdjustmentItem = {
   aliado?: AllyOption | null;
 };
 
+export type PaymentAnnulmentReconciliationItem = {
+  creditoId: number;
+  folio: string;
+  numeroCreditoVisible?: string;
+  fechaAnulacion: string;
+  aliadoId: number;
+  aliadoNombre: string;
+  sedeId: number;
+  sedeNombre: string;
+  plataforma: "ANDROID" | "IPHONE" | null;
+};
+
 export type PaymentCentralCollectionAdjustmentItem = {
   ajusteId?: number | string;
   id?: number | string;
@@ -209,6 +221,7 @@ export type AllyPaymentsResponse = {
     summary?: PaymentSummary | null;
     recaudos?: PaymentCollectionItem[];
     ajustesAnulacion?: PaymentAnnulmentAdjustmentItem[];
+    anulacionesPorConciliar?: PaymentAnnulmentReconciliationItem[];
     ajustesRecaudoCentral?: PaymentCentralCollectionAdjustmentItem[];
     totalPagarCreditos?: number | null;
     totalRecaudosAliado?: number | null;

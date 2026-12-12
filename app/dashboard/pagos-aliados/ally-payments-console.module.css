@@ -151,6 +151,13 @@
 .annulmentReason { min-width: 180px; max-width: 300px; color: #69433f; }
 .annulmentAmount { color: var(--fp-danger); font-size: 14px; font-weight: 850; }
 .annulmentEmpty { margin-top: 15px; border-color: #f3b7b2; background: var(--fp-danger-soft); }
+.annulmentReconciliation { display: grid; gap: 12px; min-width: 0; margin-top: 24px; }
+.annulmentReconciliationTable { width: 100%; min-width: 580px; border-collapse: collapse; background: var(--fp-surface); font-size: 13px; }
+.annulmentReconciliationTable th, .annulmentReconciliationTable td { padding: 12px 16px; text-align: left; }
+.annulmentReconciliationTable th { background: var(--fp-bg); color: var(--fp-muted); }
+.annulmentReconciliationTable td { border-top: 1px solid var(--fp-border); }
+.annulmentReconciliationTable small { display: block; margin-top: 4px; color: var(--fp-muted); }
+.annulmentReconciliationTable .dateCell { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .centralAdjustments { min-width: 0; overflow: hidden; margin-top: 15px; border: 1px solid var(--fp-border); border-radius: var(--fp-radius-md); background: var(--fp-surface); }
 .centralAdjustmentHeading { display: flex; align-items: center; gap: 14px; padding: 14px 18px; background: var(--fp-lime-soft); border-bottom: 1px solid var(--fp-border); }
 .centralAdjustmentHeading > div { display: flex; align-items: center; gap: 12px; min-width: 0; }

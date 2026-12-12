@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { PGlite } from "@electric-sql/pglite";
 import ts from "typescript";
+import * as paymentCore from "../lib/ally-payments-core.ts";
 
 function loadService() {
   const source = readFileSync(
@@ -26,6 +28,8 @@ function loadService() {
       String,
       Error,
       require(name) {
+        if (name === "@/lib/aliados") return { ALIADO_FINSER_PAY: { codigo: "FINSERPAY" } };
+        if (name === "@/lib/ally-payments-core") return paymentCore;
         assert.equal(name, "server-only");
         return {};
       },
@@ -36,6 +40,68 @@ function loadService() {
 }
 
 const service = loadService();
+
+test("la cola de conciliación muestra solo anulaciones históricas auditadas sin liquidación", async (t) => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(`
+    CREATE FUNCTION public."try_parse_ally_payment_annulment_timestamp"(candidate TEXT)
+      RETURNS TIMESTAMPTZ LANGUAGE plpgsql STABLE AS $$
+      BEGIN
+        RETURN candidate::timestamptz;
+      EXCEPTION WHEN OTHERS THEN
+        RETURN NULL;
+      END;
+      $$;
+    CREATE TABLE "Aliado" ("id" int PRIMARY KEY, "nombre" text, "codigo" text);
+    CREATE TABLE "Sede" ("id" int PRIMARY KEY, "nombre" text, "aliadoId" int);
+    CREATE TABLE "Credito" (
+      "id" int PRIMARY KEY, "folio" text, "sedeId" int,
+      "contratoSnapshot" jsonb, "equipoMarca" text, "estado" text,
+      "fechaCredito" timestamp, "observacionAdmin" text
+    );
+    CREATE TABLE "LiquidacionAliadoCredito" ("creditoId" int PRIMARY KEY);
+    INSERT INTO "Aliado" VALUES (1, 'Aliado A', 'A'), (2, 'Aliado B', 'B'), (3, 'FINSER', 'FINSERPAY');
+    INSERT INTO "Sede" VALUES (11, 'Sede A', 1), (12, 'Sede B', 2), (13, 'Sede central', 3);
+    INSERT INTO "Credito"
+      SELECT id, 'F-' || id, "sedeId", NULL::jsonb, 'Apple', estado, apertura::timestamp, nota
+      FROM (VALUES
+        (1, 11, 'ANULADO', '2026-09-01 04:59:59', '[2026-11-18T04:15:00.000Z] ANULACION: Reserva anterior
+[2026-12-12T03:15:00.000Z] ANULACION: Motivo interno'),
+        (2, 11, 'ANULADO', '2026-09-01 05:00:00', '[2026-12-12T03:15:00.000Z] ANULACION: Solicitud'),
+        (3, 11, 'ANULADO', '2026-08-21 10:00:00', '[2026-12-12T03:15:00.000Z] ANULACION: Solicitud'),
+        (4, 12, 'ANULADO', '2026-08-21 10:00:00', '[2026-12-12T03:14:00.000Z] ANULACION: Solicitud'),
+        (5, 11, 'ANULADO', '2026-08-21 10:00:00', 'Anulación sin fecha de auditoría'),
+        (6, 13, 'ANULADO', '2026-08-21 10:00:00', '[2026-12-12T03:15:00.000Z] ANULACION: Solicitud'),
+        (7, 11, 'ACTIVO', '2026-08-21 10:00:00', '[2026-12-12T03:15:00.000Z] ANULACION: Solicitud'),
+        (8, 11, 'ANULADO', '2026-08-21 10:00:00', '[2026-91-12T03:15:00.000Z] ANULACION: Fecha inválida')
+      ) AS datos(id, "sedeId", estado, apertura, nota);
+    INSERT INTO "LiquidacionAliadoCredito" VALUES (3);
+  `);
+  const database = {
+    async $queryRawUnsafe(query, ...parameters) {
+      assert.match(query, /^\s*SELECT\b/);
+      return (await db.query(query, parameters)).rows;
+    },
+  };
+
+  const actual = await service.loadLegacyAllyPaymentAnnulmentsToReconcile(
+    database,
+    { allyId: 1 }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), [{
+    creditoId: 1,
+    folio: "F-1",
+    fechaAnulacion: "2026-12-12T03:15:00.000Z",
+    aliadoId: 1,
+    aliadoNombre: "Aliado A",
+    sedeId: 11,
+    sedeNombre: "Sede A",
+    plataforma: "IPHONE",
+  }]);
+  const all = await service.loadLegacyAllyPaymentAnnulmentsToReconcile(database, { allyId: null });
+  assert.equal(all.map(item => item.creditoId).join(","), "1,4");
+});
 
 test("los ajustes pendientes se arrastran sin limite inferior y se bloquean al confirmar", async () => {
   const calls = [];
