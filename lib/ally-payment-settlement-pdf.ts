@@ -489,7 +489,7 @@ function annulmentValues(item: AllyPaymentSettlementPdfAnnulmentAdjustment) {
     equipment: `${platform} · ${safeText(item.equipment, "Equipo", 58)}\nIMEI ${safeText(item.imei, "-", 30)}`,
     site: safeText(item.siteName, "Sede", 50),
     source: item.sourceIsExternal ? "Pago externo" : item.sourceSettlementId == null ? "-" : `LA-${item.sourceSettlementId}`,
-    reason: safeText(item.reason, "Anulación aprobada", 80),
+    reason: item.sourceIsExternal ? "" : safeText(item.reason, "Anulación aprobada", 80),
     value: `- ${money(item.discountValue)}`,
     status: safeText(item.status, "DESCONTADO", 24).replaceAll("_", " ").toUpperCase(),
   };

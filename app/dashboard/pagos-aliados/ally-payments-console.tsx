@@ -682,7 +682,7 @@ function AnnulmentAdjustmentItems({
                 <td className={styles.originSettlement}>
                   {item.origenExterno ? "Pago externo" : item.liquidacionOrigenId == null ? "—" : `LA-${item.liquidacionOrigenId}`}
                 </td>
-                <td className={styles.annulmentReason}>{item.motivo || "Anulación aprobada"}</td>
+                <td className={styles.annulmentReason}>{item.origenExterno ? null : item.motivo || "Anulación aprobada"}</td>
                 <td className={`${styles.moneyColumn} ${styles.annulmentAmount}`}>− {formatMoney(item.valorDescuento)}</td>
                 <td className={styles.statusCell}><StatusPill tone="danger">{statusLabel(item.estado)}</StatusPill></td>
               </tr>
