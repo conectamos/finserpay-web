@@ -7,6 +7,7 @@ import { normalizeWhatsAppRecipient } from "@/lib/whatsapp";
 import { isMetaAutomationConfigured, sendMetaAutomation, type MetaAutomationSender } from "@/lib/whatsapp-automation-provider";
 import { isCollectionContactRestricted } from "@/lib/collection-contact-restriction";
 import { isCollectionMessagePausedForCredit } from "@/lib/collection-message-pause-eligibility";
+import { isMoraComplianceWhatsAppWindow, nextMoraComplianceWhatsAppAttempt } from "./mora-extension-compliance-policy";
 
 type Notification = {
   status: "PENDING" | "SENT" | "FAILED" | "CANCELLED";
@@ -85,6 +86,14 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
             AND (notification->>'leaseUntil' IS NULL OR (notification->>'leaseUntil')::timestamptz<=$2::timestamptz)
           FOR UPDATE SKIP LOCKED`, candidate.requestId, at);
         if (!current) return null;
+        // Legacy pending rows may already be overdue when sending is enabled at
+        // night. Defer them without acquiring a provider key or consuming an attempt.
+        if (!current.notification!.operationKey && !isMoraComplianceWhatsAppWindow(now())) {
+          await db.$queryRawUnsafe(`UPDATE "CreditMoraExtensionCompliance" SET notification=notification||
+            jsonb_build_object('nextAttemptAt',$2::text,'leaseToken',NULL,'leaseUntil',NULL)
+            WHERE "requestId"=$1::uuid RETURNING "requestId"`, current.requestId, nextMoraComplianceWhatsAppAttempt(now()));
+          return null;
+        }
         // Preserve an existing attempt for receipt reconciliation. A fresh intent
         // for an excluded customer never reaches the provider or acquires a send key.
         if (!current.notification!.operationKey && await contactRestricted(db, current.creditoId)) {
@@ -141,6 +150,13 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
         if (invalid === "COMPLIANCE_RESTRICTION_INACTIVE") report.cancelled++; else report.failed++;
         continue;
       }
+      if (!isMoraComplianceWhatsAppWindow(now())) {
+        // Existing uncertain attempts can still reconcile their persisted receipt
+        // outside the window. Never invoke the provider to send or recover a POST.
+        await save(row, { nextAttemptAt: prior && ambiguous.has(prior.status)
+          ? new Date(now().getTime() + 60_000).toISOString() : nextMoraComplianceWhatsAppAttempt(now()) });
+        report.pending++; continue;
+      }
       let guardCode: string | null = null;
       try {
         const result = await sendMeta({ operationKey: notification.operationKey!, template: "prorroga_incumplida", phone,
@@ -163,6 +179,7 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
           } else if (normalizeWhatsAppRecipient(credit.clienteTelefono) !== phone || cleanName(credit.clienteNombre) !== name) {
             guardCode = "EXTENSION_CONTACT_CHANGED";
           }
+          if (!guardCode && !isMoraComplianceWhatsAppWindow(now())) guardCode = "COMPLIANCE_NOTICE_OUTSIDE_WINDOW";
           if (guardCode) throw new CreditApprovalError(guardCode, "La notificación de incumplimiento cambió antes del envío.", 409);
           return send();
         }) });
@@ -173,12 +190,16 @@ export function createMoraExtensionComplianceWhatsAppService(options: Options) {
         } else if (result.status === "unknown" || (outbox && ambiguous.has(outbox.status))) {
           await save(row, { status: "PENDING", error: "META_CONFIRMATION_PENDING", nextAttemptAt: new Date(now().getTime() + 60_000).toISOString() });
           report.pending++;
+        } else if (guardCode === "COMPLIANCE_NOTICE_OUTSIDE_WINDOW") {
+          // The final guard did not call send(): this attempt is known unsent.
+          await save(row, { status: "PENDING", error: null, operationKey: null, nextAttemptAt: nextMoraComplianceWhatsAppAttempt(now()) });
+          report.pending++;
         } else {
           const inactive = guardCode === "COMPLIANCE_RESTRICTION_INACTIVE" || guardCode === "COLLECTION_CONTACT_RESTRICTED";
           const delay = Math.min(3600, 60 * 2 ** Math.min(notification.attempts, 6));
           await save(row, { status: inactive ? "CANCELLED" : "FAILED", error: guardCode || result.code,
             operationKey: outbox?.wamid ? notification.operationKey : null,
-            nextAttemptAt: outbox?.wamid || guardCode ? null : new Date(now().getTime() + delay * 1000).toISOString() });
+            nextAttemptAt: outbox?.wamid || guardCode ? null : nextMoraComplianceWhatsAppAttempt(new Date(now().getTime() + delay * 1000)) });
           if (inactive) report.cancelled++; else report.failed++;
         }
       } catch {

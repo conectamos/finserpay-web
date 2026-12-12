@@ -65,7 +65,8 @@ export function createPaymentAppliedReceiptProvider(options: {
       if (!response.ok) {
         const error = dict(parsed.error);
         const rejected = response.status >= 400 && response.status < 500 && Number.isSafeInteger(error.code) && Number(error.code) > 0;
-        fail(rejected ? "META_REJECTED" : "META_HTTP_ERROR", sending && !rejected);
+        const code = rejected ? Number(error.code) === 133010 ? "META_PHONE_NOT_REGISTERED" : "META_REJECTED" : "META_HTTP_ERROR";
+        fail(code, sending && !rejected);
       }
       if (parsed.error || parsed.ok === false || parsed.success === false) fail("META_INVALID_RESPONSE", sending);
       unchanged(cfg); return parsed;
@@ -73,7 +74,7 @@ export function createPaymentAppliedReceiptProvider(options: {
     try { return await Promise.race([work, deadline]); }
     catch (error) {
       if (error instanceof PaymentAppliedReceiptProviderError) {
-        if (sending && !error.uncertain && error.code !== "META_REJECTED") return fail(error.code, true);
+        if (sending && !error.uncertain && error.code !== "META_REJECTED" && error.code !== "META_PHONE_NOT_REGISTERED") return fail(error.code, true);
         throw error;
       }
       return fail("META_UNAVAILABLE", sending);

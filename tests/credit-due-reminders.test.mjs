@@ -2,6 +2,113 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { reminderFixture, sampleCredit } from "./credit-due-reminders-fixture.mjs";
 
+test("December 17 cut never reserves or sends at any of its three reminder dates, including restart and preview", async t => {
+  const f = await reminderFixture(t, { credits: [sampleCredit(1, { fechaPrimerPago: "2026-12-17", fechaProximoPago: "2026-12-17" })] });
+  for (const [campaign, clock] of [["two_days_before_due", "2026-12-15T18:00:00Z"], ["before_due", "2026-12-16T15:00:00Z"], ["due_today", "2026-12-17T15:00:00Z"]]) {
+    f.setClock(clock);
+    const preview = await f.run({ campaign }); assert.equal(preview.summary.eligible, 0);
+    const report = await f.run({ campaign, dryRun: false });
+    assert.equal(report.summary.claimed, 0); assert.equal(report.summary.accepted, 0); assert.equal(report.summary.excluded, 1);
+    await f.restart()({ campaign, dryRun: false });
+  }
+  assert.equal(f.counts.sends, 0); assert.equal((await f.rows()).length, 0);
+});
+
+test("the excluded cut does not suppress another installment on the same phone and does not enable the disabled one-day campaign", async t => {
+  const f = await reminderFixture(t, { now: "2026-12-16T18:00:00Z", enabledByCampaign: { before_due: false }, credits: [
+    sampleCredit(1, { fechaPrimerPago: "2026-12-17", fechaProximoPago: "2026-12-17" }),
+    sampleCredit(2, { fechaPrimerPago: "2026-12-18", fechaProximoPago: "2026-12-18" }),
+  ] });
+  assert.equal((await f.run({ campaign: "two_days_before_due", dryRun: false })).summary.accepted, 1);
+  assert.equal(f.payloads[0].credito_id, "2");
+  f.setClock("2026-12-17T15:00:00Z");
+  const disabled = await f.run({ campaign: "before_due", dryRun: false });
+  assert.equal(disabled.enabled, false); assert.equal(disabled.summary.claimed, 0); assert.equal(f.counts.sends, 1);
+  f.setClock("2026-12-18T15:00:00Z");
+  assert.equal((await f.run({ campaign: "due_today", dryRun: false })).summary.accepted, 1);
+  assert.equal(f.counts.sends, 2); assert.ok((await f.rows()).every(row => row.creditoId === 2));
+});
+
+test("prepared December 17 reminders are rejected by both transports and the direct Dapta helper before any callback or HTTP", async t => {
+  const f = await reminderFixture(t), reminder = { creditId: 1, installmentNumber: 1, dueDate: "2026-12-17", phone: "573000000001", name: "Cliente sintético" };
+  let callbacks = 0, requests = 0;
+  for (const provider of ["dapta", "meta"]) {
+    const result = await f.core.sendConfiguredCreditDueReminderOnce({ provider, webhook: new URL("https://api.dapta.ai/api/synthetic"),
+      template: "hoyvence", templateKey: f.core.CREDIT_DUE_TODAY_REMINDER_TEMPLATE_KEY, env: {} }, reminder, "00000000-0000-4000-8000-000000000001", {
+      beforeSend: async () => { callbacks++; }, withSendGuard: async send => { callbacks++; return send(); },
+      fetcher: async () => { requests++; throw new Error("Unexpected HTTP"); },
+      sendMeta: async () => { requests++; throw new Error("Unexpected Meta invocation"); },
+    });
+    assert.equal(result.status, "FAILED"); assert.equal(result.code, "DUE_DATE_EXCLUDED");
+  }
+  const result = await f.core.sendCreditDueReminderOnce(new URL("https://api.dapta.ai/api/synthetic"), reminder,
+    async () => { requests++; throw new Error("Unexpected HTTP"); });
+  assert.equal(result.code, "DUE_DATE_EXCLUDED"); assert.equal(requests, 0); assert.equal(callbacks, 0);
+});
+
+test("the transport checks the excluded cut again after asynchronous send preparation", async t => {
+  const f = await reminderFixture(t); let requests = 0;
+  for (const provider of ["dapta", "meta"]) {
+    const reminder = { creditId: 1, installmentNumber: 1, dueDate: "2026-12-16", phone: "573000000001", name: "Cliente sintético" };
+    const result = await f.core.sendConfiguredCreditDueReminderOnce({ provider, webhook: new URL("https://api.dapta.ai/api/synthetic"),
+      template: "hoyvence", templateKey: f.core.CREDIT_DUE_TODAY_REMINDER_TEMPLATE_KEY, env: {} }, reminder, "00000000-0000-4000-8000-000000000001", {
+      withSendGuard: async send => { reminder.dueDate = "2026-12-17"; return send(); },
+      fetcher: async () => { requests++; throw new Error("Unexpected HTTP"); },
+      sendMeta: async (_input, options) => options.withSendGuard(async () => { requests++; return { status: "accepted", code: "SIMULATED" }; }),
+    });
+    assert.equal(result.status, "FAILED"); assert.equal(result.code, "DUE_DATE_EXCLUDED");
+  }
+  assert.equal(requests, 0);
+});
+
+for (const provider of ["dapta", "meta"]) test(`${provider} final transaction suppresses a claimed reminder rescheduled to the excluded cut`, async t => {
+  let nativeRequests = 0;
+  const env = provider === "meta" ? { WHATSAPP_AUTOMATIONS_PROVIDER: "meta", WHATSAPP_ATTENTION_SEND_ENABLED: "true",
+    WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true", WHATSAPP_GRAPH_API_VERSION: "v25.0",
+    WHATSAPP_ATTENTION_PHONE_NUMBER_ID: "1162059967000416", WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: "2148284059050848",
+    WHATSAPP_ATTENTION_ACCESS_TOKEN: "synthetic-private-token", WHATSAPP_AUTOMATIONS_2DIAS_HEADER_IMAGE_URL: "https://finserpay.com/whatsapp/templates/2dias.png" } : {};
+  const f = await reminderFixture(t, { now: "2026-12-14T18:00:00Z", env,
+    credits: [sampleCredit(1, { fechaPrimerPago: "2026-12-16", fechaProximoPago: "2026-12-16" })],
+    beforeCreditRead: async ({ reads, inTransaction, connection }) => {
+      if (reads === 3 && inTransaction) await connection.query(`UPDATE "Credito" SET data=data||'{"fechaPrimerPago":"2026-12-17","fechaProximoPago":"2026-12-17"}'::jsonb WHERE id=1`);
+    },
+    sendMeta: async (_input, options) => options.withSendGuard(async () => { nativeRequests++; return { status: "accepted", code: "SIMULATED" }; }),
+  });
+  const report = await f.run({ campaign: "two_days_before_due", dryRun: false });
+  assert.equal(report.summary.claimed, 1); assert.equal(report.summary.revalidatedOut, 1);
+  assert.equal(nativeRequests, 0); assert.equal(f.counts.sends, 0); assert.equal((await f.rows()).length, 0);
+  await f.updateCredit(1, { fechaPrimerPago: "2026-12-18", fechaProximoPago: "2026-12-18" }); f.setClock("2026-12-16T18:00:00Z");
+  assert.equal((await f.run({ campaign: "two_days_before_due", dryRun: false })).summary.accepted, 1);
+});
+
+test("a known excluded cut preserves existing accepted, failed, uncertain and active claimed ledger rows", async t => {
+  const statuses = ["ACCEPTED", "FAILED", "UNKNOWN", "CLAIMED"];
+  const f = await reminderFixture(t, { now: "2026-12-15T18:00:00Z", credits: statuses.map((_status, index) =>
+    sampleCredit(index + 1, { fechaPrimerPago: "2026-12-17", fechaProximoPago: "2026-12-17" })) });
+  for (const [index, status] of statuses.entries()) await f.database.query(`INSERT INTO "CreditDueReminder"
+    (id,"creditoId","numeroCuota","templateKey","fechaVencimiento",status,"claimedAt","claimExpiresAt","resultCode")
+    VALUES($1::uuid,$2,1,$3,'2026-12-17',$4,'2026-12-15T17:59:59Z','2026-12-15T19:00:00Z','PREEXISTING_RESULT')`,
+  [`00000000-0000-4000-8000-00000000000${index + 1}`, index + 1, f.core.CREDIT_DUE_TWO_DAYS_REMINDER_TEMPLATE_KEY, status]);
+  const before = JSON.stringify(await f.rows());
+  await f.run({ campaign: "two_days_before_due", dryRun: false }); await f.restart()({ campaign: "two_days_before_due", dryRun: false });
+  assert.equal(JSON.stringify(await f.rows()), before); assert.equal(f.counts.sends, 0);
+});
+
+test("a claim made uncertain before exclusion is never deleted or revived", async t => {
+  const f = await reminderFixture(t, { now: "2026-12-14T18:00:00Z",
+    credits: [sampleCredit(1, { fechaPrimerPago: "2026-12-16", fechaProximoPago: "2026-12-16" })],
+    afterClaim: async ({ database }) => {
+      await database.query(`UPDATE "CreditDueReminder" SET status='UNKNOWN',"resultCode"='PREEXISTING_UNCERTAIN'`);
+      await database.query(`UPDATE "Credito" SET data=data||'{"fechaPrimerPago":"2026-12-17","fechaProximoPago":"2026-12-17"}'::jsonb WHERE id=1`);
+    },
+  });
+  const report = await f.run({ campaign: "two_days_before_due", dryRun: false });
+  assert.equal(report.summary.unknown, 1); assert.equal(f.counts.sends, 0);
+  const [row] = await f.rows(); assert.equal(row.status, "UNKNOWN"); assert.equal(row.resultCode, "PREEXISTING_UNCERTAIN");
+  f.setClock("2026-12-15T18:00:00Z"); await f.restart()({ campaign: "two_days_before_due", dryRun: false });
+  assert.equal((await f.rows())[0].status, "UNKNOWN"); assert.equal(f.counts.sends, 0);
+});
+
 // PGlite serializes transactions. The overlap tests execute the production
 // PostgreSQL claim/unique constraint protocol, not independent server connections.
 test("preview scans every page, aggregates exclusions, and performs no writes or sends", async t => {

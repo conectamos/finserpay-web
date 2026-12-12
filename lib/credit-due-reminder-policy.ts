@@ -30,6 +30,11 @@ export type CreditDueReminder = {
 
 export type CreditDueReminderCampaign = "before_due" | "due_today" | "two_days_before_due";
 
+/** One explicitly excluded installment cut; other months and years keep their policy. */
+export function isCreditDueReminderDateExcluded(dueDate: string): boolean {
+  return dueDate === "2026-12-17";
+}
+
 const reminderHourFormatter = new Intl.DateTimeFormat("en-US", {
   timeZone: COLOMBIA_TIME_ZONE,
   hour: "2-digit",
@@ -90,6 +95,7 @@ export function getCreditDueReminder(
     const next = plan.nextInstallment;
     if (plan.estadoPago === "PAGADO" || !(plan.saldoPendiente > 0) || !(plan.pendingCount > 0) ||
         !next || !(next.saldoPendiente > 0)) return null;
+    if (isCreditDueReminderDateExcluded(next.fechaVencimiento)) return null;
     const daysPastDue = resolveCarteraDaysPastDue(plan, today);
     if (campaign === "due_today") {
       if (daysPastDue !== 0 || next.fechaVencimiento !== colombiaDateKey(today)) return null;

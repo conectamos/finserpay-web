@@ -35,6 +35,14 @@ predeploy, después del esquema de Atención. No crea intenciones para abonos
 existentes. El worker consulta intenciones durables cada cinco segundos;
 renderizar el PDF o subirlo a Meta no acredita el envío.
 
+Si Meta devuelve `133010` al cargar o enviar, se conserva el diagnóstico
+`META_PHONE_NOT_REGISTERED`, sin incluir mensajes privados del proveedor.
+La línea debe registrarse nuevamente en Cloud API con su verificación legítima;
+una plantilla `APPROVED` y un número visible en la cuenta no acreditan ese
+registro. No se cambia el PIN ni se intenta registrar automáticamente.
+Los recibos aún no enviados conservan su cola para revalidarse tras la
+reconexión; los aceptados o inciertos no se vuelven a enviar.
+
 Los estados son PENDING, PREPARING, SENDING, UNKNOWN, ACCEPTED, SENT, DELIVERED,
 READ, FAILED y BLOCKED. Una plantilla todavía pendiente se vuelve a comprobar
 sin enviar. Tras cruzar el límite de POST, un resultado incierto se conserva

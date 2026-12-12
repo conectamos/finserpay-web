@@ -8,6 +8,7 @@ import { isCollectionMessagePaused } from "@/lib/collection-message-pause-eligib
 import { isMetaAutomationConfigured, sendMetaAutomation, whatsAppAutomationProvider, type MetaAutomationSender, type MetaAutomationTemplate } from "@/lib/whatsapp-automation-provider";
 import {
   getCreditDueReminder,
+  isCreditDueReminderDateExcluded,
   isCreditDueReminderWindow,
   type CreditDueReminderCampaign,
 } from "@/lib/credit-due-reminder-policy";
@@ -95,6 +96,8 @@ type DispatchResult = {
   code: string;
   httpStatus: number | null;
 };
+const EXCLUDED_DUE_DATE_CODE = "DUE_DATE_EXCLUDED";
+const excludedDueDateResult = (): DispatchResult => ({ status: "FAILED", code: EXCLUDED_DUE_DATE_CODE, httpStatus: null });
 
 function configuredWebhook(value: string | undefined) {
   try {
@@ -128,12 +131,24 @@ export async function sendConfiguredCreditDueReminderOnce(
   options: { fetcher?: typeof fetch; sendMeta?: MetaAutomationSender; beforeSend?: () => Promise<void>;
     withSendGuard?: <T>(send: () => Promise<T>) => Promise<T>; deadlineAt?: number } = {},
 ): Promise<DispatchResult> {
+  if (isCreditDueReminderDateExcluded(reminder.dueDate)) return excludedDueDateResult();
+  // Recheck even a previously prepared reminder after transport preflight.
+  const withDateGuard = <T>(send: () => Promise<T>): Promise<T> => {
+    const guarded = async () => {
+      if (isCreditDueReminderDateExcluded(reminder.dueDate)) throw new Error(EXCLUDED_DUE_DATE_CODE);
+      return send();
+    };
+    return options.withSendGuard ? options.withSendGuard(guarded) : guarded();
+  };
   if (config.provider === "dapta") {
     await options.beforeSend?.();
     const send = () => sendCreditDueReminderOnce(config.webhook!, reminder, options.fetcher ?? fetch);
     try {
-      return options.withSendGuard ? await options.withSendGuard(send) : await send();
+      return await withDateGuard(send);
     } catch (error) {
+      if (error instanceof Error && error.message === EXCLUDED_DUE_DATE_CODE) return excludedDueDateResult();
+      if (error instanceof Error && error.message === "REMINDER_CHANGED_BEFORE_SEND")
+        return { status: "FAILED", code: "REMINDER_CHANGED_BEFORE_SEND", httpStatus: null };
       if (error instanceof Error && error.message === COLLECTION_CONTACT_RESTRICTION_REASON)
         return { status: "FAILED", code: "COLLECTION_CONTACT_RESTRICTED", httpStatus: null };
       throw error;
@@ -144,10 +159,11 @@ export async function sendConfiguredCreditDueReminderOnce(
       operationKey: `reminder:${claimId}`, template: config.template, phone: reminder.phone,
       body: config.template === "2dias" ? [reminder.name] : [reminder.name, "FINSER PAY"],
     }, { env: config.env, fetcher: options.fetcher, beforeSend: options.beforeSend,
-      withSendGuard: options.withSendGuard, deadlineAt: options.deadlineAt });
+      withSendGuard: withDateGuard, deadlineAt: options.deadlineAt });
     return { status: result.status === "accepted" ? "ACCEPTED" : result.status === "failed" ? "FAILED" : "UNKNOWN",
       code: result.code, httpStatus: result.httpStatus ?? null };
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === EXCLUDED_DUE_DATE_CODE) return excludedDueDateResult();
     return { status: "UNKNOWN", code: "META_OUTCOME_UNKNOWN", httpStatus: null };
   }
 }
@@ -167,6 +183,7 @@ export async function sendCreditDueReminderOnce(
   reminder: NonNullable<ReturnType<typeof getCreditDueReminder>>,
   fetcher: typeof fetch,
 ): Promise<DispatchResult> {
+  if (isCreditDueReminderDateExcluded(reminder.dueDate)) return excludedDueDateResult();
   try {
     const response = await fetcher(webhook, {
       method: "POST",
@@ -317,7 +334,7 @@ export function createCreditDueReminderRunner(deps: {
             if (!released) report.summary.unknown += 1;
             continue;
           }
-          let restrictedBeforeSend = false;
+          let blockedBeforeSend = false;
           result = await sendConfiguredCreditDueReminderOnce(transport!, reminder, claimId, {
             fetcher: deps.fetcher, sendMeta: deps.sendMeta,
             ...(provider === "meta" ? { withSendGuard: async <T>(send: () => Promise<T>): Promise<T> => database.$transaction(async tx => {
@@ -329,28 +346,36 @@ export function createCreditDueReminderRunner(deps: {
               const latest = await tx.credito.findUnique({ where: { id: credit.id }, select: creditSelect });
               if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)
                 || await isCollectionMessagePaused(latest, now(), { database: tx })) {
-                restrictedBeforeSend = true;
+                blockedBeforeSend = true;
                 throw new Error(COLLECTION_CONTACT_RESTRICTION_REASON);
               }
               const protectedCredit = latest && await hasActiveMoraMessageProtection(credit.id, latest.clienteDocumento, tx);
               const at = now(); const current = latest && getCreditDueReminder(latest, at, campaign);
               if (!owned || protectedCredit || new Date(owned.claimExpiresAt).getTime() <= at.getTime() || !isCreditDueReminderWindow(at, campaign)
                 || !current || current.phone !== reminder.phone || current.name !== reminder.name
-                || current.installmentNumber !== reminder.installmentNumber || current.dueDate !== reminder.dueDate)
+                || current.installmentNumber !== reminder.installmentNumber || current.dueDate !== reminder.dueDate) {
+                blockedBeforeSend = true;
                 throw new Error("REMINDER_CHANGED_BEFORE_SEND");
+              }
               return send();
             }, { timeout: 15_000 }) } : { withSendGuard: async <T>(send: () => Promise<T>): Promise<T> => database.$transaction(async tx => {
               await tx.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`, credit.id);
               const latest = await tx.credito.findUnique({ where: { id: credit.id }, select: creditSelect });
               if (isCollectionContactRestricted(latest?.clienteDocumento, deps.env ?? process.env)
                 || await isCollectionMessagePaused(latest, now(), { database: tx })) {
-                restrictedBeforeSend = true;
+                blockedBeforeSend = true;
                 throw new Error(COLLECTION_CONTACT_RESTRICTION_REASON);
+              }
+              const current = latest && getCreditDueReminder(latest, now(), campaign);
+              if (!current || current.installmentNumber !== reminder.installmentNumber || current.dueDate !== reminder.dueDate
+                || current.phone !== reminder.phone || current.name !== reminder.name) {
+                blockedBeforeSend = true;
+                throw new Error("REMINDER_CHANGED_BEFORE_SEND");
               }
               return send();
             }, { timeout: 15_000 }) }),
           });
-          if (restrictedBeforeSend) {
+          if (blockedBeforeSend) {
             report.summary.revalidatedOut += 1;
             if (!await database.$executeRawUnsafe(`DELETE FROM "CreditDueReminder" WHERE "id"=$1::uuid AND "status"='CLAIMED'`, claimId)) report.summary.unknown += 1;
             continue;

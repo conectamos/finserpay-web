@@ -69,6 +69,22 @@ test("every channel and feature gate fails closed without network and never borr
   }
 });
 
+test("Meta 133010 identifies an unregistered sender without exposing diagnostics or treating a rejection as uncertain", async () => {
+  const rejection = () => Response.json({ error: { code: 133010, message: "private upstream diagnostic" } }, { status: 400 });
+  const upload = fixture({ uploadResponse: rejection() });
+  await assert.rejects(upload.prepare(), errorIs("META_PHONE_NOT_REGISTERED"));
+  assert.equal(upload.sends.length, 0);
+  const message = fixture({ sendResponse: rejection() });
+  await message.prepare();
+  let guarded = 0;
+  await assert.rejects(message.send(async () => { guarded++; }), error => {
+    assert.equal(error.message, "META_PHONE_NOT_REGISTERED");
+    return errorIs("META_PHONE_NOT_REGISTERED")(error);
+  });
+  assert.equal(guarded, 1);
+  assert.equal(message.sends.length, 1);
+});
+
 test("unapproved, missing or changed template bodies, categories, parameters and document headers prevent uploads and sends", async () => {
   for (const mutate of [t => ({ ...t, status: "PENDING" }), t => ({ ...t, status: "REJECTED" }), t => ({ ...t, category: "UTILITY" }),
     t => ({ ...t, parameter_format: "NAMED" }), t => ({ ...t, components: [{ type: "HEADER", format: "IMAGE" }, t.components[1]] }),

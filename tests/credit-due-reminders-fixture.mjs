@@ -59,7 +59,7 @@ export async function reminderFixture(t, options = {}) {
         },
         findUnique: async (input) => {
           counts.reads += 1;
-          await options.beforeCreditRead?.({ reads: counts.reads, inTransaction });
+          await options.beforeCreditRead?.({ reads: counts.reads, inTransaction, connection });
           if (!inTransaction && afterClaimRead) {
             afterClaimRead = false;
             await options.afterClaim?.({ database, setClock: value => { clock = new Date(value); } });
