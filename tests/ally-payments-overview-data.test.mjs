@@ -23,11 +23,11 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const core = load("lib/ally-payments-core.ts");
 const dates = load("lib/colombia-date.ts");
 const allies = load("lib/aliados.ts");
+const creditDisplayNumber = load("lib/credit-display-number.ts");
 const importFlags = load("lib/credit-import-flags.ts");
 const approval = load("lib/credit-approval-policy.ts", { "./credit-import-flags": importFlags });
 const eligibility = load("lib/ally-payment-eligibility.ts", { "./ally-payments-core": core, "./credit-approval-policy": approval });
 const annulments = {
-  loadPendingAllyPaymentAnnulmentAdjustments: async () => [],
   lockAllyPaymentAlly: async () => {},
   serializeStoredAllyPaymentAnnulmentAdjustment: item => item,
   totalAllyPaymentAnnulmentAdjustments: items => items.reduce(
@@ -85,7 +85,9 @@ const collectionRow = {
   equipoMarca: "Apple", aliadoId: 7, aliadoNombre: "Aliado QA", sedeNombre: "Sede QA", metodoPago: "BRE-B", valor: "123.45",
 };
 
-function harness({ history = [], credits = [], collections = [] } = {}) {
+function harness({
+  history = [], credits = [], collections = [], verifiedAnnulments = [], legacyAnnulments = [], sadminRegistrations = [],
+} = {}) {
   const calls = [];
   const deliveryCalls = [];
   const rejectDelivery = action => {
@@ -94,8 +96,17 @@ function harness({ history = [], credits = [], collections = [] } = {}) {
   };
   const database = {
     async $queryRawUnsafe(sql, ...values) {
+      assert.match(sql, /^\s*SELECT\b/i, "Consultar pendientes solo debe leer datos.");
       calls.push(["sql", sql, plain(values)]);
       return sql.includes('FROM public."CreditoAbono"') ? collections : credits;
+    },
+    aliado: { findMany: async () => [{ id: 7, nombre: "Aliado QA", codigo: "QA", activo: true }] },
+    creditSadminRegistration: {
+      async findMany({ where }) {
+        return sadminRegistrations.filter(registration =>
+          where.creditoId.in.includes(registration.creditoId) && registration.numeroCreditoConfirmado
+        );
+      },
     },
     liquidacionAliado: {
       async findMany(query) {
@@ -108,7 +119,14 @@ function harness({ history = [], credits = [], collections = [] } = {}) {
   const storage = load("lib/ally-payments.ts", {
     "server-only": {}, "node:crypto": crypto, "@/lib/aliados": allies, "@/lib/ally-payments-core": core,
     "@/lib/colombia-date": dates, "@/lib/ally-payment-eligibility": eligibility,
-    "@/lib/ally-payment-annulments": annulments,
+    "@/lib/ally-payment-annulments": {
+      ...annulments,
+      loadPendingAllyPaymentAnnulmentAdjustments: async () => verifiedAnnulments,
+      async loadLegacyAllyPaymentAnnulmentsToReconcile(_database, { allyId }) {
+        calls.push(["legacy-annulments", allyId]);
+        return legacyAnnulments.filter(line => allyId === null || line.aliadoId === allyId);
+      },
+    },
     "@/lib/ally-payment-central-collection-adjustments": centralCollectionAdjustments,
     "@/lib/credit-ally-payment-exclusion-storage": { ensureCreditAllyPaymentExclusionSchema: async () => {} },
     "@/lib/datacredito/database-errors": { isDataCreditoUniqueViolation: () => false },
@@ -117,7 +135,25 @@ function harness({ history = [], credits = [], collections = [] } = {}) {
       enqueueInitialSettlementDeliveries: () => rejectDelivery("enqueue"),
     },
   });
-  return { storage, calls, deliveryCalls, rejectDelivery };
+  function routeFor(kind, allyId) {
+    const displayNumbers = load("lib/credit-display-number-server.ts", {
+      "server-only": {}, "@/lib/prisma": { default: database }, "@/lib/credit-display-number": creditDisplayNumber,
+    });
+    return load("app/api/pagos-aliados/route.ts", {
+      "node:crypto": crypto,
+      "next/server": { NextResponse: Response, after: () => rejectDelivery("after") },
+      "@/lib/ally-settlement-delivery-service": {
+        runSettlementDeliveryQueue: () => rejectDelivery("dispatch"),
+      },
+      "@/lib/credit-display-number-server": displayNumbers,
+      "@/lib/ally-payment-access": {
+        getAllyPaymentAccess: async () => ({ ok: true, kind, allyId, user: { id: 4, nombre: "Administrador QA" } }),
+        canCreateAllyPayment: access => access.kind === "CENTRAL_ADMIN",
+      },
+      "@/lib/ally-payments": storage,
+    });
+  }
+  return { storage, calls, deliveryCalls, routeFor };
 }
 
 test("el historial completo conserva más de 200 períodos y no aplica un límite silencioso", async () => {
@@ -218,19 +254,7 @@ test("GET entrega todo el historial autorizado y rechaza un aliado fuera de alca
     history: Array.from({ length: 245 }, (_, index) => settled(index + 1)),
     credits: [creditRow], collections: [collectionRow],
   });
-  const route = load("app/api/pagos-aliados/route.ts", {
-    "node:crypto": crypto,
-    "next/server": { NextResponse: Response, after: () => api.rejectDelivery("after") },
-    "@/lib/ally-settlement-delivery-service": {
-      runSettlementDeliveryQueue: () => api.rejectDelivery("dispatch"),
-    },
-    "@/lib/credit-display-number-server": { withSettlementDisplayNumbers: async rows => rows },
-    "@/lib/ally-payment-access": {
-      getAllyPaymentAccess: async () => ({ ok: true, kind: "ALLY_ADMIN", allyId: 7, user: { id: 4, nombre: "Admin aliado QA" } }),
-      canCreateAllyPayment: () => false,
-    },
-    "@/lib/ally-payments": api.storage,
-  });
+  const route = api.routeFor("ALLY_ADMIN", 7);
   const denied = await route.GET(new Request("https://finserpay.test/api/pagos-aliados?aliadoId=8"));
   assert.equal(denied.status, 403);
   assert.equal(api.calls.length, 0);
@@ -246,4 +270,46 @@ test("GET entrega todo el historial autorizado y rechaza un aliado fuera de alca
   assert.equal(api.calls.find(([name]) => name === "history")[1].where.aliadoId, 7);
   assert.deepEqual(api.calls.find(([, sql]) => typeof sql === "string" && sql.includes('FROM public."CreditoAbono"'))[2], ["2026-09-01T05:00:00.000Z", 7]);
   assert.deepEqual(api.deliveryCalls, [], "GET no encola, programa ni despacha liquidaciones.");
+});
+
+test("GET permite al administrador central revisar anulaciones históricas sin descontarlas", async () => {
+  const legacyAnnulment = {
+    creditoId: 1201,
+    folio: "QA-HISTORICO-1201",
+    fechaAnulacion: "2026-12-12T03:00:00.000Z",
+    aliadoId: 7,
+    aliadoNombre: "Aliado QA",
+    sedeId: 4,
+    sedeNombre: "Sede QA",
+    plataforma: "IPHONE",
+  };
+  const verifiedAnnulment = { creditoId: 1203, folio: "QA-LIQUIDADO-1203", valorDescuento: 152.31 };
+  const api = harness({
+    credits: [creditRow],
+    collections: [collectionRow],
+    verifiedAnnulments: [verifiedAnnulment],
+    legacyAnnulments: [legacyAnnulment, { ...legacyAnnulment, creditoId: 1202, aliadoId: 8 }],
+    sadminRegistrations: [{ creditoId: 1201, numeroCredito: "900001201", numeroCreditoConfirmado: true }],
+  });
+  const url = "https://finserpay.test/api/pagos-aliados?aliadoId=7";
+
+  const centralResponse = await api.routeFor("CENTRAL_ADMIN", null).GET(new Request(url));
+  assert.equal(centralResponse.status, 200);
+  const central = await centralResponse.json();
+  assert.deepEqual(central.pending.anulacionesPorConciliar, [{ ...legacyAnnulment, numeroCreditoVisible: "900001201" }]);
+  assert.deepEqual(central.pending.ajustesAnulacion, [{ ...verifiedAnnulment, numeroCreditoVisible: verifiedAnnulment.folio }]);
+  assert.equal(central.pending.numeroAjustesAnulacion, 1);
+  assert.equal(central.pending.totalAjustesAnulacion, 152.31);
+  assert.equal(central.pending.saldoNeto, 404.45);
+  assert.deepEqual(api.calls.filter(([name]) => name === "legacy-annulments"), [["legacy-annulments", 7]]);
+
+  const allyResponse = await api.routeFor("ALLY_ADMIN", 7).GET(new Request(url));
+  assert.equal(allyResponse.status, 200);
+  const ally = await allyResponse.json();
+  assert.deepEqual(ally.pending.anulacionesPorConciliar, []);
+  assert.deepEqual(ally.pending.ajustesAnulacion, central.pending.ajustesAnulacion);
+  assert.equal(ally.pending.saldoNeto, central.pending.saldoNeto);
+  assert.deepEqual(api.calls.filter(([name]) => name === "legacy-annulments"), [["legacy-annulments", 7]],
+    "Consultar como aliado no debe leer casos internos de conciliación.");
+  assert.deepEqual(api.deliveryCalls, []);
 });

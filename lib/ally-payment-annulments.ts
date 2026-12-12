@@ -1,7 +1,13 @@
 import "server-only";
 
 import type { Prisma } from "@/app/generated/prisma/client";
-import type { AllyPaymentPlatform } from "@/lib/ally-payments-core";
+import { ALIADO_FINSER_PAY } from "@/lib/aliados";
+import {
+  ALLY_PAYMENTS_AVAILABLE_FROM,
+  resolveAllyPaymentPlatform,
+  resolveColombiaPaymentPeriod,
+  type AllyPaymentPlatform,
+} from "@/lib/ally-payments-core";
 
 type AnnulmentDbClient = Pick<
   Prisma.TransactionClient,
@@ -357,6 +363,72 @@ export async function loadPendingAllyPaymentAnnulmentAdjustments(
   );
 
   return rows.map(serializePendingRow);
+}
+
+type AnnulmentToReconcileRow = {
+  creditoId: number;
+  folio: string;
+  fechaAnulacion: Date;
+  aliadoId: number;
+  aliadoNombre: string;
+  sedeId: number;
+  sedeNombre: string;
+  plataformaRegistrada: string | null;
+  equipoMarca: string | null;
+};
+
+/** Shows online cancellations of pre-module credits with no recorded settlement. */
+export async function loadLegacyAllyPaymentAnnulmentsToReconcile(
+  database: AnnulmentDbClient,
+  { allyId }: { allyId: number | null }
+) {
+  const { start: cutoff } = resolveColombiaPaymentPeriod(
+    ALLY_PAYMENTS_AVAILABLE_FROM,
+    ALLY_PAYMENTS_AVAILABLE_FROM
+  );
+  const rows = await database.$queryRawUnsafe<AnnulmentToReconcileRow[]>(
+    String.raw`
+      SELECT credit."id" AS "creditoId", credit."folio",
+        cancellation."fechaAnulacion",
+        ally."id" AS "aliadoId", ally."nombre" AS "aliadoNombre",
+        site."id" AS "sedeId", site."nombre" AS "sedeNombre",
+        credit."contratoSnapshot" #>> '{equipo,plataforma}' AS "plataformaRegistrada",
+        credit."equipoMarca"
+      FROM public."Credito" credit
+      JOIN public."Sede" site ON site."id" = credit."sedeId"
+      JOIN public."Aliado" ally ON ally."id" = site."aliadoId"
+      JOIN LATERAL (
+        SELECT public."try_parse_ally_payment_annulment_timestamp"(
+          (entry.matches)[1]
+        ) AS "fechaAnulacion"
+        FROM regexp_matches(
+          credit."observacionAdmin",
+          '\[([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z)\][[:blank:]]+ANULACION:',
+          'g'
+        ) WITH ORDINALITY AS entry(matches, ordinal)
+        ORDER BY entry.ordinal DESC
+        LIMIT 1
+      ) cancellation ON cancellation."fechaAnulacion" IS NOT NULL
+      WHERE UPPER(BTRIM(credit."estado")) IN ('ANULADO', 'ANULADA', 'CANCELADO', 'CANCELADA')
+        AND credit."fechaCredito" < ($1::timestamptz AT TIME ZONE 'UTC')
+        AND UPPER(BTRIM(ally."codigo")) <> $2
+        AND ($3::int IS NULL OR ally."id" = $3)
+        AND NOT EXISTS (
+          SELECT 1 FROM public."LiquidacionAliadoCredito" paid_credit
+          WHERE paid_credit."creditoId" = credit."id"
+        )
+      ORDER BY cancellation."fechaAnulacion" DESC, credit."id" DESC
+    `,
+    cutoff,
+    ALIADO_FINSER_PAY.codigo,
+    allyId
+  );
+
+  return rows.map(({ fechaAnulacion, plataformaRegistrada, equipoMarca, ...row }) => ({
+    ...row,
+    fechaAnulacion: fechaAnulacion.toISOString(),
+    plataforma: resolveAllyPaymentPlatform({ equipo: { plataforma: plataformaRegistrada } }, equipoMarca),
+  }));
 }
 
 export function serializeStoredAllyPaymentAnnulmentAdjustment(

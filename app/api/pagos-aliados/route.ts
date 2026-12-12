@@ -187,7 +187,10 @@ export async function GET(request: Request) {
       access.kind === "CENTRAL_ADMIN"
         ? listAllyPaymentAllies()
         : Promise.resolve([]),
-      listAllyPaymentPending({ allyId: scope.allyId }),
+      listAllyPaymentPending({
+        allyId: scope.allyId,
+        includeLegacyAnnulments: access.kind === "CENTRAL_ADMIN",
+      }),
       listAllyPaymentHistory({ allyId: scope.allyId }),
       period && scope.allyId !== null
         ? getAllyPaymentPreview({
