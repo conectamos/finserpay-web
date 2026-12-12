@@ -98,7 +98,6 @@ const pdf = await buildAllyPaymentSettlementPdf({
     sourceSettlementId: item.liquidacionOrigenId,
     sourceIsExternal: item.origenExterno,
     discountValue: item.valorDescuento,
-    reason: item.motivo,
     status: item.estado,
   })),
   centralCollectionAdjustments: centralCollectionAdjustments.map((item) => ({
@@ -116,7 +115,6 @@ const pdf = await buildAllyPaymentSettlementPdf({
     registeredBy: item.usuarioRecaudoNombre,
     registeredByUsername: item.usuarioRecaudoLogin,
     value: item.valorAjuste,
-    reason: item.motivo,
     status: item.estado,
   })),
 });

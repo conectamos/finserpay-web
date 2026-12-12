@@ -144,13 +144,12 @@
 .annulmentHeading > span { margin-left: auto; }
 .annulmentTotal { color: var(--fp-danger); font-size: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .annulmentTableWrap { overflow-x: auto; border: 0; border-radius: 0; }
-.annulmentTable { width: 100%; min-width: 1510px; border-collapse: collapse; color: var(--fp-graphite); font-size: 13px; }
+.annulmentTable { width: 100%; min-width: 1330px; border-collapse: collapse; color: var(--fp-graphite); font-size: 13px; }
 .annulmentTable th { padding: 12px 14px; text-align: left; background: #fff8f7; color: #6d302b; border-bottom: 1px solid #f3b7b2; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .annulmentTable td { padding: 12px 14px; vertical-align: middle; border-top: 1px solid #f6d7d4; }
 .annulledRow { background: #fffdfc; }
 .annulledRow:hover { background: var(--fp-danger-soft); }
 .annulledCredit, .originSettlement { color: var(--fp-danger); font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.annulmentReason { min-width: 180px; max-width: 300px; color: #69433f; }
 .annulmentAmount { color: var(--fp-danger); font-size: 14px; font-weight: 850; }
 .annulmentEmpty { margin-top: 15px; border-color: #f3b7b2; background: var(--fp-danger-soft); }
 .annulmentReconciliation { display: grid; gap: 12px; min-width: 0; margin-top: 24px; }
@@ -170,7 +169,7 @@
 .centralAdjustmentHeading > span { margin-left: auto; }
 .centralAdjustmentTotal { color: #4f6f0c; font-size: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .centralAdjustmentTableWrap { overflow-x: auto; border: 0; border-radius: 0; }
-.centralAdjustmentTable { width: 100%; min-width: 1510px; border-collapse: collapse; color: var(--fp-graphite); font-size: 13px; }
+.centralAdjustmentTable { width: 100%; min-width: 1300px; border-collapse: collapse; color: var(--fp-graphite); font-size: 13px; }
 .centralAdjustmentTable th { padding: 12px 14px; text-align: left; background: var(--fp-lime-soft); color: var(--fp-graphite); border-bottom: 1px solid var(--fp-border); font-size: 12px; font-weight: 700; white-space: nowrap; }
 .centralAdjustmentTable td { padding: 12px 14px; vertical-align: middle; border-top: 1px solid var(--fp-border); }
 .centralAdjustmentTable tbody tr { background: var(--fp-surface); }
@@ -182,7 +181,6 @@
 .centralAdjustmentActor { min-width: 135px; }
 .centralAdjustmentActor strong, .centralAdjustmentActor small { display: block; }
 .centralAdjustmentActor small { margin-top: 3px; color: var(--fp-muted); font-size: 11px; }
-.centralAdjustmentReason { min-width: 210px; max-width: 320px; color: var(--fp-muted); }
 .centralAdjustmentAmount { color: #4f6f0c; font-size: 14px; font-weight: 850; }
 .registerCard { margin-top: 15px; }
 .registerRow { display: grid; grid-template-columns: minmax(250px,1fr) minmax(260px,.65fr); align-items: end; gap: 18px; }

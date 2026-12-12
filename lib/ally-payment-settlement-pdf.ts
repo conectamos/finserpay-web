@@ -24,7 +24,7 @@ export type AllyPaymentSettlementPdfAnnulmentAdjustment = {
   visibleCreditNumber?: string; clientName: string; clientDocument: string;
   equipment: string; imei: string; platform: "ANDROID" | "IPHONE";
   siteName: string; sourceSettlementId: number | null; sourceIsExternal?: boolean; discountValue: number;
-  reason: string; status: string;
+  status: string;
 };
 
 export type AllyPaymentSettlementPdfCentralCollectionAdjustment = {
@@ -32,7 +32,7 @@ export type AllyPaymentSettlementPdfCentralCollectionAdjustment = {
   folio: string; visibleCreditNumber?: string; clientName: string;
   clientDocument: string; siteName: string; paymentMethod: string;
   sourceSettlementId: number; registeredBy: string; registeredByUsername: string;
-  value: number; reason: string; status: string;
+  value: number; status: string;
 };
 
 export type AllyPaymentSettlementPdfInput = {
@@ -96,27 +96,25 @@ const COLLECTION_COLUMNS = [
 ] as const;
 
 const ANNULMENT_COLUMNS = [
-  { key: "date", label: "Fecha anulación", width: 70, align: "left" },
-  { key: "credit", label: "Crédito", width: 70, align: "left" },
-  { key: "client", label: "Cliente / cédula", width: 120, align: "left" },
-  { key: "equipment", label: "Equipo / plataforma", width: 135, align: "left" },
-  { key: "site", label: "Sede", width: 75, align: "left" },
-  { key: "source", label: "Origen del pago", width: 65, align: "left" },
-  { key: "reason", label: "Motivo", width: 100, align: "left" },
-  { key: "value", label: "Descuento", width: 75, align: "right" },
-  { key: "status", label: "Estado", width: 64, align: "center" },
+  { key: "date", label: "Fecha anulación", width: 80, align: "left" },
+  { key: "credit", label: "Crédito", width: 85, align: "left" },
+  { key: "client", label: "Cliente / cédula", width: 150, align: "left" },
+  { key: "equipment", label: "Equipo / plataforma", width: 150, align: "left" },
+  { key: "site", label: "Sede", width: 85, align: "left" },
+  { key: "source", label: "Origen del pago", width: 70, align: "left" },
+  { key: "value", label: "Descuento", width: 82, align: "right" },
+  { key: "status", label: "Estado", width: 72, align: "center" },
 ] as const;
 
 const CENTRAL_ADJUSTMENT_COLUMNS = [
-  { key: "date", label: "Fecha recaudo / ajuste", width: 72, align: "left" },
-  { key: "credit", label: "Crédito", width: 70, align: "left" },
-  { key: "client", label: "Cliente / cédula", width: 120, align: "left" },
-  { key: "site", label: "Sede / método", width: 92, align: "left" },
-  { key: "actor", label: "Registrado por", width: 95, align: "left" },
-  { key: "source", label: "Liq. original", width: 68, align: "left" },
-  { key: "reason", label: "Motivo", width: 105, align: "left" },
-  { key: "value", label: "Valor a favor", width: 82, align: "right" },
-  { key: "status", label: "Estado", width: 70, align: "center" },
+  { key: "date", label: "Fecha recaudo / ajuste", width: 83, align: "left" },
+  { key: "credit", label: "Crédito", width: 85, align: "left" },
+  { key: "client", label: "Cliente / cédula", width: 144, align: "left" },
+  { key: "site", label: "Sede / método", width: 102, align: "left" },
+  { key: "actor", label: "Registrado por", width: 104, align: "left" },
+  { key: "source", label: "Liq. original", width: 76, align: "left" },
+  { key: "value", label: "Valor a favor", width: 100, align: "right" },
+  { key: "status", label: "Estado", width: 80, align: "center" },
 ] as const;
 
 function toBuffer(doc: PDFKit.PDFDocument) {
@@ -489,7 +487,6 @@ function annulmentValues(item: AllyPaymentSettlementPdfAnnulmentAdjustment) {
     equipment: `${platform} · ${safeText(item.equipment, "Equipo", 58)}\nIMEI ${safeText(item.imei, "-", 30)}`,
     site: safeText(item.siteName, "Sede", 50),
     source: item.sourceIsExternal ? "Pago externo" : item.sourceSettlementId == null ? "-" : `LA-${item.sourceSettlementId}`,
-    reason: item.sourceIsExternal ? "" : safeText(item.reason, "Anulación aprobada", 80),
     value: `- ${money(item.discountValue)}`,
     status: safeText(item.status, "DESCONTADO", 24).replaceAll("_", " ").toUpperCase(),
   };
@@ -568,7 +565,6 @@ function centralAdjustmentValues(
     site: `${safeText(item.siteName, "Sede", 55)}\n${safeText(item.paymentMethod, "-", 28)}`,
     actor: `${safeText(item.registeredBy, "Administrador", 48)}\n${safeText(item.registeredByUsername, "-", 30)}`,
     source: `LA-${item.sourceSettlementId}`,
-    reason: safeText(item.reason, "Corrección de recaudo central", 90),
     value: `+ ${money(item.value)}`,
     status: safeText(item.status, "ACREDITADO", 24).replaceAll("_", " ").toUpperCase(),
   };
