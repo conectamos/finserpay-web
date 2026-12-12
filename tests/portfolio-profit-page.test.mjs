@@ -98,9 +98,12 @@ test("el resumen filtrado conserva montos, conteos y bases de porcentajes",async
   assert.equal(metric.detail,detail);
  }
  assert.equal(findMetric(rendered.summary,"Ganancia estimada").value,money(rendered.captured.total));
- const links=linksIn(rendered.html);
- assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE"));
- assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE&scope=mora"));
+ const downloads=[...rendered.html.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*\bdownload=""[^>]*>/g)]
+  .map(match=>match[1].replaceAll("&amp;","&"));
+ assert.deepEqual(downloads,[
+  "/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE",
+  "/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE&scope=mora",
+ ]);
 });
 test("al normalizar la mora el saldo vuelve a la proyección una sola vez",async()=>{
  const rows=fixtures();rows[2].fechaPrimerPago="2026-10-26";rows[2].fechaProximoPago="2026-10-26";

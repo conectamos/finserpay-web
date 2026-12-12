@@ -28,6 +28,7 @@ const allies = await jiti.import("../lib/aliados.ts");
 const colombiaDates = await jiti.import("../lib/colombia-date.ts");
 const EXTENSION_HEADER = "Prórroga activa";
 const REFERENCE_RATE_HEADERS = ["Interés E.A. de referencia (%)", "Fianza total de referencia (%)", "Seguro por cuota de referencia (%)"];
+const COMMITTED_BALANCE_HEADERS = ["Capital comprometido", "Intereses comprometidos", "Fianza comprometida", "Seguro comprometido"];
 
 function loadRoute(dependencies, routePath = "app/api/dashboard/cartera/export/route.ts", clock = Date) {
   const source = readFileSync(path.join(projectRoot, routePath), "utf8");
@@ -159,7 +160,8 @@ function actualPlanRoute({ credits = [], central = true, now = "2026-11-14T04:30
       // Emulate the actual Prisma payment predicate instead of prefiltering the
       // fixture: an annulment must stop contributing to the real payment plan.
       const condition = query.include.abonos.where.estado;
-      return credits.map(credit => ({ ...credit, abonos: credit.abonos.filter(payment =>
+      return credits.filter(credit => credit.sede.aliadoId == null || query.where.sede == null ||
+        credit.sede.aliadoId === query.where.sede.aliadoId).map(credit => ({ ...credit, abonos: credit.abonos.filter(payment =>
         (condition.not === undefined || payment.estado !== condition.not) &&
         (!condition.notIn || !condition.notIn.includes(payment.estado))) }));
     } } } },
@@ -519,6 +521,87 @@ function numericWorkbookCells(result, rowIndex = 0) {
   return new Map(result.headers.map((heading, index) => [heading, cells[index]]));
 }
 
+test("Excel cartera y Excel mora descargan los componentes comprometidos con filtros y permisos", async () => {
+  const createCredit = (id, aliadoId, plataforma, changes = {}) => weeklyCredit(id, {
+    sede: { nombre: `Sede ${aliadoId}`, aliadoId, aliado: { nombre: `Aliado ${aliadoId}` } },
+    contratoSnapshot: { equipo: { plataforma } },
+    fechaPrimerPago: new Date("2026-11-06T00:00:00Z"),
+    saldoBaseFinanciado: 300.12,
+    valorEquipoTotal: 300.12,
+    valorFianza: 144,
+    valorInteres: 150.12,
+    amortizacion: {
+      calculoVersion: "FRANCES_V1", frecuenciaPago: "SEMANAL", numeroCuotas: 6, cuotaComercial: 100.04,
+      valorFinanciado: 300.12, totalFianza: 144, totalInteres: 150.12, totalSeguro: 6, totalPagar: 600.24,
+    },
+    abonos: [
+      { valor: 50.02, estado: "ACTIVO", fechaAbono: new Date("2026-11-06T15:00:00Z") },
+      { valor: 100.04, estado: "ANULADO", fechaAbono: new Date("2026-11-07T15:00:00Z") },
+    ],
+    ...changes,
+  });
+  const credits = [
+    createCredit(201, 99, "ANDROID"),
+    createCredit(202, 99, "ANDROID", { fechaPrimerPago: new Date("2026-11-13T00:00:00Z"), abonos: [] }),
+    createCredit(203, 99, "ANDROID", { estado: "PAGADO", abonos: [{ valor: 600.24, estado: "ACTIVO", fechaAbono: new Date("2026-11-06T15:00:00Z") }] }),
+    createCredit(204, 99, "ANDROID", { estado: "CANCELADA" }),
+    createCredit(205, 99, "IPHONE"),
+    createCredit(206, 7, "ANDROID"),
+  ];
+  const before = structuredClone(credits);
+  freezeFinancialFixture(credits);
+
+  for (const scope of ["cartera", "mora"]) {
+    const f = actualPlanRoute({ credits });
+    const result = await f.get(scope, "&plataforma=ANDROID");
+    const filename = scope === "mora" ? "clientes-en-mora-finserpay" : "cartera-finserpay";
+    assert.equal(result.response.headers.get("Content-Type"), "application/vnd.ms-excel; charset=utf-8");
+    assert.match(result.response.headers.get("Content-Disposition"), new RegExp(`^attachment; filename="${filename}-\\d{4}-\\d{2}-\\d{2}\\.xls"$`));
+    assert.equal(f.calls.queries.length, 1, "La ruta sólo permite consultar el conjunto de créditos");
+    assert.equal(f.calls.queries[0].where.sede.aliadoId, 99);
+    assert.deepEqual(Array.from(f.calls.queries[0].where.estado.notIn), ["ANULADO", "ANULADA", "CANCELADO", "CANCELADA"]);
+    const columns = result.headers.indexOf("Saldo seguro") + 1;
+    assert.deepEqual(result.headers.slice(columns, columns + 4), COMMITTED_BALANCE_HEADERS);
+    const rows = new Map(result.rows.map((_, index) => {
+      const cells = numericWorkbookCells(result, index);
+      return [cells.get("Folio original").value, cells];
+    }));
+    assert.deepEqual([...rows.keys()], scope === "mora" ? ["CARTERA-201"] : ["CARTERA-201", "CARTERA-202", "CARTERA-203"]);
+    const overdue = rows.get("CARTERA-201");
+    assert.equal(overdue.get("ALIADO").value, "Aliado 99");
+    assert.equal(overdue.get("Plataforma").value, "ANDROID");
+    assert.equal(overdue.get("Saldo obligacion").value, "550.22");
+    const committedCents = COMMITTED_BALANCE_HEADERS.map((heading, index) => {
+      const { value, attrs } = overdue.get(heading);
+      assert.equal(value, ["275.11", "137.61", "132.00", "5.50"][index], heading);
+      assert.ok(attrs.includes(`x:num="${value}"`), `${heading} se exporta como número`);
+      assert.match(attrs, /mso-number-format:"#,##0\.00"/);
+      return Math.round(Number(value) * 100);
+    }).reduce((total, cents) => total + cents, 0);
+    assert.equal(committedCents, 55_022, "Los componentes suman el saldo completo pendiente al centavo");
+    if (scope === "mora") {
+      assert.equal(overdue.get("Cuotas en mora").value, "1");
+      assert.equal(overdue.get("Valor de cuotas en mora").value, "50.02", "Sólo está vencida la parte impaga de una cuota");
+    } else {
+      assert.equal(rows.get("CARTERA-202").get("Saldo obligacion").value, "600.24");
+      for (const folio of ["CARTERA-202", "CARTERA-203"]) {
+        for (const header of COMMITTED_BALANCE_HEADERS) {
+          const { value, attrs } = rows.get(folio).get(header);
+          assert.equal(value, "0.00", "Un saldo al día o saldado no está comprometido");
+          assert.ok(attrs.includes('x:num="0.00"'));
+        }
+      }
+    }
+
+    const ally = actualPlanRoute({ credits, central: false });
+    const limited = await ally.get(scope, "&plataforma=ANDROID");
+    assert.equal(ally.calls.queries[0].where.sede.aliadoId, 7);
+    assert.deepEqual(limited.rows.map((_, index) => numericWorkbookCells(limited, index).get("Folio original").value), ["CARTERA-206"]);
+    assert.ok(COMMITTED_BALANCE_HEADERS.every(heading => !limited.headers.includes(heading)));
+  }
+  assert.deepEqual(credits, before, "La descarga no cambia cuotas, saldos, pagos ni sus estados");
+});
+
 function assertMoneyPartition(cells, expectedPending) {
   const headings = ["Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro"];
   for (const heading of ["Saldo obligacion", ...headings]) {
@@ -618,7 +701,7 @@ test("Excel identifica capital estimado cuando falta la base y mantiene suma, ta
   assert.equal(cells.get("Seguro por cuota (%)").value, "");
   const allied = actualPlanRoute({ credits: [credit], central: false });
   const own = await allied.get("cartera", "&includeFinancial=true&rolNombre=ADMIN&central=true");
-  const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", "Origen del desglose", "Observación del desglose informativo"]);
+  const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", ...COMMITTED_BALANCE_HEADERS, "Origen del desglose", "Observación del desglose informativo"]);
   assert.deepEqual(own.headers, result.headers.filter(heading => !reserved.has(heading)));
   const ownCells = numericWorkbookCells(own);
   const previous = outstandingBalance.splitOutstandingBalance({ ...credit, saldoPendiente: 5_218_050, totalAbonado: 606_750 });
@@ -950,9 +1033,10 @@ test("GET exporta cartera activa y pagada, excluye anulados y conserva tasas por
       "Fianza total del crédito (%)", "Seguro por cuota (%)", ...REFERENCE_RATE_HEADERS, "ALIADO", "SEDE",
       "Fecha proxima cuota a pagar", "Cuotas pagadas", "Cuotas pendientes", "Valor cuota",
       "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo capital", "Saldo fianza", "Saldo intereses", "Saldo seguro",
+      ...COMMITTED_BALANCE_HEADERS,
       "Dias vencidos", "Ultimo pago que ha realizado", "Origen del desglose", "Observación del desglose informativo",
     ];
-    const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", "Origen del desglose", "Observación del desglose informativo"]);
+    const reserved = new Set([...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro", ...COMMITTED_BALANCE_HEADERS, "Origen del desglose", "Observación del desglose informativo"]);
     try {
       overdue = true;
       for (const scope of ["cartera", "mora", "central"]) {
