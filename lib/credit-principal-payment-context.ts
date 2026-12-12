@@ -1,4 +1,5 @@
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { confirmedSadminNumber } from "@/lib/credit-display-number";
 import { isMassImportedCredit } from "@/lib/credit-import-flags";
 import {
   getCapitalOutstandingBalance,
@@ -20,6 +21,7 @@ export type PrincipalPaymentContextInput = {
     saldoBaseFinanciado: number;
     plazoMeses?: number | null;
     frecuenciaPago?: string | null;
+    registroSadmin?: { numeroCredito?: string | null; numeroCreditoConfirmado?: boolean } | null;
   };
   plan: {
     installments: Array<{
@@ -40,6 +42,7 @@ export type PrincipalPaymentContext = {
   motivoConciliacion: string | null;
   capitalPendiente: number | null;
   conciliacion: CapitalConciliation | null;
+  condicionesDocumentadas?: CapitalConciliation;
 };
 
 function manual(reason: string): PrincipalPaymentContext {
@@ -82,12 +85,27 @@ export function resolvePrincipalPaymentContext(input: PrincipalPaymentContextInp
   const vigente = parseCapitalPlanSnapshot(credit.planCapitalVigente);
   if (vigente) {
     const capitalPendiente = getCapitalOutstandingBalance(vigente, plan.totalPaid)!.saldoCapital;
-    if (vigente.requiereConciliacionTasaPeriodo) {
-      return { modoConciliacion: "MANUAL", requiereConciliacion: true,
-        motivoConciliacion: "Este plan histórico conserva el capital, pero su tasa periódica aún no está documentada. Verifica la tasa y los componentes de la cuota en el contrato o plan de origen antes de registrar el abono.",
-        capitalPendiente, conciliacion: null };
-    }
     const next = plan.installments.find(row => row.saldoPendiente > 0);
+    if (vigente.requiereConciliacionTasaPeriodo) {
+      const { parametros } = vigente;
+      const registeredNumber = confirmedSadminNumber(credit.registroSadmin);
+      const documentNumber = /^SADMIN\s+(\d+)\s*;/i.exec(parametros.fuente)?.[1];
+      const documentarySource = registeredNumber && documentNumber &&
+        /^\d+$/.test(registeredNumber) &&
+        documentNumber.replace(/^0+(?=\d)/, "") === registeredNumber.replace(/^0+(?=\d)/, "") &&
+        /\bSHA256\s+[a-f0-9]{64}\b/i.test(parametros.fuente);
+      const statedInstallment = cents(parametros.cuotaCredito) + cents(parametros.fianzaCuota) + cents(parametros.seguroCuota);
+      const documentedTerms = documentarySource && parametros.tasaPeriodo > 0 &&
+        statedInstallment === cents(credit.valorCuota) && capitalPendiente > 0 && next
+        ? { ...parametros, capitalPendiente, numeroProximaCuota: next.numero }
+        : null;
+      return { modoConciliacion: "MANUAL", requiereConciliacion: true,
+        motivoConciliacion: documentedTerms
+          ? "El plan vigente conserva los valores de un documento SADMIN. Confírmalos contra esa fuente antes de previsualizar."
+          : "Este plan histórico conserva el capital, pero su tasa periódica aún no está documentada. Verifica la tasa y los componentes de la cuota en el contrato o plan de origen antes de registrar el abono.",
+        capitalPendiente, conciliacion: null,
+        ...(documentedTerms ? { condicionesDocumentadas: documentedTerms } : {}) };
+    }
     return { modoConciliacion: "VIGENTE", requiereConciliacion: false, motivoConciliacion: null,
       capitalPendiente, conciliacion: { ...vigente.parametros, capitalPendiente,
         numeroProximaCuota: next?.numero ?? vigente.parametros.numeroProximaCuota } };

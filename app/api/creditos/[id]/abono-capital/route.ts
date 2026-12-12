@@ -55,8 +55,20 @@ async function requireAccess(context: Context) {
   };
 }
 
-async function loadState(db: Prisma.TransactionClient | typeof prisma, where: Prisma.CreditoWhereInput) {
-  const storedCredit = await db.credito.findFirst({ where, select: creditSelect });
+async function loadState(
+  db: Prisma.TransactionClient | typeof prisma,
+  where: Prisma.CreditoWhereInput,
+  includeSadminDocument = false
+) {
+  const storedCredit = await db.credito.findFirst({
+    where,
+    select: {
+      ...creditSelect,
+      ...(includeSadminDocument ? {
+        registroSadmin: { select: { numeroCredito: true, numeroCreditoConfirmado: true } },
+      } : {}),
+    },
+  });
   if (!storedCredit) throw new PrincipalPaymentError("Crédito no encontrado.", 404);
   // Read the administrative revision from the same database/transaction as the
   // scoped credit. A failed revision lookup must never fall back to old terms.
@@ -89,7 +101,7 @@ export async function GET(_req: Request, context: Context) {
   try {
     const access = await requireAccess(context);
     await ensureCreditPlanRevisionSchema();
-    const { credit, plan } = await loadState(prisma, access.where);
+    const { credit, plan } = await loadState(prisma, access.where, true);
     const financialContext = resolvePrincipalPaymentContext({ credit, plan });
     return NextResponse.json({
       ok: true, creditoId: credit.id, folio: credit.folio, cuotaHabitual: credit.valorCuota,
@@ -98,6 +110,9 @@ export async function GET(_req: Request, context: Context) {
       modoConciliacion: financialContext.modoConciliacion,
       motivoConciliacion: financialContext.motivoConciliacion,
       capitalPendiente: financialContext.capitalPendiente,
+      ...(financialContext.condicionesDocumentadas
+        ? { condicionesDocumentadas: financialContext.condicionesDocumentadas }
+        : {}),
     }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return handleError(error); }
 }
