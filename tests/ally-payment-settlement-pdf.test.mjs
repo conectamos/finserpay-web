@@ -349,6 +349,8 @@ test("el PDF acredita el recaudo central una sola vez como valor positivo audita
   assert.match(text, /Administrador/);
   assert.match(text, /admin/);
   assert.match(text, /LA-901/);
+  assert.doesNotMatch(text, /\bMotivo\b/);
+  assert.doesNotMatch(text, /Reintegro de recaudo registrado por FINSER PAY/);
   assert.match(text, /110\.000/);
   assert.match(text, /ACREDITADO/);
   assert.deepEqual(input, before, "Generar el comprobante no muta el snapshot financiero.");
@@ -382,6 +384,7 @@ test("el PDF pagina todos los descuentos por anulaciones y repite sus encabezado
     assert.match(page, /Fecha anulación/);
     assert.match(page, /Origen del pago/);
     assert.match(page, /Descuento/);
+    assert.doesNotMatch(page, /\bMotivo\b/);
   });
   const text = pages.join(" ");
   adjustments.forEach(item => assert.match(text, new RegExp(item.visibleCreditNumber)));
@@ -566,6 +569,7 @@ test("imprimir y descargar consultan el snapshot completo con el mismo alcance, 
           assert.equal(input.totalAnnulmentAdjustments, 33.33);
           assert.equal(input.centralCollectionAdjustments.length, 1);
           assert.equal(input.totalCentralCollectionAdjustments, 44.44);
+          assert.ok(input.centralCollectionAdjustments.every(item => !Object.hasOwn(item, "reason")));
           assert.equal(input.netBalance, snapshot.netBalance);
           assert.equal(input.bankApprovalNumber, snapshot.bankApprovalNumber);
           assert.equal(input.lines[12].intermediationPercentage, snapshot.lines[12].intermediationPercentage);
@@ -586,7 +590,7 @@ test("el comprobante rechaza sesiones sin autorización antes de consultar el hi
   }
 });
 
-test("el comprobante identifica el pago externo y mantiene el descuento sin mostrar su motivo interno", async () => {
+test("el comprobante omite la columna Motivo de los descuentos por anulación y conserva los importes", async () => {
   const external = {
     ...savedAnnulment(0, 753_250), sourceSettlementId: null, sourceIsExternal: true,
     reason: "Anulación de crédito histórico. Importe neto autorizado por administración después de intermediación.",
@@ -603,10 +607,12 @@ test("el comprobante identifica el pago externo y mantiene el descuento sin most
   assert.match(text, /Pago externo/);
   assert.match(text, /LA-441/);
   assert.doesNotMatch(text, /LA-null/);
+  assert.doesNotMatch(text, /\bMotivo\b/);
   assert.doesNotMatch(text, /Anulación de crédito histórico|Importe neto autorizado/);
-  assert.match(text, /Ajuste interno documentado en la liquidación original/);
+  assert.doesNotMatch(text, /Ajuste interno documentado en la liquidación original/);
   assert.match(text, /753\.250/);
   const [, pdfInput] = api.calls.find(([name]) => name === "pdf");
+  assert.ok(pdfInput.annulmentAdjustments.every(item => !Object.hasOwn(item, "reason")));
   assert.equal(pdfInput.totalAnnulmentAdjustments, 800_000);
   assert.equal(pdfInput.netBalance, -800_000);
 });

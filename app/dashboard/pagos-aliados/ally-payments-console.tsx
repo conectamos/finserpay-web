@@ -666,7 +666,7 @@ function AnnulmentAdjustmentItems({
             <tr>
               <th>Fecha anulación</th><th>Crédito</th><th>Cliente / Cédula</th>
               <th>Sede</th><th>Equipo / IMEI</th><th>Plataforma</th>
-              <th>Origen del pago</th><th>Motivo</th>
+              <th>Origen del pago</th>
               <th className={styles.moneyColumn}>Valor descontado</th><th>Estado</th>
             </tr>
           </thead>
@@ -682,7 +682,6 @@ function AnnulmentAdjustmentItems({
                 <td className={styles.originSettlement}>
                   {item.origenExterno ? "Pago externo" : item.liquidacionOrigenId == null ? "—" : `LA-${item.liquidacionOrigenId}`}
                 </td>
-                <td className={styles.annulmentReason}>{item.origenExterno ? null : item.motivo || "Anulación aprobada"}</td>
                 <td className={`${styles.moneyColumn} ${styles.annulmentAmount}`}>− {formatMoney(item.valorDescuento)}</td>
                 <td className={styles.statusCell}><StatusPill tone="danger">{statusLabel(item.estado)}</StatusPill></td>
               </tr>
@@ -780,7 +779,7 @@ function CentralCollectionAdjustmentItems({
             <tr>
               <th>Fecha recaudo / ajuste</th><th>Crédito</th><th>Cliente / Cédula</th>
               <th>Sede registrada</th><th>Método</th><th>Registrado por</th><th>Liquidación original</th>
-              <th>Motivo</th><th className={styles.moneyColumn}>Valor a favor</th><th>Estado</th>
+              <th className={styles.moneyColumn}>Valor a favor</th><th>Estado</th>
             </tr>
           </thead>
           <tbody>
@@ -801,7 +800,6 @@ function CentralCollectionAdjustmentItems({
                     <small>{item.usuarioRecaudoLogin || "—"}</small>
                   </td>
                   <td className={styles.centralOriginSettlement}>{item.liquidacionOrigenId == null ? "—" : `LA-${item.liquidacionOrigenId}`}</td>
-                  <td className={styles.centralAdjustmentReason}>{item.motivo || "Corrección de recaudo registrado por FINSER PAY"}</td>
                   <td className={`${styles.moneyColumn} ${styles.centralAdjustmentAmount}`}>+ {formatMoney(item.valorAjuste)}</td>
                   <td className={styles.statusCell}><StatusPill tone={normalizedStatus.includes("PEND") ? "warning" : "positive"}>{statusLabel(item.estado)}</StatusPill></td>
                 </tr>
