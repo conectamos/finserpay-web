@@ -42,7 +42,7 @@ export type PrincipalPaymentContext = {
   motivoConciliacion: string | null;
   capitalPendiente: number | null;
   conciliacion: CapitalConciliation | null;
-  condicionesDocumentadas?: CapitalConciliation;
+  condicionesDocumentadas?: Omit<CapitalConciliation, "tasaPeriodo">;
 };
 
 function manual(reason: string): PrincipalPaymentContext {
@@ -87,21 +87,23 @@ export function resolvePrincipalPaymentContext(input: PrincipalPaymentContextInp
     const capitalPendiente = getCapitalOutstandingBalance(vigente, plan.totalPaid)!.saldoCapital;
     const next = plan.installments.find(row => row.saldoPendiente > 0);
     if (vigente.requiereConciliacionTasaPeriodo) {
-      const { parametros } = vigente;
+      const { tasaPeriodo, cuotaCredito, fianzaCuota, seguroCuota, fuente } = vigente.parametros;
       const registeredNumber = confirmedSadminNumber(credit.registroSadmin);
-      const documentNumber = /^SADMIN\s+(\d+)\s*;/i.exec(parametros.fuente)?.[1];
+      const documentNumber = /^SADMIN\s+(\d+)\s*;/i.exec(fuente)?.[1];
       const documentarySource = registeredNumber && documentNumber &&
         /^\d+$/.test(registeredNumber) &&
         documentNumber.replace(/^0+(?=\d)/, "") === registeredNumber.replace(/^0+(?=\d)/, "") &&
-        /\bSHA256\s+[a-f0-9]{64}\b/i.test(parametros.fuente);
-      const statedInstallment = cents(parametros.cuotaCredito) + cents(parametros.fianzaCuota) + cents(parametros.seguroCuota);
-      const documentedTerms = documentarySource && parametros.tasaPeriodo > 0 &&
+        /\bSHA256\s+[a-f0-9]{64}\b/i.test(fuente);
+      const statedInstallment = cents(cuotaCredito) + cents(fianzaCuota) + cents(seguroCuota);
+      // A positive value can still be an estimate. The active marker means
+      // the periodic rate must be verified before it is used in a new plan.
+      const documentedTerms = documentarySource && tasaPeriodo > 0 &&
         statedInstallment === cents(credit.valorCuota) && capitalPendiente > 0 && next
-        ? { ...parametros, capitalPendiente, numeroProximaCuota: next.numero }
+        ? { cuotaCredito, fianzaCuota, seguroCuota, fuente, capitalPendiente, numeroProximaCuota: next.numero }
         : null;
       return { modoConciliacion: "MANUAL", requiereConciliacion: true,
         motivoConciliacion: documentedTerms
-          ? "El plan vigente conserva los valores de un documento SADMIN. Confírmalos contra esa fuente antes de previsualizar."
+          ? "El plan vigente conserva los importes documentados en SADMIN. Verifica la tasa periódica pactada para previsualizar."
           : "Este plan histórico conserva el capital, pero su tasa periódica aún no está documentada. Verifica la tasa y los componentes de la cuota en el contrato o plan de origen antes de registrar el abono.",
         capitalPendiente, conciliacion: null,
         ...(documentedTerms ? { condicionesDocumentadas: documentedTerms } : {}) };
