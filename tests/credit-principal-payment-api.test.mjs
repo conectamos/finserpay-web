@@ -543,7 +543,7 @@ test("marked historical GET exposes manual reconciliation and actual principal w
   assert.deepEqual({ credit: f.state.credit, abonos: f.state.abonos, revisions: f.state.revisions }, before);
 });
 
-test("a historical Sadmin document prefills preview with its exact terms and current principal", async () => {
+test("a historical Sadmin document prefills charges without treating its provisional rate as verified", async () => {
   const f = historicalRateFixture();
   const source = "SADMIN 0009876543; plan original.pdf SHA256 " + "a1".repeat(32);
   f.state.credit.registroSadmin = { numeroCredito: "9876543", numeroCreditoConfirmado: true };
@@ -553,10 +553,13 @@ test("a historical Sadmin document prefills preview with its exact terms and cur
   const { status, body } = await f.get();
   assert.equal(status, 200);
   assert.equal(body.requiereConciliacion, true);
-  assert.deepEqual(body.condicionesDocumentadas, { ...f.body.conciliacion, fuente: source });
+  const { tasaPeriodo: verifiedRate, ...verifiedCharges } = f.body.conciliacion;
+  assert.deepEqual(body.condicionesDocumentadas, { ...verifiedCharges, fuente: source });
   assert.equal((await f.post({ ...f.body, conciliacion: undefined })).status, 400);
-
-  const preview = await f.post({ ...f.body, conciliacion: body.condicionesDocumentadas });
+  assert.equal((await f.post({ ...f.body, conciliacion: body.condicionesDocumentadas })).status, 400);
+  const preview = await f.post({ ...f.body, conciliacion: {
+    ...body.condicionesDocumentadas, tasaPeriodo: verifiedRate,
+  } });
   assert.equal(preview.status, 200, JSON.stringify(preview.body));
   assert.equal(preview.body.quote.saldoCapitalAntes, 220);
   assert.equal(preview.body.quote.saldoCapitalDespues, 170);

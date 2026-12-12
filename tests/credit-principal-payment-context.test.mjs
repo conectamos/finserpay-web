@@ -171,7 +171,7 @@ test("a historical revised plan with an undocumented rate requests reconciliatio
   assert.deepEqual(resolvePrincipalPaymentContext(input), context);
 });
 
-const DOCUMENTED_SOURCE = `SADMIN 500000919; plan original de prueba, corte 17/11/2030; SHA256 ${"a4".repeat(32)}`;
+const DOCUMENTED_SOURCE = `SADMIN 500000919; plan original de prueba, corte 17/11/2030; SHA256 ${"a4".repeat(32)}. Tasa de encabezado 2,160 sin periodicidad explícita; no se utiliza para recalcular.`;
 
 function makeDocumentedHistoricalFixture() {
   const { input, quote } = makeHistoricalRevisedFixture();
@@ -187,7 +187,7 @@ function makeDocumentedHistoricalFixture() {
   return { input, expectedCapital: cash(quote.saldoCapitalDespues - paidInstallment.capital), next: paidInstallment.numero + 1 };
 }
 
-test("a matching confirmed Sadmin source prefills historical terms while requiring manual confirmation", () => {
+test("a confirmed Sadmin source prefills historical components without disclosing an unaudited rate", () => {
   const { input, expectedCapital, next } = makeDocumentedHistoricalFixture();
   const originalTerms = input.credit.planCapitalVigente.parametros;
   const before = structuredClone(input);
@@ -198,10 +198,14 @@ test("a matching confirmed Sadmin source prefills historical terms while requiri
   assert.equal(result.capitalPendiente, expectedCapital);
   assert.equal(result.conciliacion, null);
   assert.deepEqual(result.condicionesDocumentadas, {
-    ...originalTerms,
     capitalPendiente: expectedCapital,
     numeroProximaCuota: next,
+    cuotaCredito: originalTerms.cuotaCredito,
+    fianzaCuota: originalTerms.fianzaCuota,
+    seguroCuota: originalTerms.seguroCuota,
+    fuente: originalTerms.fuente,
   });
+  assert.equal(Object.hasOwn(result.condicionesDocumentadas, "tasaPeriodo"), false);
   assert.notEqual(next, originalTerms.numeroProximaCuota);
   assert.deepEqual(input, before);
 });
@@ -225,7 +229,7 @@ const invalidDocumentedSources = {
   "unconfirmed Sadmin record": credit => { credit.registroSadmin.numeroCreditoConfirmado = false; },
   "a one-cent difference in the habitual installment": credit => { credit.valorCuota = cash(credit.valorCuota + 0.01); },
   "missing document hash": credit => { credit.planCapitalVigente.parametros.fuente = DOCUMENTED_SOURCE.split("; SHA256")[0]; },
-  "malformed document hash": credit => { credit.planCapitalVigente.parametros.fuente = DOCUMENTED_SOURCE.slice(0, -1); },
+  "malformed document hash": credit => { credit.planCapitalVigente.parametros.fuente = DOCUMENTED_SOURCE.replace("a4".repeat(32), "a4".repeat(31)); },
 };
 
 for (const [name, invalidate] of Object.entries(invalidDocumentedSources)) {

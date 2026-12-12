@@ -108,7 +108,7 @@ type CapitalContext = {
   modoConciliacion: "AUTOMATICA" | "MANUAL" | "VIGENTE";
   motivoConciliacion: string | null;
   capitalPendiente: number | null;
-  condicionesDocumentadas?: CapitalReconciliation;
+  condicionesDocumentadas?: Omit<CapitalReconciliation, "tasaPeriodo">;
 };
 
 function parseCapitalContext(value: unknown): CapitalContext {
@@ -169,7 +169,6 @@ function readDocumentedTerms(context: CapitalContext | null, credit: PrincipalPa
   const terms = context?.condicionesDocumentadas;
   if (context?.modoConciliacion !== "MANUAL" || !terms ||
       terms.capitalPendiente !== context.capitalPendiente || terms.numeroProximaCuota !== credit.numeroProximaCuota ||
-      typeof terms.tasaPeriodo !== "number" || !(terms.tasaPeriodo > 0 && terms.tasaPeriodo < 1) ||
       typeof terms.fuente !== "string" || terms.fuente.trim().length < 10 || terms.fuente.length > 1000) return null;
 
   const components = [terms.cuotaCredito, terms.fianzaCuota, terms.seguroCuota];
@@ -178,7 +177,7 @@ function readDocumentedTerms(context: CapitalContext | null, credit: PrincipalPa
       components.reduce((sum, value) => sum + Math.round(value * 100), 0) !== Math.round(credit.cuotaHabitual * 100)) return null;
 
   return {
-    tasaPeriodo: String(terms.tasaPeriodo).replace(".", ","), cuotaCredito: String(terms.cuotaCredito),
+    cuotaCredito: String(terms.cuotaCredito),
     fianzaCuota: String(terms.fianzaCuota), seguroCuota: String(terms.seguroCuota), fuente: terms.fuente,
   };
 }
@@ -469,7 +468,7 @@ export default function CreditPrincipalPaymentPanel({
         <legend className="px-1 text-base font-bold">{ratePending ? "Completar condiciones del plan histórico" : "Conciliación documentada del capital"}</legend>
         {!documentedTerms && currentContext?.motivoConciliacion && <p className="text-sm text-[var(--fp-muted)]">{currentContext.motivoConciliacion}</p>}
         <p className="text-sm text-[var(--fp-muted)]">{documentedTerms
-          ? "Se completaron las condiciones con el documento ya registrado. Revisa los valores y confirma la fuente para continuar."
+          ? "Se precargaron los componentes de la cuota del plan registrado. Verifica la tasa en una fuente que indique su periodicidad e ingrésala antes de confirmar."
           : ratePending
           ? "Los abonos anteriores y el capital pendiente se conservan. Verifica la tasa pactada y los componentes de la cuota en el contrato o plan de origen para calcular el nuevo abono."
           : "Para el primer abono, verifica estos datos contra el estado de cuenta o plan vigente. No uses el saldo total de cuotas como capital ni una tasa vigente diferente a la pactada."}</p>
