@@ -171,7 +171,7 @@ const statements = [
     CREATE TABLE IF NOT EXISTS public."AjusteAnulacionCreditoAliado" (
       "id" SERIAL PRIMARY KEY,
       "creditoId" INTEGER NOT NULL,
-      "liquidacionCreditoOrigenId" INTEGER NOT NULL,
+      "liquidacionCreditoOrigenId" INTEGER,
       "aliadoId" INTEGER NOT NULL,
       "aliadoNombre" VARCHAR(180) NOT NULL,
       "fechaAnulacion" TIMESTAMP(3) NOT NULL,
@@ -184,7 +184,8 @@ const statements = [
       "plataforma" VARCHAR(16) NOT NULL,
       "sedeId" INTEGER NOT NULL,
       "sedeNombre" VARCHAR(180) NOT NULL,
-      "liquidacionOrigenId" INTEGER NOT NULL,
+      "liquidacionOrigenId" INTEGER,
+      "referenciaPagoExterno" VARCHAR(500),
       "valorDescuento" NUMERIC(20,2) NOT NULL,
       "motivo" VARCHAR(500) NOT NULL,
       "creadoPorUsuarioId" INTEGER,
@@ -193,6 +194,12 @@ const statements = [
       CONSTRAINT "AjusteAnulacionCreditoAliado_creditoId_key" UNIQUE ("creditoId"),
       CONSTRAINT "AjusteAnulacionCreditoAliado_origenCredito_key" UNIQUE ("liquidacionCreditoOrigenId")
     )
+  `,
+  `
+    ALTER TABLE public."AjusteAnulacionCreditoAliado"
+      ADD COLUMN IF NOT EXISTS "referenciaPagoExterno" VARCHAR(500),
+      ALTER COLUMN "liquidacionCreditoOrigenId" DROP NOT NULL,
+      ALTER COLUMN "liquidacionOrigenId" DROP NOT NULL
   `,
   `
     CREATE TABLE IF NOT EXISTS public."LiquidacionAliadoAjusteAnulacion" (
@@ -630,6 +637,32 @@ const statements = [
       )
   `,
   `
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'AjusteAnulacionCreditoAliado_origen_check'
+          AND conrelid = 'public."AjusteAnulacionCreditoAliado"'::regclass
+      ) THEN
+        ALTER TABLE public."AjusteAnulacionCreditoAliado"
+          ADD CONSTRAINT "AjusteAnulacionCreditoAliado_origen_check"
+          CHECK (
+            (
+              "liquidacionCreditoOrigenId" IS NOT NULL
+              AND "liquidacionOrigenId" IS NOT NULL
+              AND "referenciaPagoExterno" IS NULL
+            )
+            OR (
+              "liquidacionCreditoOrigenId" IS NULL
+              AND "liquidacionOrigenId" IS NULL
+              AND "referenciaPagoExterno" IS NOT NULL
+              AND "referenciaPagoExterno" ~ '[^[:space:]]'
+            )
+          );
+      END IF;
+    END $$;
+  `,
+  `
     ALTER TABLE public."LiquidacionAliadoAjusteAnulacion"
       DROP CONSTRAINT IF EXISTS "LiquidacionAliadoAjusteAnulacion_datos_check";
     ALTER TABLE public."LiquidacionAliadoAjusteAnulacion"
@@ -948,7 +981,7 @@ const expectedColumns = [
   ["LiquidacionAliadoRecaudo", "createdAt", "timestamp without time zone", "NO"],
   ["AjusteAnulacionCreditoAliado", "id", "integer", "NO"],
   ["AjusteAnulacionCreditoAliado", "creditoId", "integer", "NO"],
-  ["AjusteAnulacionCreditoAliado", "liquidacionCreditoOrigenId", "integer", "NO"],
+  ["AjusteAnulacionCreditoAliado", "liquidacionCreditoOrigenId", "integer", "YES"],
   ["AjusteAnulacionCreditoAliado", "aliadoId", "integer", "NO"],
   ["AjusteAnulacionCreditoAliado", "aliadoNombre", "character varying", "NO", 180],
   ["AjusteAnulacionCreditoAliado", "fechaAnulacion", "timestamp without time zone", "NO"],
@@ -961,7 +994,8 @@ const expectedColumns = [
   ["AjusteAnulacionCreditoAliado", "plataforma", "character varying", "NO", 16],
   ["AjusteAnulacionCreditoAliado", "sedeId", "integer", "NO"],
   ["AjusteAnulacionCreditoAliado", "sedeNombre", "character varying", "NO", 180],
-  ["AjusteAnulacionCreditoAliado", "liquidacionOrigenId", "integer", "NO"],
+  ["AjusteAnulacionCreditoAliado", "liquidacionOrigenId", "integer", "YES"],
+  ["AjusteAnulacionCreditoAliado", "referenciaPagoExterno", "character varying", "YES", 500],
   ["AjusteAnulacionCreditoAliado", "valorDescuento", "numeric", "NO", null, 20, 2],
   ["AjusteAnulacionCreditoAliado", "motivo", "character varying", "NO", 500],
   ["AjusteAnulacionCreditoAliado", "creadoPorUsuarioId", "integer", "YES"],
@@ -1152,6 +1186,7 @@ const expectedConstraints = [
   ["AjusteAnulacionCreditoAliado", "AjusteAnulacionCreditoAliado_origenLiquidacion_fkey", "f"],
   ["AjusteAnulacionCreditoAliado", "AjusteAnulacionCreditoAliado_creadoPor_fkey", "f"],
   ["AjusteAnulacionCreditoAliado", "AjusteAnulacionCreditoAliado_datos_check", "c"],
+  ["AjusteAnulacionCreditoAliado", "AjusteAnulacionCreditoAliado_origen_check", "c"],
   ["LiquidacionAliadoAjusteAnulacion", "LiquidacionAliadoAjusteAnulacion_liquidacionId_fkey", "f"],
   ["LiquidacionAliadoAjusteAnulacion", "LiquidacionAliadoAjusteAnulacion_ajusteId_fkey", "f"],
   ["LiquidacionAliadoAjusteAnulacion", "LiquidacionAliadoAjusteAnulacion_datos_check", "c"],

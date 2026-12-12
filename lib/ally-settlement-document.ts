@@ -96,6 +96,7 @@ const pdf = await buildAllyPaymentSettlementPdf({
     platform: item.plataforma,
     siteName: item.sedeNombre,
     sourceSettlementId: item.liquidacionOrigenId,
+    sourceIsExternal: item.origenExterno,
     discountValue: item.valorDescuento,
     reason: item.motivo,
     status: item.estado,

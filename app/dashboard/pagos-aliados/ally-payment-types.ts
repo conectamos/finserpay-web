@@ -68,6 +68,7 @@ export type PaymentAnnulmentAdjustmentItem = {
   sedeId?: number | string | null;
   sedeNombre?: string | null;
   liquidacionOrigenId?: number | string | null;
+  origenExterno?: boolean;
   valorDescuento?: number | null;
   motivo?: string | null;
   estado?: string | null;
@@ -79,6 +80,7 @@ export type PaymentAnnulmentReconciliationItem = {
   creditoId: number;
   folio: string;
   numeroCreditoVisible?: string;
+  clienteDocumento?: string | null;
   fechaAnulacion: string;
   aliadoId: number;
   aliadoNombre: string;
@@ -196,6 +198,7 @@ export type PaymentPreview = {
   creditos?: PaymentCreditItem[] | null;
   recaudos?: PaymentCollectionItem[] | null;
   ajustesAnulacion?: PaymentAnnulmentAdjustmentItem[] | null;
+  anulacionesPorConciliar?: PaymentAnnulmentReconciliationItem[];
   ajustesRecaudoCentral?: PaymentCentralCollectionAdjustmentItem[] | null;
   totalPagarCreditos?: number | null;
   totalRecaudosAliado?: number | null;

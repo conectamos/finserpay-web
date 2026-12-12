@@ -119,6 +119,7 @@ COPY --from=builder \
   /app/scripts/ensure-credit-approval-call-schema.mjs \
   /app/scripts/credit-sadmin-schema.mjs \
   /app/scripts/ensure-credit-sadmin-schema.mjs \
+  /app/scripts/register-authorized-historical-annulment.mjs \
   /app/scripts/second-credit-authorization-schema.mjs \
   /app/scripts/ensure-second-credit-authorization-schema.mjs \
   /app/scripts/credit-mass-imei-correction-schema.mjs \

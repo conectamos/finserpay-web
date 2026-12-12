@@ -23,7 +23,7 @@ export type AllyPaymentSettlementPdfAnnulmentAdjustment = {
   adjustmentId: number; creditId: number; annulledAt: string; folio: string;
   visibleCreditNumber?: string; clientName: string; clientDocument: string;
   equipment: string; imei: string; platform: "ANDROID" | "IPHONE";
-  siteName: string; sourceSettlementId: number; discountValue: number;
+  siteName: string; sourceSettlementId: number | null; sourceIsExternal?: boolean; discountValue: number;
   reason: string; status: string;
 };
 
@@ -101,7 +101,7 @@ const ANNULMENT_COLUMNS = [
   { key: "client", label: "Cliente / cédula", width: 120, align: "left" },
   { key: "equipment", label: "Equipo / plataforma", width: 135, align: "left" },
   { key: "site", label: "Sede", width: 75, align: "left" },
-  { key: "source", label: "Liq. original", width: 65, align: "left" },
+  { key: "source", label: "Origen del pago", width: 65, align: "left" },
   { key: "reason", label: "Motivo", width: 100, align: "left" },
   { key: "value", label: "Descuento", width: 75, align: "right" },
   { key: "status", label: "Estado", width: 64, align: "center" },
@@ -488,7 +488,7 @@ function annulmentValues(item: AllyPaymentSettlementPdfAnnulmentAdjustment) {
     client: `${safeText(item.clientName, "Cliente", 60)}\nCC ${safeText(item.clientDocument.replace(/[.\s]/g, ""), "-", 28)}`,
     equipment: `${platform} · ${safeText(item.equipment, "Equipo", 58)}\nIMEI ${safeText(item.imei, "-", 30)}`,
     site: safeText(item.siteName, "Sede", 50),
-    source: `LA-${item.sourceSettlementId}`,
+    source: item.sourceIsExternal ? "Pago externo" : item.sourceSettlementId == null ? "-" : `LA-${item.sourceSettlementId}`,
     reason: safeText(item.reason, "Anulación aprobada", 80),
     value: `- ${money(item.discountValue)}`,
     status: safeText(item.status, "DESCONTADO", 24).replaceAll("_", " ").toUpperCase(),

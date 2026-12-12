@@ -1006,7 +1006,7 @@ model LiquidacionAliadoCredito {
 model AjusteAnulacionCreditoAliado {
   id                         Int @id @default(autoincrement())
   creditoId                  Int @unique(map: "AjusteAnulacionCreditoAliado_creditoId_key")
-  liquidacionCreditoOrigenId Int @unique(map: "AjusteAnulacionCreditoAliado_origenCredito_key")
+  liquidacionCreditoOrigenId Int? @unique(map: "AjusteAnulacionCreditoAliado_origenCredito_key")
   aliadoId                   Int
   aliadoNombre               String @db.VarChar(180)
   fechaAnulacion             DateTime @db.Timestamp(3)
@@ -1019,16 +1019,17 @@ model AjusteAnulacionCreditoAliado {
   plataforma                 String @db.VarChar(16)
   sedeId                     Int
   sedeNombre                 String @db.VarChar(180)
-  liquidacionOrigenId        Int
+  liquidacionOrigenId        Int?
+  referenciaPagoExterno      String? @db.VarChar(500)
   valorDescuento             Decimal @db.Decimal(20, 2)
   motivo                     String @db.VarChar(500)
   creadoPorUsuarioId         Int?
   creadoPorNombre            String @db.VarChar(160)
   createdAt                  DateTime @default(now()) @db.Timestamp(3)
   credito                    Credito @relation(fields: [creditoId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_creditoId_fkey")
-  liquidacionCreditoOrigen   LiquidacionAliadoCredito @relation(fields: [liquidacionCreditoOrigenId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_origenCredito_fkey")
+  liquidacionCreditoOrigen   LiquidacionAliadoCredito? @relation(fields: [liquidacionCreditoOrigenId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_origenCredito_fkey")
   aliado                     Aliado @relation(fields: [aliadoId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_aliadoId_fkey")
-  liquidacionOrigen          LiquidacionAliado @relation("LiquidacionAliadoAjusteOrigen", fields: [liquidacionOrigenId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_origenLiquidacion_fkey")
+  liquidacionOrigen          LiquidacionAliado? @relation("LiquidacionAliadoAjusteOrigen", fields: [liquidacionOrigenId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_origenLiquidacion_fkey")
   creadoPor                  Usuario? @relation("AjusteAnulacionCreditoCreadoPor", fields: [creadoPorUsuarioId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "AjusteAnulacionCreditoAliado_creadoPor_fkey")
   aplicacion                 LiquidacionAliadoAjusteAnulacion?
 
