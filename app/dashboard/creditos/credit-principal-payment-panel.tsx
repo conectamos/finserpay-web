@@ -108,6 +108,7 @@ type CapitalContext = {
   modoConciliacion: "AUTOMATICA" | "MANUAL" | "VIGENTE";
   motivoConciliacion: string | null;
   capitalPendiente: number | null;
+  condicionesDocumentadas?: CapitalReconciliation;
 };
 
 function parseCapitalContext(value: unknown): CapitalContext {
@@ -142,6 +143,9 @@ type CapitalForm = {
   observacion: string;
 };
 
+type PaymentFields = Pick<CapitalForm, "valor" | "metodoPago" | "observacion">;
+type ReconciliationFields = Omit<CapitalForm, keyof PaymentFields>;
+
 const EMPTY_FORM: CapitalForm = {
   valor: "", capitalPendiente: "", tasaPeriodo: "", cuotaCredito: "",
   fianzaCuota: "", seguroCuota: "", fuente: "", metodoPago: "EFECTIVO", observacion: "",
@@ -159,6 +163,24 @@ function date(value: string) {
 function requiresDocumentedRate(plan: unknown): boolean {
   return Boolean(plan && typeof plan === "object" && !Array.isArray(plan) &&
     (plan as { requiereConciliacionTasaPeriodo?: unknown }).requiereConciliacionTasaPeriodo === true);
+}
+
+function readDocumentedTerms(context: CapitalContext | null, credit: PrincipalPaymentCredit) {
+  const terms = context?.condicionesDocumentadas;
+  if (context?.modoConciliacion !== "MANUAL" || !terms ||
+      terms.capitalPendiente !== context.capitalPendiente || terms.numeroProximaCuota !== credit.numeroProximaCuota ||
+      typeof terms.tasaPeriodo !== "number" || !(terms.tasaPeriodo > 0 && terms.tasaPeriodo < 1) ||
+      typeof terms.fuente !== "string" || terms.fuente.trim().length < 10 || terms.fuente.length > 1000) return null;
+
+  const components = [terms.cuotaCredito, terms.fianzaCuota, terms.seguroCuota];
+  if (!components.every(value => typeof value === "number" && Number.isFinite(value) && value >= 0 &&
+      Math.round(value * 100) / 100 === value) || !terms.cuotaCredito ||
+      components.reduce((sum, value) => sum + Math.round(value * 100), 0) !== Math.round(credit.cuotaHabitual * 100)) return null;
+
+  return {
+    tasaPeriodo: String(terms.tasaPeriodo).replace(".", ","), cuotaCredito: String(terms.cuotaCredito),
+    fianzaCuota: String(terms.fianzaCuota), seguroCuota: String(terms.seguroCuota), fuente: terms.fuente,
+  };
 }
 
 export function buildPrincipalPaymentPayload(
@@ -213,13 +235,16 @@ export default function CreditPrincipalPaymentPanel({
 }) {
   const [recovery] = useState(() => recoverPendingConfirmation(credit.id));
   const [expanded, setExpanded] = useState(Boolean(initiallyExpanded || recovery.request || recovery.error));
-  const [form, setForm] = useState<CapitalForm>(() => recovery.request ? {
-    ...EMPTY_FORM, valor: String(recovery.request.valor), metodoPago: recovery.request.metodoPago,
-    observacion: recovery.request.observacion,
-  } : EMPTY_FORM);
-  const [sourceConfirmed, setSourceConfirmed] = useState(false);
+  const [paymentFields, setPaymentFields] = useState<PaymentFields>(() => ({
+    valor: recovery.request ? String(recovery.request.valor) : "",
+    metodoPago: recovery.request?.metodoPago ?? EMPTY_FORM.metodoPago,
+    observacion: recovery.request?.observacion ?? "",
+  }));
+  const [reconciliationEdits, setReconciliationEdits] = useState<{
+    key: string; values: Partial<ReconciliationFields>;
+  } | null>(null);
+  const [sourceConfirmedAt, setSourceConfirmedAt] = useState<string | null>(null);
   const [ordinaryConfirmedAt, setOrdinaryConfirmedAt] = useState<string | null>(null);
-  const ordinaryConfirmed = ordinaryConfirmedAt === credit.revisionKey;
   const [preview, setPreview] = useState<{ quote: CapitalQuote; hash: string; fingerprint: string; payload: PrincipalPaymentPayload } | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmationOpen, setConfirmationOpen] = useState(false);
@@ -235,6 +260,8 @@ export default function CreditPrincipalPaymentPanel({
   const submittedRequest = useRef<PrincipalConfirmationRequest | null>(recovery.request);
   const ratePending = requiresDocumentedRate(credit.planCapitalVigente);
   const contextKey = JSON.stringify([credit.id, credit.revisionKey, Boolean(credit.planCapitalVigente), ratePending]);
+  const ordinaryConfirmed = ordinaryConfirmedAt === contextKey;
+  const sourceConfirmed = sourceConfirmedAt === contextKey;
   const currentContextKey = useRef(contextKey);
   currentContextKey.current = contextKey;
   const currentContext = context?.key === contextKey ? context.data : null;
@@ -244,6 +271,14 @@ export default function CreditPrincipalPaymentPanel({
   const requiresManual = currentContext?.requiereConciliacion === true;
   const preservedCapital = ratePending && requiresManual && currentContext.capitalPendiente !== null
     ? currentContext.capitalPendiente : null;
+  const documentedTerms = ratePending ? readDocumentedTerms(currentContext, credit) : null;
+  const form = {
+    ...EMPTY_FORM,
+    ...paymentFields,
+    ...documentedTerms,
+    ...(reconciliationEdits?.key === contextKey ? reconciliationEdits.values : null),
+    ...(preservedCapital === null ? null : { capitalPendiente: String(preservedCapital) }),
+  };
   const fingerprint = JSON.stringify([credit.id, credit.revisionKey, form, sourceConfirmed, ordinaryConfirmed, currentContext, contextAttempt]);
   const currentFingerprint = useRef(fingerprint);
   currentFingerprint.current = fingerprint;
@@ -260,7 +295,7 @@ export default function CreditPrincipalPaymentPanel({
     const controller = new AbortController();
     let active = true;
     const requestedKey = contextKey;
-    setContext(null); setContextFailure(null); setPreview(null); setConfirmationOpen(false); setSourceConfirmed(false);
+    setContext(null); setContextFailure(null); setPreview(null); setConfirmationOpen(false); setSourceConfirmedAt(null);
     void (async () => {
       try {
         const response = await fetch(`/api/creditos/${credit.id}/abono-capital`, {
@@ -270,9 +305,6 @@ export default function CreditPrincipalPaymentPanel({
         if (!active || !mounted.current || controller.signal.aborted || currentContextKey.current !== requestedKey) return;
         if (!response.ok) throw new Error(result?.error || "No fue posible consultar los datos del crédito.");
         const data = parseCapitalContext(result);
-        if (ratePending && data.requiereConciliacion && data.capitalPendiente !== null) {
-          setForm((previous) => ({ ...previous, capitalPendiente: String(data.capitalPendiente) }));
-        }
         setContext({ key: requestedKey, data });
       } catch (failure) {
         if (!active || !mounted.current || controller.signal.aborted || currentContextKey.current !== requestedKey) return;
@@ -304,8 +336,14 @@ export default function CreditPrincipalPaymentPanel({
   }, [busy, retryPending]);
 
   function update(field: keyof CapitalForm, value: string) {
-    setForm((previous) => ({ ...previous, [field]: value }));
-    if (!["valor", "metodoPago", "observacion"].includes(field)) setSourceConfirmed(false);
+    if (field === "valor" || field === "metodoPago" || field === "observacion") {
+      setPaymentFields((previous) => ({ ...previous, [field]: value }));
+    } else {
+      setReconciliationEdits((previous) => ({ key: contextKey, values: {
+        ...(previous?.key === contextKey ? previous.values : null), [field]: value,
+      } }));
+      setSourceConfirmedAt(null);
+    }
     setPreview(null);
     setError("");
   }
@@ -419,7 +457,7 @@ export default function CreditPrincipalPaymentPanel({
       </div>
       <label className="flex min-h-11 items-start gap-3 text-sm">
         <input type="checkbox" className="mt-1 h-4 w-4 accent-[var(--fp-graphite)]" disabled={locked}
-          checked={ordinaryConfirmed} onChange={(event) => { setOrdinaryConfirmedAt(event.target.checked ? credit.revisionKey : null); setPreview(null); }} />
+          checked={ordinaryConfirmed} onChange={(event) => { setOrdinaryConfirmedAt(event.target.checked ? contextKey : null); setPreview(null); }} />
         Ya registré los pagos ordinarios correspondientes y el saldo consultado está actualizado.
       </label>
       {needsContext && !contextReady && !currentContextError && <p role="status" className="text-sm text-[var(--fp-muted)]">Verificando los datos financieros del crédito antes de previsualizar…</p>}
@@ -429,8 +467,10 @@ export default function CreditPrincipalPaymentPanel({
       </div>}
       {requiresManual && !retryPending && <fieldset className="space-y-4 border-t border-[var(--fp-border)] pt-4" disabled={locked}>
         <legend className="px-1 text-base font-bold">{ratePending ? "Completar condiciones del plan histórico" : "Conciliación documentada del capital"}</legend>
-        {currentContext?.motivoConciliacion && <p className="text-sm text-[var(--fp-muted)]">{currentContext.motivoConciliacion}</p>}
-        <p className="text-sm text-[var(--fp-muted)]">{ratePending
+        {!documentedTerms && currentContext?.motivoConciliacion && <p className="text-sm text-[var(--fp-muted)]">{currentContext.motivoConciliacion}</p>}
+        <p className="text-sm text-[var(--fp-muted)]">{documentedTerms
+          ? "Se completaron las condiciones con el documento ya registrado. Revisa los valores y confirma la fuente para continuar."
+          : ratePending
           ? "Los abonos anteriores y el capital pendiente se conservan. Verifica la tasa pactada y los componentes de la cuota en el contrato o plan de origen para calcular el nuevo abono."
           : "Para el primer abono, verifica estos datos contra el estado de cuenta o plan vigente. No uses el saldo total de cuotas como capital ni una tasa vigente diferente a la pactada."}</p>
         <div className="grid gap-4 md:grid-cols-3">
@@ -453,7 +493,7 @@ export default function CreditPrincipalPaymentPanel({
         </label>
         <label className="flex min-h-11 items-start gap-3 text-sm">
           <input type="checkbox" className="mt-1 h-4 w-4 accent-[var(--fp-graphite)]" checked={sourceConfirmed} disabled={locked}
-            onChange={(event) => { setSourceConfirmed(event.target.checked); setPreview(null); }} />
+            onChange={(event) => { setSourceConfirmedAt(event.target.checked ? contextKey : null); setPreview(null); }} />
           Verifiqué el capital, la tasa y los componentes de la cuota en la fuente indicada. Esta conciliación quedará auditada.
         </label>
       </fieldset>}

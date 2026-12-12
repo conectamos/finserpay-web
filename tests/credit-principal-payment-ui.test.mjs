@@ -420,6 +420,64 @@ test("plan histórico sin tasa verificada consulta contexto y muestra la documen
   assert.equal(all(tree, item => item.type === "ConfirmDialog")[0].props.open, false);
 });
 
+test("el plan histórico rellena las condiciones documentadas y exige verificarlas antes de previsualizar", async () => {
+  const requests = [];
+  const condicionesDocumentadas = {
+    capitalPendiente: 1000000.25, cuotaCredito: 70000.25, fianzaCuota: 28999.75, seguroCuota: 1000,
+    tasaPeriodo: 0.010742319837, numeroProximaCuota: 4, fuente: "Plan original SADMIN, documento validado",
+  };
+  let resolveFirst;
+  const runtime = harness(async (_url, options) => {
+    if (options.method === "GET") {
+      if (!resolveFirst) return new Promise(resolve => { resolveFirst = resolve; });
+      return contextResponse("MANUAL", { capitalPendiente: 1000000.25,
+        condicionesDocumentadas: { ...condicionesDocumentadas, numeroProximaCuota: 5 } });
+    }
+    requests.push(JSON.parse(options.body));
+    return okPreview();
+  });
+  const props = { credit: { ...credit, planCapitalVigente: { requiereConciliacionTasaPeriodo: true } },
+    initiallyExpanded: true, onApplied() {}, onBusyChange() {} };
+  let tree = runtime.render(props);
+  input(tree, "Valor adicional").props.onChange({ target: { value: "200000" } });
+  input(tree, "Observación").props.onChange({ target: { value: "Observación del abono" } });
+  input(tree, "Ya registré").props.onChange({ target: { checked: true } });
+  resolveFirst(contextResponse("MANUAL", { capitalPendiente: 1000000.25, condicionesDocumentadas }));
+  await flush();
+
+  tree = runtime.render(props);
+  assert.match(text(tree), /condiciones con el documento ya registrado/);
+  assert.equal(input(tree, "Valor adicional").props.value, "200.000");
+  assert.equal(input(tree, "Tasa periódica").props.value, "0,010742319837");
+  assert.equal(input(tree, "Cuota de capital").props.value, "70.000,25");
+  assert.equal(input(tree, "Aval / fianza").props.value, "28.999,75");
+  assert.equal(input(tree, "Seguro por cuota").props.value, "1.000");
+  assert.equal(input(tree, "Fuente de conciliación").props.value, condicionesDocumentadas.fuente);
+  assert.equal(input(tree, "Verifiqué el capital").props.checked, false);
+  await button(tree, /Previsualizar/).props.onClick();
+  await flush();
+  assert.deepEqual(requests, [], "La fuente documentada requiere confirmación explícita");
+
+  input(runtime.render(props), "Verifiqué el capital").props.onChange({ target: { checked: true } });
+  await button(runtime.render(props), /Previsualizar/).props.onClick();
+  await flush();
+  assert.deepEqual(requests, [{ accion: "PREVISUALIZAR", valor: 200000, metodoPago: "EFECTIVO",
+    observacion: "Observación del abono", conciliacion: condicionesDocumentadas }]);
+
+  props.credit = { ...props.credit, revisionKey: "revision-2" };
+  runtime.render(props);
+  await flush();
+  tree = runtime.render(props);
+  assert.equal(input(tree, "Tasa periódica").props.value, "");
+  assert.equal(input(tree, "Fuente de conciliación").props.value, "");
+  assert.equal(input(tree, "Verifiqué el capital").props.checked, false);
+  assert.equal(input(tree, "Ya registré").props.checked, false);
+  assert.equal(input(tree, "Valor adicional").props.value, "200.000");
+  assert.equal(input(tree, "Observación").props.value, "Observación del abono");
+  assert.equal(button(tree, /^Registrar /), undefined);
+  assert.equal(requests.length, 1);
+});
+
 test("fallo al verificar un plan histórico marcado no ofrece usar automáticamente sus términos", async () => {
   const requests = [];
   const runtime = harness(async (url, options) => {

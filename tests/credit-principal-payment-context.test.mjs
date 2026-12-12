@@ -139,7 +139,7 @@ test("invalid revised snapshot fails closed and cannot fall back to original ter
   assert.throws(() => resolvePrincipalPaymentContext(input), /Version/);
 });
 
-test("a historical revised plan with an undocumented rate requests reconciliation while retaining actual principal", () => {
+function makeHistoricalRevisedFixture() {
   const input = makeNativeCapitalFixture({ paidInstallments: 3, signed: true });
   const source = resolvePrincipalPaymentContext(input);
   const quote = createPrincipalPaymentQuote({ plan: input.plan, abonos: input.abonos,
@@ -148,11 +148,16 @@ test("a historical revised plan with an undocumented rate requests reconciliatio
   const payment = { id: 103, valor: 500000 };
   quote.planCapitalVigente.abonosAlCorte.push(payment);
   quote.planCapitalVigente.requiereConciliacionTasaPeriodo = true;
-  quote.planCapitalVigente.parametros.tasaPeriodo = 0;
   input.credit.planCapitalVigente = quote.planCapitalVigente;
   input.credit.montoCredito = quote.montoCreditoActualizado;
   input.abonos.push(payment);
   input.plan = buildCreditPaymentPlan({ ...input.credit, abonos: input.abonos, today: "2030-09-20" });
+  return { input, quote };
+}
+
+test("a historical revised plan with an undocumented rate requests reconciliation while retaining actual principal", () => {
+  const { input, quote } = makeHistoricalRevisedFixture();
+  quote.planCapitalVigente.parametros.tasaPeriodo = 0;
   const before = structuredClone(input);
   const context = resolvePrincipalPaymentContext(input);
   assert.equal(context.modoConciliacion, "MANUAL", "An existing snapshot must not hide its missing-rate requirement");
@@ -165,3 +170,74 @@ test("a historical revised plan with an undocumented rate requests reconciliatio
   delete input.credit.amortizacion;
   assert.deepEqual(resolvePrincipalPaymentContext(input), context);
 });
+
+const DOCUMENTED_SOURCE = `SADMIN 500000919; plan original de prueba, corte 17/11/2030; SHA256 ${"a4".repeat(32)}`;
+
+function makeDocumentedHistoricalFixture() {
+  const { input, quote } = makeHistoricalRevisedFixture();
+  const planCapital = input.credit.planCapitalVigente;
+  planCapital.parametros.fuente = DOCUMENTED_SOURCE;
+  input.credit.equalityService = "IMPORTACION_MASIVA";
+  input.credit.registroSadmin = { numeroCredito: "0500000919", numeroCreditoConfirmado: true };
+  delete input.credit.amortizacion;
+  const paidInstallment = planCapital.cuotas.find(row => row.valorProgramado > row.valorAbonadoAlCorte);
+  input.abonos.push({ id: 104, valor: paidInstallment.valorProgramado - paidInstallment.valorAbonadoAlCorte });
+  input.plan = buildCreditPaymentPlan({ ...input.credit, abonos: input.abonos, today: "2030-09-20" });
+
+  return { input, expectedCapital: cash(quote.saldoCapitalDespues - paidInstallment.capital), next: paidInstallment.numero + 1 };
+}
+
+test("a matching confirmed Sadmin source prefills historical terms while requiring manual confirmation", () => {
+  const { input, expectedCapital, next } = makeDocumentedHistoricalFixture();
+  const originalTerms = input.credit.planCapitalVigente.parametros;
+  const before = structuredClone(input);
+  const result = resolvePrincipalPaymentContext(input);
+
+  assert.equal(result.modoConciliacion, "MANUAL");
+  assert.equal(result.requiereConciliacion, true);
+  assert.equal(result.capitalPendiente, expectedCapital);
+  assert.equal(result.conciliacion, null);
+  assert.deepEqual(result.condicionesDocumentadas, {
+    ...originalTerms,
+    capitalPendiente: expectedCapital,
+    numeroProximaCuota: next,
+  });
+  assert.notEqual(next, originalTerms.numeroProximaCuota);
+  assert.deepEqual(input, before);
+});
+
+test("a settled historical plan has no future installment to prefill", () => {
+  const { input } = makeDocumentedHistoricalFixture();
+  input.abonos.push({ id: 105, valor: input.plan.saldoPendiente });
+  input.plan = buildCreditPaymentPlan({ ...input.credit, abonos: input.abonos, today: "2030-09-20" });
+  const result = resolvePrincipalPaymentContext(input);
+
+  assert.equal(input.plan.installments.some(row => row.saldoPendiente > 0), false);
+  assert.equal(result.capitalPendiente, 0);
+  assert.equal(result.conciliacion, null);
+  assert.equal(result.condicionesDocumentadas, undefined);
+});
+
+const invalidDocumentedSources = {
+  "placeholder rate": credit => { credit.planCapitalVigente.parametros.tasaPeriodo = 0; },
+  "missing confirmed number": credit => { delete credit.registroSadmin; },
+  "different Sadmin number": credit => { credit.registroSadmin.numeroCredito = "500000920"; },
+  "unconfirmed Sadmin record": credit => { credit.registroSadmin.numeroCreditoConfirmado = false; },
+  "a one-cent difference in the habitual installment": credit => { credit.valorCuota = cash(credit.valorCuota + 0.01); },
+  "missing document hash": credit => { credit.planCapitalVigente.parametros.fuente = DOCUMENTED_SOURCE.split("; SHA256")[0]; },
+  "malformed document hash": credit => { credit.planCapitalVigente.parametros.fuente = DOCUMENTED_SOURCE.slice(0, -1); },
+};
+
+for (const [name, invalidate] of Object.entries(invalidDocumentedSources)) {
+  test(`a historical plan does not prefill terms with ${name}`, () => {
+    const { input, expectedCapital } = makeDocumentedHistoricalFixture();
+    invalidate(input.credit);
+    const result = resolvePrincipalPaymentContext(input);
+
+    assert.equal(result.modoConciliacion, "MANUAL");
+    assert.equal(result.requiereConciliacion, true);
+    assert.equal(result.capitalPendiente, expectedCapital);
+    assert.equal(result.conciliacion, null);
+    assert.ok(result.condicionesDocumentadas == null);
+  });
+}

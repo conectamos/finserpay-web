@@ -543,6 +543,27 @@ test("marked historical GET exposes manual reconciliation and actual principal w
   assert.deepEqual({ credit: f.state.credit, abonos: f.state.abonos, revisions: f.state.revisions }, before);
 });
 
+test("a historical Sadmin document prefills preview with its exact terms and current principal", async () => {
+  const f = historicalRateFixture();
+  const source = "SADMIN 0009876543; plan original.pdf SHA256 " + "a1".repeat(32);
+  f.state.credit.registroSadmin = { numeroCredito: "9876543", numeroCreditoConfirmado: true };
+  Object.assign(f.state.credit.planCapitalVigente.parametros, { tasaPeriodo: 0.01, fuente: source });
+  const before = structuredClone({ credit: f.state.credit, abonos: f.state.abonos, revisions: f.state.revisions });
+
+  const { status, body } = await f.get();
+  assert.equal(status, 200);
+  assert.equal(body.requiereConciliacion, true);
+  assert.deepEqual(body.condicionesDocumentadas, { ...f.body.conciliacion, fuente: source });
+  assert.equal((await f.post({ ...f.body, conciliacion: undefined })).status, 400);
+
+  const preview = await f.post({ ...f.body, conciliacion: body.condicionesDocumentadas });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.equal(preview.body.quote.saldoCapitalAntes, 220);
+  assert.equal(preview.body.quote.saldoCapitalDespues, 170);
+  assert.equal(f.state.caja.length, 0);
+  assert.deepEqual({ credit: f.state.credit, abonos: f.state.abonos, revisions: f.state.revisions }, before);
+});
+
 test("marked historical preview accepts explicit documentation without changing the live rate marker or payments", async () => {
   const f = historicalRateFixture();
   const before = structuredClone({ credit: f.state.credit, abonos: f.state.abonos, revisions: f.state.revisions });
