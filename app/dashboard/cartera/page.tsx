@@ -878,7 +878,7 @@ function ActionLink({
 
   if (href.startsWith("/api/")) {
     return (
-      <a href={href} className={className}>
+      <a href={href} download className={className}>
         <Icon className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
         {label}
       </a>

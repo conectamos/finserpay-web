@@ -126,6 +126,10 @@ function buildWorkbookHtml(rows: string, adminCentral: boolean, includeOverdueCo
         ${adminCentral ? "<th>Saldo fianza</th>" : ""}
         ${adminCentral ? "<th>Saldo intereses</th>" : ""}
         ${adminCentral ? "<th>Saldo seguro</th>" : ""}
+        ${adminCentral ? `<th>Capital comprometido</th>
+        <th>Intereses comprometidos</th>
+        <th>Fianza comprometida</th>
+        <th>Seguro comprometido</th>` : ""}
         <th>Dias vencidos</th>
         <th>Ultimo pago que ha realizado</th>
         ${adminCentral ? "<th>Origen del desglose</th><th>Observación del desglose informativo</th>" : ""}
@@ -270,19 +274,17 @@ export async function GET(req: Request) {
           settled: Boolean(credito.pazYSalvoEmitidoAt),
         });
 
-        return {
-          credito,
-          plan,
-        };
+        const overdueInstallments = plan.installments.filter(
+          (installment) => installment.estaEnMora && installment.saldoPendiente > 0
+        );
+
+        return { credito, plan, overdueInstallments };
       })
-      .filter(({ plan }) => {
+      .filter(({ plan, overdueInstallments }) => {
         return shouldIncludeCarteraExportCredit({
           scope: exportScope,
           saldoPendiente: plan.saldoPendiente,
-          hasOverdueInstallment: plan.installments.some(
-            (installment) =>
-              installment.estaEnMora && installment.saldoPendiente > 0
-          ),
+          hasOverdueInstallment: overdueInstallments.length > 0,
         });
       });
     const activeExtensions = await readCarteraActiveExtensionIds(
@@ -292,11 +294,8 @@ export async function GET(req: Request) {
       today
     );
     const rows = plannedCredits
-      .map(({ credito, plan }) => {
+      .map(({ credito, plan, overdueInstallments }) => {
         const diasVencidos = resolveCarteraDaysPastDue(plan, today);
-        const overdueInstallments = plan.installments.filter(
-          (installment) => installment.estaEnMora && installment.saldoPendiente > 0
-        );
         const overdueAmount = overdueInstallments.reduce(
           (cents, installment) => cents + Math.round(installment.saldoPendiente * 100), 0
         ) / 100;
@@ -324,6 +323,9 @@ export async function GET(req: Request) {
         // and estimation notice are visible. Ally exports retain their prior values.
         const informative = adminCentral ? resolveCreditInformativeBalance(balanceInput) : null;
         const balances = informative?.balances ?? splitOutstandingBalance(balanceInput);
+        const committed = plan.saldoPendiente > 0 && overdueInstallments.length > 0
+          ? informative?.balances
+          : undefined;
         const rateInput = {
           tasaInteresEa: credito.tasaInteresEa,
           fianzaPorcentaje: credito.fianzaPorcentaje,
@@ -398,6 +400,10 @@ export async function GET(req: Request) {
           ${adminCentral ? decimalMoneyCell(balances.saldoFianza) : ""}
           ${adminCentral ? decimalMoneyCell(balances.saldoIntereses) : ""}
           ${adminCentral ? decimalMoneyCell(balances.saldoSeguro ?? 0) : ""}
+          ${adminCentral ? decimalMoneyCell(committed?.saldoCapital ?? 0)
+            + decimalMoneyCell(committed?.saldoIntereses ?? 0)
+            + decimalMoneyCell(committed?.saldoFianza ?? 0)
+            + decimalMoneyCell(committed?.saldoSeguro ?? 0) : ""}
           ${numberCell(diasVencidos)}
           ${textCell(ultimoPago)}
           ${adminCentral ? textCell(informative?.sourceLabel || "Sin datos") + textCell(informative?.note || "") : ""}
