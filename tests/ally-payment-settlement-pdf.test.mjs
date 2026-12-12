@@ -586,9 +586,12 @@ test("el comprobante rechaza sesiones sin autorización antes de consultar el hi
   }
 });
 
-test("el comprobante identifica el pago externo y mantiene el descuento en el saldo neto", async () => {
-  const external = { ...savedAnnulment(0, 753_250), sourceSettlementId: null, sourceIsExternal: true };
-  const internal = savedAnnulment(1, 46_750);
+test("el comprobante identifica el pago externo y mantiene el descuento sin mostrar su motivo interno", async () => {
+  const external = {
+    ...savedAnnulment(0, 753_250), sourceSettlementId: null, sourceIsExternal: true,
+    reason: "Anulación de crédito histórico. Importe neto autorizado por administración después de intermediación.",
+  };
+  const internal = { ...savedAnnulment(1, 46_750), reason: "Ajuste interno documentado en la liquidación original" };
   const snapshot = savedSnapshot([], [], [external, internal]);
   const api = pdfRouteFixture(snapshot, { ok: true, kind: "ALLY_ADMIN", allyId: 7 });
   const response = await api.get(new Request("https://qa.invalid/api/pagos-aliados/901/comprobante"), {
@@ -600,6 +603,8 @@ test("el comprobante identifica el pago externo y mantiene el descuento en el sa
   assert.match(text, /Pago externo/);
   assert.match(text, /LA-441/);
   assert.doesNotMatch(text, /LA-null/);
+  assert.doesNotMatch(text, /Anulación de crédito histórico|Importe neto autorizado/);
+  assert.match(text, /Ajuste interno documentado en la liquidación original/);
   assert.match(text, /753\.250/);
   const [, pdfInput] = api.calls.find(([name]) => name === "pdf");
   assert.equal(pdfInput.totalAnnulmentAdjustments, 800_000);
