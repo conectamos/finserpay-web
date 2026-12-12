@@ -84,7 +84,7 @@ test("el bloqueo transaccional de WhatsApp convierte void a texto sin afectar la
 });
 
 test("el worker real de WhatsApp atraviesa claim y guard final con PrismaPg sin resultados void",async t=>{
-  const f=await fixture(t),request=await f.createRequest(),clock=new Date('2030-12-05T05:00:00Z');
+  const f=await fixture(t),request=await f.createRequest(),clock=new Date('2030-12-05T15:00:00Z');
   await f.client.$transaction(db=>f.service.readMoraProrrogaCompliance(db,1,clock));
   await f.database.exec(`CREATE TABLE "WhatsAppAutomationMetaOutbox"("operationKey" TEXT PRIMARY KEY,status TEXT,wamid TEXT,"acceptedAt" TIMESTAMPTZ,"errorCode" TEXT)`);
   const config=loadApprovalModule('lib/whatsapp-automation-meta-config.ts');
@@ -94,6 +94,7 @@ test("el worker real de WhatsApp atraviesa claim y guard final con PrismaPg sin 
     '@/lib/whatsapp':loadApprovalModule('lib/whatsapp.ts'),
     '@/lib/whatsapp-automation-provider':{isMetaAutomationConfigured:config.isMetaAutomationConfigured},
     '@/lib/collection-contact-restriction':loadApprovalModule('lib/collection-contact-restriction.ts'),
+    './mora-extension-compliance-policy':loadApprovalModule('lib/mora-extension-compliance-policy.ts'),
     // This transport fixture has no pause-listed customer. Keep only that
     // independent policy isolated; claim and final guard still use PrismaPg.
     '@/lib/collection-message-pause-eligibility':{isCollectionMessagePausedForCredit:async(db,creditId,at)=>{

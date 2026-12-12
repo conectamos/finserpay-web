@@ -10,6 +10,10 @@ El programador interno de `finserpay-web` conserva las campañas de víspera y H
 
 ## Selección
 
+**Exclusión del corte del 17 de diciembre de 2026:** las cuotas cuya próxima fecha de vencimiento vigente sea `2026-12-17` no reciben `2dias`, `1_dia_falta` ni `hoyvence` (envíos del 15, 16 y 17 de diciembre, respectivamente). Se comprueba el vencimiento del plan vigente, también al reservar y antes del HTTP; un objeto preparado con ese vencimiento tampoco puede enviarse. La exclusión es sólo de ese corte: no afecta otras cuotas, meses o años, no cambia el plan ni habilita campañas. No requiere variables nuevas y se conserva desactivada la campaña de un día.
+
+Los registros aceptados, fallidos o inciertos anteriores conservan su historial y deduplicación. Sólo una reserva propia `CLAIMED` comprobada sin envío puede liberarse cuando la revalidación detecta el corte excluido; un resultado `UNKNOWN` nunca se reactiva ni se borra.
+
 Se comparte `resolveCarteraDaysPastDue` con la columna AD **Días vencidos** del Excel de Cartera, calculada con el plan de pagos vigente, los abonos no anulados y la fecha de Colombia. El nombre usa `clienteNombre`, igual a la columna D, y el teléfono usa `clienteTelefono`, igual a la columna F. Las cuotas vencidas pendientes tienen prioridad sobre una cuota futura. Se excluyen créditos pagados, con paz y salvo, anulados/cancelados, sin saldo, sin fecha contractual o plan vigente válido, o sin nombre y celular colombiano válido. Los créditos históricos también pueden participar.
 
 La campaña `two_days_before_due` selecciona **AD = -2** y una próxima cuota pendiente que vence exactamente dos fechas calendario de Colombia después; envía `2dias` sólo en su ventana de las 13. `before_due` envía `1_dia_falta` con **AD = -1**, y `due_today` envía `hoyvence` con **AD = 0** y próxima cuota pendiente que vence hoy. Las tres requieren **W > 0**, donde W es `plan.pendingCount` (Cuotas pendientes), saldo pendiente y las exclusiones comunes. AD = 0 por sí solo puede corresponder a un crédito completamente pagado. Las tres usan D y F; sus selecciones son distintas para una misma fecha y la nueva campaña no incluye cuotas a un día, de hoy, vencidas o ya pagadas.
@@ -20,7 +24,7 @@ Solo después de confirmar la aprobación de la plantilla, el flujo en Dapta y s
 
 ```text
 DAPTA_RECORDATORIO_1_DIA_WEBHOOK_URL=<webhook privado del flujo de recordatorio>
-DAPTA_RECORDATORIO_1_DIA_ENABLED=true
+DAPTA_RECORDATORIO_1_DIA_ENABLED=false
 DAPTA_HOYVENCE_WEBHOOK_URL=<webhook privado del flujo Hoyvence>
 DAPTA_HOYVENCE_ENABLED=true
 DAPTA_RECORDATORIO_2_DIAS_WEBHOOK_URL=<webhook privado del flujo 2 días>

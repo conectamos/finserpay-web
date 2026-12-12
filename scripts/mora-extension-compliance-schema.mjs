@@ -40,6 +40,14 @@ export function moraExtensionComplianceSchemaStatements() {
         THEN 'document:'||regexp_replace(upper(trim("clienteDocumento")),'[.[:space:]-]','','g') ELSE 'credit:'||id::text END
       FROM "Credito" WHERE id=credit_id;
     $$ LANGUAGE SQL STABLE`,
+    `CREATE OR REPLACE FUNCTION public.mora_compliance_notice_at(clock_at TIMESTAMPTZ) RETURNS TIMESTAMPTZ AS $$
+      SELECT CASE
+        WHEN (clock_at AT TIME ZONE 'America/Bogota')::time<'10:00'::time THEN
+          ((clock_at AT TIME ZONE 'America/Bogota')::date+'10:00'::time) AT TIME ZONE 'America/Bogota'
+        WHEN (clock_at AT TIME ZONE 'America/Bogota')::time<'11:00'::time THEN clock_at
+        ELSE ((clock_at AT TIME ZONE 'America/Bogota')::date+1+'10:00'::time) AT TIME ZONE 'America/Bogota'
+      END;
+    $$ LANGUAGE SQL STABLE STRICT`,
     // fechaAbono is an effective UTC timestamp (Prisma timestamp without time zone), not ingestion time.
     `CREATE OR REPLACE FUNCTION public.mora_compliance_refresh(customer_key TEXT, clock_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)
       RETURNS VOID AS $$
@@ -70,11 +78,11 @@ export function moraExtensionComplianceSchemaStatements() {
               SELECT to_jsonb(c) INTO customer FROM "Credito" c WHERE c.id=item."creditoId";
               intent=jsonb_build_object('status','PENDING','name',customer->>'clienteNombre','phone',customer->>'clienteTelefono',
                 'breachedOn',breach,'enabledOn',enabled,'restrictionDays',item."restrictionDays",'createdAt',clock_at,
-                'sentAt',NULL,'error',NULL,'attempts',0,'operationKey',NULL,'nextAttemptAt',clock_at,'leaseToken',NULL,'leaseUntil',NULL);
+                'sentAt',NULL,'error',NULL,'attempts',0,'operationKey',NULL,'nextAttemptAt',public.mora_compliance_notice_at(clock_at),'leaseToken',NULL,'leaseUntil',NULL);
             ELSIF intent->>'status'='CANCELLED' AND intent->>'error' IN ('PAYMENT_EFFECTIVE_WITHIN_DEADLINE','PAYMENT_EFFECTIVE_DATE_UNVERIFIED') AND today<enabled THEN
               -- Preserve attempt and operation identity: a provider receipt may
               -- already exist and must be reconciled before any further send.
-              intent=intent||jsonb_build_object('status','PENDING','nextAttemptAt',clock_at,
+              intent=intent||jsonb_build_object('status','PENDING','nextAttemptAt',public.mora_compliance_notice_at(clock_at),
                 'leaseToken',NULL,'leaseUntil',NULL,'error',NULL);
             END IF;
           ELSIF intent IS NOT NULL AND intent->>'status'<>'SENT' THEN

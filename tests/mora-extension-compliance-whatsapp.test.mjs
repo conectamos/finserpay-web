@@ -16,7 +16,7 @@ const { createWhatsAppAutomationMetaSender } = await jiti.import("../lib/whatsap
 const { createAttentionMetaStore } = await jiti.import("../lib/atencion-meta-storage.ts");
 const config = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
 const scope = config.META_AUTOMATION_SCOPE;
-const instant = "2026-12-03T17:00:00.000Z", recipient = "573001234567";
+const instant = "2026-12-03T15:00:00.000Z", recipient = "573001234567";
 const response = (value, status = 200) => Response.json(value, { status });
 function adapter(connection) {
   return { $queryRawUnsafe: async (sql, ...params) => (await connection.query(sql, params)).rows,
@@ -34,7 +34,8 @@ async function fixture(t, options = {}) {
   await installCollectionMessagePauseSchema({ query: (sql, params) => db.query(sql, params) });
   await installWhatsAppAutomationMetaSchema({ query: async (sql, params) => sql.includes("pg_advisory_lock(") ? { rows: [] }
     : sql.startsWith("BEGIN;") ? (await db.exec(sql)).at(-1) : db.query(sql, params) });
-  const database = adapter(db), id = randomUUID(); let clock = Date.parse(instant), messages = 0;
+  const startedAt = options.instant || instant;
+  const database = adapter(db), id = randomUUID(); let clock = Date.parse(startedAt), messages = 0;
   const env = { WHATSAPP_AUTOMATIONS_PROVIDER: "meta", WHATSAPP_ATTENTION_SEND_ENABLED: "true",
     WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true", WHATSAPP_ATTENTION_PHONE_NUMBER_ID: scope.phoneNumberId,
     WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: scope.wabaId, WHATSAPP_ATTENTION_ACCESS_TOKEN: `fixture-${randomUUID()}`,
@@ -60,13 +61,13 @@ async function fixture(t, options = {}) {
   const sendMeta = (input, options) => createWhatsAppAutomationMetaSender({ ...options, database, env, fetcher, now: () => clock })(input);
   const service = () => createMoraExtensionComplianceWhatsAppService({ database, env, sendMeta, now: () => new Date(clock) });
   const notification = { status: "PENDING", name: "Cliente sintético", phone: "3001234567", breachedOn: "2026-12-03", enabledOn: "2027-01-02",
-    restrictionDays: 30, createdAt: instant, sentAt: null, error: null, attempts: 0, operationKey: null, nextAttemptAt: instant, leaseToken: null, leaseUntil: null,
+    restrictionDays: 30, createdAt: startedAt, sentAt: null, error: null, attempts: 0, operationKey: null, nextAttemptAt: startedAt, leaseToken: null, leaseUntil: null,
     ...options.notification };
   await db.query(`INSERT INTO "CreditMoraExtensionCompliance" VALUES($1::uuid,1,'CC:100000001',$2,'2026-12-03','2027-01-02',30,$3::jsonb)`,
     [id, options.state || "BREACHED", JSON.stringify(notification)]);
   const meta = createAttentionMetaStore(database, { scope, now: () => new Date(clock) });
   const raw = async () => (await db.query('SELECT notification FROM "CreditMoraExtensionCompliance"')).rows[0].notification;
-  return { db, id, database, env, service, requests, sends, raw, now: () => new Date(clock), advance(ms) { clock += ms; },
+  return { db, id, database, env, service, requests, sends, raw, now: () => new Date(clock), advance(ms) { clock += ms; }, setTime(at) { clock = Date.parse(at); },
     get messages() { return messages; }, statuses: events => meta.ingest({ scope, messages: [], statuses: events, ignored: 0 }) };
 }
 
@@ -202,4 +203,67 @@ test("sin configuración, nombre/teléfono válidos o plantilla exacta no sale n
   const changed = await fixture(t, { templateText: config.PRORROGA_INCUMPLIDA_TEMPLATE_BODY.replace("{{2}} días", "90 días") });
   assert.equal((await changed.service().run()).failed, 1); assert.equal(changed.messages, 0);
   assert.equal((await changed.raw()).error, "TEMPLATE_CONTENT_CHANGED");
+});
+
+test("activar a las 22h difiere pendientes legacy hasta las próximas 10AM sin consumir intento", async t => {
+  const f = await fixture(t, { instant: "2026-12-12T03:00:00.000Z" });
+  assert.equal((await f.service().run()).selected, 0);
+  assert.equal(f.requests.length, 0); assert.equal(f.messages, 0);
+  const queued = await f.raw();
+  assert.equal(queued.nextAttemptAt, "2026-12-12T15:00:00.000Z");
+  assert.equal(queued.operationKey, null); assert.equal(queued.attempts, 0);
+  f.setTime("2026-12-12T14:59:59.999Z"); assert.equal((await f.service().run()).selected, 0);
+  f.setTime("2026-12-12T15:00:00.000Z"); assert.equal((await f.service().run()).sent, 1);
+  assert.equal(f.messages, 1); assert.equal((await f.raw()).attempts, 1);
+  assert.equal((await f.service().run()).selected, 0); assert.equal(f.messages, 1);
+});
+
+test("rechazo conocido al final de la ventana espera el siguiente día, conservando el backoff", async t => {
+  const f = await fixture(t, { instant: "2026-12-03T15:59:30.000Z", post: (body, attempt) => attempt === 1
+    ? response({ error: { code: 131026 } }, 400)
+    : response({ messaging_product: "whatsapp", contacts: [{ input: body.to, wa_id: body.to }], messages: [{ id: "wamid.next-morning" }] }) });
+  assert.equal((await f.service().run()).failed, 1);
+  assert.equal((await f.raw()).nextAttemptAt, "2026-12-04T15:00:00.000Z");
+  f.advance(120_000); assert.equal((await f.service().run()).selected, 0); assert.equal(f.messages, 1);
+  f.setTime("2026-12-04T15:00:00.000Z"); assert.equal((await f.service().run()).sent, 1);
+  assert.equal(f.messages, 2); assert.equal((await f.raw()).attempts, 2);
+});
+
+test("si la preparación termina después de las 11 el guard final no hace POST y agenda la mañana siguiente", async t => {
+  let f, crossed = false;
+  f = await fixture(t, { instant: "2026-12-03T15:59:50.000Z", beforeMetadata: () => { if (!crossed) { crossed = true; f.advance(11_000); } } });
+  assert.equal((await f.service().run()).pending, 1); assert.equal(f.messages, 0);
+  const deferred = await f.raw(); assert.equal(deferred.status, "PENDING"); assert.equal(deferred.operationKey, null);
+  assert.equal(deferred.nextAttemptAt, "2026-12-04T15:00:00.000Z");
+  assert.equal((await f.service().run()).selected, 0);
+  f.setTime("2026-12-04T15:00:00.000Z"); assert.equal((await f.service().run()).sent, 1);
+  assert.equal(f.messages, 1);
+});
+
+test("fuera de hora un incierto sólo consulta recibos y adopta el ACK tardío sin otro POST", async t => {
+  const f = await fixture(t, { instant: "2026-12-03T15:59:50.000Z", post: () => { throw new Error("simulated ACK loss"); } });
+  assert.equal((await f.service().run()).pending, 1);
+  const key = (await f.raw()).operationKey, providerReads = f.requests.length;
+  f.advance(60_000); assert.equal((await f.service().run()).pending, 1);
+  assert.equal(f.messages, 1); assert.equal(f.requests.length, providerReads); assert.equal((await f.raw()).operationKey, key);
+  const [outbox] = (await f.db.query('SELECT id FROM "WhatsAppAutomationMetaOutbox"')).rows;
+  await f.statuses([{ id: "wamid.night-reconciliation", recipient, timestamp: f.now().toISOString(), status: "delivered", errorCodes: [], requestId: outbox.id }]);
+  f.advance(60_000); assert.equal((await f.service().run()).sent, 1);
+  assert.equal(f.messages, 1); assert.equal((await f.raw()).status, "SENT"); assert.equal((await f.raw()).attempts, 1);
+});
+
+test("un lease ajeno vigente se conserva de noche; expirado se difiere sin crear otra operación", async t => {
+  const f = await fixture(t, { instant: "2026-12-12T03:00:00.000Z", notification: { leaseToken: "other-worker", leaseUntil: "2026-12-12T03:02:00.000Z" } });
+  assert.equal((await f.service().run()).selected, 0); assert.equal((await f.raw()).leaseToken, "other-worker");
+  f.advance(120_000); assert.equal((await f.service().run()).selected, 0);
+  assert.equal((await f.raw()).nextAttemptAt, "2026-12-12T15:00:00.000Z");
+  assert.equal((await f.raw()).attempts, 0); assert.equal(f.requests.length, 0);
+});
+
+test("cumplimiento conciliado mientras espera la mañana cancela el aviso sin contactar Meta", async t => {
+  const f = await fixture(t, { instant: "2026-12-12T03:00:00.000Z" });
+  await f.service().run(); await f.db.exec(`UPDATE "CreditMoraExtensionCompliance" SET state='FULFILLED'`);
+  f.setTime("2026-12-12T15:00:00.000Z");
+  assert.equal((await f.service().run()).cancelled, 1);
+  assert.equal((await f.raw()).status, "CANCELLED"); assert.equal(f.messages, 0); assert.equal(f.requests.length, 0);
 });

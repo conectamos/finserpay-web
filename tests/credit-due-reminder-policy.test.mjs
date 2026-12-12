@@ -13,6 +13,28 @@ const credit = changes => ({ id: 42, clienteNombre: " Ana Prueba ", clienteTelef
   fechaPrimerPago: "2026-10-08", fechaProximoPago: "2026-10-08", abonos: [], ...changes });
 const payment = (valor, changes = {}) => ({ valor, fechaAbono: new Date("2026-10-07T13:00:00Z"), estado: "APROBADO", ...changes });
 
+test("the December 17 2026 cut excludes all three reminders, not other dates or years", () => {
+  for (const [campaign, date] of [["two_days_before_due", "2026-12-15"], ["before_due", "2026-12-16"], ["due_today", "2026-12-17"]]) {
+    const december = credit({ frecuenciaPago: "MENSUAL", fechaPrimerPago: "2026-12-17", fechaProximoPago: "2026-12-17" });
+    assert.equal(getCreditDueReminder(december, date, campaign), null);
+    assert.equal(getCreditDueReminder({ ...december, abonos: [payment(50)] }, date, campaign), null);
+  }
+  for (const [dueDate, before] of [["2026-12-16", "2026-12-15"], ["2026-12-18", "2026-12-17"],
+    ["2026-11-17", "2026-11-16"], ["2027-01-17", "2027-01-16"], ["2027-12-17", "2027-12-16"]]) {
+    assert.equal(getCreditDueReminder(credit({ frecuenciaPago: "MENSUAL", fechaPrimerPago: dueDate, fechaProximoPago: dueDate }), before)?.dueDate, dueDate);
+  }
+});
+
+test("the excluded cut follows the current unpaid installment, including a paid earlier installment and Bogotá's date", () => {
+  const december = credit({ frecuenciaPago: "MENSUAL", fechaPrimerPago: "2026-11-17", fechaProximoPago: "2026-12-17",
+    abonos: [payment(100, { fechaAbono: "2026-12-10" })] });
+  for (const [campaign, now] of [["two_days_before_due", "2026-12-16T04:59:59.999Z"],
+    ["before_due", "2026-12-17T04:59:59.999Z"], ["due_today", "2026-12-18T04:59:59.999Z"]])
+    assert.equal(getCreditDueReminder(december, new Date(now), campaign), null);
+  const moved = credit({ frecuenciaPago: "MENSUAL", fechaPrimerPago: "2026-12-17", fechaProximoPago: "2026-12-18" });
+  assert.equal(getCreditDueReminder(moved, "2026-12-16", "two_days_before_due")?.dueDate, "2026-12-18");
+});
+
 test("AD -1 selects a valid mobile and original installment identity, including historical credits", () => {
   const expected = { creditId: 42, installmentNumber: 1, dueDate: "2026-10-08", phone: "573000000042", name: "Ana Prueba" };
   assert.deepEqual(getCreditDueReminder(credit(), today), expected);

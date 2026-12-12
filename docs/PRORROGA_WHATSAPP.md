@@ -152,6 +152,13 @@ bloqueo automático de tres meses.
 
 ## Validación
 
+El aviso `prorroga_incumplida` sale en la ventana de las 10:00 a las 10:59,
+hora de Colombia. El cron lo intenta desde las 10:00 y puede recuperar trabajo
+durante esa hora. Las intenciones generadas después esperan las próximas
+10:00. El control se aplica al crear o rearmar la intención, al reservar
+pendientes anteriores y justo antes del envío. Fuera de horario sólo se
+concilian resultados persistidos; no se repite un POST incierto.
+
 La actualización de cuota y vencimiento aprobó 393 pruebas de la suite de
 mora, además de las 36 pruebas de plantilla/emisor y las 29 de Atención
 financiera (algunas pruebas de plantilla también forman parte de la suite de
