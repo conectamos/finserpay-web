@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { after, NextResponse } from "next/server";
 import { runSettlementDeliveryQueue } from "@/lib/ally-settlement-delivery-service";
 import { withSettlementDisplayNumbers } from "@/lib/credit-display-number-server";
+import { colombiaDateKey } from "@/lib/colombia-date";
 import {
   canCreateAllyPayment,
   getAllyPaymentAccess,
@@ -200,13 +201,22 @@ export async function GET(request: Request) {
           })
         : Promise.resolve(null),
     ]);
-    const preview =
+    const hasPayableMovements =
       previewResult &&
       (previewResult.items.length > 0 ||
         previewResult.recaudos.length > 0 ||
         previewResult.ajustesAnulacion.length > 0 ||
-        previewResult.ajustesRecaudoCentral.length > 0)
-        ? previewResult
+        previewResult.ajustesRecaudoCentral.length > 0);
+    // Like confirmed adjustments, unresolved annulments carry forward until
+    // reconciled. They remain informational and never authorize registration.
+    const anulacionesPorConciliar = previewResult
+      ? pending.anulacionesPorConciliar.filter(
+          (item) => colombiaDateKey(item.fechaAnulacion) <= previewResult.periodoFin
+        )
+      : [];
+    const preview =
+      previewResult && (hasPayableMovements || anulacionesPorConciliar.length > 0)
+        ? { ...previewResult, token: hasPayableMovements ? previewResult.token : null, anulacionesPorConciliar }
         : null;
 
     return response({

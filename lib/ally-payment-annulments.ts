@@ -30,7 +30,8 @@ type AnnulmentAdjustmentRow = {
   plataforma: string;
   sedeId: number;
   sedeNombre: string;
-  liquidacionOrigenId: number;
+  liquidacionOrigenId: number | null;
+  referenciaPagoExterno: string | null;
   valorDescuento: unknown;
   motivo: string;
 };
@@ -72,7 +73,8 @@ export type AllyPaymentAnnulmentAdjustmentLine = {
   aliadoId: number;
   aliadoNombre: string;
   aliado: { id: number; nombre: string };
-  liquidacionOrigenId: number;
+  liquidacionOrigenId: number | null;
+  origenExterno?: true;
   valorDescuento: number;
   motivo: string;
   estado: "PENDIENTE_DESCUENTO" | "DESCONTADO";
@@ -96,7 +98,8 @@ type StoredAnnulmentApplication = {
     plataforma: string;
     sedeId: number;
     sedeNombre: string;
-    liquidacionOrigenId: number;
+    liquidacionOrigenId: number | null;
+    referenciaPagoExterno?: string | null;
     motivo: string;
   };
 };
@@ -141,6 +144,7 @@ function serializePendingRow(
     aliadoNombre: row.aliadoNombre,
     aliado: { id: row.aliadoId, nombre: row.aliadoNombre },
     liquidacionOrigenId: row.liquidacionOrigenId,
+    ...(row.referenciaPagoExterno ? { origenExterno: true as const } : {}),
     valorDescuento: money(row.valorDescuento),
     motivo: row.motivo,
     estado: "PENDIENTE_DESCUENTO",
@@ -350,7 +354,7 @@ export async function loadPendingAllyPaymentAnnulmentAdjustments(
         adjustment."clienteNombre", adjustment."clienteDocumento",
         adjustment."imei", adjustment."equipo", adjustment."plataforma",
         adjustment."sedeId", adjustment."sedeNombre",
-        adjustment."liquidacionOrigenId", adjustment."valorDescuento",
+        adjustment."liquidacionOrigenId", adjustment."referenciaPagoExterno", adjustment."valorDescuento",
         adjustment."motivo"
       FROM public."AjusteAnulacionCreditoAliado" adjustment
       LEFT JOIN public."LiquidacionAliadoAjusteAnulacion" application
@@ -368,6 +372,7 @@ export async function loadPendingAllyPaymentAnnulmentAdjustments(
 type AnnulmentToReconcileRow = {
   creditoId: number;
   folio: string;
+  clienteDocumento: string | null;
   fechaAnulacion: Date;
   aliadoId: number;
   aliadoNombre: string;
@@ -388,7 +393,7 @@ export async function loadLegacyAllyPaymentAnnulmentsToReconcile(
   );
   const rows = await database.$queryRawUnsafe<AnnulmentToReconcileRow[]>(
     String.raw`
-      SELECT credit."id" AS "creditoId", credit."folio",
+      SELECT credit."id" AS "creditoId", credit."folio", credit."clienteDocumento",
         cancellation."fechaAnulacion",
         ally."id" AS "aliadoId", ally."nombre" AS "aliadoNombre",
         site."id" AS "sedeId", site."nombre" AS "sedeNombre",
@@ -416,6 +421,10 @@ export async function loadLegacyAllyPaymentAnnulmentsToReconcile(
         AND NOT EXISTS (
           SELECT 1 FROM public."LiquidacionAliadoCredito" paid_credit
           WHERE paid_credit."creditoId" = credit."id"
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public."AjusteAnulacionCreditoAliado" recorded
+          WHERE recorded."creditoId" = credit."id"
         )
       ORDER BY cancellation."fechaAnulacion" DESC, credit."id" DESC
     `,
@@ -454,6 +463,7 @@ export function serializeStoredAllyPaymentAnnulmentAdjustment(
     aliadoNombre: adjustment.aliadoNombre,
     aliado: { id: adjustment.aliadoId, nombre: adjustment.aliadoNombre },
     liquidacionOrigenId: adjustment.liquidacionOrigenId,
+    ...(adjustment.referenciaPagoExterno ? { origenExterno: true as const } : {}),
     valorDescuento: money(application.valorDescuento),
     motivo: adjustment.motivo,
     estado: "DESCONTADO",

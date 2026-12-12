@@ -143,3 +143,69 @@ test("the complete ally-payment startup can rerun after a paid central adjustmen
     `), /LiquidacionAliado_balance_check/);
   } finally { await database.close(); }
 });
+
+test("startup preserves native annulments and permits only documented external origins", async () => {
+  const database = new PGlite();
+  try {
+    await createFixture(database);
+    await database.exec(baseStatements.find(statement => statement.includes('CREATE TABLE IF NOT EXISTS public."LiquidacionAliadoCredito"')));
+    await database.exec(baseStatements.find(statement => statement.includes('CREATE TABLE IF NOT EXISTS public."AjusteAnulacionCreditoAliado"')));
+    await database.exec(`
+      ALTER TABLE public."AjusteAnulacionCreditoAliado"
+        DROP COLUMN "referenciaPagoExterno",
+        ALTER COLUMN "liquidacionCreditoOrigenId" SET NOT NULL,
+        ALTER COLUMN "liquidacionOrigenId" SET NOT NULL;
+      INSERT INTO public."LiquidacionAliadoCredito" (
+        "id", "liquidacionId", "creditoId", "fechaCredito", "folio", "clienteNombre",
+        "clienteDocumento", "imei", "equipo", "plataforma", "valorVenta", "creditoAutorizado",
+        "cuotaInicial", "porcentajeIntermediacion", "valorIntermediacion", "valorPagar"
+      ) VALUES (101, 100, 4100, '2026-10-07', 'QA-NATIVO', 'Cliente QA', '00123456789',
+        '035000000000001', 'Equipo QA', 'ANDROID', 1000, 800, 200, 10, 80, 720);
+      INSERT INTO public."AjusteAnulacionCreditoAliado" (
+        "creditoId", "liquidacionCreditoOrigenId", "aliadoId", "aliadoNombre", "fechaAnulacion",
+        "fechaAnulacionFuente", "folio", "clienteNombre", "clienteDocumento", "imei", "equipo",
+        "plataforma", "sedeId", "sedeNombre", "liquidacionOrigenId", "valorDescuento", "motivo", "creadoPorNombre"
+      ) VALUES (4100, 101, 2, 'Aliado QA', '2026-10-09', 'OBSERVACION_ADMIN', 'QA-NATIVO',
+        'Cliente QA', '00123456789', '035000000000001', 'Equipo QA', 'ANDROID', 20,
+        'Sede QA', 100, 720, 'Anulación QA', 'Administrador QA');
+      INSERT INTO public."Credito" ("id", "estado", "sedeId", "clienteDocumento", "imei")
+      SELECT id, 'ANULADO', 20, '00123456789', '035000000000001' FROM generate_series(4200, 4203) AS id;
+    `);
+    await runStartup(database);
+
+    const insert = (creditId, itemId, settlementId, externalReference) => database.query(`
+      INSERT INTO public."AjusteAnulacionCreditoAliado" (
+        "creditoId", "liquidacionCreditoOrigenId", "aliadoId", "aliadoNombre", "fechaAnulacion",
+        "fechaAnulacionFuente", "folio", "clienteNombre", "clienteDocumento", "imei", "equipo",
+        "plataforma", "sedeId", "sedeNombre", "liquidacionOrigenId", "valorDescuento", "motivo",
+        "creadoPorNombre", "referenciaPagoExterno"
+      ) VALUES ($1, $2, 2, 'Aliado QA', '2026-12-10', 'OBSERVACION_ADMIN', 'QA-EXTERNO',
+        'Cliente QA', '00123456789', '035000000000001', 'Equipo QA', 'ANDROID',
+        20, 'Sede QA', $3, 720, 'Anulación QA', 'Administrador QA', $4)
+    `, [creditId, itemId, settlementId, externalReference]);
+    for (const origin of [
+      [null, null, null], [null, null, " \t\n "], [101, null, "Comprobante QA"],
+      [null, 100, "Comprobante QA"], [101, 100, "Comprobante QA"],
+    ]) {
+      await assert.rejects(insert(4202, ...origin), /AjusteAnulacionCreditoAliado_origen_check/);
+    }
+    await insert(4200, null, null, "Comprobante externo QA-01");
+    await insert(4201, null, null, "Comprobante externo QA-02");
+    await assert.rejects(insert(4200, null, null, "Otro comprobante"), /AjusteAnulacionCreditoAliado_creditoId_key/);
+    await assert.rejects(insert(4202, 999, 100, null), /AjusteAnulacionCreditoAliado_origenCredito_fkey/);
+    await assert.rejects(insert(4203, 101, 999, null), /AjusteAnulacionCreditoAliado_origenCredito_key|AjusteAnulacionCreditoAliado_origenLiquidacion_fkey/);
+
+    const readOrigins = async () => (await database.query(`
+      SELECT "creditoId", "liquidacionCreditoOrigenId", "liquidacionOrigenId", "referenciaPagoExterno"
+      FROM public."AjusteAnulacionCreditoAliado" ORDER BY "creditoId"
+    `)).rows.map(row => Object.values(row));
+    const origins = [
+      [4100, 101, 100, null],
+      [4200, null, null, "Comprobante externo QA-01"],
+      [4201, null, null, "Comprobante externo QA-02"],
+    ];
+    assert.deepEqual(await readOrigins(), origins);
+    await runStartup(database);
+    assert.deepEqual(await readOrigins(), origins);
+  } finally { await database.close(); }
+});

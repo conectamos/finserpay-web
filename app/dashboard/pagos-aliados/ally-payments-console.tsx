@@ -666,7 +666,7 @@ function AnnulmentAdjustmentItems({
             <tr>
               <th>Fecha anulación</th><th>Crédito</th><th>Cliente / Cédula</th>
               <th>Sede</th><th>Equipo / IMEI</th><th>Plataforma</th>
-              <th>Liquidación original</th><th>Motivo</th>
+              <th>Origen del pago</th><th>Motivo</th>
               <th className={styles.moneyColumn}>Valor descontado</th><th>Estado</th>
             </tr>
           </thead>
@@ -679,7 +679,9 @@ function AnnulmentAdjustmentItems({
                 <td className={styles.siteCell}>{item.sedeNombre || "Sede sin nombre"}</td>
                 <td><div className={styles.equipmentCell}><PlatformIcon platform={String(item.plataforma).toUpperCase() === "ANDROID" ? "ANDROID" : "IPHONE"} /><div><span>{item.equipo || "Sin referencia"}</span><small>IMEI: {item.imei?.replace(/[.\s]/g, "") || "Sin IMEI"}</small></div></div></td>
                 <td>{platformLabel(item.plataforma)}</td>
-                <td className={styles.originSettlement}>{item.liquidacionOrigenId == null ? "—" : `LA-${item.liquidacionOrigenId}`}</td>
+                <td className={styles.originSettlement}>
+                  {item.origenExterno ? "Pago externo" : item.liquidacionOrigenId == null ? "—" : `LA-${item.liquidacionOrigenId}`}
+                </td>
                 <td className={styles.annulmentReason}>{item.motivo || "Anulación aprobada"}</td>
                 <td className={`${styles.moneyColumn} ${styles.annulmentAmount}`}>− {formatMoney(item.valorDescuento)}</td>
                 <td className={styles.statusCell}><StatusPill tone="danger">{statusLabel(item.estado)}</StatusPill></td>
@@ -712,7 +714,10 @@ function AnnulmentsToReconcile({ items }: { items: PaymentAnnulmentReconciliatio
           <tbody>
             {items.map((item) => (
               <tr key={item.creditoId}>
-                <td><strong>{creditDisplayNumber(item)}</strong></td>
+                <td>
+                  <strong>{creditDisplayNumber(item)}</strong>
+                  {item.clienteDocumento ? <small>Cédula {item.clienteDocumento}</small> : null}
+                </td>
                 <td>
                   <strong>{item.aliadoNombre}</strong>
                   <small>{item.sedeNombre}</small>
@@ -911,6 +916,8 @@ export default function AllyPaymentsConsole({
   const historyTriggerRef = useRef<HTMLElement | null>(null);
   const collectionsSectionRef = useRef<HTMLElement>(null);
   const [preview, setPreview] = useState<PaymentPreview | null>(null);
+  const previewToken = preview?.previewToken || preview?.token;
+  const previewAnnulmentsToReconcile = preview?.anulacionesPorConciliar ?? [];
   const [previewRequested, setPreviewRequested] = useState(false);
   const [selectedAllyId, setSelectedAllyId] = useState(
     initialAdminCentral ? "" : initialAllyId ? String(initialAllyId) : ""
@@ -1153,7 +1160,7 @@ export default function AllyPaymentsConsole({
       setNotice({ tone: "error", text: validationMessage });
       return;
     }
-    if (!preview) {
+    if (!previewToken) {
       setNotice({ tone: "error", text: "Genera una previsualizacion vigente antes de registrar." });
       return;
     }
@@ -1177,7 +1184,6 @@ export default function AllyPaymentsConsole({
 
   const submitSettlement = async () => {
     if (submittingRef.current) return;
-    const previewToken = preview?.previewToken || preview?.token;
     if (!preview || !previewToken || !pendingMutationId) {
       setConfirmOpen(false);
       setNotice({
@@ -1502,12 +1508,12 @@ export default function AllyPaymentsConsole({
 
           {!previewLoading && preview ? (
             <>
-              <div className={styles.previewStatus} role="status">
-                <CheckCircle2 size={26} aria-hidden="true" />
-                <strong>Previsualización lista</strong>
+              <div className={previewToken ? styles.previewStatus : `${styles.previewStatus} ${styles.previewStatusReconciliation}`} role="status">
+                {previewToken ? <CheckCircle2 size={26} aria-hidden="true" /> : <Info size={26} aria-hidden="true" />}
+                <strong>{previewToken ? "Previsualización lista" : "Revisión de la liquidación"}</strong>
                 <span className={styles.previewPeriod}>{effectiveAllyName} · {formatDate(preview.periodoInicio || fechaInicio)} al {formatDate(preview.periodoFin || fechaFin)}</span>
                 <div className={styles.previewStatusActions}>
-                  <span className={styles.readyCount}>{formatNumber(adjustedPreviewSummary?.total?.numeroCreditos)} créditos</span>
+                  {previewToken ? <span className={styles.readyCount}>{formatNumber(adjustedPreviewSummary?.total?.numeroCreditos)} créditos</span> : null}
                   {adjustmentState.adjustments.length > 0 ? (
                     <Badge tone="positive">
                       {formatNumber(adjustmentState.adjustments.length)} tasas modificadas
@@ -1515,8 +1521,11 @@ export default function AllyPaymentsConsole({
                   ) : null}
                   {previewAnnulmentAdjustments.length > 0 ? (
                     <Badge tone="danger">
-                      {formatNumber(previewAnnulmentAdjustments.length)} créditos anulados
+                      {formatNumber(previewAnnulmentAdjustments.length)} {previewAnnulmentAdjustments.length === 1 ? "crédito anulado" : "créditos anulados"}
                     </Badge>
+                  ) : null}
+                  {previewAnnulmentsToReconcile.length > 0 ? (
+                    <Badge tone="warning">{formatNumber(previewAnnulmentsToReconcile.length)} por conciliar</Badge>
                   ) : null}
                   {previewCentralCollectionAdjustments.length > 0 ? (
                     <Badge tone="positive">
@@ -1540,18 +1549,16 @@ export default function AllyPaymentsConsole({
                 </div>
               </div>
 
-              <SettlementSummary summary={adjustedPreviewSummary}
-                totalPagarCreditos={previewGrossTotal}
-                totalRecaudosAliado={previewCollectionsTotal}
-                totalAjustesAnulacion={previewAnnulmentTotal}
-                totalAjustesRecaudoCentral={previewCentralCollectionAdjustmentTotal}
-              />
-              {adjustedPreviewItems.length > 0 ? (
-                <SettlementCreditItems
-                  key={preview.previewToken || preview.token || "preview"}
-                  items={adjustedPreviewItems}
-                  intermediationEditor={intermediationEditor}
+              {previewToken ? (
+                <SettlementSummary summary={adjustedPreviewSummary}
+                  totalPagarCreditos={previewGrossTotal}
+                  totalRecaudosAliado={previewCollectionsTotal}
+                  totalAjustesAnulacion={previewAnnulmentTotal}
+                  totalAjustesRecaudoCentral={previewCentralCollectionAdjustmentTotal}
                 />
+              ) : null}
+              {previewAnnulmentsToReconcile.length > 0 ? (
+                <AnnulmentsToReconcile items={previewAnnulmentsToReconcile} />
               ) : null}
               {previewAnnulmentAdjustments.length > 0 ? (
                 <AnnulmentAdjustmentItems
@@ -1559,13 +1566,20 @@ export default function AllyPaymentsConsole({
                   emptyDescription="No se encontraron créditos pagados y anulados pendientes de descuento dentro del período."
                 />
               ) : null}
+              {adjustedPreviewItems.length > 0 ? (
+                <SettlementCreditItems
+                  key={previewToken || "preview"}
+                  items={adjustedPreviewItems}
+                  intermediationEditor={intermediationEditor}
+                />
+              ) : null}
               <CentralCollectionAdjustmentItems
                 items={previewCentralCollectionAdjustments}
               />
-              <details className={styles.previewCollections}>
+              {previewToken ? <details className={styles.previewCollections}>
                 <summary><WalletCards size={18} aria-hidden="true" />Recaudos del aliado <span className={styles.countBadge}>{formatNumber(previewCollections.length)}</span><span className={styles.collectionsTotal}>{formatMoney(previewCollectionsTotal)}</span><ChevronRight size={18} aria-hidden="true" /></summary>
                 <CollectionItems items={previewCollections} emptyDescription="No se encontraron recaudos recibidos por sedes de este aliado dentro del período." />
-              </details>
+              </details> : null}
 
               {Object.keys(adjustmentState.errors).length > 0 ? (
                 <p className="mt-3 text-sm font-semibold text-[var(--fp-danger)]" role="alert">
@@ -1573,7 +1587,7 @@ export default function AllyPaymentsConsole({
                 </p>
               ) : null}
 
-              <Card className={styles.registerCard}>
+              {previewToken ? <Card className={styles.registerCard}>
                 <div className={styles.registerRow}>
                   <label>
                     <span className="mb-2 flex items-center gap-2 text-sm font-bold text-[var(--fp-graphite)]">
@@ -1600,8 +1614,7 @@ export default function AllyPaymentsConsole({
                     disabled={
                       submitting || confirmOpen ||
                       !approvalNumber.trim() ||
-                      Object.keys(adjustmentState.errors).length > 0 ||
-                      !(preview.previewToken || preview.token)
+                      Object.keys(adjustmentState.errors).length > 0
                     }
                   >
                     <WalletCards className="h-4 w-4" aria-hidden="true" />
@@ -1612,12 +1625,7 @@ export default function AllyPaymentsConsole({
                         : `Registrar pago por ${formatMoney(previewTotal)}`}
                   </Button>
                 </div>
-                {!(preview.previewToken || preview.token) ? (
-                  <p className="mt-3 text-sm font-semibold text-[var(--fp-danger)]" role="alert">
-                    Esta previsualizacion no tiene token de confirmacion. Actualiza la consulta antes de continuar.
-                  </p>
-                ) : null}
-              </Card>
+              </Card> : null}
             </>
           ) : null}
 
@@ -1702,7 +1710,7 @@ export default function AllyPaymentsConsole({
         />
       </section>}
       <ConfirmDialog
-        open={confirmOpen}
+        open={confirmOpen && Boolean(previewToken)}
         title={previewIsConsignment ? "Confirmar consignacion del aliado" : "Confirmar liquidacion"}
         description={`Se registrara ${previewIsConsignment ? "una consignacion de" : previewIsZero ? "una conciliacion en cero para" : "un pago a"} ${effectiveAllyName}${previewIsZero ? "" : ` por ${formatMoney(previewTotal)}`}, correspondiente al periodo ${formatDate(fechaInicio)} al ${formatDate(
           fechaFin

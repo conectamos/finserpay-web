@@ -102,7 +102,9 @@ test("el esquema conserva un evento pendiente y una aplicacion inmutable e idemp
   const settlement = modelBlock("LiquidacionAliado");
 
   assert.match(pending, /creditoId\s+Int\s+@unique/);
-  assert.match(pending, /liquidacionCreditoOrigenId\s+Int\s+@unique/);
+  assert.match(pending, /liquidacionCreditoOrigenId\s+Int\?\s+@unique/);
+  assert.match(pending, /liquidacionOrigenId\s+Int\?/);
+  assert.match(pending, /referenciaPagoExterno\s+String\?\s+@db\.VarChar\(500\)/);
   assert.match(pending, /valorDescuento\s+Decimal/);
   assert.match(pending, /fechaAnulacion\s+DateTime/);
   assert.match(applied, /ajusteId\s+Int\s+@unique/);

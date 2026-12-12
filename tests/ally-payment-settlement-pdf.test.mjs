@@ -380,7 +380,7 @@ test("el PDF pagina todos los descuentos por anulaciones y repite sus encabezado
   assert.ok(adjustmentPages.length >= 2);
   adjustmentPages.forEach(page => {
     assert.match(page, /Fecha anulación/);
-    assert.match(page, /Liq\. original/);
+    assert.match(page, /Origen del pago/);
     assert.match(page, /Descuento/);
   });
   const text = pages.join(" ");
@@ -480,6 +480,7 @@ function pdfRouteFixture(snapshot, access) {
       clienteNombre: item.clientName, clienteDocumento: item.clientDocument,
       equipo: item.equipment, imei: item.imei, plataforma: item.platform,
       sedeNombre: item.siteName, liquidacionOrigenId: item.sourceSettlementId,
+      origenExterno: item.sourceIsExternal,
       valorDescuento: item.discountValue, motivo: item.reason, estado: item.status,
     })),
     ajustesRecaudoCentral: snapshot.centralCollectionAdjustments.map(item => ({
@@ -583,4 +584,24 @@ test("el comprobante rechaza sesiones sin autorización antes de consultar el hi
     assert.equal(response.status, status);
     assert.deepEqual(api.calls, []);
   }
+});
+
+test("el comprobante identifica el pago externo y mantiene el descuento en el saldo neto", async () => {
+  const external = { ...savedAnnulment(0, 753_250), sourceSettlementId: null, sourceIsExternal: true };
+  const internal = savedAnnulment(1, 46_750);
+  const snapshot = savedSnapshot([], [], [external, internal]);
+  const api = pdfRouteFixture(snapshot, { ok: true, kind: "ALLY_ADMIN", allyId: 7 });
+  const response = await api.get(new Request("https://qa.invalid/api/pagos-aliados/901/comprobante"), {
+    params: Promise.resolve({ id: "901" }),
+  });
+  assert.equal(response.status, 200);
+
+  const text = await pdfText(Buffer.from(await response.arrayBuffer()));
+  assert.match(text, /Pago externo/);
+  assert.match(text, /LA-441/);
+  assert.doesNotMatch(text, /LA-null/);
+  assert.match(text, /753\.250/);
+  const [, pdfInput] = api.calls.find(([name]) => name === "pdf");
+  assert.equal(pdfInput.totalAnnulmentAdjustments, 800_000);
+  assert.equal(pdfInput.netBalance, -800_000);
 });

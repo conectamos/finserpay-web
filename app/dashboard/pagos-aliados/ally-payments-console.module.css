@@ -50,6 +50,8 @@
 .previewStatus { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 12px 18px; margin: 15px 0; border: 1px solid #cce9cf; border-radius: 10px; background: #f5fcf5; }
 .previewStatus > svg { color: #139830; fill: #139830; stroke: white; flex-shrink: 0; }
 .previewStatus > strong { font-size: 16px; white-space: nowrap; }
+.previewStatusReconciliation { border-color: var(--fp-border); background: var(--fp-amber-soft); }
+.previewStatusReconciliation > svg { color: var(--fp-amber); fill: none; stroke: currentColor; }
 .previewPeriod { color: #536078; border-left: 1px solid #b9c9bd; padding-left: 14px; font-size: 13px; }
 .previewStatusActions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .previewStatusActions button { font-size: 11px; padding: 4px 8px; min-height: 40px; }

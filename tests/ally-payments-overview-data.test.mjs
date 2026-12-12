@@ -100,7 +100,12 @@ function harness({
       calls.push(["sql", sql, plain(values)]);
       return sql.includes('FROM public."CreditoAbono"') ? collections : credits;
     },
-    aliado: { findMany: async () => [{ id: 7, nombre: "Aliado QA", codigo: "QA", activo: true }] },
+    aliado: {
+      findMany: async () => [{ id: 7, nombre: "Aliado QA", codigo: "QA", activo: true }],
+      async findUnique({ where }) {
+        return where.id === 7 ? { id: 7, nombre: "Aliado QA", codigo: "QA", activo: true } : null;
+      },
+    },
     creditSadminRegistration: {
       async findMany({ where }) {
         return sadminRegistrations.filter(registration =>
@@ -146,6 +151,7 @@ function harness({
         runSettlementDeliveryQueue: () => rejectDelivery("dispatch"),
       },
       "@/lib/credit-display-number-server": displayNumbers,
+      "@/lib/colombia-date": dates,
       "@/lib/ally-payment-access": {
         getAllyPaymentAccess: async () => ({ ok: true, kind, allyId, user: { id: 4, nombre: "Administrador QA" } }),
         canCreateAllyPayment: access => access.kind === "CENTRAL_ADMIN",
@@ -312,4 +318,98 @@ test("GET permite al administrador central revisar anulaciones históricas sin d
   assert.deepEqual(api.calls.filter(([name]) => name === "legacy-annulments"), [["legacy-annulments", 7]],
     "Consultar como aliado no debe leer casos internos de conciliación.");
   assert.deepEqual(api.deliveryCalls, []);
+});
+
+const historicalAnnulmentForPreview = {
+  creditoId: 1201,
+  folio: "QA-HISTORICO-1201",
+  clienteDocumento: "0000001201",
+  fechaAnulacion: "2026-12-12T04:59:59.999Z",
+  aliadoId: 7,
+  aliadoNombre: "Aliado QA",
+  sedeId: 4,
+  sedeNombre: "Sede QA",
+  plataforma: "IPHONE",
+};
+
+test("GET muestra anulaciones por conciliar en una previsualización sin movimientos liquidables", async () => {
+  const historical = historicalAnnulmentForPreview;
+  const older = {
+    ...historical,
+    creditoId: 1202,
+    folio: "QA-HISTORICO-1202",
+    fechaAnulacion: "2026-12-10T04:30:00.000Z",
+  };
+  const future = {
+    ...historical,
+    creditoId: 1203,
+    folio: "QA-HISTORICO-1203",
+    fechaAnulacion: "2026-12-12T05:00:00.000Z",
+  };
+  const api = harness({
+    legacyAnnulments: [
+      historical,
+      older,
+      future,
+      { ...historical, creditoId: 1204, aliadoId: 8 },
+    ],
+    sadminRegistrations: [{ creditoId: 1201, numeroCredito: "900001201", numeroCreditoConfirmado: true }],
+  });
+  const url =
+    "https://finserpay.test/api/pagos-aliados?aliadoId=7&fechaInicio=2026-12-11&fechaFin=2026-12-11";
+  const centralResponse = await api.routeFor("CENTRAL_ADMIN", null).GET(new Request(url));
+  assert.equal(centralResponse.status, 200);
+  const { pending, preview, settlements } = await centralResponse.json();
+  assert.deepEqual(preview.anulacionesPorConciliar, [
+    { ...historical, numeroCreditoVisible: "900001201" },
+    { ...older, numeroCreditoVisible: older.folio },
+  ]);
+  assert.deepEqual(pending.anulacionesPorConciliar.map(row => row.creditoId), [1201, 1202, 1203]);
+  assert.equal(preview.token, null);
+  assert.deepEqual(preview.items, []);
+  assert.deepEqual(preview.recaudos, []);
+  assert.deepEqual(preview.ajustesAnulacion, []);
+  assert.deepEqual(preview.ajustesRecaudoCentral, []);
+  assert.equal(preview.numeroAjustesAnulacion, 0);
+  assert.equal(preview.totalAjustesAnulacion, 0);
+  assert.equal(preview.saldoNeto, 0);
+  assert.deepEqual(settlements, []);
+
+  const allyResponse = await api.routeFor("ALLY_ADMIN", 7).GET(new Request(url));
+  assert.equal(allyResponse.status, 200);
+  const ally = await allyResponse.json();
+  assert.equal(ally.preview, null);
+  assert.deepEqual(ally.pending.anulacionesPorConciliar, []);
+  assert.deepEqual(api.calls.filter(([name]) => name === "legacy-annulments"), [["legacy-annulments", 7]]);
+  assert.deepEqual(api.deliveryCalls, []);
+});
+
+test("una anulación por conciliar conserva el importe y el token de los movimientos liquidables", async () => {
+  const movements = {
+    credits: [creditRow],
+    collections: [collectionRow],
+    verifiedAnnulments: [{ creditoId: 1205, folio: "QA-LIQUIDADO-1205", valorDescuento: 152.31 }],
+  };
+  const withoutHistorical = harness(movements);
+  const withHistorical = harness({ ...movements, legacyAnnulments: [historicalAnnulmentForPreview] });
+  const url =
+    "https://finserpay.test/api/pagos-aliados?aliadoId=7&fechaInicio=2026-09-01&fechaFin=2026-12-11";
+  const baselineResponse = await withoutHistorical.routeFor("CENTRAL_ADMIN", null).GET(new Request(url));
+  const updatedResponse = await withHistorical.routeFor("CENTRAL_ADMIN", null).GET(new Request(url));
+  assert.equal(baselineResponse.status, 200);
+  assert.equal(updatedResponse.status, 200);
+  const { preview: baseline } = await baselineResponse.json();
+  const { preview: updated } = await updatedResponse.json();
+  assert.deepEqual(updated.anulacionesPorConciliar, [
+    { ...historicalAnnulmentForPreview, numeroCreditoVisible: historicalAnnulmentForPreview.folio },
+  ]);
+  assert.ok(baseline.token);
+  assert.equal(updated.token, baseline.token);
+  assert.deepEqual(updated.ajustesAnulacion, baseline.ajustesAnulacion);
+  assert.equal(updated.numeroAjustesAnulacion, 1);
+  assert.equal(updated.totalAjustesAnulacion, 152.31);
+  assert.equal(updated.saldoNeto, 404.45);
+  assert.equal(updated.saldoNeto, baseline.saldoNeto);
+  assert.deepEqual(withoutHistorical.deliveryCalls, []);
+  assert.deepEqual(withHistorical.deliveryCalls, []);
 });

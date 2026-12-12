@@ -27,6 +27,10 @@ await import("./ensure-credit-approval-document-refresh-schema.mjs");
 await import("./ensure-credit-approval-data-schema.mjs");
 await import("./ensure-credit-approval-call-schema.mjs");
 await import("./ensure-credit-sadmin-schema.mjs");
+if (process.env.FINSERPAY_APPLY_HISTORICAL_ANNULMENT_20261211 === "1") {
+  const { registerAuthorizedHistoricalAnnulment } = await import("./register-authorized-historical-annulment.mjs");
+  await registerAuthorizedHistoricalAnnulment();
+}
 await import("./ensure-credit-mass-imei-correction-schema.mjs");
 await import("./repair-credit-device-replacement-20260918.mjs");
 await import("./correct-historic-mass-credit-first-payments-20260925.mjs");
