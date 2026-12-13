@@ -75,6 +75,7 @@ import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import CreditPrincipalPaymentPanel from "@/app/dashboard/creditos/credit-principal-payment-panel";
 import CreditHistoricalPlanCorrectionPanel from "@/app/dashboard/creditos/credit-historical-plan-correction-panel";
 import CreditInformativeBalancePanel from "./credit-informative-balance-panel";
+import ClientWarrantyPanel from "@/app/dashboard/clientes/client-warranty-panel";
 import type { CreditInformativeBalanceResult } from "@/lib/credit-informative-balance";
 import {
   Button,
@@ -7258,10 +7259,17 @@ export default function CreditFactoryConsole({
     setSimulatorPlanResetGeneration((current) => current + 1);
   };
 
-  const loadCredits = async (preserveSelected = true, searchValue = activeSearch) => {
+  const loadCredits = async (
+    preserveSelected = true,
+    searchValue = activeSearch,
+    creditIdFromLink: number | null = null,
+  ) => {
     try {
       setLoadingList(true);
       const trimmedSearch = searchValue.trim();
+      const preferredCreditId = creditIdFromLink ?? (preserveSelected ? selectedId : null);
+      const exactDossierLookup = embeddedClientLookup && !trimmedSearch;
+      const requestedCreditId = paymentsView || exactDossierLookup ? preferredCreditId : null;
 
       if (!canSearchCreditsInCurrentView) {
         setActiveSearch("");
@@ -7271,7 +7279,7 @@ export default function CreditFactoryConsole({
         return;
       }
 
-      if (lookupMode && !trimmedSearch) {
+      if (lookupMode && !trimmedSearch && !requestedCreditId) {
         setActiveSearch("");
         setCredits([]);
         setSelectedId(null);
@@ -7280,7 +7288,7 @@ export default function CreditFactoryConsole({
         return;
       }
 
-      if (paymentsView && !trimmedSearch && !selectedId) {
+      if (paymentsView && !trimmedSearch && !requestedCreditId) {
         setActiveSearch("");
         setCredits([]);
         setShowPaymentResults(true);
@@ -7299,8 +7307,8 @@ export default function CreditFactoryConsole({
         params.set("search", trimmedSearch);
       }
 
-      if (paymentsView && preserveSelected && selectedId) {
-        params.set("id", String(selectedId));
+      if (requestedCreditId) {
+        params.set("id", String(requestedCreditId));
       }
 
       const result = await requestJson<CreditListResponse>(`/api/creditos?${params.toString()}`);
@@ -7314,11 +7322,10 @@ export default function CreditFactoryConsole({
       let nextSelectedId: number | null = null;
 
       if (
-        preserveSelected &&
-        selectedId &&
-        result.data.items.some((item) => item.id === selectedId)
+        preferredCreditId &&
+        result.data.items.some((item) => item.id === preferredCreditId)
       ) {
-        nextSelectedId = selectedId;
+        nextSelectedId = preferredCreditId;
       } else if (paymentsView) {
         nextSelectedId =
           trimmedSearch && result.data.items.length === 1
@@ -7344,6 +7351,9 @@ export default function CreditFactoryConsole({
         setShowLookupDetail(clientLookupMode ? false : nextSelectedId !== null);
         if (nextSelectedId !== null) {
           focusSelectedCreditPanel();
+        }
+        if (requestedCreditId && !nextSelectedId) {
+          setNotice({ text: "No pudimos abrir el expediente solicitado.", tone: "red" });
         }
       }
     } catch (error) {
@@ -7537,7 +7547,7 @@ export default function CreditFactoryConsole({
       return;
     }
 
-    void loadCredits(Boolean(initialSelectedId), normalizedInitialSearch);
+    void loadCredits(Boolean(initialSelectedId), normalizedInitialSearch, initialSelectedId);
   }, [
     canSearchCreditsInCurrentView,
     initialSelectedId,
@@ -19605,6 +19615,10 @@ export default function CreditFactoryConsole({
 
                     </div>
                   </>
+                )}
+
+                {embeddedClientLookup && (
+                  <ClientWarrantyPanel key={selectedCredit.id} creditId={selectedCredit.id} canOpen={!isCreditAnnulled(selectedCredit.estado)} />
                 )}
 
                 {clientLookupMode ? (

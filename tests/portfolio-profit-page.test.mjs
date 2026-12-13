@@ -17,7 +17,10 @@ const now=new Date("2026-09-26T17:00:00Z");
 class FixedDate extends Date { constructor(...args){super(...(args.length?args:[now]));} }
 const allies=[{id:1,nombre:"Aliado uno",codigo:"UNO",redescuentoPorcentaje:10,redescuentoAndroidPorcentaje:10,redescuentoIphonePorcentaje:10},{id:2,nombre:"Aliado dos",codigo:"DOS",redescuentoPorcentaje:10,redescuentoAndroidPorcentaje:10,redescuentoIphonePorcentaje:10}];
 const styles = new Proxy({}, { get: (_, name) => String(name) });
-const Link = ({ children, href, ...props }) => jsxRuntime.jsx("a", { ...props, href, children });
+const Link = ({ children, href, ...props }) => {
+ delete props.prefetch;
+ return jsxRuntime.jsx("a", { ...props, href, children });
+};
 const Icon = () => jsxRuntime.jsx("svg", {});
 const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", {
  "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
@@ -46,7 +49,7 @@ function credit(id,{paid=false,historical=false,late=false,ally=1,platform="IPHO
  const capital=historical?1_000_000:2_000_000,total=capital*1.2;
  return {id,folio:`QA-${id}`,clienteNombre:`Cliente ${id}`,clienteDocumento:String(id),estado:annulled?"ANULADO":"ACTIVO",referenciaEquipo:`Equipo ${id}`,equipoMarca:platform==="IPHONE"?"Apple":"Samsung",contratoSnapshot:{equipo:{plataforma:platform}},cuotaInicial:0,saldoBaseFinanciado:capital,valorEquipoTotal:capital,valorFianza:0,valorInteres:capital*.2,montoCredito:total,valorCuota:total,plazoMeses:1,frecuenciaPago:"MENSUAL",fechaPrimerPago:late?"2026-09-01":"2026-10-26",fechaProximoPago:late?"2026-09-01":"2026-10-26",pazYSalvoEmitidoAt:paid?now:null,abonos:paid?[{valor:total,fechaAbono:now}]:historical?[]:[{valor:200_000,fechaAbono:now}],sede:{nombre:"Sede",aliado:allies[ally-1]},liquidacionAliadoCredito:historical?null:{valorPagar:paid?1_700_000:1_800_000,valorIntermediacion:paid?300_000:200_000,estado:"PAGADO",liquidacion:{estado:"PAGADA",saldoNeto:100}},vendedor:null};
 }
-async function render({rows,params={},central=true,ownAlly=1}={}){
+async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
  const calls={};const captured={};let navigation;
  const fits=(row,where)=>!where||(!where.sede||row.sede.aliado.id===where.sede.aliadoId)&&(!where.id||where.id.in.includes(row.id))&&(!where.AND||where.AND.every(w=>fits(row,w)));
  const prisma={aliado:{findMany:async()=>central?allies:allies.filter(x=>x.id===ownAlly)},credito:{findMany:async args=>{if(args.include)calls.credit=args;return rows.filter(r=>fits(r,args.where));}},gastoCartera:{findMany:async args=>{calls.expense=args;return [{valor:100_000}];}}};
@@ -56,6 +59,11 @@ async function render({rows,params={},central=true,ownAlly=1}={}){
   "@/lib/prisma":{default:prisma}, "@/lib/credit-assigned-seller":{resolveCreditAssignedAdministrator:()=>null},
   "@/lib/dashboard-access":{requireAdminDashboardAccess:async()=>({session:{aliadoAccesoCodigo:central?"FINSERPAY":"UNO",aliadoAccesoId:ownAlly,nombre:"Prueba",rolNombre:"ADMIN"}})},
   "@/lib/credit-display-number-server":{getCreditDisplayNumbers:async()=>new Map(),withCreditDisplayNumber:x=>x},
+  "@/lib/credit-warranty-storage":{CREDIT_WARRANTY_ALERT_DAYS:30,getOpenCreditWarranties:async where=>{
+    calls.warranties=where;
+    const scopedIds=new Set(rows.filter(row=>fits(row,where)).map(row=>row.id));
+    return warranties.filter(warranty=>scopedIds.has(warranty.creditId));
+  }},
   "@/lib/aliados":{ALIADO_FINSER_PAY:{codigo:"FINSERPAY"},ensureAliadoSchema:async()=>{},isFinserPayCentralAlly:x=>x==="FINSERPAY",resolveRedescuentoPercentageByPlatform:(ally,platform)=>platform==="IPHONE"?ally.redescuentoIphonePorcentaje:ally.redescuentoAndroidPorcentaje},
   "@/app/_components/finser-ui":ui, "../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},
   "./cartera.module.css":{default:styles}, "./portfolio-tabs":portfolioTabsModule,
@@ -68,6 +76,23 @@ async function render({rows,params={},central=true,ownAlly=1}={}){
  return {captured,calls,html,element,navigation,summary:panels?.summary??element,financial:panels?.financial,investment:findMetric(panels?.financial??element,"Inversión acumulada")};
 }
 const fixtures=()=>[credit(1),credit(2,{paid:true}),credit(3,{historical:true,late:true,ally:2,platform:"ANDROID"}),credit(4,{annulled:true})];
+
+test("las garantías abiertas se muestran con los filtros de Cartera, incluyendo créditos al día",async()=>{
+ const rows=[credit(1),credit(2,{late:true}),credit(3,{platform:"ANDROID"}),credit(4,{ally:2}),credit(5,{annulled:true})];
+ const warranties=rows.map(row=>({id:`warranty-${row.id}`,creditId:row.id,receivedOn:"2026-08-27",daysOpen:30,
+  customerName:row.clienteNombre,folio:row.folio,device:row.referenciaEquipo,branchName:row.sede.nombre,allyName:row.sede.aliado.nombre}));
+ const {html,calls}=await render({rows,warranties,central:false,params:{aliadoId:"2",plataforma:"IPHONE"}});
+ assert.equal(calls.warranties.AND[0].sede.aliadoId,1);
+ assert.deepEqual([...calls.warranties.AND[1].id.in],[1,2,5]);
+ assert.match(html,/Equipos en garantía/);
+ assert.match(html,/2 casos abiertos/);
+ assert.match(html,/href="\/dashboard\/clientes\?selected=1"/);
+ assert.match(html,/href="\/dashboard\/clientes\?selected=2"/);
+ assert.match(html,/<time dateTime="2026-08-27">[^<]+<\/time>/i);
+ assert.match(html,/class="fp-ui-status is-warning">30 días<\/span>/);
+ assert.match(html,/class="fp-ui-status is-warning mt-1">En garantía<\/span>/);
+ assert.doesNotMatch(html,/href="\/dashboard\/clientes\?selected=[345]"/);
+});
 
 test("usa netos registrados sin compensar recaudos, conserva pagados y estima históricos",async()=>{
  const {captured,calls,html}=await render({rows:fixtures()});

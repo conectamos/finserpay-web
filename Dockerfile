@@ -55,6 +55,8 @@ COPY --from=builder \
   /app/scripts/ensure-iphone-enrollment-schema.mjs \
   /app/scripts/ensure-credit-device-replacement-schema.mjs \
   /app/scripts/ensure-credit-device-replacement-remission-schema.mjs \
+  /app/scripts/ensure-credit-warranty-schema.mjs \
+  /app/scripts/setup-credit-warranty.sql \
   /app/scripts/repair-credit-device-replacement-20260918.mjs \
   /app/scripts/mass-first-payment-correction-core.mjs \
   /app/scripts/correct-historic-mass-credit-first-payments-20260925.mjs \
