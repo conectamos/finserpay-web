@@ -436,7 +436,8 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       catch (error) { throw rateError(error); }
     }
     const controller = new AbortController();
-    let attempted = false;
+    let attempted = false, callbackEntered = false;
+    const stage: { guardFailure?: { error: unknown } } = {};
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -446,6 +447,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     });
     try {
       const networkOnly = async () => {
+        callbackEntered = true;
         if(controller.signal.aborted)throw Object.assign(new Error("Request aborted"),{name:"AbortError"});
         beforePost?.(); attempted = true;
         const response = await transport(url, { ...init, redirect: "error", cache: "no-store", signal: controller.signal });
@@ -454,7 +456,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         return { response, bytes };
       };
       const work = (async () => {
-        const read=withSendGuard?await withSendGuard(networkOnly):await networkOnly();
+        let read;
+        try { read=withSendGuard?await withSendGuard(networkOnly):await networkOnly(); }
+        catch(error){if(withSendGuard&&!callbackEntered)stage.guardFailure={error};throw error;}
         if(withSendGuard&&!attempted)fail("FINANCIAL_GUARD_REQUIRED","No se confirmó la validación financiera del envío.",409);
         return read;
       })();
@@ -482,6 +486,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       }
       return { response, bytes };
     } catch (error) {
+      // Business guards retain their own authorization/financial error. An
+      // adapter deadline while the guard is still waiting is handled below.
+      if(stage.guardFailure&&stage.guardFailure.error===error)throw error;
       if (error instanceof AttentionMetaError) {
         if (sending && attempted && !error.uncertain && !["META_HTTP_ERROR", "META_RATE_LIMITED", "META_RATE_LIMIT_STORAGE_FAILED"].includes(error.code)) throw new AttentionMetaError(error.code, error.message, error.status, true, false);
         throw error;
