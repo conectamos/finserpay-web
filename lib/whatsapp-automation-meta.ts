@@ -4,14 +4,16 @@ import type { AttentionDatabase } from "./atencion-storage";
 import { validateMetaAttentionMedia } from "./atencion-meta";
 import { isMetaAutomationConfigured, metaAutomationHeaderUrl, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES, PRORROGA_ACTIVADA_TEMPLATE_BODY, PRORROGA_ACTIVADA_V2_TEMPLATE_BODY, PRORROGA_ACTIVADA_V3_TEMPLATE_BODY, PRORROGA_INCUMPLIDA_TEMPLATE_BODY, type MetaAutomationEnv } from "./whatsapp-automation-meta-config";
 import { AutomationError, createWhatsAppAutomationMetaStore, type AutomationInput, type AutomationRow } from "./whatsapp-automation-meta-storage";
+import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError, MetaRateLimitStorageError } from "./whatsapp-meta-rate-limit";
 export { isMetaAutomationConfigured, isWhatsAppAutomationMetaConfigured } from "./whatsapp-automation-meta-config";
 export type { MetaAutomationTemplate } from "./whatsapp-automation-meta-config";
 
-export type MetaAutomationResult = { status: "accepted" | "failed" | "unknown"; code: string; providerMessageId?: string; outboxId?: string; httpStatus?: number };
+export type MetaAutomationResult = { status: "accepted" | "failed" | "unknown"; code: string; providerMessageId?: string; outboxId?: string; httpStatus?: number; retryAt?: number };
 export type MetaAutomationOptions = {
   env?: MetaAutomationEnv; fetcher?: typeof fetch; database?: AttentionDatabase; now?: () => number;
   timeoutMs?: number; deadlineAt?: number; beforeSend?: () => Promise<void>;
   withSendGuard?: <T>(send: () => Promise<T>) => Promise<T>;
+  rateLimitGuard?: ReturnType<typeof createMetaRateLimitGuard>;
 };
 type Dict = Record<string, unknown>;
 type TemplateMetadata = { id: string; name: string; language: string; body: string; footer: string; buttons: string[]; image: boolean };
@@ -53,6 +55,10 @@ function metadata(value: unknown, input: AutomationInput): TemplateMetadata {
 export function createWhatsAppAutomationMetaSender(options: MetaAutomationOptions & {database: AttentionDatabase}) {
   const env = options.env ?? process.env, fetcher = options.fetcher ?? fetch, now = options.now ?? Date.now;
   const store = createWhatsAppAutomationMetaStore(options.database,{now:()=>new Date(now())});
+  const rateLimitGuard = options.rateLimitGuard ?? createMetaRateLimitGuard({
+    $queryRawUnsafe: (sql, ...values) => options.database.$queryRawUnsafe(sql, ...values),
+    $transaction: (run, transactionOptions) => options.database.$transaction(run, transactionOptions ?? { isolationLevel: "ReadCommitted", timeout: 10_000, maxWait: 5_000 }),
+  }, { now });
   return async function send(input: AutomationInput & {beforeSend?:()=>Promise<void>}): Promise<MetaAutomationResult> {
     let row: AutomationRow | undefined, lease = "", attempted = false;
     const deadline = Math.min(options.deadlineAt ?? Infinity, now()+Math.max(1000,Math.min(options.timeoutMs??12000,20000)));
@@ -60,28 +66,50 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
       if (!isMetaAutomationConfigured(env)) throw new AutomationError("META_AUTOMATION_DISABLED");
       if (now() >= deadline) throw new AutomationError("AUTOMATION_DEADLINE");
     };
-    async function request(url: URL, init: RequestInit, max = 1024*1024) {
+    async function request(url: URL, init: RequestInit, max = 1024*1024, beforePost?: () => void) {
+      if (url.origin === "https://graph.facebook.com") await rateLimitGuard.assertAllowed(META_AUTOMATION_SCOPE);
       check(); const controller = new AbortController();
       const timer = setTimeout(()=>controller.abort(),Math.max(1,deadline-now()));
       try {
-        const response = await fetcher(url,{...init,signal:controller.signal,cache:"no-store",redirect:"error"});
-        if (Number(response.headers.get("content-length") || 0)>max) throw new AutomationError("META_RESPONSE_TOO_LARGE");
-        const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let length=0;
-        if (!reader) throw new AutomationError("META_EMPTY_RESPONSE");
-        try { for (;;) { const next=await reader.read(); if(next.done)break; length+=next.value.length; if(length>max)throw new AutomationError("META_RESPONSE_TOO_LARGE"); chunks.push(next.value); } }
-        finally { reader.releaseLock(); }
-        return {response,bytes:Buffer.concat(chunks)};
+        const networkOnly = async () => {
+          if(controller.signal.aborted)throw new AutomationError("AUTOMATION_DEADLINE");
+          check();beforePost?.();
+          const response = await fetcher(url,{...init,signal:controller.signal,cache:"no-store",redirect:"error"});
+          if (Number(response.headers.get("content-length") || 0)>max) throw new AutomationError("META_RESPONSE_TOO_LARGE");
+          const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let length=0;
+          if (!reader) throw new AutomationError("META_EMPTY_RESPONSE");
+          try { for (;;) { const next=await reader.read(); if(next.done)break; length+=next.value.length; if(length>max)throw new AutomationError("META_RESPONSE_TOO_LARGE"); chunks.push(next.value); } }
+          finally { reader.releaseLock(); }
+          return {response,bytes:Buffer.concat(chunks)};
+        };
+        // All asynchronous rate preflight finishes before the final business
+        // transaction. Its callback contains only the checked HTTP operation.
+        const read=beforePost && options.withSendGuard ? await options.withSendGuard(networkOnly) : await networkOnly();
+        if(beforePost&&!attempted)throw new AutomationError("SEND_GUARD_NOT_CALLED");
+        return read;
       } finally { clearTimeout(timer); controller.abort(); }
     }
-    async function graph(path: string, query: Record<string,string> = {}, body?: Dict | FormData) {
+    async function graph(path: string, query: Record<string,string> = {}, body?: Dict | FormData, beforePost?: () => void) {
       const url = new URL(`https://graph.facebook.com/v25.0/${path}`); Object.entries(query).forEach(([k,v])=>url.searchParams.set(k,v));
       const headers: Record<string,string> = {Authorization:`Bearer ${env.WHATSAPP_ATTENTION_ACCESS_TOKEN}`};
       if(body && !(body instanceof FormData))headers["Content-Type"]="application/json";
-      const read = await request(url,{method:body?"POST":"GET",headers,...(body?{body:body instanceof FormData?body:JSON.stringify(body)}:{})});
-      let parsed: Dict; try { parsed=dict(JSON.parse(read.bytes.toString("utf8"))); } catch { throw new AutomationError("META_INVALID_RESPONSE"); }
+      const read = await request(url,{method:body?"POST":"GET",headers,...(body?{body:body instanceof FormData?body:JSON.stringify(body)}:{})},1024*1024,beforePost);
+      let parsed: Dict;
+      try { parsed=dict(JSON.parse(read.bytes.toString("utf8"))); }
+      catch {
+        if (isMetaRateLimitResponse(read.response.status, null)) {
+          const observed = await rateLimitGuard.observe(META_AUTOMATION_SCOPE, { status: read.response.status, code: null, headers: read.response.headers });
+          if (observed.limited && observed.retryAt !== null) throw new MetaRateLimitError(observed.retryAt);
+        }
+        throw new AutomationError("META_INVALID_RESPONSE");
+      }
       if(!read.response.ok || parsed.error) {
         // Explicit Graph rejection is definitive; server failures remain uncertain after POST.
         const code=Number(dict(parsed.error).code);
+        if (isMetaRateLimitResponse(read.response.status, Number.isSafeInteger(code) ? code : null)) {
+          const observed = await rateLimitGuard.observe(META_AUTOMATION_SCOPE, { status: read.response.status, code: Number.isSafeInteger(code) ? code : null, headers: read.response.headers });
+          if (observed.limited && observed.retryAt !== null) throw new MetaRateLimitError(observed.retryAt);
+        }
         const error=new AutomationError(read.response.status>=400 && read.response.status<500 && code>0 ? `META_REJECTED_${code}` : "META_PROVIDER_FAILURE");
         throw error;
       }
@@ -131,22 +159,24 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
       const components: Dict[]=[];
       if(media)components.push({type:"header",parameters:[{type:"image",image:{id:media.id}}]});
       if(normalized.body.length)components.push({type:"body",parameters:normalized.body.map(text=>({type:"text",text}))});
+      let invoked=false;
       const networkOnly=async()=>{
-        check();if(attempted)throw new AutomationError("SEND_ALREADY_STARTED");attempted=true;
+        check();if(invoked)throw new AutomationError("SEND_ALREADY_STARTED");invoked=true;
         return graph(`${META_AUTOMATION_SCOPE.phoneNumberId}/messages`,{},{messaging_product:"whatsapp",recipient_type:"individual",to:normalized.phone,
-          type:"template",template:{name:input.template,language:{code:rule.language},...(components.length?{components}:{})},biz_opaque_callback_data:row!.id});
+          type:"template",template:{name:input.template,language:{code:rule.language},...(components.length?{components}:{})},biz_opaque_callback_data:row!.id},()=>{if(attempted)throw new AutomationError("SEND_ALREADY_STARTED");attempted=true;});
       };
-      const ack=options.withSendGuard ? await options.withSendGuard(networkOnly) : await networkOnly();
+      const ack=await networkOnly();
       if(!attempted)throw new AutomationError("SEND_GUARD_NOT_CALLED");
       const message=dict(list(dict(ack).messages)[0]),contact=dict(list(dict(ack).contacts)[0]);
       if(dict(ack).messaging_product!=="whatsapp" || !/^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/.test(str(message.id))
         || contact.wa_id!==normalized.phone || str(contact.input).replace(/^\+/,"")!==normalized.phone)throw new AutomationError("INVALID_SEND_RECEIPT");
       row=await store.accept(row.id,str(message.id));return result(row);
     } catch(error) {
-      const code=error instanceof AutomationError ? error.code : "AUTOMATION_FAILED";
-      const uncertain=attempted && !/^META_REJECTED_\d+$/.test(code);
+      const code=error instanceof AutomationError || error instanceof MetaRateLimitError || error instanceof MetaRateLimitStorageError ? error.code : "AUTOMATION_FAILED";
+      const uncertain=attempted && !/^META_REJECTED_\d+$/.test(code) && !(error instanceof MetaRateLimitError) && !(error instanceof MetaRateLimitStorageError);
+      const rateInfo=error instanceof MetaRateLimitError?{retryAt:error.retryAt}:{};
       if(row && lease) {
-        try { return result(await store.fail(row.id,lease,uncertain,code)); }
+        try { return {...result(await store.fail(row.id,lease,uncertain,code)),...rateInfo}; }
         catch { return {status:attempted?"unknown":"failed",code:attempted?"META_CONFIRMATION_PENDING":"AUTOMATION_STORAGE_FAILED",outboxId:row.id}; }
       }
       return {status:"failed",code};

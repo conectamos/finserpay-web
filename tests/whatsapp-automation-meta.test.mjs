@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -52,7 +53,7 @@ async function fixture(t,options={}) {
     }
     return reply({id:scope.phoneNumberId,display_phone_number:options.wrongPhone?"+573000000000":"+573124085562"});
   };
-  const senderOptions={database,env,fetcher,now:()=>clock,...options.sender};
+  const senderOptions={rateLimitGuard:unrestrictedMetaRateLimitFixture,database,env,fetcher,now:()=>clock,...options.sender};
   const send=createWhatsAppAutomationMetaSender(senderOptions),store=createWhatsAppAutomationMetaStore(database,{now:()=>new Date(clock)});
   const meta=createAttentionMetaStore(database,{scope,now:()=>new Date(clock)});
   const statuses=events=>meta.ingest({scope,messages:[],statuses:events,ignored:0});
