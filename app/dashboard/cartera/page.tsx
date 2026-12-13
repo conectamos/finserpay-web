@@ -7,6 +7,8 @@ import {
   FileText,
   Filter,
   History,
+  Info,
+  Plus,
   RotateCcw,
   MessageSquareOff,
   type LucideIcon,
@@ -50,6 +52,7 @@ type CarteraPageProps = {
     aliadoId?: string | string[] | undefined;
     plataforma?: string | string[] | undefined;
     platform?: string | string[] | undefined;
+    vista?: string | string[] | undefined;
   }>;
 };
 
@@ -599,15 +602,17 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
 
   return (
     <div className={styles.page}>
-      <FinserNavigation
-        admin
-        variant="requests"
-        activeSection="portfolio"
-        originalWordmark
-        adminCentral={adminCentral}
-        nombreUsuario={session.nombre}
-        rolUsuario={session.rolNombre}
-      />
+      <div className={styles.navigation}>
+        <FinserNavigation
+          admin
+          variant="requests"
+          activeSection="portfolio"
+          originalWordmark
+          adminCentral={adminCentral}
+          nombreUsuario={session.nombre}
+          rolUsuario={session.rolNombre}
+        />
+      </div>
 
       <main className={styles.content}>
         <PageHeader className={styles.heading} title="Cartera"
@@ -618,7 +623,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
             {adminCentral ? <ActionLink href="/dashboard/cartera/pausa-mensajes" icon={MessageSquareOff} label="Pausa de mensajes" /> : null}
           </>} />
         <Card className={styles.filters}>
-          <form action="/dashboard/cartera" className={styles.filterForm}>
+          <form id="cartera-filtros" action="/dashboard/cartera" className={styles.filterForm}>
             {adminCentral ? (
               <label>
                 <span>Aliado</span>
@@ -649,7 +654,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
               </Select>
             </label>
             <div className="flex gap-2">
-              <Button type="submit">
+              <Button type="submit" className={styles.applyFilters}>
                 <Filter className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                 Aplicar
               </Button>
@@ -670,6 +675,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         </Card>
 
         <PortfolioTabs
+          initialTab={adminCentral && params.vista === "financiera" ? "financial" : "summary"}
           summary={
             <>
               {adminCentral ? (
@@ -840,34 +846,33 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           }
           financial={adminCentral ? (
             <>
-              <Card className={styles.financialPanel}>
-                <div className={styles.panelHeading}>
-                  <h2 className={styles.sectionTitle}>Detalle financiero</h2>
-                  <ExpenseLinks />
-                </div>
+              <div className={styles.financialHeading}>
+                <h2>Detalle financiero</h2>
+                <ExpenseLinks />
+              </div>
 
-                <dl className={styles.financialMetrics} aria-label="Indicadores financieros">
-                  <Metric label="Inversión acumulada" value={money(totalInvertido)} detail="Neto por crédito · activos y pagados" />
-                  <Metric label="Respaldo" value={money(bolsaRespaldoMora)} detail="Retención activa · ya descontada de la inversión" />
-                  <Metric label="Créditos pagados" value={percent(pctPagados)} detail={percentFormatter.format(paidCredits.length) + " cerrados"} />
-                  <Metric label="Clientes en mora" value={percentFormatter.format(clientsMora)} detail={health.label} />
-                </dl>
+              <dl className={styles.metrics + " " + styles.financialMetrics} aria-label="Indicadores financieros">
+                <Metric label="Inversión acumulada" value={money(totalInvertido)} detail="Neto por crédito · activos y pagados" />
+                <Metric label="Respaldo" value={money(bolsaRespaldoMora)} detail="Retención activa · ya descontada de la inversión" />
+                <Metric label="Créditos pagados" value={percent(pctPagados)} detail={percentFormatter.format(paidCredits.length) + (paidCredits.length === 1 ? " cerrado" : " cerrados")} />
+                <Metric label="Clientes en mora" value={percentFormatter.format(clientsMora)} detail={health.label} />
+              </dl>
 
+              <div className={styles.financialGrid}>
                 <CommittedBalanceBreakdown
                   balances={committedBalances}
                   total={totalComprometidoMora}
                   needsReview={moraBalanceNeedsReview}
                   estimated={moraBalanceEstimated}
                 />
-              </Card>
-
-              <PortfolioProfitBreakdown
-                input={profitInput}
-                total={totalGanancias}
-                estimatedInvestment={totalInversionEstimada}
-                estimatedCount={estimatedInvestments.length}
-                productFiltered={Boolean(selectedPlatform)}
-              />
+                <PortfolioProfitBreakdown
+                  input={profitInput}
+                  total={totalGanancias}
+                  estimatedInvestment={totalInversionEstimada}
+                  estimatedCount={estimatedInvestments.length}
+                  productFiltered={Boolean(selectedPlatform)}
+                />
+              </div>
             </>
           ) : undefined}
           collections={adminCentral ? <PortfolioCollections /> : undefined}
@@ -993,41 +998,44 @@ function CommittedBalanceBreakdown({ balances, total, needsReview, estimated }: 
   });
 
   return (
-    <section className={styles.committedPanel} aria-labelledby="cartera-committed-balance">
-      <div className={styles.panelHeading}>
-        <div>
-          <h3 id="cartera-committed-balance" className={styles.committedTitle}>Saldo comprometido en mora</h3>
-          <p className={styles.committedScope}>Incluye todo el saldo pendiente de los créditos en mora.</p>
-        </div>
-        <dl className={styles.committedTotal}>
-          <Metric label="Total comprometido" value={amount.format(total)} />
-        </dl>
-      </div>
-
-      <dl className={styles.financialMetrics} aria-label="Componentes del saldo comprometido en mora">
-        <Metric label="Capital comprometido" value={amount.format(balances.saldoCapital)} />
-        <Metric label="Intereses comprometidos" value={amount.format(balances.saldoIntereses)} />
-        <Metric label="Fianza comprometida" value={amount.format(balances.saldoFianza)} />
-        <Metric label="Seguro comprometido" value={amount.format(balances.saldoSeguro)} />
+    <Card className={styles.financialPanel} role="region" aria-labelledby="cartera-committed-balance">
+      <h3 id="cartera-committed-balance">Saldo comprometido en mora</h3>
+      <dl className={styles.financialResult}>
+        <dt className="sr-only">Total comprometido</dt><dd>{amount.format(total)}</dd>
+      </dl>
+      <p className={styles.committedScope}>Incluye todo el saldo pendiente de los créditos en mora.</p>
+      <dl className={styles.financialRows} aria-label="Componentes del saldo comprometido en mora">
+        <div><dt>Capital</dt><dd>{amount.format(balances.saldoCapital)}</dd></div>
+        <div><dt>Intereses</dt><dd>{amount.format(balances.saldoIntereses)}</dd></div>
+        <div><dt>Fianza</dt><dd>{amount.format(balances.saldoFianza)}</dd></div>
+        <div><dt>Seguro</dt><dd>{amount.format(balances.saldoSeguro)}</dd></div>
       </dl>
 
       {estimated || needsReview ? (
-        <p className={styles.committedSourceNote}>
-          {estimated ? "Incluye desgloses informativos reconstruidos o estimados." : null}
-          {estimated && needsReview ? " " : null}
-          {needsReview ? "Parte del desglose requiere conciliación." : null}
-        </p>
+        <div className={styles.committedSourceNote}>
+          <Info size={17} aria-hidden="true" />
+          <p>
+            {estimated ? "Incluye desgloses informativos reconstruidos o estimados." : null}
+            {estimated && needsReview ? " " : null}
+            {needsReview ? "Parte del desglose requiere conciliación." : null}
+          </p>
+        </div>
       ) : null}
-    </section>
+    </Card>
   );
 }
 
 function ExpenseLinks({ preview = false }: { preview?: boolean }) {
+  const linkClass = preview ? styles.financeLink : "fp-ui-button is-secondary " + styles.expenseAction;
   return (
-    <div className={styles.expenseLinks}>
+    <div className={preview ? styles.expenseLinks : styles.expenseActions}>
       {preview ? <PortfolioCalculationLink /> : null}
-      <Link href="/dashboard/financiero/cartera" className={styles.financeLink}>Registrar gasto</Link>
-      <Link href="/dashboard/financiero/cartera/detalle" className={styles.financeLink}>Historial de gastos</Link>
+      <Link href="/dashboard/financiero/cartera" className={linkClass}>
+        {!preview && <Plus size={18} aria-hidden="true" />}Registrar gasto
+      </Link>
+      <Link href="/dashboard/financiero/cartera/detalle" className={linkClass}>
+        {!preview && <History size={17} aria-hidden="true" />}Historial de gastos
+      </Link>
     </div>
   );
 }

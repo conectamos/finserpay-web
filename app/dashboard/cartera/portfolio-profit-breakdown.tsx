@@ -1,5 +1,7 @@
 import { Card } from "@/app/_components/finser-ui";
 import type { PortfolioProfitInput } from "@/lib/portfolio-profit";
+import { ChevronDown } from "lucide-react";
+import styles from "./cartera.module.css";
 
 const moneyFormatter = new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
 const money = (value: number) => moneyFormatter.format(value);
@@ -19,26 +21,28 @@ export default function PortfolioProfitBreakdown({ input, total, estimatedInvest
     ["Ganancia reconocida", input.recognizedProfit, "−"],
   ] as const;
   return (
-    <Card className="p-4 sm:p-6" role="region" aria-labelledby="portfolio-profit-calculation">
-      <h2 id="portfolio-profit-calculation" tabIndex={-1} className="mb-3 w-fit scroll-mt-20 text-lg font-bold focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--fp-client-green)]">
-        Cálculo de ganancia estimada
-      </h2>
-      <dl className="max-w-2xl divide-y divide-[var(--fp-border)] text-sm">
+    <Card className={styles.financialPanel} role="region" aria-labelledby="portfolio-profit-calculation">
+      <h3 id="portfolio-profit-calculation" tabIndex={-1}>Ganancia estimada</h3>
+      <dl className={styles.financialResult}>
+        <dt className="sr-only">Ganancia estimada</dt>
+        <dd className={total < 0 ? styles.negative : styles.positive}>{money(total)}</dd>
+      </dl>
+      <dl className={styles.financialRows}>
         {lines.map(([label, value, sign]) => (
-          <div key={label} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2">
-            <dt>{label}</dt><dd className="font-semibold tabular-nums">{sign} {money(value)}</dd>
+          <div key={label}>
+            <dt>{label}</dt><dd>{sign} {money(value)}</dd>
           </div>
         ))}
-        <div className="flex flex-wrap items-center justify-between gap-2 py-3 font-bold">
-          <dt>Ganancia estimada</dt><dd className="text-lg tabular-nums">{money(total)}</dd>
-        </div>
       </dl>
-      <div className="mt-2 max-w-3xl space-y-2 text-sm text-[var(--fp-muted)]">
-        <p>La inversión incluye créditos activos y pagados, netos de respaldo y antes de compensar recaudos. El recaudo se cuenta completo. El respaldo ya está incluido en la menor inversión; no se suma otra vez.</p>
-        {estimatedCount > 0 ? <p>Inversión estimada: {money(estimatedInvestment)} en {estimatedCount} créditos sin liquidación registrada, calculada como capital autorizado menos respaldo según el porcentaje configurado del aliado.</p> : null}
-        <p>El saldo por cobrar incluye solo créditos al día. Los pagos ya recibidos de los créditos en mora se incluyen en el recaudo acumulado. La ganancia reconocida corresponde al margen contractual de los créditos finalizados.</p>
-        {productFiltered ? <p>Los gastos se registran por sede, sin distribución por producto. Se descuentan los gastos generales del alcance seleccionado; los resultados por producto no deben sumarse entre sí.</p> : null}
-      </div>
+      <details className={styles.methodology}>
+        <summary>Cómo se calcula <ChevronDown size={18} aria-hidden="true" /></summary>
+        <div>
+          <p>La inversión incluye créditos activos y pagados, netos de respaldo y antes de compensar recaudos. El recaudo se cuenta completo. El respaldo ya está descontado de la inversión.</p>
+          {estimatedCount > 0 ? <p>La inversión estimada es de {money(estimatedInvestment)} para {estimatedCount} créditos sin liquidación registrada. Se calcula restando al capital autorizado el respaldo según el porcentaje configurado del aliado.</p> : null}
+          <p>El saldo por cobrar incluye solo créditos al día. El recaudo acumulado incluye los pagos recibidos de créditos en mora. La ganancia reconocida corresponde al margen contractual de los créditos finalizados.</p>
+          {productFiltered ? <p>Los gastos se registran por sede, sin distribución por producto. Cada resultado por producto descuenta todos los gastos del alcance seleccionado y se lee por separado.</p> : null}
+        </div>
+      </details>
     </Card>
   );
 }
