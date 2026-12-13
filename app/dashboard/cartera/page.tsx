@@ -30,9 +30,10 @@ import { resolveCapitalOriginal } from "@/lib/credit-capital";
 import { resolveCreditInformativeBalance } from "@/lib/credit-informative-balance";
 import { splitOutstandingBalance } from "@/lib/credit-outstanding-balance";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
+import { CREDIT_WARRANTY_ALERT_DAYS, getOpenCreditWarranties, type OpenCreditWarranty } from "@/lib/credit-warranty-storage";
 import { calculatePortfolioProfit, resolvePortfolioInvestment } from "@/lib/portfolio-profit";
 import PortfolioProfitBreakdown from "./portfolio-profit-breakdown";
-import { Button, Card, PageHeader, Select } from "@/app/_components/finser-ui";
+import { Badge, Button, Card, EmptyState, PageHeader, Select, StatusPill } from "@/app/_components/finser-ui";
 import FinserNavigation from "../_components/finser-navigation";
 import PortfolioCollections from "./portfolio-collections";
 import PortfolioTabs, { PortfolioCalculationLink } from "./portfolio-tabs";
@@ -77,6 +78,8 @@ const moneyFormatter = new Intl.NumberFormat("es-CO", {
 const percentFormatter = new Intl.NumberFormat("es-CO", {
   maximumFractionDigits: 1,
 });
+
+const warrantyDateFormatter = new Intl.DateTimeFormat("es-CO", { dateStyle: "medium", timeZone: "UTC" });
 
 function money(value: number) {
   return moneyFormatter.format(Math.round(Number(value || 0)));
@@ -275,7 +278,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
       }
     : creditWhere;
 
-  const [creditos, gastosOperacion] = await Promise.all([
+  const [creditos, gastosOperacion, openWarranties] = await Promise.all([
     prisma.credito.findMany({
       where: filteredCreditWhere,
       include: {
@@ -345,6 +348,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         valor: true,
       },
     }),
+    getOpenCreditWarranties(filteredCreditWhere, today),
   ]);
 
   const displayNumbers = await getCreditDisplayNumbers(creditos.map(credito => credito.id));
@@ -469,6 +473,9 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
       };
     });
 
+  const portfolioCreditIds = new Set(cartera.map((item) => item.id));
+  const portfolioWarranties = openWarranties.filter((warranty) => portfolioCreditIds.has(warranty.creditId));
+  const warrantyCreditIds = new Set(portfolioWarranties.map((warranty) => warranty.creditId));
   const activeCredits = cartera.filter((item) => item.saldoPendiente > 0);
   const overdueCredits = activeCredits.filter((item) => item.bucket !== "alDia");
   const healthyCredits = activeCredits.filter((item) => item.bucket === "alDia");
@@ -722,6 +729,8 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                 ) : null}
               </div>
 
+              <PortfolioWarranties warranties={portfolioWarranties} />
+
               <Card className={styles.priorities}>
                 <div className={styles.tableHeading}>
                   <div>
@@ -762,6 +771,9 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                           <tr key={item.id} className="group border-b border-[var(--fp-border)] transition last:border-0">
                             <td className="sticky left-0 z-[1] px-4 py-3 align-top">
                               <p className="font-bold leading-5 text-[#101828]">{item.clienteNombre}</p>
+                              {warrantyCreditIds.has(item.id) ? (
+                                <StatusPill className="mt-1" tone="warning">En garantía</StatusPill>
+                              ) : null}
                             </td>
                             <td className="px-4 py-3 align-top font-medium text-[#475467]">
                               {item.clienteDocumento || "Sin documento"}
@@ -862,6 +874,64 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         />
       </main>
     </div>
+  );
+}
+
+function PortfolioWarranties({ warranties }: { warranties: OpenCreditWarranty[] }) {
+  return (
+    <Card className={styles.priorities} role="region" aria-labelledby="portfolio-warranties-heading">
+      <div className={styles.tableHeading}>
+        <h2 id="portfolio-warranties-heading" className={styles.sectionTitle}>Equipos en garantía</h2>
+        {warranties.length > 0 ? (
+          <Badge>{warranties.length === 1 ? "1 caso abierto" : `${warranties.length} casos abiertos`}</Badge>
+        ) : null}
+      </div>
+      {warranties.length ? (
+        <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Seguimiento de garantías">
+          <table className={`${styles.table} ${styles.warrantyTable}`}>
+            <thead>
+              <tr>
+                <th scope="col">Cliente y crédito</th>
+                <th scope="col">Equipo</th>
+                <th scope="col">Sede y aliado</th>
+                <th scope="col">Fecha de ingreso</th>
+                <th scope="col">Días en garantía</th>
+              </tr>
+            </thead>
+            <tbody>
+              {warranties.map((warranty) => (
+                <tr key={warranty.id}>
+                  <td>
+                    <Link href={`/dashboard/clientes?selected=${warranty.creditId}`} prefetch={false} className={styles.warrantyLink}>
+                      {warranty.customerName}
+                    </Link>
+                    <p className="text-[var(--fp-muted)]">{warranty.creditNumber || warranty.folio}</p>
+                  </td>
+                  <td>
+                    <p>{warranty.device || "Equipo"}</p>
+                    {warranty.imei ? <p className="text-[var(--fp-muted)]">{warranty.imei}</p> : null}
+                  </td>
+                  <td>
+                    <p>{warranty.branchName || "Sin sede"}</p>
+                    {warranty.allyName ? <p className="text-[var(--fp-muted)]">{warranty.allyName}</p> : null}
+                  </td>
+                  <td>
+                    <time dateTime={warranty.receivedOn}>{warrantyDateFormatter.format(new Date(warranty.receivedOn))}</time>
+                  </td>
+                  <td>
+                    <StatusPill tone={warranty.daysOpen >= CREDIT_WARRANTY_ALERT_DAYS ? "warning" : "neutral"}>
+                      {warranty.daysOpen} {warranty.daysOpen === 1 ? "día" : "días"}
+                    </StatusPill>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyState className={styles.warrantyEmpty} title="No hay garantías abiertas" description="Los equipos registrados en Clientes aparecerán aquí." />
+      )}
+    </Card>
   );
 }
 

@@ -71,6 +71,7 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
     } }) },
     "@/lib/aliados": { ...modules["@/lib/aliados"], ensureAliadoSchema: async () => {} },
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map(), withCreditDisplayNumber: row => row },
+    "@/lib/credit-warranty-storage": { getOpenCreditWarranties: async () => [] },
     "@/app/_components/finser-ui": ui,
     "../_components/finser-navigation": { default: props => { calls.navigation.push(props); return null; } },
     "./cartera.module.css": { default: styles },

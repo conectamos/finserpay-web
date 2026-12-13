@@ -39,6 +39,50 @@ test("notification links accept only actual work inboxes and canonical identifie
   }
 });
 
+test("warranty notification links open only a canonical credit in Clientes", () => {
+  const { creditWarrantyNotificationHref } = load("app/dashboard/_components/attention-notifications.tsx", {}, {
+    react: { createContext() { return {}; } },
+    "lucide-react": {},
+    "@/app/_components/finser-ui": {},
+    "@/app/_components/finser-side-panel": {},
+    "@/lib/atencion-notification-browser": {},
+    "./attention-notifications.module.css": {},
+  });
+  const href = "/dashboard/clientes?selected=367";
+  assert.equal(creditWarrantyNotificationHref(href), href);
+  for (const invalid of [null, `https://finserpay.com${href}`, "//finserpay.com/dashboard/clientes?selected=367", "/dashboard/creditos?selected=367",
+    "/dashboard/clientes?selected=0", "/dashboard/clientes?selected=0367", "/dashboard/clientes?selected=9007199254740993",
+    `${href}&selected=368`, `${href}&search=367`, `${href}#garantia`, `${href}\n`]) {
+    assert.equal(creditWarrantyNotificationHref(invalid), null, invalid);
+  }
+});
+
+test("dashboard exposes the warranty bell independently for administrators and supervisors", async () => {
+  class AttentionError extends Error { status = 403; }
+  let access;
+  const layout = load("app/dashboard/layout.tsx", {}, {
+    "@/lib/dashboard-access": { requireDashboardAccess: async () => access },
+    "@/lib/roles": { canReviewCreditApprovals: () => false },
+    "@/lib/atencion-work-access": { getAttentionWorkAccess: async () => { throw new AttentionError(); } },
+    "@/lib/atencion-core": { AttentionError },
+    "./_components/welcome-pending-alerts": { default: "WelcomePendingAlerts" },
+    "./_components/attention-notifications": { default: "AttentionNotifications" },
+  }).default;
+  const session = { id: 19, aliadoAccesoId: 20, sedeId: 21 };
+  for (const [profile, expected] of [
+    [{ admin: true }, "user:19"],
+    [{ supervisor: true, seller: { id: 22, accesoSedeId: 23 } }, "seller:22"],
+    [{ seller: { id: 22, accesoSedeId: 23 } }, null],
+    [{ approvalAnalyst: true }, null],
+  ]) {
+    access = { session, ...profile };
+    const { props } = await layout({ children: "Dashboard" });
+    assert.equal(props.actorKey, null);
+    assert.equal(props.endpoint, null);
+    assert.equal(props.warrantyActorKey, expected);
+  }
+});
+
 test("direct notification links open the actual case and mobile detail for both workspaces", async () => {
   class AttentionError extends Error {}
   const actor = { key: "analyst:5" };

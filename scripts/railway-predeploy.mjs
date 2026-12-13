@@ -14,6 +14,7 @@ await import("./ensure-solicitudes-export-schema.mjs");
 await import("./ensure-iphone-enrollment-schema.mjs");
 await import("./ensure-credit-device-replacement-schema.mjs");
 await import("./ensure-credit-device-replacement-remission-schema.mjs");
+await import("./ensure-credit-warranty-schema.mjs");
 await import("./ensure-credit-approval-schema.mjs");
 await import("./ensure-approval-access-schema.mjs");
 await import("./ensure-approval-analyst-account-audit-schema.mjs");

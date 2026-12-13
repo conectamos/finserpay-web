@@ -22,8 +22,10 @@ export default async function DashboardLayout({
   const actorKey = notificationActor ? notificationActor.type === "attention" ? `user:${notificationActor.actor.userId}` : `seller:${notificationActor.sellerId}` : null;
   const profileKey = notificationActor ? notificationActor.type === "attention" ? notificationActor.actor.key : notificationActor.key : null;
   const endpoint = notificationActor ? notificationActor.type === "attention" ? "/api/atencion/notificaciones" : "/api/ventas/atencion/notificaciones" : null;
+  const warrantyActorKey = access.admin ? `user:${access.session.id}` : access.supervisor && access.seller ? `seller:${access.seller.id}` : null;
+  const warrantyProfileKey = warrantyActorKey && `${warrantyActorKey}:${access.session.aliadoAccesoId}:${access.seller?.accesoSedeId ?? access.session.sedeId}`;
 
-  return <AttentionNotifications key={profileKey || "no-notification-profile"} actorKey={actorKey} endpoint={endpoint}>
+  return <AttentionNotifications key={`${profileKey ?? ""}|${warrantyProfileKey ?? ""}`} actorKey={actorKey} endpoint={endpoint} warrantyActorKey={warrantyActorKey}>
     {children}
     {!access.admin && canReviewCreditApprovals(access.session)
       ? <WelcomePendingAlerts key={access.session.id} actorKey={`user-${access.session.id}`} />

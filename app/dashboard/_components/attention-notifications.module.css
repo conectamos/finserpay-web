@@ -4,6 +4,9 @@
 .count { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 4px; border-radius: 12px; background: var(--fp-graphite); color: white; font-size: .6875rem; font-weight: 700; }
 .summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
 .summary p { margin: 0; color: var(--fp-muted); font-size: .9375rem; }
+.feed + .feed { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--fp-border); }
+.feed h3 { margin: 0 0 12px; color: var(--fp-graphite); font-size: 1rem; }
+.feed h3 + .empty { margin: 0; padding: 4px 0 0; text-align: left; font-size: .875rem; }
 .list { display: flex; flex-direction: column; gap: 8px; list-style: none; margin: 0; padding: 0; }
 .item { display: grid; grid-template-columns: 9px minmax(0, 1fr) 18px; gap: 10px; align-items: start; padding: 15px 12px; border: 1px solid var(--fp-border); border-radius: var(--fp-radius-md); color: var(--fp-graphite); text-decoration: none; }
 .item:hover { background: var(--fp-bg); }

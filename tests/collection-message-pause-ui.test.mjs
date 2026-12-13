@@ -204,6 +204,7 @@ test("the real Cartera page exposes the management link only to the central admi
       "@/lib/credit-factory": { normalizeCreditDevicePlatform: () => null },
       "@/lib/credit-display-number": { creditDisplayNumber: () => "" },
       "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map(), withCreditDisplayNumber: value => value },
+      "@/lib/credit-warranty-storage": { getOpenCreditWarranties: async () => [] },
       "@/lib/credit-assigned-seller": { resolveCreditAssignedAdministrator: () => null },
       "@/lib/ally-payments-core": { resolveAllyPaymentPlatform: () => "IPHONE" },
       "@/lib/credit-capital": { resolveCapitalOriginal: () => 0 },
