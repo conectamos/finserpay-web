@@ -239,3 +239,21 @@ test("a completed explicit rate rejection stays known when persisting its cooldo
     assert.equal(f.sends.length, 1);
   } finally { release({ limited: true, retryAt: Date.parse("2026-12-03T19:00:00Z") }); }
 });
+
+test("a non-JSON HTTP 429 is a definite rate rejection and records its cooldown without a second POST", async () => {
+  const retryAt = Date.parse("2026-12-03T19:00:00Z"); let blocked = false, observed = 0;
+  const f = fixture({
+    rateLimit: {
+      assertAllowed: async () => { if (blocked) throw new MetaRateLimitError(retryAt); },
+      observe: async (_scope, response) => {
+        assert.equal(response.status, 429); assert.equal(response.code, null);
+        assert.equal(response.headers.get("retry-after"), "120"); observed++; blocked = true;
+        return { limited: true, retryAt };
+      },
+    },
+    sendResponse: new Response("<html>Too Many Requests</html>", { status: 429, headers: { "Retry-After": "120" } }),
+  });
+  await f.prepare(); await assert.rejects(f.send(), errorIs("META_RATE_LIMITED"));
+  assert.equal(f.sends.length, 1); assert.equal(observed, 1);
+  await assert.rejects(f.send(), errorIs("META_RATE_LIMITED")); assert.equal(f.sends.length, 1);
+});

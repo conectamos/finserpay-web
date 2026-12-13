@@ -90,7 +90,12 @@ export function createPaymentAppliedReceiptProvider(options: {
       let parsed: Dict;
       try { const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts, size)));
         if (!value || typeof value !== "object" || Array.isArray(value)) fail("META_INVALID_RESPONSE", sending); parsed = value as Dict; }
-      catch { return fail("META_INVALID_RESPONSE", sending); }
+      catch {
+        // An HTTP 429 from this fixed Graph endpoint is a rate rejection even
+        // when the edge returns HTML. Other malformed 4xx remain ambiguous.
+        if (response.status !== 429) return fail("META_INVALID_RESPONSE", sending);
+        parsed = {};
+      }
       if (!response.ok) {
         const error = dict(parsed.error);
         const rejected = response.status >= 400 && response.status < 500 && Number.isSafeInteger(error.code) && Number(error.code) > 0;
