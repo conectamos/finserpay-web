@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { isAdminRole } from "@/lib/roles";
+import { Button, Input, Select } from "./finser-ui";
 
 type Sede = {
   id: number;
@@ -9,23 +11,13 @@ type Sede = {
 };
 
 type SessionUser = {
-  id: number;
-  nombre: string;
-  usuario: string;
   sedeId: number;
   sedeNombre: string;
-  rolId: number;
   rolNombre: string;
 };
 
-function limpiarNumero(v: string) {
-  return v.replace(/\D/g, "");
-}
-
-function formatoPesos(v: string | number) {
-  const num = Number(v || 0);
-  if (!num) return "";
-  return `$ ${num.toLocaleString("es-CO")}`;
+function formatoPesos(valor: string) {
+  return valor ? "$ " + Number(valor).toLocaleString("es-CO") : "";
 }
 
 type GastoCarteraFormProps = {
@@ -33,60 +25,90 @@ type GastoCarteraFormProps = {
   badgeLabel?: string;
   detailHref?: string | null;
   description?: string;
+  mode?: "page" | "panel";
+  initialSedeId?: string | number;
+  onCancel?: () => void;
+  onRegistered?: () => void;
+  onPendingChange?: (pending: boolean) => void;
 };
 
 export default function GastoCarteraForm({
   backHref = "/dashboard",
   badgeLabel = "Financiero",
   detailHref = "/dashboard/financiero/cartera/detalle",
-  description = "Registra gastos de operacion que afectan las ganancias de cartera.",
+  description = "Registra gastos de operación que afectan las ganancias de cartera.",
+  mode = "page",
+  initialSedeId,
+  onCancel,
+  onRegistered,
+  onPendingChange,
 }: GastoCarteraFormProps) {
+  const formId = useId();
+  const enviando = useRef(false);
   const [user, setUser] = useState<SessionUser | null>(null);
   const [sedes, setSedes] = useState<Sede[]>([]);
   const [sedeId, setSedeId] = useState("");
   const [valor, setValor] = useState("");
   const [observacion, setObservacion] = useState("");
+  const [cargando, setCargando] = useState(true);
   const [guardando, setGuardando] = useState(false);
+  const [error, setError] = useState("");
   const [mensaje, setMensaje] = useState("");
+  const panel = mode === "panel";
 
   useEffect(() => {
+    const controller = new AbortController();
+    const options = { cache: "no-store", signal: controller.signal } as const;
     const init = async () => {
       try {
-        const resUser = await fetch("/api/session", { cache: "no-store" });
-        const dataUser = await resUser.json();
+        const sessionResponse = await fetch("/api/session", options);
+        if (!sessionResponse.ok) throw new Error();
+        const session: SessionUser = await sessionResponse.json();
+        let sedesDisponibles: Sede[] = [];
 
-        if (resUser.ok) {
-          setUser(dataUser);
-          setSedeId(String(dataUser.sedeId || ""));
-        }
-
-        if (String(dataUser?.rolNombre || "").toUpperCase() === "ADMIN") {
-          const resSedes = await fetch("/api/sedes", { cache: "no-store" });
-          const dataSedes = await resSedes.json();
-          if (resSedes.ok) {
-            setSedes(Array.isArray(dataSedes) ? dataSedes : []);
+        if (isAdminRole(session.rolNombre)) {
+          const sedesResponse = await fetch("/api/sedes", options);
+          if (sedesResponse.ok) {
+            const dataSedes = await sedesResponse.json();
+            sedesDisponibles = Array.isArray(dataSedes) ? dataSedes : [];
+          } else {
+            sedesDisponibles = [{ id: session.sedeId, nombre: session.sedeNombre }];
+            if (!controller.signal.aborted) setError("No se pudieron cargar todas las sedes.");
           }
         }
+
+        if (controller.signal.aborted) return;
+        const sedeInicial = sedesDisponibles.find((sede) => String(sede.id) === String(initialSedeId));
+        setSedes(sedesDisponibles);
+        setSedeId(String(sedeInicial?.id || session.sedeId || ""));
+        setUser(session);
       } catch {
-        setMensaje("Error cargando informacion inicial");
+        if (!controller.signal.aborted) {
+          setError("No se pudo cargar la información del formulario.");
+        }
+      } finally {
+        if (!controller.signal.aborted) setCargando(false);
       }
     };
 
     void init();
-  }, []);
+    return () => controller.abort();
+  }, [initialSedeId]);
 
-  const esAdmin = String(user?.rolNombre || "").toUpperCase() === "ADMIN";
+  const guardar = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!user || cargando || enviando.current) return;
 
-  const guardar = async () => {
+    enviando.current = true;
+    setGuardando(true);
+    setError("");
+    setMensaje("");
+    onPendingChange?.(true);
+
     try {
-      setGuardando(true);
-      setMensaje("");
-
-      const res = await fetch("/api/financiero/cartera", {
+      const response = await fetch("/api/financiero/cartera", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           valor: Number(valor || 0),
           observacion,
@@ -94,129 +116,150 @@ export default function GastoCarteraForm({
         }),
       });
 
-      const data = await res.json();
-
-      if (!res.ok) {
-        setMensaje(data.error || "Error registrando gasto de operacion");
+      if (!response.ok) {
+        const data = await response.json();
+        setError(data.error || "Error registrando el gasto de operación.");
         return;
       }
-
-      setMensaje("Gasto de operacion registrado correctamente");
-      setValor("");
-      setObservacion("");
     } catch {
-      setMensaje("Error registrando gasto de operacion");
+      setError("Error registrando el gasto de operación.");
+      return;
     } finally {
+      enviando.current = false;
       setGuardando(false);
+      onPendingChange?.(false);
     }
+
+    setMensaje("Gasto de operación registrado correctamente.");
+    setValor("");
+    setObservacion("");
+    onRegistered?.();
   };
 
-  return (
-    <div className="min-h-screen bg-[#f4f6f8] px-4 py-10">
-      <div className="mx-auto max-w-3xl">
-        <div className="mb-8 flex items-start justify-between gap-4">
-          <div>
-            <div className="inline-flex rounded-full border border-[#b9e5d3] bg-[#ecfdf5] px-3 py-1 text-xs font-semibold uppercase text-[#0f766e]">
-              {badgeLabel}
-            </div>
-            <h1 className="mt-3 text-4xl font-black text-slate-950">
-              Registrar gasto de operacion
-            </h1>
-            <p className="mt-2 text-slate-600">{description}</p>
-          </div>
+  const formulario = (
+    <form onSubmit={guardar} className={panel ? "flex min-h-0 flex-1 flex-col" : undefined}>
+      <fieldset
+        disabled={cargando || guardando}
+        className={panel ? "grid min-w-0 gap-5" : "grid min-w-0 gap-5 md:grid-cols-2"}
+      >
+        <div className="min-w-0">
+          <label htmlFor={formId + "-sede"} className="mb-2 block text-sm font-semibold">
+            Sede
+          </label>
+          {isAdminRole(user?.rolNombre) ? (
+            <Select id={formId + "-sede"} value={sedeId} onChange={(event) => setSedeId(event.target.value)}>
+              <option value="">Seleccionar sede</option>
+              {sedes.map((sede) => (
+                <option key={sede.id} value={sede.id}>
+                  {sede.nombre}
+                </option>
+              ))}
+            </Select>
+          ) : (
+            <Input id={formId + "-sede"} value={user?.sedeNombre || ""} readOnly />
+          )}
+        </div>
 
+        <div className="min-w-0">
+          <label htmlFor={formId + "-valor"} className="mb-2 block text-sm font-semibold">
+            Valor en COP
+          </label>
+          <div className="flex">
+            {panel ? (
+              <span
+                aria-hidden="true"
+                className="flex items-center rounded-l-[var(--fp-radius-md)] border border-r-0 border-[var(--fp-border)] bg-[var(--fp-bg)] px-3 text-sm font-medium"
+              >
+                COP
+              </span>
+            ) : null}
+            <Input
+              id={formId + "-valor"}
+              value={formatoPesos(valor)}
+              onChange={(event) => setValor(event.target.value.replace(/\D/g, ""))}
+              inputMode="numeric"
+              placeholder="$ 0"
+              className={panel ? "min-w-0 rounded-l-none!" : undefined}
+            />
+          </div>
+        </div>
+
+        <div className={panel ? "min-w-0" : "min-w-0 md:col-span-2"}>
+          <label htmlFor={formId + "-observacion"} className="mb-2 block text-sm font-semibold">
+            Observación
+          </label>
+          {panel ? (
+            <textarea
+              id={formId + "-observacion"}
+              value={observacion}
+              onChange={(event) => setObservacion(event.target.value)}
+              rows={5}
+              placeholder="Ingresa una observación del gasto"
+              className="fp-ui-input min-h-24 resize-y"
+            />
+          ) : (
+            <Input
+              id={formId + "-observacion"}
+              value={observacion}
+              onChange={(event) => setObservacion(event.target.value)}
+            />
+          )}
+        </div>
+      </fieldset>
+
+      {error && (
+        <p role="alert" className="mt-4 rounded-[var(--fp-radius-md)] border border-[var(--fp-border)] bg-[var(--fp-danger-soft)] px-3 py-2 text-sm text-[var(--fp-danger)]">
+          {error}
+        </p>
+      )}
+      {mensaje && !onRegistered && (
+        <p role="status" className="mt-4 rounded-[var(--fp-radius-md)] bg-[var(--fp-lime-soft)] px-3 py-2 text-sm">
+          {mensaje}
+        </p>
+      )}
+
+      <div className={panel ? "mt-auto grid grid-cols-2 gap-3 pt-6" : "mt-6 flex gap-3"}>
+        <Button
+          type="submit"
+          disabled={cargando || guardando || !user}
+          className="flex-1"
+        >
+          {guardando ? "Registrando…" : panel ? "Registrar gasto" : "Registrar gasto de operación"}
+        </Button>
+        {onCancel ? (
+          <Button variant="secondary" onClick={onCancel} disabled={guardando}>
+            Cancelar
+          </Button>
+        ) : null}
+      </div>
+    </form>
+  );
+
+  if (panel) return formulario;
+
+  return (
+    <div className="min-h-screen bg-[var(--fp-bg)] px-4 py-10">
+      <div className="mx-auto max-w-3xl">
+        <div className="mb-8 flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <span className="fp-ui-eyebrow">{badgeLabel}</span>
+            <h1 className="mt-3 text-4xl font-black text-[var(--fp-graphite)]">
+              Registrar gasto de operación
+            </h1>
+            <p className="mt-2 text-[var(--fp-muted)]">{description}</p>
+          </div>
           <div className="flex gap-3">
             {detailHref ? (
-              <Link
-                href={detailHref}
-                className="rounded-2xl bg-[#111318] px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#2a2d33]"
-              >
-                Detalle gastos
+              <Link href={detailHref} className="fp-ui-button is-primary">
+                Detalle de gastos
               </Link>
             ) : null}
-
-            <Link
-              href={backHref}
-              className="rounded-2xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
-            >
+            <Link href={backHref} className="fp-ui-button is-secondary">
               Volver
             </Link>
           </div>
         </div>
-
-        <div className="rounded-[28px] bg-white p-6 shadow-xl ring-1 ring-slate-200">
-          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-            {esAdmin ? (
-              <div>
-                <label className="mb-2 block text-sm font-semibold text-slate-700">
-                  Sede
-                </label>
-                <select
-                  value={sedeId}
-                  onChange={(e) => setSedeId(e.target.value)}
-                  className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-[#0f766e] focus:ring-2 focus:ring-emerald-100"
-                >
-                  <option value="">Seleccionar sede</option>
-                  {sedes.map((sede) => (
-                    <option key={sede.id} value={sede.id}>
-                      {sede.nombre}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <div>
-                <label className="mb-2 block text-sm font-semibold text-slate-700">
-                  Sede
-                </label>
-                <input
-                  value={user?.sedeNombre || ""}
-                  readOnly
-                  className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-slate-700 outline-none"
-                />
-              </div>
-            )}
-
-            <div>
-              <label className="mb-2 block text-sm font-semibold text-slate-700">
-                Valor
-              </label>
-              <input
-                value={valor ? formatoPesos(valor) : ""}
-                onChange={(e) => setValor(limpiarNumero(e.target.value))}
-                className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-[#0f766e] focus:ring-2 focus:ring-emerald-100"
-              />
-            </div>
-
-            <div className="md:col-span-2">
-              <label className="mb-2 block text-sm font-semibold text-slate-700">
-                Observacion
-              </label>
-              <input
-                value={observacion}
-                onChange={(e) => setObservacion(e.target.value)}
-                className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 outline-none focus:border-[#0f766e] focus:ring-2 focus:ring-emerald-100"
-              />
-            </div>
-          </div>
-
-          <div className="mt-6 flex gap-3">
-            <button
-              type="button"
-              onClick={guardar}
-              disabled={guardando}
-              className="flex-1 rounded-2xl bg-[#0f766e] px-6 py-4 text-lg font-semibold text-white transition hover:bg-[#0b5f59] disabled:opacity-70"
-            >
-              {guardando ? "Guardando..." : "Registrar gasto de operacion"}
-            </button>
-          </div>
-
-          {mensaje && (
-            <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-4 text-center text-base font-medium text-slate-700">
-              {mensaje}
-            </div>
-          )}
-        </div>
+        <div className="fp-ui-card p-6">{formulario}</div>
       </div>
     </div>
   );
