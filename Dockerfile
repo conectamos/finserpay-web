@@ -80,6 +80,8 @@ COPY --from=builder \
   /app/scripts/ensure-atencion-payment-receipt-schema.mjs \
   /app/scripts/payment-applied-receipt-schema.mjs \
   /app/scripts/ensure-payment-applied-receipt-schema.mjs \
+  /app/scripts/whatsapp-meta-rate-limit-schema.mjs \
+  /app/scripts/ensure-whatsapp-meta-rate-limit-schema.mjs \
   /app/scripts/diana-extension-request-schema.mjs \
   /app/scripts/ensure-diana-extension-request-schema.mjs \
   /app/scripts/setup-whatsapp-automation-meta.sql \

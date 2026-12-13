@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -91,7 +92,7 @@ async function fixture(t, options = {}) {
   };
   const sendMeta = async (input, config) => {
     if (options.beforeNative) await options.beforeNative({ db, input });
-    return createWhatsAppAutomationMetaSender({ ...config, database, env, fetcher, now: () => clock })(input);
+    return createWhatsAppAutomationMetaSender({ rateLimitGuard: unrestrictedMetaRateLimitFixture, ...config, database, env, fetcher, now: () => clock })(input);
   };
   const service = () => createMoraExtensionWhatsAppService({ database, env, sendMeta, now: () => new Date(clock) });
   const meta = createAttentionMetaStore(database, { scope, now: () => new Date(clock) });

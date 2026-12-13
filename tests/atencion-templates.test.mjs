@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {readFileSync} from "node:fs";
@@ -33,7 +34,7 @@ async function fixture(t,options={}){
   await db.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));
   const id=randomUUID();await db.query(`INSERT INTO "AttentionConversation"(id,"externalId",channel,phone,name,status,mode,"assigneeUserId","assigneeKey","assigneeName","closedAt") VALUES($1,'dapta-historical','whatsapp',$2,'Contacto','closed','human',5,'analyst:5','Analista real',$3)`,[id,`+${phone}`,"2026-10-29T18:00:00Z"]);
   const calls={get:0,post:[],catalogue:0,assets:0,uploads:0},runtimeEnv={...env,...options.env};
-  const adapter=createMetaAttentionAdapter({env:runtimeEnv,now:()=>Date.parse(now),fetch:async(url,init)=>{
+  const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:runtimeEnv,now:()=>Date.parse(now),fetch:async(url,init)=>{
     const u=new URL(url);assert.equal(init.redirect,"error");
     if(u.origin==="https://finserpay.com"){
       assert.equal(u.pathname,"/whatsapp/templates/2dias.png");assert.equal(init.method,"GET");assert.equal(new Headers(init.headers).has("Authorization"),false);calls.assets++;

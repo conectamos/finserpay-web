@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -58,7 +59,7 @@ async function fixture(t, options = {}) {
     }
     return response({ id: scope.phoneNumberId, display_phone_number: "+573124085562" });
   };
-  const sendMeta = (input, options) => createWhatsAppAutomationMetaSender({ ...options, database, env, fetcher, now: () => clock })(input);
+  const sendMeta = (input, options) => createWhatsAppAutomationMetaSender({ rateLimitGuard: unrestrictedMetaRateLimitFixture, ...options, database, env, fetcher, now: () => clock })(input);
   const service = () => createMoraExtensionComplianceWhatsAppService({ database, env, sendMeta, now: () => new Date(clock) });
   const notification = { status: "PENDING", name: "Cliente sintético", phone: "3001234567", breachedOn: "2026-12-03", enabledOn: "2027-01-02",
     restrictionDays: 30, createdAt: startedAt, sentAt: null, error: null, attempts: 0, operationKey: null, nextAttemptAt: startedAt, leaseToken: null, leaseUntil: null,
