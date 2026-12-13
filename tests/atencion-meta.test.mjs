@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
@@ -60,7 +61,7 @@ function userEnvelope(messages = [{ ...inbound, from: undefined, from_user_id: b
   const body = envelope(messages, statuses); body.entry[0].changes[0].value.contacts = contacts; return body;
 }
 function sign(body) { const raw = Buffer.from(typeof body === "string" ? body : JSON.stringify(body)); return [raw, `sha256=${createHmac("sha256", env.WHATSAPP_ATTENTION_APP_SECRET).update(raw).digest("hex")}`]; }
-function adapter(overrides = {}) { return createMetaAttentionAdapter({ env: { ...env }, now: () => now, fetch: async () => { throw new Error("Unexpected network request"); }, ...overrides }); }
+function adapter(overrides = {}) { return createMetaAttentionAdapter({ rateLimitGuard: unrestrictedMetaRateLimitFixture, env: { ...env }, now: () => now, fetch: async () => { throw new Error("Unexpected network request"); }, ...overrides }); }
 function json(body, status = 200) { return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }); }
 
 test("botón o frase exacta firmada solicita comprobante; otros textos, listas y payloads no autorizan pagos ni identidad",()=>{
@@ -466,6 +467,7 @@ test("verification starts independent phone and WABA reads together and shares c
   const pending = [];
   const client = adapter({ fetch: (url) => new Promise(resolve => pending.push({ url: new URL(url), resolve })) });
   const first = client.verifyConnection(), second = client.verifyConnection();
+  await new Promise(resolve=>setImmediate(resolve));
   assert.equal(pending.length, 2, "both independent reads start before either one resolves; concurrent calls add no reads");
   pending.find(item => item.url.pathname.endsWith("/phone_numbers")).resolve(json({ data: [{ id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }] }));
   pending.find(item => !item.url.pathname.endsWith("/phone_numbers")).resolve(json({ id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }));
@@ -497,11 +499,12 @@ test("verification failures and credential changes while pending never produce a
   const cfg = { ...env }, pending = [];
   const changed = adapter({ env: cfg, fetch: url => new Promise(resolve => pending.push({ url: new URL(url), resolve })) });
   const first = changed.verifyConnection(); cfg.WHATSAPP_ATTENTION_ACCESS_TOKEN = "test-only-new-token";
+  await new Promise(resolve=>setImmediate(resolve));
   for (const item of pending) item.resolve(json(item.url.pathname.endsWith("/phone_numbers")
     ? { data: [{ id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }] }
     : { id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }));
   await assert.rejects(first, { code: "META_SCOPE_CONFIG" });
-  const next = changed.verifyConnection(); assert.equal(pending.length, 4, "changed credentials require a fresh pair of reads");
+  const next = changed.verifyConnection(); await new Promise(resolve=>setImmediate(resolve)); assert.equal(pending.length, 4, "changed credentials require a fresh pair of reads");
   for (const item of pending.slice(2)) item.resolve(json(item.url.pathname.endsWith("/phone_numbers")
     ? { data: [{ id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }] }
     : { id: META_ATTENTION_LINE.phoneNumberId, display_phone_number: META_ATTENTION_LINE.displayPhone }));

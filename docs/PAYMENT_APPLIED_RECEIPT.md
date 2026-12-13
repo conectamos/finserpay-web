@@ -40,8 +40,42 @@ Si Meta devuelve `133010` al cargar o enviar, se conserva el diagnóstico
 La línea debe registrarse nuevamente en Cloud API con su verificación legítima;
 una plantilla `APPROVED` y un número visible en la cuenta no acreditan ese
 registro. No se cambia el PIN ni se intenta registrar automáticamente.
-Los recibos aún no enviados conservan su cola para revalidarse tras la
-reconexión; los aceptados o inciertos no se vuelven a enviar.
+Las nuevas intenciones aún no enviadas conservan su cola para revalidarse tras
+la reconexión; los aceptados o inciertos no se vuelven a enviar.
+
+### Sólo pagos nuevos desde un corte explícito
+
+`PAYMENT_APPLIED_RECEIPT_START_AT` acepta una fecha ISO UTC explícita. El corte
+se compara con `PaymentAppliedReceipt.createdAt`, no con la fecha efectiva del
+abono: un pago registrado hoy con fecha contable anterior sigue siendo nuevo.
+Los pendientes anteriores quedan `BLOCKED / SUPPRESSED_BY_OWNER`, conservando
+su historial. No se borran pagos ni se repiten estados aceptados o inciertos.
+El corte se comprueba al reclamar, preparar y cruzar el último límite de envío.
+Una configuración inválida impide enviar, conservando las intenciones nuevas.
+No desactivar el productor para suspender envíos: perdería las nuevas intenciones.
+
+El 13 de diciembre de 2026 el propietario descartó el backlog. El corte de
+producción es `2026-12-13T18:14:01.745Z`; se bloquearon 17 pendientes y no había
+intentos en curso que fuera necesario retener como inciertos. Este corte debe
+conservarse al restaurar o reiniciar el servicio.
+
+### Saturación de Meta
+
+Los recibos, las automatizaciones y el transporte nativo de Atención comparten
+la pausa durable `WhatsAppMetaRateLimit` por cuenta de WhatsApp. Un rechazo
+explícito de límite suspende consultas, cargas y mensajes. Se respetan
+`Retry-After` y el estimado en minutos de `X-Business-Use-Case-Usage`; si Meta
+no indica una espera válida, se usa una hora y se amplía en nuevos episodios.
+El plazo es una protección local, no una garantía de recuperación de Meta.
+Un fallo al leer la pausa impide acceder al proveedor.
+
+El worker conserva su proveedor entre ciclos. Sólo las verificaciones exitosas
+de cuenta, línea y plantilla se reutilizan durante un máximo de 60 segundos;
+los cambios de credenciales y de habilitadores se revisan en cada operación.
+Las verificaciones se ejecutan en secuencia y se detienen ante el primer error.
+Un rechazo explícito de límite al enviar conserva el recibo nuevo pendiente
+hasta su próxima fecha permitida. Un timeout o una aceptación incierta nunca
+autoriza otro POST.
 
 Los estados son PENDING, PREPARING, SENDING, UNKNOWN, ACCEPTED, SENT, DELIVERED,
 READ, FAILED y BLOCKED. Una plantilla todavía pendiente se vuelve a comprobar

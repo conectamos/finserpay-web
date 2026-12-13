@@ -13,8 +13,8 @@ export function createPaymentAppliedReceiptRunner(deps: {
   snapshot?: typeof snapshotPaymentAppliedReceiptChat; finalize?: typeof finalizePaymentAppliedReceiptChats;
 }) {
   const env = deps.env ?? process.env;
-  const provider = deps.provider ?? createPaymentAppliedReceiptProvider({ env });
-  const store = createPaymentAppliedReceiptStore(deps.database, { now: deps.now, read: deps.read });
+  const provider = deps.provider ?? createPaymentAppliedReceiptProvider({ env, database: deps.database, now: deps.now });
+  const store = createPaymentAppliedReceiptStore(deps.database, { now: deps.now, read: deps.read, env });
   return async ({ limit = 2 }: { limit?: number } = {}) => {
     const report = { enabled: env.PAYMENT_APPLIED_RECEIPT_ENABLED === "true", claimed: 0, accepted: 0, held: 0 };
     if (!report.enabled) return report;
@@ -38,7 +38,8 @@ export function createPaymentAppliedReceiptRunner(deps: {
           mediaId: row.mediaId!, fileName: row.fileName!, name: fresh.name }, beforePost));
         if (sent) report.accepted++; else report.held++;
       } catch (error) {
-        await store.defer(claim, error instanceof PaymentAppliedReceiptProviderError ? error.code : "RECEIPT_PREPARATION_PENDING");
+        await store.defer(claim, error instanceof PaymentAppliedReceiptProviderError ? error.code : "RECEIPT_PREPARATION_PENDING",
+          error instanceof PaymentAppliedReceiptProviderError ? error.retryAt : undefined);
         report.held++;
       }
     }
@@ -47,7 +48,7 @@ export function createPaymentAppliedReceiptRunner(deps: {
   };
 }
 
-type Worker = { timer?: ReturnType<typeof setInterval>; running: boolean };
+type Worker = { timer?: ReturnType<typeof setInterval>; running: boolean; run?: ReturnType<typeof createPaymentAppliedReceiptRunner> };
 const globals = globalThis as typeof globalThis & { paymentAppliedReceiptWorker?: Worker };
 export function startPaymentAppliedReceiptWorker() {
   if (process.env.PAYMENT_APPLIED_RECEIPT_ENABLED !== "true") return;
@@ -58,7 +59,8 @@ export function startPaymentAppliedReceiptWorker() {
     worker.running = true;
     try {
       const { default: prisma } = await import("./prisma");
-      await createPaymentAppliedReceiptRunner({ database: prisma as unknown as AttentionDatabase })();
+      worker.run ??= createPaymentAppliedReceiptRunner({ database: prisma as unknown as AttentionDatabase });
+      await worker.run();
     } catch { console.warn("[payment-applied-receipt] worker pending"); }
     finally { worker.running = false; }
   };

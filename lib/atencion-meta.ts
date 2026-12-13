@@ -5,6 +5,7 @@ import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, t
 import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
 import { isMetaBusinessUserId, isMetaRecipient, metaRecipientPhone } from "./atencion-meta-identity";
 import { createAttentionMetaVerificationCache, sharedAttentionMetaVerificationCache, type AttentionVerifiedMetaConnection } from "./atencion-meta-verification-cache";
+import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError } from "./whatsapp-meta-rate-limit";
 
 // Dedicated Attention credentials. Never fall back to OTP or settlement tokens.
 // Meta contracts: https://www.postman.com/meta/whatsapp-business-platform
@@ -45,7 +46,8 @@ type Dict = Record<string, unknown>;
 type Config = MetaScope & { token: string; version: string };
 type BeforeSend = () => Promise<void>;
 type Options = { env?: Env; fetch?: typeof fetch; now?: () => number; timeoutMs?: number;
-  verificationCache?: ReturnType<typeof createAttentionMetaVerificationCache> };
+  verificationCache?: ReturnType<typeof createAttentionMetaVerificationCache>;
+  rateLimitGuard?: ReturnType<typeof createMetaRateLimitGuard> };
 export function getMetaAttentionScope(env: Env = process.env): MetaScope | null {
   return env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID === META_ATTENTION_LINE.phoneNumberId && env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID === META_ATTENTION_LINE.wabaId
     ? { phoneNumberId: META_ATTENTION_LINE.phoneNumberId, wabaId: META_ATTENTION_LINE.wabaId } : null;
@@ -77,7 +79,7 @@ const RECEIVED_MIME = { [XLSX_MIME]: { kind: "document" as const, extensions: ["
 
 export class AttentionMetaError extends Error {
   constructor(public readonly code: string, message: string, public readonly status = 502,
-    public readonly uncertain = false, public readonly retryable = false) {
+    public readonly uncertain = false, public readonly retryable = false, public readonly retryAt?: number) {
     super(message); this.name = "AttentionMetaError";
   }
 }
@@ -296,6 +298,14 @@ export function validateMetaAttentionMedia(input: { bytes: Uint8Array; mimeType:
 
 export function createMetaAttentionAdapter(options: Options = {}) {
   const env = options.env ?? process.env; const transport = options.fetch ?? fetch; const now = options.now ?? Date.now;
+  // Parser-only adapters never initialize the database. Every actual Graph
+  // request uses the durable WABA guard, including reads and media uploads.
+  let sharedRateGuard: Promise<ReturnType<typeof createMetaRateLimitGuard>> | undefined;
+  const rateGuard = () => options.rateLimitGuard ? Promise.resolve(options.rateLimitGuard)
+    : (sharedRateGuard ??= import("./prisma").then(({ default: database }) => createMetaRateLimitGuard(database, { now })));
+  const rateError = (error: unknown) => error instanceof MetaRateLimitError
+    ? new AttentionMetaError(error.code, "Meta limitó temporalmente las solicitudes de esta cuenta.", 429, false, false, error.retryAt)
+    : new AttentionMetaError("META_RATE_LIMIT_STORAGE_FAILED", "No fue posible verificar la disponibilidad del canal de Meta.", 503);
   const timeoutMs = Math.max(100, Math.min(options.timeoutMs ?? 20_000, 30_000));
   // Reuse provider identity within the existing five-second allowance.
   // Sharing the positive check also coalesces simultaneous sends. A rotated
@@ -418,8 +428,14 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       : url.pathname.endsWith("/phone_numbers") ? "waba_phones" : url.pathname.endsWith(`/${META_ATTENTION_LINE.phoneNumberId}`) ? "phone"
       : method === "GET" && /^\/v\d{2}\.0\/\d{5,30}$/.test(url.pathname) ? "metadata" : "graph";
   }
-  async function requestOnce(url: URL, init: RequestInit, max: number, sending: boolean, budgetMs: number): Promise<{ response: Response; bytes: Uint8Array }> {
+  async function requestOnce(url: URL, init: RequestInit, max: number, sending: boolean, budgetMs: number, beforePost?: () => void): Promise<{ response: Response; bytes: Uint8Array }> {
+    if (url.origin === GRAPH) {
+      const selectedScope = scope();
+      try { await (await rateGuard()).assertAllowed(selectedScope); }
+      catch (error) { throw rateError(error); }
+    }
     const controller = new AbortController();
+    let attempted = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -429,6 +445,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     });
     try {
       const work = (async () => {
+        beforePost?.(); attempted = true;
         const response = await transport(url, { ...init, redirect: "error", cache: "no-store", signal: controller.signal });
         if (controller.signal.aborted) { void response.body?.cancel().catch(() => undefined); throw Object.assign(new Error("Request aborted"), { name: "AbortError" }); }
         const bytes = await readBytes(response, max, controller.signal);
@@ -440,6 +457,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         let graphError = false;
         let providerError: Dict = {};
         try { providerError = dict(dict(JSON.parse(Buffer.from(bytes).toString("utf8"))).error); graphError = Number.isInteger(providerError.code); } catch { /* no raw provider payload in errors */ }
+        if (url.origin === GRAPH && isMetaRateLimitResponse(response.status, graphError ? providerError.code as number : null)) {
+          try {
+            const observed = await (await rateGuard()).observe(scope(), { status: response.status, code: graphError ? providerError.code as number : null, headers: response.headers });
+            if (observed.limited && observed.retryAt !== null) throw new MetaRateLimitError(observed.retryAt);
+          } catch (error) { throw rateError(error); }
+        }
         // Provider descriptions can contain credentials or customer data. Only
         // fixed stages and bounded numeric/boolean diagnostics reach the log.
         const numeric = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -453,7 +476,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       return { response, bytes };
     } catch (error) {
       if (error instanceof AttentionMetaError) {
-        if (sending && !error.uncertain && error.code !== "META_HTTP_ERROR") throw new AttentionMetaError(error.code, error.message, error.status, true, false);
+        if (sending && attempted && !error.uncertain && !["META_HTTP_ERROR", "META_RATE_LIMITED", "META_RATE_LIMIT_STORAGE_FAILED"].includes(error.code)) throw new AttentionMetaError(error.code, error.message, error.status, true, false);
         throw error;
       }
       // Transport diagnostics must never include raw errors, signed URLs,
@@ -465,15 +488,15 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       const name=str(dict(error).name),operation=requestOperation(url,sending,init.method);
       console.warn("[attention-meta-transport]",JSON.stringify({operation,error:["TypeError","ReferenceError","AbortError","TimeoutError","Error"].includes(name)?name:"UnknownError",
         cause:safeCodes.has(code)?code:"UNKNOWN",aborted:controller.signal.aborted}));
-      throw new AttentionMetaError("META_UNAVAILABLE", "No fue posible completar la conexión con Meta.", 502, sending, !sending);
+      throw new AttentionMetaError("META_UNAVAILABLE", "No fue posible completar la conexión con Meta.", 502, sending && attempted, !sending);
     } finally { if (timer) clearTimeout(timer); }
   }
-  async function request(url: URL, init: RequestInit, max: number, sending = false): Promise<{ response: Response; bytes: Uint8Array }> {
+  async function request(url: URL, init: RequestInit, max: number, sending = false, beforePost?: () => void): Promise<{ response: Response; bytes: Uint8Array }> {
     // Reads may recover once from a transient connection failure. Uploads and
     // message/template POSTs are never repeated, even when no response arrives.
     const started = Date.now();
     for (let attempt = 1; ; attempt++) {
-      try { return await requestOnce(url, init, max, sending, Math.max(1, timeoutMs - (Date.now() - started))); }
+      try { return await requestOnce(url, init, max, sending, Math.max(1, timeoutMs - (Date.now() - started)), beforePost); }
       catch (error) {
         if (init.method !== "GET" || sending || attempt !== 1 || !(error instanceof AttentionMetaError) || !error.retryable || Date.now() - started + 250 >= timeoutMs) throw error;
         console.warn("[attention-meta-read-retry]", JSON.stringify({ operation: requestOperation(url, false, init.method), attempt: 2,
@@ -483,12 +506,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       }
     }
   }
-  async function graph(path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false): Promise<Dict> {
+  async function graph(path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false, beforePost?: () => void): Promise<Dict> {
     const cfg = config(); const url = new URL(`${GRAPH}/${cfg.version}/${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
     const headers: Record<string, string> = { Authorization: `Bearer ${cfg.token}` };
     if (body && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
-    const { bytes } = await request(url, { method: body ? "POST" : "GET", headers, ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}) }, MAX_JSON, sending);
+    const { bytes } = await request(url, { method: body ? "POST" : "GET", headers, ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}) }, MAX_JSON, sending, beforePost);
     try { const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.error) throw new Error(); return parsed; }
     catch { throw new AttentionMetaError("INVALID_RESPONSE", "Meta devolvió una respuesta no válida.", 502, sending); }
   }
@@ -578,13 +601,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     }else if(input.headerMediaId)fail("INVALID_TEMPLATE_IMAGE","Esta plantilla no admite una imagen.",409);
     if(input.snapshot.financial&&!withSendGuard)fail("FINANCIAL_GUARD_REQUIRED","Falta validar el crédito antes del envío.",409);
     validateSendBase(input,beforeSend);await beforeSend();validateSendBase(input,beforeSend);
-    let attempted=false;
+    let invoked=false, attempted=false;
     const send=async()=>{
-      if(attempted)fail("SEND_ALREADY_STARTED","Este envío ya se inició.",409);attempted=true;
+      if(invoked)fail("SEND_ALREADY_STARTED","Este envío ya se inició.",409);invoked=true;
       validateSendBase(input,beforeSend);
-      onPost?.();
       return graph(`${scope().phoneNumberId}/messages`,{},{messaging_product:"whatsapp",recipient_type:"individual",...recipientPayload(to),
-        type:"template",template:compiled.template,biz_opaque_callback_data:input.attemptId},true);
+        type:"template",template:compiled.template,biz_opaque_callback_data:input.attemptId},true,()=>{validateSendBase(input,beforeSend);onPost?.();attempted=true;});
     };
     const result=withSendGuard?await withSendGuard(send):await send();
     if(!attempted)fail("FINANCIAL_GUARD_REQUIRED","No se confirmó la validación financiera del envío.",409);
@@ -596,7 +618,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     // Last check and persisted outbox claim are immediately before the only POST.
     validateSend(input, beforeSend); await beforeSend(); validateSend(input, beforeSend);
     const result = await graph(`${scope().phoneNumberId}/messages`, {}, { messaging_product: "whatsapp", recipient_type: "individual", ...recipientPayload(to),
-      biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true);
+      biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true, () => { validateSend(input, beforeSend); });
     return sendReceipt(result,to);
   }
   async function sendText(input: MetaSendInput & { text: string }, beforeSend: BeforeSend) {

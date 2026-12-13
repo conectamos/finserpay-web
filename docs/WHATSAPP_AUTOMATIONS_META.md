@@ -92,3 +92,13 @@ posteriores a llamadas (`medios` y `soporte`) permanecen fuera de este cambio.
 Para detener una campaña, desactivar su habilitador. Si se revierte el proveedor,
 se conservan todos los ledgers y el outbox: no borrar intentos para intentar
 recuperar entregas inciertas.
+
+## Límite compartido de solicitudes
+
+El predeploy instala `WhatsAppMetaRateLimit`. Antes de cada solicitud Graph,
+los transportes nativos consultan la pausa durable de la WABA; no basta con
+reiniciar el proceso para eliminarla. Los rechazos de límite conservan sólo
+códigos numéricos y fechas, sin cuerpos privados ni credenciales. Los avisos
+siguen sus ventanas, filtros y ledgers originales cuando el canal se recupere.
+No se reintentan POST ambiguos. Los recibos tienen además un corte explícito
+documentado en `PAYMENT_APPLIED_RECEIPT.md`, independiente de estas campañas.

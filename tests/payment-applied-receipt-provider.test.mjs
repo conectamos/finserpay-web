@@ -8,6 +8,7 @@ const { createPaymentAppliedReceiptProvider, PaymentAppliedReceiptProviderError,
   PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME: name, PAYMENT_APPLIED_RECEIPT_TEMPLATE_LANGUAGE: language,
   PAYMENT_APPLIED_RECEIPT_TEMPLATE_BODY: body } = await jiti.import("../lib/payment-applied-receipt-provider.ts");
 const { META_AUTOMATION_SCOPE: scope } = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const { MetaRateLimitError } = await jiti.import("../lib/whatsapp-meta-rate-limit.ts");
 const recipient = "573000000001", mediaId = "123456789012345", attemptId = "08000000-0000-4000-8000-000000000001";
 const pdf = new Uint8Array(Buffer.from("%PDF-synthetic-private-receipt")), fileName = "recibo-pago-101-401.pdf";
 const approved = () => ({ id: "111112222233333", name, language, category: "MARKETING", status: "APPROVED", parameter_format: "POSITIONAL",
@@ -37,7 +38,8 @@ function fixture(settings = {}) {
     if (settings.afterMessagePost) settings.afterMessagePost(env);
     return settings.sendResponse ?? Response.json({ messaging_product: "whatsapp", contacts: [{ input: recipient, wa_id: recipient }], messages: [{ id: "wamid.synthetic-official-receipt" }] });
   };
-  const provider = createPaymentAppliedReceiptProvider({ env, fetcher, now: () => now });
+  const provider = createPaymentAppliedReceiptProvider({ env, fetcher, now: () => now,
+    rateLimit: settings.rateLimit ?? { assertAllowed: async () => {}, observe: async () => ({ limited: false, retryAt: null }) } });
   const input = { recipient, attemptId, mediaId, fileName, name: "Persona sintética" };
   return { provider, env, requests, sends, uploaded, input, setTemplate: value => { definition = value; }, setPhone: value => { phone = value; },
     setOwned: value => { owned = value; }, advance: ms => { now += ms; },
@@ -56,7 +58,7 @@ test("prepares only a validated private PDF and sends the fixed approved v2 DOCU
   assert.equal(name, "recibo_pago_finserpay_v2"); assert.equal(language, "es");
   assert.deepEqual(sent.template.components, [{ type: "header", parameters: [{ type: "document", document: { id: mediaId, filename: fileName } }] }]);
   assert.ok(!JSON.stringify(sent).includes("Persona sintética"));
-  assert.ok(!JSON.stringify(sent).includes("http")); assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 2);
+  assert.ok(!JSON.stringify(sent).includes("http")); assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 1);
 });
 
 test("every channel and feature gate fails closed without network and never borrows another provider's credentials", async () => {
@@ -102,9 +104,9 @@ test("account ownership is independently verified and a matching sender in anoth
   assert.equal(owned.uploaded.length + wrong.uploaded.length, 0);
 });
 
-test("send repeats preflight, so a template/account/config change after preparing is caught before the guard and POST", async () => {
+test("successful preflight expires after one minute; configuration is checked even while metadata is cached", async () => {
   for (const change of [f => f.setTemplate({ ...approved(), status: "PENDING" }), f => f.setOwned(false), f => { f.env.PAYMENT_APPLIED_RECEIPT_ENABLED = "false"; }]) {
-    const f = fixture(); await f.prepare(); change(f); let guards = 0;
+    const f = fixture(); await f.prepare(); change(f); f.advance(60000); let guards = 0;
     await assert.rejects(f.send(async () => { guards++; }), error => error instanceof PaymentAppliedReceiptProviderError && !error.uncertain);
     assert.equal(guards, 0); assert.equal(f.sends.length, 0);
   }
@@ -175,4 +177,65 @@ test("preflight/upload transport failures are unsent and do not reveal provider 
   await assert.rejects(preflight.prepare(), errorIs("META_UNAVAILABLE")); assert.equal(preflight.sends.length, 0);
   const upload = fixture({ uploadResponse: Response.json({ id: "invalid" }) });
   await assert.rejects(upload.prepare(), errorIs("META_INVALID_UPLOAD")); assert.equal(upload.sends.length, 0);
+});
+
+test("successful metadata is reused for one minute, concurrent preflights coalesce, and credential changes invalidate it", async () => {
+  const f = fixture();
+  await Promise.all([f.prepare(), f.prepare()]);
+  assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 1);
+  await f.prepare();
+  assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 1);
+  f.env.WHATSAPP_ATTENTION_ACCESS_TOKEN = "rotated-synthetic-token-no-real-credential";
+  await f.prepare();
+  assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 2);
+  f.advance(60000); await f.prepare();
+  assert.equal(f.requests.filter(r => r.url.pathname.endsWith("/message_templates")).length, 3);
+  f.env.PAYMENT_APPLIED_RECEIPT_ENABLED = "false";
+  await assert.rejects(f.send(), errorIs("PAYMENT_RECEIPT_NOT_CONFIGURED"));
+  assert.equal(f.sends.length, 0);
+});
+
+test("a shared cooldown stops cached sends before the financial POST guard without network", async () => {
+  let blocked = false;
+  const retryAt = Date.parse("2026-12-03T19:00:00Z");
+  const f = fixture({ rateLimit: {
+    assertAllowed: async () => { if (blocked) throw new MetaRateLimitError(retryAt); },
+    observe: async () => ({ limited: false, retryAt: null }),
+  } });
+  await f.prepare(); const requests = f.requests.length; blocked = true; let guarded = 0;
+  await assert.rejects(f.send(async () => { guarded++; }), e => errorIs("META_RATE_LIMITED")(e) && e.retryAt === retryAt);
+  assert.equal(f.requests.length, requests); assert.equal(guarded, 0); assert.equal(f.sends.length, 0);
+});
+
+test("Meta rate rejection records shared cooldown, stops preflight fanout, and never repeats a message POST", async () => {
+  const retryAt = Date.parse("2026-12-03T19:00:00Z");
+  let blocked = false, observed = 0;
+  const rateLimit = {
+    assertAllowed: async () => { if (blocked) throw new MetaRateLimitError(retryAt); },
+    observe: async (_scope, response) => { assert.equal(response.code, 80008); observed++; blocked = true; return { limited: true, retryAt }; },
+  };
+  const denied = () => Response.json({ error: { code: 80008, message: "private upstream details" } }, { status: 400 });
+  const preflight = fixture({ rateLimit, onRequest: () => denied() });
+  await assert.rejects(preflight.prepare(), e => errorIs("META_RATE_LIMITED")(e) && e.retryAt === retryAt);
+  assert.equal(preflight.requests.length, 1); assert.equal(observed, 1);
+  await assert.rejects(preflight.prepare(), errorIs("META_RATE_LIMITED")); assert.equal(preflight.requests.length, 1);
+  blocked = false;
+  const message = fixture({ rateLimit, sendResponse: denied() }); await message.prepare();
+  await assert.rejects(message.send(), e => errorIs("META_RATE_LIMITED")(e) && e.retryAt === retryAt);
+  assert.equal(message.sends.length, 1);
+  await assert.rejects(message.send(), errorIs("META_RATE_LIMITED")); assert.equal(message.sends.length, 1);
+});
+
+test("a completed explicit rate rejection stays known when persisting its cooldown exceeds the HTTP deadline", async () => {
+  let release;
+  const observation = new Promise(resolve => { release = resolve; });
+  const f = fixture({
+    rateLimit: { assertAllowed: async () => {}, observe: async () => observation },
+    sendResponse: Response.json({ error: { code: 80008 } }, { status: 400 }),
+  });
+  await f.prepare();
+  try {
+    await assert.rejects(f.send(), e => errorIs("META_RATE_LIMITED")(e) && Number.isSafeInteger(e.retryAt));
+    assert.equal(f.sends.length, 1);
+  } finally { release({ limited: true, retryAt: Date.parse("2026-12-03T19:00:00Z") }); }
 });

@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
@@ -32,7 +33,7 @@ function network({hold=false}={}){
 // Every transport here is synthetic; no test can reach Meta or a real customer.
 test("five request runtimes share one positive provider check, with a fresh persisted guard on every send",async()=>{
  let instant=clockStart;const read=network(),cache=createAttentionMetaVerificationCache();let guards=0;
- const make=()=>createMetaAttentionAdapter({env:env(),fetch:read.fetch,now:()=>instant,verificationCache:cache});
+ const make=()=>createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:read.fetch,now:()=>instant,verificationCache:cache});
  for(let i=0;i<5;i++)await make().sendText({...input,attemptId:`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`},async()=>{guards++;});
  assert.equal(guards,5);assert.equal(read.calls.filter(item=>item.url.pathname.endsWith("/messages")).length,5);
  assert.equal(read.calls.filter(item=>item.url.pathname.endsWith("/phone_numbers")).length,1);
@@ -44,7 +45,8 @@ test("five request runtimes share one positive provider check, with a fresh pers
 
 test("concurrent runtimes coalesce both provider GETs and never POST before their individual guards",async()=>{
  const read=network({hold:true}),cache=createAttentionMetaVerificationCache();let guards=0;
- const sends=Array.from({length:4},(_,index)=>createMetaAttentionAdapter({env:env(),fetch:read.fetch,now:()=>clockStart,verificationCache:cache}).sendText({...input,attemptId:`00000000-0000-4000-8000-${String(index+1).padStart(12,"0")}`},async()=>{guards++;}));
+ const sends=Array.from({length:4},(_,index)=>createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:read.fetch,now:()=>clockStart,verificationCache:cache}).sendText({...input,attemptId:`00000000-0000-4000-8000-${String(index+1).padStart(12,"0")}`},async()=>{guards++;}));
+ await new Promise(resolve=>setImmediate(resolve));
  assert.equal(read.pending.length,2);assert.equal(guards,0);assert.equal(read.calls.length,2);
  for(const release of read.pending)release();await Promise.all(sends);
  assert.equal(guards,4);assert.equal(read.calls.filter(item=>item.url.pathname.endsWith("/messages")).length,4);
@@ -53,7 +55,7 @@ test("concurrent runtimes coalesce both provider GETs and never POST before thei
 
 test("token and Graph version changes never reuse a provider check; enablement is still fresh after a hit",async()=>{
  const read=network(),cache=createAttentionMetaVerificationCache(),cfg=env();
- const make=()=>createMetaAttentionAdapter({env:cfg,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
+ const make=()=>createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:cfg,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
  await make().verifyConnection();cfg.WHATSAPP_ATTENTION_ACCESS_TOKEN="private-test-rotated-token";await make().verifyConnection();
  cfg.WHATSAPP_GRAPH_API_VERSION="v26.0";await make().verifyConnection();
  assert.equal(read.calls.length,6);
@@ -67,9 +69,10 @@ test("failed verification is not cached and a changed waiter configuration canno
  for(let i=0;i<2;i++)await assert.rejects(cache.verify("opaque-key",()=>clockStart,async()=>{failures++;throw new Error("synthetic");}),/synthetic/);
  assert.equal(failures,2);
  const read=network({hold:true}),first=env(),second=env();
- const a=createMetaAttentionAdapter({env:first,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
- const b=createMetaAttentionAdapter({env:second,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
+ const a=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:first,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
+ const b=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:second,fetch:read.fetch,now:()=>clockStart,verificationCache:cache});
  const one=a.verifyConnection(),two=b.verifyConnection();second.WHATSAPP_ATTENTION_ACCESS_TOKEN="changed-during-wait";
+ await new Promise(resolve=>setImmediate(resolve));
  for(const release of read.pending)release();await one;await assert.rejects(two,{code:"META_SCOPE_CONFIG"});
 });
 
@@ -84,7 +87,7 @@ test("positive cache is bounded, returns copies and rejects clock rollback or un
 });
 
 test("injected transports remain isolated by default instead of populating shared production verification",async()=>{
- const read=network();for(let i=0;i<2;i++)await createMetaAttentionAdapter({env:env(),fetch:read.fetch,now:()=>clockStart}).verifyConnection();
+ const read=network();for(let i=0;i<2;i++)await createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:read.fetch,now:()=>clockStart}).verifyConnection();
  assert.equal(read.calls.length,4);
 });
 
@@ -98,8 +101,9 @@ test("media metadata and provider identity read together before the persisted gu
    :{id:META_ATTENTION_LINE.phoneNumberId,display_phone_number:META_ATTENTION_LINE.displayPhone};
   return new Promise(resolve=>pending.push({path:parsed.pathname,resolve:()=>resolve(json(value))}));
  };
- const adapter=createMetaAttentionAdapter({env:env(),fetch:transport,now:()=>clockStart});
+ const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:transport,now:()=>clockStart});
  const sent=adapter.sendMedia({...input,mediaId,kind:"image"},async()=>{guards++;});
+ await new Promise(resolve=>setImmediate(resolve));
  assert.equal(pending.length,3,"metadata and two identity GETs start in the same phase instead of two serial phases");assert.equal(guards,0);
  for(const item of pending.filter(item=>!item.path.endsWith("/"+mediaId)))item.resolve();
  await Promise.resolve();assert.equal(guards,0);assert.equal(calls.length,3);
@@ -108,7 +112,7 @@ test("media metadata and provider identity read together before the persisted gu
 
 test("default production adapters reuse positive checks without sharing injected test transports",async()=>{
  const priorFetch=globalThis.fetch,read=network();globalThis.fetch=read.fetch;
- try{for(let i=0;i<2;i++)await createMetaAttentionAdapter({env:{...env(),WHATSAPP_ATTENTION_ACCESS_TOKEN:"synthetic-default-cache-only"},now:()=>clockStart}).verifyConnection();}
+ try{for(let i=0;i<2;i++)await createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:{...env(),WHATSAPP_ATTENTION_ACCESS_TOKEN:"synthetic-default-cache-only"},now:()=>clockStart}).verifyConnection();}
  finally{globalThis.fetch=priorFetch;}
  assert.equal(read.calls.length,2,"fresh HTTP adapters share only the identical private configuration's provider identity");
 });
@@ -148,7 +152,7 @@ for(const media of uploadSamples)test(`fresh ${media.kind} upload removes one Gr
  const sendInput={...input,kind:media.kind,...(media.kind==='document'?{fileName:media.fileName}:{}),...(['image','video','document'].includes(media.kind)?{caption:'Descripción de prueba local'}:{})};
  for(const sameRuntime of[false,true]){
   const wire=uploadNetwork({media}),cache=createAttentionMetaVerificationCache();let guards=0;
-  const make=()=>createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart,verificationCache:cache});
+  const make=()=>createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart,verificationCache:cache});
   const uploader=make(),uploaded=await uploader.uploadMedia(media);assert.deepEqual(uploaded,{mediaId:uploadId});
   const sender=sameRuntime?uploader:make();
   await sender.sendMedia({...sendInput,...uploaded},async()=>{guards++;});
@@ -162,7 +166,7 @@ for(const media of uploadSamples)test(`fresh ${media.kind} upload removes one Gr
 
 test('upload proof is consumed once and never crosses adapter instances or applies to stored media IDs',async()=>{
  const wire=uploadNetwork(),cache=createAttentionMetaVerificationCache();
- const make=()=>createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart,verificationCache:cache});
+ const make=()=>createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart,verificationCache:cache});
  const adapter=make();await adapter.uploadMedia(uploadInput);
  await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(wire.metadata(),0);
  await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(wire.metadata(),1,'second use performs ordinary metadata validation');
@@ -174,13 +178,13 @@ test('upload proof is consumed once and never crosses adapter instances or appli
 test('expired or rolled-back upload clocks fall back to provider metadata',async()=>{
  for(const offset of[5000,-1]){
   let instant=clockStart;const wire=uploadNetwork();
-  const adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>instant});
+  const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>instant});
   await adapter.uploadMedia(uploadInput);instant+=offset;
   await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});
   assert.equal(wire.metadata(),1);assert.equal(wire.messages(),1);
  }
  for(const invalidInstant of[NaN,Infinity,-Infinity]){
-  let instant=invalidInstant;const wire=uploadNetwork();const adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>instant});
+  let instant=invalidInstant;const wire=uploadNetwork();const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>instant});
   await adapter.uploadMedia(uploadInput);instant=clockStart;
   await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(wire.metadata(),1,'non-finite upload clock never supplies reusable evidence');
  }
@@ -189,7 +193,7 @@ test('expired or rolled-back upload clocks fall back to provider metadata',async
 test('scope rotation during an upload acknowledgment never creates reusable upload evidence',async()=>{
  for(const field of['WHATSAPP_ATTENTION_PHONE_NUMBER_ID','WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID']){
   const cfg=env(),original=cfg[field],wire=uploadNetwork({onUpload:()=>{cfg[field]='unapproved-scope';}});
-  const adapter=createMetaAttentionAdapter({env:cfg,fetch:wire.fetch,now:()=>clockStart});
+  const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:cfg,fetch:wire.fetch,now:()=>clockStart});
   await adapter.uploadMedia(uploadInput);
   await assert.rejects(adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>assert.fail()),{code:'META_SCOPE_CONFIG'});
   assert.equal(wire.messages(),0);cfg[field]=original;
@@ -200,12 +204,12 @@ test('scope rotation during an upload acknowledgment never creates reusable uplo
 
 test('upload evidence is bound to token and Graph version, including rotation during the upload acknowledgment',async()=>{
  for(const field of['WHATSAPP_ATTENTION_ACCESS_TOKEN','WHATSAPP_GRAPH_API_VERSION']){
-  const cfg=env(),wire=uploadNetwork();const adapter=createMetaAttentionAdapter({env:cfg,fetch:wire.fetch,now:()=>clockStart});
+  const cfg=env(),wire=uploadNetwork();const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:cfg,fetch:wire.fetch,now:()=>clockStart});
   await adapter.uploadMedia(uploadInput);cfg[field]=field==='WHATSAPP_ATTENTION_ACCESS_TOKEN'?'rotated-upload-test-token':'v26.0';
   await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(wire.metadata(),1);
  }
  const cfg=env(),wire=uploadNetwork({onUpload:()=>{cfg.WHATSAPP_ATTENTION_ACCESS_TOKEN='rotated-inside-upload-test-token';}});
- const adapter=createMetaAttentionAdapter({env:cfg,fetch:wire.fetch,now:()=>clockStart});
+ const adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:cfg,fetch:wire.fetch,now:()=>clockStart});
  await adapter.uploadMedia(uploadInput);await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});
  assert.equal(wire.metadata(),1,'the upload response cannot be attributed to a different configuration');
  cfg.WHATSAPP_ATTENTION_PHONE_NUMBER_ID='unapproved-line';
@@ -214,10 +218,10 @@ test('upload evidence is bound to token and Graph version, including rotation du
 });
 
 test('malformed upload acknowledgments and invalid file kind or names cannot use upload proof to send',async()=>{
- const bad=uploadNetwork({ackId:'not-a-media-id'}),broken=createMetaAttentionAdapter({env:env(),fetch:bad.fetch,now:()=>clockStart});
+ const bad=uploadNetwork({ackId:'not-a-media-id'}),broken=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:bad.fetch,now:()=>clockStart});
  await assert.rejects(broken.uploadMedia(uploadInput),{code:'INVALID_MEDIA_RECEIPT'});assert.equal(bad.messages(),0);
  await broken.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(bad.metadata(),1,'a client-known ID is not proof of an upload');
- const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart});
+ const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart});
  await adapter.uploadMedia(uploadInput);
  await assert.rejects(adapter.sendMedia({...input,mediaId:uploadId,kind:'video'},async()=>assert.fail()),{code:'UNSUPPORTED_MEDIA'});
  assert.equal(wire.messages(),0);assert.equal(wire.metadata(),0);
@@ -228,7 +232,7 @@ test('malformed upload acknowledgments and invalid file kind or names cannot use
 
 test('fresh upload proof never bypasses a disabled channel, closed window or failed persisted guard',async()=>{
  for(const failure of['disabled','window','guard']){
-  const cfg=env(),wire=uploadNetwork(),adapter=createMetaAttentionAdapter({env:cfg,fetch:wire.fetch,now:()=>clockStart});let guards=0;
+  const cfg=env(),wire=uploadNetwork(),adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:cfg,fetch:wire.fetch,now:()=>clockStart});let guards=0;
   await adapter.uploadMedia(uploadInput);
   if(failure==='disabled')cfg.WHATSAPP_ATTENTION_SEND_ENABLED='false';
   const send={...input,mediaId:uploadId,kind:'image',...(failure==='window'?{lastInboundAt:new Date(clockStart-24*3600000).toISOString()}:{})};
@@ -238,7 +242,7 @@ test('fresh upload proof never bypasses a disabled channel, closed window or fai
 });
 
 test('a failed persisted guard consumes upload evidence before a later explicit attempt',async()=>{
- const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart});let guards=0;
+ const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart});let guards=0;
  await adapter.uploadMedia(uploadInput);
  await assert.rejects(adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{guards++;throw new Error('persisted guard rejected');}),/persisted guard rejected/);
  assert.equal(wire.messages(),0);assert.equal(wire.metadata(),0);assert.equal(guards,1);
@@ -248,7 +252,7 @@ test('a failed persisted guard consumes upload evidence before a later explicit 
 });
 
 test('a different media ID cannot consume upload evidence as authorization or skip its metadata lookup',async()=>{
- const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart}),differentId='9876543210';
+ const wire=uploadNetwork(),adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart}),differentId='9876543210';
  await adapter.uploadMedia(uploadInput);
  await assert.rejects(adapter.sendMedia({...input,mediaId:differentId,kind:'image'},async()=>assert.fail()),{code:'UNSUPPORTED_MEDIA'});
  assert.equal(wire.calls.filter(call=>call.url.pathname.endsWith('/'+differentId)).length,1);
@@ -258,11 +262,11 @@ test('a different media ID cannot consume upload evidence as authorization or sk
 });
 
 test('a failed second upload clears the earlier proof and rollback during upload cannot create one',async()=>{
- const options={},wire=uploadNetwork(options),adapter=createMetaAttentionAdapter({env:env(),fetch:wire.fetch,now:()=>clockStart});
+ const options={},wire=uploadNetwork(options),adapter=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:wire.fetch,now:()=>clockStart});
  await adapter.uploadMedia(uploadInput);options.ackId='invalid';
  await assert.rejects(adapter.uploadMedia(uploadInput),{code:'INVALID_MEDIA_RECEIPT'});
  await adapter.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(wire.metadata(),1);
- let instant=clockStart;const rolled=uploadNetwork({onUpload:()=>{instant--;}}),rollback=createMetaAttentionAdapter({env:env(),fetch:rolled.fetch,now:()=>instant});
+ let instant=clockStart;const rolled=uploadNetwork({onUpload:()=>{instant--;}}),rollback=createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:rolled.fetch,now:()=>instant});
  await rollback.uploadMedia(uploadInput);instant=clockStart;
  await rollback.sendMedia({...input,mediaId:uploadId,kind:'image'},async()=>{});assert.equal(rolled.metadata(),1);
 });

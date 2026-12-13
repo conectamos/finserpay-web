@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -94,7 +95,7 @@ function harness(options = {}) {
     }
     assert.fail(`Unexpected mock URL path: ${url.pathname}`);
   };
-  const adapter = meta.createMetaAttentionAdapter({ env, fetch: transport, now: () => now });
+  const adapter = meta.createMetaAttentionAdapter({ rateLimitGuard: unrestrictedMetaRateLimitFixture, env, fetch: transport, now: () => now });
   const service = createAttentionMetaService(store, adapter);
   return { calls, store, adapter, service, row: () => ({ ...row }) };
 }

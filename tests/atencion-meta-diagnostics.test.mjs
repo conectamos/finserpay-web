@@ -1,3 +1,4 @@
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
@@ -34,7 +35,7 @@ function network(reject) {
     if (parsed.pathname.endsWith(`/${mediaId}`)) return json({ id: mediaId, mime_type: "application/pdf", file_size: 12, url: privateUrl });
     assert.fail("Unexpected synthetic request");
   };
-  return { calls, adapter: createMetaAttentionAdapter({ env, fetch, now: () => now }) };
+  return { calls, adapter: createMetaAttentionAdapter({ rateLimitGuard: unrestrictedMetaRateLimitFixture, env, fetch, now: () => now }) };
 }
 function captured(t) {
   const logs = [];

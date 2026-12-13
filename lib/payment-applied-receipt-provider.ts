@@ -1,6 +1,8 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { META_AUTOMATION_SCOPE } from "./whatsapp-automation-meta-config";
+import type { AttentionDatabase } from "./atencion-storage";
+import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError, MetaRateLimitStorageError } from "./whatsapp-meta-rate-limit";
 
 export const PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME = "recibo_pago_finserpay_v2";
 export const PAYMENT_APPLIED_RECEIPT_TEMPLATE_LANGUAGE = "es";
@@ -15,17 +17,34 @@ const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const templateBody = (value: unknown) => typeof value === "string" ? value.replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t\n]+$/, "") : null;
 type Configuration = { token: string; fingerprint: string };
 export class PaymentAppliedReceiptProviderError extends Error {
-  constructor(public code: string, public uncertain = false) { super(code); this.name = "PaymentAppliedReceiptProviderError"; }
+  constructor(public code: string, public uncertain = false, public retryAt?: number) { super(code); this.name = "PaymentAppliedReceiptProviderError"; }
 }
 function fail(code: string, uncertain = false): never { throw new PaymentAppliedReceiptProviderError(code, uncertain); }
 
 /** Dedicated approved receipt template. No OTP/settlement credentials or public PDF URLs. */
 export function createPaymentAppliedReceiptProvider(options: {
   env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; now?: () => Date | number;
+  database?: AttentionDatabase; rateLimit?: ReturnType<typeof createMetaRateLimitGuard>;
 } = {}) {
   const env = options.env ?? process.env, fetcher = options.fetcher ?? fetch;
   const now = () => { const value = options.now?.() ?? Date.now(); return value instanceof Date ? value.getTime() : value; };
   const uploads = new Map<string, { fingerprint: string; fileName: string; at: number }>();
+  let verified: { fingerprint: string; until: number } | undefined;
+  let verifying: { fingerprint: string; promise: Promise<void> } | undefined;
+  let rateLimit = options.rateLimit ?? (options.database ? createMetaRateLimitGuard(options.database, { now }) : undefined);
+  async function guard() {
+    // All production callers share the durable WABA cooldown. A provider created
+    // without a database still fails closed if the application DB is unavailable.
+    rateLimit ??= createMetaRateLimitGuard((await import("./prisma")).default as unknown as AttentionDatabase, { now });
+    return rateLimit;
+  }
+  async function assertAllowed() {
+    try { await (await guard()).assertAllowed(META_AUTOMATION_SCOPE); }
+    catch (error) {
+      if (error instanceof MetaRateLimitError) throw new PaymentAppliedReceiptProviderError(error.code, false, error.retryAt);
+      return fail("META_RATE_LIMIT_STORAGE_FAILED");
+    }
+  }
   function configuration(): Configuration {
     const token = env.WHATSAPP_ATTENTION_ACCESS_TOKEN;
     if (env.PAYMENT_APPLIED_RECEIPT_ENABLED !== "true" || env.WHATSAPP_ATTENTION_SEND_ENABLED !== "true" ||
@@ -39,17 +58,27 @@ export function createPaymentAppliedReceiptProvider(options: {
   function unchanged(cfg: Configuration) {
     if (configuration().fingerprint !== cfg.fingerprint) fail("PAYMENT_RECEIPT_CONFIG_CHANGED");
   }
-  async function request(cfg: Configuration, path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false): Promise<Dict> {
+  async function request(cfg: Configuration, path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false, beforePost?: () => Promise<void>): Promise<Dict> {
     unchanged(cfg);
+    await assertAllowed();
     const url = new URL(`https://graph.facebook.com/${VERSION}/${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
     const headers: Record<string, string> = { Authorization: `Bearer ${cfg.token}` };
     if (body && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
     const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
+    let messageStarted = false;
+    let knownRejection: PaymentAppliedReceiptProviderError | undefined;
     const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => {
-      controller.abort(); reject(new PaymentAppliedReceiptProviderError("META_TIMEOUT", sending));
+      controller.abort(); reject(knownRejection ?? new PaymentAppliedReceiptProviderError("META_TIMEOUT", messageStarted));
     }, 8000); });
     const work = (async () => {
+      if (beforePost) {
+        if (controller.signal.aborted) return fail("META_TIMEOUT");
+        try { await beforePost(); } catch { return fail("RECEIPT_SEND_GUARD_REJECTED"); }
+        unchanged(cfg);
+      }
+      if (controller.signal.aborted) return fail("META_TIMEOUT");
+      messageStarted = sending;
       const response = await fetcher(url, { method: body ? "POST" : "GET", headers, ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
         redirect: "error", cache: "no-store", signal: controller.signal });
       if (Number(response.headers.get("content-length") || 0) > MAX_JSON) fail("META_RESPONSE_TOO_LARGE", sending);
@@ -65,6 +94,24 @@ export function createPaymentAppliedReceiptProvider(options: {
       if (!response.ok) {
         const error = dict(parsed.error);
         const rejected = response.status >= 400 && response.status < 500 && Number.isSafeInteger(error.code) && Number(error.code) > 0;
+        const responseCode = typeof error.code === "number" || typeof error.code === "string" ? error.code : null;
+        const rateRejected = isMetaRateLimitResponse(response.status, responseCode);
+        // Once Meta has explicitly rejected the POST, a slow cooldown write
+        // cannot turn that known rejection into an ambiguous send timeout.
+        if (rateRejected) knownRejection = new PaymentAppliedReceiptProviderError("META_RATE_LIMITED", false, now() + 3600000);
+        else if (rejected) knownRejection = new PaymentAppliedReceiptProviderError(Number(error.code) === 133010 ? "META_PHONE_NOT_REGISTERED" : "META_REJECTED");
+        try {
+          const limited = await (await guard()).observe(META_AUTOMATION_SCOPE, { status: response.status, code: responseCode, headers: response.headers });
+          if (limited.limited) throw new PaymentAppliedReceiptProviderError("META_RATE_LIMITED", false, limited.retryAt ?? undefined);
+        } catch (failure) {
+          if (failure instanceof PaymentAppliedReceiptProviderError) throw failure;
+          if (failure instanceof MetaRateLimitError) throw new PaymentAppliedReceiptProviderError(failure.code, false, failure.retryAt);
+          if (failure instanceof MetaRateLimitStorageError && rateRejected)
+            throw new PaymentAppliedReceiptProviderError("META_RATE_LIMITED", false, now() + 3600000);
+          // This response was a definite rejection, never a successful message.
+          if (rejected) throw new PaymentAppliedReceiptProviderError("META_REJECTED");
+          return fail("META_HTTP_ERROR", sending);
+        }
         const code = rejected ? Number(error.code) === 133010 ? "META_PHONE_NOT_REGISTERED" : "META_REJECTED" : "META_HTTP_ERROR";
         fail(code, sending && !rejected);
       }
@@ -74,10 +121,10 @@ export function createPaymentAppliedReceiptProvider(options: {
     try { return await Promise.race([work, deadline]); }
     catch (error) {
       if (error instanceof PaymentAppliedReceiptProviderError) {
-        if (sending && !error.uncertain && error.code !== "META_REJECTED" && error.code !== "META_PHONE_NOT_REGISTERED") return fail(error.code, true);
+        if (messageStarted && !error.uncertain && !["META_REJECTED", "META_PHONE_NOT_REGISTERED", "META_RATE_LIMITED"].includes(error.code)) return fail(error.code, true);
         throw error;
       }
-      return fail("META_UNAVAILABLE", sending);
+      return fail("META_UNAVAILABLE", messageStarted);
     }
     finally { if (timer) clearTimeout(timer); controller.abort(); }
   }
@@ -95,13 +142,22 @@ export function createPaymentAppliedReceiptProvider(options: {
     return fail("META_CATALOGUE_INCOMPLETE");
   }
   async function verify(cfg: Configuration) {
+    await assertAllowed(); unchanged(cfg);
+    if (verified?.fingerprint === cfg.fingerprint && verified.until > now() && verified.until - now() <= 60000) return;
+    if (verifying?.fingerprint === cfg.fingerprint) return verifying.promise;
+    const promise = verifyFresh(cfg);
+    verifying = { fingerprint: cfg.fingerprint, promise };
+    try { await promise; }
+    finally { if (verifying?.promise === promise) verifying = undefined; }
+  }
+  async function verifyFresh(cfg: Configuration) {
     const matchesPhone = (row: Dict) => row.id === META_AUTOMATION_SCOPE.phoneNumberId && typeof row.display_phone_number === "string" &&
       row.display_phone_number.replace(/[+\s()-]/g, "") === SENDER;
-    const [phone, owned, templates] = await Promise.all([
-      request(cfg, META_AUTOMATION_SCOPE.phoneNumberId, { fields: "id,display_phone_number" }),
-      catalogue(cfg, `${META_AUTOMATION_SCOPE.wabaId}/phone_numbers`, { fields: "id,display_phone_number" }),
-      catalogue(cfg, `${META_AUTOMATION_SCOPE.wabaId}/message_templates`, { name: PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME, fields: "id,name,status,language,category,parameter_format,components" }),
-    ]);
+    // Sequential preflight stops immediately on throttling instead of fanning
+    // out more calls after the first rejection. Only successful checks are cached.
+    const phone = await request(cfg, META_AUTOMATION_SCOPE.phoneNumberId, { fields: "id,display_phone_number" });
+    const owned = await catalogue(cfg, `${META_AUTOMATION_SCOPE.wabaId}/phone_numbers`, { fields: "id,display_phone_number" });
+    const templates = await catalogue(cfg, `${META_AUTOMATION_SCOPE.wabaId}/message_templates`, { name: PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME, fields: "id,name,status,language,category,parameter_format,components" });
     if (!matchesPhone(phone) || !owned.some(matchesPhone)) fail("META_SCOPE_MISMATCH");
     const selected = templates.filter(row => row.name === PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME && row.language === PAYMENT_APPLIED_RECEIPT_TEMPLATE_LANGUAGE);
     if (!selected.length) fail("TEMPLATE_MISSING");
@@ -112,6 +168,7 @@ export function createPaymentAppliedReceiptProvider(options: {
       components.filter(part => part.type === "BODY" && templateBody(part.text) === PAYMENT_APPLIED_RECEIPT_TEMPLATE_BODY).length !== 1)
       fail("TEMPLATE_NOT_APPROVED");
     unchanged(cfg);
+    verified = { fingerprint: cfg.fingerprint, until: now() + 60000 };
   }
   return {
     status() { try { configuration(); return { canSend: true }; } catch { return { canSend: false }; } },
@@ -142,14 +199,12 @@ export function createPaymentAppliedReceiptProvider(options: {
           !Number.isSafeInteger(media.file_size) || media.file_size < 5 || media.file_size > MAX_PDF) fail("INVALID_RECEIPT_MEDIA");
       }
       unchanged(cfg);
-      try { await beforePost(); } catch { return fail("RECEIPT_SEND_GUARD_REJECTED"); }
-      unchanged(cfg);
       const result = await request(cfg, `${META_AUTOMATION_SCOPE.phoneNumberId}/messages`, {}, {
         messaging_product: "whatsapp", recipient_type: "individual", to: recipient, type: "template", biz_opaque_callback_data: input.attemptId,
         template: { name: PAYMENT_APPLIED_RECEIPT_TEMPLATE_NAME, language: { code: PAYMENT_APPLIED_RECEIPT_TEMPLATE_LANGUAGE }, components: [
           { type: "header", parameters: [{ type: "document", document: { id: input.mediaId, filename: input.fileName } }] },
         ] },
-      }, true);
+      }, true, beforePost);
       const messages = list(result.messages).map(dict), contacts = list(result.contacts).map(dict), id = messages[0]?.id;
       if (result.messaging_product !== "whatsapp" || messages.length !== 1 || contacts.length !== 1 ||
         contacts[0].wa_id !== recipient || typeof contacts[0].input !== "string" || contacts[0].input.replace(/^\+/, "") !== recipient ||
