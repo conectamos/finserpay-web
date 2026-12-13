@@ -1,0 +1,250 @@
+.page {
+  min-height: 100dvh;
+  color: var(--fp-graphite);
+  background: var(--fp-surface);
+}
+
+.frame {
+  width: min(100%, 1512px);
+  margin-inline: auto;
+  padding-inline: clamp(16px, 3.1vw, 48px);
+}
+
+main.frame { padding-block: 20px 40px; }
+
+.brandBar { border-bottom: 1px solid var(--fp-border); }
+
+.brand {
+  display: grid;
+  align-items: center;
+  width: 158px;
+  min-height: 64px;
+}
+
+.wordmark {
+  display: block;
+  aspect-ratio: 3 / 1;
+  background: linear-gradient(90deg, var(--fp-graphite) 0 64%, var(--fp-lime-strong) 64% 100%);
+  mask: url("/branding/finserpay-wordmark-transparent.png") center / contain no-repeat;
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  min-height: 32px;
+  color: var(--fp-client-green);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.back:hover { text-decoration: underline; text-underline-offset: 3px; }
+.brand:focus-visible, .back:focus-visible {
+  outline: 2px solid var(--fp-client-green);
+  outline-offset: 3px;
+}
+
+.heading {
+  align-items: center;
+  gap: 10px 16px;
+  padding: 0;
+  border: 0;
+}
+
+.heading h1 {
+  margin: 0;
+  font-size: clamp(29px, 3.25vw, 46px);
+  letter-spacing: -.045em;
+}
+
+.heading h1::after {
+  content: "";
+  display: block;
+  width: 53px;
+  height: 4px;
+  margin-top: 12px;
+  border-radius: 2px;
+  background: var(--fp-lime);
+}
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px clamp(16px, 3vw, 38px);
+  padding-block: 22px 20px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--fp-border);
+}
+
+.filter {
+  display: grid;
+  gap: 6px;
+  width: min(100%, 340px);
+}
+
+.filter, .total dt {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.total { min-width: 0; margin: 0; }
+.filter + .total {
+  padding-inline-start: clamp(16px, 3vw, 38px);
+  border-inline-start: 1px solid var(--fp-border);
+}
+.total dd {
+  margin: 3px 0 0;
+  font-size: clamp(22px, 2.5vw, 32px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  letter-spacing: -.035em;
+  overflow-wrap: anywhere;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  text-align: start;
+}
+
+.table thead { background: var(--fp-bg); }
+.table th, .table td {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--fp-border);
+  text-align: start;
+  vertical-align: middle;
+}
+.table th { font-weight: 700; }
+.table thead th:first-child { border-start-start-radius: var(--fp-radius-md); }
+.table thead th:last-child { border-start-end-radius: var(--fp-radius-md); }
+.table tbody th { font-weight: 650; }
+.table time, .table .amount { white-space: nowrap; }
+.table .amount { text-align: end; font-variant-numeric: tabular-nums; }
+.observation { width: 35%; overflow-wrap: anywhere; }
+.mobileLabel { display: none; }
+.rowActions { display: flex; align-items: center; gap: 8px; }
+.rowActions button { min-height: 36px; padding: 5px 6px; white-space: nowrap; gap: 5px; }
+.rowActions .danger, .rowActions .danger:hover { color: var(--fp-danger); }
+.rowActions .danger:hover { background: var(--fp-danger-soft); }
+
+.notice, .error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-block: 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+  font-size: 14px;
+}
+.notice { color: var(--fp-client-green); background: var(--fp-lime-soft); }
+.error { color: var(--fp-danger); background: var(--fp-danger-soft); }
+
+.page dialog[open]:has(.panelBody) {
+  display: flex;
+  flex-direction: column;
+}
+.page dialog:has(.panelBody)::backdrop { background: rgb(20 24 27 / 9%); }
+.page dialog:has(.panelBody) > header { flex: none; }
+.page dialog:has(.panelBody) > div {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+.page dialog:has(.panelBody) h2::after {
+  content: "";
+  display: block;
+  width: 40px;
+  height: 3px;
+  margin-top: 7px;
+  border-radius: 2px;
+  background: var(--fp-lime);
+}
+.panelBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+.editForm {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+}
+.fields {
+  display: grid;
+  min-width: 0;
+}
+.fields label { margin: 0 0 7px; font-size: 14px; font-weight: 650; }
+.fields label:not(:first-child) { margin-top: 20px; }
+.fields textarea { resize: vertical; padding-block: 9px; }
+.formActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+@media (max-width: 850px) and (min-width: 701px) {
+  .table th, .table td { padding-inline: 8px; }
+  .rowActions { gap: 2px; }
+}
+
+@media (min-width: 1100px) {
+  .page:has(.panelBody) { --gastos-panel-width: clamp(430px, 34vw, 600px); }
+  .page dialog:has(.panelBody) { width: var(--gastos-panel-width); }
+  .page:has(.panelBody) .frame {
+    width: calc(100% - var(--gastos-panel-width));
+    margin-inline-start: 0;
+    padding-inline: clamp(20px, 2.5vw, 48px);
+  }
+  .page:has(.panelBody) .table th, .page:has(.panelBody) .table td { padding-inline: 8px; }
+  .page:has(.panelBody) .observation { width: 30%; }
+}
+
+@media (max-width: 700px) {
+  main.frame { padding-top: 12px; }
+  .brand { min-height: 51px; width: 131px; }
+  .heading { align-items: flex-start; }
+  .heading h1::after { margin-top: 7px; }
+  .summary { align-items: stretch; padding-block: 17px 14px; margin-bottom: 12px; }
+  .filter { width: auto; flex: 1 1 132px; min-width: 0; }
+  .filter + .total { flex: 1 1 126px; padding-inline-start: 12px; }
+  .table, .table tbody { display: block; }
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .table tbody { display: grid; gap: 10px; }
+  .table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    padding: 12px;
+    border: 1px solid var(--fp-border);
+    border-radius: var(--fp-radius-md);
+  }
+  .table th, .table td { min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+  .table time, .table .amount { white-space: normal; }
+  .observation, .actionsCell { grid-column: 1 / -1; }
+  .observation { width: auto; }
+  .mobileLabel {
+    display: block;
+    margin-bottom: 2px;
+    color: var(--fp-muted);
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .rowActions { padding-top: 3px; border-top: 1px solid var(--fp-border); flex-wrap: wrap; }
+  .rowActions button { min-height: 44px; }
+}
