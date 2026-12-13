@@ -45,6 +45,7 @@ type Env = Record<string, string | undefined>;
 type Dict = Record<string, unknown>;
 type Config = MetaScope & { token: string; version: string };
 type BeforeSend = () => Promise<void>;
+type SendGuard = <T>(send: () => Promise<T>) => Promise<T>;
 type Options = { env?: Env; fetch?: typeof fetch; now?: () => number; timeoutMs?: number;
   verificationCache?: ReturnType<typeof createAttentionMetaVerificationCache>;
   rateLimitGuard?: ReturnType<typeof createMetaRateLimitGuard> };
@@ -428,7 +429,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       : url.pathname.endsWith("/phone_numbers") ? "waba_phones" : url.pathname.endsWith(`/${META_ATTENTION_LINE.phoneNumberId}`) ? "phone"
       : method === "GET" && /^\/v\d{2}\.0\/\d{5,30}$/.test(url.pathname) ? "metadata" : "graph";
   }
-  async function requestOnce(url: URL, init: RequestInit, max: number, sending: boolean, budgetMs: number, beforePost?: () => void): Promise<{ response: Response; bytes: Uint8Array }> {
+  async function requestOnce(url: URL, init: RequestInit, max: number, sending: boolean, budgetMs: number, beforePost?: () => void, withSendGuard?: SendGuard): Promise<{ response: Response; bytes: Uint8Array }> {
     if (url.origin === GRAPH) {
       const selectedScope = scope();
       try { await (await rateGuard()).assertAllowed(selectedScope); }
@@ -444,12 +445,18 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       }, budgetMs);
     });
     try {
-      const work = (async () => {
+      const networkOnly = async () => {
+        if(controller.signal.aborted)throw Object.assign(new Error("Request aborted"),{name:"AbortError"});
         beforePost?.(); attempted = true;
         const response = await transport(url, { ...init, redirect: "error", cache: "no-store", signal: controller.signal });
         if (controller.signal.aborted) { void response.body?.cancel().catch(() => undefined); throw Object.assign(new Error("Request aborted"), { name: "AbortError" }); }
         const bytes = await readBytes(response, max, controller.signal);
         return { response, bytes };
+      };
+      const work = (async () => {
+        const read=withSendGuard?await withSendGuard(networkOnly):await networkOnly();
+        if(withSendGuard&&!attempted)fail("FINANCIAL_GUARD_REQUIRED","No se confirmó la validación financiera del envío.",409);
+        return read;
       })();
       const { response, bytes } = await Promise.race([work, deadline]);
       if (!response.ok) {
@@ -491,12 +498,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       throw new AttentionMetaError("META_UNAVAILABLE", "No fue posible completar la conexión con Meta.", 502, sending && attempted, !sending);
     } finally { if (timer) clearTimeout(timer); }
   }
-  async function request(url: URL, init: RequestInit, max: number, sending = false, beforePost?: () => void): Promise<{ response: Response; bytes: Uint8Array }> {
+  async function request(url: URL, init: RequestInit, max: number, sending = false, beforePost?: () => void, withSendGuard?: SendGuard): Promise<{ response: Response; bytes: Uint8Array }> {
     // Reads may recover once from a transient connection failure. Uploads and
     // message/template POSTs are never repeated, even when no response arrives.
     const started = Date.now();
     for (let attempt = 1; ; attempt++) {
-      try { return await requestOnce(url, init, max, sending, Math.max(1, timeoutMs - (Date.now() - started)), beforePost); }
+      try { return await requestOnce(url, init, max, sending, Math.max(1, timeoutMs - (Date.now() - started)), beforePost, withSendGuard); }
       catch (error) {
         if (init.method !== "GET" || sending || attempt !== 1 || !(error instanceof AttentionMetaError) || !error.retryable || Date.now() - started + 250 >= timeoutMs) throw error;
         console.warn("[attention-meta-read-retry]", JSON.stringify({ operation: requestOperation(url, false, init.method), attempt: 2,
@@ -506,12 +513,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       }
     }
   }
-  async function graph(path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false, beforePost?: () => void): Promise<Dict> {
+  async function graph(path: string, query: Record<string, string> = {}, body?: Dict | FormData, sending = false, beforePost?: () => void, withSendGuard?: SendGuard): Promise<Dict> {
     const cfg = config(); const url = new URL(`${GRAPH}/${cfg.version}/${path}`);
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
     const headers: Record<string, string> = { Authorization: `Bearer ${cfg.token}` };
     if (body && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
-    const { bytes } = await request(url, { method: body ? "POST" : "GET", headers, ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}) }, MAX_JSON, sending, beforePost);
+    const { bytes } = await request(url, { method: body ? "POST" : "GET", headers, ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}) }, MAX_JSON, sending, beforePost, withSendGuard);
     try { const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.error) throw new Error(); return parsed; }
     catch { throw new AttentionMetaError("INVALID_RESPONSE", "Meta devolvió una respuesta no válida.", 502, sending); }
   }
@@ -606,9 +613,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       if(invoked)fail("SEND_ALREADY_STARTED","Este envío ya se inició.",409);invoked=true;
       validateSendBase(input,beforeSend);
       return graph(`${scope().phoneNumberId}/messages`,{},{messaging_product:"whatsapp",recipient_type:"individual",...recipientPayload(to),
-        type:"template",template:compiled.template,biz_opaque_callback_data:input.attemptId},true,()=>{validateSendBase(input,beforeSend);onPost?.();attempted=true;});
+        type:"template",template:compiled.template,biz_opaque_callback_data:input.attemptId},true,()=>{validateSendBase(input,beforeSend);if(attempted)fail("SEND_ALREADY_STARTED","Este envío ya se inició.",409);onPost?.();attempted=true;},withSendGuard);
     };
-    const result=withSendGuard?await withSendGuard(send):await send();
+    const result=await send();
     if(!attempted)fail("FINANCIAL_GUARD_REQUIRED","No se confirmó la validación financiera del envío.",409);
     return sendReceipt(result,to);
   }

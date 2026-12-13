@@ -11,7 +11,8 @@ import { whatsappMetaRateLimitSchemaStatements } from "../scripts/whatsapp-meta-
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createWhatsAppAutomationMetaSender}=await jiti.import("../lib/whatsapp-automation-meta.ts");
-const {createMetaAttentionAdapter,META_ATTENTION_LINE}=await jiti.import("../lib/atencion-meta.ts");
+const {AutomationError}=await jiti.import("../lib/whatsapp-automation-meta-storage.ts");
+const {createMetaAttentionAdapter,META_ATTENTION_LINE,AttentionMetaError}=await jiti.import("../lib/atencion-meta.ts");
 const {readMetaManualTemplate}=await jiti.import("../lib/atencion-meta-templates.ts");
 const {createMetaRateLimitGuard,MetaRateLimitStorageError}=await jiti.import("../lib/whatsapp-meta-rate-limit.ts");
 const phone="573001234567",start=Date.parse("2026-12-13T17:00:00.000Z");
@@ -87,10 +88,10 @@ test("alta entre preflight y POST falla sin marcar onPost ni UNKNOWN en manual y
   assert.equal(result.status,"failed");assert.equal(result.code,"META_RATE_LIMITED");assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
   await f.db.exec('DELETE FROM "WhatsAppMetaRateLimit"');
   const native=f.native(),definition=readMetaManualTemplate(manualTemplate);let posted=0,guarded=0;
-  await assert.rejects(native.sendTemplate({...f.manual(),snapshot:{definition,parameters:{}}},async()=>{},async send=>{
-    guarded++;await f.guard().observe(scope,{status:400,code:80008});return send();
+  await assert.rejects(native.sendTemplate({...f.manual(),snapshot:{definition,parameters:{}}},async()=>{await f.guard().observe(scope,{status:400,code:80008});},async send=>{
+    guarded++;return send();
   },()=>{posted++;}),error=>error.code==="META_RATE_LIMITED"&&!error.uncertain);
-  assert.equal(guarded,1);assert.equal(posted,0);assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
+  assert.equal(guarded,0);assert.equal(posted,0);assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
 });
 
 test("fallo del almacenamiento antes de Graph no llama ni convierte el bloqueo en resultado incierto",async t=>{
@@ -136,4 +137,66 @@ test("cada Graph lleva consulta fresca; descargar la imagen pública no consulta
   }});
   const sent=await sender({...input(),template:"2dias",headerImageUrl:"https://finserpay.com/whatsapp/templates/2dias.png"});
   assert.equal(sent.status,"accepted");assert.equal(assets,1);assert.equal(checks,f.calls.length);assert.equal(checks,5);
+});
+
+test("consulta rate que cruza las11AM termina antes del guard financiero final y no hace POST",async t=>{
+  const f=await fixture(t),end=Date.parse("2026-12-13T16:00:00.000Z"),real=f.guard(),steps=[];
+  f.advance(end-500-f.now());let prepared=false;
+  const send=f.automatic(undefined,{beforeSend:async()=>{prepared=true;},rateLimitGuard:{...real,assertAllowed:async scope=>{
+    await real.assertAllowed(scope);
+    if(prepared){await Promise.resolve();f.advance(1000);steps.push("rate-preflight");}
+  }},withSendGuard:async network=>{
+    steps.push("financial-guard");
+    if(f.now()>=end)throw new AutomationError("BUSINESS_WINDOW_CLOSED");
+    return network();
+  }});
+  const result=await send(input());
+  assert.equal(result.status,"failed");assert.equal(result.code,"BUSINESS_WINDOW_CLOSED");
+  assert.deepEqual(steps,["rate-preflight","financial-guard"]);
+  assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
+});
+
+test("el callback de guard repetido conserva un único POST tras la consulta rate",async t=>{
+  const f=await fixture(t);
+  const result=await f.automatic(undefined,{withSendGuard:async network=>{
+    const receipt=await network();
+    await assert.rejects(network(),{code:"SEND_ALREADY_STARTED"});
+    return receipt;
+  }})(input());
+  assert.equal(result.status,"accepted");assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,1);
+});
+
+test("plantilla CRM ejecuta su guard financiero después de rate, sin POST al cruzar las11AM",async t=>{
+  const f=await fixture(t),end=Date.parse("2026-12-13T16:00:00.000Z"),real=f.guard(),steps=[];
+  f.advance(end-500-f.now());let prepared=false,posted=0;
+  const native=f.native(undefined,{rateLimitGuard:{...real,assertAllowed:async scope=>{
+    await real.assertAllowed(scope);
+    if(prepared){await Promise.resolve();f.advance(1000);steps.push("rate-preflight");}
+  }}});
+  await assert.rejects(native.sendTemplate({...f.manual(),snapshot:{definition:readMetaManualTemplate(manualTemplate),parameters:{}}},async()=>{prepared=true;},async network=>{
+    steps.push("financial-guard");
+    if(f.now()>=end)throw new AttentionMetaError("BUSINESS_WINDOW_CLOSED","Horario cerrado.",409);
+    return network();
+  },()=>{posted++;}),error=>error.code==="BUSINESS_WINDOW_CLOSED"&&!error.uncertain);
+  assert.deepEqual(steps,["rate-preflight","financial-guard"]);assert.equal(posted,0);
+  assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
+});
+
+test("guard CRM que supera el timeout no hace POST aunque libere su callback más tarde",async t=>{
+  const f=await fixture(t);let release,entered,finished,posted=0;
+  const gate=new Promise(resolve=>{release=resolve;}),ready=new Promise(resolve=>{entered=resolve;}),done=new Promise(resolve=>{finished=resolve;});
+  const pending=f.native(undefined,{timeoutMs:100}).sendTemplate({...f.manual(),snapshot:{definition:readMetaManualTemplate(manualTemplate),parameters:{}}},async()=>{},async network=>{
+    entered();await gate;
+    try{return await network();}finally{finished();}
+  },()=>{posted++;});
+  await ready;await assert.rejects(pending,error=>error.code==="META_UNAVAILABLE"&&!error.uncertain);
+  release();await done;assert.equal(posted,0);assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,0);
+});
+
+test("guard CRM que repite callback conserva un único POST y un único onPost",async t=>{
+  const f=await fixture(t);let posted=0;
+  await f.native().sendTemplate({...f.manual(),snapshot:{definition:readMetaManualTemplate(manualTemplate),parameters:{}}},async()=>{},async network=>{
+    const receipt=await network();await assert.rejects(network(),{code:"SEND_ALREADY_STARTED"});return receipt;
+  },()=>{posted++;});
+  assert.equal(posted,1);assert.equal(f.calls.filter(c=>c.url.pathname.endsWith("/messages")).length,1);
 });

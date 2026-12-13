@@ -71,14 +71,22 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
       check(); const controller = new AbortController();
       const timer = setTimeout(()=>controller.abort(),Math.max(1,deadline-now()));
       try {
-        beforePost?.();
-        const response = await fetcher(url,{...init,signal:controller.signal,cache:"no-store",redirect:"error"});
-        if (Number(response.headers.get("content-length") || 0)>max) throw new AutomationError("META_RESPONSE_TOO_LARGE");
-        const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let length=0;
-        if (!reader) throw new AutomationError("META_EMPTY_RESPONSE");
-        try { for (;;) { const next=await reader.read(); if(next.done)break; length+=next.value.length; if(length>max)throw new AutomationError("META_RESPONSE_TOO_LARGE"); chunks.push(next.value); } }
-        finally { reader.releaseLock(); }
-        return {response,bytes:Buffer.concat(chunks)};
+        const networkOnly = async () => {
+          if(controller.signal.aborted)throw new AutomationError("AUTOMATION_DEADLINE");
+          check();beforePost?.();
+          const response = await fetcher(url,{...init,signal:controller.signal,cache:"no-store",redirect:"error"});
+          if (Number(response.headers.get("content-length") || 0)>max) throw new AutomationError("META_RESPONSE_TOO_LARGE");
+          const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let length=0;
+          if (!reader) throw new AutomationError("META_EMPTY_RESPONSE");
+          try { for (;;) { const next=await reader.read(); if(next.done)break; length+=next.value.length; if(length>max)throw new AutomationError("META_RESPONSE_TOO_LARGE"); chunks.push(next.value); } }
+          finally { reader.releaseLock(); }
+          return {response,bytes:Buffer.concat(chunks)};
+        };
+        // All asynchronous rate preflight finishes before the final business
+        // transaction. Its callback contains only the checked HTTP operation.
+        const read=beforePost && options.withSendGuard ? await options.withSendGuard(networkOnly) : await networkOnly();
+        if(beforePost&&!attempted)throw new AutomationError("SEND_GUARD_NOT_CALLED");
+        return read;
       } finally { clearTimeout(timer); controller.abort(); }
     }
     async function graph(path: string, query: Record<string,string> = {}, body?: Dict | FormData, beforePost?: () => void) {
@@ -155,9 +163,9 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
       const networkOnly=async()=>{
         check();if(invoked)throw new AutomationError("SEND_ALREADY_STARTED");invoked=true;
         return graph(`${META_AUTOMATION_SCOPE.phoneNumberId}/messages`,{},{messaging_product:"whatsapp",recipient_type:"individual",to:normalized.phone,
-          type:"template",template:{name:input.template,language:{code:rule.language},...(components.length?{components}:{})},biz_opaque_callback_data:row!.id},()=>{attempted=true;});
+          type:"template",template:{name:input.template,language:{code:rule.language},...(components.length?{components}:{})},biz_opaque_callback_data:row!.id},()=>{if(attempted)throw new AutomationError("SEND_ALREADY_STARTED");attempted=true;});
       };
-      const ack=options.withSendGuard ? await options.withSendGuard(networkOnly) : await networkOnly();
+      const ack=await networkOnly();
       if(!attempted)throw new AutomationError("SEND_GUARD_NOT_CALLED");
       const message=dict(list(dict(ack).messages)[0]),contact=dict(list(dict(ack).contacts)[0]);
       if(dict(ack).messaging_product!=="whatsapp" || !/^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/.test(str(message.id))
