@@ -28,6 +28,7 @@ const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", 
 const PortfolioTabs = portfolioTabsModule.default;
 const PortfolioProfitBreakdown = load("../app/dashboard/cartera/portfolio-profit-breakdown.tsx", {
  "@/app/_components/finser-ui": ui,
+ "./cartera.module.css": { default: styles },
 }).default;
 const PortfolioCollections = load("../app/dashboard/cartera/portfolio-collections.tsx", {
  "@/app/_components/finser-ui": ui, "./portfolio-collections.module.css": { default: styles },
@@ -100,8 +101,20 @@ test("usa netos registrados sin compensar recaudos, conserva pagados y estima hi
  assert.equal(captured.total,-100_000);assert.equal(captured.estimatedInvestment,900_000);assert.equal(captured.estimatedCount,1);
  assert.equal(calls.credit.include.liquidacionAliadoCredito.select.valorPagar,true);assert.equal(calls.credit.take,undefined);
  assert.match(html,/Inversión acumulada/);assert.doesNotMatch(html,/Inversion activa/);
- assert.match(html,/<dt>Saldo por cobrar<\/dt><dd[^>]*>\+\s+\$[^<]*2\.200\.000<\/dd>/);
- assert.doesNotMatch(html,/<dt>Capital comprometido<\/dt><dd[^>]*>−/);
+ const profit = renderToStaticMarkup(jsxRuntime.jsx(PortfolioProfitBreakdown, captured));
+ for (const [label, signedAmount] of [
+  ["Saldo por cobrar", "+ " + money(2_200_000)],
+  ["Recaudo acumulado", "+ " + money(2_600_000)],
+  ["Inversión acumulada", "− " + money(4_400_000)],
+  ["Gastos", "− " + money(100_000)],
+  ["Ganancia reconocida", "− " + money(400_000)],
+ ]) {
+  assert.equal(profit.match(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>([^<]+)</dd>`))?.[1], signedAmount, label);
+ }
+ assert.doesNotMatch(profit,/<dt[^>]*>Capital(?: comprometido)?<\/dt>/);
+ assert.match(profit,/<dt[^>]*>Ganancia estimada<\/dt>/);
+ assert.match(profit,/<h[2-6][^>]*id="portfolio-profit-calculation"/);
+ assert.match(profit,/<details(?![^>]*\bopen\b)[^>]*>\s*<summary[^>]*>[\s\S]*?Cómo se calcula[\s\S]*?<\/summary>/);
 });
 test("los filtros conservan el mismo alcance de créditos e inversión y no omiten gastos por producto",async()=>{
  const {captured,calls}=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
@@ -147,8 +160,8 @@ test("discrimina el saldo completo de créditos en mora, conserva el abono y exc
  const rendered=await render({rows:[overdue,today,...inactive],params:{aliadoId:"1",plataforma:"IPHONE"}});
  const precise=value=>new Intl.NumberFormat("es-CO",{style:"currency",currency:"COP",minimumFractionDigits:2,maximumFractionDigits:2}).format(value);
  for(const [label,value] of [
-  ["Capital comprometido",937_500],["Intereses comprometidos",187_500],["Fianza comprometida",281_250],
-  ["Seguro comprometido",93_750],["Total comprometido",1_500_000],
+  ["Capital",937_500],["Intereses",187_500],["Fianza",281_250],
+  ["Seguro",93_750],["Total comprometido",1_500_000],
  ]) {
   const metric=rendered.html.match(new RegExp(`<dt[^>]*>${label}</dt><dd[^>]*>([^<]+)</dd>`));
   assert.equal(metric?.[1],precise(value),label);
@@ -160,12 +173,16 @@ test("discrimina el saldo completo de créditos en mora, conserva el abono y exc
  assert.equal(rendered.captured.total,-1_200_000,"el saldo comprometido no se descuenta otra vez");
  assert.equal(rendered.calls.credit.include.amortizacion.select.totalSeguro,true);
 });
-test("el administrador aliado no recibe el desglose de ganancia ni los componentes comprometidos",async()=>{
+test("el administrador aliado no recibe el desglose de mora ni ganancia al solicitar la vista financiera",async()=>{
  const debt=credit(9,{late:true});
- const {captured,html,calls}=await render({rows:[...fixtures(),debt],central:false});
- assert.equal(captured.input,undefined);
- assert.equal(calls.credit.include.amortizacion,false);
- assert.doesNotMatch(html,/Ganancia estimada|Saldo comprometido en mora|Intereses comprometidos|Fianza comprometida|Seguro comprometido/);
+ const rendered=await render({
+  rows:[...fixtures(),debt],central:false,params:{aliadoId:"2",plataforma:"IPHONE",vista:"financiera"},
+ });
+ expectAllyFinancialHidden(rendered);
+ assert.equal(rendered.calls.credit.include.amortizacion,false);
+ assert.equal(rendered.calls.credit.where.AND[0].sede.aliadoId,1);
+ assert.doesNotMatch(rendered.html,/cartera-tab-financial|Saldo comprometido en mora|Total comprometido/);
+ assert.ok(!linksIn(rendered.html).some(href=>href.startsWith("/dashboard/financiero/cartera")));
 });
 test("incluye inversión histórica más allá de los 1000 registros",async()=>{
  const rows=Array.from({length:1001},(_,i)=>credit(i+1,{historical:true,paid:true}));
@@ -301,6 +318,27 @@ test("central inicia en Resumen y los paneles ocultos conservan sus flujos monta
  assert.match(html,/<div[^>]*id="cartera-panel-summary"[^>]*>[\s\S]*Saldo por cobrar/);
  assert.match(html,/<div[^>]*id="cartera-panel-financial"[^>]*hidden=""[^>]*>[\s\S]*Inversión acumulada/);
  assert.match(html,/<div[^>]*id="cartera-panel-collections"[^>]*hidden=""[^>]*>[\s\S]*PUSH_DE_PRUEBA/);
+});
+
+test("aplicar los mismos filtros desde Detalle financiero conserva la pestaña y las cifras", async () => {
+ const rows = [...fixtures(), credit(9, { late: true })];
+ const filters = { aliadoId: "1", plataforma: "IPHONE" };
+ const summary = await render({ rows, params: filters });
+ const financial = await render({ rows, params: { ...filters, vista: "financiera" } });
+ assert.deepEqual(structuredClone(financial.captured), structuredClone(summary.captured));
+ assert.deepEqual(structuredClone(financial.calls.credit.where), structuredClone(summary.calls.credit.where));
+ assert.deepEqual(structuredClone(financial.calls.expense.where), structuredClone(summary.calls.expense.where));
+ assert.match(financial.html, /<button[^>]*id="cartera-tab-financial"[^>]*aria-selected="true"[^>]*>Detalle financiero<\/button>/);
+ assert.match(financial.html, /<form\b[^>]*\bid="cartera-filtros"/);
+ assert.match(financial.html, /<input\b(?=[^>]*\bname="vista")(?=[^>]*\bform="cartera-filtros")(?=[^>]*\bvalue="financiera")/);
+ assert.doesNotMatch(summary.html, /<input\b[^>]*\bname="vista"/);
+ const panel = financial.html.match(/<div[^>]*id="cartera-panel-financial"[^>]*>/)?.[0];
+ assert.ok(panel);
+ assert.doesNotMatch(panel, /\bhidden=/);
+ for (const [name, selected] of Object.entries(filters)) {
+  const select = nodes(financial.element, node => node.type === ui.Select && node.props.name === name)[0];
+  assert.equal(select.props.defaultValue, selected);
+ }
 });
 
 test("ambos alcances conservan tabla desplazable por teclado con columnas y métricas autorizadas",async()=>{

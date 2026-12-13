@@ -14,15 +14,16 @@ type Tab = keyof typeof labels;
 const tabOrder: Tab[] = ["summary", "financial", "collections"];
 const CalculationContext = createContext<() => void>(() => {});
 
-export default function PortfolioTabs({ summary, financial, collections }: {
+export default function PortfolioTabs({ summary, financial, collections, initialTab = "summary" }: {
   summary: ReactNode;
   financial?: ReactNode;
   collections?: ReactNode;
+  initialTab?: Tab;
 }) {
-  const [active, setActive] = useState<Tab>("summary");
-  const [focusCalculation, setFocusCalculation] = useState(false);
   const panels = { summary, financial, collections };
   const availableTabs = tabOrder.filter((tab) => panels[tab] != null);
+  const [active, setActive] = useState<Tab>(availableTabs.includes(initialTab) ? initialTab : "summary");
+  const [focusCalculation, setFocusCalculation] = useState(false);
 
   useEffect(() => {
     if (active === "financial" && focusCalculation) {
@@ -71,6 +72,7 @@ export default function PortfolioTabs({ summary, financial, collections }: {
       setActive("financial");
       setFocusCalculation(true);
     }}>
+      {active === "financial" && <input type="hidden" name="vista" value="financiera" form="cartera-filtros" />}
       <Tabs className={styles.tabs} aria-label="Vistas de cartera">
         {availableTabs.map((tab, index) => (
           <button

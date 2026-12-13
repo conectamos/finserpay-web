@@ -10,6 +10,31 @@
   padding: 24px clamp(16px, 4vw, 52px) 48px;
 }
 
+.page:has([id="cartera-tab-financial"][aria-selected="true"]) .navigation {
+  --fp-nav-bg: var(--fp-surface);
+  --fp-nav-ink: var(--fp-graphite);
+  --fp-nav-accent: var(--fp-client-green);
+  --fp-nav-active-surface: var(--fp-client-soft);
+  --fp-nav-divider: var(--fp-border);
+  --fp-nav-logo-dark: block;
+  --fp-nav-logo-opacity: 0;
+  border-bottom: 1px solid var(--fp-border);
+}
+
+.page:has([id="cartera-tab-financial"][aria-selected="true"]) .heading { padding-bottom: 10px; }
+.page:has([id="cartera-tab-financial"][aria-selected="true"]) .filters {
+  padding: 0 0 6px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.page:has([id="cartera-tab-financial"][aria-selected="true"]) .applyFilters {
+  background: var(--fp-client-green);
+}
+.page:has([id="cartera-tab-financial"][aria-selected="true"]) .applyFilters:hover {
+  background: var(--fp-graphite);
+}
+
 .heading { align-items: flex-start; padding-bottom: 16px; border: 0; }
 .heading h1 { font-size: clamp(32px, 3vw, 43px); letter-spacing: -.045em; }
 .heading p { color: var(--fp-muted); }
@@ -31,29 +56,31 @@
 .updated svg { flex: none; }
 
 .tabs { gap: clamp(14px, 3vw, 36px); margin-bottom: 18px; }
+.tabs > button[id="cartera-tab-financial"][aria-selected="true"] {
+  color: var(--fp-client-green);
+  border-bottom-color: var(--fp-client-green);
+}
 .tabs > button:focus-visible { outline-offset: -2px; }
 .view { display: grid; gap: 20px; min-width: 0; }
 .view[hidden] { display: none; }
 
-.metrics, .financialMetrics {
+.metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.metrics {
   padding-block: 16px;
   border: 1px solid var(--fp-border);
   border-radius: var(--fp-radius-lg);
   background: var(--fp-surface);
 }
 
-.financialMetrics { margin-top: 18px; }
+.financialMetrics { padding-block: 12px; }
 .metric { min-width: 0; padding: 4px clamp(12px, 2.2vw, 28px); border-inline-start: 1px solid var(--fp-border); }
 .metric:first-child { border-inline-start: 0; }
 .metricLabel { color: var(--fp-muted); font-size: 14px; font-weight: 600; line-height: 1.3; }
 .metricValue { margin-top: 6px; font-size: clamp(23px, 2.45vw, 36px); font-weight: 800; line-height: 1.18; letter-spacing: -.035em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .metricDetail { margin-top: 7px; color: var(--fp-muted); font-size: 13px; line-height: 1.4; }
-.financialMetrics .metricValue { font-size: clamp(20px, 1.9vw, 27px); }
+.financialMetrics .metricValue { font-size: clamp(22px, 2.35vw, 33px); }
+.financialMetrics .metricDetail { margin-top: 4px; font-size: 12px; }
 .positive { color: var(--fp-client-green); }
 .negative { color: var(--fp-danger); }
 
@@ -61,13 +88,113 @@
 .riskPanel, .profitPreview, .financialPanel { min-width: 0; padding: clamp(14px, 1.7vw, 24px); }
 .panelHeading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .sectionTitle { font-size: clamp(17px, 1.6vw, 23px); font-weight: 750; line-height: 1.25; letter-spacing: -.025em; }
-.committedPanel { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--fp-border); }
-.committedTitle { font-size: clamp(16px, 1.4vw, 20px); font-weight: 750; line-height: 1.25; letter-spacing: -.02em; }
-.committedScope, .committedSourceNote { margin-top: 6px; color: var(--fp-muted); font-size: 13px; line-height: 1.45; }
-.committedSourceNote { margin-top: 16px; }
-.committedTotal { text-align: right; }
-.committedTotal .metric { padding: 4px 0; }
-.committedTotal .metricValue { font-size: clamp(22px, 2.2vw, 30px); }
+.financialHeading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.financialHeading h2 {
+  font-size: clamp(24px, 3vw, 38px);
+  font-weight: 800;
+  letter-spacing: -.035em;
+  line-height: 1.2;
+}
+.expenseActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.expenseActions .expenseAction {
+  border-color: var(--fp-client-green);
+  color: var(--fp-client-green);
+}
+.expenseActions .expenseAction:hover {
+  background: var(--fp-client-soft);
+  border-color: var(--fp-client-green);
+  color: var(--fp-client-green);
+}
+.expenseAction svg { flex: none; }
+.financialGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.financialPanel { display: flex; flex-direction: column; }
+.financialPanel h3 {
+  font-size: clamp(18px, 2vw, 26px);
+  font-weight: 750;
+  line-height: 1.25;
+  letter-spacing: -.025em;
+}
+.financialPanel h3[tabindex] { scroll-margin-block: 24px; }
+.financialPanel h3:focus-visible { outline: 2px solid var(--fp-client-green); outline-offset: 4px; }
+.financialResult {
+  margin-top: 8px;
+  font-size: clamp(24px, 3.45vw, 48px);
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.committedScope { margin-top: 7px; color: var(--fp-muted); font-size: 13px; }
+.financialRows {
+  margin-block: 14px 16px;
+  border-top: 1px solid var(--fp-border);
+  font-size: clamp(14px, 1.22vw, 17px);
+}
+.financialRows > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: 8px 12px;
+  padding-block: 7px;
+  border-bottom: 1px solid var(--fp-border);
+}
+.financialRows dd {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+.committedSourceNote {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: auto;
+  padding: 10px 12px;
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-bg);
+  color: var(--fp-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.committedSourceNote svg { flex: none; color: var(--fp-client-green); }
+.methodology {
+  margin-top: auto;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-client-soft);
+}
+.methodology summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  list-style: none;
+  color: var(--fp-client-green);
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.methodology summary::-webkit-details-marker { display: none; }
+.methodology summary:focus-visible { outline: 2px solid var(--fp-client-green); outline-offset: -3px; }
+.methodology[open] summary svg { rotate: 180deg; }
+.methodology > div { display: grid; gap: 8px; padding: 0 12px 12px; color: var(--fp-muted); font-size: 13px; }
 .health { border-width: 1px; border-radius: 999px; padding: 3px 9px; line-height: 1.25; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .panelNote { margin-top: 10px; color: var(--fp-muted); font-size: 12px; line-height: 1.45; }
 
@@ -117,14 +244,15 @@
   .filterForm select { width: 100%; min-width: 0; }
   .filterForm > div { grid-column: 1 / -1; }
   .updated { padding: 0; }
-  .metrics, .financialMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 0; gap: 0; }
-  .metrics .metric, .financialMetrics .metric { padding: 12px 10px; }
-  .metrics .metric:nth-child(odd), .financialMetrics .metric:nth-child(odd) { border-inline-start: 0; }
-  .metrics .metric:nth-child(n+3), .financialMetrics .metric:nth-child(n+3) { border-top: 1px solid var(--fp-border); }
-  .committedTotal { text-align: left; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 0; gap: 0; }
+  .metrics .metric { padding: 12px 10px; }
+  .metrics .metric:nth-child(odd) { border-inline-start: 0; }
+  .metrics .metric:nth-child(n+3) { border-top: 1px solid var(--fp-border); }
+  .financialMetrics .metricValue { font-size: clamp(16px, 5vw, 26px); }
   .metricValue { font-size: clamp(19px, 5.2vw, 29px); }
   .metricLabel, .metricDetail { font-size: 12px; }
-  .summaryGrid { grid-template-columns: minmax(0, 1fr); }
+  .summaryGrid, .financialGrid { grid-template-columns: minmax(0, 1fr); }
+  .financialGrid { gap: 12px; }
   .riskTable td, .riskTable th { padding-inline: 7px; }
 }
 
@@ -133,6 +261,21 @@
 }
 
 @media (max-width: 480px) {
+  .page:has([id="cartera-tab-financial"][aria-selected="true"]) .heading :global(.fp-ui-page-actions) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .page:has([id="cartera-tab-financial"][aria-selected="true"]) .heading a {
+    padding-inline: 6px;
+    text-align: center;
+    white-space: normal;
+  }
+  .heading a svg { flex: none; }
+  .expenseActions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
+  .expenseActions .expenseAction { min-height: 44px; gap: 5px; padding: 6px; font-size: 13px; text-align: center; }
+  .financialRows > div { column-gap: 8px; }
+
   .tabs {
     display: grid;
     grid-template-columns: auto 1fr 1.15fr;

@@ -58,7 +58,7 @@ test("cartera muestra el capital comprometido total y por credito en mora", asyn
     "utf8"
   );
 
-  assert.match(source, /label="Capital comprometido"/);
+  assert.match(source, /<dt[^>]*>Capital<\/dt>\s*<dd[^>]*>\{amount\.format\(balances\.saldoCapital\)\}<\/dd>/);
   assert.match(source, />Capital pendiente</);
   assert.match(source, /money\(item\.saldoCapital\)/);
   assert.match(source, /const overdueCredits = activeCredits\.filter/);
