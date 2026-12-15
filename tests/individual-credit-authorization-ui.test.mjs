@@ -16,11 +16,11 @@ const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node && typeof
 const text = node => Array.isArray(node) ? node.map(text).join("") : typeof node === "string" || typeof node === "number" ? String(node) : text(node?.props?.children ?? node?.props?.title ?? "");
 const endpoint = "/api/creditos/datacredito/autorizaciones-individuales";
 const documentNumber = "123459203";
-const preview = (changes = {}) => ({ solicitudId: 7908, assessmentId: "11111111-1111-4111-8111-111111111111",
+const preview = (changes = {}) => ({ solicitudId: 7909, assessmentId: "27d9c5c1-ed96-40c5-8a3c-bd409159c990",
   documentLast4: "9203", platform: "ANDROID", decisionRule: "TOTAL_DELINQUENCY_THRESHOLD", expiresAt: "2030-12-30T17:00:00.000Z",
   offer: { maxFinancedAmount: 1800000, initialPaymentPercentage: 10, suretyPercentage: 60, installmentCount: 16, maxInstallmentAmount: null },
   alreadyAuthorized: false, ...changes });
-const saved = (changes = {}) => ({ authorization: { id: "22222222-2222-4222-8222-222222222222", solicitudId: 7908,
+const saved = (changes = {}) => ({ authorization: { id: "22222222-2222-4222-8222-222222222222", solicitudId: 7909,
   maxFinancedAmount: 1500000, expiresAt: "2030-12-30T17:00:00.000Z", ...changes }, idempotent: false });
 
 function mount(fetch) {
@@ -96,18 +96,18 @@ test("private lookup, bounded amount and administrator decision must precede fin
   assert.equal(button(h, "Revisar autorización").props.disabled, false);
   button(h, "Revisar autorización").props.onClick(); await h.flush();
   assert.equal(requests.length, 1); assert.equal(dialog(h).props.open, true);
-  assert.match(dialog(h).props.description, /únicamente SOL-007908/);
+  assert.match(dialog(h).props.description, /únicamente SOL-007909/);
   assert.match(dialog(h).props.description, /1\.500\.000/);
   assert.match(dialog(h).props.description, /rechazo original de DataCrédito/);
   assert.equal(dialog(h).props.confirmLabel, "Autorizar esta venta");
   dialog(h).props.onConfirm(); await h.flush();
   assert.equal(requests.length, 2); assert.equal(requests[1].url, endpoint);
-  assert.deepEqual({ ...requests[1].body, mutationId: "uuid" }, { documentNumber, solicitudId: 7908,
-    assessmentId: "11111111-1111-4111-8111-111111111111", maxFinancedAmount: 1500000,
+  assert.deepEqual({ ...requests[1].body, mutationId: "uuid" }, { documentNumber, solicitudId: 7909,
+    assessmentId: "27d9c5c1-ed96-40c5-8a3c-bd409159c990", maxFinancedAmount: 1500000,
     reason: "Crédito anterior pagado; habilitación solicitada por el administrador", riskAcknowledged: true, mutationId: "uuid" });
-  assert.match(h.text(), /Autorización registrada para SOL-007908/);
+  assert.match(h.text(), /Autorización registrada para SOL-007909/);
   assert.equal(dialog(h).props.open, false);
-  assert.equal(h.find(node => node.type === "Link").props.href, "/dashboard/creditos?draft=7908&mode=create-client&returnTo=%2Fdashboard%2Fsolicitudes");
+  assert.equal(h.find(node => node.type === "Link").props.href, "/dashboard/creditos?draft=7909&mode=create-client&returnTo=%2Fdashboard%2Fsolicitudes");
 });
 
 test("canceling confirmation leaves server unchanged, and changing cédula removes loaded request", async () => {
@@ -118,7 +118,7 @@ test("canceling confirmation leaves server unchanged, and changing cédula remov
   assert.equal(input(h, "individual-credit-amount").props.disabled, false);
   input(h, "individual-credit-document").props.onChange({ target: { value: "123456789" } }); await h.flush();
   assert.equal(h.has(node => node.type === "textarea"), false);
-  assert.doesNotMatch(h.text(), /SOL-007908/);
+  assert.doesNotMatch(h.text(), /SOL-007909/);
 });
 
 test("uncertain commit retries the exact confirmed mutation and locks changing its scope", async () => {
@@ -178,7 +178,7 @@ test("existing server-authorized request is displayed without a second grant act
   const h = mount(async () => Response.json({ preview: preview({ alreadyAuthorized: true,
     offer: { ...preview().offer, maxFinancedAmount: 1500000 } }) }));
   await h.flush(); await search(h);
-  assert.match(h.text(), /Autorización registrada para SOL-007908/);
+  assert.match(h.text(), /Autorización registrada para SOL-007909/);
   assert.ok(h.find(node => node.type === "Link"));
   assert.equal(h.has(node => node.type === "textarea"), false);
 });

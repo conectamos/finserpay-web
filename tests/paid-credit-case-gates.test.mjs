@@ -12,6 +12,7 @@ import { resolveSolicitudStage, resolveSolicitudProcessStage } from "../lib/soli
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const exceptionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const rootId = "27d9c5c1-ed96-40c5-8a3c-bd409159c990";
+const previousAssessmentId = "2881164d-e84c-4811-9db0-08c89113cd1a";
 const policyRevisionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const offer = { initialPaymentPercentage: 10, suretyPercentage: 60, maxFinancedAmount: 1_800_000,
   installmentCount: 16, maxInstallmentAmount: null, policyVersion: 14,
@@ -22,7 +23,8 @@ test("the new read-model flag cannot enable another rejected request or the lega
     solicitudId, dataCreditoAssessmentId: assessmentId, creditRejectedCaseAuthorized: true };
   assert.equal(resolveSolicitudStage(signals), "PROCESO");
   assert.equal(resolveSolicitudProcessStage(signals), "VALIDACION_FACIAL");
-  for (const variant of [{ solicitudId: solicitudId + 1 }, { dataCreditoAssessmentId: rootId },
+  for (const variant of [{ solicitudId: solicitudId + 1 }, { solicitudId: 7908, dataCreditoAssessmentId: previousAssessmentId },
+    { dataCreditoAssessmentId: previousAssessmentId },
     { creditRejectedCaseAuthorized: false }, { creditRejectedCaseAuthorized: false, creditRiskExceptionAuthorized: true },
     { draftState: "CERRADO", closedReason: "RECHAZADA" }]) {
     assert.equal(resolveSolicitudStage({ ...signals, ...variant }), "RECHAZADA");
@@ -55,9 +57,9 @@ test("client normalization accepts only the exact rejected case with a bound, cu
   assert.equal(payload.status, "RECHAZADO");
   for (const altered of [
     { ...payload, creditAuthorization: null },
-    { ...payload, assessmentId: rootId },
+    { ...payload, assessmentId: previousAssessmentId },
     { ...payload, creditAuthorization: { ...payload.creditAuthorization, solicitudId: solicitudId + 1 } },
-    { ...payload, creditAuthorization: { ...payload.creditAuthorization, assessmentId: rootId } },
+    { ...payload, creditAuthorization: { ...payload.creditAuthorization, assessmentId: previousAssessmentId } },
     { ...payload, creditAuthorization: { ...payload.creditAuthorization, exceptionId: "forged" } },
     { ...payload, creditAuthorization: { ...payload.creditAuthorization, expiresAt: "2001-01-01T00:00:00Z" } },
   ]) assert.equal(loaded.exports.normalize(altered, fallback), null);
@@ -89,10 +91,7 @@ test("the SQL projection proves the specific authority, original terms and a tru
   await db.exec(read("scripts/setup-paid-credit-case-authorization.sql"));
   await db.query(`INSERT INTO "DataCreditoAssessment" VALUES ($1,'test-document-hash','test-surname-hash',
     'ANDROID','production',20,61,65,65588,'RECHAZADO',NULL,'ACCEPTED','01',611,'RECHAZADO',$2,$3,NULL,NULL,
-    NOW()+INTERVAL '2 days',NOW()+INTERVAL '15 days',14,$4,NULL)`, [assessmentId, JSON.stringify(offer), rootId, policyRevisionId]);
-  await db.query(`INSERT INTO "DataCreditoAssessment" SELECT $1,"documentHash","surnameHash","platform","providerEnvironment",
-    "userId","sellerId","sedeId","aliadoId","status","errorCode","providerStatus","transactionCode","score","decision","offer",NULL,
-    NULL,NULL,NOW()+INTERVAL '2 days',"retainedUntil","policyVersion","policyRevisionId",NULL FROM "DataCreditoAssessment" WHERE "id"=$2`, [rootId, assessmentId]);
+    NOW()+INTERVAL '2 days',NOW()+INTERVAL '15 days',14,$4,NULL)`, [assessmentId, JSON.stringify(offer), null, policyRevisionId]);
   await db.query(`INSERT INTO "PaidCreditCaseAuthorization" ("id","mutationId","requestHash","solicitudId","assessmentId","rootAssessmentId",
     "documentHash","surnameHash","platform","providerEnvironment","userId","sellerId","sedeId","aliadoId",
     "actorUserId","reason","riskAcknowledged","paidCreditId","maxFinancedAmount","policyVersion","policyRevisionId","offer",
@@ -105,7 +104,8 @@ test("the SQL projection proves the specific authority, original terms and a tru
     FROM "CreditoBorrador" d JOIN "DataCreditoAssessment" dc ON dc."id"=d."dataCreditoAssessmentId" JOIN "Sede" s ON s."id"=d."sedeId"`;
   assert.equal((await db.query(query)).rows[0].authorized, true);
   const changes = {
-    "another draft": `UPDATE "CreditoBorrador" SET "id"=7909`,
+    "another draft": `UPDATE "CreditoBorrador" SET "id"=7910`,
+    "previous abandoned draft": `UPDATE "CreditoBorrador" SET "id"=7908`,
     "changed root": `UPDATE "DataCreditoAssessment" SET "reusedFromAssessmentId"='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'`,
     "changed owner": `UPDATE "DataCreditoAssessment" SET "userId"=21`,
     "changed environment": `UPDATE "DataCreditoAssessment" SET "providerEnvironment"='demo'`,

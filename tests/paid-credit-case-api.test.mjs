@@ -5,8 +5,8 @@ import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
 const require = createRequire(import.meta.url);
-const source = '2881164d-e84c-4811-9db0-08c89113cd1a';
-const input = { documentNumber: '1234567', solicitudId: 7908, assessmentId: source, maxFinancedAmount: 1500000, reason: 'Habilitación individual aprobada por administrador', riskAcknowledged: true, mutationId: 'a67b4c11-5c1d-4e74-83fd-c1291b89a1a2' };
+const source = '27d9c5c1-ed96-40c5-8a3c-bd409159c990';
+const input = { documentNumber: '1234567', solicitudId: 7909, assessmentId: source, maxFinancedAmount: 1500000, reason: 'Habilitación individual aprobada por administrador', riskAcknowledged: true, mutationId: 'a67b4c11-5c1d-4e74-83fd-c1291b89a1a2' };
 const responseMock = { json: (body, init) => Response.json(body, init) };
 class RiskError extends Error { constructor(code) { super(code); this.code=code; } }
 class StorageError extends Error { constructor(code) { super(code); this.code=code; } }
@@ -15,7 +15,7 @@ function harness(kind, options={}) {
   const auth=options.auth ?? {ok:true,user:{id:19}};
   const helpers={
     previewPaidCreditRiskException: async (...args) => {calls.push({kind:'preview',args});if(options.error)throw options.error;return options.preview??null;},
-    createPaidCreditRiskException: async body => {calls.push({kind:'create',body});if(options.error)throw options.error;return {idempotent:options.idempotent===true,exception:{id:'grant',solicitudId:7908,offer:{maxFinancedAmount:1500000},expiresAt:new Date('2026-12-30T14:20:10Z'),documentHash:'secret-hash',reason:'private',actorUserId:19}};},
+    createPaidCreditRiskException: async body => {calls.push({kind:'create',body});if(options.error)throw options.error;return {idempotent:options.idempotent===true,exception:{id:'grant',solicitudId:7909,offer:{maxFinancedAmount:1500000},expiresAt:new Date('2026-12-30T14:20:10Z'),documentHash:'secret-hash',reason:'private',actorUserId:19}};},
     CreditRiskExceptionError:RiskError,
     PaidCreditCaseAuthorizationError:RiskError,
   };
@@ -24,7 +24,7 @@ function harness(kind, options={}) {
     '@/lib/datacredito/admin-access':{getDataCreditoCentralAdmin:async()=>auth},
     '@/lib/datacredito/risk-exception':helpers,
     '@/lib/datacredito/paid-credit-case-authorization':helpers,
-    '@/lib/datacredito/paid-credit-case-scope':{isPaidCreditCaseScope:x=>x.solicitudId===7908&&x.assessmentId===source},
+    '@/lib/datacredito/paid-credit-case-scope':{isPaidCreditCaseScope:x=>x.solicitudId===7909&&x.assessmentId===source},
     '@/lib/datacredito/storage':{DataCreditoStorageConfigurationError:StorageError},
     '@/lib/document-blacklist-response':{documentBlacklistErrorResponse:()=>null},
   };
@@ -56,7 +56,7 @@ for(const kind of ['search','write']) {
   });
 }
 test('la búsqueda usa sólo el cuerpo y no crea una autorización',async()=>{
-  const h=harness('search',{preview:{solicitudId:7908,assessmentId:source}});
+  const h=harness('search',{preview:{solicitudId:7909,assessmentId:source}});
   const response=await h.route.POST(request({documentNumber:'1234567',actorUserId:77}));
   assert.equal(response.status,200);
   assert.equal(h.calls.length,1);assert.equal(h.calls[0].kind,'preview');
@@ -64,7 +64,7 @@ test('la búsqueda usa sólo el cuerpo y no crea una autorización',async()=>{
 });
 test('no entrega al backend otros casos ni evaluaciones de otro solicitante',async()=>{
   const h=harness('write');
-  for(const changes of [{solicitudId:7909},{assessmentId:'otra'},{solicitudId:'7908'},{solicitudId:undefined}]) {
+  for(const changes of [{solicitudId:7908},{assessmentId:'otra'},{solicitudId:'7909'},{solicitudId:undefined}]) {
     const response=await h.route.POST(request({...input,...changes}));assert.equal(response.status,409);
     assert.equal((await response.json()).code,'CASE_NOT_AUTHORIZED');
   }
@@ -76,7 +76,7 @@ test('la autorización exacta atribuye actor de sesión y devuelve datos mínimo
   assert.equal(response.status,201);const result=await response.json();
   assert.equal(h.calls[0].body.actorUserId,19);assert.equal(h.calls[0].body.offer,undefined);
   assert.equal(h.calls[0].body.maxFinancedAmount,1500000);assert.equal(h.calls[0].body.mutationId,input.mutationId);
-  assert.deepEqual(result.authorization,{id:'grant',solicitudId:7908,maxFinancedAmount:1500000,expiresAt:'2026-12-30T14:20:10.000Z'});
+  assert.deepEqual(result.authorization,{id:'grant',solicitudId:7909,maxFinancedAmount:1500000,expiresAt:'2026-12-30T14:20:10.000Z'});
   assert.equal(JSON.stringify(result).includes('secret-hash'),false);
 });
 test('reintento confirmado devuelve el mismo resultado sin declarar un nuevo permiso',async()=>{
