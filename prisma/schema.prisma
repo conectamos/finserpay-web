@@ -91,6 +91,10 @@ model Aliado {
   dataCreditoBranchQuotaEnabled   Boolean                            @default(false)
   dataCreditoPolicy               DataCreditoPolicyProfile           @relation(fields: [dataCreditoPolicyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   dataCreditoPolicyAssignmentLogs DataCreditoPolicyAssignmentAudit[]
+  percentageControl               DataCreditoPercentageControl?
+  percentageSequences             DataCreditoPercentageSequence[]
+  percentageDecisions             DataCreditoPercentageDecision[]
+  percentageChanges               DataCreditoPercentageControlAudit[]
   dataCreditoDailyQuotaUsage      DataCreditoDailyQuotaUsage[]
   dataCreditoDailyQuotaAudit      DataCreditoDailyQuotaAudit[]
   dataCreditoBranchDailyQuotaUsage DataCreditoBranchDailyQuotaUsage[]
@@ -105,6 +109,86 @@ model Aliado {
 
   @@index([activo])
   @@index([dataCreditoPolicyId])
+}
+
+model DataCreditoPercentageControl {
+  allyId          Int      @id
+  enabled         Boolean  @default(false)
+  queryPercentage Int      @default(100)
+  version         Int
+  sequenceVersion Int
+  unitPriceCop    Decimal? @db.Decimal(14, 2)
+  updatedByUserId Int
+  updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  ally            Aliado   @relation(fields: [allyId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+}
+
+model DataCreditoPercentageControlAudit {
+  mutationId  String   @id @db.Uuid
+  allyId      Int
+  actorUserId Int
+  version     Int
+  previous    Json
+  current     Json
+  reason      String
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  ally        Aliado   @relation(fields: [allyId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([allyId, version])
+}
+
+model DataCreditoPercentageSequence {
+  allyId          Int
+  sequenceVersion Int
+  position        BigInt
+  createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  ally            Aliado   @relation(fields: [allyId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@id([allyId, sequenceVersion])
+}
+
+model DataCreditoPercentageDecision {
+  solicitudId     Int       @id
+  allyId          Int
+  sedeId          Int
+  userId          Int
+  sellerId        Int?
+  actorUserId     Int
+  environment     String
+  documentHash    String
+  enabled         Boolean
+  queryPercentage Int
+  version         Int
+  sequenceVersion Int
+  position        BigInt?
+  decision        String    @default("WAITING")
+  reason          String?
+  result          String?
+  assessmentId    String?   @db.Uuid
+  unitPriceCop    Decimal?  @db.Decimal(14, 2)
+  receivedAt      DateTime  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  decidedAt       DateTime? @db.Timestamptz(6)
+  ally            Aliado    @relation(fields: [allyId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  attempts        DataCreditoPercentageAttempt[]
+
+  @@unique([allyId, sequenceVersion, position])
+  @@index([allyId, environment, receivedAt], map: "DataCreditoPercentageDecision_report_idx")
+}
+
+model DataCreditoPercentageAttempt {
+  assessmentId String                          @id @db.Uuid
+  solicitudId  Int
+  unitPriceCop Decimal?                        @db.Decimal(14, 2)
+  reservedAt   DateTime                        @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  dispatchAt   DateTime?                       @db.Timestamptz(6)
+  confirmedAt  DateTime?                       @db.Timestamptz(6)
+  completedAt  DateTime?                       @db.Timestamptz(6)
+  result       String                          @default("PENDING")
+  reason       String?
+  request      DataCreditoPercentageDecision    @relation(fields: [solicitudId], references: [solicitudId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([solicitudId], map: "DataCreditoPercentageAttempt_solicitud_idx")
 }
 
 model DataCreditoPolicyProfile {

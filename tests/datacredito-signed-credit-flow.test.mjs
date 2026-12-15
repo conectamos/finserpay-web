@@ -119,6 +119,7 @@ async function fixture(t, providerType) {
   } } } } };
   let sourceReads = 0;
   const customer = load("lib/datacredito/customer-identity.ts", {
+    "./paid-credit-case-scope": load("lib/datacredito/paid-credit-case-scope.ts"),
     "@/lib/prisma": { default: prisma }, "./identity": identity,
     "./storage": {
       getDataCreditoAssessmentById: async id => (await db.query('SELECT * FROM "DataCreditoAssessment" WHERE "id"=$1::uuid', [id])).rows[0],

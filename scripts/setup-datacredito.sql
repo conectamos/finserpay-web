@@ -1409,4 +1409,128 @@ CREATE OR REPLACE FUNCTION "FinserRejectCreditRiskExceptionAuditMutation"() RETU
 DROP TRIGGER IF EXISTS "CreditRiskExceptionAudit_immutable" ON "CreditRiskExceptionAudit";
 CREATE TRIGGER "CreditRiskExceptionAudit_immutable" BEFORE UPDATE OR DELETE ON "CreditRiskExceptionAudit" FOR EACH ROW EXECUTE FUNCTION "FinserRejectCreditRiskExceptionAuditMutation"();
 -- END SINGLE CASE INTERNAL RISK EXCEPTION
+
+-- BEGIN PERCENTAGE CONTROL
+-- Missing settings mean disabled, 100%, revision zero. No updates to historical drafts.
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageControl" (
+  "allyId" integer PRIMARY KEY REFERENCES "Aliado" ("id") ON DELETE RESTRICT,
+  "enabled" boolean NOT NULL DEFAULT false,
+  "queryPercentage" integer NOT NULL DEFAULT 100 CHECK ("queryPercentage" BETWEEN 0 AND 100),
+  "version" integer NOT NULL CHECK ("version" > 0),
+  "sequenceVersion" integer NOT NULL CHECK ("sequenceVersion" BETWEEN 0 AND "version"),
+  "unitPriceCop" numeric(14,2) CHECK ("unitPriceCop" >= 0),
+  "updatedByUserId" integer NOT NULL,
+  "updatedAt" timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageControlAudit" (
+  "mutationId" uuid PRIMARY KEY,
+  "allyId" integer NOT NULL REFERENCES "Aliado" ("id") ON DELETE RESTRICT,
+  "actorUserId" integer NOT NULL,
+  "version" integer NOT NULL,
+  "previous" jsonb NOT NULL,
+  "current" jsonb NOT NULL,
+  "reason" text NOT NULL,
+  "createdAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE ("allyId","version")
+);
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageSequence" (
+  "allyId" integer NOT NULL REFERENCES "Aliado" ("id") ON DELETE RESTRICT,
+  "sequenceVersion" integer NOT NULL,
+  "position" bigint NOT NULL CHECK ("position" > 0),
+  "createdAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  "updatedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY ("allyId","sequenceVersion")
+);
+-- A snapshot belongs to one canonical request even before it becomes eligible.
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageDecision" (
+  "solicitudId" integer PRIMARY KEY,
+  "allyId" integer NOT NULL REFERENCES "Aliado" ("id") ON DELETE RESTRICT,
+  "sedeId" integer NOT NULL,
+  "userId" integer NOT NULL,
+  "sellerId" integer,
+  "actorUserId" integer NOT NULL,
+  "environment" text NOT NULL,
+  "documentHash" text NOT NULL,
+  "enabled" boolean NOT NULL,
+  "queryPercentage" integer NOT NULL CHECK ("queryPercentage" BETWEEN 0 AND 100),
+  "version" integer NOT NULL,
+  "sequenceVersion" integer NOT NULL,
+  "position" bigint,
+  "decision" text NOT NULL DEFAULT 'WAITING' CHECK ("decision" IN ('WAITING','REUSED','BYPASS','QUERY','REJECT')),
+  "reason" text,
+  "result" text,
+  "assessmentId" uuid,
+  "unitPriceCop" numeric(14,2),
+  "receivedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  "decidedAt" timestamptz,
+  CHECK (("decision" IN ('QUERY','REJECT')) = ("position" IS NOT NULL)),
+  CHECK ("position" IS NULL OR ("position" > 0 AND "enabled")),
+  CHECK ("decision" <> 'REJECT' OR ("assessmentId" IS NULL AND "result" IS NOT DISTINCT FROM 'RECHAZADO')),
+  UNIQUE ("allyId","sequenceVersion","position")
+);
+CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_report_idx"
+  ON "DataCreditoPercentageDecision" ("allyId","environment","receivedAt");
+CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_replay_idx"
+  ON "DataCreditoPercentageDecision" ("allyId","environment","documentHash","decidedAt") WHERE "decision"='REJECT';
+
+-- Keep evidence of separate explicitly authorized attempts after assessment retention.
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageAttempt" (
+  "assessmentId" uuid PRIMARY KEY,
+  "solicitudId" integer NOT NULL REFERENCES "DataCreditoPercentageDecision" ("solicitudId"),
+  "unitPriceCop" numeric(14,2),
+  "reservedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  "dispatchAt" timestamptz,
+  "confirmedAt" timestamptz,
+  "completedAt" timestamptz,
+  "result" text NOT NULL DEFAULT 'PENDING',
+  "reason" text
+);
+CREATE INDEX IF NOT EXISTS "DataCreditoPercentageAttempt_solicitud_idx"
+  ON "DataCreditoPercentageAttempt" ("solicitudId");
+CREATE UNIQUE INDEX IF NOT EXISTS "DataCreditoPercentageAttempt_pending_key"
+  ON "DataCreditoPercentageAttempt" ("solicitudId") WHERE "result"='PENDING';
+
+CREATE OR REPLACE FUNCTION "FinserProtectPercentageDecision"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' OR TG_TABLE_NAME = 'DataCreditoPercentageControlAudit' THEN
+    RAISE EXCEPTION 'Immutable percentage audit';
+  END IF;
+  IF (to_jsonb(NEW) - ARRAY['position','decision','reason','result','assessmentId','unitPriceCop','decidedAt'])
+      IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['position','decision','reason','result','assessmentId','unitPriceCop','decidedAt'])
+    OR (OLD."decision" <> 'WAITING' AND (to_jsonb(NEW) - ARRAY['result','assessmentId'])
+        IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['result','assessmentId']))
+    OR (OLD."decision" = 'REJECT' AND NEW IS DISTINCT FROM OLD) THEN
+    RAISE EXCEPTION 'Immutable percentage decision';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "PercentageControlAudit_protect" ON "DataCreditoPercentageControlAudit";
+CREATE TRIGGER "PercentageControlAudit_protect" BEFORE UPDATE OR DELETE ON "DataCreditoPercentageControlAudit"
+  FOR EACH ROW EXECUTE FUNCTION "FinserProtectPercentageDecision"();
+DROP TRIGGER IF EXISTS "PercentageDecision_protect" ON "DataCreditoPercentageDecision";
+CREATE TRIGGER "PercentageDecision_protect" BEFORE UPDATE OR DELETE ON "DataCreditoPercentageDecision"
+  FOR EACH ROW EXECUTE FUNCTION "FinserProtectPercentageDecision"();
+
+-- Covers normal completion, local compensation, failures and stale PENDING recovery atomically.
+CREATE OR REPLACE FUNCTION "FinserFinishPercentageAttempt"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE draft_id integer;
+BEGIN
+  UPDATE "DataCreditoPercentageAttempt"
+    SET "result"=NEW."status", "reason"=COALESCE(NEW."errorCode",NEW."offer"->>'decisionRule',NEW."status"),
+        "completedAt"=clock_timestamp(),
+        "confirmedAt"=CASE WHEN NEW."providerStatus"='ACCEPTED' AND NEW."transactionCode" IS NOT NULL
+          THEN COALESCE("confirmedAt",clock_timestamp()) ELSE "confirmedAt" END
+    WHERE "assessmentId"=NEW."id" AND "result"='PENDING'
+    RETURNING "solicitudId" INTO draft_id;
+  IF FOUND THEN
+    UPDATE "DataCreditoPercentageDecision" SET "result"=NEW."status"
+    WHERE "solicitudId"=draft_id AND "assessmentId"=NEW."id";
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "PercentageAttempt_finish" ON "DataCreditoAssessment";
+CREATE TRIGGER "PercentageAttempt_finish" AFTER UPDATE OF "status" ON "DataCreditoAssessment"
+  FOR EACH ROW WHEN (OLD."status"='PENDING' AND NEW."status"<>'PENDING')
+  EXECUTE FUNCTION "FinserFinishPercentageAttempt"();
+-- END PERCENTAGE CONTROL
 COMMIT;

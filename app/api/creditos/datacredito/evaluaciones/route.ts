@@ -84,6 +84,11 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function internalRejectionResponse(correlationId: string) {
+  return NextResponse.json({ ok: true, status: "RECHAZADO", source: "FINSER", correlationId },
+    { headers: { "Cache-Control": "private, no-store" } });
+}
+
 function administrativeRejectionResponse(correlationId: string) {
   return NextResponse.json({
     ok: false, status: "NO_EVALUADO", code: "ADMINISTRATIVE_REJECTION", correlationId,
@@ -411,6 +416,14 @@ export async function POST(request: Request) {
         status: 403,
       });
     }
+    if (solicitudContext?.percentageRejected) {
+      if (normalizeDataCreditoDocument(solicitudContext.clienteDocumento) !== documentNumber ||
+          normalizeDataCreditoSurname(solicitudContext.clientePrimerApellido) !== firstSurname) {
+        return technicalResponse({ correlationId, code: "SOLICITUD_IDENTITY_MISMATCH", status: 409,
+          error: "La identidad no coincide con la solicitud retomada." });
+      }
+      return internalRejectionResponse(correlationId);
+    }
     const historicalPlatform = String(solicitudContext?.plataforma || "").trim();
     if (
       historicalPlatform &&
@@ -576,6 +589,8 @@ export async function POST(request: Request) {
     }
 
     const solicitudReservation = await reserveSolicitudForIdentity({
+      percentageIdentity: { aliadoId: scope.aliadoId, documentHash: hashes.documentHash,
+        providerEnvironment: provider.environment, actorUserId: user.id },
       solicitudId: requestedSolicitudId,
       usuarioId: solicitudOwner.usuarioId,
       vendedorId: solicitudOwner.vendedorId,
@@ -584,6 +599,7 @@ export async function POST(request: Request) {
       clientePrimerApellido: firstSurname,
       plataforma: platform,
     });
+    if (solicitudReservation.percentageRejected) return internalRejectionResponse(correlationId);
     solicitudId = solicitudReservation.id;
     solicitudOperationLock =
       await tryAcquireSolicitudOperationLock(solicitudReservation.id);
@@ -813,6 +829,7 @@ export async function POST(request: Request) {
     let reservation;
     try {
       reservation = await reserveDataCreditoAssessment({
+        solicitudId,
         platform,
         ...scope,
         ...hashes,
@@ -837,6 +854,7 @@ export async function POST(request: Request) {
       throw error;
     }
 
+    if (reservation.kind === "PERCENTAGE_REJECTED") return internalRejectionResponse(correlationId);
     if (reservation.kind === "REUSED") {
       await attachDataCreditoToSolicitud({
         solicitudId,
@@ -956,6 +974,7 @@ export async function POST(request: Request) {
     // Serialize the paid request with blacklist and second-credit authorization
     // changes for this CC. Revalidate after reservation, before provider dispatch.
     // A token refresh can issue two auth requests and two provider requests.
+    const operationLock = solicitudOperationLock;
     const providerTimeoutMs = resolveDataCreditoConfig(process.env, correlationId).timeoutMs;
     const result = await prisma.$transaction(async (transaction) => {
       await assertDocumentNotBlacklisted(documentNumber, transaction);
@@ -967,6 +986,9 @@ export async function POST(request: Request) {
         onProviderDispatch: () => {
           // OAuth is not a credit inquiry. Keep the first dispatch sticky if a
           // later token refresh fails after an initial provider request.
+          if (reservation.tracked && providerStartedAt === null) {
+            return operationLock.recordInquiryDispatch(pending.id).then(() => { providerStartedAt = Date.now(); });
+          }
           providerStartedAt ??= Date.now();
         },
       });

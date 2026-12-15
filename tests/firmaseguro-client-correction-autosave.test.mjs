@@ -65,6 +65,9 @@ async function fixture(t) {
   const firmaStorage = { ensureFirmaSeguroSchema: async () => {},
     lockSolicitudOperationMutation: async () => { calls.operationLocks++; }, SOLICITUD_OPERATION_LOCK_NAMESPACE: 9001 };
   const storage = load("lib/solicitudes-storage.ts", {
+    "@/lib/datacredito/percentage-control-storage": {},
+    "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
+    "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
     "@/lib/prisma": { default: prisma },
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async () => {} },
     "@/lib/second-credit-authorization": secondCredit,

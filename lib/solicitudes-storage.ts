@@ -11,6 +11,7 @@ import {
   assertSolicitudBlacklistDocumentsLocked,
   collectSolicitudBlacklistDocuments,
 } from "@/lib/solicitud-blacklist-locks";
+import { capturePercentageSettings, findPercentageRejection, type PercentageIdentity } from "@/lib/datacredito/percentage-control-storage";
 import { ensureDataCreditoSchema } from "@/lib/datacredito/storage";
 import { activeRiskExceptionSql } from "@/lib/datacredito/risk-exception-display-sql";
 import { activePaidCreditCaseSql } from "@/lib/datacredito/paid-credit-case-display-sql";
@@ -388,6 +389,7 @@ export async function expireStaleSolicitudes() {
 }
 
 export type ActiveSolicitudCreditContext = {
+  percentageRejected?: boolean;
   id: number;
   currentStep: number;
   usuarioId: number;
@@ -413,18 +415,22 @@ export async function getActiveSolicitudCreditContext(
   const stateCondition = includeAdministrativeRejection
     ? `(d."estado" = 'ABIERTO' OR (
         d."estado" = 'CERRADO' AND d."closedReason" = 'RECHAZADA'
-        AND EXISTS (
+        AND (EXISTS (SELECT 1 FROM "DataCreditoPercentageDecision" pct
+          WHERE pct."solicitudId"=d.id AND pct.decision='REJECT' AND pct."allyId"=s."aliadoId"
+            AND pct."sedeId"=d."sedeId" AND pct."userId"=d."usuarioId"
+            AND pct."sellerId" IS NOT DISTINCT FROM d."vendedorId") OR EXISTS (
           SELECT 1 FROM "DataCreditoAdminAccessAudit" resolution
           WHERE resolution."assessmentId" = d."dataCreditoAssessmentId"
             AND resolution."action" = 'ADMIN_REJECT_NO_EVALUABLE'
             AND resolution."outcome" = 'REJECTED_BY_FINSER'
             AND resolution."metadata"->>'solicitudId' = d."id"::text
-        )
+        ))
       ))`
     : `d."estado" = 'ABIERTO'`;
   const rows = await prisma.$queryRawUnsafe<ActiveSolicitudCreditContext[]>(
     `
       SELECT d."id", d."currentStep", d."usuarioId", d."vendedorId", d."sedeId",
+        (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA' AND d."dataCreditoAssessmentId" IS NULL) AS "percentageRejected",
         s."aliadoId", d."clienteDocumento", d."imei",
         COALESCE(NULLIF(d."plataforma", ''), NULLIF(d."payload"->>'plataformaDispositivo', '')) AS "plataforma",
         NULLIF(d."payload"->>'clientePrimerApellido', '') AS "clientePrimerApellido",
@@ -991,6 +997,7 @@ async function findActiveByIdentity(
 }
 
 export async function reserveSolicitudForIdentity(input: {
+  percentageIdentity?: PercentageIdentity;
   solicitudId?: number | null;
   usuarioId: number;
   vendedorId: number | null;
@@ -1017,6 +1024,13 @@ export async function reserveSolicitudForIdentity(input: {
     }
     await expireStaleWith(transaction);
 
+    // Check open drafts first. A concurrent rejection atomically replaces the
+    // open blocker with a closed decision. Reading in reverse order can miss both.
+    const blockingDraft = input.solicitudId ? null : await findBlockingSolicitudByDocument(transaction, document);
+    if (input.percentageIdentity) {
+      const rejected = await findPercentageRejection(transaction, input.percentageIdentity);
+      if (rejected) return { id: rejected, reused: true, percentageRejected: true };
+    }
     if (input.solicitudId) {
       const selected = await transaction.$queryRawUnsafe<ActiveDraftOwnerRow[]>(
         `
@@ -1095,9 +1109,8 @@ export async function reserveSolicitudForIdentity(input: {
       return { id: selected[0].id, reused: true };
     }
 
-    const blocker = await findBlockingSolicitudByDocument(transaction, document);
-    if (blocker) {
-      throw solicitudConflictFromBlocker(blocker);
+    if (blockingDraft) {
+      throw solicitudConflictFromBlocker(blockingDraft);
     }
     if (imei) {
       const imeiBlocker = await findActiveByIdentity(transaction, "", imei);
@@ -1140,6 +1153,9 @@ export async function reserveSolicitudForIdentity(input: {
       })
     );
     if (!rows[0]) throw new Error("SOLICITUD_RESERVATION_FAILED");
+    if (input.percentageIdentity) {
+      await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity);
+    }
     return { id: rows[0].id, reused: false };
   });
 }
@@ -1750,6 +1766,7 @@ export async function attachDataCreditoToSolicitud(input: {
   const rejected = status === "RECHAZADO";
   const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
     `
+      WITH attached AS (
       UPDATE "CreditoBorrador"
       SET "dataCreditoAssessmentId" = $2::uuid,
           "plataforma" = COALESCE("plataforma", $3),
@@ -1776,6 +1793,15 @@ export async function attachDataCreditoToSolicitud(input: {
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
       RETURNING "id"
+      ), reused AS (
+        UPDATE "DataCreditoPercentageDecision" SET
+          decision=CASE WHEN decision='WAITING' THEN 'REUSED' ELSE decision END,
+          reason=CASE WHEN decision='WAITING' THEN 'VALID_ASSESSMENT' ELSE reason END,
+          "decidedAt"=COALESCE("decidedAt",clock_timestamp()),
+          result=$5::text,"assessmentId"=$2::uuid
+        WHERE "solicitudId" IN (SELECT id FROM attached)
+          AND decision<>'REJECT' AND $5::text IN ('APROBADO','RECHAZADO')
+      ) SELECT id FROM attached
     `,
     input.solicitudId,
     input.assessmentId,
@@ -1805,6 +1831,7 @@ export async function markSolicitudDataCreditoTechnicalError(input: {
     .slice(0, 80);
   const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
     `
+      WITH marked AS (
       UPDATE "CreditoBorrador"
       SET "plataforma" = COALESCE("plataforma", $2),
           "dataCreditoStatus" = 'NO_EVALUADO',
@@ -1821,7 +1848,12 @@ export async function markSolicitudDataCreditoTechnicalError(input: {
         AND "creditoId" IS NULL
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
-      RETURNING "id"
+      RETURNING "id", "dataCreditoStatus"
+      ), tracked AS (
+        UPDATE "DataCreditoPercentageDecision" p
+        SET result=marked."dataCreditoStatus", reason=$3::text
+        FROM marked WHERE p."solicitudId"=marked.id AND p.decision='WAITING'
+      ) SELECT id FROM marked
     `,
     input.solicitudId,
     normalizePlatform(input.plataforma),
@@ -1843,6 +1875,7 @@ export async function markSolicitudDataCreditoRecoverablePending(input: {
     .slice(0, 80);
   const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
     `
+      WITH marked AS (
       UPDATE "CreditoBorrador"
       SET "plataforma" = COALESCE("plataforma", $2),
           "dataCreditoStatus" = 'PENDING',
@@ -1861,7 +1894,12 @@ export async function markSolicitudDataCreditoRecoverablePending(input: {
         AND NULLIF("payload"->>'dataCreditoAssessmentId', '') IS NULL
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
-      RETURNING "id"
+      RETURNING "id", "dataCreditoStatus"
+      ), tracked AS (
+        UPDATE "DataCreditoPercentageDecision" p
+        SET result=marked."dataCreditoStatus", reason=$3::text
+        FROM marked WHERE p."solicitudId"=marked.id AND p.decision='WAITING'
+      ) SELECT id FROM marked
     `,
     input.solicitudId,
     normalizePlatform(input.plataforma),
@@ -2439,6 +2477,7 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
     AND (
       d."dataCreditoAssessmentId" IS NOT NULL
       OR NULLIF(d."dataCreditoStatus", '') IS NOT NULL
+      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA')
     )
     AND (
       d."estado" = 'ABIERTO'
@@ -2604,7 +2643,10 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
       : null;
   const sensitive = canSeeSensitiveSolicitudData(viewer);
   const id = `${row.source === "DRAFT" ? "D" : "C"}-${row.entityId}`;
+  const internallyClosed = row.source === "DRAFT" && row.rawState === "CERRADO" &&
+    row.closedReason === "RECHAZADA" && !row.dataCreditoAssessmentId && !row.dataCreditoStatus;
   const actions = getSolicitudActions({
+    internallyClosed,
     viewer,
     ownership,
     source: row.source,
@@ -2694,7 +2736,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     technicalErrorCode: sensitive ? row.dataCreditoErrorCode : null,
     actions,
     retomarHref:
-      row.source === "DRAFT"
+      row.source === "DRAFT" && !internallyClosed
         ? `/dashboard/creditos?draft=${row.entityId}&mode=create-client`
         : null,
     creditHref:

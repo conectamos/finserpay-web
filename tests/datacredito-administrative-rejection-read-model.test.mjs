@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
+import * as paidScope from "../lib/datacredito/paid-credit-case-scope.ts";
 import { PGlite } from "@electric-sql/pglite";
 
 const assessmentId = "11111111-1111-4111-8111-111111111111";
@@ -36,6 +37,7 @@ function getFixture(options = {}) {
   };
   const user = options.user === undefined ? baseUser : options.user;
   const modules = {
+    "@/lib/datacredito/paid-credit-case-scope": paidScope,
     "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
     "@/lib/auth": { getSessionUser: async () => user },
     "@/lib/roles": { isAdminRole: role => role === "ADMIN" },
@@ -220,6 +222,8 @@ test("el contexto cerrado sólo se lee con opt-in y resolución auditada para la
   const db = new PGlite();
   try {
     await db.exec(`
+      CREATE TABLE "DataCreditoPercentageDecision" ("solicitudId" int, decision text, "allyId" int,
+        "sedeId" int, "userId" int, "sellerId" int);
       CREATE TABLE "Sede" ("id" int, "aliadoId" int);
       CREATE TABLE "CreditoBorrador" ("id" int, "currentStep" int, "usuarioId" int, "vendedorId" int,
         "sedeId" int, "clienteDocumento" text, "imei" text, "plataforma" text, "payload" jsonb,

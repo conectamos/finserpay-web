@@ -7,6 +7,7 @@ import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
 import { buildDataCreditoAdminRiskSummary } from "@/lib/datacredito/admin-report";
 import { serializeDataCreditoDailyQuota } from "@/lib/datacredito/daily-quota";
+import { assignPercentageSlot, linkPercentageAttempt } from "@/lib/datacredito/percentage-control-storage";
 import { syncDataCreditoBranchDailyQuotaUsage } from "@/lib/datacredito/branch-quota";
 import { boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId } from "@/lib/datacredito/draft-approval";
 import {
@@ -168,10 +169,12 @@ type CompleteAssessmentInput = {
 export type DataCreditoAssessmentReservation =
   | {
       kind: "CREATED";
+      tracked: boolean;
       assessment: DataCreditoAssessmentRow;
       dailyQuotaReservation: DataCreditoDailyQuotaReservation;
     }
   | { kind: "IN_PROGRESS" }
+  | { kind: "PERCENTAGE_REJECTED" }
   | { kind: "RATE_LIMITED" }
   | {
       kind: "DAILY_QUOTA_EXHAUSTED";
@@ -1093,6 +1096,15 @@ async function verifyDataCreditoSchema() {
   await verifyDataCreditoPolicyProfileSchema();
   await verifyDataCreditoDailyQuotaSchema();
   await verifyDataCreditoBranchDailyQuotaSchema();
+  const [control] = await prisma.$queryRawUnsafe<Array<{ ready: boolean }>>(`
+    SELECT (to_regclass('"DataCreditoPercentageControl"') IS NOT NULL
+      AND to_regclass('"DataCreditoPercentageDecision"') IS NOT NULL
+      AND to_regclass('"DataCreditoPercentageSequence"') IS NOT NULL
+      AND to_regclass('"DataCreditoPercentageControlAudit"') IS NOT NULL
+      AND to_regclass('"DataCreditoPercentageAttempt_pending_key"') IS NOT NULL
+      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='PercentageAttempt_finish'
+        AND tgrelid=to_regclass('"DataCreditoAssessment"') AND tgenabled IN ('O','A'))) AS ready`);
+  if (!control?.ready) throw schemaNotReady();
   const tableRows = await prisma.$queryRawUnsafe<
     Array<{
       adminAuditHasPrimaryKey: boolean;
@@ -2459,8 +2471,9 @@ type DataCreditoDailyQuotaState =
 async function reserveDataCreditoDailyQuota(
   aliadoId: number | null,
   database: DataCreditoQueryExecutor,
-  branchId: number
-): Promise<DataCreditoDailyQuotaState> {
+  branchId: number,
+  beforeSpend?: () => Promise<boolean>
+): Promise<DataCreditoDailyQuotaState | null> {
   if (!Number.isInteger(aliadoId) || Number(aliadoId) <= 0) {
     throw new DataCreditoStorageConfigurationError(
       "El usuario no tiene un aliado valido para reservar el cupo diario",
@@ -2557,6 +2570,8 @@ async function reserveDataCreditoDailyQuota(
       remaining: 0, resetsAt: quotaClock.resetsAt };
   }
 
+  // Both limits and the decision use the same locked ally. A rejected request spends neither.
+  if (beforeSpend && !(await beforeSpend())) return null;
   // Check both budgets before incrementing either; a denied branch never spends
   // the ally's budget. Both inserts and the pending assessment commit together.
   const rows = await database.$queryRawUnsafe<Array<{ used: number }>>(
@@ -2651,6 +2666,7 @@ async function insertPendingDataCreditoAssessment(
 
 export async function reserveDataCreditoAssessment(
   input: CreatePendingAssessmentInput & {
+    solicitudId: number;
     rateLimitMax?: number;
   }
 ): Promise<DataCreditoAssessmentReservation> {
@@ -2731,11 +2747,20 @@ export async function reserveDataCreditoAssessment(
       // Only new paid inquiries reach this point. Provider-side outcomes remain
       // consumed; an ordinary local pre-dispatch failure can compensate the exact
       // date reservation returned here.
+      const slot: { value: Awaited<ReturnType<typeof assignPercentageSlot>> | null } = { value: null };
       const dailyQuota = await reserveDataCreditoDailyQuota(
         input.aliadoId,
         transaction,
-        input.sedeId
+        input.sedeId,
+        async () => {
+          slot.value = await assignPercentageSlot(transaction, input);
+          return slot.value === "ALLOW" || slot.value === "LEGACY";
+        }
       );
+      if (!dailyQuota) {
+        if (slot.value === "REJECT") return { kind: "PERCENTAGE_REJECTED" };
+        return { kind: "REQUIRES_REVIEW" };
+      }
       if (!dailyQuota.allowed) {
         return {
           kind: "DAILY_QUOTA_EXHAUSTED",
@@ -2754,8 +2779,11 @@ export async function reserveDataCreditoAssessment(
         throw new Error("DATACREDITO_ASSESSMENT_RESERVATION_FAILED");
       }
 
+      const tracked = slot.value === "ALLOW";
+      if (tracked) await linkPercentageAttempt(transaction, input.solicitudId, assessment.id);
       return {
         kind: "CREATED",
+        tracked,
         assessment,
         dailyQuotaReservation: {
           allyId: Number(input.aliadoId),

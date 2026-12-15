@@ -596,6 +596,7 @@ export function resolveSolicitudDeliveryStage(input: {
 }
 
 export function getSolicitudActions(input: {
+  internallyClosed?: boolean;
   viewer: SolicitudViewer;
   ownership: SolicitudOwnership;
   source: "DRAFT" | "CREDIT";
@@ -606,6 +607,7 @@ export function getSolicitudActions(input: {
   if (!canViewSolicitud(input.viewer, input.ownership)) return [];
 
   const actions: SolicitudAction[] = ["VER_DETALLE"];
+  if (input.internallyClosed) return actions;
   if (input.viewer.kind === "APPROVAL_ANALYST") {
     actions.push("ABRIR_SOLICITUD");
     if (input.source === "DRAFT" && input.state !== "CANCELADA") {

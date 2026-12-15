@@ -69,6 +69,10 @@ before(async () => {
   `);
   const noSchemaChange = async () => {};
   storage = loadReissueModule("lib/solicitudes-storage.ts", {
+    "@/lib/second-credit-authorization": {},
+    "@/lib/datacredito/percentage-control-storage": {},
+    "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
+    "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
     "@/lib/prisma": { default: db },
     "@/lib/document-blacklist": {},
     "@/lib/solicitud-blacklist-locks": {},
@@ -141,6 +145,18 @@ test("lista y detalle mantienen restricciones de aliado, sede y asesor al usar f
     assert.equal((await list("2026-10-17", viewer, { sedeId: "20" })).total, 0);
     assert.equal(await storage.getSolicitudDetail({ viewer, filters: filters({ id: "C-107" }), readOnly: true }), null);
   }
+});
+
+test("rechazo sin consulta permanece visible sin atribuirlo al proveedor en el muro ni crear evaluación", async () => {
+  await pg.exec(`INSERT INTO "CreditoBorrador"(id,"sedeId","vendedorId","createdAt",estado,"closedReason","currentStep","clienteDocumento")
+    VALUES(204,10,100,'2026-10-24 15:00:00+00','CERRADO','RECHAZADA',1,'20004')`);
+  const request = (await list("2026-10-24", seller)).items.find(r => r.id === "D-204");
+  assert.equal(request.estado, "RECHAZADA");
+  assert.ok(!request.timeline.some(entry => entry.key === "DATACREDITO"));
+  assert.deepEqual(Array.from(request.actions), ["VER_DETALLE"]);
+  assert.equal(request.retomarHref, null);
+  const exportedRequest = (await exported("2026-10-24")).find(r => r.entityId === 204);
+  assert.equal(exportedRequest.estado, "Rechazada");
 });
 
 test("exportación y conteo usan el mismo día Bogotá de la lista y conservan createdAt original", async () => {

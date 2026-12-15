@@ -709,6 +709,7 @@ export default function DatacreditoPrequalificationGate({
   const [consumedCreditId, setConsumedCreditId] = useState<number | null>(null);
   const [dailyQueryLimitReached, setDailyQueryLimitReached] =
     useState<DailyQueryLimitReached | null>(null);
+  const [internalRejection, setInternalRejection] = useState(false);
   const [dailyQuotaModalOpen, setDailyQuotaModalOpen] = useState(false);
   const [checkingDailyQuota, setCheckingDailyQuota] = useState(false);
   const [dailyQuotaCheckError, setDailyQuotaCheckError] = useState<string | null>(null);
@@ -1326,6 +1327,7 @@ export default function DatacreditoPrequalificationGate({
       const decision = normalizeDecision(payload);
 
       if (decision === "RECHAZADO") {
+        setInternalRejection(payload.source === "FINSER");
         setView("rejected");
         return;
       }
@@ -1696,14 +1698,14 @@ export default function DatacreditoPrequalificationGate({
         </div>
 
         <div className="px-5 pb-6 pt-2 text-center sm:px-10 sm:pb-10">
-          <StatusPill tone="danger">Resultado de la evaluación</StatusPill>
+          <StatusPill tone="danger">{internalRejection ? "Decisión de FINSER PAY" : "Resultado de la evaluación"}</StatusPill>
           <h2
             id="datacredito-rejected-title"
             ref={rejectedHeadingRef}
             tabIndex={-1}
             className="mt-4 text-3xl font-black tracking-tight text-[var(--fp-danger)] outline-none sm:text-4xl"
           >
-            Solicitud no aprobada
+            {internalRejection ? "RECHAZADO" : "Solicitud no aprobada"}
           </h2>
           <p
             id="datacredito-rejected-description"

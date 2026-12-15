@@ -287,7 +287,7 @@ function evaluationFixture(options = {}) {
     reuseDataCreditoAssessment: async input => { record("reuse", input); return state.cached; },
     reserveDataCreditoAssessment: async input => {
       record("reserve", input);
-      return options.reservation || { kind: "CREATED", assessment: pending,
+      return options.reservation || { kind: "CREATED", assessment: pending, tracked: true,
         dailyQuotaReservation: { allyId: 7, branchId: 9, businessDate: "2026-10-09" } };
     },
     serializeDataCreditoAssessment: assessment => ({ assessment: { ...assessment } }),
@@ -329,7 +329,7 @@ function evaluationFixture(options = {}) {
       queryDataCreditoNaturalPerson: async input => {
         record("provider", input);
         if (options.client) return options.client.queryDataCreditoNaturalPerson(input);
-        input.onProviderDispatch?.();record("provider-dispatch");
+        await input.onProviderDispatch?.();record("provider-dispatch");
         if (options.provider) return options.provider(input, DataCreditoError);
         return { outcome: "SCORE", score: 700, providerPayload: {}, durationMs: 5, transactionCode: "00" };
       },
@@ -365,7 +365,8 @@ function evaluationFixture(options = {}) {
         record("lock");
         if (state.locked) return null;
         state.locked = true;
-        return { release: async () => { state.locked = false; record("release"); } };
+        return { recordInquiryDispatch: async id => { record("dispatch-audit", id); },
+          release: async () => { state.locked = false; record("release"); } };
       },
     },
     "@/lib/firmaseguro-status": { isFirmaSeguroFailedStatus: () => false },
@@ -438,6 +439,31 @@ test("el endpoint exige autorización expresa e identidad válida antes de reser
   });
 });
 
+test("el rechazo porcentual y su reintento no generan evaluación, llamadas externas ni exposición de datos internos", async () => {
+  for (const [options, body] of [
+    [{ reservation: { kind: "PERCENTAGE_REJECTED" } }, { enabled: false, queryPercentage: 100, aliadoId: 45 }],
+    [{ owner: { percentageRejected: true } }, { solicitudId: 21 }],
+  ]) {
+    const api = evaluationFixture(options);
+    const response = await api.request(body);
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.status, "RECHAZADO");
+    assert.equal(payload.source, "FINSER");
+    assert.deepEqual(Object.keys(payload).sort(), ["correlationId","ok","source","status"]);
+    assert.equal(api.state.locked, false);
+    for (const name of ["provider","provider-dispatch","dispatch-audit","attach","secure","complete","technical","fail"]) {
+      assert.equal(api.calls.filter(call => call.name === name).length, 0, name);
+    }
+    if (options.reservation) {
+      const reservation = api.calls.find(call => call.name === "reserve").input;
+      assert.equal(reservation.aliadoId, 7);
+      assert.equal(reservation.solicitudId, 21);
+      assert.equal("queryPercentage" in reservation, false);
+    }
+  }
+});
+
 test("el endpoint conserva ceros iniciales, tildes, ñ y apellidos compuestos al consultar", async () => {
   const api = evaluationFixture();
   const response = await api.request({ firstSurname: "  de   la   Pen\u0303a  " });
@@ -446,6 +472,8 @@ test("el endpoint conserva ceros iniciales, tildes, ñ y apellidos compuestos al
   assert.equal(payload.assessment.status, "APROBADO");
   assert.deepEqual(payload.identity, api.identity, "Keep the identity returned by the existing display reader.");
   const provider = api.calls.find(call => call.name === "provider").input;
+  assert.ok(api.calls.findIndex(call => call.name === "dispatch-audit") >= 0);
+  assert.ok(api.calls.findIndex(call => call.name === "dispatch-audit") < api.calls.findIndex(call => call.name === "provider-dispatch"));
   assert.equal(provider.documentNumber, "0001234567890");
   assert.equal(provider.firstSurname, "DE LA PEÑA");
   assert.ok(api.calls.find(call => call.name === "reserve").input.consentAt instanceof Date);

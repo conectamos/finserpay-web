@@ -169,7 +169,8 @@ const EXPORT_CTE = `WITH requests AS (
     ORDER BY process."updatedAt" DESC, process."id" DESC LIMIT 1
   ) firma ON TRUE
   WHERE d."creditoId" IS NULL
-    AND COALESCE(d."dataCreditoAssessmentId"::text, NULLIF(d."payload"->>'dataCreditoAssessmentId', ''), NULLIF(to_jsonb(d)->>'dataCreditoStatus', '')) IS NOT NULL
+    AND (COALESCE(d."dataCreditoAssessmentId"::text, NULLIF(d."payload"->>'dataCreditoAssessmentId', ''), NULLIF(to_jsonb(d)->>'dataCreditoStatus', '')) IS NOT NULL
+      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA'))
 )`;
 
 /** Shared predicate for preview count and every generated row; all values are bound. */

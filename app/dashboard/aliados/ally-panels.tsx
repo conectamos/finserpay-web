@@ -1,6 +1,7 @@
 "use client";
 
 import { LockKeyhole, LockKeyholeOpen, MapPin, Plus, Save } from "lucide-react";
+import QueryControl from "./datacredito-query-control";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import type { FormEvent } from "react";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
@@ -253,6 +254,7 @@ export function AllyDetailPanel({
           </fieldset>
         </form>
       </section>
+      {onRequestAccessChange && <QueryControl key={ally.id} allyId={ally.id} name={ally.nombre} busy={busy} />}
       <section className={styles.section}>
         <h3>Sedes actuales</h3>
         {ally.sedes.length ? (

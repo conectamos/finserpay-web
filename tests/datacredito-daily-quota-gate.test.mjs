@@ -215,7 +215,7 @@ function createGateHarness({ responses = [], overrides = {}, callbacks = ["check
     ...overrides,
   };
   for (const key of [
-    "view", "dailyQueryLimitReached", "dailyQuotaModalOpen", "correlationId",
+    "view", "internalRejection", "dailyQueryLimitReached", "dailyQuotaModalOpen", "correlationId",
     "conflictMessage", "conflictCode", "conflictSolicitudId", "retryMode", "formErrors", "consentAccepted", "consentText",
     "consumedCreditId", "approvedResult", "documentNumber", "firstSurname",
     "checkingDailyQuota", "dailyQuotaCheckError", "financialReuseUnavailable",
@@ -553,10 +553,12 @@ test("an ordinary approved or rejected response retains its credit decision flow
   for (const [body, expectedView, approvalCount] of [
     [approved, "approved", 1],
     [{ ok: true, status: "RECHAZADO" }, "rejected", 0],
+    [{ ok: true, status: "RECHAZADO", source: "FINSER" }, "rejected", 0],
   ]) {
     const harness = createGateHarness({ responses: [{ body }] });
     await harness.functions.submitAssessment({ preventDefault() {} });
     assert.equal(harness.state.view, expectedView);
+    if (expectedView === "rejected") assert.equal(harness.state.internalRejection, body.source === "FINSER");
     assert.equal(harness.approvals.length, approvalCount);
     assert.equal(harness.state.dailyQuotaModalOpen, false);
   }

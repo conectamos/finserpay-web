@@ -532,6 +532,19 @@ async function tryAcquireSolicitudSessionLock(
 
   let released = false;
   return {
+    // This session owns the draft lock. Its independent commit survives a failed
+    // provider transaction without borrowing a second connection from Prisma.
+    recordInquiryDispatch: async (assessmentId: string) => {
+      if (released || namespace !== SOLICITUD_OPERATION_LOCK_NAMESPACE) throw new Error("INVALID_OPERATION_LOCK");
+      const result = await client.query(`
+        UPDATE "DataCreditoPercentageAttempt" t SET "dispatchAt"=clock_timestamp()
+        FROM "DataCreditoPercentageDecision" p
+        WHERE t."assessmentId"=$1::uuid AND t."solicitudId"=$2 AND t."dispatchAt" IS NULL
+          AND t.result='PENDING' AND p."solicitudId"=t."solicitudId"
+          AND p."assessmentId"=t."assessmentId" AND p.decision IN ('BYPASS','QUERY')
+      `, [assessmentId, draftId]);
+      if (result.rowCount !== 1) throw new Error("INVALID_INQUIRY_DISPATCH");
+    },
     release: async () => {
       if (released) return;
       released = true;
