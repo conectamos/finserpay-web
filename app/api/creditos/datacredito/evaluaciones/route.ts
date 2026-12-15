@@ -738,7 +738,6 @@ export async function POST(request: Request) {
           error: "La oferta reutilizada aún conserva condiciones anteriores. No se modificó la solicitud ni se hizo una consulta nueva." });
       }
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: cached.assessment.id,
@@ -859,7 +858,6 @@ export async function POST(request: Request) {
       if (isDataCreditoUniqueViolation(error)) {
         return solicitudRecoverableResponse({
           percentageControlled,
-        percentageControlled,
           correlationId,
           solicitudId,
           plataforma: platform,
@@ -874,7 +872,6 @@ export async function POST(request: Request) {
     if (reservation.kind === "PERCENTAGE_REJECTED") return internalRejectionResponse(correlationId);
     if (reservation.kind === "REUSED") {
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: reservation.assessment.id,
@@ -1062,7 +1059,6 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: pending.id,
@@ -1105,7 +1101,6 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: pending.id,
@@ -1165,7 +1160,6 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: pending.id,
@@ -1202,7 +1196,6 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
-      percentageControlled,
         percentageControlled,
         solicitudId,
         assessmentId: pending.id,
@@ -1305,8 +1298,6 @@ export async function POST(request: Request) {
         const trackedSolicitudId = solicitudId;
         await attachDataCreditoToSolicitud({
           percentageControlled,
-      percentageControlled,
-        percentageControlled,
           solicitudId: trackedSolicitudId,
           assessmentId: failedAssessmentId,
           status: "NO_EVALUADO",
@@ -1322,7 +1313,6 @@ export async function POST(request: Request) {
     } else if (solicitudId && !financialTermsRefreshRequested) {
       await markSolicitudDataCreditoTechnicalError({
         percentageControlled,
-      percentageControlled,
         solicitudId,
         errorCode: code,
       }).catch(() => undefined);
