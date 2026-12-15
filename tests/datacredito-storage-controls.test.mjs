@@ -87,7 +87,12 @@ test("reserva reutilizacion, rate limit e insercion bajo locks de base de datos"
   assert.match(storage, /datacredito-rate/);
   assert.match(storage, /datacredito-document/);
   assert.match(storage, /return \{ kind: "RATE_LIMITED" \}/);
-  assert.match(storage, /insertPendingDataCreditoAssessment\(\s*\{ \.\.\.input, dailyQuotaBusinessDate: dailyQuota\.businessDate \}, transaction/);
+  assert.match(storage, /const tracked = slot\.value === "ALLOW";/);
+  assert.match(
+    storage,
+    /insertPendingDataCreditoAssessment\(\s*\{\s*\.\.\.input,\s*percentageTracked: tracked,\s*dailyQuotaBusinessDate: dailyQuota\.businessDate\s*\},\s*transaction/
+  );
+  assert.match(storage, /if \(tracked\) await linkPercentageAttempt\(transaction, input\.solicitudId, assessment\.id\)/);
   assert.match(evaluationRoute, /reserveDataCreditoAssessment/);
   assert.doesNotMatch(evaluationRoute, /countRecentDataCreditoAssessments/);
 });
