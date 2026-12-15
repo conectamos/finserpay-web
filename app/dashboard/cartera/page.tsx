@@ -34,6 +34,9 @@ import { splitOutstandingBalance } from "@/lib/credit-outstanding-balance";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { CREDIT_WARRANTY_ALERT_DAYS, getOpenCreditWarranties, type OpenCreditWarranty } from "@/lib/credit-warranty-storage";
 import { calculatePortfolioProfit, resolvePortfolioInvestment } from "@/lib/portfolio-profit";
+import { getPortfolioCollectionEvidence } from "@/lib/portfolio-collection-evidence";
+import { calculatePortfolioCollections, type PortfolioCollectionCredit } from "@/lib/portfolio-collections";
+import PortfolioCollectionBreakdown from "./portfolio-collection-breakdown";
 import PortfolioProfitBreakdown from "./portfolio-profit-breakdown";
 import { Badge, Button, Card, EmptyState, PageHeader, Select, StatusPill } from "@/app/_components/finser-ui";
 import FinserNavigation from "../_components/finser-navigation";
@@ -315,6 +318,8 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           select: {
             valor: true,
             fechaAbono: true,
+            id: adminCentral,
+            observacion: adminCentral,
           },
           orderBy: {
             fechaAbono: "asc",
@@ -354,8 +359,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
     getOpenCreditWarranties(filteredCreditWhere, today),
   ]);
 
-  const displayNumbers = await getCreditDisplayNumbers(creditos.map(credito => credito.id));
-  const cartera = creditos
+  const scopedCredits = creditos
     .filter((credito) => !isExcludedCarteraCreditState(credito.estado))
     .filter(
       (credito) =>
@@ -364,8 +368,18 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           credito.contratoSnapshot,
           credito.equipoMarca
         ) === selectedPlatform
-    )
-    .map((credito) => {
+    );
+  const [displayNumbers, collectionEvidence] = await Promise.all([
+    getCreditDisplayNumbers(creditos.map(credito => credito.id)),
+    adminCentral ? getPortfolioCollectionEvidence(scopedCredits.map(credit => ({
+      id: credit.id,
+      hasPayments: credit.abonos.some(payment => payment.valor > 0),
+      hasAmortization: credit.amortizacion != null,
+      revised: credit.planCapitalVigente != null,
+    }))) : new Map(),
+  ]);
+  const collectionCredits: PortfolioCollectionCredit[] = [];
+  const cartera = scopedCredits.map((credito) => {
       const plan = buildCreditPaymentPlan({
         planCapitalVigente: credito.planCapitalVigente,
         montoCredito: credito.montoCredito,
@@ -406,14 +420,19 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         valorCuota: Number(credito.valorCuota || 0),
         plazoMeses: credito.plazoMeses,
       };
+      const informativeTerms = {
+        ...balanceInput,
+        frecuenciaPago: credito.frecuenciaPago,
+        tasaInteresEa: Number(credito.tasaInteresEa || 0),
+        fianzaPorcentaje: Number(credito.fianzaPorcentaje || 0),
+        amortizacion: credito.amortizacion,
+      };
+      if (adminCentral && plan.totalPaid > 0) {
+        collectionCredits.push({ id: credito.id, totalPaid: plan.totalPaid, credit: informativeTerms,
+          plannedInstallments: plan.installments, payments: credito.abonos, settled: Boolean(credito.pazYSalvoEmitidoAt) });
+      }
       const committedBalance = adminCentral && diasMora > 0 && plan.saldoPendiente > 0
-        ? resolveCreditInformativeBalance({
-            ...balanceInput,
-            frecuenciaPago: credito.frecuenciaPago,
-            tasaInteresEa: Number(credito.tasaInteresEa || 0),
-            fianzaPorcentaje: Number(credito.fianzaPorcentaje || 0),
-            amortizacion: credito.amortizacion,
-          })
+        ? resolveCreditInformativeBalance(informativeTerms)
         : null;
       const plataforma = resolveAllyPaymentPlatform(
         credito.contratoSnapshot,
@@ -488,6 +507,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
   const totalPendiente = activeCredits.reduce((sum, item) => sum + item.saldoPendiente, 0);
   const totalMora = activeCredits.reduce((sum, item) => sum + item.saldoMora, 0);
   const totalPagado = cartera.reduce((sum, item) => sum + item.totalPaid, 0);
+  const collectionBreakdown = adminCentral ? calculatePortfolioCollections(collectionCredits, collectionEvidence) : null;
   const totalCredito = cartera.reduce((sum, item) => sum + item.montoCredito, 0);
   const totalInvertido = cartera.reduce((sum, item) => sum + item.inversionNeta, 0);
   const estimatedInvestments = cartera.filter((item) => item.inversionEstimada);
@@ -857,6 +877,8 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                 <Metric label="Créditos pagados" value={percent(pctPagados)} detail={percentFormatter.format(paidCredits.length) + (paidCredits.length === 1 ? " cerrado" : " cerrados")} />
                 <Metric label="Clientes en mora" value={percentFormatter.format(clientsMora)} detail={health.label} />
               </dl>
+
+              {collectionBreakdown && <PortfolioCollectionBreakdown breakdown={collectionBreakdown} />}
 
               <div className={styles.financialGrid}>
                 <CommittedBalanceBreakdown

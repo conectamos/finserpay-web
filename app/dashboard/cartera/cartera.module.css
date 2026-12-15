@@ -159,6 +159,33 @@
   text-align: end;
   white-space: nowrap;
 }
+.estimatedCollection {
+  display: block;
+  margin-top: 2px;
+  color: var(--fp-muted);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: normal;
+}
+.collectionPending {
+  padding: 8px 12px;
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-bg);
+  font-size: 14px;
+}
+.collectionPendingAlert { background: var(--fp-amber-soft); }
+.collectionPending > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: 8px 12px;
+}
+.collectionPending dd {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
 .committedSourceNote {
   display: flex;
   align-items: flex-start;
