@@ -22,6 +22,8 @@ export async function getPortfolioCollectionEvidence(credits: ScopedCredit[]) {
   const paidIds = paid.map(credit => credit.id);
   const evidence = new Map<number, PortfolioCollectionEvidence>();
   if (!paidIds.length) return evidence;
+  // Bind the scoped IDs as one PostgreSQL array literal so the adapter receives a scalar.
+  const paidIdArray = `{${paidIds.join(",")}}`;
 
   for (const id of originalIds) evidence.set(id, { schedule: [] });
   const [schedule, revisions, audits] = await Promise.all([
@@ -36,7 +38,7 @@ export async function getPortfolioCollectionEvidence(credits: ScopedCredit[]) {
         CASE WHEN "idempotencyKey" LIKE 'HISTORICAL:%' THEN conciliacion END AS source,
         CASE WHEN "idempotencyKey" LIKE 'HISTORICAL:%' THEN resultado->'abonoIds' END AS "paymentIds",
         CASE WHEN "idempotencyKey" LIKE 'HISTORICAL:%' THEN "snapshotAfter" END AS "snapshotAfter"
-      FROM "CreditPrincipalPaymentRevision" WHERE "creditoId" = ANY(${paidIds}::int[])
+      FROM "CreditPrincipalPaymentRevision" WHERE "creditoId" = ANY(${paidIdArray}::int[])
       ORDER BY "creditoId", revision
     `,
     revisedIds.length ? readPortfolioCollectionAudits(revisedIds) : [],
@@ -61,8 +63,9 @@ export async function getPortfolioCollectionEvidence(credits: ScopedCredit[]) {
 async function readPortfolioCollectionAudits(creditIds: number[]) {
   const registry = await prisma.$queryRaw<Array<{ present: boolean }>>`SELECT to_regclass('public."CreditAresReconciliation"') IS NOT NULL AS present`;
   if (!registry[0]?.present) return [];
+  const creditIdArray = `{${creditIds.join(",")}}`;
   return prisma.$queryRaw<Array<PortfolioCollectionAudit & { creditoId: number }>>`
     SELECT "creditoId", "abonoId", "sourceReceipt", allocations, "snapshotAfter"
-    FROM "CreditAresReconciliation" WHERE "creditoId" = ANY(${creditIds}::int[])
+    FROM "CreditAresReconciliation" WHERE "creditoId" = ANY(${creditIdArray}::int[])
   `;
 }
