@@ -228,7 +228,7 @@ test("el contexto cerrado sólo se lee con opt-in y resolución auditada para la
       CREATE TABLE "CreditoBorrador" ("id" int, "currentStep" int, "usuarioId" int, "vendedorId" int,
         "sedeId" int, "clienteDocumento" text, "imei" text, "plataforma" text, "payload" jsonb,
         "dataCreditoAssessmentId" uuid, "creditRiskExceptionId" uuid, "estado" text, "closedReason" text,
-        "expiresAt" timestamptz, "createdAt" timestamptz);
+        "expiresAt" timestamptz, "createdAt" timestamptz, "percentageContext" jsonb);
       CREATE TABLE "DataCreditoAdminAccessAudit" ("assessmentId" uuid, "action" text, "outcome" text, "metadata" jsonb);
       INSERT INTO "Sede" VALUES (65,88);
       INSERT INTO "CreditoBorrador" VALUES (71,1,20,46,65,'0001234567',NULL,'IPHONE',

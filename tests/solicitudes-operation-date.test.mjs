@@ -150,6 +150,20 @@ test("lista y detalle mantienen restricciones de aliado, sede y asesor al usar f
 test("rechazo sin consulta permanece visible sin atribuirlo al proveedor en el muro ni crear evaluación", async () => {
   await pg.exec(`INSERT INTO "CreditoBorrador"(id,"sedeId","vendedorId","createdAt",estado,"closedReason","currentStep","clienteDocumento")
     VALUES(204,10,100,'2026-10-24 15:00:00+00','CERRADO','RECHAZADA',1,'20004')`);
+  // A historical closure alone or a different scope must not add a row.
+  const visible = async () => [
+    (await list("2026-10-24", seller)).items.some(r => r.id === "D-204"),
+    (await exported("2026-10-24")).some(r => r.entityId === 204),
+  ];
+  assert.deepEqual(await visible(),[false,false]);
+  await pg.exec(`INSERT INTO "DataCreditoPercentageDecision" VALUES (204,'REJECT',2,10,1,100)`);
+  assert.deepEqual(await visible(),[false,false]);
+  await pg.exec(`UPDATE "DataCreditoPercentageDecision" SET "allyId"=1,"sellerId"=101`);
+  assert.deepEqual(await visible(),[false,false]);
+  await pg.exec(`UPDATE "DataCreditoPercentageDecision" SET "sellerId"=100,decision='QUERY'`);
+  assert.deepEqual(await visible(),[false,false]);
+  await pg.exec(`UPDATE "DataCreditoPercentageDecision" SET decision='REJECT'`);
+  assert.deepEqual(await visible(),[true,true]);
   const request = (await list("2026-10-24", seller)).items.find(r => r.id === "D-204");
   assert.equal(request.estado, "RECHAZADA");
   assert.ok(!request.timeline.some(entry => entry.key === "DATACREDITO"));

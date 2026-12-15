@@ -167,6 +167,7 @@ model DataCreditoPercentageDecision {
   result          String?
   assessmentId    String?   @db.Uuid
   unitPriceCop    Decimal?  @db.Decimal(14, 2)
+  retentionDays   Int       @default(90)
   receivedAt      DateTime  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
   decidedAt       DateTime? @db.Timestamptz(6)
   ally            Aliado    @relation(fields: [allyId], references: [id], onDelete: Restrict, onUpdate: NoAction)

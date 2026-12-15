@@ -72,7 +72,7 @@ export async function percentageReport(db: Database, allyId: number, environment
   // One row per draft. Physical attempts affect costs but never inflate decision rates.
   const [totals] = await db.$queryRawUnsafe<Totals[]>(`
     WITH cohort AS (
-      SELECT p.*, t.sent, t.confirmed, t.cost, t.missing, t.uncertain
+      SELECT p.decision, p.result, p."unitPriceCop", t.sent, t.confirmed, t.cost, t.missing, t.uncertain
       FROM "DataCreditoPercentageDecision" p
       CROSS JOIN LATERAL (
         SELECT bool_or(a."dispatchAt" IS NOT NULL) AS sent,
@@ -85,6 +85,30 @@ export async function percentageReport(db: Database, allyId: number, environment
       WHERE p."allyId"=$1 AND p.environment=$2
         AND p."receivedAt">=($3::date::timestamp AT TIME ZONE 'America/Bogota')
         AND p."receivedAt"<(($4::date + 1)::timestamp AT TIME ZONE 'America/Bogota')
+      UNION ALL
+      -- A disabled/paused intake never needs to write to the percentage ledger.
+      -- Derive the same cohort from the authoritative draft and original paid attempts.
+      SELECT CASE WHEN t.attempts>0 THEN 'BYPASS'
+               WHEN d."dataCreditoAssessmentId" IS NOT NULL AND d."dataCreditoStatus" IN ('APROBADO','RECHAZADO')
+                 THEN 'REUSED' ELSE 'WAITING' END,
+        d."dataCreditoStatus", NULL::numeric, t.sent, t.confirmed, t.cost, t.missing, t.uncertain
+      FROM "CreditoBorrador" d
+      CROSS JOIN LATERAL (
+        SELECT count(*) AS attempts,
+          bool_or(a."durationMs" IS NOT NULL OR a."providerStatus" IS NOT NULL
+            OR a."transactionCode" IS NOT NULL OR a.status IN ('APROBADO','RECHAZADO')) AS sent,
+          count(*) FILTER (WHERE a."providerStatus"='ACCEPTED' AND a."transactionCode" IS NOT NULL) AS confirmed,
+          sum(a."percentageUnitPriceCop") FILTER (WHERE a."providerStatus"='ACCEPTED' AND a."transactionCode" IS NOT NULL) AS cost,
+          bool_or(a."providerStatus"='ACCEPTED' AND a."transactionCode" IS NOT NULL AND a."percentageUnitPriceCop" IS NULL) AS missing,
+          bool_or(a."errorCode"='PROVIDER_OUTCOME_AMBIGUOUS') AS uncertain
+        FROM "DataCreditoAssessment" a
+        WHERE a."percentageSolicitudId"=d.id AND a."aliadoId"=$1 AND a."providerEnvironment"=$2
+          AND a."reusedFromAssessmentId" IS NULL AND a."percentageTracked" IS FALSE
+      ) t
+      WHERE d."percentageContext"->>'active'='false'
+        AND (d."percentageContext"->>'allyId')::integer=$1 AND d."percentageContext"->>'environment'=$2
+        AND d."createdAt">=($3::date::timestamp AT TIME ZONE 'America/Bogota')
+        AND d."createdAt"<(($4::date + 1)::timestamp AT TIME ZONE 'America/Bogota')
     )
     SELECT count(*)::int AS received,
       count(*) FILTER (WHERE decision IN ('REJECT','BYPASS','QUERY'))::int AS eligible,

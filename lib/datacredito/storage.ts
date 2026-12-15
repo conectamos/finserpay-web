@@ -1096,15 +1096,8 @@ async function verifyDataCreditoSchema() {
   await verifyDataCreditoPolicyProfileSchema();
   await verifyDataCreditoDailyQuotaSchema();
   await verifyDataCreditoBranchDailyQuotaSchema();
-  const [control] = await prisma.$queryRawUnsafe<Array<{ ready: boolean }>>(`
-    SELECT (to_regclass('"DataCreditoPercentageControl"') IS NOT NULL
-      AND to_regclass('"DataCreditoPercentageDecision"') IS NOT NULL
-      AND to_regclass('"DataCreditoPercentageSequence"') IS NOT NULL
-      AND to_regclass('"DataCreditoPercentageControlAudit"') IS NOT NULL
-      AND to_regclass('"DataCreditoPercentageAttempt_pending_key"') IS NOT NULL
-      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='PercentageAttempt_finish'
-        AND tgrelid=to_regclass('"DataCreditoAssessment"') AND tgenabled IN ('O','A'))) AS ready`);
-  if (!control?.ready) throw schemaNotReady();
+  // The percentage trigger is verified only for drafts with an active policy.
+  // Its absence must not disable ordinary inquiries, the wall or retention.
   const tableRows = await prisma.$queryRawUnsafe<
     Array<{
       adminAuditHasPrimaryKey: boolean;
@@ -1726,6 +1719,31 @@ export async function purgeExpiredDataCreditoAssessments() {
   await ensureDataCreditoSchema();
   const now = new Date();
   return prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe(
+      `DELETE FROM "DataCreditoPercentageAttempt" t
+       USING "DataCreditoAssessment" a
+       WHERE t."assessmentId"=a.id AND a."retainedUntil"<$1`, now
+    );
+    // Remove evidence linked to the expiring record in the same transaction.
+    // Orphaned attempts (e.g. after rollback to an older cron) use their own age.
+    await transaction.$executeRawUnsafe(`
+      DELETE FROM "DataCreditoPercentageAttempt" t USING "DataCreditoPercentageDecision" p
+      WHERE p."solicitudId"=t."solicitudId"
+        AND t."reservedAt"+make_interval(days=>p."retentionDays") <= CURRENT_TIMESTAMP
+        AND NOT EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=t."assessmentId")`);
+    await transaction.$executeRawUnsafe(`
+      DELETE FROM "DataCreditoPercentageDecision" p
+      WHERE NOT EXISTS (SELECT 1 FROM "DataCreditoPercentageAttempt" t WHERE t."solicitudId"=p."solicitudId")
+        AND (EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=p."assessmentId" AND a."retainedUntil"<$1)
+          OR (COALESCE(p."decidedAt",p."receivedAt")+make_interval(days=>p."retentionDays") <= CURRENT_TIMESTAMP
+            AND NOT EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=p."assessmentId")))`, now);
+    await transaction.$executeRawUnsafe(`
+      UPDATE "CreditoBorrador" d SET "percentageContext"=NULL
+      WHERE d."percentageContext" IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM "DataCreditoPercentageDecision" p WHERE p."solicitudId"=d.id)
+        AND (EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=d."dataCreditoAssessmentId" AND a."retainedUntil"<$1)
+          OR (d."createdAt"+make_interval(days=>(d."percentageContext"->>'retentionDays')::integer) <= CURRENT_TIMESTAMP
+            AND NOT EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=d."dataCreditoAssessmentId")))`, now);
     await transaction.$executeRawUnsafe(
       `DELETE FROM "DataCreditoAdminAccessAudit" WHERE "retainedUntil" < $1`,
       now
@@ -2616,7 +2634,7 @@ async function reserveDataCreditoDailyQuota(
 }
 
 async function insertPendingDataCreditoAssessment(
-  input: CreatePendingAssessmentInput & { dailyQuotaBusinessDate: string },
+  input: CreatePendingAssessmentInput & { dailyQuotaBusinessDate: string; solicitudId: number; percentageTracked: boolean },
   database: DataCreditoQueryExecutor
 ) {
   const ttlMinutes = getDataCreditoAssessmentTtlMinutes();
@@ -2629,13 +2647,15 @@ async function insertPendingDataCreditoAssessment(
         "providerEnvironment", "status", "policyVersion", "policyRevisionId",
         "consentVersion", "consentHash", "consentAt",
         "userId", "sellerId", "sedeId", "aliadoId", "ipHash", "userAgentHash",
-        "correlationId", "expiresAt", "retainedUntil", "dailyQuotaBusinessDate"
+        "correlationId", "expiresAt", "retainedUntil", "dailyQuotaBusinessDate",
+        "percentageSolicitudId", "percentageTracked", "percentageUnitPriceCop"
       )
       VALUES (
         $1, $2, $3, $4, $5, $6, 'PENDING', $7, $8, $9, $10, $11,
         $12, $13, $14, $15, $16, $17, $18,
         CURRENT_TIMESTAMP + ($19::integer * INTERVAL '1 minute'),
-        CURRENT_TIMESTAMP + ($20::integer * INTERVAL '1 day'), $21::date
+        CURRENT_TIMESTAMP + ($20::integer * INTERVAL '1 day'), $21::date, $22, $23,
+        (SELECT "unitPriceCop" FROM "DataCreditoPercentageControl" WHERE "allyId"=$15)
       )
       RETURNING *
     `,
@@ -2659,7 +2679,9 @@ async function insertPendingDataCreditoAssessment(
     input.correlationId,
     ttlMinutes,
     retentionDays,
-    input.dailyQuotaBusinessDate
+    input.dailyQuotaBusinessDate,
+    input.solicitudId,
+    input.percentageTracked
   );
   return rows[0] || null;
 }
@@ -2667,6 +2689,7 @@ async function insertPendingDataCreditoAssessment(
 export async function reserveDataCreditoAssessment(
   input: CreatePendingAssessmentInput & {
     solicitudId: number;
+    percentageControlled: boolean;
     rateLimitMax?: number;
   }
 ): Promise<DataCreditoAssessmentReservation> {
@@ -2752,10 +2775,10 @@ export async function reserveDataCreditoAssessment(
         input.aliadoId,
         transaction,
         input.sedeId,
-        async () => {
+        input.percentageControlled ? async () => {
           slot.value = await assignPercentageSlot(transaction, input);
-          return slot.value === "ALLOW" || slot.value === "LEGACY";
-        }
+          return slot.value === "ALLOW";
+        } : undefined
       );
       if (!dailyQuota) {
         if (slot.value === "REJECT") return { kind: "PERCENTAGE_REJECTED" };
@@ -2772,14 +2795,14 @@ export async function reserveDataCreditoAssessment(
         };
       }
 
+      const tracked = slot.value === "ALLOW";
       const assessment = await insertPendingDataCreditoAssessment(
-        { ...input, dailyQuotaBusinessDate: dailyQuota.businessDate }, transaction
+        { ...input, percentageTracked: tracked, dailyQuotaBusinessDate: dailyQuota.businessDate }, transaction
       );
       if (!assessment) {
         throw new Error("DATACREDITO_ASSESSMENT_RESERVATION_FAILED");
       }
 
-      const tracked = slot.value === "ALLOW";
       if (tracked) await linkPercentageAttempt(transaction, input.solicitudId, assessment.id);
       return {
         kind: "CREATED",

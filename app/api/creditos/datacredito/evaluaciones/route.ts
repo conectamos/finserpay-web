@@ -164,6 +164,7 @@ function technicalResponse(input: {
 }
 
 async function solicitudTechnicalResponse(input: {
+  percentageControlled: boolean;
   correlationId: string;
   code: string;
   error: string;
@@ -171,9 +172,10 @@ async function solicitudTechnicalResponse(input: {
   solicitudId: number;
   plataforma?: string | null;
 }) {
-  const { solicitudId, plataforma, ...response } = input;
+  const { solicitudId, plataforma, percentageControlled, ...response } = input;
   try {
     await markSolicitudDataCreditoTechnicalError({
+      percentageControlled,
       solicitudId,
       errorCode: response.code,
       plataforma,
@@ -194,6 +196,7 @@ async function solicitudTechnicalResponse(input: {
 }
 
 async function solicitudRecoverableResponse(input: {
+  percentageControlled: boolean;
   correlationId: string;
   code: string;
   error: string;
@@ -202,9 +205,10 @@ async function solicitudRecoverableResponse(input: {
   plataforma?: string | null;
   dailyQuota?: DataCreditoDailyQuotaSnapshot;
 }) {
-  const { solicitudId, plataforma, ...response } = input;
+  const { solicitudId, plataforma, percentageControlled, ...response } = input;
   try {
     await markSolicitudDataCreditoRecoverablePending({
+      percentageControlled,
       solicitudId,
       errorCode: response.code,
       plataforma,
@@ -257,6 +261,7 @@ export async function POST(request: Request) {
   let providerStartedAt: number | null = null;
   let dailyQuotaReservation: DataCreditoDailyQuotaReservation | null = null;
   let solicitudId: number | null = null;
+  let percentageControlled = false;
   let financialTermsRefreshRequested = false;
   let solicitudOperationLock: Awaited<
     ReturnType<typeof tryAcquireSolicitudOperationLock>
@@ -643,6 +648,7 @@ export async function POST(request: Request) {
         status: 403,
       });
     }
+    percentageControlled = lockedSolicitudContext.percentageControlled === true;
     const lockedIdentityMismatchRecovery =
       canRecoverAssessmentIdentityMismatch({
         reuseOnly,
@@ -732,6 +738,8 @@ export async function POST(request: Request) {
           error: "La oferta reutilizada aún conserva condiciones anteriores. No se modificó la solicitud ni se hizo una consulta nueva." });
       }
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: cached.assessment.id,
         status: cached.assessment.status,
@@ -757,6 +765,7 @@ export async function POST(request: Request) {
     }
     if (cached?.kind === "ALREADY_CONSUMED") {
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -768,6 +777,7 @@ export async function POST(request: Request) {
     }
     if (cached?.kind === "IDENTITY_MISMATCH") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -782,6 +792,7 @@ export async function POST(request: Request) {
         documentHash: hashes.documentHash, providerEnvironment: provider.environment,
       })) return administrativeRejectionResponse(correlationId);
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -793,6 +804,7 @@ export async function POST(request: Request) {
     }
     if (cached?.kind === "IN_PROGRESS") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -804,6 +816,7 @@ export async function POST(request: Request) {
 
     if (reuseOnly) {
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -816,6 +829,7 @@ export async function POST(request: Request) {
 
     if (!provider.configured) {
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -830,6 +844,7 @@ export async function POST(request: Request) {
     try {
       reservation = await reserveDataCreditoAssessment({
         solicitudId,
+        percentageControlled,
         platform,
         ...scope,
         ...hashes,
@@ -843,6 +858,8 @@ export async function POST(request: Request) {
     } catch (error) {
       if (isDataCreditoUniqueViolation(error)) {
         return solicitudRecoverableResponse({
+          percentageControlled,
+        percentageControlled,
           correlationId,
           solicitudId,
           plataforma: platform,
@@ -857,6 +874,8 @@ export async function POST(request: Request) {
     if (reservation.kind === "PERCENTAGE_REJECTED") return internalRejectionResponse(correlationId);
     if (reservation.kind === "REUSED") {
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: reservation.assessment.id,
         status: reservation.assessment.status,
@@ -871,6 +890,7 @@ export async function POST(request: Request) {
     }
     if (reservation.kind === "ALREADY_CONSUMED") {
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -882,6 +902,7 @@ export async function POST(request: Request) {
     }
     if (reservation.kind === "IDENTITY_MISMATCH") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -896,6 +917,7 @@ export async function POST(request: Request) {
         documentHash: hashes.documentHash, providerEnvironment: provider.environment,
       })) return administrativeRejectionResponse(correlationId);
       return solicitudTechnicalResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -907,6 +929,7 @@ export async function POST(request: Request) {
     }
     if (reservation.kind === "IN_PROGRESS") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -917,6 +940,7 @@ export async function POST(request: Request) {
     }
     if (reservation.kind === "RATE_LIMITED") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -927,6 +951,7 @@ export async function POST(request: Request) {
     }
     if (reservation.kind === "DAILY_QUOTA_EXHAUSTED") {
       return solicitudRecoverableResponse({
+        percentageControlled,
         correlationId,
         solicitudId,
         plataforma: platform,
@@ -952,6 +977,7 @@ export async function POST(request: Request) {
     pendingAssessmentId = pending.id;
     dailyQuotaReservation = reservation.dailyQuotaReservation;
     await attachDataCreditoToSolicitud({
+      percentageControlled,
       solicitudId,
       assessmentId: pending.id,
       status: "PENDING",
@@ -1036,6 +1062,8 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: pending.id,
         status: "NO_EVALUADO",
@@ -1077,6 +1105,8 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: pending.id,
         status: "NO_EVALUADO",
@@ -1135,6 +1165,8 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: pending.id,
         status: "NO_EVALUADO",
@@ -1170,6 +1202,8 @@ export async function POST(request: Request) {
         secure: completedSecure,
       });
       await attachDataCreditoToSolicitud({
+      percentageControlled,
+        percentageControlled,
         solicitudId,
         assessmentId: pending.id,
         status: "NO_EVALUADO",
@@ -1199,6 +1233,7 @@ export async function POST(request: Request) {
       throw new Error("No se pudo finalizar la auditoria de evaluacion");
     }
     await attachDataCreditoToSolicitud({
+      percentageControlled,
       solicitudId,
       assessmentId: completed.id,
       status: completed.status,
@@ -1269,12 +1304,16 @@ export async function POST(request: Request) {
       if (solicitudId) {
         const trackedSolicitudId = solicitudId;
         await attachDataCreditoToSolicitud({
+          percentageControlled,
+      percentageControlled,
+        percentageControlled,
           solicitudId: trackedSolicitudId,
           assessmentId: failedAssessmentId,
           status: "NO_EVALUADO",
           errorCode: trackedErrorCode,
         }).catch(() =>
           markSolicitudDataCreditoTechnicalError({
+            percentageControlled,
             solicitudId: trackedSolicitudId,
             errorCode: trackedErrorCode,
           }).catch(() => undefined)
@@ -1282,6 +1321,8 @@ export async function POST(request: Request) {
       }
     } else if (solicitudId && !financialTermsRefreshRequested) {
       await markSolicitudDataCreditoTechnicalError({
+        percentageControlled,
+      percentageControlled,
         solicitudId,
         errorCode: code,
       }).catch(() => undefined);

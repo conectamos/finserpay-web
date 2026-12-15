@@ -19,34 +19,56 @@ export async function findPercentageRejection(db: Database, identity: Percentage
   return match?.solicitudId ?? null;
 }
 
-// Called inside the transaction creating the draft. Admin writes lock the same ally.
-export async function capturePercentageSettings(db: Database, solicitudId: number, identity: PercentageIdentity) {
+// Read the policy under the same lock as admin updates. Persist this small,
+// server-only snapshot on the original draft INSERT, never in the public payload.
+export async function readPercentageIntake(db: Database, identity: PercentageIdentity, retentionDays: number) {
   await db.$queryRawUnsafe('SELECT id FROM "Aliado" WHERE id=$1 FOR SHARE', identity.aliadoId);
+  const [policy] = await db.$queryRawUnsafe<Array<{
+    enabled: boolean; queryPercentage: number; version: number; sequenceVersion: number;
+  }>>(`
+    SELECT COALESCE(c.enabled,false) AS enabled, COALESCE(c."queryPercentage",100) AS "queryPercentage",
+      COALESCE(c.version,0) AS version, COALESCE(c."sequenceVersion",0) AS "sequenceVersion"
+    FROM "Aliado" a LEFT JOIN "DataCreditoPercentageControl" c ON c."allyId"=a.id
+    WHERE a.id=$1`, identity.aliadoId);
+  if (!policy) throw new Error("PERCENTAGE_ALLY_MISMATCH");
+  const paused = process.env.DATACREDITO_PERCENTAGE_PAUSED === "true";
+  return { ...policy, active: policy.enabled && !paused, paused, retentionDays,
+    allyId: identity.aliadoId, actorUserId: identity.actorUserId, environment: identity.providerEnvironment };
+}
+
+export async function capturePercentageSettings(db: Database, solicitudId: number, identity: PercentageIdentity,
+  intake: Awaited<ReturnType<typeof readPercentageIntake>>) {
+  // Disabled requests use only the existing draft and assessment records.
+  if (!intake.active) return;
   const count = await db.$executeRawUnsafe(`
     INSERT INTO "DataCreditoPercentageDecision"
       ("solicitudId","allyId","sedeId","userId","sellerId","actorUserId","environment","documentHash",
-       "enabled","queryPercentage","version","sequenceVersion")
+       "enabled","queryPercentage","version","sequenceVersion","retentionDays")
     SELECT d.id,s."aliadoId",d."sedeId",d."usuarioId",d."vendedorId",$4,$2,$3,
-      COALESCE(c.enabled,false), COALESCE(c."queryPercentage",100), COALESCE(c.version,0), COALESCE(c."sequenceVersion",0)
+      TRUE,$6,$7,$8,$9
     FROM "CreditoBorrador" d JOIN "Sede" s ON s.id=d."sedeId"
-    LEFT JOIN "DataCreditoPercentageControl" c ON c."allyId"=s."aliadoId"
-    WHERE d.id=$5 AND s."aliadoId"=$1 AND d.estado='ABIERTO' AND d."creditoId" IS NULL`,
-    identity.aliadoId, identity.providerEnvironment, identity.documentHash, identity.actorUserId, solicitudId);
+    WHERE d.id=$5 AND s."aliadoId"=$1 AND d.estado='ABIERTO' AND d."creditoId" IS NULL
+      AND d."percentageContext"->>'active'='true'`,
+    identity.aliadoId, identity.providerEnvironment, identity.documentHash, identity.actorUserId, solicitudId,
+    intake.queryPercentage, intake.version, intake.sequenceVersion, intake.retentionDays);
   if (count !== 1) throw new Error("PERCENTAGE_DRAFT_MISMATCH");
 }
 
 type SlotInput = Omit<PercentageIdentity, "actorUserId"> & {
   solicitudId: number; sedeId: number; userId: number; sellerId: number | null;
 };
-type Slot = "LEGACY" | "ALLOW" | "REJECT" | "BLOCKED";
+type Slot = "ALLOW" | "REJECT" | "BLOCKED";
 
 // Runs only after successful eligibility + quota checks, with the ally already locked.
 export async function assignPercentageSlot(db: Database, input: SlotInput): Promise<Slot> {
   const [row] = await db.$queryRawUnsafe<Array<{
     matches: boolean; decision: string; enabled: boolean; queryPercentage: number;
-    sequenceVersion: number; canRetry: boolean;
+    sequenceVersion: number; canRetry: boolean; ready: boolean;
   }>>(`
     SELECT p.decision,p.enabled,p."queryPercentage",p."sequenceVersion",
+      (to_regclass('"DataCreditoPercentageAttempt_pending_key"') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_trigger WHERE tgname='PercentageAttempt_finish'
+        AND tgrelid=to_regclass('"DataCreditoAssessment"') AND tgenabled IN ('O','A'))) AS ready,
       (p."allyId"=$2 AND p."environment"=$3 AND p."documentHash"=$4 AND p."sedeId"=$5 AND
        p."userId"=$6 AND p."sellerId" IS NOT DISTINCT FROM $7::integer) AS matches,
       (p.result='NO_EVALUADO' AND EXISTS (
@@ -67,8 +89,8 @@ export async function assignPercentageSlot(db: Database, input: SlotInput): Prom
     FROM "DataCreditoPercentageDecision" p WHERE p."solicitudId"=$1 FOR UPDATE OF p`,
     input.solicitudId, input.aliadoId, input.providerEnvironment, input.documentHash,
     input.sedeId, input.userId, input.sellerId);
-  // Drafts created before rollout are never assigned a new policy.
-  if (!row) return "LEGACY";
+  // Only drafts with a positive, server-side activation snapshot enter this path.
+  if (!row?.ready) throw new Error("PERCENTAGE_CONTROL_NOT_READY");
   if (!row.matches) throw new Error("PERCENTAGE_OWNER_MISMATCH");
   if (row.decision === "REJECT") return "REJECT";
   if (row.decision !== "WAITING") {

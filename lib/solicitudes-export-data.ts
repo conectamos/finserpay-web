@@ -170,7 +170,12 @@ const EXPORT_CTE = `WITH requests AS (
   ) firma ON TRUE
   WHERE d."creditoId" IS NULL
     AND (COALESCE(d."dataCreditoAssessmentId"::text, NULLIF(d."payload"->>'dataCreditoAssessmentId', ''), NULLIF(to_jsonb(d)->>'dataCreditoStatus', '')) IS NOT NULL
-      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA'))
+      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA'
+        AND d."dataCreditoAssessmentId" IS NULL
+        AND EXISTS (SELECT 1 FROM "DataCreditoPercentageDecision" pct
+          WHERE pct."solicitudId"=d.id AND pct.decision='REJECT' AND pct."allyId"=s."aliadoId"
+            AND pct."sedeId"=d."sedeId" AND pct."userId"=(to_jsonb(d)->>'usuarioId')::integer
+            AND pct."sellerId" IS NOT DISTINCT FROM d."vendedorId")))
 )`;
 
 /** Shared predicate for preview count and every generated row; all values are bound. */

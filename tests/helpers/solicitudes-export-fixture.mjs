@@ -23,6 +23,8 @@ export const EXPORT_FIXTURE_SQL = `
       "clienteNombre" text, "clienteDocumento" text, "clienteTelefono" text,
       imei text, plataforma text, payload jsonb DEFAULT '{}', "dataCreditoAssessmentId" uuid
     );
+    CREATE TABLE "DataCreditoPercentageDecision" ("solicitudId" integer PRIMARY KEY, decision text,
+      "allyId" integer,"sedeId" integer,"userId" integer,"sellerId" integer);
     CREATE TABLE "DataCreditoAssessment" (id uuid PRIMARY KEY, "creditId" integer, status text, "errorCode" text, platform text, "updatedAt" timestamptz);
     CREATE TABLE "VeriffIdentityValidation" (id integer PRIMARY KEY, "draftId" integer, status text, "updatedAt" timestamptz);
     CREATE TABLE "FirmaSeguroProcess" (id integer PRIMARY KEY, "draftId" integer, status text, "lastError" text, "updatedAt" timestamptz);

@@ -46,6 +46,7 @@ const statements = [
   `
     ALTER TABLE public."CreditoBorrador"
       ADD COLUMN IF NOT EXISTS "plataforma" TEXT,
+      ADD COLUMN IF NOT EXISTS "percentageContext" JSONB,
       ADD COLUMN IF NOT EXISTS "dataCreditoAssessmentId" UUID,
       ADD COLUMN IF NOT EXISTS "dataCreditoStatus" TEXT,
       ADD COLUMN IF NOT EXISTS "dataCreditoErrorCode" TEXT,

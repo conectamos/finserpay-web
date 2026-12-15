@@ -11,8 +11,8 @@ import {
   assertSolicitudBlacklistDocumentsLocked,
   collectSolicitudBlacklistDocuments,
 } from "@/lib/solicitud-blacklist-locks";
-import { capturePercentageSettings, findPercentageRejection, type PercentageIdentity } from "@/lib/datacredito/percentage-control-storage";
-import { ensureDataCreditoSchema } from "@/lib/datacredito/storage";
+import { capturePercentageSettings, findPercentageRejection, readPercentageIntake, type PercentageIdentity } from "@/lib/datacredito/percentage-control-storage";
+import { ensureDataCreditoSchema, getDataCreditoRetentionDays } from "@/lib/datacredito/storage";
 import { activeRiskExceptionSql } from "@/lib/datacredito/risk-exception-display-sql";
 import { activePaidCreditCaseSql } from "@/lib/datacredito/paid-credit-case-display-sql";
 import {
@@ -257,6 +257,7 @@ export async function ensureSolicitudSchema() {
       await prisma.$executeRawUnsafe(`
         ALTER TABLE "CreditoBorrador"
           ADD COLUMN IF NOT EXISTS "plataforma" TEXT,
+          ADD COLUMN IF NOT EXISTS "percentageContext" JSONB,
           ADD COLUMN IF NOT EXISTS "dataCreditoAssessmentId" UUID,
           ADD COLUMN IF NOT EXISTS "creditRiskExceptionId" UUID,
           ADD COLUMN IF NOT EXISTS "dataCreditoStatus" TEXT,
@@ -390,6 +391,7 @@ export async function expireStaleSolicitudes() {
 
 export type ActiveSolicitudCreditContext = {
   percentageRejected?: boolean;
+  percentageControlled?: boolean;
   id: number;
   currentStep: number;
   usuarioId: number;
@@ -430,6 +432,7 @@ export async function getActiveSolicitudCreditContext(
   const rows = await prisma.$queryRawUnsafe<ActiveSolicitudCreditContext[]>(
     `
       SELECT d."id", d."currentStep", d."usuarioId", d."vendedorId", d."sedeId",
+        COALESCE(d."percentageContext"->>'active'='true',false) AS "percentageControlled",
         (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA' AND d."dataCreditoAssessmentId" IS NULL) AS "percentageRejected",
         s."aliadoId", d."clienteDocumento", d."imei",
         COALESCE(NULLIF(d."plataforma", ''), NULLIF(d."payload"->>'plataformaDispositivo', '')) AS "plataforma",
@@ -1121,14 +1124,17 @@ export async function reserveSolicitudForIdentity(input: {
       }
     }
 
+    const intake = input.percentageIdentity
+      ? await readPercentageIntake(transaction, input.percentageIdentity, getDataCreditoRetentionDays())
+      : null;
     const rows = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
       `
         INSERT INTO "CreditoBorrador" (
           "usuarioId", "vendedorId", "sedeId", "currentStep",
           "clienteDocumento", "imei", "plataforma", "dataCreditoStatus",
-          "payload", "expiresAt", "updatedAt"
+          "payload", "expiresAt", "updatedAt", "percentageContext"
         )
-        VALUES ($1, $2, $3, 1, $4, NULLIF($5::text, ''), $6, 'PENDING', $7::jsonb, CURRENT_TIMESTAMP + INTERVAL '15 days', CURRENT_TIMESTAMP)
+        VALUES ($1, $2, $3, 1, $4, NULLIF($5::text, ''), $6, 'PENDING', $7::jsonb, CURRENT_TIMESTAMP + INTERVAL '15 days', CURRENT_TIMESTAMP, $8::jsonb)
         RETURNING "id"
       `,
       input.usuarioId,
@@ -1150,11 +1156,12 @@ export async function reserveSolicitudForIdentity(input: {
         dataCreditoStatus: "PENDING",
         dataCreditoErrorCode: null,
         dataCreditoUpdatedAt: new Date().toISOString(),
-      })
+      }),
+      intake ? JSON.stringify(intake) : null
     );
     if (!rows[0]) throw new Error("SOLICITUD_RESERVATION_FAILED");
-    if (input.percentageIdentity) {
-      await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity);
+    if (input.percentageIdentity && intake?.active) {
+      await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity, intake);
     }
     return { id: rows[0].id, reused: false };
   });
@@ -1747,6 +1754,7 @@ export class SolicitudDataCreditoLinkError extends Error {
 }
 
 export async function attachDataCreditoToSolicitud(input: {
+  percentageControlled: boolean;
   solicitudId: number;
   assessmentId: string;
   status: string;
@@ -1764,9 +1772,7 @@ export async function attachDataCreditoToSolicitud(input: {
     ? String(input.errorCode).trim().toUpperCase().slice(0, 80)
     : null;
   const rejected = status === "RECHAZADO";
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
-    `
-      WITH attached AS (
+  const updateDraft = `
       UPDATE "CreditoBorrador"
       SET "dataCreditoAssessmentId" = $2::uuid,
           "plataforma" = COALESCE("plataforma", $3),
@@ -1793,7 +1799,10 @@ export async function attachDataCreditoToSolicitud(input: {
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
       RETURNING "id"
-      ), reused AS (
+    `;
+  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
+    input.percentageControlled ? `
+      WITH attached AS (${updateDraft}), reused AS (
         UPDATE "DataCreditoPercentageDecision" SET
           decision=CASE WHEN decision='WAITING' THEN 'REUSED' ELSE decision END,
           reason=CASE WHEN decision='WAITING' THEN 'VALID_ASSESSMENT' ELSE reason END,
@@ -1802,7 +1811,7 @@ export async function attachDataCreditoToSolicitud(input: {
         WHERE "solicitudId" IN (SELECT id FROM attached)
           AND decision<>'REJECT' AND $5::text IN ('APROBADO','RECHAZADO')
       ) SELECT id FROM attached
-    `,
+    ` : updateDraft,
     input.solicitudId,
     input.assessmentId,
     normalizePlatform(input.plataforma),
@@ -1820,6 +1829,7 @@ export async function attachDataCreditoToSolicitud(input: {
 }
 
 export async function markSolicitudDataCreditoTechnicalError(input: {
+  percentageControlled: boolean;
   solicitudId: number;
   errorCode: string;
   plataforma?: string | null;
@@ -1829,9 +1839,7 @@ export async function markSolicitudDataCreditoTechnicalError(input: {
     .trim()
     .toUpperCase()
     .slice(0, 80);
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
-    `
-      WITH marked AS (
+  const updateDraft = `
       UPDATE "CreditoBorrador"
       SET "plataforma" = COALESCE("plataforma", $2),
           "dataCreditoStatus" = 'NO_EVALUADO',
@@ -1849,12 +1857,15 @@ export async function markSolicitudDataCreditoTechnicalError(input: {
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
       RETURNING "id", "dataCreditoStatus"
-      ), tracked AS (
+    `;
+  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
+    input.percentageControlled ? `
+      WITH marked AS (${updateDraft}), tracked AS (
         UPDATE "DataCreditoPercentageDecision" p
         SET result=marked."dataCreditoStatus", reason=$3::text
         FROM marked WHERE p."solicitudId"=marked.id AND p.decision='WAITING'
       ) SELECT id FROM marked
-    `,
+    ` : updateDraft,
     input.solicitudId,
     normalizePlatform(input.plataforma),
     errorCode
@@ -1864,6 +1875,7 @@ export async function markSolicitudDataCreditoTechnicalError(input: {
 }
 
 export async function markSolicitudDataCreditoRecoverablePending(input: {
+  percentageControlled: boolean;
   solicitudId: number;
   errorCode: string;
   plataforma?: string | null;
@@ -1873,9 +1885,7 @@ export async function markSolicitudDataCreditoRecoverablePending(input: {
     .trim()
     .toUpperCase()
     .slice(0, 80);
-  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
-    `
-      WITH marked AS (
+  const updateDraft = `
       UPDATE "CreditoBorrador"
       SET "plataforma" = COALESCE("plataforma", $2),
           "dataCreditoStatus" = 'PENDING',
@@ -1895,12 +1905,15 @@ export async function markSolicitudDataCreditoRecoverablePending(input: {
         AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') >
           CURRENT_TIMESTAMP
       RETURNING "id", "dataCreditoStatus"
-      ), tracked AS (
+    `;
+  const rows = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
+    input.percentageControlled ? `
+      WITH marked AS (${updateDraft}), tracked AS (
         UPDATE "DataCreditoPercentageDecision" p
         SET result=marked."dataCreditoStatus", reason=$3::text
         FROM marked WHERE p."solicitudId"=marked.id AND p.decision='WAITING'
       ) SELECT id FROM marked
-    `,
+    ` : updateDraft,
     input.solicitudId,
     normalizePlatform(input.plataforma),
     errorCode
@@ -2477,7 +2490,12 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
     AND (
       d."dataCreditoAssessmentId" IS NOT NULL
       OR NULLIF(d."dataCreditoStatus", '') IS NOT NULL
-      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA')
+      OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA'
+        AND d."dataCreditoAssessmentId" IS NULL
+        AND EXISTS (SELECT 1 FROM "DataCreditoPercentageDecision" pct
+          WHERE pct."solicitudId"=d.id AND pct.decision='REJECT' AND pct."allyId"=s."aliadoId"
+            AND pct."sedeId"=d."sedeId" AND pct."userId"=d."usuarioId"
+            AND pct."sellerId" IS NOT DISTINCT FROM d."vendedorId"))
     )
     AND (
       d."estado" = 'ABIERTO'

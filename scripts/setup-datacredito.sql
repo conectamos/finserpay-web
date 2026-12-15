@@ -1411,6 +1411,15 @@ CREATE TRIGGER "CreditRiskExceptionAudit_immutable" BEFORE UPDATE OR DELETE ON "
 -- END SINGLE CASE INTERNAL RISK EXCEPTION
 
 -- BEGIN PERCENTAGE CONTROL
+-- No backfill. The original reservation carries the report link even when
+-- percentage tracking is off. No percentage trigger runs for those inquiries.
+ALTER TABLE IF EXISTS "CreditoBorrador" ADD COLUMN IF NOT EXISTS "percentageContext" jsonb;
+ALTER TABLE "DataCreditoAssessment"
+  ADD COLUMN IF NOT EXISTS "percentageSolicitudId" integer,
+  ADD COLUMN IF NOT EXISTS "percentageUnitPriceCop" numeric(14,2),
+  ADD COLUMN IF NOT EXISTS "percentageTracked" boolean;
+CREATE INDEX IF NOT EXISTS "DataCreditoAssessment_percentage_draft_idx"
+  ON "DataCreditoAssessment" ("percentageSolicitudId") WHERE "percentageSolicitudId" IS NOT NULL;
 -- Missing settings mean disabled, 100%, revision zero. No updates to historical drafts.
 CREATE TABLE IF NOT EXISTS "DataCreditoPercentageControl" (
   "allyId" integer PRIMARY KEY REFERENCES "Aliado" ("id") ON DELETE RESTRICT,
@@ -1468,6 +1477,8 @@ CREATE TABLE IF NOT EXISTS "DataCreditoPercentageDecision" (
   CHECK ("decision" <> 'REJECT' OR ("assessmentId" IS NULL AND "result" IS NOT DISTINCT FROM 'RECHAZADO')),
   UNIQUE ("allyId","sequenceVersion","position")
 );
+ALTER TABLE "DataCreditoPercentageDecision"
+  ADD COLUMN IF NOT EXISTS "retentionDays" integer NOT NULL DEFAULT 90 CHECK ("retentionDays" BETWEEN 15 AND 730);
 CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_report_idx"
   ON "DataCreditoPercentageDecision" ("allyId","environment","receivedAt");
 CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_replay_idx"
@@ -1492,8 +1503,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS "DataCreditoPercentageAttempt_pending_key"
 
 CREATE OR REPLACE FUNCTION "FinserProtectPercentageDecision"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_OP = 'DELETE' OR TG_TABLE_NAME = 'DataCreditoPercentageControlAudit' THEN
+  IF TG_TABLE_NAME = 'DataCreditoPercentageControlAudit' THEN
     RAISE EXCEPTION 'Immutable percentage audit';
+  END IF;
+  IF TG_OP='DELETE' THEN
+    -- Only the expired cohort can be removed. Never shorten the replay window.
+    IF OLD."assessmentId" IS NOT NULL THEN
+      IF EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=OLD."assessmentId"
+                 AND a."retainedUntil" >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) THEN
+        RAISE EXCEPTION 'Percentage assessment still retained';
+      END IF;
+      IF EXISTS (SELECT 1 FROM "DataCreditoAssessment" a WHERE a.id=OLD."assessmentId") THEN
+        RETURN OLD;
+      END IF;
+    END IF;
+    IF COALESCE(OLD."decidedAt",OLD."receivedAt") + make_interval(days=>OLD."retentionDays") <= CURRENT_TIMESTAMP THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'Percentage decision still retained';
   END IF;
   IF (to_jsonb(NEW) - ARRAY['position','decision','reason','result','assessmentId','unitPriceCop','decidedAt'])
       IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['position','decision','reason','result','assessmentId','unitPriceCop','decidedAt'])
@@ -1530,7 +1557,7 @@ BEGIN
 END $$;
 DROP TRIGGER IF EXISTS "PercentageAttempt_finish" ON "DataCreditoAssessment";
 CREATE TRIGGER "PercentageAttempt_finish" AFTER UPDATE OF "status" ON "DataCreditoAssessment"
-  FOR EACH ROW WHEN (OLD."status"='PENDING' AND NEW."status"<>'PENDING')
+  FOR EACH ROW WHEN (OLD."percentageTracked" IS TRUE AND OLD."status"='PENDING' AND NEW."status"<>'PENDING')
   EXECUTE FUNCTION "FinserFinishPercentageAttempt"();
 -- END PERCENTAGE CONTROL
 COMMIT;

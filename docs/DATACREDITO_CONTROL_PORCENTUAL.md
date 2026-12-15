@@ -10,6 +10,10 @@ En el administrador central, abrir **Aliados → detalle del aliado → Control 
 - La API privada `/api/creditos/datacredito/admin/control-consultas/[allyId]` comprueba la sesión en cada GET y PATCH. Valida el aliado y registra el actor desde el servidor. Cada escritura utiliza versión esperada y un identificador de operación. Ante un conflicto 409, recargar y revisar la revisión vigente.
 - El aliado y la sede se obtienen del borrador y del acceso autorizado. La creación de la solicitud de precalificación y la captura de la versión se confirman en la misma transacción. Una activación posterior no cambia los borradores anteriores, incluidos los creados antes de instalar el control.
 
+La configuración se lee bajo el mismo bloqueo del aliado que usa administración. El servidor conserva en `CreditoBorrador.percentageContext` una copia de la política al crear la solicitud. Ese campo queda fuera del contenido enviado al cliente. Sin configuración, con el filtro apagado o bajo pausa al ingresar, se utilizan las escrituras habituales del borrador y la evaluación. La fábrica omite las escrituras de decisiones e intentos porcentuales y el disparador adicional de finalización. Sigue necesitando el esquema instalado, la lectura de la política y la comprobación de rechazos vigentes. Si la política no puede determinarse, la operación se detiene antes de enviar.
+
+Para una solicitud creada con el filtro activo se valida la decisión y la disponibilidad del índice de intentos pendientes y del disparador de finalización antes de autorizar la reserva. La pausa posterior de una solicitud que ya tenía control activo conserva la trazabilidad de esa solicitud.
+
 ## Qué consume una posición
 
 La reserva de evaluación conserva las verificaciones de identidad, consentimiento, autorización, consultas vigentes, evaluaciones en curso, límites de frecuencia y cupos de aliado y sede. Solo una solicitud elegible que requiere una consulta nueva participa del reparto. Una evaluación reutilizada evita la llamada, incluso al 0 %. Una solicitud bloqueada por cupos puede esperar sin avanzar la secuencia.
@@ -31,15 +35,16 @@ Los registros nuevos se agrupan por aliado, ambiente y fecha de recepción de la
 | `DataCreditoPercentageControl` | Preferencias, tarifa unitaria COP y revisión vigente por aliado |
 | `DataCreditoPercentageControlAudit` | Cambio administrativo, fecha, actor, motivo, valores anterior y nuevo, identificador único |
 | `DataCreditoPercentageSequence` | Última posición por aliado y versión de secuencia |
-| `DataCreditoPercentageDecision` | Solicitud, aliado, sede, usuario, asesor, actor, ambiente, huella, configuración capturada, posición, motivos, fechas y resultado de precalificación |
+| `CreditoBorrador` y `DataCreditoAssessment` | Copia privada de la política y plazo, vínculo con la solicitud, tarifa de la reserva y marca de seguimiento. En modo inactivo el tablero utiliza el estado y la evidencia de la evaluación original |
+| `DataCreditoPercentageDecision` | Con control activo al ingresar, solicitud, aliado, sede, usuario, asesor, actor, ambiente, huella, configuración capturada, posición, motivos, fechas y resultado de precalificación |
 | `DataCreditoPercentageAttempt` | Evaluación, reserva, primer envío, confirmación, finalización, resultado, motivo y tarifa en cada intento |
 
-Las decisiones `WAITING` aún no han consumido posición. `REUSED` indica una evaluación existente. `BYPASS` identifica la operación habitual con el filtro inactivo o suspendido. `QUERY` y `REJECT` son los dos resultados del reparto activo.
+Las decisiones `WAITING` aún no han consumido posición. `REUSED` indica una evaluación existente. `BYPASS` se calcula en el informe para reservas de solicitudes inactivas. Solo se escribe como decisión si la solicitud entró con control activo y se suspendió el reparto antes de asignar la posición. `QUERY` y `REJECT` son los dos resultados del reparto activo.
 
 | Indicador | Cálculo |
 | --- | --- |
 | Recibidas y elegibles | Borradores registrados y subconjunto con decisión QUERY, REJECT o BYPASS |
-| Enviadas | Solicitudes únicas con marca de despacho previa al primer POST del proveedor. La marca expresa inicio de envío |
+| Enviadas | Solicitudes únicas con marca de despacho bajo control activo. En modo inactivo se infiere el envío de la duración, el estado o código del proveedor o la decisión crediticia guardada. Un envío interrumpido sin evidencia persistida requiere conciliación |
 | Consultas confirmadas | Intentos con respuesta ACCEPTED y código de transacción, incluso si la precalificación queda sin evaluar |
 | Consulta efectiva | Solicitudes con al menos una confirmación divididas entre las elegibles |
 | Aprobación general | Aprobadas divididas entre recibidas |
@@ -47,6 +52,12 @@ Las decisiones `WAITING` aún no han consumido posición. `REUSED` indica una ev
 | Costo y ahorro | Suma de tarifas de intentos confirmados y suma de tarifas de rechazos internos, respectivamente |
 
 El administrador debe validar con el contrato la unidad facturable y registrar la tarifa real en COP. Cada intento conserva la tarifa vigente al reservar y cada rechazo la vigente al decidir. Un cambio posterior no recalcula importes anteriores. Si falta alguna tarifa aplicable se muestra **Tarifa pendiente**. Conciliar con el proveedor los envíos inciertos y los códigos cobrables antes de usar los importes para contabilidad. Los denominadores vacíos se muestran con un guion.
+
+## Conservación de la evidencia
+
+La tarea existente de depuración borra en la misma transacción los intentos vinculados a evaluaciones vencidas y, al agotarse los intentos vigentes, la decisión con su huella y el contexto adicional del borrador. Las decisiones sin evaluación, incluidos los rechazos internos, vencen según `DATACREDITO_RETENTION_DAYS` capturado al ingreso, con 90 días por defecto y un intervalo de 15 a 730. Se cuenta desde la decisión o, si sigue pendiente, desde la recepción. Los intentos huérfanos se depuran por antigüedad. El proceso conserva los contadores por aliado y versión, el historial administrativo y el borrador comercial según su propio ciclo de vida.
+
+El tablero porcentual refleja la evidencia aún conservada. Un período anterior al plazo puede mostrar totales parciales tras la depuración. Las posiciones ya depuradas no se reasignan. Confirmar el plazo con el responsable de la política de reclamaciones antes de activar aliados.
 
 ## Pruebas en entorno aislado
 
@@ -88,7 +99,7 @@ GROUP BY estado, "currentStep";
 **Despliegue sujeto a autorización**
 
 1. Mantener desactivadas todas las configuraciones. Como barrera adicional durante la publicación se puede usar `DATACREDITO_PERCENTAGE_PAUSED=true` en todas las instancias. No cambiar la habilitación original del proveedor.
-2. Ejecutar el flujo existente de predespliegue una sola vez. `scripts/railway-predeploy.mjs` invoca `scripts/ensure-datacredito-schema.mjs` y `scripts/setup-datacredito.sql` antes de preparar solicitudes. El bloque nuevo es aditivo, crea cinco tablas, índices y disparadores, y evita depender de la creación previa de borradores. No insertar configuraciones ni actualizar solicitudes históricas. El SQL compartido también contiene mantenimiento previo de evaluaciones e índices. Ensayar el archivo completo en la copia representativa y respetar los límites existentes de bloqueo de 10 s y sentencia de 120 s. Si falla, detener la publicación y revisar antes de repetir.
+2. Ejecutar el flujo existente de predespliegue una sola vez. `scripts/railway-predeploy.mjs` invoca `scripts/ensure-datacredito-schema.mjs` y `scripts/setup-datacredito.sql` antes de preparar solicitudes. El bloque nuevo es aditivo, crea cinco tablas, índices y disparadores e incorpora tres columnas opcionales a las evaluaciones y una a los borradores. La preparación de solicitudes añade también esta última si el borrador se crea después. No insertar configuraciones ni actualizar solicitudes históricas. El SQL compartido también contiene mantenimiento previo de evaluaciones e índices. Ensayar el archivo completo en la copia representativa y respetar los límites existentes de bloqueo de 10 s y sentencia de 120 s. Si falla, detener la publicación y revisar antes de repetir.
 3. Verificar objetos y configuraciones. Publicar la aplicación compatible con el esquema ya disponible. Esperar a que todas las instancias ejecuten la misma versión y a que `/api/health` responda satisfactoriamente. No activar aliados durante el cambio.
 4. Confirmar acceso exclusivo de administración central mediante lecturas. Revisar el panel, el muro de solicitudes, la recuperación de borradores y los indicadores históricos. Hacer las pruebas que disparan consultas exclusivamente con simulación en el entorno aislado.
 5. Al reabrir la operación, comparar latencias, conexiones, bloqueos, errores 409, 429 y 5xx, tiempos de espera, pendientes, cupos y envíos ambiguos con la línea de base. Seguir el primer ciclo operativo completo. Escalar cualquier rechazo inesperado o diferencia de cupos.
@@ -105,12 +116,10 @@ WHERE p.decision='REJECT' AND (p."assessmentId" IS NOT NULL OR EXISTS (
 ));
 
 SELECT count(*) AS discrepancias
-FROM "DataCreditoPercentageSequence" s
-WHERE s.position <> (
-  SELECT count(*) FROM "DataCreditoPercentageDecision" p
-  WHERE p."allyId"=s."allyId" AND p."sequenceVersion"=s."sequenceVersion"
-    AND p.position IS NOT NULL
-);
+FROM "DataCreditoPercentageDecision" p
+LEFT JOIN "DataCreditoPercentageSequence" s
+  ON p."allyId"=s."allyId" AND p."sequenceVersion"=s."sequenceVersion"
+WHERE p.position IS NOT NULL AND (s.position IS NULL OR p.position > s.position);
 ```
 
 ## Reversión inmediata

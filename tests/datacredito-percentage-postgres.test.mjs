@@ -11,7 +11,7 @@ import { Pool, Client } from "pg";
 import { syncDataCreditoBranchDailyQuotaUsage } from "../lib/datacredito/branch-quota.ts";
 
 const load = createJiti(import.meta.url, { fsCache: false });
-const { capturePercentageSettings, assignPercentageSlot, linkPercentageAttempt, findPercentageRejection } =
+const { readPercentageIntake, capturePercentageSettings, assignPercentageSlot, linkPercentageAttempt, findPercentageRejection } =
   load("../lib/datacredito/percentage-control-storage.ts");
 const { getSettings, changeSettings, percentageReport } = load("../lib/datacredito/percentage-control-report.ts");
 const read = file => readFile(new URL("../" + file, import.meta.url), "utf8");
@@ -32,9 +32,9 @@ function isolate(source, start, end, dependencies, exports) {
 }
 const base = `
   CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,"dataCreditoDailyQueryLimit" int,"dataCreditoBranchQuotaEnabled" boolean DEFAULT false);
-  INSERT INTO "Aliado" VALUES(1,'A',500),(2,'B',500),(3,'C',500),(4,'FINSERPAY',500);
+  INSERT INTO "Aliado" VALUES(1,'A',500),(2,'B',500),(3,'C',500),(4,'FINSERPAY',500),(5,'D',500);
   CREATE TABLE "Sede"(id int PRIMARY KEY,"aliadoId" int,activa boolean DEFAULT true,"dataCreditoDailyQueryLimit" int);
-  INSERT INTO "Sede"(id,"aliadoId") VALUES (10,1),(11,1),(20,2),(30,3);
+  INSERT INTO "Sede"(id,"aliadoId") VALUES (10,1),(11,1),(20,2),(30,3),(50,5);
   CREATE TABLE "CreditoBorrador"(id serial PRIMARY KEY, "usuarioId" int DEFAULT 9,"vendedorId" int DEFAULT 5,"sedeId" int,
     "clienteDocumento" text, "imei" text, "plataforma" text, estado text DEFAULT 'ABIERTO', "closedReason" text,"creditoId" int, "dataCreditoAssessmentId" uuid,
     "currentStep" int DEFAULT 1,"createdAt" timestamptz DEFAULT now(),"expiresAt" timestamptz,
@@ -42,9 +42,10 @@ const base = `
     "dataCreditoErrorCode" text,payload jsonb DEFAULT '{"solicitudOrigen":"DATACREDITO","dataCreditoStatus":"PENDING"}');
   CREATE TABLE "Credito"(id int PRIMARY KEY,estado text,"clienteDocumento" text,"createdAt" timestamptz);
   CREATE TABLE "DataCreditoAssessment"(id uuid PRIMARY KEY,"aliadoId" int,"sedeId" int,
+    "providerEnvironment" text DEFAULT 'test', "retainedUntil" timestamp DEFAULT now()+interval '90 days',
     "reusedFromAssessmentId" uuid,"createdAt" timestamp DEFAULT now(),"dailyQuotaBusinessDate" date,
     "expiresAt" timestamp DEFAULT now()+interval '15 days', "durationMs" int,"providerStatus" text,"transactionCode" text,"errorCode" text,status text,offer jsonb);
-  CREATE TABLE "DataCreditoAdminAccessAudit"("assessmentId" uuid,action text,outcome text);
+  CREATE TABLE "DataCreditoAdminAccessAudit"("assessmentId" uuid,action text,outcome text,"retainedUntil" timestamp DEFAULT now()+interval '90 days');
   CREATE TABLE "DataCreditoDailyQuotaUsage"("allyId" int,"businessDate" date,"usedCount" int,
     "createdAt" timestamp,"updatedAt" timestamp,PRIMARY KEY("allyId","businessDate"));
   CREATE TABLE "DataCreditoBranchDailyQuotaUsage"("allyId" int,"branchId" int,"businessDate" date,"usedCount" int,
@@ -139,7 +140,9 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
     assert.equal(previous.length,1);
     for (let pass=0;pass<2;pass++) {
       await upgrade.query(setup);
-      assert.deepEqual(await legacy(),previous);
+      assert.deepEqual(await legacy(),previous.map(row => ({...row,
+        percentageSolicitudId:null,percentageUnitPriceCop:null,percentageTracked:null,
+      })));
       for (const table of ["Control","ControlAudit","Sequence","Decision","Attempt"]) {
         assert.equal((await upgrade.query('SELECT count(*) FROM "DataCreditoPercentage'+table+'"')).rows[0].count,"0");
       }
@@ -154,21 +157,24 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
     const [{ id }] = await client.$queryRawUnsafe('INSERT INTO "CreditoBorrador"("sedeId") VALUES($1) RETURNING id',branch);
     const input = { aliadoId:ally,sedeId:branch,userId:9,sellerId:5,solicitudId:id,providerEnvironment:"test",
       documentHash:randomUUID(),actorUserId:77 };
-    await capturePercentageSettings(client,id,input);
-    return input;
+    const intake=await readPercentageIntake(client,input,90);
+    await client.$executeRawUnsafe('UPDATE "CreditoBorrador" SET "percentageContext"=$2::jsonb WHERE id=$1',id,JSON.stringify(intake));
+    await capturePercentageSettings(client,id,input,intake);
+    return {...input,percentageControlled:intake.active};
   });
   const reserve = input => tx(async client => {
-    let slot;
-    const quota = await reserveQuota(input.aliadoId,client,input.sedeId,async () => {
+    let slot = "NORMAL";
+    const quota = await reserveQuota(input.aliadoId,client,input.sedeId,input.percentageControlled ? async () => {
       slot = await assignPercentageSlot(client,input);
       return slot === "ALLOW";
-    });
+    } : undefined);
     if (!quota) return slot;
     if (!quota.allowed) return "QUOTA";
     const id=randomUUID();
-    await client.$executeRawUnsafe(`INSERT INTO "DataCreditoAssessment"(id,"aliadoId","sedeId","dailyQuotaBusinessDate",status)
-      VALUES($1,$2,$3,$4,'PENDING')`,id,input.aliadoId,input.sedeId,quota.businessDate);
-    await linkPercentageAttempt(client,input.solicitudId,id);
+    await client.$executeRawUnsafe(`INSERT INTO "DataCreditoAssessment"(id,"aliadoId","sedeId","dailyQuotaBusinessDate",status,
+      "percentageSolicitudId","percentageTracked") VALUES($1,$2,$3,$4,'PENDING',$5,$6)`,
+      id,input.aliadoId,input.sedeId,quota.businessDate,input.solicitudId,input.percentageControlled);
+    if (input.percentageControlled) await linkPercentageAttempt(client,input.solicitudId,id);
     return slot;
   });
   const summary = ally => percentageReport(db(server.pool),ally,"test","2000-01-01","2100-01-01");
@@ -224,18 +230,22 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   await assert.rejects(query('UPDATE "DataCreditoPercentageDecision" SET decision=\'QUERY\' WHERE "solicitudId"=$1',[rejected.solicitudId]));
   await assert.rejects(query('DELETE FROM "DataCreditoPercentageControlAudit"'));
   await server.restart();
-  assert.equal(await reserve(old),"ALLOW");
+  assert.equal(await reserve(old),"NORMAL");
+  assert.equal((await query('SELECT count(*) FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1',[old.solicitudId])).rows[0].count,"0");
+  await configure(5,true,100,0);
+  const retryable=await draft(5,50);
+  assert.equal(await reserve(retryable),"ALLOW");
   // Local failure may retry its original decision; dispatch uncertainty requires explicit release.
   await query(`UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',"errorCode"='LOCAL_FAILURE' WHERE status='PENDING'`);
-  assert.equal(await reserve(old),"ALLOW");
+  assert.equal(await reserve(retryable),"ALLOW");
   await query(`UPDATE "DataCreditoPercentageAttempt" SET "dispatchAt"=now() WHERE result='PENDING';
     UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',"errorCode"='PROVIDER_OUTCOME_AMBIGUOUS' WHERE status='PENDING'`);
-  assert.equal(await reserve(old),"BLOCKED");
-  assert.equal((await summary(1)).uncertain,1);
+  assert.equal(await reserve(retryable),"BLOCKED");
+  assert.equal((await summary(5)).uncertain,1);
   assert.equal((await summary(1)).confirmed,10);
   await query(`INSERT INTO "DataCreditoAdminAccessAudit" SELECT "assessmentId",'OPS_AMBIGUOUS_RETRY_AUTHORIZED','AUTHORIZED_WITH_RISK_ACK'
-    FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1`,[old.solicitudId]);
-  assert.equal(await reserve(old),"ALLOW");
+    FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1`,[retryable.solicitudId]);
+  assert.equal(await reserve(retryable),"ALLOW");
   assert.equal(await reserve(approved),"BLOCKED");
   const same = await draft();
   const slots=await Promise.all(Array.from({length:20},()=>reserve(same)));
@@ -248,7 +258,7 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   assert.equal(await reserve(waiting),"ALLOW");
   assert.equal(await reserve(await draft()),"REJECT");
   await configure(1,false,0,3);
-  assert.equal(await reserve(await draft()),"ALLOW");
+  assert.equal(await reserve(await draft()),"NORMAL");
   await configure(1,true,50,4);
   const rollback=await draft();
   await assert.rejects(tx(async client=>{await assignPercentageSlot(client,rollback); throw Error("ROLLBACK");}),/ROLLBACK/);
@@ -262,7 +272,7 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   assert.equal(competing.filter(r=>r.status==="fulfilled").length,1);
   assert.equal(competing.filter(r=>r.status==="rejected" && r.reason.status===409).length,1);
   const normal=await draft(3,30);
-  assert.equal(await reserve(normal),"ALLOW");
+  assert.equal(await reserve(normal),"NORMAL");
   assert.equal((await query('SELECT count(*) FROM "DataCreditoPercentageSequence" WHERE "allyId"=3')).rows[0].count,"0");
 
   // Exercise the real canonical reservation while the first draft becomes rejected
@@ -305,25 +315,82 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   await assert.rejects(attachDataCreditoToSolicitud({...race,assessmentId:randomUUID(),status:"APROBADO"}));
   const stats = await summary(3);
   assert.deepEqual([stats.reused,stats.approved,stats.excluded,stats.sent,stats.eligible],[1,1,1,0,2]);
+  const tx07=await draft(5,50);
+  assert.equal(await reserve(tx07),"ALLOW");
   // TX07 requires its own audited release, matching outcome and retired window.
   const originalId=(await query('SELECT "assessmentId" FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1',
-    [normal.solicitudId])).rows[0].assessmentId;
+    [tx07.solicitudId])).rows[0].assessmentId;
   await query('UPDATE "DataCreditoPercentageAttempt" SET "dispatchAt"=now() WHERE "assessmentId"=$1',[originalId]);
   await query(`UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',"errorCode"='NO_EVALUABLE_INFORMATION',
     "providerStatus"='ACCEPTED',"transactionCode"='07' WHERE id=$1`,[originalId]);
-  assert.equal(await reserve(normal),"BLOCKED");
+  assert.equal(await reserve(tx07),"BLOCKED");
   await query(`INSERT INTO "DataCreditoAdminAccessAudit" VALUES ($1,'OPS_NO_EVALUABLE_RETRY_AUTH','AUTHORIZED_WITH_RISK_ACK')`,[originalId]);
-  assert.equal(await reserve(normal),"BLOCKED");
+  assert.equal(await reserve(tx07),"BLOCKED");
   await query('UPDATE "DataCreditoAssessment" SET "expiresAt"=now() WHERE id=$1',[originalId]);
-  assert.equal(await reserve(normal),"ALLOW");
-  assert.equal(await reserve(normal),"BLOCKED");
+  assert.equal(await reserve(tx07),"ALLOW");
+  assert.equal(await reserve(tx07),"BLOCKED");
   const beforePause = process.env.DATACREDITO_PERCENTAGE_PAUSED;
+  const needsAudit = await draft(5,50);
+  await query('ALTER TABLE "DataCreditoAssessment" DISABLE TRIGGER "PercentageAttempt_finish"');
+  await assert.rejects(reserve(needsAudit),/PERCENTAGE_CONTROL_NOT_READY/);
+  await query('ALTER TABLE "DataCreditoAssessment" ENABLE TRIGGER "PercentageAttempt_finish"');
+  assert.equal(await reserve(needsAudit),"ALLOW");
   try {
     process.env.DATACREDITO_PERCENTAGE_PAUSED = "true";
-    assert.equal(await reserve(await draft(3,30)),"ALLOW");
+    assert.equal(await reserve(await draft(3,30)),"NORMAL");
     assert.equal((await query('SELECT "position" FROM "DataCreditoPercentageSequence" WHERE "allyId"=3')).rows[0].position,"1");
   } finally {
     if (beforePause === undefined) delete process.env.DATACREDITO_PERCENTAGE_PAUSED;
     else process.env.DATACREDITO_PERCENTAGE_PAUSED = beforePause;
   }
+  // Statement triggers also catch an UPDATE matching zero rows. Older, disabled
+  // drafts must work even when percentage writes are unavailable after activation.
+  await query(`
+    CREATE FUNCTION fail_percentage_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'UNEXPECTED_PERCENTAGE_WRITE'; END $$;
+    CREATE TRIGGER block_decision BEFORE INSERT OR UPDATE ON "DataCreditoPercentageDecision"
+      FOR EACH STATEMENT EXECUTE FUNCTION fail_percentage_write();
+    CREATE TRIGGER block_attempt BEFORE INSERT OR UPDATE ON "DataCreditoPercentageAttempt"
+      FOR EACH STATEMENT EXECUTE FUNCTION fail_percentage_write();
+  `);
+  try {
+    const [{id:assessmentId}]=(await query('SELECT id FROM "DataCreditoAssessment" WHERE "percentageSolicitudId"=$1',
+      [normal.solicitudId])).rows;
+    await markSolicitudDataCreditoTechnicalError({...normal,errorCode:"LOCAL_ERROR"});
+    await markSolicitudDataCreditoRecoverablePending({...normal,errorCode:"RECOVERABLE"});
+    await query(`UPDATE "DataCreditoAssessment" SET status='APROBADO',"providerStatus"='ACCEPTED',"transactionCode"='01'
+      WHERE id=$1`,[assessmentId]);
+    await attachDataCreditoToSolicitud({...normal,assessmentId,status:"APROBADO"});
+    const inactiveStats=await summary(3);
+    assert.deepEqual([inactiveStats.confirmed,inactiveStats.approved,inactiveStats.excluded],[1,2,1]);
+    assert.equal((await query('SELECT * FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1',
+      [normal.solicitudId])).rowCount,0);
+  } finally {
+    await query(`DROP TRIGGER block_decision ON "DataCreditoPercentageDecision";
+      DROP TRIGGER block_attempt ON "DataCreditoPercentageAttempt";
+      DROP FUNCTION fail_percentage_write();`);
+  }
+  // Retention must cover controlled, uncontrolled and no-inquiry records without
+  // removing newer decisions or releasing any counters.
+  const { purgeExpiredDataCreditoAssessments } = isolate(source,"export async function purgeExpiredDataCreditoAssessments",
+    "type ReusableDataCreditoAssessmentRow", {prisma:{$transaction:tx},ensureDataCreditoSchema:noop},
+    "purgeExpiredDataCreditoAssessments");
+  await assert.rejects(query('DELETE FROM "DataCreditoPercentageDecision" WHERE "solicitudId"=$1',[rejected.solicitudId]));
+  await query(`INSERT INTO "DataCreditoPercentageDecision" ("solicitudId","allyId","sedeId","userId","actorUserId",environment,
+    "documentHash",enabled,"queryPercentage",version,"sequenceVersion",position,decision,result,"receivedAt","decidedAt","retentionDays")
+    VALUES (990001,1,10,9,77,'test','old-hash',true,0,40,40,1,'REJECT','RECHAZADO',now()-interval '16 days',now()-interval '16 days',15)`);
+  await query(`UPDATE "DataCreditoAssessment" SET "retainedUntil"=(now() AT TIME ZONE 'UTC')-interval '1 day'
+    WHERE "percentageSolicitudId" IN ($1,$2)`,[approved.solicitudId,normal.solicitudId]);
+  await query(`UPDATE "CreditoBorrador" d SET "dataCreditoAssessmentId"=a.id FROM "DataCreditoAssessment" a
+    WHERE a."percentageSolicitudId"=d.id AND d.id IN ($1,$2)`,[approved.solicitudId,normal.solicitudId]);
+  const positions=async()=> (await query('SELECT * FROM "DataCreditoPercentageSequence" ORDER BY 1,2')).rows;
+  const existing=await positions();
+  assert.equal(await purgeExpiredDataCreditoAssessments(),2);
+  assert.equal(await purgeExpiredDataCreditoAssessments(),0);
+  assert.deepEqual(await positions(),existing);
+  assert.equal((await query('SELECT * FROM "DataCreditoPercentageDecision" WHERE "solicitudId" IN ($1,990001)',[approved.solicitudId])).rowCount,0);
+  assert.equal((await query('SELECT * FROM "DataCreditoPercentageAttempt" WHERE "solicitudId"=$1',[approved.solicitudId])).rowCount,0);
+  assert.equal((await query('SELECT * FROM "CreditoBorrador" WHERE id IN ($1,$2) AND "percentageContext" IS NOT NULL',
+    [approved.solicitudId,normal.solicitudId])).rowCount,0);
+  assert.equal(await findPercentageRejection(db(server.pool),rejected),rejected.solicitudId);
 });
