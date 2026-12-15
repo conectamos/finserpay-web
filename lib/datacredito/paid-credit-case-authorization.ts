@@ -47,7 +47,7 @@ async function source(db:Database,document:string,lockRows=false){
     EXISTS(SELECT 1 FROM "VeriffIdentityValidation" v WHERE v."draftId"=d."id") AS "hasVeriff"
     FROM "CreditoBorrador" d JOIN "Sede" s ON s."id"=d."sedeId"
     JOIN "DataCreditoAssessment" a ON a."id"=d."dataCreditoAssessmentId"
-    JOIN "DataCreditoAssessment" root ON root."id"=a."reusedFromAssessmentId"
+    JOIN "DataCreditoAssessment" root ON root."id"=COALESCE(a."reusedFromAssessmentId",a."id")
     JOIN "DataCreditoPolicyRevision" revision ON revision."id"=a."policyRevisionId" AND revision."version"=a."policyVersion"
     WHERE d."id"=$1 AND a."id"=$2::uuid AND root."id"=$3::uuid
       AND REGEXP_REPLACE(COALESCE(d."clienteDocumento",''),'[^0-9]','','g')=$4 AND a."documentHash"=$5 AND a."providerEnvironment"=$6
@@ -97,7 +97,20 @@ async function paymentState(db:Database,document:string,lockRows=false,excludeCr
 async function competition(db:Database,row:Pick<CaseRow,"documentHash"|"providerEnvironment"|"id">){
   const rows=await db.$queryRawUnsafe<Array<{blocked:boolean}>>(`SELECT (
     EXISTS(SELECT 1 FROM "DataCreditoAssessment" a WHERE a."documentHash"=$1 AND a."providerEnvironment"=$2 AND a."id" NOT IN ($4::uuid,$5::uuid)
-      AND ((a."status" IN ('PENDING','APROBADO','RECHAZADO') AND a."consumedAt" IS NULL AND a."expiresAt">clock_timestamp())
+      AND NOT (a."id"='2881164d-e84c-4811-9db0-08c89113cd1a'::uuid AND a."reusedFromAssessmentId"=$5::uuid
+        AND a."status"='RECHAZADO' AND a."decision"='RECHAZADO' AND a."providerStatus"='ACCEPTED' AND a."transactionCode"='01' AND a."errorCode" IS NULL AND a."offer"->>'decisionRule'='TOTAL_DELINQUENCY_THRESHOLD'
+        AND a."consumedAt" IS NULL AND a."creditId" IS NULL AND a."claimTokenHash" IS NULL
+        AND EXISTS(SELECT 1 FROM "DataCreditoAssessment" original WHERE original."id"=$5::uuid
+          AND original."documentHash"=a."documentHash" AND original."surnameHash"=a."surnameHash" AND original."platform"=a."platform" AND original."providerEnvironment"=a."providerEnvironment" AND original."score"=a."score")
+        AND EXISTS(SELECT 1 FROM "CreditoBorrador" withdrawn JOIN "Sede" withdrawn_site ON withdrawn_site."id"=withdrawn."sedeId" JOIN "CreditoBorrador" current_draft ON current_draft."id"=$6
+          WHERE withdrawn."id"=7908 AND withdrawn."estado"='CERRADO' AND withdrawn."closedReason"='DESISTIDA' AND withdrawn."creditoId" IS NULL
+            AND withdrawn."dataCreditoAssessmentId"=a."id" AND withdrawn."usuarioId"=a."userId" AND withdrawn."vendedorId" IS NOT DISTINCT FROM a."sellerId" AND withdrawn."sedeId"=a."sedeId" AND withdrawn_site."aliadoId" IS NOT DISTINCT FROM a."aliadoId"
+            AND REGEXP_REPLACE(COALESCE(withdrawn."clienteDocumento",''),'[^0-9]','','g')=REGEXP_REPLACE(COALESCE(current_draft."clienteDocumento",''),'[^0-9]','','g'))
+        AND NOT EXISTS(SELECT 1 FROM "CreditoBorrador" other_draft WHERE other_draft."id"<>7908 AND other_draft."dataCreditoAssessmentId"=a."id" AND other_draft."creditoId" IS NULL
+          AND COALESCE(other_draft."expiresAt",other_draft."createdAt"+INTERVAL '15 days')>clock_timestamp()
+          AND (other_draft."estado"='ABIERTO' OR (other_draft."estado"='CERRADO' AND other_draft."closedReason"='RECHAZADA'))))
+      AND ((a."id"='2881164d-e84c-4811-9db0-08c89113cd1a'::uuid AND (a."consumedAt" IS NOT NULL OR a."creditId" IS NOT NULL OR a."claimTokenHash" IS NOT NULL))
+        OR (a."status" IN ('PENDING','APROBADO','RECHAZADO') AND a."consumedAt" IS NULL AND a."expiresAt">clock_timestamp())
         OR (a."claimTokenHash" IS NOT NULL AND a."claimExpiresAt">clock_timestamp())
         OR (a."consumedAt" IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "Credito" c WHERE c."id"=a."creditId" AND (c."estado"='ANULADO' OR c."montoCredito"<=GREATEST(0,COALESCE((SELECT SUM(p."valor") FROM "CreditoAbono" p WHERE p."creditoId"=c."id" AND p."estado"<>'ANULADO'),0)))))))
     OR EXISTS(SELECT 1 FROM "CreditRiskException" e WHERE e."documentHash"=$1 AND e."providerEnvironment"=$2 AND e."revokedAt" IS NULL AND

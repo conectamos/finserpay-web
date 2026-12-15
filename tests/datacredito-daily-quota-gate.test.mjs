@@ -16,6 +16,7 @@ import {
 import { resolveMissingAssessmentGateView } from "../lib/datacredito/resume-gate.ts";
 import { normalizeSolicitudFilters, resolveSolicitudStage, SOLICITUD_STATE_LABELS } from "../lib/solicitudes.ts";
 import { formatQuotaRehabilitationDate } from "../lib/datacredito/quota-rehabilitation-date.ts";
+import { isPaidCreditCaseScope } from "../lib/datacredito/paid-credit-case-scope.ts";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)) } });
 const { hasCurrentCreditOriginationTerms, CREDIT_CURRENT_ORIGINATION_TERMS_ERROR_CODE } = jiti("../lib/credit-current-origination-terms.ts");
@@ -198,7 +199,7 @@ function createGateHarness({ responses = [], overrides = {}, callbacks = ["check
     onApprovedRef: { current: (result) => approvals.push(result) },
     showApproved: (result) => { state.view = "approved"; approvals.push(result); },
     finishBypass: () => { state.view = "bypassing"; },
-    resolveMissingAssessmentGateView,
+    resolveMissingAssessmentGateView, isPaidCreditCaseScope,
     DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT, DATACREDITO_MAX_INSTALLMENT_COUNT,
     CONSENT_ATTESTATION: "Autorización del titular requerida",
     URLSearchParams, Response, DOMException, Date, AbortController, console,

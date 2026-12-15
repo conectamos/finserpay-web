@@ -44,8 +44,7 @@ async function fixture(){
  const savedOffer={initialPaymentPercentage:10,suretyPercentage:60,maxFinancedAmount:1800000,installmentCount:16,maxInstallmentAmount:null,policyVersion:14,financialSettings:policy.DEFAULT_ARES_POLICY_FINANCIAL_SETTINGS,decisionRule:'TOTAL_DELINQUENCY_THRESHOLD',telcoRejectionThresholdCop:1000000,totalDelinquencyRejectionThresholdCop:1500000,riskMetricVersion:'MIDECISOR_PN_MILES_COP_V1'};
  await pg.query('INSERT INTO "DataCreditoPolicyRevision" VALUES($1,14,$2)',[revision,JSON.stringify({bands})]);
  await pg.query('INSERT INTO "DataCreditoAssessment"("id","documentHash","surnameHash","offer") VALUES($1,\'document:1234567\',\'surname:PRUEBA\',$2)',[root,JSON.stringify(savedOffer)]);
- await pg.query('INSERT INTO "DataCreditoAssessment"("id","documentHash","surnameHash","offer","reusedFromAssessmentId") VALUES($1,\'document:1234567\',\'surname:PRUEBA\',$2,$3)',[aid,JSON.stringify(savedOffer),root]);
- await pg.query('INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId") VALUES(7908,$1)',[aid]);
+ await pg.query('INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId") VALUES(7909,$1)',[aid]);
  const calls=[];let blacklisted=false;
  const db={
   $queryRawUnsafe:async(sql,...args)=>{calls.push(sql);return(await pg.query(sql,args)).rows;},
@@ -66,8 +65,8 @@ async function fixture(){
   if(name==='./paid-credit-case-display-sql')return projection;
   return require(name);
  },Date,Number,String,Array,Object,Set,JSON,Buffer,Error,RegExp,console});
- const match={solicitudId:7908,assessmentId:aid,documentNumber:'1234567',firstSurname:'PRUEBA',platform:'ANDROID',providerEnvironment:'production',userId:2,sellerId:null,sedeId:3,aliadoId:2};
- const input={documentNumber:'1234567',solicitudId:7908,assessmentId:aid,maxFinancedAmount:1500000,reason:'Cliente con crédito anterior pagado, autorización individual del administrador.',riskAcknowledged:true,mutationId:randomUUID(),actorUserId:1};
+ const match={solicitudId:7909,assessmentId:aid,documentNumber:'1234567',firstSurname:'PRUEBA',platform:'ANDROID',providerEnvironment:'production',userId:2,sellerId:null,sedeId:3,aliadoId:2};
+ const input={documentNumber:'1234567',solicitudId:7909,assessmentId:aid,maxFinancedAmount:1500000,reason:'Cliente con crédito anterior pagado, autorización individual del administrador.',riskAcknowledged:true,mutationId:randomUUID(),actorUserId:1};
  return{pg,db,calls,operations:loaded.exports,input,match,setBlacklisted:value=>blacklisted=value};
 }
 test('autoridad nominal, pago real, términos originales, sin cambiar evaluación ni políticas',async()=>{
@@ -84,7 +83,7 @@ test('autoridad nominal, pago real, términos originales, sin cambiar evaluació
   assert.equal((await f.operations.createPaidCreditRiskException(f.input)).idempotent,true);
   const after=await f.operations.previewPaidCreditRiskException('1234567',1);assert.equal(after.alreadyAuthorized,true);assert.equal(after.offer.maxFinancedAmount,1500000);
   assert.ok(await f.operations.getActivePaidCreditCaseAuthorization(f.match));
-  assert.equal(await f.operations.getActivePaidCreditCaseAuthorization({...f.match,solicitudId:7909}),null);
+  assert.equal(await f.operations.getActivePaidCreditCaseAuthorization({...f.match,solicitudId:7908}),null);
   await assert.rejects(f.pg.query('UPDATE "PaidCreditCaseAuthorization" SET "maxFinancedAmount"=2000000'),/immutable|check constraint/);
   await assert.rejects(f.pg.query('DELETE FROM "PaidCreditCaseAuthorizationAudit"'),/immutable/);
   await f.pg.exec(ddl);
@@ -94,15 +93,15 @@ test('falla cerrada ante otro caso, monto, administrador, pago incompleto, firma
  for(const variant of ['other-case','amount','risk','actor','payment','annulled-payment','outstanding','signed','veriff','source-rule','root-consumed','blacklist','competitor']){
   const f=await fixture();try{
    const input={...f.input};
-   if(variant==='other-case')input.solicitudId=7909;
+   if(variant==='other-case')input.solicitudId=7908;
    if(variant==='amount')input.maxFinancedAmount=1500001;
    if(variant==='risk')input.riskAcknowledged=false;
    if(variant==='actor')input.actorUserId=2;
    if(variant==='payment')await f.pg.exec('UPDATE "CreditoAbono" SET "valor"=999999');
    if(variant==='annulled-payment')await f.pg.exec(`UPDATE "CreditoAbono" SET "estado"='ANULADO'`);
    if(variant==='outstanding')await f.pg.exec('INSERT INTO "Credito"("id") VALUES(43)');
-   if(variant==='signed')await f.pg.exec('INSERT INTO "FirmaSeguroProcess" VALUES(7908)');
-   if(variant==='veriff')await f.pg.exec('INSERT INTO "VeriffIdentityValidation" VALUES(7908)');
+   if(variant==='signed')await f.pg.exec('INSERT INTO "FirmaSeguroProcess" VALUES(7909)');
+   if(variant==='veriff')await f.pg.exec('INSERT INTO "VeriffIdentityValidation" VALUES(7909)');
    if(variant==='source-rule')await f.pg.query('UPDATE "DataCreditoAssessment" SET "offer"=jsonb_set("offer",\'{decisionRule}\',\'"SCORE_BAND"\') WHERE "id"=$1',[aid]);
    if(variant==='root-consumed')await f.pg.query('UPDATE "DataCreditoAssessment" SET "consumedAt"=CURRENT_TIMESTAMP,"creditId"=42 WHERE "id"=$1',[root]);
    if(variant==='blacklist')f.setBlacklisted(true);
@@ -141,5 +140,48 @@ test('anulación posterior de recibo, vencimiento de raíz o modificación de sc
    if(variant==='scope')await f.pg.exec('UPDATE "CreditoBorrador" SET "usuarioId"=99');
    assert.equal(await f.operations.getActivePaidCreditCaseAuthorization(f.match),null,variant);
   }finally{await f.pg.close();}
+ }
+});
+
+test('solo se omite el clon exacto de la solicitud desistida, sin reservas, consumo ni otros borradores vigentes',async()=>{
+ for(const variant of ['withdrawn','claimed','consumed','another-open','another-rejected','not-withdrawn']){
+  const f=await fixture();try{
+   const oldId='2881164d-e84c-4811-9db0-08c89113cd1a';
+   await f.pg.query(`INSERT INTO "DataCreditoAssessment"("id","documentHash","surnameHash","offer","reusedFromAssessmentId") SELECT $1,"documentHash","surnameHash","offer","id" FROM "DataCreditoAssessment" WHERE "id"=$2`,[oldId,root]);
+   await f.pg.query(`UPDATE "DataCreditoAssessment" SET "userId"=1,"sellerId"=7,"sedeId"=1,"aliadoId"=1 WHERE "id"=$1`,[oldId]);
+   await f.pg.query(`INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId","closedReason","usuarioId","vendedorId","sedeId") VALUES(7908,$1,'DESISTIDA',1,7,1)`,[oldId]);
+   if(variant==='claimed')await f.pg.query(`UPDATE "DataCreditoAssessment" SET "claimTokenHash"='fictitious',"claimExpiresAt"=CURRENT_TIMESTAMP+INTERVAL '5 minutes' WHERE "id"=$1`,[oldId]);
+   if(variant==='consumed')await f.pg.query('UPDATE "DataCreditoAssessment" SET "consumedAt"=CURRENT_TIMESTAMP,"creditId"=42 WHERE "id"=$1',[oldId]);
+   if(variant==='another-open')await f.pg.query(`INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId","estado","closedReason") VALUES(7910,$1,'ABIERTO',NULL)`,[oldId]);
+   if(variant==='another-rejected')await f.pg.query(`INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId") VALUES(7910,$1)`,[oldId]);
+   if(variant==='not-withdrawn')await f.pg.exec(`UPDATE "CreditoBorrador" SET "closedReason"='RECHAZADA' WHERE "id"=7908`);
+   if(variant==='withdrawn'){
+    const result=await f.operations.createPaidCreditRiskException(f.input);assert.equal(result.exception.solicitudId,7909);
+    const claim=await f.operations.claimPaidCreditCaseAuthorization({...f.match,exceptionId:result.exception.id});assert.ok(claim);
+   }else await assert.rejects(f.operations.createPaidCreditRiskException(f.input),undefined,variant);
+  }finally{await f.pg.close();}
+ }
+});
+
+test('remapea únicamente el esquema anterior vacío y preserva cualquier autorización o auditoría existente',async()=>{
+ const oldId='2881164d-e84c-4811-9db0-08c89113cd1a';
+ const oldSchema=ddl.slice(0,ddl.indexOf('-- Remap')).replaceAll('"solicitudId"=7909','"solicitudId"=7908').replaceAll(`"assessmentId"='${root}'::uuid`,`"assessmentId"='${oldId}'::uuid`)+ '\nCOMMIT;';
+ for(const variant of ['empty','grant','audit']){
+  const pg=new PGlite();try{
+   await pg.exec(oldSchema);
+   const id=randomUUID();
+   if(variant==='grant')await pg.query(`INSERT INTO "PaidCreditCaseAuthorization" ("id","mutationId","requestHash","solicitudId","assessmentId","rootAssessmentId","documentHash","surnameHash","platform","providerEnvironment","userId","sedeId","actorUserId","reason","riskAcknowledged","paidCreditId","maxFinancedAmount","policyVersion","policyRevisionId","offer","sourceDecisionRule","providerStatus","transactionCode","expiresAt") VALUES($1,$2,'fixture',7908,$3,$4,'hash','surname','ANDROID','production',2,3,1,'Autorización anterior ficticia',TRUE,42,1500000,14,$5,'{"maxFinancedAmount":1500000}','TOTAL_DELINQUENCY_THRESHOLD','ACCEPTED','01',CURRENT_TIMESTAMP+INTERVAL '1 day')`,[id,randomUUID(),oldId,root,revision]);
+   if(variant==='audit')await pg.query(`INSERT INTO "PaidCreditCaseAuthorizationAudit" ("authorizationId","action","actorUserId","solicitudId","assessmentId","documentHash") VALUES($1,'AUTHORIZED',1,7908,$2,'hash')`,[id,oldId]);
+   if(variant==='empty'){
+    await pg.exec(ddl);
+    const definitions=(await pg.query(`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conname IN ('PaidCreditCaseAuthorization_solicitudId_check','PaidCreditCaseAuthorization_assessmentId_check','PaidCreditCaseAuthorizationAudit_solicitudId_check','PaidCreditCaseAuthorizationAudit_assessmentId_check')`)).rows.map(r=>r.definition);
+    assert.equal(definitions.length,4);assert.equal(definitions.filter(d=>d.includes('7909')).length,2);assert.equal(definitions.filter(d=>d.includes(root)).length,2);
+   }else{
+    await assert.rejects(pg.exec(ddl),/not empty|unexpected constraints/);await pg.exec('ROLLBACK');
+    const definition=(await pg.query(`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conname='PaidCreditCaseAuthorization_solicitudId_check'`)).rows[0].definition;
+    assert.match(definition,/7908/);
+    assert.equal((await pg.query(`SELECT COUNT(*)::int AS n FROM "${variant==='grant'?'PaidCreditCaseAuthorization':'PaidCreditCaseAuthorizationAudit'}"`)).rows[0].n,1);
+   }
+  }finally{await pg.close();}
  }
 });

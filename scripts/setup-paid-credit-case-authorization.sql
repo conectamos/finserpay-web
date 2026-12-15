@@ -3,8 +3,8 @@ BEGIN;
 -- central administrator. Existing risk exceptions and policies stay untouched.
 CREATE TABLE IF NOT EXISTS "PaidCreditCaseAuthorization" (
   "id" UUID PRIMARY KEY, "mutationId" UUID NOT NULL UNIQUE, "requestHash" TEXT NOT NULL,
-  "solicitudId" INTEGER NOT NULL UNIQUE CHECK ("solicitudId"=7908),
-  "assessmentId" UUID NOT NULL UNIQUE CHECK ("assessmentId"='2881164d-e84c-4811-9db0-08c89113cd1a'::uuid),
+  "solicitudId" INTEGER NOT NULL UNIQUE CHECK ("solicitudId"=7909),
+  "assessmentId" UUID NOT NULL UNIQUE CHECK ("assessmentId"='27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid),
   "rootAssessmentId" UUID NOT NULL CHECK ("rootAssessmentId"='27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid),
   "documentHash" TEXT NOT NULL, "surnameHash" TEXT NOT NULL,
   "platform" TEXT NOT NULL CHECK ("platform"='ANDROID'), "providerEnvironment" TEXT NOT NULL,
@@ -31,10 +31,34 @@ CREATE TABLE IF NOT EXISTS "PaidCreditCaseAuthorization" (
 CREATE TABLE IF NOT EXISTS "PaidCreditCaseAuthorizationAudit" (
   "id" BIGSERIAL PRIMARY KEY, "authorizationId" UUID NOT NULL,
   "action" TEXT NOT NULL CHECK ("action" IN ('AUTHORIZED','CLAIMED','RELEASED','CONSUMED','REVOKED')),
-  "actorUserId" INTEGER, "solicitudId" INTEGER NOT NULL CHECK ("solicitudId"=7908),
-  "assessmentId" UUID NOT NULL CHECK ("assessmentId"='2881164d-e84c-4811-9db0-08c89113cd1a'::uuid),
+  "actorUserId" INTEGER, "solicitudId" INTEGER NOT NULL CHECK ("solicitudId"=7909),
+  "assessmentId" UUID NOT NULL CHECK ("assessmentId"='27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid),
   "documentHash" TEXT NOT NULL, "createdAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+-- Remap only the unused authority schema after the administrator desisted the
+-- previous request. Never transfer, edit, or remove any granted decision/audit.
+DO $$ DECLARE old_checks INTEGER; BEGIN
+  SELECT COUNT(*) INTO old_checks FROM pg_constraint c
+  WHERE (c.conrelid='"PaidCreditCaseAuthorization"'::regclass AND
+    ((c.conname='PaidCreditCaseAuthorization_solicitudId_check' AND pg_get_constraintdef(c.oid) LIKE '%7908%')
+      OR (c.conname='PaidCreditCaseAuthorization_assessmentId_check' AND pg_get_constraintdef(c.oid) LIKE '%2881164d-e84c-4811-9db0-08c89113cd1a%')))
+    OR (c.conrelid='"PaidCreditCaseAuthorizationAudit"'::regclass AND
+    ((c.conname='PaidCreditCaseAuthorizationAudit_solicitudId_check' AND pg_get_constraintdef(c.oid) LIKE '%7908%')
+      OR (c.conname='PaidCreditCaseAuthorizationAudit_assessmentId_check' AND pg_get_constraintdef(c.oid) LIKE '%2881164d-e84c-4811-9db0-08c89113cd1a%')));
+  IF old_checks>0 THEN
+    IF old_checks<>4 OR EXISTS(SELECT 1 FROM "PaidCreditCaseAuthorization") OR EXISTS(SELECT 1 FROM "PaidCreditCaseAuthorizationAudit") THEN
+      RAISE EXCEPTION 'The previous individual authority schema is not empty or has unexpected constraints';
+    END IF;
+    ALTER TABLE "PaidCreditCaseAuthorization" DROP CONSTRAINT "PaidCreditCaseAuthorization_solicitudId_check";
+    ALTER TABLE "PaidCreditCaseAuthorization" DROP CONSTRAINT "PaidCreditCaseAuthorization_assessmentId_check";
+    ALTER TABLE "PaidCreditCaseAuthorizationAudit" DROP CONSTRAINT "PaidCreditCaseAuthorizationAudit_solicitudId_check";
+    ALTER TABLE "PaidCreditCaseAuthorizationAudit" DROP CONSTRAINT "PaidCreditCaseAuthorizationAudit_assessmentId_check";
+    ALTER TABLE "PaidCreditCaseAuthorization" ADD CONSTRAINT "PaidCreditCaseAuthorization_solicitudId_check" CHECK ("solicitudId"=7909);
+    ALTER TABLE "PaidCreditCaseAuthorization" ADD CONSTRAINT "PaidCreditCaseAuthorization_assessmentId_check" CHECK ("assessmentId"='27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid);
+    ALTER TABLE "PaidCreditCaseAuthorizationAudit" ADD CONSTRAINT "PaidCreditCaseAuthorizationAudit_solicitudId_check" CHECK ("solicitudId"=7909);
+    ALTER TABLE "PaidCreditCaseAuthorizationAudit" ADD CONSTRAINT "PaidCreditCaseAuthorizationAudit_assessmentId_check" CHECK ("assessmentId"='27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid);
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS "PaidCreditCaseAuthorizationAudit_authority_idx"
   ON "PaidCreditCaseAuthorizationAudit" ("authorizationId","id");
 CREATE OR REPLACE FUNCTION "FinserProtectPaidCreditCaseAuthorization"() RETURNS TRIGGER AS $$

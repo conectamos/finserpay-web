@@ -62,6 +62,7 @@ function mountConsole(sourceName, fetch, { renderTabChildren = false } = {}) {
       if (name === "./credit-parameters.module.css") return { default: controls };
       if (name === "@/app/_components/finser-confirm-dialog") return { default: "ConfirmDialog" };
       if (name === "@/lib/datacredito/policy-band-removal") return removalModule.exports;
+      if (name === "@/app/dashboard/parametros-credito/individual-credit-authorization-console") return { default: "IndividualCreditAuthorizationConsole" };
       if (name.endsWith("/manual-credit-cap-console") || name.endsWith("/second-credit-authorization-console")) {
         const isManual = name.endsWith("/manual-credit-cap-console");
         if (!renderTabChildren) return { default: isManual ? "ManualCreditCapConsole" : "SecondCreditAuthorizationConsole" };
@@ -1132,10 +1133,10 @@ test("tab keyboard navigation supports arrows, Home and End with one selected ta
     assert.equal(selected[0].props.id, focusedId);
     assert.equal(h.all(node => node.props?.role === "tab" && node.props.tabIndex === 0).length, 1);
   }
-  await press("End", "datacredito-policies-tab"); assert.equal(focusedId, "datacredito-second-credit-tab");
-  await press("Home", "datacredito-second-credit-tab"); assert.equal(focusedId, "datacredito-policies-tab");
-  await press("ArrowLeft", "datacredito-policies-tab"); assert.equal(focusedId, "datacredito-second-credit-tab");
-  await press("ArrowRight", "datacredito-second-credit-tab"); assert.equal(focusedId, "datacredito-policies-tab");
+  await press("End", "datacredito-policies-tab"); assert.equal(focusedId, "datacredito-individual-authorizations-tab");
+  await press("Home", "datacredito-individual-authorizations-tab"); assert.equal(focusedId, "datacredito-policies-tab");
+  await press("ArrowLeft", "datacredito-policies-tab"); assert.equal(focusedId, "datacredito-individual-authorizations-tab");
+  await press("ArrowRight", "datacredito-individual-authorizations-tab"); assert.equal(focusedId, "datacredito-policies-tab");
   assert.equal(requests.length, 1);
 });
 

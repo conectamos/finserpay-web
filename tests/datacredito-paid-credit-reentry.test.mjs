@@ -110,7 +110,7 @@ async function addCaseAuthority(pg, state = "active") {
   const consumed = ["consumed", "paid", "annulled"].includes(state);
   await pg.query(`INSERT INTO "PaidCreditCaseAuthorization"
     ("id","mutationId","requestHash","solicitudId","assessmentId","rootAssessmentId","documentHash","surnameHash","platform","providerEnvironment","userId","sedeId","actorUserId","reason","riskAcknowledged","paidCreditId","maxFinancedAmount","policyVersion","policyRevisionId","offer","sourceDecisionRule","providerStatus","transactionCode","createdAt","expiresAt","claimTokenHash","claimExpiresAt","consumedAt","creditId")
-    VALUES($1,$2,'fixture',7908,'2881164d-e84c-4811-9db0-08c89113cd1a','27d9c5c1-ed96-40c5-8a3c-bd409159c990',$3,'surname','ANDROID','production',77,79,1,'Autorización individual ficticia para prueba',TRUE,1,1500000,14,$4,'{"maxFinancedAmount":1500000}','TOTAL_DELINQUENCY_THRESHOLD','ACCEPTED','01',
+    VALUES($1,$2,'fixture',7909,'27d9c5c1-ed96-40c5-8a3c-bd409159c990','27d9c5c1-ed96-40c5-8a3c-bd409159c990',$3,'surname','ANDROID','production',77,79,1,'Autorización individual ficticia para prueba',TRUE,1,1500000,14,$4,'{"maxFinancedAmount":1500000}','TOTAL_DELINQUENCY_THRESHOLD','ACCEPTED','01',
       CURRENT_TIMESTAMP-INTERVAL '2 days',CASE WHEN $5 THEN CURRENT_TIMESTAMP-INTERVAL '1 day' ELSE CURRENT_TIMESTAMP+INTERVAL '1 day' END,
       CASE WHEN $5 THEN 'fictitious-case-claim' END,CASE WHEN $5 THEN CURRENT_TIMESTAMP+INTERVAL '5 minutes' END,
       CASE WHEN $6 THEN CURRENT_TIMESTAMP END,CASE WHEN $6 THEN 1 END)`,

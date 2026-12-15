@@ -112,7 +112,7 @@ async function hasCompetition(db: Database, row: CreditRiskExceptionRow) {
 }async function activeException(input: Omit<Match, "firstSurname"> & { firstSurname?: string }, db: Database) {
   // This independent, nominal authority does not relax the original exception
   // table, source guards, or any other rejected customer's eligibility.
-  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+  if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).getActivePaidCreditCaseAuthorization(input, db);
   }
   if (input.assessmentId !== SINGLE_CASE_RISK_ASSESSMENT_ID || input.solicitudId !== SINGLE_CASE_RISK_SOLICITUD_ID || !uuid(input.assessmentId) || !Number.isInteger(input.solicitudId) || input.solicitudId < 1 || !/^\d{3,13}$/.test(input.documentNumber)) return null;
@@ -241,7 +241,7 @@ export async function createSingleCaseCreditRiskException(input: {
   });
 }
 export async function claimCreditRiskException(input: Match & { exceptionId: string; actorUserId?: number }) {
-  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+  if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).claimPaidCreditCaseAuthorization(input);
   }
   if (!uuid(input.exceptionId)) return null;
@@ -258,7 +258,7 @@ export async function claimCreditRiskException(input: Match & { exceptionId: str
   });
 }
 export async function consumeCreditRiskException(input: Match & {exceptionId:string;claimToken:string;creditId:number;actorUserId?:number},tx:Prisma.TransactionClient) {
-  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+  if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).consumePaidCreditCaseAuthorization(input, tx);
   }
   if(!uuid(input.exceptionId)||!input.claimToken||!Number.isInteger(input.creditId)||input.creditId<1)return false;
@@ -273,7 +273,7 @@ export async function consumeCreditRiskException(input: Match & {exceptionId:str
   await audit(tx,normalizeRow(rows[0]),"CONSUMED",input.actorUserId??null);return true;
 }
 export async function releaseCreditRiskException(input: Match & {exceptionId:string;claimToken:string;actorUserId?:number}) {
-  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+  if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).releasePaidCreditCaseAuthorization(input);
   }
   if(!uuid(input.exceptionId)||!input.claimToken)return;

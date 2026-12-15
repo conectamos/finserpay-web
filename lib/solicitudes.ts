@@ -499,8 +499,8 @@ function hasPaidCreditCaseAuthority(signals: SolicitudSignals) {
   // Keep this dependency-free read model bound to the same single grant. The
   // server derives the flag from activePaidCreditCaseSql, never request input.
   return signals.creditRejectedCaseAuthorized === true && signals.draftState === "ABIERTO" &&
-    signals.solicitudId === 7908 &&
-    signals.dataCreditoAssessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a";
+    signals.solicitudId === 7909 &&
+    signals.dataCreditoAssessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990";
 }
 
 export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState {

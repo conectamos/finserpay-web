@@ -9,11 +9,11 @@ export function activePaidCreditCaseSql(input: {
   return `EXISTS (
     SELECT 1 FROM "PaidCreditCaseAuthorization" paid_case
     WHERE paid_case."id" = ${d}."creditRiskExceptionId"
-      AND paid_case."solicitudId" = ${d}."id" AND paid_case."solicitudId" = 7908
+      AND paid_case."solicitudId" = ${d}."id" AND paid_case."solicitudId" = 7909
       AND paid_case."assessmentId" = ${a}."id"
-      AND paid_case."assessmentId" = '2881164d-e84c-4811-9db0-08c89113cd1a'::uuid
+      AND paid_case."assessmentId" = '27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid
       AND paid_case."rootAssessmentId" = '27d9c5c1-ed96-40c5-8a3c-bd409159c990'::uuid
-      AND ${a}."reusedFromAssessmentId" = paid_case."rootAssessmentId"
+      AND COALESCE(${a}."reusedFromAssessmentId", ${a}."id") = paid_case."rootAssessmentId"
       AND paid_case."documentHash" = ${a}."documentHash"
       AND paid_case."surnameHash" = ${a}."surnameHash"
       AND paid_case."platform" = 'ANDROID' AND ${a}."platform" = paid_case."platform"
