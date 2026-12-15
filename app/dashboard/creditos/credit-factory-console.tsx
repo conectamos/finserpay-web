@@ -14382,7 +14382,7 @@ export default function CreditFactoryConsole({
                             {dataCreditoInternalException ? "Autorización interna excepcional" : "Consulta DataCrédito aprobada"}
                           </p>
                           <p className="mt-1 text-sm leading-6 text-slate-600">
-                            {dataCreditoInternalException ? "DataCrédito conserva el resultado no evaluado. Veriff, firma y entrega son obligatorios." : "Completa y confirma la información del cliente."}
+                            {dataCreditoInternalException ? "DataCrédito conserva su resultado original. Veriff, firma y entrega son obligatorios." : "Completa y confirma la información del cliente."}
                           </p>
                         </div>
                       </div>

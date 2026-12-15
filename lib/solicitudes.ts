@@ -72,6 +72,9 @@ export type SolicitudSignals = {
   dataCreditoStatus?: string | null;
   dataCreditoErrorCode?: string | null;
   creditRiskExceptionAuthorized?: boolean;
+  creditRejectedCaseAuthorized?: boolean;
+  solicitudId?: number;
+  dataCreditoAssessmentId?: string | null;
   veriffStatus?: string | null;
   firmaStatus?: string | null;
   firmaLastError?: string | null;
@@ -492,6 +495,14 @@ function normalized(value: unknown) {
   return compactText(value, 80).toUpperCase();
 }
 
+function hasPaidCreditCaseAuthority(signals: SolicitudSignals) {
+  // Keep this dependency-free read model bound to the same single grant. The
+  // server derives the flag from activePaidCreditCaseSql, never request input.
+  return signals.creditRejectedCaseAuthorized === true && signals.draftState === "ABIERTO" &&
+    signals.solicitudId === 7908 &&
+    signals.dataCreditoAssessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a";
+}
+
 export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState {
   const creditState = normalized(signals.creditState);
   const draftState = normalized(signals.draftState);
@@ -519,7 +530,7 @@ export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState
     return "CANCELADA";
   }
 
-  if (dataCreditoStatus === "RECHAZADO" || closedReason === "RECHAZADA") {
+  if ((dataCreditoStatus === "RECHAZADO" || closedReason === "RECHAZADA") && !hasPaidCreditCaseAuthority(signals)) {
     return "RECHAZADA";
   }
 
@@ -549,7 +560,7 @@ export function resolveSolicitudProcessStage(
   if (!dataCreditoStatus || dataCreditoStatus === "PENDING") {
     return "CONSULTA_PENDIENTE";
   }
-  if (dataCreditoStatus !== "APROBADO" && !signals.creditRiskExceptionAuthorized) return "CONSULTA_PENDIENTE";
+  if (dataCreditoStatus !== "APROBADO" && !signals.creditRiskExceptionAuthorized && !hasPaidCreditCaseAuthority(signals)) return "CONSULTA_PENDIENTE";
   if (
     ["SIGNED", "COMPLETED", "COMPLETADO", "FIRMADO"].includes(firmaStatus) ||
     currentStep >= 5

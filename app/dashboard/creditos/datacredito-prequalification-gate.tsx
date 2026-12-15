@@ -1,5 +1,6 @@
 "use client";
 import type { DataCreditoIdentity } from "@/lib/datacredito/identity";
+import { isPaidCreditCaseScope } from "@/lib/datacredito/paid-credit-case-scope";
 
 import Image from "next/image";
 import Link from "next/link";
@@ -267,8 +268,17 @@ function normalizeApprovedAssessment(
     payload.creditAuthorization.source === "INTERNAL_EXCEPTION"
       ? payload.creditAuthorization : null;
   const exceptionId = authorization ? readString(authorization.exceptionId) : null;
+  if (String(source.status || "").toUpperCase() === "RECHAZADO" && !authorization) return null;
+  const authorizedRejectedCase = String(source.status || "").toUpperCase() === "RECHAZADO" &&
+    isPaidCreditCaseScope({
+      solicitudId: fallback.solicitudId,
+      assessmentId: fallback.assessmentId || readString(source.assessmentId),
+    }) && isPaidCreditCaseScope({
+      solicitudId: readNumber(authorization?.solicitudId),
+      assessmentId: readString(source.assessmentId) || readString(source.id),
+    });
   if (authorization && (
-    String(source.status || "").toUpperCase() !== "NO_EVALUADO" ||
+    (String(source.status || "").toUpperCase() !== "NO_EVALUADO" && !authorizedRejectedCase) ||
     !exceptionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(exceptionId) ||
     !fallback.solicitudId || readNumber(authorization.solicitudId) !== fallback.solicitudId ||
     readString(authorization.assessmentId) !== (fallback.assessmentId || readString(source.assessmentId)) ||
@@ -384,7 +394,12 @@ function normalizeDecision(payload: JsonRecord) {
     .trim()
     .toUpperCase();
 
-  if (value === "NO_EVALUADO" && isRecord(payload.creditAuthorization) &&
+  const rejectedCase = value === "RECHAZADO" && isRecord(payload.creditAuthorization) &&
+    isPaidCreditCaseScope({
+      solicitudId: readNumber(payload.creditAuthorization.solicitudId),
+      assessmentId: readString(payload.creditAuthorization.assessmentId),
+    });
+  if ((value === "NO_EVALUADO" || rejectedCase) && isRecord(payload.creditAuthorization) &&
       payload.creditAuthorization.source === "INTERNAL_EXCEPTION") return "INTERNAL_EXCEPTION";
   if (value === "APROBADO" || value === "APPROVED") return "APROBADO";
   if (value === "RECHAZADO" || value === "REJECTED") return "RECHAZADO";

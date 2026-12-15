@@ -21,6 +21,7 @@ import {
   type DataCreditoAssessmentScope,
 } from "@/lib/datacredito/storage";
 import { isAdminRole } from "@/lib/roles";
+import { isPaidCreditCaseScope } from "@/lib/datacredito/paid-credit-case-scope";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import {
   canOperateSolicitud,
@@ -329,7 +330,9 @@ export async function GET(request: Request, context: RouteContext) {
       }, { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0" } });
     }
 
-    if (row.status === "NO_EVALUADO" && draftId && requestedDraft) {
+    if ((row.status === "NO_EVALUADO" ||
+        (row.status === "RECHAZADO" && isPaidCreditCaseScope({ solicitudId: draftId, assessmentId: row.id }))) &&
+        draftId && requestedDraft) {
       // The provider result remains immutable. A separate, scoped internal
       // authorization may permit this exact draft to continue without a query.
       const { getCreditRiskAuthorizationForDraft } = await import("@/lib/datacredito/risk-exception");
@@ -402,7 +405,8 @@ export async function PATCH(request: Request, context: RouteContext) {
   try {
     const input = await request.json();
     let authorizedDraftId: number | undefined;
-    if (row.status === "NO_EVALUADO") {
+    if (row.status === "NO_EVALUADO" ||
+        (row.status === "RECHAZADO" && isPaidCreditCaseScope({ solicitudId: Number(input.draftId), assessmentId: row.id }))) {
       const draftId = Number(input.draftId);
       if (!isFinserPayCentralAlly(user.aliadoAccesoCodigo) || !Number.isSafeInteger(draftId) || draftId <= 0) {
         return NextResponse.json({ error: "Requiere revisión del administrador central de la solicitud autorizada" }, { status: 403 });

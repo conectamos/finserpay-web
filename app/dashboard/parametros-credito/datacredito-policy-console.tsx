@@ -21,6 +21,7 @@ import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { applyPolicyBandRemoval, getPolicyBandRemovalPlan } from "@/lib/datacredito/policy-band-removal";
 import ManualCreditCapConsole from "@/app/dashboard/parametros-credito/manual-credit-cap-console";
 import SecondCreditAuthorizationConsole from "@/app/dashboard/parametros-credito/second-credit-authorization-console";
+import IndividualCreditAuthorizationConsole from "@/app/dashboard/parametros-credito/individual-credit-authorization-console";
 import {
   DATACREDITO_MAX_SCORE,
   DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT,
@@ -1838,7 +1839,7 @@ function PlatformEditor({
   );
 }
 
-type PolicyConsoleTab = "POLICIES" | "ASSIGNMENTS" | "DOCUMENT_LIMITS" | "SECOND_CREDIT";
+type PolicyConsoleTab = "POLICIES" | "ASSIGNMENTS" | "DOCUMENT_LIMITS" | "SECOND_CREDIT" | "INDIVIDUAL_AUTHORIZATIONS";
 
 function PriorityRuleEditor({
   rules,
@@ -3582,6 +3583,18 @@ export default function DatacreditoPolicyConsole() {
           <FileText className="h-5 w-5" aria-hidden="true" />
           Segundo crédito
         </button>
+        <button
+          id="datacredito-individual-authorizations-tab"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "INDIVIDUAL_AUTHORIZATIONS"}
+          tabIndex={activeTab === "INDIVIDUAL_AUTHORIZATIONS" ? 0 : -1}
+          aria-controls="datacredito-individual-authorizations-panel"
+          onClick={() => switchTab("INDIVIDUAL_AUTHORIZATIONS")}
+        >
+          <FileText className="h-5 w-5" aria-hidden="true" />
+          Habilitación de venta
+        </button>
       </Tabs>
 
       {visitedTabs.includes("POLICIES") ? (
@@ -4394,6 +4407,17 @@ export default function DatacreditoPolicyConsole() {
           className={styles.tabContent}
         >
           <SecondCreditAuthorizationConsole />
+        </div>
+      ) : null}
+      {visitedTabs.includes("INDIVIDUAL_AUTHORIZATIONS") ? (
+        <div
+          id="datacredito-individual-authorizations-panel"
+          hidden={activeTab !== "INDIVIDUAL_AUTHORIZATIONS"}
+          role="tabpanel"
+          aria-labelledby="datacredito-individual-authorizations-tab"
+          className={styles.tabContent}
+        >
+          <IndividualCreditAuthorizationConsole />
         </div>
       ) : null}
 
