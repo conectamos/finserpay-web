@@ -9,6 +9,7 @@ import {
   type CollectionComponents,
 } from "@/lib/portfolio-collection-money";
 import { resolveOrdinaryPortfolioCollections } from "@/lib/portfolio-ordinary-collections";
+import { estimatePortfolioCollectionByPolicy } from "@/lib/portfolio-collection-policy";
 import { resolveRevisedPortfolioCollections } from "@/lib/portfolio-revised-collections";
 
 type CollectionPayment = { id: number; valor: number; fechaAbono: Date; observacion?: string | null };
@@ -28,6 +29,7 @@ export type PortfolioCollectionBreakdownResult = {
   estimated: CollectionComponents;
   unclassified: number;
   unclassifiedCredits: number;
+  policyEstimated: number;
 };
 
 const EARLY_PAYOFF_AMOUNT = /(?:^| - )Liquidacion anticipada - Capital pagado hoy (\d+(?:\.\d{1,2})?) - Saldo anterior \d+(?:\.\d{1,2})? - Condonado intereses\/fianza \d+(?:\.\d{1,2})?(?: - |$)/;
@@ -56,6 +58,7 @@ export function calculatePortfolioCollections(
   let total = 0;
   let unclassified = 0;
   let unclassifiedCredits = 0;
+  let policyEstimated = 0;
   const components = emptyCollectionComponents();
   const estimated = emptyCollectionComponents();
 
@@ -98,7 +101,12 @@ export function calculatePortfolioCollections(
       Number.isSafeInteger(allocation.estimated[key]) && allocation.estimated[key] >= 0);
     if (!valid) allocation = { confirmed: known, estimated: emptyCollectionComponents() };
 
-    const unresolved = paid - sumCollectionComponents(allocation.confirmed) - sumCollectionComponents(allocation.estimated);
+    const residual = paid - sumCollectionComponents(allocation.confirmed) - sumCollectionComponents(allocation.estimated);
+    const policy = estimatePortfolioCollectionByPolicy(item.credit, residual);
+    const policyTotal = sumCollectionComponents(policy);
+    const unresolved = residual - policyTotal;
+    addCollectionComponents(allocation.estimated, policy);
+    policyEstimated += policyTotal;
     if (unresolved > 0) {
       unclassified += unresolved;
       unclassifiedCredits += 1;
@@ -109,5 +117,5 @@ export function calculatePortfolioCollections(
   }
 
   return { total: total / 100, components: displayComponents(components), estimated: displayComponents(estimated),
-    unclassified: unclassified / 100, unclassifiedCredits };
+    unclassified: unclassified / 100, unclassifiedCredits, policyEstimated: policyEstimated / 100 };
 }

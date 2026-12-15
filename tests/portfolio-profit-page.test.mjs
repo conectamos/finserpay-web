@@ -32,6 +32,7 @@ const PortfolioProfitBreakdown = load("../app/dashboard/cartera/portfolio-profit
 }).default;
 const PortfolioCollectionBreakdown = load("../app/dashboard/cartera/portfolio-collection-breakdown.tsx", {
  "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
+ "@/lib/credit-informative-balance": modules["@/lib/credit-informative-balance"],
 }).default;
 const PortfolioCollections = load("../app/dashboard/cartera/portfolio-collections.tsx", {
  "@/app/_components/finser-ui": ui, "./portfolio-collections.module.css": { default: styles },
@@ -142,10 +143,12 @@ test("el desglose del recaudo concilia con el mismo total filtrado y queda reser
  const value=calls.collectionBreakdown;
  assert.equal(value.total,captured.input.accumulatedCollections);
  assert.equal(value.total,100_091.19);
- assert.equal(value.unclassified,91.19);
- assert.deepEqual({...value.estimated},{capital:62_500,interest:12_500,surety:18_750,insurance:6_250,other:0});
+ assert.equal(value.unclassified,0);
+ assert.equal(value.policyEstimated,91.19);
+ assert.equal(Object.values(value.estimated).reduce((sum,amount)=>sum+Math.round(amount*100),0),10_009_119);
  assert.match(html,/Desglose del recaudo acumulado/);
  assert.match(html,/Pendiente de conciliar/);
+ assert.match(html,/29,24 % de interés E.A., 75 % de fianza total y 0,03 % de seguro por cuota/);
  const ally=await render({rows,params,central:false});
  assert.equal(ally.calls.collectionCredits,undefined);
  assert.doesNotMatch(ally.html,/Capital recuperado|Pendiente de conciliar/);

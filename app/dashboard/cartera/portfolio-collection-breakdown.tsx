@@ -1,4 +1,5 @@
 import { Card } from "@/app/_components/finser-ui";
+import { CREDIT_INFORMATIVE_REFERENCE_RATES } from "@/lib/credit-informative-balance";
 import type { PortfolioCollectionBreakdownResult } from "@/lib/portfolio-collections";
 import styles from "./cartera.module.css";
 
@@ -9,6 +10,7 @@ const money = new Intl.NumberFormat("es-CO", {
   maximumFractionDigits: 2,
 });
 const count = new Intl.NumberFormat("es-CO");
+const rate = new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 });
 
 const concepts = [
   ["capital", "Capital recuperado"],
@@ -21,8 +23,9 @@ const concepts = [
 export default function PortfolioCollectionBreakdown({ breakdown }: {
   breakdown: PortfolioCollectionBreakdownResult;
 }) {
-  const { total, components, estimated, unclassified, unclassifiedCredits } = breakdown;
+  const { total, components, estimated, unclassified, unclassifiedCredits, policyEstimated } = breakdown;
   const hasEstimate = concepts.some(([key]) => estimated[key] > 0);
+  const { tasaInteresEa, fianzaTotalPorcentaje, seguroCuotaPorcentaje } = CREDIT_INFORMATIVE_REFERENCE_RATES;
 
   return (
     <Card className={styles.financialPanel} role="region" aria-labelledby="portfolio-collection-breakdown">
@@ -58,7 +61,15 @@ export default function PortfolioCollectionBreakdown({ breakdown }: {
         </div>
       </dl>
       {hasEstimate && (
-        <p className={styles.panelNote}>La parte estimada de cada concepto es informativa y ya está incluida en el importe mostrado.</p>
+        <p className={styles.panelNote}>
+          La parte estimada de cada concepto es informativa y ya está incluida en el importe mostrado.
+          {policyEstimated > 0 && (
+            <>
+              {" "}La estimación histórica de {money.format(policyEstimated)} usa {rate.format(tasaInteresEa)} % de interés E.A.,
+              {" "}{rate.format(fianzaTotalPorcentaje)} % de fianza total y {rate.format(seguroCuotaPorcentaje)} % de seguro por cuota.
+            </>
+          )}
+        </p>
       )}
     </Card>
   );
