@@ -205,6 +205,8 @@ test("the real Cartera page exposes the management link only to the central admi
       "@/lib/credit-display-number": { creditDisplayNumber: () => "" },
       "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map(), withCreditDisplayNumber: value => value },
       "@/lib/credit-warranty-storage": { getOpenCreditWarranties: async () => [] },
+      "@/lib/portfolio-collection-evidence": { getPortfolioCollectionEvidence: async () => new Map() },
+      "@/lib/portfolio-collections": { calculatePortfolioCollections: () => null },
       "@/lib/credit-assigned-seller": { resolveCreditAssignedAdministrator: () => null },
       "@/lib/ally-payments-core": { resolveAllyPaymentPlatform: () => "IPHONE" },
       "@/lib/credit-capital": { resolveCapitalOriginal: () => 0 },
@@ -213,6 +215,7 @@ test("the real Cartera page exposes the management link only to the central admi
       "@/lib/portfolio-profit": { calculatePortfolioProfit: () => 0, resolvePortfolioInvestment: () => 0 },
       "../_components/finser-navigation": { default: () => null },
       "./portfolio-profit-breakdown": { default: () => null }, "./portfolio-collections": { default: () => null },
+      "./portfolio-collection-breakdown": { default: () => null },
       "./portfolio-tabs": { default: props => props.summary, PortfolioCalculationLink: () => null },
       "./cartera.module.css": styles,
     }).default;

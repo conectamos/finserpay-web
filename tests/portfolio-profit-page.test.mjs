@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { load, nodes, ui } from "./cartera-ui-harness.mjs";
 const root=fileURLToPath(new URL("../",import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{"@":root}});
-const modules=Object.fromEntries(await Promise.all(["portfolio-profit","credit-capital","credit-payment-plan","credit-outstanding-balance","credit-informative-balance","ally-payments-core","credit-factory","cartera-access","cartera-due-days","cartera-export","credit-display-number"].map(async n=>[`@/lib/${n}`,await jiti.import(`../lib/${n}.ts`)])));
+const modules=Object.fromEntries(await Promise.all(["portfolio-profit","portfolio-collections","credit-capital","credit-payment-plan","credit-outstanding-balance","credit-informative-balance","ally-payments-core","credit-factory","cartera-access","cartera-due-days","cartera-export","credit-display-number"].map(async n=>[`@/lib/${n}`,await jiti.import(`../lib/${n}.ts`)])));
 const source=readFileSync(new URL("../app/dashboard/cartera/page.tsx",import.meta.url),"utf8");
 const output=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const now=new Date("2026-09-26T17:00:00Z");
@@ -29,6 +29,9 @@ const PortfolioTabs = portfolioTabsModule.default;
 const PortfolioProfitBreakdown = load("../app/dashboard/cartera/portfolio-profit-breakdown.tsx", {
  "@/app/_components/finser-ui": ui,
  "./cartera.module.css": { default: styles },
+}).default;
+const PortfolioCollectionBreakdown = load("../app/dashboard/cartera/portfolio-collection-breakdown.tsx", {
+ "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
 }).default;
 const PortfolioCollections = load("../app/dashboard/cartera/portfolio-collections.tsx", {
  "@/app/_components/finser-ui": ui, "./portfolio-collections.module.css": { default: styles },
@@ -60,6 +63,7 @@ async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
   "@/lib/prisma":{default:prisma}, "@/lib/credit-assigned-seller":{resolveCreditAssignedAdministrator:()=>null},
   "@/lib/dashboard-access":{requireAdminDashboardAccess:async()=>({session:{aliadoAccesoCodigo:central?"FINSERPAY":"UNO",aliadoAccesoId:ownAlly,nombre:"Prueba",rolNombre:"ADMIN"}})},
   "@/lib/credit-display-number-server":{getCreditDisplayNumbers:async()=>new Map(),withCreditDisplayNumber:x=>x},
+  "@/lib/portfolio-collection-evidence":{getPortfolioCollectionEvidence:async inputs=>{calls.collectionCredits=inputs;return new Map();}},
   "@/lib/credit-warranty-storage":{CREDIT_WARRANTY_ALERT_DAYS:30,getOpenCreditWarranties:async where=>{
     calls.warranties=where;
     const scopedIds=new Set(rows.filter(row=>fits(row,where)).map(row=>row.id));
@@ -69,6 +73,7 @@ async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
   "@/app/_components/finser-ui":ui, "../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},
   "./cartera.module.css":{default:styles}, "./portfolio-tabs":portfolioTabsModule,
   "./portfolio-collections":{default:PortfolioCollections}, "./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return jsxRuntime.jsx(PortfolioProfitBreakdown,props);}},
+  "./portfolio-collection-breakdown":{default:props=>{calls.collectionBreakdown=props.breakdown;return jsxRuntime.jsx(PortfolioCollectionBreakdown,props);}},
  };
  const loaded={exports:{}};runInNewContext(output,{module:loaded,exports:loaded.exports,require:name=>{assert.ok(name in deps,`Missing dependency ${name}`);return deps[name];},Date:FixedDate,Intl,URLSearchParams});
  const element=await loaded.exports.default({searchParams:Promise.resolve(params)});
@@ -120,6 +125,30 @@ test("los filtros conservan el mismo alcance de créditos e inversión y no omit
  const {captured,calls}=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
  assert.equal(calls.credit.where.AND[0].sede.aliadoId,1);assert.equal(calls.expense.where.sede.aliadoId,1);
  assert.equal(captured.input.accumulatedInvestment,3_500_000);assert.equal(captured.input.accumulatedCollections,2_600_000);assert.equal(captured.input.operatingExpenses,100_000);assert.equal(captured.productFiltered,true);assert.equal(captured.estimatedCount,0);
+});
+test("el desglose del recaudo concilia con el mismo total filtrado y queda reservado a central",async()=>{
+ const documented=credit(1);
+ Object.assign(documented,{
+  saldoBaseFinanciado:1_000_000,valorEquipoTotal:1_000_000,montoCredito:1_600_000,valorCuota:400_000,plazoMeses:4,
+  valorFianza:300_000,valorInteres:200_000,abonos:[{id:11,valor:100_000,fechaAbono:now}],
+  contratoSnapshot:{equipo:{plataforma:"IPHONE"},financiero:{saldoBaseFinanciado:1_000_000,montoCredito:1_600_000,
+   valorCuota:400_000,plazo:4,valorInteres:200_000,valorFianza:300_000,valorSeguro:100_000}},
+ });
+ const unresolved={...credit(2),plazoMeses:null,abonos:[{id:22,valor:91.19,fechaAbono:now}]};
+ const rows=[documented,unresolved,credit(3,{ally:2}),credit(4,{platform:"ANDROID"}),credit(5,{annulled:true})];
+ const params={aliadoId:"1",plataforma:"IPHONE",vista:"financiera"};
+ const {calls,captured,html}=await render({rows,params});
+ assert.deepEqual([...calls.collectionCredits.map(row=>row.id)],[1,2]);
+ const value=calls.collectionBreakdown;
+ assert.equal(value.total,captured.input.accumulatedCollections);
+ assert.equal(value.total,100_091.19);
+ assert.equal(value.unclassified,91.19);
+ assert.deepEqual({...value.estimated},{capital:62_500,interest:12_500,surety:18_750,insurance:6_250,other:0});
+ assert.match(html,/Desglose del recaudo acumulado/);
+ assert.match(html,/Pendiente de conciliar/);
+ const ally=await render({rows,params,central:false});
+ assert.equal(ally.calls.collectionCredits,undefined);
+ assert.doesNotMatch(ally.html,/Capital recuperado|Pendiente de conciliar/);
 });
 test("el resumen filtrado conserva montos, conteos y bases de porcentajes",async()=>{
  const rows=[credit(1,{late:true}),credit(2),credit(3,{paid:true}),credit(99,{ally:2,late:true}),credit(100,{platform:"ANDROID",late:true})];

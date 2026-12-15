@@ -72,12 +72,15 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
     "@/lib/aliados": { ...modules["@/lib/aliados"], ensureAliadoSchema: async () => {} },
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map(), withCreditDisplayNumber: row => row },
     "@/lib/credit-warranty-storage": { getOpenCreditWarranties: async () => [] },
+    "@/lib/portfolio-collection-evidence": { getPortfolioCollectionEvidence: async () => new Map() },
+    "@/lib/portfolio-collections": { calculatePortfolioCollections: () => null },
     "@/app/_components/finser-ui": ui,
     "../_components/finser-navigation": { default: props => { calls.navigation.push(props); return null; } },
     "./cartera.module.css": { default: styles },
     "./portfolio-tabs": portfolioTabsModule,
     "./portfolio-collections": { default: () => null },
     "./portfolio-profit-breakdown": { default: props => { calls.profit.push(props); return null; } },
+    "./portfolio-collection-breakdown": { default: () => null },
   };
   const loaded = { exports: {} };
   runInNewContext(output, { module: loaded, exports: loaded.exports, Date: FixedDate, Intl, URLSearchParams,
