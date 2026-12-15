@@ -13,6 +13,7 @@ import {
 } from "@/lib/solicitud-blacklist-locks";
 import { ensureDataCreditoSchema } from "@/lib/datacredito/storage";
 import { activeRiskExceptionSql } from "@/lib/datacredito/risk-exception-display-sql";
+import { activePaidCreditCaseSql } from "@/lib/datacredito/paid-credit-case-display-sql";
 import {
   isFirmaSeguroFailedStatus,
   isFirmaSeguroSuccessfulStatus,
@@ -87,6 +88,8 @@ type SolicitudRow = {
   dataCreditoErrorCode: string | null;
   dataCreditoUpdatedAt: Date | string | null;
   creditRiskExceptionAuthorized?: boolean;
+  creditRejectedCaseAuthorized?: boolean;
+  dataCreditoAssessmentId?: string | null;
   veriffStatus: string | null;
   veriffUpdatedAt: Date | string | null;
   firmaStatus: string | null;
@@ -2460,6 +2463,8 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         COALESCE(dc."errorCode", NULLIF(d."dataCreditoErrorCode", '')) AS "dataCreditoErrorCode",
         COALESCE(dc."updatedAt", d."updatedAt") AS "dataCreditoUpdatedAt",
         ${activeRiskExceptionSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRiskExceptionAuthorized",
+        ${activePaidCreditCaseSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRejectedCaseAuthorized",
+        dc."id"::text AS "dataCreditoAssessmentId",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
         firma."updatedAt" AS "firmaUpdatedAt",
@@ -2579,6 +2584,9 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     dataCreditoStatus: row.dataCreditoStatus,
     dataCreditoErrorCode: row.dataCreditoErrorCode,
     creditRiskExceptionAuthorized: row.creditRiskExceptionAuthorized === true,
+    creditRejectedCaseAuthorized: row.creditRejectedCaseAuthorized === true,
+    solicitudId: row.entityId,
+    dataCreditoAssessmentId: row.dataCreditoAssessmentId,
     veriffStatus: row.veriffStatus,
     firmaStatus: row.firmaStatus,
     firmaLastError: row.firmaLastError,
@@ -2607,7 +2615,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
 
   const timeline = [
     { key: "CREADA", label: "Solicitud creada", status: "COMPLETADA", at: toIso(row.createdAt) },
-    row.creditRiskExceptionAuthorized
+    row.creditRiskExceptionAuthorized || row.creditRejectedCaseAuthorized
       ? { key: "RIESGO_INTERNO", label: "Autorización interna excepcional", status: "AUTORIZADA", at: null }
       : null,
     row.dataCreditoStatus

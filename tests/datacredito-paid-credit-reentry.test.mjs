@@ -75,6 +75,7 @@ async function fixture() {
   const exceptionEnd = setup.indexOf('-- END SINGLE CASE INTERNAL RISK EXCEPTION', exceptionStart);
   assert.ok(exceptionStart > 0 && exceptionEnd > exceptionStart);
   await pg.exec(setup.slice(exceptionStart, exceptionEnd));
+  await pg.exec(readFileSync(new URL("../scripts/setup-paid-credit-case-authorization.sql", import.meta.url), "utf8"));
   await pg.exec(sqlSection('CREATE OR REPLACE FUNCTION "finser_guard_datacredito_pending_global"()',
     'EXECUTE FUNCTION "finser_guard_datacredito_pending_global"();'));
   await pg.exec(sqlSection('CREATE OR REPLACE FUNCTION "finser_has_bound_datacredito_draft_v1"(',
@@ -104,6 +105,45 @@ async function fixture() {
   }, database);
   return { pg, database, operations, addAssessment, match, lookup, reusable };
 }
+
+async function addCaseAuthority(pg, state = "active") {
+  const consumed = ["consumed", "paid", "annulled"].includes(state);
+  await pg.query(`INSERT INTO "PaidCreditCaseAuthorization"
+    ("id","mutationId","requestHash","solicitudId","assessmentId","rootAssessmentId","documentHash","surnameHash","platform","providerEnvironment","userId","sedeId","actorUserId","reason","riskAcknowledged","paidCreditId","maxFinancedAmount","policyVersion","policyRevisionId","offer","sourceDecisionRule","providerStatus","transactionCode","createdAt","expiresAt","claimTokenHash","claimExpiresAt","consumedAt","creditId")
+    VALUES($1,$2,'fixture',7908,'2881164d-e84c-4811-9db0-08c89113cd1a','27d9c5c1-ed96-40c5-8a3c-bd409159c990',$3,'surname','ANDROID','production',77,79,1,'Autorización individual ficticia para prueba',TRUE,1,1500000,14,$4,'{"maxFinancedAmount":1500000}','TOTAL_DELINQUENCY_THRESHOLD','ACCEPTED','01',
+      CURRENT_TIMESTAMP-INTERVAL '2 days',CASE WHEN $5 THEN CURRENT_TIMESTAMP-INTERVAL '1 day' ELSE CURRENT_TIMESTAMP+INTERVAL '1 day' END,
+      CASE WHEN $5 THEN 'fictitious-case-claim' END,CASE WHEN $5 THEN CURRENT_TIMESTAMP+INTERVAL '5 minutes' END,
+      CASE WHEN $6 THEN CURRENT_TIMESTAMP END,CASE WHEN $6 THEN 1 END)`,
+    [randomUUID(), randomUUID(), state === "other-document" ? "another-client" : "paid-client", randomUUID(), state === "claimed", consumed]);
+}
+
+test("la autoridad individual bloquea reservas paralelas; pago o anulación posterior permiten el flujo normal", async () => {
+  for (const state of ["active", "claimed", "consumed", "paid", "annulled", "other-document"]) {
+    const f = await fixture();
+    try {
+      const current = await f.addAssessment();
+      await addCaseAuthority(f.pg, state);
+      if (state === "paid") await f.pg.exec(`INSERT INTO "CreditoAbono" VALUES(1,1000000,'REGISTRADO')`);
+      if (state === "annulled") await f.pg.exec(`UPDATE "Credito" SET "estado"='ANULADO' WHERE "id"=1`);
+      const result = await f.operations.claimDataCreditoAssessment(f.match(current));
+      assert.equal(Boolean(result), ["paid", "annulled", "other-document"].includes(state), state);
+    } finally { await f.pg.close(); }
+  }
+});
+
+test("el consumo ordinario revalida la autoridad individual aunque haya reservado antes", async () => {
+  const f = await fixture();
+  try {
+    const current = await f.addAssessment();
+    const claim = await f.operations.claimDataCreditoAssessment(f.match(current));
+    assert.ok(claim);
+    await addCaseAuthority(f.pg);
+    assert.equal(await f.database.$transaction(tx => f.operations.consumeDataCreditoAssessmentInTransaction({
+      assessmentId: current, claimToken: claim.claimToken, creditId: 2,
+    }, tx)), null);
+    assert.equal((await f.pg.query('SELECT "consumedAt" FROM "DataCreditoAssessment" WHERE "id"=$1', [current])).rows[0].consumedAt, null);
+  } finally { await f.pg.close(); }
+});
 
 test("una nueva evaluación tras pago total pertenece al asesor actual y no reutiliza la oferta gastada", async () => {
   const f = await fixture();

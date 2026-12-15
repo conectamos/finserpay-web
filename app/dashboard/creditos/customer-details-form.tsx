@@ -140,7 +140,7 @@ export default function CustomerDetailsForm(props: Props) {
       </div>
       <Image className={styles.mascot} src="/assets/creditos/customer-form-mascot.png" alt="" width={140} height={140} />
     </header>
-    {approval?.creditAuthorizationSource === "INTERNAL_EXCEPTION" ? <p role="status">DataCrédito conserva el resultado no evaluado. Se mantienen la validación de Veriff, la firma y los controles de entrega.</p> : null}
+    {approval?.creditAuthorizationSource === "INTERNAL_EXCEPTION" ? <p role="status">DataCrédito conserva su resultado original. Se mantienen la validación de Veriff, la firma y los controles de entrega.</p> : null}
     {props.identityReview}
     {approval && conditionsOpen ? <dl id="customer-approved-conditions" className={styles.conditions}>
       <div><dt>Inicial mínima</dt><dd>{approval.offer.initialPaymentPercentage}%</dd></div>

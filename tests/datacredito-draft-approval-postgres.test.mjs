@@ -73,6 +73,7 @@ async function fixture(t, documentNumber = "123456789") {
     );
   `);
   await pg.exec(pendingGuardSql);
+  await pg.exec(readFileSync(new URL("../scripts/setup-paid-credit-case-authorization.sql", import.meta.url), "utf8"));
   await pg.exec(usageGuardSql);
   const database = databaseFor(pg);
   const loaded = { exports: {} };
@@ -91,7 +92,7 @@ async function fixture(t, documentNumber = "123456789") {
       fianzaTotalPorcentaje: 60, seguroCuotaPorcentaje: 0.03, frecuenciaPago: "QUINCENAL",
       tasaPeriodoDecimales: 6, redondeoComercial: { modo: "PISO", multiplo: 50 } } };
   const reset = async () => {
-    await pg.exec(`TRUNCATE "CreditoBorrador", "DataCreditoAssessment", "CreditRiskException", "CreditoAbono", "Credito", "Sede";
+    await pg.exec(`TRUNCATE "CreditoBorrador", "DataCreditoAssessment", "CreditRiskException", "PaidCreditCaseAuthorization", "PaidCreditCaseAuthorizationAudit", "CreditoAbono", "Credito", "Sede";
       INSERT INTO "Sede" VALUES (79,80),(81,82);
       INSERT INTO "Credito" VALUES (1,'GENERADO',1000000),(2,'GENERADO',1500000);`);
     await pg.query(`INSERT INTO "DataCreditoAssessment"

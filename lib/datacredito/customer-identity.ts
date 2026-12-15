@@ -1,4 +1,5 @@
 import "server-only";
+import { isPaidCreditCaseScope } from "./paid-credit-case-scope";
 import prisma from "@/lib/prisma";
 import { assertDataCreditoQueryIdentity, extractDataCreditoIdentity, resolveDataCreditoIdentity, resolveDataCreditoIncompleteDraftIdentity } from "./identity";
 import { getDataCreditoAssessmentById, readDataCreditoIdentitySource, dataCreditoAssessmentMatchesScope, type DataCreditoAssessmentScope, type DataCreditoAssessmentRow } from "./storage";
@@ -56,13 +57,18 @@ async function hasDraftRiskException(row: DataCreditoAssessmentRow, scope: DataC
   });
   return exception?.id === exceptionId;
 }
+function allowsAuthorizedIdentityStatus(row: DataCreditoAssessmentRow, riskExceptionAuthorized: boolean, solicitudId?: number) {
+  return row.status === "APROBADO" || (riskExceptionAuthorized &&
+    (row.status === "NO_EVALUADO" || (row.status === "RECHAZADO" &&
+      isPaidCreditCaseScope({ solicitudId, assessmentId: row.id }))));
+}
 export async function enforceDataCreditoCustomerIdentity(payload: Record<string, unknown>, scope: DataCreditoAssessmentScope, saveCorrection = true, actor = { userId: scope.userId, sellerId: scope.sellerId }, solicitudId?: number) {
   const id = String(payload.dataCreditoAssessmentId || "");
   if (!id) return null;
   const row = await getDataCreditoAssessmentById(id);
   if (!row || !dataCreditoAssessmentMatchesScope(row, scope)) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
   const riskExceptionAuthorized = row.status !== "APROBADO" && await hasDraftRiskException(row, scope, payload, solicitudId);
-  if (row.status !== "APROBADO" && !riskExceptionAuthorized) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
+  if (!allowsAuthorizedIdentityStatus(row, riskExceptionAuthorized, solicitudId)) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
   const identity = await getDataCreditoCustomerIdentity(row);
   if (!identity) throw new Error("DATACREDITO_IDENTITY_SOURCE_UNAVAILABLE");
   if (String(payload.clienteDocumento || "").replace(/\D/g, "") !== identity.queryDocumentNumber) throw new Error("DATACREDITO_IDENTITY_DOCUMENT_MISMATCH");
@@ -88,10 +94,10 @@ export async function enforceDataCreditoCustomerIdentity(payload: Record<string,
   // same assessment. Read the latest audit under this lock so retries cannot
   // create duplicate records or attribute an obsolete "previous" identity.
   return prisma.$transaction(async (transaction) => {
-    const locked = await transaction.$queryRawUnsafe<Array<{ status: string; consumedAt?: Date | null }>>(
+    const locked = await transaction.$queryRawUnsafe<DataCreditoAssessmentRow[]>(
       'SELECT * FROM "DataCreditoAssessment" WHERE "id" = $1 FOR UPDATE', id,
     );
-    if (!locked[0] || (locked[0].status !== "APROBADO" && !(riskExceptionAuthorized && locked[0].status === "NO_EVALUADO")) || (saveCorrection && locked[0].consumedAt)) {
+    if (!locked[0] || !allowsAuthorizedIdentityStatus(locked[0], riskExceptionAuthorized, solicitudId) || (saveCorrection && locked[0].consumedAt)) {
       throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
     }
     const corrections = await transaction.$queryRawUnsafe<Array<{ effective: typeof identity.original }>>(
@@ -140,7 +146,7 @@ export async function completeMissingDataCreditoIdentity(row: DataCreditoAssessm
     const locked = await transaction.$queryRawUnsafe<DataCreditoAssessmentRow[]>(
       'SELECT * FROM "DataCreditoAssessment" WHERE "id" = $1 FOR UPDATE', row.id
     );
-    if (!locked[0] || (locked[0].status !== "APROBADO" && !(riskExceptionAuthorized && locked[0].status === "NO_EVALUADO")) || locked[0].consumedAt) {
+    if (!locked[0] || !allowsAuthorizedIdentityStatus(locked[0], riskExceptionAuthorized, solicitudId) || locked[0].consumedAt) {
       throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
     }
     const corrections = await transaction.$queryRawUnsafe<Array<{ effective: typeof original }>>(
@@ -174,7 +180,8 @@ export async function completeMissingDataCreditoIdentity(row: DataCreditoAssessm
 export async function getScopedDataCreditoQueryIdentity(id: string, scope: DataCreditoAssessmentScope, expectedDocument: string, solicitudId?: number, exceptionId?: string) {
   const row = await getDataCreditoAssessmentById(id);
   if (!row || !dataCreditoAssessmentMatchesScope(row, scope)) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
-  if (row.status !== "APROBADO" && !await hasDraftRiskException(row, scope, { clienteDocumento: expectedDocument, creditRiskExceptionId: exceptionId }, solicitudId)) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
+  const riskExceptionAuthorized = row.status !== "APROBADO" && await hasDraftRiskException(row, scope, { clienteDocumento: expectedDocument, creditRiskExceptionId: exceptionId }, solicitudId);
+  if (!allowsAuthorizedIdentityStatus(row, riskExceptionAuthorized, solicitudId)) throw new Error("DATACREDITO_IDENTITY_UNAUTHORIZED");
   const source = await readDataCreditoIdentitySource(row);
   if (!source) throw new Error("DATACREDITO_IDENTITY_SOURCE_UNAVAILABLE");
   if (source.documentNumber !== expectedDocument.replace(/\D/g, "")) throw new Error("DATACREDITO_IDENTITY_DOCUMENT_MISMATCH");

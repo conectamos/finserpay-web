@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { PGlite } from "@electric-sql/pglite";
 import { createJiti } from "jiti";
+import { isPaidCreditCaseScope, PAID_CREDIT_CASE_ASSESSMENT_ID, PAID_CREDIT_CASE_SOLICITUD_ID } from "../lib/datacredito/paid-credit-case-scope.ts";
 
 const jiti = createJiti(import.meta.url);
 const identity = await jiti.import("../lib/datacredito/identity.ts");
@@ -49,18 +50,22 @@ function matchingNodes(file, predicate) {
   visit(tree); return { tree, matches };
 }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
+  const assessmentId = options.paidCase ? PAID_CREDIT_CASE_ASSESSMENT_ID : "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const draftId = options.paidCase ? PAID_CREDIT_CASE_SOLICITUD_ID : 31;
+  const assessmentStatus = options.paidCase || options.rejected ? "RECHAZADO" : "NO_EVALUADO";
+  const authorizedOffer = options.paidCase ? { ...offer, maxFinancedAmount: 1_500_000, maxInstallmentAmount: null } : offer;
   const db = new PGlite(); t.after(() => db.close());
   await db.exec(`CREATE TABLE "DataCreditoAssessment" ("id" UUID PRIMARY KEY,
     "status" TEXT, "consumedAt" TIMESTAMPTZ);
-    INSERT INTO "DataCreditoAssessment" VALUES ('${assessmentId}','NO_EVALUADO',NULL);`);
+    INSERT INTO "DataCreditoAssessment" VALUES ('${assessmentId}','${assessmentStatus}',NULL);`);
   const adapter = connection => ({
     $queryRawUnsafe: async (sql, ...args) => (await connection.query(sql, args)).rows,
     $executeRawUnsafe: async (sql, ...args) => (await connection.query(sql, args)).affectedRows,
   });
   const prisma = { ...adapter(db), $transaction: callback => db.transaction(tx => callback(adapter(tx))) };
-  const row = { id: assessmentId, ...scope, status: "NO_EVALUADO", score: null,
-    offer: null, policyVersion: 1, policyRevisionId: "raw-revision", platform: "IPHONE", providerEnvironment: "production" };
+  const row = { id: assessmentId, ...scope, status: assessmentStatus, score: null,
+    offer: null, policyVersion: 1, policyRevisionId: "raw-revision", platform: options.paidCase ? "ANDROID" : "IPHONE", providerEnvironment: "production" };
   let active = true;
   let approvedReads = 0;
   const checks = [];
@@ -68,18 +73,19 @@ async function fixture(t) {
     getActiveCreditRiskExceptionForDraft: async input => {
       checks.push(input);
       return active && input.solicitudId === draftId && input.assessmentId === assessmentId &&
-        input.documentNumber === documentNumber && Object.entries(scope).every(([key, value]) => input[key] === value)
-        ? { id: exceptionId, offer } : null;
+        input.documentNumber === documentNumber && input.platform === row.platform &&
+        input.providerEnvironment === row.providerEnvironment && Object.entries(scope).every(([key, value]) => input[key] === value)
+        ? { id: exceptionId, offer: authorizedOffer } : null;
     },
     getCreditRiskAuthorizationForDraft: async input => {
       const grant = await risk.getActiveCreditRiskExceptionForDraft(input);
-      return grant ? { source: "INTERNAL_EXCEPTION", assessment: row, offer,
+      return grant ? { source: "INTERNAL_EXCEPTION", assessment: row, offer: authorizedOffer,
         policyVersion: 9, policyRevisionId: "exception-revision", exceptionId,
         expiresAt: new Date(Date.now() + 3600000) } : null;
     },
   };
   const customer = load(read("lib/datacredito/customer-identity.ts"), {
-    ...identity, prisma,
+    ...identity, prisma, isPaidCreditCaseScope,
     getDataCreditoAssessmentById: async id => id === assessmentId ? row : null,
     dataCreditoAssessmentMatchesScope: (assessment, input) => Object.entries(scope).every(([key, value]) => input[key] === value),
     readDataCreditoIdentitySource: async () => ({ documentNumber, firstSurname: "CONSULTADO",
@@ -113,9 +119,26 @@ async function fixture(t) {
     payload: { ...payload, imei: "123456789012345", equipoMarca: "Apple", equipoModelo: "iPhone 15",
       valorEquipoTotal: 2000000, cuotaInicial: 400000, plazoMeses: 12,
       frecuenciaPago: "MENSUAL", fechaPrimerPago: "2026-11-09" } };
-  return { db, row, customer, payload, complete, firma, veriff, draft, checks,
+  return { db, row, customer, payload, complete, firma, veriff, draft, checks, assessmentId, draftId,
     revoke: () => { active = false; }, approvedReads: () => approvedReads };
 }
+
+test("only the specifically authorized rejected case passes identity, Veriff and signature gates without changing its rejection", async t => {
+  const f = await fixture(t, { paidCase: true }); await f.complete();
+  const ready = await f.veriff.readiness(f.draft, "ANDROID"); assert.equal(ready.ok, true);
+  const terms = await f.firma.getDraftDataCreditoOffer(f.draft, { ...f.payload }, "ANDROID");
+  assert.equal(terms.authorizationSource, "INTERNAL_EXCEPTION");
+  assert.equal(terms.providerAssessmentStatus, "RECHAZADO");
+  assert.equal(terms.maxFinancedAmount, 1_500_000);
+  assert.equal(f.row.status, "RECHAZADO"); assert.equal(f.approvedReads(), 0);
+  f.revoke();
+  await assert.rejects(f.customer.enforceDataCreditoCustomerIdentity({ ...f.payload }, scope, false, undefined, f.draftId), /UNAUTHORIZED/);
+  await assert.rejects(f.firma.getDraftDataCreditoOffer(f.draft, { ...f.payload }, "ANDROID"), /UNAUTHORIZED/);
+  const other = await fixture(t, { rejected: true });
+  await assert.rejects(other.complete(), /UNAUTHORIZED/,
+    "the old exception authority cannot complete an unrelated rejected identity even if a stub returns a grant");
+  assert.equal(other.row.status, "RECHAZADO");
+});
 
 test("la excepción de riesgo no completa ni verifica una identidad ausente", async t => {
   const f = await fixture(t);

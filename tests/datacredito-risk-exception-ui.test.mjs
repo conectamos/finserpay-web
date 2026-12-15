@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { isPaidCreditCaseScope, PAID_CREDIT_CASE_ASSESSMENT_ID, PAID_CREDIT_CASE_SOLICITUD_ID } from "../lib/datacredito/paid-credit-case-scope.ts";
 
 const source = readFileSync(new URL("../app/api/creditos/datacredito/evaluaciones/[id]/route.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -12,27 +13,30 @@ const offer = { initialPaymentPercentage: 20, suretyPercentage: 10, maxFinancedA
 const identity = { original: { fullName: "NOMBRE DE PRUEBA" }, effective: { fullName: "NOMBRE DE PRUEBA" } };
 
 function fixture(options = {}) {
+  const selectedAssessmentId = options.assessmentId || assessmentId;
+  const selectedDraftId = options.draftId || 12;
   const calls = { grants: [], identities: [], blacklists: [], providerQueries: 0 };
   const scope = { userId: 10, sellerId: null, sedeId: 2, aliadoId: 3 };
-  const row = { id: assessmentId, status: options.status || "NO_EVALUADO", errorCode: "NO_EVALUABLE_INFORMATION", correlationId: "technical-tracking", platform: "IPHONE", providerEnvironment: "production", expiresAt: new Date("2099-10-25T05:00:00Z"), consumedAt: null, creditId: null, documentHash: "document:123456789", surnameHash: "surname:PRUEBA", ...scope, ...options.row };
-  const draft = { id: 12, usuarioId: 10, vendedorId: null, sedeId: 2, aliadoId: 3, clienteDocumento: "123456789", clientePrimerApellido: "PRUEBA", dataCreditoAssessmentId: assessmentId, ...options.draft };
+  const row = { id: selectedAssessmentId, status: options.status || "NO_EVALUADO", errorCode: "NO_EVALUABLE_INFORMATION", correlationId: "technical-tracking", platform: "IPHONE", providerEnvironment: "production", expiresAt: new Date("2099-10-25T05:00:00Z"), consumedAt: null, creditId: null, documentHash: "document:123456789", surnameHash: "surname:PRUEBA", ...scope, ...options.row };
+  const draft = { id: selectedDraftId, usuarioId: 10, vendedorId: null, sedeId: 2, aliadoId: 3, clienteDocumento: "123456789", clientePrimerApellido: "PRUEBA", dataCreditoAssessmentId: selectedAssessmentId, ...options.draft };
   const dependencies = {
     "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
     "@/lib/auth": { getSessionUser: async () => options.unauthenticated ? null : ({ id: 10, sedeId: 2, aliadoId: 3, rolNombre: "ADMIN", aliadoAccesoCodigo: options.central === false ? "OTHER" : "FINSERPAY" }) },
     "@/lib/aliados": { isFinserPayCentralAlly: value => value === "FINSERPAY" },
     "@/lib/roles": { isAdminRole: role => role === "ADMIN" },
+    "@/lib/datacredito/paid-credit-case-scope": { isPaidCreditCaseScope },
     "@/lib/seller-auth": { getSellerSessionUser: async () => null },
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async document => { calls.blacklists.push(document); } },
     "@/lib/document-blacklist-response": { documentBlacklistErrorResponse: () => null },
     "@/lib/solicitud-operation-access": { canOperateSolicitud: ({ owner }) => !!owner && options.authorized !== false, canActAsAllySalesAdmin: () => false, isDirectSalesProfile: () => false },
-    "@/lib/solicitudes-storage": { getActiveSolicitudCreditContext: async id => id === 12 ? draft : null },
+    "@/lib/solicitudes-storage": { getActiveSolicitudCreditContext: async id => id === selectedDraftId ? draft : null },
     "@/lib/datacredito": { getDataCreditoPublicConfig: () => ({ environment: "production" }) },
     "@/lib/datacredito/admin-rejection-storage": { getDataCreditoAdministrativeRejection: async () => null },
     "@/lib/datacredito/policy": { normalizeDataCreditoPlatform: value => ["IPHONE", "ANDROID"].includes(value) ? value : null },
     "@/lib/datacredito/storage": {
       buildDataCreditoIdentityHashes: ({ documentNumber, firstSurname }) => ({ documentHash: `document:${documentNumber}`, surnameHash: `surname:${firstSurname}` }),
       dataCreditoAssessmentMatchesScope: (value, expected) => Object.keys(scope).every(key => value[key] === expected[key]),
-      getDataCreditoAssessmentById: async id => id === assessmentId ? row : null,
+      getDataCreditoAssessmentById: async id => id === selectedAssessmentId ? row : null,
       getDataCreditoAssessmentDocumentState: async () => ({ consumedElsewhere: false, inProgress: false }),
       getDataCreditoAssessmentResumeIdentity: async () => null,
       normalizeDataCreditoDocument: value => String(value || "").replace(/\D/g, ""),
@@ -50,9 +54,31 @@ function fixture(options = {}) {
   };
   const loaded = { exports: {} };
   runInNewContext(compiled, { module: loaded, exports: loaded.exports, URL, Date, console: { error() {} }, require(name) { assert.ok(name in dependencies, `Unexpected dependency: ${name}`); return dependencies[name]; } });
-  return { calls, row, draft, get: (params = "draftId=12&platform=IPHONE") => loaded.exports.GET(new Request(`https://test.invalid/api/creditos/datacredito/evaluaciones/${assessmentId}?${params}`), { params: Promise.resolve({ id: assessmentId }) }),
-    patch: body => loaded.exports.PATCH(new Request(`https://test.invalid/api/creditos/datacredito/evaluaciones/${assessmentId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), { params: Promise.resolve({ id: assessmentId }) }) };
+  return { calls, row, draft, get: (params = `draftId=${selectedDraftId}&platform=${row.platform}`) => loaded.exports.GET(new Request(`https://test.invalid/api/creditos/datacredito/evaluaciones/${selectedAssessmentId}?${params}`), { params: Promise.resolve({ id: selectedAssessmentId }) }),
+    patch: body => loaded.exports.PATCH(new Request(`https://test.invalid/api/creditos/datacredito/evaluaciones/${selectedAssessmentId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), { params: Promise.resolve({ id: selectedAssessmentId }) }) };
 }
+
+test("only the expressly bound rejected case can restore an independently valid grant", async () => {
+  const exact = { assessmentId: PAID_CREDIT_CASE_ASSESSMENT_ID, draftId: PAID_CREDIT_CASE_SOLICITUD_ID,
+    status: "RECHAZADO", row: { platform: "ANDROID", errorCode: null } };
+  const allowed = fixture(exact); const response = await allowed.get(); const body = await response.json();
+  assert.equal(response.status, 200); assert.equal(body.status, "RECHAZADO");
+  assert.equal(body.creditAuthorization.source, "INTERNAL_EXCEPTION");
+  assert.equal(allowed.row.status, "RECHAZADO"); assert.equal(allowed.calls.providerQueries, 0);
+  const revoked = fixture({ ...exact, grant: false });
+  assert.equal((await (await revoked.get()).json()).creditAuthorization, undefined);
+  for (const variation of [{ assessmentId }, { draftId: 12 }]) {
+    const denied = fixture({ ...exact, ...variation });
+    const deniedBody = await (await denied.get()).json();
+    assert.equal(deniedBody.status, "RECHAZADO"); assert.equal(deniedBody.creditAuthorization, undefined);
+    assert.equal(denied.calls.grants.length, 0, "unrelated rejected cases never reach the new grant resolver");
+  }
+  const completion = fixture(exact);
+  assert.equal((await completion.patch({ draftId: PAID_CREDIT_CASE_SOLICITUD_ID, creditRiskExceptionId: exceptionId })).status, 200);
+  const other = fixture({ ...exact, assessmentId });
+  assert.equal((await other.patch({ draftId: PAID_CREDIT_CASE_SOLICITUD_ID, creditRiskExceptionId: exceptionId })).status, 409);
+  assert.equal(other.calls.identities.length, 0);
+});
 
 test("GET restores only the independent internal authority while preserving NO_EVALUADO and a null provider offer", async () => {
   const api = fixture(); const response = await api.get(); const body = await response.json();

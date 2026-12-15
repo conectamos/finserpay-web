@@ -24,7 +24,7 @@ export type CreditRiskExceptionRow = {
   userId: number; sellerId: number | null; sedeId: number; aliadoId: number | null;
   actorUserId: number; reason: string; riskAcknowledged: boolean;
   policyVersion: number; policyRevisionId: string; offer: DataCreditoOffer;
-  providerStatus: string; transactionCode: string; historyCode: string; errorCode: string;
+  providerStatus: string; transactionCode: string; historyCode: string | null; errorCode: string | null;
   expiresAt: Date; createdAt: Date; updatedAt: Date; revokedAt: Date | null;
   claimedAt: Date | null; claimTokenHash: string | null; claimExpiresAt: Date | null;
   consumedAt: Date | null; creditId: number | null;
@@ -110,6 +110,11 @@ async function hasCompetition(db: Database, row: CreditRiskExceptionRow) {
   ) AS "blocked"`, row.documentHash, row.providerEnvironment, row.id);
   return rows[0]?.blocked !== false;
 }async function activeException(input: Omit<Match, "firstSurname"> & { firstSurname?: string }, db: Database) {
+  // This independent, nominal authority does not relax the original exception
+  // table, source guards, or any other rejected customer's eligibility.
+  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+    return (await import("./paid-credit-case-authorization")).getActivePaidCreditCaseAuthorization(input, db);
+  }
   if (input.assessmentId !== SINGLE_CASE_RISK_ASSESSMENT_ID || input.solicitudId !== SINGLE_CASE_RISK_SOLICITUD_ID || !uuid(input.assessmentId) || !Number.isInteger(input.solicitudId) || input.solicitudId < 1 || !/^\d{3,13}$/.test(input.documentNumber)) return null;
   const documentHash = hmacDataCreditoValue("document", input.documentNumber);
   const surnameHash = input.firstSurname === undefined ? null : buildDataCreditoIdentityHashes({ documentNumber: input.documentNumber, firstSurname: input.firstSurname }).surnameHash;
@@ -236,6 +241,9 @@ export async function createSingleCaseCreditRiskException(input: {
   });
 }
 export async function claimCreditRiskException(input: Match & { exceptionId: string; actorUserId?: number }) {
+  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+    return (await import("./paid-credit-case-authorization")).claimPaidCreditCaseAuthorization(input);
+  }
   if (!uuid(input.exceptionId)) return null;
   await ensureDataCreditoSchema();
   return prisma.$transaction(async tx => {
@@ -250,6 +258,9 @@ export async function claimCreditRiskException(input: Match & { exceptionId: str
   });
 }
 export async function consumeCreditRiskException(input: Match & {exceptionId:string;claimToken:string;creditId:number;actorUserId?:number},tx:Prisma.TransactionClient) {
+  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+    return (await import("./paid-credit-case-authorization")).consumePaidCreditCaseAuthorization(input, tx);
+  }
   if(!uuid(input.exceptionId)||!input.claimToken||!Number.isInteger(input.creditId)||input.creditId<1)return false;
   await lockDocument(tx,hmacDataCreditoValue("document",input.documentNumber),input.providerEnvironment);
   const exception=await activeException(input,tx);
@@ -262,6 +273,9 @@ export async function consumeCreditRiskException(input: Match & {exceptionId:str
   await audit(tx,normalizeRow(rows[0]),"CONSUMED",input.actorUserId??null);return true;
 }
 export async function releaseCreditRiskException(input: Match & {exceptionId:string;claimToken:string;actorUserId?:number}) {
+  if (input.solicitudId === 7908 && input.assessmentId === "2881164d-e84c-4811-9db0-08c89113cd1a") {
+    return (await import("./paid-credit-case-authorization")).releasePaidCreditCaseAuthorization(input);
+  }
   if(!uuid(input.exceptionId)||!input.claimToken)return;
   await ensureDataCreditoSchema();
   await prisma.$transaction(async tx=>{

@@ -77,6 +77,7 @@ export type DraftRow = {
 
 export type DraftDataCreditoOffer = {
   assessmentId: string;
+  providerAssessmentStatus: "APROBADO" | "RECHAZADO" | "NO_EVALUADO" | "PENDING";
   authorizationSource?: "DATACREDITO" | "INTERNAL_EXCEPTION";
   creditRiskExceptionId?: string | null;
   policyVersion: number;
@@ -224,6 +225,7 @@ export async function getDraftDataCreditoOffer(
 
   return {
     assessmentId: assessment.id,
+    providerAssessmentStatus: assessment.status,
     ...(riskAuthorization?.source === "INTERNAL_EXCEPTION" ? {
       authorizationSource: "INTERNAL_EXCEPTION" as const,
       creditRiskExceptionId: riskAuthorization.exceptionId,
@@ -513,7 +515,7 @@ export async function buildDraftCredit(
       origen: "BORRADOR_FIRMASEGURO",
       ...(dataCreditoOffer?.authorizationSource === "INTERNAL_EXCEPTION" ? { creditAuthorization: {
         source: "INTERNAL_EXCEPTION", exceptionId: dataCreditoOffer.creditRiskExceptionId,
-        assessmentId: dataCreditoOffer.assessmentId, providerStatus: "NO_EVALUADO",
+        assessmentId: dataCreditoOffer.assessmentId, providerStatus: dataCreditoOffer.providerAssessmentStatus,
         policyVersion: dataCreditoOffer.policyVersion, policyRevisionId: dataCreditoOffer.policyRevisionId,
         offer: dataCreditoOffer,
       } } : {}),
@@ -536,7 +538,7 @@ export async function buildDraftCredit(
             assessmentId: dataCreditoOffer.assessmentId,
             ...(dataCreditoOffer.authorizationSource === "INTERNAL_EXCEPTION" ? {
               authorizationSource: "INTERNAL_EXCEPTION", creditRiskExceptionId: dataCreditoOffer.creditRiskExceptionId,
-              providerStatus: "NO_EVALUADO",
+              providerStatus: dataCreditoOffer.providerAssessmentStatus,
             } : {}),
             policyVersion: dataCreditoOffer.policyVersion,
             policyRevisionId: dataCreditoOffer.policyRevisionId,
