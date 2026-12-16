@@ -247,6 +247,23 @@ test("un 404, una redirección o un timeout de legacy no se ocultan ni llegan a 
   }
 });
 
+test("los tres destinos exigen evidencia para una referencia fuera de la firma", async () => {
+  for (const reference of ["FP-SYNTHETIC", storeReference, "LEGACY-123"]) {
+    const input = event(reference, "APPROVED", false);
+    const transaction = input.payload.data.transaction;
+    for (const [apiTransaction, expected] of [
+      [undefined, 500], [{ ...transaction, reference: "OTHER" }, 409], [transaction, 200],
+    ]) {
+      const f = fixture({ env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint, WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint }, apiTransaction });
+      const result = await f.post(input.body);
+      assert.equal(result.status, expected);
+      assert.equal(f.lookups.length, 1);
+      assert.equal(f.calls.length + f.payments.length, Number(expected === 200));
+      if (f.calls.length) assert.equal(f.calls[0].options.body, input.body);
+    }
+  }
+});
+
 test("provider retries forward the unchanged event again so the recipient can finish idempotently", async () => {
   const f = fixture({ env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint } }), input = event(storeReference);
   for (let attempt = 0; attempt < 2; attempt++) assert.equal((await f.post(input.body)).status, 200);

@@ -104,6 +104,8 @@ function harness(initial = fixture(), options = {}) {
       update: async (args) => { Object.assign(state.intent, clone(args.data)); return intentRead(); },
       updateMany: async (args) => {
         if (state.intent.processedAbonoId && args.where.processedAbonoId === null) return { count: 0 };
+        if (typeof args.where.status === "string" && state.intent.status !== args.where.status) return { count: 0 };
+        if ("transactionId" in args.where && state.intent.transactionId !== args.where.transactionId) return { count: 0 };
         Object.assign(state.intent, clone(args.data));
         return { count: 1 };
       },
@@ -130,7 +132,14 @@ function harness(initial = fixture(), options = {}) {
     "@/lib/mass-credit-financial-components": massFinancial,
     "@/lib/wompi-early-payoff-intent": payoffIntents,
     "@/lib/wompi-effective-payment-date": effectivePaymentDates,
-    "@/lib/wompi": { fetchWompiTransaction: async () => {
+    "@/lib/wompi": {
+      fetchWompiTransactionsByReference: async (reference, { signal }) => {
+        assert.equal(reference, state.intent.reference);
+        assert.ok(signal instanceof AbortSignal);
+        if (!options.attempts) throw new Error("Provider unavailable");
+        return clone(options.attempts);
+      },
+      fetchWompiTransaction: async () => {
       if (!options.providerTransaction) throw new Error("Fecha de proveedor no disponible en la prueba");
       return clone(options.providerTransaction);
     } },
@@ -159,6 +168,67 @@ function harness(initial = fixture(), options = {}) {
   return { state, initial, process, repair: () => loaded.exports.repairProcessedWompiEarlyPayoffIntent(state.intent.id),
     recoverDate: transaction => loaded.exports.repairProcessedWompiEffectivePaymentDate(state.intent.id, transaction) };
 }
+
+function retryScenario(previous = "DECLINED", overrides = {}) {
+  const initial = fixture();
+  const intent = initial.intent;
+  intent.transactionId = "FIRST";
+  intent.status = previous;
+  const common = { reference: intent.reference, currency: "COP", amount_in_cents: intent.amountInCents };
+  const first = { ...common, id: "FIRST", status: previous, payment_method_type: "NEQUI" };
+  const second = { ...common, id: "SECOND", status: "APPROVED", payment_method_type: "PSE", ...overrides };
+  return { initial, first, second };
+}
+
+test("un reintento confirmado con otro ID y otro método aplica un abono, una caja y una orden", async () => {
+  for (const prior of ["DECLINED", "ERROR", "VOIDED"]) {
+    const { initial, first, second } = retryScenario(prior);
+    const flow = harness(initial, { attempts: [second, first], queued: true, deferUnlock: true });
+    const result = await flow.process(second);
+    assert.equal(result.applied, true);
+    assert.equal(flow.state.intent.status, "APPROVED");
+    assert.equal(flow.state.intent.transactionId, second.id);
+    assert.equal(flow.state.intent.paymentMethodType, "PSE");
+    assert.equal(flow.state.intent.payload.previousTransactionId, first.id);
+    assert.equal((await flow.process(second)).alreadyProcessed, true);
+    assert.equal(flow.state.receiptWrites.length, 1);
+    assert.equal(flow.state.caja.length, 1);
+    assert.equal(flow.state.unlocks.size, 1);
+    assert.equal(flow.state.dispatches, 0);
+  }
+});
+
+test("dos aprobaciones compitiendo por el mismo reintento conservan una sola aplicación", async () => {
+  const { initial, first, second } = retryScenario();
+  const flow = harness(initial, { attempts: [first, second], deferUnlock: true });
+  const results = await Promise.all([flow.process(second), flow.process(second)]);
+  assert.equal(results.filter(result => result.applied).length, 1);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+});
+
+test("una respuesta parcial, un importe diferente o dos aprobaciones no sustituyen un pago sin verificar", async () => {
+  const { initial, first, second } = retryScenario();
+  for (const attempts of [
+    [first], [second], [first, { ...second, reference: "FP-OTHER" }],
+    [first, { ...second, currency: "USD" }], [first, { ...second, amount_in_cents: 1 }],
+    [{ ...first, status: "PENDING" }, second], [{ ...first, status: "APPROVED" }, second],
+  ]) {
+    const flow = harness(initial, { attempts });
+    const outcome = await flow.process(second);
+    assert.equal(outcome.applied, false);
+    assert.equal(flow.state.intent.transactionId, first.id);
+    if (attempts[0].id === first.id && attempts[0].status === "APPROVED") {
+      assert.equal(flow.state.intent.status, "APPROVED_DUPLICATE_REVIEW_REQUIRED");
+    }
+    assertNoFinancialWrite(flow);
+    assert.equal(flow.state.unlocks.size, 0);
+  }
+  const offline = harness(initial);
+  await assert.rejects(offline.process(second), /Provider unavailable/);
+  assertNoFinancialWrite(offline);
+});
 
 test("webhook repetido conserva un abono, una caja, una orden y no espera al equipo", async () => {
   const flow = harness(fixture(), { queued: true, deferUnlock: true });

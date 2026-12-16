@@ -1,7 +1,12 @@
 import type { Prisma } from "@/app/generated/prisma/client";
+import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { ensureCreditAbonoAuditColumns } from "@/lib/credit-abono-audit";
 import {
+  extractEqualityDeviceSnapshot,
+  getDeviceQueryIssue,
+  isConfirmedLockedSnapshot,
+  isConfirmedUnlockedSnapshot,
   getEqualityDeviceMeta,
   getPayloadSummary,
 } from "@/lib/equality-device-meta";
@@ -40,6 +45,8 @@ type MoraSyncCredit = {
   clienteTelefono: string | null;
   imei: string;
   deviceUid: string;
+  contratoSnapshot?: unknown;
+  equipoMarca?: string | null;
   montoCredito: number;
   planCapitalVigente?: unknown;
   valorCuota: number;
@@ -78,6 +85,8 @@ const moraSyncCreditSelect = {
   clienteTelefono: true,
   imei: true,
   deviceUid: true,
+  contratoSnapshot: true,
+  equipoMarca: true,
   planCapitalVigente: true,
   montoCredito: true,
   valorCuota: true,
@@ -337,6 +346,40 @@ async function readCurrentMoraCredit(db: Prisma.TransactionClient, credit: MoraS
   return null;
 }
 
+// Called under the credit row lock for both ordinary and exempt credits.
+// Only a fresh, unambiguous device query can establish the final state.
+async function confirmMoraDevice(credit: MoraSyncCredit, lock: boolean) {
+  const uid = credit.deviceUid.replace(/\s+/g, "");
+  if (!uid || credit.bloqueoRobo) throw new Error("Equipo no disponible.");
+  const signal = AbortSignal.timeout(15_000);
+  const read = async () => {
+    const payload = await queryEqualityDevices(uid, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
+    });
+    const issue = getDeviceQueryIssue(payload, uid);
+    if (issue) throw new Error(issue);
+    const snapshot = extractEqualityDeviceSnapshot(payload);
+    if (!isConfirmedLockedSnapshot(snapshot) && !isConfirmedUnlockedSnapshot(snapshot)) {
+      throw new Error("Estado remoto sin confirmar.");
+    }
+    return { payload, locked: isConfirmedLockedSnapshot(snapshot) };
+  };
+  const before = await read();
+  if (before.locked === lock) return before.payload;
+  if (lock) {
+    await lockEqualityDevice(uid, {
+      signal,
+      lockMsgTitle: "Pago vencido",
+      lockMsgContent: buildMoraLockMessage(credit.clienteDocumento),
+    });
+  } else {
+    await unlockEqualityDevice(uid, { signal });
+  }
+  const after = await read();
+  if (after.locked !== lock) throw new Error("Cambio de estado sin confirmar.");
+  return after.payload;
+}
+
 export async function syncCreditMora(
   credit: MoraSyncCredit,
   options: MoraSyncOptions = {}
@@ -381,6 +424,10 @@ export async function syncCreditMora(
 
   if (credit.pazYSalvoEmitidoAt && !options.forceRemoteAudit) {
     return buildResult(credit, "SKIPPED", "Credito con paz y salvo emitido.", plan);
+  }
+
+  if (resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca) === "IPHONE") {
+    return buildResult(credit, "SKIPPED", "Trustonic no aplica a iPhone.", plan);
   }
 
   if (isMassImportedCredit(credit)) {
@@ -452,12 +499,7 @@ export async function syncCreditMora(
         const changed = await readCurrentMoraCredit(db, credit);
         if (changed) return changed;
         if (!await hasActiveMoraBlockProtection(credit.id, normalizedDocument, db)) return null;
-        const operationSignal = AbortSignal.timeout(15_000);
-        const remotePayload = await unlockEqualityDevice(credit.deviceUid, { signal: operationSignal });
-        const remoteQuery = await queryEqualityDevices(credit.deviceUid, {
-          signal: AbortSignal.any([operationSignal, AbortSignal.timeout(3_000)]),
-        }).catch(() => null);
-        payloadSource = remoteQuery || remotePayload || credit.equalityPayload;
+        payloadSource = await confirmMoraDevice(credit, false);
         const deviceMeta = getEqualityDeviceMeta(payloadSource);
         return db.credito.update({
         where: { id: credit.id },
@@ -593,20 +635,7 @@ export async function syncCreditMora(
 
   const applyState = async (database: Pick<Prisma.TransactionClient, "credito">) => {
     try {
-      const operationSignal = AbortSignal.timeout(15_000);
-      const remotePayload = isInMora
-        ? await lockEqualityDevice(credit.deviceUid, {
-            signal: operationSignal,
-            lockMsgTitle: "Pago vencido",
-            lockMsgContent: buildMoraLockMessage(credit.clienteDocumento),
-          })
-        : credit.bloqueoRobo
-          ? null
-          : await unlockEqualityDevice(credit.deviceUid, { signal: operationSignal });
-      const remoteQuery = await queryEqualityDevices(credit.deviceUid, {
-        signal: AbortSignal.any([operationSignal, AbortSignal.timeout(3_000)]),
-      }).catch(() => null);
-      const payloadSource = remoteQuery || remotePayload || credit.equalityPayload;
+      const payloadSource = await confirmMoraDevice(credit, isInMora);
       const deviceMeta = getEqualityDeviceMeta(payloadSource);
       const updated = await database.credito.update({
         where: { id: credit.id },
@@ -632,8 +661,8 @@ export async function syncCreditMora(
           observacionAdmin: appendObservation(
             credit.observacionAdmin,
             isInMora
-              ? "MORA AUTO: bloqueo enviado por cuota vencida."
-              : "MORA AUTO: desbloqueo enviado por credito al dia."
+              ? "MORA AUTO: bloqueo confirmado por cuota vencida."
+              : "MORA AUTO: equipo confirmado sin bloqueo por mora."
           ),
         },
         select: {

@@ -62,15 +62,16 @@ const queue = load("lib/device-unlock-queue.ts", {
 before(async () => {
   await db.exec(`
     CREATE TABLE "Credito" ("id" int PRIMARY KEY, "equipoMarca" text, "contratoSnapshot" jsonb);
+    CREATE TABLE "CreditoAbono" ("id" int PRIMARY KEY, "creditoId" int, valor float, estado text, "anuladoAt" timestamp);
     CREATE TABLE "WompiPaymentIntent" (
       "id" int PRIMARY KEY, "creditoId" int, "processedAbonoId" int, "reference" text,
-      "processedAt" timestamp, "updatedAt" timestamp, "status" text
+      "processedAt" timestamp, "updatedAt" timestamp, "status" text, currency text DEFAULT 'COP', "amountInCents" int DEFAULT 1000000
     );
   `);
   await queue.ensureDeviceUnlockCommandTable();
 });
 beforeEach(async () => {
-  await db.exec('TRUNCATE "DeviceUnlockCommand", "WompiPaymentIntent", "Credito" RESTART IDENTITY');
+  await db.exec('TRUNCATE "DeviceUnlockCommand", "WompiPaymentIntent", "CreditoAbono", "Credito" RESTART IDENTITY');
   credits.clear();
   for (const list of Object.values(calls)) list.length = 0;
   responses = [];
@@ -84,6 +85,9 @@ async function seed(id, extra = {}) {
   };
   credits.set(id, credit);
   await sql`INSERT INTO "Credito" VALUES (${id}, ${credit.equipoMarca}, ${JSON.stringify(credit.contratoSnapshot)}::jsonb)`;
+  await sql`INSERT INTO "CreditoAbono" VALUES (${id}, ${id}, 10000, 'ACTIVO', NULL)`;
+  await sql`INSERT INTO "WompiPaymentIntent" VALUES (${id}, ${id}, ${id}, 'FP-QA',
+    CURRENT_TIMESTAMP - ${id} * INTERVAL '1 hour', CURRENT_TIMESTAMP, 'APPROVED')`;
   return { creditoId: id, commandKey: "WOMPI:" + id + ":" + id, source: "WOMPI" };
 }
 
@@ -118,13 +122,62 @@ test("la recuperación filtra iPhone y Apple antes del límite y conserva la pri
   for (const [index, fields] of scenarios.entries()) {
     const id = index + 1;
     await seed(id, fields);
-    await sql`INSERT INTO "WompiPaymentIntent" VALUES (${id}, ${id}, ${id}, 'FP-QA',
-      CURRENT_TIMESTAMP - ${id} * INTERVAL '1 hour', CURRENT_TIMESTAMP, 'APPROVED')`;
+
   }
   const recovery = await queue.recoverRecentApprovedWompiUnlockCommands({ limit: 1 });
   assert.equal(recovery.enqueued, 1);
   assert.equal((await sql`SELECT "creditoId" FROM "DeviceUnlockCommand"`)[0].creditoId, 3);
   assert.equal((await queue.recoverRecentApprovedWompiUnlockCommands()).checked, 0);
+});
+
+test("un abono anulado o eliminado no permite ejecutar ni recuperar una orden", async () => {
+  for (const id of [1, 2, 3, 4, 5]) {
+    const order = await queue.enqueueUnlockForCurrentCredit(await seed(id));
+    if (id === 1) await sql`UPDATE "CreditoAbono" SET estado='ANULADO' WHERE id=1`;
+    if (id === 2) await sql`UPDATE "CreditoAbono" SET "anuladoAt"=now() WHERE id=2`;
+    if (id === 3) await sql`DELETE FROM "CreditoAbono" WHERE id=3`;
+    if (id === 4) await sql`UPDATE "WompiPaymentIntent" SET status='DECLINED' WHERE id=4`;
+    if (id === 5) await sql`UPDATE "CreditoAbono" SET valor=9999 WHERE id=5`;
+    assert.equal((await queue.processDeviceUnlockCommand(order.id)).reason, "PAYMENT_INACTIVE");
+  }
+  await sql`DELETE FROM "DeviceUnlockCommand"`;
+  assert.equal((await queue.recoverRecentApprovedWompiUnlockCommands()).enqueued, 0);
+  assert.equal(calls.queries.length + calls.writes.length + calls.unlocks.length, 0);
+});
+
+test("una reversión durante la consulta o antes de guardar detiene la orden", async () => {
+  for (const id of [1, 2]) {
+    const order = await queue.enqueueUnlockForCurrentCredit(await seed(id));
+    responses = [async () => {
+      await sql`UPDATE "CreditoAbono" SET estado='ANULADO' WHERE id=${id}`;
+      return device(id === 1 ? "Locked" : "Active", { deviceUid: "TEST-" + id });
+    }];
+    assert.equal((await queue.processDeviceUnlockCommand(order.id)).reason, "PAYMENT_INACTIVE");
+  }
+  assert.equal(calls.writes.length + calls.unlocks.length, 0);
+});
+
+test("dos abonos del mismo equipo se serializan y el segundo vuelve a consultar", async () => {
+  const options = await seed(1);
+  const first = await queue.enqueueUnlockForCurrentCredit(options);
+  await sql`INSERT INTO "CreditoAbono" VALUES (2, 1, 10000, 'ACTIVO', NULL)`;
+  await sql`INSERT INTO "WompiPaymentIntent" VALUES (2, 1, 2, 'FP-QA2', now(), now(), 'APPROVED')`;
+  const second = await queue.enqueueUnlockForCurrentCredit({ ...options, commandKey: "WOMPI:2:2" });
+  responses = [device("Locked"), device("Active"), device("Active")];
+  const both = await Promise.all([first, second].map(x => queue.processDeviceUnlockCommand(x.id)));
+  assert.deepEqual(both.map(x => x.status), ["CONFIRMED", "BUSY"]);
+  assert.equal((await queue.processDeviceUnlockCommand(second.id)).status, "CONFIRMED");
+  assert.equal(calls.unlocks.length, 1);
+});
+
+test("una orden sin identidad inicial no se asigna a un equipo futuro", async () => {
+  const options = await seed(1, { deviceUid: "" });
+  assert.equal(await queue.enqueueUnlockForCurrentCredit(options), null);
+  await sql`INSERT INTO "DeviceUnlockCommand" ("commandKey","creditoId","deviceUid","source")
+    VALUES ('WOMPI:1:1', 1, '', 'WOMPI')`;
+  credits.get(1).deviceUid = "TEST-1";
+  assert.equal((await queue.processDeviceUnlockCommand(1)).reason, "DEVICE_CHANGED");
+  assert.equal(calls.queries.length, 0);
 });
 
 test("un Android no localizado conserva un reintento sin enviar orden, incluso si llega otro aviso", async () => {

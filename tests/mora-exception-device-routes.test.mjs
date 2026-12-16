@@ -29,7 +29,7 @@ function load(file, dependencies, signalApi = AbortSignal) {
 
 function fixture({ protectedCredit = true, blockedForMora = false, blockedForTheft = false, central = true, role = "ADMIN", slowQuery = false, pauseUnlock = false } = {}) {
   const calls = { locks: 0, unlocks: 0, protections: [], order: [], timeouts: [] };
-  const signalApi = { timeout: ms => { calls.timeouts.push(ms); return AbortSignal.timeout(slowQuery && ms === 3000 ? 10 : ms); }, any: signals => AbortSignal.any(signals) };
+  const signalApi = { timeout: ms => { calls.timeouts.push(ms); return AbortSignal.timeout(slowQuery && (ms === 3000 || ms === 4000) ? 10 : ms); }, any: signals => AbortSignal.any(signals) };
   let announceUnlock;
   let resumeUnlock;
   const unlockStarted = new Promise(resolve => { announceUnlock = resolve; });
@@ -80,7 +80,10 @@ function fixture({ protectedCredit = true, blockedForMora = false, blockedForThe
       return { confirmedCommand: "UNLOCK" };
     },
     queryEqualityDevices: async (_device, options) => {
-      if (!slowQuery) return null;
+      if (!slowQuery || !(calls.locks || calls.unlocks)) {
+        const locked = calls.locks > 0 || (blockedForMora && !calls.unlocks);
+        return { deviceResponseList: [{ deviceUid: _device, stateInfo: locked ? "Locked" : "Active" }] };
+      }
       const signal = options.signal;
       await new Promise((_, reject) => {
         const keepAlive = setTimeout(() => reject(new Error("No se canceló la consulta")), 200);
@@ -89,8 +92,9 @@ function fixture({ protectedCredit = true, blockedForMora = false, blockedForThe
       });
     },
   };
-  const meta = { getEqualityDeviceMeta: () => ({}), getPayloadSummary: () => ({}) };
+  const meta = load("lib/equality-device-meta.ts", {});
   const dependencies = {
+    "@/lib/ally-payments-core": load("lib/ally-payments-core.ts", {}),
     "@/lib/credit-client-data-visibility": clientVisibility,
     "next/server": { NextResponse: { json: (body, options = {}) => ({ body, status: options.status || 200 }) } },
     "@/app/generated/prisma/client": { Prisma: { DbNull: null, PrismaClientKnownRequestError: class extends Error {} } },
@@ -214,14 +218,15 @@ test("reporte de robo concurrente espera el desbloqueo por acuerdo y queda prote
   assert.ok(f.calls.order.indexOf("provider-lock") > f.calls.order.indexOf("provider-unlock"));
 });
 
-test("timeout de consulta secundaria no pierde el desbloqueo confirmado por excepción", async () => {
+test("sin confirmación del equipo tras la orden por excepción se conserva el estado anterior", async () => {
   const f = fixture({ blockedForMora: true, slowQuery: true });
   const result = await f.get();
   assert.equal(result.status, 200, JSON.stringify(result));
-  assert.equal(result.body.automation.action, "UNLOCKED");
-  assert.equal(f.credit.bloqueoMora, false);
-  assert.equal(f.credit.equalityPayload.confirmedCommand, "UNLOCK");
-  assert.deepEqual(f.calls.timeouts, [15000, 3000]);
+  assert.equal(f.calls.unlocks, 1);
+  assert.equal(result.body.automation.action, "FAILED");
+  assert.equal(f.credit.bloqueoMora, true);
+  assert.equal(f.credit.equalityPayload, null);
+  assert.deepEqual(f.calls.timeouts, [15000, 4000, 4000]);
 });
 
 test("timeout de consulta secundaria conserva comando manual confirmado y flags", async () => {

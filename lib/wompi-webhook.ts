@@ -8,7 +8,7 @@ import {
 
 type ForwardExternal = (reference: string, body: string, checksum: string) => Promise<Response>;
 
-async function applyFinserEvent(payload: WompiPaymentEventPayload) {
+async function verifyDestination(payload: WompiPaymentEventPayload) {
   const transaction = payload.data?.transaction;
   const properties = payload.signature?.properties || [];
   if (
@@ -16,12 +16,12 @@ async function applyFinserEvent(payload: WompiPaymentEventPayload) {
     typeof transaction.status !== "string" || !transaction.status.trim() ||
     !transaction.reference || !Number.isSafeInteger(transaction.amount_in_cents) ||
     Number(transaction.amount_in_cents) <= 0
-  ) return 400;
+  ) return { status: 400 } as const;
   if (!["transaction.id", "transaction.status", "transaction.amount_in_cents"]
-    .every(field => properties.includes(field))) return 401;
+    .every(field => properties.includes(field))) return { status: 401 } as const;
 
   // The usual checksum does not cover the payment reference. Bind that
-  // reference to the signed transaction before applying money to a credit.
+  // reference to the signed transaction before routing any payment information.
   let event = payload;
   let payment = transaction;
   if (!properties.includes("transaction.reference")) {
@@ -30,9 +30,9 @@ async function applyFinserEvent(payload: WompiPaymentEventPayload) {
     });
     if (verified.id !== transaction.id || verified.reference !== transaction.reference ||
         verified.amount_in_cents !== transaction.amount_in_cents || verified.currency !== "COP") {
-      return 409;
+      return { status: 409 } as const;
     }
-    if (verified.status !== transaction.status) return 503;
+    if (verified.status !== transaction.status) return { status: 503 } as const;
     payment = verified;
     event = {
       event: "transaction.status_check",
@@ -43,6 +43,12 @@ async function applyFinserEvent(payload: WompiPaymentEventPayload) {
     };
   }
 
+  return { status: 200, event, payment, transaction } as const;
+}
+
+async function applyFinserEvent(verified: Extract<Awaited<ReturnType<typeof verifyDestination>>, { status: 200 }>) {
+  const { event, payment, transaction } = verified;
+  if (!transaction.reference || !transaction.id || !transaction.status) return 400;
   if (payment.status === "APPROVED") {
     const result = await processApprovedWompiPayment(payment, event, { deferUnlock: true });
     if (result.applied || result.alreadyProcessed) return 200;
@@ -96,12 +102,18 @@ export async function handleWompiWebhook(req: Request, forward?: ForwardExternal
     if (typeof reference !== "string" || !reference.trim() || reference !== reference.trim()) {
       return Response.json({ ok: false }, { status: 400 });
     }
+    // The reference decides which merchant receives the entire body. Verify
+    // it before taking ANY branch, including store and legacy forwarding.
+    const verified = await verifyDestination(payload);
+    if (verified.status !== 200) {
+      return Response.json({ ok: false }, { status: verified.status });
+    }
     if (!reference.startsWith("FP-")) {
       if (!forward) return Response.json({ ok: false }, { status: 400 });
-      return forward(reference, body, req.headers.get("x-event-checksum") || signature.checksum);
+      return forward(reference, body, signature.checksum);
     }
 
-    const status = await applyFinserEvent(payload);
+    const status = await applyFinserEvent(verified);
     if (status !== 200) console.error("[wompi] Evento pendiente", { target: "finserpay", status });
     return Response.json({ ok: status === 200, ...(forward ? { target: "finserpay" } : {}) }, { status });
   } catch {

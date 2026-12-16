@@ -222,6 +222,43 @@ export function extractEqualityDeviceSnapshot(
   };
 }
 
+export function normalizeRemoteState(value: string | null | undefined) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+export function hasPendingRemoteTransition(snapshot: EqualityDeviceSnapshot | null) {
+  return Boolean(
+    snapshot &&
+      (String(snapshot.transitionState || "").trim() ||
+        snapshot.transitionQueue.length > 0)
+  );
+}
+
+export function isConfirmedUnlockedSnapshot(
+  snapshot: EqualityDeviceSnapshot | null
+) {
+  if (!snapshot) {
+    return false;
+  }
+
+  if (hasPendingRemoteTransition(snapshot)) {
+    return false;
+  }
+
+  return /^(?:device )?(?:unlocked|active|ready for use)$/.test(
+    normalizeRemoteState(snapshot.stateInfo)
+  );
+}
+
+export function isConfirmedLockedSnapshot(snapshot: EqualityDeviceSnapshot | null) {
+  return !!snapshot && !hasPendingRemoteTransition(snapshot) &&
+    /^(?:device )?locked$/.test(normalizeRemoteState(snapshot.stateInfo));
+}
+
 export function deriveEqualityDeliveryStatus(
   snapshot: EqualityDeviceSnapshot | null
 ): EqualityDeliveryStatus | null {

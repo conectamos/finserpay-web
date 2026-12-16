@@ -2,7 +2,27 @@
 
 Rama local `codex/trustonic-wompi-20261215`, basada en `e01ba825`. La revisión de producción se hizo en solo lectura. Los cambios y las pruebas se limitaron a un entorno aislado. Este informe contiene solo resultados agregados.
 
-## Qué se pudo comprobar
+## Resultado de la segunda auditoría aislada
+
+Esta sección actualiza la revisión inicial del mismo día. El equipo de desarrollo puede repetir la batería en el árbol aislado con dependencias instaladas, sin secretos de proveedores ni acceso a la base real.
+
+- Las notificaciones de Wompi se validan antes de elegir el destinatario. Cuando la firma no incluye la referencia se comprueba por ID. Los datos inconsistentes y la falta de respuesta impiden el envío.
+- Una transacción nueva sobre una referencia ya utilizada requiere comprobar en Wompi los intentos anteriores y la aprobación. La sustitución de un intento fallido comprueba el estado guardado, el importe y la moneda. Las aprobaciones múltiples quedan para revisión. La conciliación programada revisa hasta cinco fallos de las últimas 24 horas por ejecución, aparte del lote de pendientes.
+- La tarea de mora y las excepciones excluyen los iPhone. Un resultado solo se considera confirmado si la consulta identifica el equipo y su estado coincide, sin transiciones pendientes. Si falla la confirmación, se conserva el estado local para una nueva comprobación.
+- La cola verifica el abono de origen antes de consultar, antes de enviar y antes de guardar el resultado. La recuperación de Wompi exige aprobación y un abono vigente con el mismo crédito e importe. Se coordinan las órdenes simultáneas del mismo equipo y se evitan reasignaciones desde una identidad vacía.
+
+Se aprobaron 299 pruebas seleccionadas y se repitieron los 26 escenarios adicionales de la auditoría con dependencias simuladas. Compilación y análisis estático correctos. El informe financiero se conserva fuera de Git. Los resultados de la primera revisión quedan a continuación como antecedente.
+
+```powershell
+$env:NODE_ENV = 'test'
+$env:FINSERPAY_INTERNAL_CRON = 'false'
+$env:DATABASE_URL = 'postgresql://codex:codex@127.0.0.1:1/finserpay_aislado'
+node --experimental-strip-types --test --test-concurrency=2 tests/mora-exception-sync-race.test.mjs tests/device-unlock-queue.test.mjs tests/wompi*.test.mjs tests/efecty-early-payoff-processing.test.mjs tests/credit-principal-payment-consumers.test.mjs tests/credit-partial-payment-api.test.mjs tests/internal-cron-schedule.test.mjs tests/payment-next-date-after-payment.test.mjs tests/ally-sales-equality.test.mjs tests/equality-console-ui.test.mjs tests/mora-exception-equality-timeout.test.mjs tests/mora-exception-device-routes.test.mjs tests/mora-exception-api.test.mjs tests/ally-payments-core.test.mjs
+```
+
+## Revisión inicial
+
+### Qué se pudo comprobar
 
 El corte de la cola abarca los pagos de Wompi del 15 de diciembre hasta las 20:52:11 en Bogotá. Se revisaron 26 órdenes en reintento.
 

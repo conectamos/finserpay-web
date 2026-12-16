@@ -130,10 +130,11 @@ export async function reconcileWompiIntent(
     };
   }
 
-  const transaction = intent.transactionId
+  const failedAttempt = ["DECLINED", "ERROR", "VOIDED"].includes(intent.status);
+  const transaction = intent.transactionId && !failedAttempt
     ? ((await fetchWompiTransaction(intent.transactionId)) as WompiPaymentTransaction)
     : selectTransactionByReference(
-        await fetchWompiTransactionsByReference(intent.reference),
+        await fetchWompiTransactionsByReference(intent.reference, { signal: AbortSignal.timeout(5000) }),
         intent.reference
       );
 
@@ -172,7 +173,14 @@ export async function reconcileWompiIntent(
     return {
       ...result,
       reference: intent.reference,
-      transactionId: intent.transactionId,
+      transactionId: result.applied ? transaction.id : intent.transactionId,
+    };
+  }
+
+  if (failedAttempt) {
+    return {
+      applied: false, intentId: intent.id, reference: intent.reference,
+      status: intent.status, transactionId: intent.transactionId,
     };
   }
 
@@ -256,7 +264,7 @@ export async function reconcilePendingWompiPayments(limit = 25) {
   const processedAuditCutoff = new Date(
     Date.now() - 1000 * 60 * 60 * 24 * 90
   );
-  const [pendingIntents, processedIntents] = await Promise.all([
+  const [pendingIntents, processedIntents, recentFailures] = await Promise.all([
     prisma.wompiPaymentIntent.findMany({
       where: {
         processedAbonoId: null,
@@ -274,7 +282,7 @@ export async function reconcilePendingWompiPayments(limit = 25) {
           },
         ],
         status: {
-          notIn: ["AMOUNT_MISMATCH", "DECLINED", "ERROR", "VOIDED"],
+          notIn: ["AMOUNT_MISMATCH", "DECLINED", "ERROR", "VOIDED", "APPROVED_DUPLICATE_REVIEW_REQUIRED", "APPROVED_REVIEW_REQUIRED"],
         },
       },
       select: {
@@ -309,9 +317,21 @@ export async function reconcilePendingWompiPayments(limit = 25) {
       },
       take: safeLimit,
     }),
+    // Keep this bounded and separate from pending attempts. Rotate unchanged
+    // failures so that one busy interval cannot monopolize the retry checks.
+    prisma.wompiPaymentIntent.findMany({
+      where: {
+        processedAbonoId: null,
+        status: { in: ["DECLINED", "ERROR", "VOIDED"] },
+        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      },
+      select: { id: true, processedAbonoId: true, reference: true, status: true, transactionId: true },
+      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
+      take: Math.min(safeLimit, 5),
+    }),
   ]);
   const dateChecked = new Set(effectiveDates.checkedIntentIds);
-  const intents = [...pendingIntents, ...processedIntents.filter(intent => !dateChecked.has(intent.id))];
+  const intents = [...pendingIntents, ...recentFailures, ...processedIntents.filter(intent => !dateChecked.has(intent.id))];
 
   const results: WompiReconciliationResult[] = [];
   const errors: Array<{ error: string; reference: string }> = [];
@@ -324,14 +344,18 @@ export async function reconcilePendingWompiPayments(limit = 25) {
         })
       );
     } catch (error) {
-      console.error("ERROR CONCILIANDO PAGO WOMPI:", {
-        error,
-        reference: intent.reference,
-      });
+      console.error("[wompi] Falló la conciliación de una intención.");
       errors.push({
         error: error instanceof Error ? error.message : "Error desconocido",
         reference: intent.reference,
       });
+    } finally {
+      if (recentFailures.includes(intent)) {
+        await prisma.wompiPaymentIntent.updateMany({
+          where: { id: intent.id, status: intent.status, processedAbonoId: null, transactionId: intent.transactionId },
+          data: { updatedAt: new Date() },
+        });
+      }
     }
   }
 
