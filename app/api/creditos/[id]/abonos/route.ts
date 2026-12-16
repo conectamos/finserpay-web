@@ -1154,13 +1154,16 @@ export async function POST(
       totalRecaudado: fallbackTotalPaid,
       ultimoAbonoAt: safeIsoDate(payment.fechaAbono),
     };
+    const requiresReview = finalizationUnlock?.status === "REVIEW_REQUIRED";
     const automation = paymentResult.finalized
       ? {
-          action: finalizationUnlock?.confirmed ? "UNLOCKED" : "QUEUED",
+          action: finalizationUnlock?.confirmed ? "UNLOCKED" : requiresReview ? "REVIEW_REQUIRED" : "QUEUED",
           credit: updatedCredit || credit,
           message: finalizationUnlock?.confirmed
             ? "Credito finalizado y desbloqueo confirmado."
-            : "Credito finalizado; el desbloqueo quedo en conciliacion automatica.",
+            : requiresReview
+              ? "Crédito finalizado. El desbloqueo del equipo requiere revisión manual."
+              : "Credito finalizado; el desbloqueo quedo en conciliacion automatica.",
           remote: null,
         }
       : updatedCredit && responsePlan

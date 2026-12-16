@@ -2,6 +2,37 @@
 
 Rama local `codex/trustonic-wompi-20261215`, basada en `e01ba825`. La revisión de producción se hizo en solo lectura. Los cambios y las pruebas se limitaron a un entorno aislado. Este informe contiene solo resultados agregados.
 
+## Órdenes de Android en revisión manual
+
+La cola de desbloqueos por pago usa la respuesta actual de Trustonic para el identificador de la orden. Comprueba el estado tanto antes de enviar un desbloqueo como en cada lectura posterior.
+
+| Estado verificado | Comportamiento de la cola | Comprobación operativa |
+| --- | --- | --- |
+| `Released` | Pasa a `REVIEW_REQUIRED` en la primera lectura válida. | Verificar que la liberación fue autorizada. |
+| `Idle` o `Inactive` | Concede hasta tres intentos totales por orden. Si continúa inactivo al llegar al límite, pasa a `REVIEW_REQUIRED`. | Revisar activación y última conexión en Trustonic. |
+| Fallo temporal, equipo distinto en la respuesta o estado ambiguo | Conserva el reintento con espera progresiva. | Validar la nueva respuesta antes de decidir. |
+
+El límite utiliza el contador persistente de la orden, incluidos los intentos anteriores a la corrección. Si se obtiene un estado inactivo desde el tercer intento, se interrumpe el ciclo aunque haya una transición a `Ready For Use`. Una transición pendiente por sí sola nunca confirma el desbloqueo. Si el equipo se activa a tiempo, la cola vuelve a validar el pago y el crédito antes de confirmar.
+
+Las órdenes en revisión conservan la respuesta y el motivo en la tabla existente. No se modifica el estado del crédito ni se registra un desbloqueo por esta decisión. La fecha anterior de reintento queda sin efecto. Los avisos repetidos, la recuperación de Wompi y las respuestas de intentos vencidos no reabren la orden. Un abono nuevo puede generar su propia orden. Esta regla se limita a la cola por pago y conserva las verificaciones independientes de mora.
+
+El resumen del lote contabiliza `reviewRequired`. La API de pagos manuales informa de la revisión cuando se detecta al finalizar el crédito. Para localizar las órdenes, el personal autorizado puede consultar estos campos sin exportar la respuesta del proveedor.
+
+```sql
+SELECT "id", "creditoId", "source", "attempts", "lastAttemptAt", "lastError"
+FROM "DeviceUnlockCommand"
+WHERE "status" = 'REVIEW_REQUIRED'
+ORDER BY "lastAttemptAt" DESC;
+```
+
+### Comprobación aislada de la corrección
+
+Pasaron 317 pruebas automatizadas sin omisiones, incluidas las nueve regresiones nuevas. Para reproducir esta batería se añade `tests/mass-credit-manual-payoff.test.mjs` al comando de la segunda auditoría. Los 26 escenarios de auditoría conservaron sus resultados. En nueve recorridos locales desde el aviso de Wompi, cada pago produjo un solo abono y un solo movimiento de caja pese a las repeticiones.
+
+En la simulación mixta se procesaron 1.012 órdenes ficticias en 55 lotes. Se excluyeron de Trustonic 1.009 órdenes de iPhone, los dos Android con muchos intentos quedaron en revisión y el Android de control se desbloqueó una sola vez. Tres ejecuciones adicionales no retomaron órdenes. Las pruebas usaron PostgreSQL en memoria para la cola y proveedores simulados. Los dos casos reales siguen sin intervención.
+
+La publicación queda pendiente de la prueba integral con un receptor HTTPS aislado para los eventos de Wompi en modo de pruebas y un Android de ensayo en una cuenta de pruebas de Trustonic.
+
 ## Actualización tras las verificaciones nocturnas
 
 El responsable confirmó que los iPhone están enrolados en Padlock y que Kaiowa está en desuso. La rama elimina el reenvío histórico, incluso si permanece configurada la variable anterior. La única entrega externa de eventos de Wompi es la de CONECTAMOS. Las referencias verificadas sin destino generan un aviso con la huella de la transacción para revisión manual. La [guía de despliegue](../DEPLOYMENT-RAILWAY.md) explica cómo identificar esos avisos.

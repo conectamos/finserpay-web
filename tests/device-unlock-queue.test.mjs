@@ -96,6 +96,142 @@ const device = (stateInfo, fields = {}) => ({
   deviceResponseList: [{ deviceUid: "TEST-1", stateInfo, ...fields }],
 });
 
+const idle = () => device("Idle", { transitionState: "Ready For Use", transitionQueue: ["Ready For Use"] });
+
+test("un equipo liberado queda en revisión desde la primera lectura y el mismo abono no lo reactiva", async () => {
+  const options = { ...await seed(1), source: "MANUAL_PAYMENT", commandKey: "MANUAL_PAYMENT:1:1" };
+  const command = await queue.enqueueUnlockForCurrentCredit(options);
+  responses = [device("Released")];
+  const result = await queue.processDeviceUnlockCommand(command.id);
+  assert.equal(result.status, "REVIEW_REQUIRED");
+  assert.equal(result.reason, "DEVICE_RELEASED");
+  assert.equal(result.confirmed, false);
+  assert.equal(await queue.enqueueUnlockForCurrentCredit(options), null);
+  await sql`UPDATE "DeviceUnlockCommand" SET "nextAttemptAt" = CURRENT_TIMESTAMP`;
+  assert.equal((await queue.processPendingDeviceUnlockCommands()).processed, 0);
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "BUSY");
+  const [row] = await sql`SELECT * FROM "DeviceUnlockCommand"`;
+  assert.equal(row.status, "REVIEW_REQUIRED");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.confirmedAt, null);
+  assert.match(row.lastError, /liberado/i);
+  assert.deepEqual(row.remotePayload, device("Released"));
+  assert.deepEqual(calls, { queries: ["TEST-1"], unlocks: [], writes: [] });
+});
+
+test("Idle con activación pendiente admite tres intentos y queda fuera de la recuperación Wompi", async () => {
+  const options = await seed(1);
+  await queue.enqueueUnlockForCurrentCredit(options);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await sql`UPDATE "DeviceUnlockCommand" SET "nextAttemptAt" = CURRENT_TIMESTAMP`;
+    responses = [idle()];
+    const batch = await queue.processPendingDeviceUnlockCommands();
+    assert.equal(batch.processed, 1);
+    assert.equal(batch.retry, attempt < 3 ? 1 : 0);
+    assert.equal(batch.reviewRequired, attempt === 3 ? 1 : 0);
+    assert.equal(batch.confirmed + batch.cancelled, 0);
+    assert.equal(calls.queries.length, attempt);
+    assert.equal(await queue.enqueueUnlockForCurrentCredit(options), null);
+    assert.equal((await queue.recoverRecentApprovedWompiUnlockCommands()).checked, 0);
+    assert.equal((await queue.processPendingDeviceUnlockCommands()).processed, 0);
+  }
+  const [row] = await sql`SELECT * FROM "DeviceUnlockCommand"`;
+  assert.equal(row.status, "REVIEW_REQUIRED");
+  assert.equal(row.attempts, 3);
+  assert.equal(row.confirmedAt, null);
+  assert.match(row.lastError, /inactivo/i);
+  assert.deepEqual(row.remotePayload, idle());
+  assert.equal(calls.unlocks.length + calls.writes.length, 0);
+});
+
+test("las órdenes antiguas de inactivos y liberados salen de la cola con una nueva lectura válida", async () => {
+  for (const [id, attempts, state, reason] of [
+    [1, 3650, "Idle", "DEVICE_INACTIVE"], [2, 308, "Released", "DEVICE_RELEASED"],
+    [3, 3, "DEVICE_INACTIVE", "DEVICE_INACTIVE"],
+  ]) {
+    const options = await seed(id);
+    const command = await queue.enqueueUnlockForCurrentCredit(id === 2 ?
+      { ...options, source: "MANUAL_PAYMENT", commandKey: "MANUAL_PAYMENT:2:2" } : options);
+    await sql`UPDATE "DeviceUnlockCommand" SET status='RETRY', attempts=${attempts} WHERE id=${command.id}`;
+    responses = [id === 1 ? idle() : device(state, { deviceUid: "TEST-" + id })];
+    const result = await queue.processDeviceUnlockCommand(command.id);
+    assert.equal(result.status, "REVIEW_REQUIRED");
+    assert.equal(result.reason, reason);
+  }
+  assert.equal((await queue.processPendingDeviceUnlockCommands()).processed, 0);
+  assert.deepEqual(calls, { queries: ["TEST-1", "TEST-2", "TEST-3"], unlocks: [], writes: [] });
+});
+
+test("si se activa dentro del plazo solo se confirma con el nuevo estado verificado", async () => {
+  const command = await queue.enqueueUnlockForCurrentCredit(await seed(1));
+  responses = [idle(), device("Active")];
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "RETRY");
+  assert.equal(calls.writes.length, 0);
+  await sql`UPDATE "DeviceUnlockCommand" SET "nextAttemptAt" = CURRENT_TIMESTAMP`;
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "CONFIRMED");
+  assert.equal(calls.unlocks.length, 0);
+  assert.equal(calls.writes.length, 1);
+});
+
+test("el cambio de estado tras un envío detiene las consultas y evita una confirmación falsa", async () => {
+  for (const [id, state] of [[1, "Device-Released"], [2, "Inactive"]]) {
+    const command = await queue.enqueueUnlockForCurrentCredit(await seed(id));
+    await sql`UPDATE "DeviceUnlockCommand" SET attempts=2 WHERE id=${command.id}`;
+    const fields = { deviceUid: "TEST-" + id };
+    responses = [device("Locked", fields), device(state, fields), device("Active", fields)];
+    assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "REVIEW_REQUIRED");
+    assert.equal(responses.length, 1);
+  }
+  assert.equal(calls.unlocks.length, 2);
+  assert.equal(calls.writes.length, 0);
+});
+
+test("una consulta vencida no reactiva, confirma ni envía tras la revisión de un intento más reciente", async () => {
+  for (const [id, state] of [[1, "Locked"], [2, "Active"], [3, "Idle"], [4, null]]) {
+    const command = await queue.enqueueUnlockForCurrentCredit(await seed(id));
+    const fields = { deviceUid: "TEST-" + id };
+    responses = [async () => {
+      await sql`UPDATE "DeviceUnlockCommand" SET "lastAttemptAt"=now() - INTERVAL '6 minutes' WHERE id=${command.id}`;
+      const result = await queue.processDeviceUnlockCommand(command.id);
+      assert.equal(result.status, "REVIEW_REQUIRED");
+      if (!state) throw new Error("timeout");
+      return device(state, fields);
+    }, device("Released", fields)];
+    assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "BUSY");
+    const [row] = await sql`SELECT * FROM "DeviceUnlockCommand" WHERE id=${command.id}`;
+    assert.equal(row.status, "REVIEW_REQUIRED");
+    assert.equal(row.attempts, 2);
+    assert.deepEqual(row.remotePayload, device("Released", fields));
+  }
+  assert.equal(calls.unlocks.length + calls.writes.length, 0);
+});
+
+test("una orden antigua no convierte un error temporal en una revisión por inactividad", async () => {
+  const options = { ...await seed(1), source: "EFECTY", commandKey: "EFECTY:1:1" };
+  const command = await queue.enqueueUnlockForCurrentCredit(options);
+  await sql`UPDATE "DeviceUnlockCommand" SET attempts=99, "remotePayload"=${JSON.stringify(idle())}::jsonb`;
+  responses = [new Error("timeout"), device("Inactive")];
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "RETRY");
+  await sql`UPDATE "DeviceUnlockCommand" SET "nextAttemptAt"=CURRENT_TIMESTAMP`;
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "REVIEW_REQUIRED");
+  assert.equal(await queue.enqueueUnlockForCurrentCredit(options), null);
+  assert.equal((await queue.processPendingDeviceUnlockCommands()).processed, 0);
+  assert.deepEqual(calls, { queries: ["TEST-1", "TEST-1"], unlocks: [], writes: [] });
+});
+
+test("una revisión no bloquea otro pago válido del mismo equipo", async () => {
+  const options = await seed(1);
+  const command = await queue.enqueueUnlockForCurrentCredit(options);
+  await sql`UPDATE "DeviceUnlockCommand" SET attempts=2`;
+  responses = [device("Idle"), device("Locked"), device("Active")];
+  assert.equal((await queue.processDeviceUnlockCommand(command.id)).status, "REVIEW_REQUIRED");
+  await sql`INSERT INTO "CreditoAbono" VALUES (2, 1, 10000, 'ACTIVO', NULL)`;
+  await queue.enqueueUnlockForCurrentCredit({ ...options, source: "EFECTY", commandKey: "EFECTY:1:2" });
+  assert.equal((await queue.processPendingDeviceUnlockCommands()).confirmed, 1);
+  assert.equal(calls.unlocks.length, 1);
+  assert.equal(calls.writes.length, 1);
+});
+
 test("una orden posterior no desplaza a la anterior fuera del lote de reintentos", async () => {
   for (let id = 1; id <= 20; id++) {
     await seed(id, iphone);
@@ -249,6 +385,9 @@ test("sin identidad válida, sin estado, con error o con respuesta ambigua no se
   const invalid = [null, new Error("timeout"), device("Not active"), device("Not locked"), device(null),
     device("Active", { deviceUid: "OTHER" }), device("Locked", { deviceUid: null }),
     device("Active", { resultCode: "DEVICE_UID_NOT_FOUND" }),
+    device("Not Released"), device("Idle", { deviceUid: "OTHER" }),
+    device("Released", { resultCode: "DEVICE_UID_NOT_FOUND" }),
+    { resultCode: "ERROR", ...device("Inactive") },
     { deviceResponseList: [...device("Active").deviceResponseList, {}] }];
   for (const response of invalid) {
     await sql`UPDATE "DeviceUnlockCommand" SET "nextAttemptAt" = CURRENT_TIMESTAMP`;
