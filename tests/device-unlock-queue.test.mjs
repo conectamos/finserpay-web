@@ -96,6 +96,24 @@ const device = (stateInfo, fields = {}) => ({
   deviceResponseList: [{ deviceUid: "TEST-1", stateInfo, ...fields }],
 });
 
+test("una orden posterior no desplaza a la anterior fuera del lote de reintentos", async () => {
+  for (let id = 1; id <= 20; id++) {
+    await seed(id, iphone);
+    for (const hours of [1, 2]) {
+      await sql`INSERT INTO "DeviceUnlockCommand"
+        ("commandKey", "creditoId", "deviceUid", "source", "status", "nextAttemptAt")
+        VALUES (${"TEST:" + id + ":" + hours}, ${id}, ${"TEST-" + id}, 'WOMPI', 'RETRY',
+                CURRENT_TIMESTAMP - ${hours} * INTERVAL '1 hour')`;
+    }
+  }
+  for (const expected of [20, 20, 0]) {
+    const result = await queue.processPendingDeviceUnlockCommands({ limit: 20 });
+    assert.equal(result.cancelled, expected);
+    assert.equal(result.busy, 0);
+  }
+  assert.deepEqual(calls, { queries: [], unlocks: [], writes: [] });
+});
+
 test("26 reintentos históricos de iPhone quedan sin confirmar, sin tocar créditos ni llamar a Trustonic", async () => {
   for (let id = 1; id <= 26; id++) {
     const options = await seed(id, iphone);

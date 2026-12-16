@@ -84,21 +84,22 @@ function event(reference, status = "APPROVED", signReference = true) {
   return { payload, checksum: payload.signature.checksum, body: JSON.stringify(payload, null, 2) };
 }
 
-test("legacy references retain both existing configurations with a bounded timeout", async () => {
-  for (const scenario of [
-    { reference: "LEGACY-TEST-123", env: { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint }, target: "legacy", url: legacyEndpoint },
-    { reference: "LEGACY-TEST-123", env: {}, target: "legacy", url: "https://kaiowa.app/APIS/API_PASARELA_ABONOS_CREDITO/services/transactions/registrar_response_wompi" },
-  ]) {
-    const f = fixture({ env: scenario.env }), input = event(scenario.reference);
-    const response = await f.post(input.body);
-    assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { ok: true, target: scenario.target });
-    assert.equal(f.calls.length, 1);
-    assert.equal(f.calls[0].url, scenario.url);
-    assert.equal(f.calls[0].options.body, input.body);
-    assert.equal(f.calls[0].options.headers["X-Event-Checksum"], input.checksum);
-    assert.equal(f.calls[0].options.redirect, "manual");
-    assert.deepEqual(f.timeouts, [15000]);
+test("el router reconoce eventos sin destino sin reenviar, acreditar ni registrar datos de pago", async () => {
+  for (const env of [{}, { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint, WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint }]) {
+    const f = fixture({ env });
+    for (const status of ["APPROVED", "DECLINED", "PENDING", "APPROVED"]) {
+      const input = event("LEGACY-TEST-123", status);
+      const response = await f.post(input.body);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true, target: "unrouted" });
+    }
+    assert.equal(f.calls.length + f.payments.length + f.updates.length + f.lookups.length, 0);
+    assert.equal(f.logs.length, 4);
+    const transactionHash = createHash("sha256").update("fixture-tx-1").digest("hex");
+    for (const [message, data] of f.logs) {
+      assert.equal(message, "[wompi] Referencia sin destino");
+      assert.deepEqual({ ...data }, { transactionHash });
+    }
   }
 });
 
@@ -129,12 +130,13 @@ test("missing or malformed store destinations fail for retry without reaching an
   }
 });
 
-test("similar legacy references are not captured by the store UUID branch", async () => {
-  for (const reference of ["wp_invoice_123", "wp_1234", `${storeReference}-extra`, `prefix-${storeReference}`]) {
+test("una referencia parecida a la de la tienda no se entrega a ningún comercio", async () => {
+  for (const reference of ["wp_invoice_123", "wp_1234", `${storeReference}-extra`, `prefix-${storeReference}`, "fp-001"]) {
     const f = fixture({ env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint, WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint } });
-    assert.equal((await f.post(event(reference).body)).status, 200);
-    assert.equal(f.calls.length, 1);
-    assert.equal(f.calls[0].url, legacyEndpoint);
+    const response = await f.post(event(reference).body);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, target: "unrouted" });
+    assert.equal(f.calls.length + f.payments.length + f.updates.length, 0);
   }
 });
 
@@ -235,20 +237,16 @@ test("un evento inválido nunca modifica pagos ni se reenvía", async () => {
   }
 });
 
-test("un 404, una redirección o un timeout de legacy no se ocultan ni llegan a otro receptor", async () => {
-  for (const options of [{ resultStatus: 404 }, { resultStatus: 307 }, { fetchError: "timeout" }]) {
-    const f = fixture({ ...options, env: { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint } });
-    const response = await f.post(event("LEGACY-123").body);
-    assert.equal(response.status, options.fetchError ? 504 : 502);
-    assert.deepEqual(f.calls.map(call => call.url), [legacyEndpoint]);
-    assert.deepEqual(f.timeouts, [15000]);
-    assert.equal(f.payments.length + f.updates.length, 0);
-    assert.doesNotMatch(JSON.stringify(f.logs), /LEGACY-123|fixture-tx|example.test/);
+test("el webhook local sigue rechazando referencias ajenas sin procesarlas", async () => {
+  const f = fixture({ direct: true });
+  for (const reference of [storeReference, "LEGACY-123"]) {
+    assert.equal((await f.post(event(reference).body)).status, 400);
   }
+  assert.equal(f.calls.length + f.payments.length + f.updates.length, 0);
 });
 
-test("los tres destinos exigen evidencia para una referencia fuera de la firma", async () => {
-  for (const reference of ["FP-SYNTHETIC", storeReference, "LEGACY-123"]) {
+test("una referencia fuera de la firma se verifica antes de decidir su destino", async () => {
+  for (const [reference, target] of [["FP-SYNTHETIC", "finserpay"], [storeReference, "conectamos"], ["LEGACY-123", "unrouted"]]) {
     const input = event(reference, "APPROVED", false);
     const transaction = input.payload.data.transaction;
     for (const [apiTransaction, expected] of [
@@ -258,10 +256,40 @@ test("los tres destinos exigen evidencia para una referencia fuera de la firma",
       const result = await f.post(input.body);
       assert.equal(result.status, expected);
       assert.equal(f.lookups.length, 1);
-      assert.equal(f.calls.length + f.payments.length, Number(expected === 200));
-      if (f.calls.length) assert.equal(f.calls[0].options.body, input.body);
+      assert.equal(f.updates.length, 0);
+      assert.equal(f.payments.length, Number(expected === 200 && target === "finserpay"));
+      assert.equal(f.calls.length, Number(expected === 200 && target === "conectamos"));
+      if (expected === 200) assert.deepEqual(await result.json(), { ok: true, target });
+      if (f.calls.length) {
+        assert.equal(f.calls[0].url, storeEndpoint);
+        assert.equal(f.calls[0].options.body, input.body);
+        assert.equal(f.calls[0].options.headers["X-Event-Checksum"], input.checksum);
+      }
     }
   }
+});
+
+test("una referencia alterada no puede desviar ni descartar un pago de otro comercio", async () => {
+  for (const [original, altered] of [
+    ["FP-TEST", "LEGACY-123"], [storeReference, "LEGACY-123"],
+    ["LEGACY-123", storeReference], ["LEGACY-123", "FP-TEST"],
+  ]) {
+    const apiTransaction = event(original, "APPROVED", false).payload.data.transaction;
+    const f = fixture({ apiTransaction, env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint } });
+    assert.equal((await f.post(event(altered, "APPROVED", false).body)).status, 409);
+    assert.equal(f.calls.length + f.payments.length + f.updates.length + f.logs.length, 0);
+  }
+});
+
+test("un timeout de CONECTAMOS conserva el reintento únicamente para la tienda", async () => {
+  const f = fixture({
+    env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint, WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint },
+    fetchError: "timeout",
+  });
+  assert.equal((await f.post(event(storeReference).body)).status, 504);
+  assert.deepEqual(f.calls.map(call => call.url), [storeEndpoint]);
+  assert.equal(f.payments.length + f.updates.length, 0);
+  assert.doesNotMatch(JSON.stringify(f.logs), /wp_|fixture-tx|example.test/);
 });
 
 test("provider retries forward the unchanged event again so the recipient can finish idempotently", async () => {

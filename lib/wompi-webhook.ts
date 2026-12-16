@@ -1,12 +1,14 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
-import { fetchWompiTransaction, validateWompiEventSignature } from "@/lib/wompi";
+import { fetchWompiTransaction, sha256Hex, validateWompiEventSignature } from "@/lib/wompi";
 import {
   processApprovedWompiPayment,
   type WompiPaymentEventPayload,
 } from "@/lib/wompi-payment-processing";
 
-type ForwardExternal = (reference: string, body: string, checksum: string) => Promise<Response>;
+type ForwardToConectamos = (body: string, checksum: string) => Promise<Response>;
+
+const CONECTAMOS_REFERENCE = /^wp_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 async function verifyDestination(payload: WompiPaymentEventPayload) {
   const transaction = payload.data?.transaction;
@@ -43,7 +45,7 @@ async function verifyDestination(payload: WompiPaymentEventPayload) {
     };
   }
 
-  return { status: 200, event, payment, transaction } as const;
+  return { status: 200, event, payment, transaction, transactionId: transaction.id } as const;
 }
 
 async function applyFinserEvent(verified: Extract<Awaited<ReturnType<typeof verifyDestination>>, { status: 200 }>) {
@@ -80,7 +82,7 @@ async function applyFinserEvent(verified: Extract<Awaited<ReturnType<typeof veri
   return 200;
 }
 
-export async function handleWompiWebhook(req: Request, forward?: ForwardExternal) {
+export async function handleWompiWebhook(req: Request, forwardToConectamos?: ForwardToConectamos) {
   let body: string;
   let payload: WompiPaymentEventPayload;
   try {
@@ -103,19 +105,28 @@ export async function handleWompiWebhook(req: Request, forward?: ForwardExternal
       return Response.json({ ok: false }, { status: 400 });
     }
     // The reference decides which merchant receives the entire body. Verify
-    // it before taking ANY branch, including store and legacy forwarding.
+    // it before forwarding, applying a payment or acknowledging an unmatched event.
     const verified = await verifyDestination(payload);
     if (verified.status !== 200) {
       return Response.json({ ok: false }, { status: verified.status });
     }
     if (!reference.startsWith("FP-")) {
-      if (!forward) return Response.json({ ok: false }, { status: 400 });
-      return forward(reference, body, signature.checksum);
+      if (!forwardToConectamos) return Response.json({ ok: false }, { status: 400 });
+      if (CONECTAMOS_REFERENCE.test(reference)) {
+        return forwardToConectamos(body, signature.checksum);
+      }
+
+      // Acknowledge verified events with no recipient. Keep only a correlation
+      // hash for review, never the raw event, payer details or reference.
+      console.warn("[wompi] Referencia sin destino", {
+        transactionHash: sha256Hex(verified.transactionId),
+      });
+      return Response.json({ ok: true, target: "unrouted" });
     }
 
     const status = await applyFinserEvent(verified);
     if (status !== 200) console.error("[wompi] Evento pendiente", { target: "finserpay", status });
-    return Response.json({ ok: status === 200, ...(forward ? { target: "finserpay" } : {}) }, { status });
+    return Response.json({ ok: status === 200, ...(forwardToConectamos ? { target: "finserpay" } : {}) }, { status });
   } catch {
     console.error("[wompi] Error al procesar el evento local");
     return Response.json({ ok: false }, { status: 500 });

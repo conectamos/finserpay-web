@@ -669,13 +669,28 @@ export async function processPendingDeviceUnlockCommands(options?: {
   const limit = Math.min(Math.max(options?.limit || 20, 1), 100);
   const due = await prisma.$queryRaw<Array<{ id: number }>>`
     SELECT "id"
-    FROM "DeviceUnlockCommand"
+    FROM "DeviceUnlockCommand" AS candidate_order
     WHERE (
-      "status" IN ('PENDING', 'RETRY')
-      AND "nextAttemptAt" <= CURRENT_TIMESTAMP
-    ) OR (
-      "status" = 'PROCESSING'
-      AND "lastAttemptAt" <= CURRENT_TIMESTAMP - INTERVAL '5 minutes'
+      ("status" IN ('PENDING', 'RETRY') AND "nextAttemptAt" <= CURRENT_TIMESTAMP)
+      OR ("status" = 'PROCESSING' AND "lastAttemptAt" <= CURRENT_TIMESTAMP - INTERVAL '5 minutes')
+    )
+    -- Filter before LIMIT. A later retry can be due before its predecessor
+    -- and would otherwise occupy the same batch slot on every tick.
+    -- claimCommand repeats this check under lock to handle concurrent workers.
+    AND NOT EXISTS (
+      SELECT 1 FROM "DeviceUnlockCommand" AS other
+      WHERE other."id" <> candidate_order."id"
+        AND (other."creditoId" = candidate_order."creditoId"
+          OR other."deviceUid" = candidate_order."deviceUid")
+        AND (
+          (other."status" = 'PROCESSING'
+            AND other."lastAttemptAt" > CURRENT_TIMESTAMP - INTERVAL '5 minutes')
+          OR (other."id" < candidate_order."id" AND (
+            (other."status" IN ('PENDING','RETRY') AND other."nextAttemptAt" <= CURRENT_TIMESTAMP)
+            OR (other."status" = 'PROCESSING'
+              AND other."lastAttemptAt" <= CURRENT_TIMESTAMP - INTERVAL '5 minutes')
+          ))
+        )
     )
     ORDER BY "nextAttemptAt" ASC, "id" ASC
     LIMIT ${limit}

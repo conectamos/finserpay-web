@@ -27,7 +27,7 @@ En Railway debes crear estas variables:
 - `WOMPI_PUBLIC_KEY`
 - `WOMPI_INTEGRITY_SECRET`
 - `WOMPI_EVENTS_SECRET`
-- `WOMPI_LEGACY_WEBHOOK_URL`
+- `WOMPI_CONECTAMOS_WEBHOOK_URL` para los eventos de la tienda
 - `NEXT_PUBLIC_APP_URL`
 - `VERIFF_BASE_URL`
 - `VERIFF_API_KEY`
@@ -74,7 +74,7 @@ Si todavia no lo tienes en GitHub:
    - `WOMPI_PUBLIC_KEY`
    - `WOMPI_INTEGRITY_SECRET`
    - `WOMPI_EVENTS_SECRET`
-   - `WOMPI_LEGACY_WEBHOOK_URL`
+   - `WOMPI_CONECTAMOS_WEBHOOK_URL` para los eventos de la tienda
    - `NEXT_PUBLIC_APP_URL`
    - `VERIFF_BASE_URL`
    - `VERIFF_API_KEY`
@@ -107,19 +107,15 @@ https://finserpay.com/api/veriff/webhook
 
 Mientras la integracion de Veriff este marcada como `PRUEBA`, deja `VERIFF_ENVIRONMENT=test`: esas aprobaciones solo prueban el flujo y FINSER PAY no las tomara como identidad real. Cuando Veriff active la integracion productiva con validaciones reales, cambia `VERIFF_ENVIRONMENT=live` y, despues de probar el flujo completo, cambia `VERIFF_IDENTITY_MODE` a `required` para impedir que se finalicen creditos sin identidad aprobada por Veriff.
 
-Si esta app debe convivir con la plataforma anterior, configura tambien:
+En Wompi, la URL única de eventos es `https://TU-DOMINIO/api/wompi/webhook-router`.
 
-```bash
-WOMPI_LEGACY_WEBHOOK_URL=https://kaiowa.app/APIS/API_PASARELA_ABONOS_CREDITO/services/transactions/registrar_response_wompi
-```
+El enrutador valida la firma y comprueba la referencia con Wompi cuando la firma no la incluye.
 
-En el panel de Wompi configura una sola URL de eventos apuntando al router:
+- Las referencias `FP-` se procesan localmente en FINSER PAY.
+- Solo las referencias `wp_` seguidas de un UUID en minúsculas se envían a CONECTAMOS. La variable `WOMPI_CONECTAMOS_WEBHOOK_URL` debe contener la URL HTTPS de la tienda con la ruta exacta `/api/payments/wompi/events`, sin credenciales, parámetros ni fragmentos. Si falta o es inválida, el enrutador responde 503 para que se reintente la entrega. No sigue redirecciones.
+- Para las demás referencias verificadas, el enrutador confirma la recepción con HTTP 200 y `target=unrouted`. No registra abonos ni reenvía el evento. Para la revisión manual se puede buscar `[wompi] Referencia sin destino` en los registros del servicio. El campo `transactionHash` contiene el SHA-256 hexadecimal del identificador de la transacción de Wompi en UTF-8. Los reintentos de una misma transacción conservan la misma huella.
 
-```bash
-https://TU-DOMINIO/api/wompi/webhook-router
-```
-
-Ese router procesa en Finserpay las referencias nuevas que empiezan por `FP-` y reenvia a la plataforma anterior las demas transacciones. La llave privada de Wompi no se usa en el checkout publico ni debe guardarse en el repositorio. `WOMPI_INTEGRITY_SECRET` es la llave/secreto de integridad del checkout y `WOMPI_EVENTS_SECRET` es el secreto de eventos/webhook; son valores distintos en el panel de Wompi.
+La llave privada de Wompi se usa únicamente en el servidor. `WOMPI_INTEGRITY_SECRET` protege el checkout y `WOMPI_EVENTS_SECRET` permite validar los eventos. Son secretos distintos y deben mantenerse fuera del repositorio.
 
 ## Paso 5. Comandos de build y arranque
 

@@ -2,6 +2,14 @@
 
 Rama local `codex/trustonic-wompi-20261215`, basada en `e01ba825`. La revisión de producción se hizo en solo lectura. Los cambios y las pruebas se limitaron a un entorno aislado. Este informe contiene solo resultados agregados.
 
+## Actualización tras las verificaciones nocturnas
+
+El responsable confirmó que los iPhone están enrolados en Padlock y que Kaiowa está en desuso. La rama elimina el reenvío histórico, incluso si permanece configurada la variable anterior. La única entrega externa de eventos de Wompi es la de CONECTAMOS. Las referencias verificadas sin destino generan un aviso con la huella de la transacción para revisión manual. La [guía de despliegue](../DEPLOYMENT-RAILWAY.md) explica cómo identificar esos avisos.
+
+El proceso de desbloqueos comprueba antes de tomar el lote si una orden debe esperar a otra del mismo crédito o equipo. Vuelve a comprobarlo al reservar la orden bajo bloqueo. La prueba de regresión usa 20 pares de órdenes con fechas de reintento invertidas. El primer ciclo procesa 20, el segundo procesa las 20 restantes y el tercero encuentra la cola vacía.
+
+La batería indicada abajo pasó con 302 pruebas. Se repitieron 26 escenarios de auditoría y cinco recorridos locales de pago con proveedores simulados. En la prueba con 1.007 órdenes ficticias de iPhone y fechas de reintento desordenadas, la cola completó el cierre técnico en 52 lotes sin consultar al proveedor, confirmar desbloqueos ni modificar créditos. Los resultados anteriores se conservan como antecedentes.
+
 ## Resultado de la segunda auditoría aislada
 
 Esta sección actualiza la revisión inicial del mismo día. El equipo de desarrollo puede repetir la batería en el árbol aislado con dependencias instaladas, sin secretos de proveedores ni acceso a la base real.
@@ -68,7 +76,6 @@ node --experimental-strip-types --test --test-concurrency=1 tests/ally-sales-equ
 
 ## Antes de publicar
 
-1. Comprobar el estado de los 26 teléfonos por el canal de iPhone, sin repetir cobros ni ordenar desbloqueos masivos.
-2. Validar con el responsable de Kaiowa la ruta que recibe los eventos y ensayarla con un pago sintético en su ambiente de pruebas. El cambio local no resuelve el 404 de ese receptor.
-3. Verificar que el proceso programado de la cola esté activo en el entorno de destino. Comprobar un pago de prueba de extremo a extremo con los proveedores en sus entornos de prueba. Revisar abono, caja y orden por separado.
-4. Obtener autorización expresa para cualquier publicación. No se han reprocesado pagos ni modificado órdenes, configuraciones o datos de producción.
+El proceso periódico estaba activo en la versión de producción observada en modo de solo lectura. El responsable dio por cerrado el punto de enrolamiento en Padlock. La comprobación física de los equipos queda fuera de este cierre.
+
+Sigue pendiente la prueba integral con Wompi y Trustonic en los entornos de prueba de los proveedores. Comprobar el abono, el ingreso en caja y la orden de Android, incluida la consulta posterior y el reenvío del mismo aviso. Una publicación requiere autorización expresa. Esta revisión no cambió la configuración ni los datos de producción.
