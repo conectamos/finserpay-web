@@ -2,22 +2,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Database,
-  FileText,
+  ArrowRight,
   Link2,
   Server,
-  CircleAlert,
   ChevronDown,
-  Copy,
   Plus,
   RotateCw,
   Save,
+  Search,
   Settings2,
   Smartphone,
   Trash2,
-  Users,
 } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
+import FinserSidePanel from "@/app/_components/finser-side-panel";
 import { applyPolicyBandRemoval, getPolicyBandRemovalPlan } from "@/lib/datacredito/policy-band-removal";
 import ManualCreditCapConsole from "@/app/dashboard/parametros-credito/manual-credit-cap-console";
 import SecondCreditAuthorizationConsole from "@/app/dashboard/parametros-credito/second-credit-authorization-console";
@@ -44,6 +42,7 @@ import {
   EmptyState,
   Input,
   LoadingState,
+  ProgressBar,
   Select,
   StatusPill,
   Tabs,
@@ -51,6 +50,7 @@ import {
 
 import { ParameterDisclosure, ParameterHelp } from "./credit-parameters-ui";
 import styles from "./credit-parameters.module.css";
+import allyStyles from "./credit-parameter-allies.module.css";
 
 export type DataCreditoPolicyPlatform = "ANDROID" | "IPHONE";
 export type DataCreditoPolicyDecision = "APROBADO" | "RECHAZADO";
@@ -1991,6 +1991,7 @@ export default function DatacreditoPolicyConsole() {
   const [enabled, setEnabled] = useState(false);
   const [configured, setConfigured] = useState(false);
   const [productionReady, setProductionReady] = useState(false);
+  const [connectionKnown, setConnectionKnown] = useState(false);
   const [providerEnvironment, setProviderEnvironment] = useState<string | null>(null);
   const [profiles, setProfiles] = useState<DataCreditoPolicyProfile[]>([]);
   const [allies, setAllies] = useState<DataCreditoPolicyAlly[]>([]);
@@ -2020,6 +2021,7 @@ export default function DatacreditoPolicyConsole() {
   const [pendingBranchQuotaSave, setPendingBranchQuotaSave] = useState<PendingBranchQuotaSave | null>(null);
   const [savingBranchQuotas, setSavingBranchQuotas] = useState(false);
   const [branchQuotaError, setBranchQuotaError] = useState<string | null>(null);
+  const [branchQuotaNotice, setBranchQuotaNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<PolicyConsoleTab>("POLICIES");
   const [visitedTabs, setVisitedTabs] = useState<PolicyConsoleTab[]>(["POLICIES"]);
   const mutationBusyRef = useRef(false);
@@ -2043,6 +2045,7 @@ export default function DatacreditoPolicyConsole() {
   const [pendingPolicyId, setPendingPolicyId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [policyEditing, setPolicyEditing] = useState(false);
+  const [policyDetailOpen, setPolicyDetailOpen] = useState(false);
   const [editDiscardConfirmOpen, setEditDiscardConfirmOpen] = useState(false);
   const [createStep, setCreateStep] = useState<1 | 2 | 3 | 4>(1);
   const [newPolicyExpandedPlatform, setNewPolicyExpandedPlatform] = useState<DataCreditoPolicyPlatform | null>("ANDROID");
@@ -2327,6 +2330,7 @@ export default function DatacreditoPolicyConsole() {
       setEnabled(catalog.provider.enabled);
       setConfigured(catalog.provider.configured);
       setProductionReady(catalog.provider.productionReady);
+      setConnectionKnown(true);
       setProviderEnvironment(catalog.provider.environment);
       setProfiles(catalog.profiles);
       setAllies(catalog.allies);
@@ -2417,6 +2421,7 @@ export default function DatacreditoPolicyConsole() {
         );
         if (recovery) {
           setCreateOpen(false);
+          setPolicyDetailOpen(false);
           setNewPolicySource(null);
           setNewPolicyBands([]);
           setNewPolicyName("");
@@ -2430,6 +2435,7 @@ export default function DatacreditoPolicyConsole() {
           return;
         }
 
+        setConnectionKnown(false);
         setError(
           requestError instanceof PolicyRequestError
             ? requestError.message
@@ -2494,10 +2500,12 @@ export default function DatacreditoPolicyConsole() {
     setCreateStep((current) => Math.min(4, current + 1) as 1 | 2 | 3 | 4);
   };
 
-  const startPolicyEditing = () => {
-    if (loading || mutationBusyRef.current || catalogRecoveryRef.current || createOpen || !selectedProfile?.active) return;
+  const startPolicyEditing = (profile: DataCreditoPolicyProfile) => {
+    if (loading || mutationBusyRef.current || catalogRecoveryRef.current || createOpen || !profile.active) return;
+    if (profile.id !== selectedPolicyId) selectProfile(profile.id);
     setError(null);
     setNotice(null);
+    setPolicyDetailOpen(false);
     setPolicyEditing(true);
   };
 
@@ -2870,6 +2878,7 @@ export default function DatacreditoPolicyConsole() {
     setNewPolicyExpandedPlatform("ANDROID");
     setNewPolicyFinancialOpen(false);
     setPolicyEditing(false);
+    setPolicyDetailOpen(false);
     setCreatedPolicyForAssignment(null);
     setNewPolicyFinancialSettings(
       toEditableFinancialSettings(
@@ -3057,6 +3066,7 @@ export default function DatacreditoPolicyConsole() {
       const catalog = parseCatalog(payload, response);
       applyCatalog(catalog, catalog.defaultPolicyId, false, true);
       setDeleteConfirmOpen(false);
+      setPolicyDetailOpen(false);
       setNotice(
         `Politica "${selectedProfile.name}" retirada. Sus revisiones, evaluaciones y auditoria historica se conservaron.`
       );
@@ -3089,7 +3099,7 @@ export default function DatacreditoPolicyConsole() {
   };
 
   const openAssignmentConfirmation = () => {
-    if (loading) return;
+    if (loading || mutationBusyRef.current || catalogRecoveryRef.current || pendingBranchQuotaSave) return;
     if (latestBandRemovalRef.current.pending) return;
     setNotice(null);
     setError(null);
@@ -3294,7 +3304,10 @@ export default function DatacreditoPolicyConsole() {
       [allyDraftKey(ally.id)]: current[allyDraftKey(ally.id)] || branchQuotaDraftValue(ally) }));
     setBranchQuotaAllyId(ally.id);
     setBranchQuotaError(null);
+    setBranchQuotaNotice(null);
     setNotice(null);
+    setError(null);
+    setCorrelationId(null);
   };
 
   const updateBranchQuotaDraft = (update: (current: BranchQuotaDraft) => BranchQuotaDraft) => {
@@ -3303,6 +3316,7 @@ export default function DatacreditoPolicyConsole() {
     setBranchQuotaDrafts((current) => ({ ...current,
       [key]: { ...update(current[key] || branchQuotaDraftValue(branchQuotaAlly)), dirty: true } }));
     setBranchQuotaError(null);
+    setBranchQuotaNotice(null);
   };
 
   const openBranchQuotaConfirmation = () => {
@@ -3339,7 +3353,9 @@ export default function DatacreditoPolicyConsole() {
     mutationBusyRef.current = true;
     setSavingBranchQuotas(true);
     setBranchQuotaError(null);
+    setBranchQuotaNotice(null);
     setError(null);
+    setNotice(null);
     setCorrelationId(null);
     try {
       const response = await fetch("/api/creditos/datacredito/politicas", {
@@ -3364,7 +3380,7 @@ export default function DatacreditoPolicyConsole() {
       const catalog = parseCatalog(payload, response);
       applyCatalog(catalog, selectedPolicyId, hasUnsavedChanges, true, [], [pendingBranchQuotaSave.allyId]);
       setPendingBranchQuotaSave(null);
-      setNotice(message);
+      setBranchQuotaNotice(message);
     } catch (requestError) {
       setPendingBranchQuotaSave(null);
       setBranchQuotaError(requestError instanceof PolicyRequestError ? requestError.message : "No se pudo guardar la distribución por sedes.");
@@ -3374,50 +3390,6 @@ export default function DatacreditoPolicyConsole() {
       setSavingBranchQuotas(false);
     }
   };
-
-  if (loading && !profiles.length) {
-    return (
-      <Card className="p-5 sm:p-6" aria-busy="true">
-        <LoadingState label="Cargando catálogo de políticas de DataCrédito..." />
-      </Card>
-    );
-  }
-
-  if (error && !profiles.length) {
-    return (
-      <Card className="border-[var(--fp-danger)] p-6" role="alert">
-        <div className="flex items-start gap-4">
-          <span
-            className="grid h-11 w-11 shrink-0 place-items-center rounded-[var(--fp-radius-md)] bg-[var(--fp-danger-soft)] text-[var(--fp-danger)]"
-            aria-hidden="true"
-          >
-            <CircleAlert className="h-5 w-5" />
-          </span>
-          <div>
-            <h2 className="text-xl font-black text-[var(--fp-graphite)]">
-              {error}
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-[var(--fp-muted)]">
-              No se realizaron cambios en la configuración.
-            </p>
-            {correlationId ? (
-              <p className="mt-2 break-all text-xs text-[var(--fp-muted)]">
-                Código de seguimiento: <code>{correlationId}</code>
-              </p>
-            ) : null}
-          </div>
-        </div>
-        <Button
-          className="mt-6"
-          variant="secondary"
-          onClick={() => void loadCatalog()}
-        >
-          <RotateCw className="h-4 w-4" aria-hidden="true" />
-          Intentar de nuevo
-        </Button>
-      </Card>
-    );
-  }
 
   const androidBands = bands.filter((band) => band.platform === "ANDROID");
   const iphoneBands = bands.filter((band) => band.platform === "IPHONE");
@@ -3458,6 +3430,79 @@ export default function DatacreditoPolicyConsole() {
               ) : null;
 
 
+  const catalogFeedback = (
+    <>
+      {notice ? <div className={styles.notice} role="status" aria-live="polite">{notice}</div> : null}
+      {error ? <div className={styles.error} role="alert">
+        <strong>{error}</strong>
+        {correlationId ? <span className="mt-1 block break-all text-xs">
+          Código de seguimiento: <code>{correlationId}</code>
+        </span> : null}
+        {!profiles.length ? <div className="mt-3"><Button variant="secondary" onClick={requestReload}>Intentar de nuevo</Button></div> : null}
+      </div> : null}
+    </>
+  );
+  const catalogRecoveryPanel = catalogRecovery ? <Card className="p-4" role="status" aria-live="polite">
+    <strong>{catalogRecovery.message}</strong>
+    <p className="mt-2 text-sm text-[var(--fp-muted)]">Actualiza el listado para continuar. El guardado ya fue confirmado.</p>
+    {correlationId ? <p className="mt-2 text-xs text-[var(--fp-muted)]">Código de seguimiento: <code>{correlationId}</code></p> : null}
+    <Button className="mt-4" onClick={requestReload} disabled={loading}>Actualizar listado</Button>
+  </Card> : null;
+  const assignmentSaveActions = (
+    <>
+      {branchQuotaAlly ? catalogFeedback : null}
+      <div className={allyStyles.saveActions}>
+        <p id="datacredito-assignment-save-help" className={allyStyles.hint}>
+          {!dailyQueryLimitsValid ? "Hay cupos por corregir."
+            : assignmentChanges.length ? "Los cambios se aplicarán a las consultas futuras."
+              : "Política y cupo al día."}
+        </p>
+        <Button onClick={openAssignmentConfirmation}
+          disabled={loading || savingAssignments || savingBranchQuotas || !assignmentChanges.length || !dailyQueryLimitsValid}
+          aria-describedby="datacredito-assignment-save-help">
+          <Save size={16} aria-hidden="true" />
+          {savingAssignments ? "Guardando..." : assignmentChanges.length > 1
+            ? `Guardar ${assignmentChanges.length} aliados` : "Guardar política y cupo"}
+        </Button>
+      </div>
+    </>
+  );
+  const branchQuotaConfirmation = (
+    <ConfirmDialog
+        open={Boolean(pendingBranchQuotaSave)}
+        title="Guardar cupos por sede"
+        description={pendingBranchQuotaSave?.description || "Revisa la distribución del cupo diario del aliado."}
+        confirmLabel="Confirmar distribución"
+        busy={savingBranchQuotas}
+        onCancel={() => { if (!savingBranchQuotas && !mutationBusyRef.current) setPendingBranchQuotaSave(null); }}
+        onConfirm={() => void saveBranchQuotas()}
+      />
+  );
+  const assignmentConfirmation = (
+    <ConfirmDialog
+        open={assignmentConfirmOpen}
+        title="Guardar políticas y cupos diarios"
+        description={`Se guardarán ${policyAssignmentChangeCount} cambio(s) de política y ${dailyQueryLimitChangeCount} cambio(s) de cupo en ${assignmentChanges.length} ${
+          assignmentChanges.length === 1 ? "aliado" : "aliados"
+        }. ${assignmentChanges.filter((change) => change.policyChanged).map((change) => `${change.ally.name}: ${change.ally.policyName} → ${profiles.find((profile) => profile.id === change.policyId)?.name || "política seleccionada"}`).join(". ")}${policyAssignmentChangeCount ? ". " : ""}El campo vacío significa sin límite y 0 bloquea nuevas consultas. Las consultas y ofertas ya emitidas conservarán sus condiciones.`}
+        confirmLabel="Guardar cambios"
+        busy={savingAssignments}
+        onCancel={() => { if (!mutationBusyRef.current) setAssignmentConfirmOpen(false); }}
+        onConfirm={() => void saveAssignments()}
+      />
+  );
+
+  const connectionAvailable = connectionKnown && enabled && configured;
+  const connectionLabel = !connectionKnown
+    ? loading ? "Verificando conexión" : "Estado de conexión no disponible"
+    : !enabled ? "Conexión deshabilitada"
+      : !configured ? "Conexión sin configurar"
+        : productionReady ? "Conexión disponible"
+          : providerEnvironment?.toUpperCase() === "SANDBOX" ? "Conexión de pruebas" : "Conexión pendiente para producción";
+  const catalogInAllyPanel = activeTab === "ASSIGNMENTS" && branchQuotaAlly !== null;
+  const catalogInPolicyPanel = activeTab === "POLICIES" && policyDetailOpen && Boolean(selectedProfile);
+  const policyActionDisabled = loading || saving || savingAssignments || creating || deleting || Boolean(catalogRecovery);
+
   return (
     <section
       className={styles.console}
@@ -3465,64 +3510,30 @@ export default function DatacreditoPolicyConsole() {
       aria-busy={loading || savingBranchQuotas}
     >
       <header className={styles.pageHeader}>
-        <h1 id="datacredito-policy-title" className={styles.pageTitle}>Políticas DataCrédito</h1>
+        <h1 id="datacredito-policy-title" className={styles.pageTitle}>Parámetros de crédito</h1>
         <div className={styles.headerActions}>
-          <ParameterHelp compact title="Versiones y asignaciones">
-            Crea políticas independientes, publica nuevas revisiones y asigna exactamente una a cada aliado.
-            Los cambios solo afectan consultas futuras; las evaluaciones y ofertas ya emitidas conservan sus condiciones.
-          </ParameterHelp>
-        <Button variant="secondary" className={styles.iconButton} onClick={requestReload}
-          disabled={loading || saving || savingAssignments || creating || deleting} aria-label="Actualizar políticas" title="Actualizar">
-          <RotateCw className="h-6 w-6" aria-hidden="true" />
-        </Button>
+          <details className={styles.connection}>
+            <summary>
+              <span className={styles.connectionDot} data-available={connectionAvailable && productionReady} aria-hidden="true" />
+              {connectionLabel}
+              <ChevronDown size={15} aria-hidden="true" />
+            </summary>
+            <div className={styles.connectionBody}>
+              <p><Link2 size={16} aria-hidden="true" /> Integración: {connectionKnown ? enabled ? "Activa" : "Deshabilitada" : "Por verificar"}</p>
+              <p><Server size={16} aria-hidden="true" /> Proveedor: {connectionKnown ? configured ? providerEnvironment?.toUpperCase() === "PRODUCTION" ? "Producción" : providerEnvironment?.toUpperCase() === "SANDBOX" ? "Pruebas" : providerEnvironment || "Configurado" : "Sin configurar" : "Por verificar"}</p>
+              {connectionKnown && !productionReady ? <p>Revisa la configuración antes de iniciar consultas de producción.</p> : null}
+            </div>
+          </details>
+          <Button variant="secondary" className={styles.iconButton} onClick={requestReload}
+            disabled={loading || saving || savingAssignments || creating || deleting} aria-label="Actualizar políticas" title="Actualizar">
+            <RotateCw size={18} aria-hidden="true" />
+          </Button>
         </div>
       </header>
-      <div className={styles.statusRow} aria-label="Estado de DataCrédito">
-        <StatusPill tone={enabled && configured ? "positive" : "warning"}>{enabled && configured ? "Disponible" : "Requiere configuración"}</StatusPill>
-        <span>{profiles.length} políticas</span><span>{allies.length} aliados</span>
-        <details className={styles.infrastructureDetails}><summary>Estado de la conexión</summary>
-          <div><p><Link2 size={16} aria-hidden="true" /> Integración: {enabled ? "Activa" : "Deshabilitada"}</p>
-            <p><Server size={16} aria-hidden="true" /> Proveedor: {configured ? providerEnvironment?.toUpperCase() === "PRODUCTION" ? "Producción" : providerEnvironment?.toUpperCase() === "SANDBOX" ? "Pruebas" : providerEnvironment || "Configurado" : "Sin configurar"}</p>
-            <p>{productionReady ? "Conexión lista para producción" : "Conexión pendiente para producción"}</p></div>
-        </details>
-      </div>
-      {!enabled || !productionReady ? <p className={styles.warning} role="status">
-        {!enabled ? "La integración está deshabilitada. Puedes preparar políticas, pero no se usarán en ventas mientras continúe apagada." : "El proveedor aún no está listo para producción. Revisa la configuración antes de iniciar consultas reales."}
-      </p> : null}
-
-      {notice ? (
-        <div
-          className={styles.notice}
-          role="status"
-          aria-live="polite"
-        >
-          {notice}
-        </div>
-      ) : null}
-
-      {error ? (
-        <div
-          className={styles.error}
-          role="alert"
-        >
-          <strong>{error}</strong>
-          {correlationId ? (
-            <span className="mt-1 block break-all text-xs">
-              Código de seguimiento: <code>{correlationId}</code>
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
-      {catalogRecovery ? <Card className="p-5" role="status" aria-live="polite">
-        <strong>{catalogRecovery.message}</strong>
-        <p className="mt-2 text-sm text-[var(--fp-muted)]">No se pudo actualizar el listado. Actualízalo antes de realizar otro cambio; el guardado confirmado no se enviará otra vez.</p>
-        {correlationId ? <p className="mt-2 text-xs text-[var(--fp-muted)]">Código de seguimiento: <code>{correlationId}</code></p> : null}
-        <Button className="mt-4" onClick={requestReload} disabled={loading}>Actualizar listado</Button>
-      </Card> : null}
+      {!catalogInAllyPanel && !catalogInPolicyPanel ? catalogRecoveryPanel : null}
 
       <fieldset disabled={Boolean(catalogRecovery)} className="m-0 min-w-0 border-0 p-0" aria-label="Configuración de políticas">
-      <Tabs className={styles.tabs} aria-label="Gestión de políticas DataCrédito" onKeyDown={event => {
+      <Tabs className={styles.tabs} aria-label="Vistas de parámetros de crédito" onKeyDown={event => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
         const current = tabs.indexOf(event.target as HTMLButtonElement);
@@ -3539,7 +3550,6 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-policies-panel"
           onClick={() => switchTab("POLICIES")}
         >
-          <Copy className="h-5 w-5" aria-hidden="true" />
           Políticas
         </button>
         <button
@@ -3551,7 +3561,6 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-assignments-panel"
           onClick={() => switchTab("ASSIGNMENTS")}
         >
-          <Users className="h-5 w-5" aria-hidden="true" />
           Aliados
           {assignmentChanges.length ? (
             <Badge tone="warning" className="ml-2">
@@ -3568,7 +3577,6 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-document-limits-panel"
           onClick={() => switchTab("DOCUMENT_LIMITS")}
         >
-          <Database className="h-5 w-5" aria-hidden="true" />
           Cupos por cédula
         </button>
         <button
@@ -3580,7 +3588,6 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-second-credit-panel"
           onClick={() => switchTab("SECOND_CREDIT")}
         >
-          <FileText className="h-5 w-5" aria-hidden="true" />
           Segundo crédito
         </button>
         <button
@@ -3592,10 +3599,10 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-individual-authorizations-panel"
           onClick={() => switchTab("INDIVIDUAL_AUTHORIZATIONS")}
         >
-          <FileText className="h-5 w-5" aria-hidden="true" />
           Habilitación de venta
         </button>
       </Tabs>
+      {!catalogInAllyPanel && !catalogInPolicyPanel && (activeTab !== "POLICIES" || (!policyEditing && !createOpen)) ? catalogFeedback : null}
 
       {visitedTabs.includes("POLICIES") ? (
         <div
@@ -3613,49 +3620,85 @@ export default function DatacreditoPolicyConsole() {
               applyTab("ASSIGNMENTS");
             }}>Asignar a aliado</Button>
           </div> : null}
-          {!createOpen ? <Card className={styles.section}>
-            <div className={styles.catalogHeader}>
-              <div className={styles.catalogTitle}>
-                <span className={styles.contextMeta}>{policyEditing && !createOpen ? "Edición de política" : createOpen ? "Política base" : "Política seleccionada"}</span>
-                <h3 className={styles.heading}>{policyEditing && !createOpen ? `Editando ${selectedProfile?.name} · versión ${version || selectedProfileVersion}` : selectedProfile?.name || "Catálogo de políticas"}</h3>
-                {selectedProfile ? <div className={styles.actions}>
-                  <StatusPill tone={selectedProfile.active ? "positive" : "warning"}>{selectedProfile.active ? "Activa" : "Inactiva"}</StatusPill>
-                  {selectedProfile.id === defaultPolicyId ? <Badge>Predeterminada</Badge> : null}
-                  {selectedProfile.description ? <ParameterHelp title="Descripción de la política">{selectedProfile.description}</ParameterHelp> : null}
-                </div> : null}
+          {!createOpen && !policyEditing ? <Card className={styles.policyCatalog}>
+            <div className={styles.catalogToolbar}>
+              <div className={styles.catalogCaption}>
+                <h2 className={styles.heading}>Políticas de crédito</h2>
+                <span className={styles.catalogCount}>{profiles.length} {profiles.length === 1 ? "política" : "políticas"}</span>
+              </div>
+              <Button onClick={openCreatePolicy} disabled={!selectedProfile || policyActionDisabled || hasUnsavedChanges}>
+                <Plus size={18} aria-hidden="true" />Nueva política
+              </Button>
+            </div>
+            {profiles.length > 0 ? (
+              <table role="table" className={styles.policyTable} aria-label="Políticas de crédito">
+                <thead role="rowgroup"><tr role="row">
+                  <th scope="col" role="columnheader">Política</th>
+                  <th scope="col" role="columnheader">Estado</th>
+                  <th scope="col" role="columnheader">Versión vigente</th>
+                  <th scope="col" role="columnheader" className={styles.policyActionsHeading}>Acciones</th>
+                </tr></thead>
+                <tbody role="rowgroup">{profiles.map((profile) => (
+                  <tr role="row" key={profile.id}>
+                    <th scope="row" role="rowheader">
+                      <strong>{profile.name}</strong>
+                      {profile.id === defaultPolicyId ? <span className={styles.policyDefault}>Predeterminada</span> : null}
+                    </th>
+                    <td role="cell">
+                      <span className={styles.mobileTableLabel} aria-hidden="true">Estado</span>
+                      <StatusPill tone={profile.active ? "positive" : "neutral"}>{profile.active ? "Activa" : "Inactiva"}</StatusPill>
+                    </td>
+                    <td role="cell" className={styles.policyVersion}>
+                      <span className={styles.mobileTableLabel} aria-hidden="true">Versión vigente</span>
+                      v{profile.version}
+                    </td>
+                    <td role="cell" className={styles.policyActionsCell}>
+                      <div className={styles.policyRowActions}>
+                        <Button variant="ghost" onClick={() => {
+                          requestProfileSelection(profile.id);
+                          setPolicyDetailOpen(true);
+                        }} disabled={policyActionDisabled}>Ver detalle</Button>
+                        <Button variant="ghost" onClick={() => startPolicyEditing(profile)}
+                          disabled={policyActionDisabled || !profile.active}>Editar política</Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            ) : <div className="px-5 py-4">
+              {loading ? <LoadingState label="Cargando catálogo de políticas de DataCrédito..." /> : !error ? <EmptyState title="No hay políticas publicadas" /> : null}
+            </div>}
+            <div className={styles.catalogFooter}>
+              <ParameterHelp title="Versiones y asignaciones">
+                Puedes crear políticas independientes, publicar revisiones y asignar una política por aliado.
+                Cada revisión se aplica a consultas futuras. Las evaluaciones y ofertas emitidas conservan sus condiciones.
+              </ParameterHelp>
+            </div>
+          </Card> : null}
+
+          {!createOpen && policyEditing && selectedProfile ? <Card className={styles.section}>
+            <div className={styles.panelHeading}>
+              <div>
+                <h2 className={styles.heading}>Editar {selectedProfile.name}</h2>
+                <p className={styles.muted}>Versión vigente {selectedProfileVersion}</p>
               </div>
               <div className={styles.actions}>
-                {selectedProfile && !createOpen ? policyEditing
-                  ? <Button variant="secondary" disabled={loading || saving} onClick={() => {
-                      if (loading || mutationBusyRef.current || catalogRecoveryRef.current) return;
-                      if (hasUnsavedChanges) setEditDiscardConfirmOpen(true); else setPolicyEditing(false);
-                    }}>Cancelar edición</Button>
-                  : <Button variant="secondary" disabled={loading || !selectedProfile.active || Boolean(catalogRecovery)} onClick={startPolicyEditing}>
-                      <Settings2 className="h-4 w-4" aria-hidden="true" />Editar política
-                    </Button> : null}
-                <Button onClick={openCreatePolicy}
-                  disabled={!selectedProfile || loading || saving || creating || createOpen || hasUnsavedChanges || Boolean(pendingBandRemoval)}
-                  aria-describedby={hasUnsavedChanges ? "datacredito-create-policy-help" : undefined}>
-                  <Plus className="h-5 w-5" aria-hidden="true" />Nueva política
-                </Button>
-                <Button variant="secondary" className={styles.iconButton} onClick={() => { if (!latestBandRemovalRef.current.pending) setDeleteConfirmOpen(true); }} aria-label="Retirar política" title="Retirar política"
-                  disabled={!selectedProfile || loading || createOpen || selectedProfile.id === defaultPolicyId || selectedProfile.assignedAlliesCount > 0 || !selectedProfile.active || saving || creating || deleting || hasUnsavedChanges || Boolean(pendingBandRemoval)}>
-                  <Trash2 className="h-5 w-5" aria-hidden="true" />
+                <Button variant="secondary" disabled={policyActionDisabled} onClick={() => {
+                  if (loading || mutationBusyRef.current || catalogRecoveryRef.current) return;
+                  if (hasUnsavedChanges) setEditDiscardConfirmOpen(true); else setPolicyEditing(false);
+                }}>Cancelar edición</Button>
+                <Button variant="secondary" onClick={openCreatePolicy}
+                  disabled={policyActionDisabled || hasUnsavedChanges || Boolean(pendingBandRemoval)}>
+                  <Plus size={17} aria-hidden="true" />Nueva política
                 </Button>
               </div>
             </div>
-            {hasUnsavedChanges ? <p id="datacredito-create-policy-help" className={styles.muted}>Publica los cambios o recarga para descartarlos antes de duplicar la última versión publicada.</p> : null}
-            {selectedProfile?.assignedAlliesCount ? <p className={styles.muted}>Reasigna primero {selectedProfile.assignedAlliesCount} aliado(s) en “Aliados” para poder retirarla.</p> : selectedProfile?.id === defaultPolicyId ? <p className={styles.muted}>La política predeterminada no se puede retirar.</p> : null}
-            {selectedProfile ? <div className={styles.catalogRow}>
-              <label><span className="sr-only">Política seleccionada</span>
-                <Select value={selectedPolicyId || ""} onChange={(event) => requestProfileSelection(event.target.value)} disabled={loading || saving || creating}>
-                  {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-                </Select>
-              </label>
-              <div>Versión {selectedProfileVersion}</div>
-              <div>{selectedProfile.assignedAlliesCount} {selectedProfile.assignedAlliesCount === 1 ? "aliado" : "aliados"}</div>
-              <div>{formatDate(updatedAt)}</div>
-            </div> : <EmptyState title="No hay políticas publicadas" description="El catálogo debe tener al menos una política antes de asignar aliados." />}
+            <label className={styles.editPolicySelector}>
+              Política seleccionada
+              <Select value={selectedPolicyId || ""} onChange={(event) => requestProfileSelection(event.target.value)} disabled={policyActionDisabled}>
+                {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+              </Select>
+            </label>
           </Card> : null}
 
           {createOpen && newPolicySource ? (
@@ -3777,6 +3820,7 @@ export default function DatacreditoPolicyConsole() {
                 </div> : null}
               </section>
 
+              <div className={styles.workflowFeedback}>{catalogFeedback}</div>
               <footer className={styles.workflowActions}>
                 <Button variant="secondary" onClick={() => { setPendingCopyTab(null); setCopyDiscardConfirmOpen(true); }} disabled={creating}>Cancelar</Button>
                 <div className={styles.contextActions}>
@@ -3796,24 +3840,6 @@ export default function DatacreditoPolicyConsole() {
               </footer>
             </Card>
           ) : null}
-
-          {selectedProfile && !createOpen && !policyEditing ? <Card className={styles.editorSummary} aria-labelledby="policy-summary-title">
-            <div className={styles.contextBar}><div><h3 id="policy-summary-title" className={styles.heading}>Resumen de {selectedProfile.name}</h3>
-              <p className={styles.muted}>Versión {selectedProfile.version} · Condiciones publicadas</p></div><Badge>Solo consulta</Badge></div>
-            <dl className={styles.reviewGrid}>
-              {(["ANDROID", "IPHONE"] as const).map((platform) => <div key={platform}><dt>{platformLabel(platform)}</dt>
-                <dd>{bands.filter((band) => band.platform === platform && band.decision === "APROBADO").length} bandas aprobadas · {bands.filter((band) => band.platform === platform && band.decision === "RECHAZADO").length} rechazadas</dd>
-              </div>)}
-              <div><dt>Interés E.A.</dt><dd>{selectedProfile.financialSettings ? `${selectedProfile.financialSettings.tasaInteresEa} %` : "Sin configurar"}</dd></div>
-              <div><dt>Frecuencia</dt><dd>{selectedProfile.financialSettings?.frecuenciaPago.toLocaleLowerCase("es-CO") || "Sin configurar"}</dd></div>
-            </dl>
-            <ParameterDisclosure title="Consultar reglas de mora">
-              {(["ANDROID", "IPHONE"] as const).map((platform) => <p key={platform}>{platformLabel(platform)}: TELCOS superior a {formatCop(selectedProfile.priorityRules?.telcoDelinquency.rejectAboveCopByPlatform[platform] ?? null)} · Mora total superior a {formatCop(selectedProfile.priorityRules?.totalDelinquency?.rejectAboveCopByPlatform[platform] ?? null)}</p>)}
-            </ParameterDisclosure>
-            <ParameterDisclosure title="Consultar condiciones por banda" badge={<Badge>{bands.length} bandas</Badge>}>
-              {renderPolicyBandSummary(bands)}
-            </ParameterDisclosure>
-          </Card> : null}
 
           {selectedProfile && !createOpen && policyEditing ? (
             <>
@@ -3970,6 +3996,7 @@ export default function DatacreditoPolicyConsole() {
               </Card>
 
               <Card className={styles.section}>
+                {catalogFeedback}
                 <div className={styles.saveBar}>
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -4038,291 +4065,81 @@ export default function DatacreditoPolicyConsole() {
           aria-labelledby="datacredito-assignments-tab"
           className={styles.tabContent}
         >
-          <Card className={styles.section}>
-            {assignmentTargetPolicyId ? <div className={styles.contextBar} role="status">
-              <div><strong>Asignar {profiles.find((profile) => profile.id === assignmentTargetPolicyId)?.name || "la política creada"}</strong>
-                <p className={styles.muted}>Busca el aliado y elige esta política en su fila. Los cambios se guardan después de revisar la confirmación.</p></div>
+          <Card className={allyStyles.alliesCard}>
+            {assignmentTargetPolicyId ? <div className={allyStyles.targetPolicy} role="status">
+              <strong>Asignar {profiles.find((profile) => profile.id === assignmentTargetPolicyId)?.name || "la política creada"}</strong>
+              <p>Busca el aliado, selecciona Configurar y elige la política. Revisa la confirmación para guardar.</p>
             </div> : null}
-            <div className={styles.assignmentHeader}>
-              <div>
-                <h3 className={styles.heading}>
-                  Políticas y cupos por aliado
-                </h3>
-                <ParameterHelp title="Asignaciones y cupos diarios">
-                  Cada aliado debe conservar exactamente una política. Una
-                  reasignación o un cambio de cupo solo afecta las nuevas
-                  consultas después de guardarlo. El uso diario se calcula con
-                  hora de Bogotá.
-                </ParameterHelp>
+            <div className={allyStyles.alliesHeader}>
+              <div className={allyStyles.headingGroup}>
+                <h3 className={styles.heading}>Políticas y cupos por aliado</h3>
+                <p className={allyStyles.alliesCount} aria-live="polite">
+                  {assignmentQuery.trim() ? `${filteredAllies.length} de ` : null}
+                  {allies.length} {allies.length === 1 ? "aliado" : "aliados"}
+                </p>
               </div>
-              <label className="grid w-full gap-2 text-sm font-bold lg:max-w-sm">
-                Buscar aliado
-                <Input
-                  id="policy-assignment-search"
-                  type="search"
-                  value={assignmentQuery}
-                  onChange={(event) => setAssignmentQuery(event.target.value)}
-                  placeholder="Nombre, código o política"
-                />
+              <label className={allyStyles.search}>
+                <span className="sr-only">Buscar aliado</span>
+                <Search size={18} aria-hidden="true" />
+                <Input id="policy-assignment-search" type="search" value={assignmentQuery}
+                  onChange={(event) => setAssignmentQuery(event.target.value)} placeholder="Buscar aliado" />
               </label>
             </div>
 
-            {branchQuotaAlly && branchQuotaDraft && branchQuotaValidation ? <section className={styles.branchQuotaEditor}
-              aria-labelledby="branch-quota-editor-title" aria-busy={savingBranchQuotas}>
-              <div className={styles.contextBar}>
-                <div><span className={styles.contextMeta}>Cupo diario por sede</span>
-                  <h4 id="branch-quota-editor-title" className={styles.heading} tabIndex={-1}>{branchQuotaAlly.name}</h4>
-                  <p className={styles.muted}>Se distribuye el total guardado del aliado entre sus sedes activas.</p>
-                </div>
-                <Button variant="secondary" disabled={savingBranchQuotas || Boolean(pendingBranchQuotaSave)}
-                  onClick={() => setBranchQuotaAllyId(null)}>Cerrar</Button>
-              </div>
-              <div className={styles.branchQuotaTotals}>
-                <div><span>Total diario del aliado</span><strong>{branchQuotaAlly.dailyQueryLimit === null ? "Sin límite" : branchQuotaAlly.dailyQueryLimit}</strong></div>
-                <div><span>Usadas hoy</span><strong>{branchQuotaAlly.dailyQueriesUsed}</strong></div>
-                <div><span>Disponibles del total hoy</span><strong>{branchQuotaAlly.dailyQueriesRemaining === null ? "Sin límite" : branchQuotaAlly.dailyQueriesRemaining}</strong></div>
-                <div><span>Repartidas entre sedes</span><strong>{branchQuotaDraft.enabled ? branchQuotaValidation.allocated : "Cupo compartido"}</strong></div>
-                <div><span>Sin asignar</span><strong>{branchQuotaDraft.enabled ? branchQuotaValidation.unallocated ?? "—" : "—"}</strong></div>
-              </div>
-              <label className={styles.branchQuotaToggle}>
-                <input id="branch-quota-enabled" type="checkbox" checked={branchQuotaDraft.enabled}
-                  disabled={loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave) ||
-                    (!branchQuotaDraft.enabled && (branchQuotaAlly.dailyQueryLimit === null || branchQuotaParentDirty || !branchQuotaAlly.branches.some((branch) => branch.active)))}
-                  onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current, enabled: event.target.checked,
-                    limits: event.target.checked ? current.limits : Object.fromEntries(branchQuotaAlly.branches.filter((branch) => branch.active).map((branch) => {
-                      const value = current.limits[String(branch.id)] ?? "0", parsed = parseInteger(value);
-                      return [String(branch.id), parsed !== null && parsed >= 0 && parsed <= MAX_ALLY_DAILY_QUERY_LIMIT ? value : String(branch.dailyQueryLimit ?? 0)];
-                    })),
-                  }))} />
-                <span><strong>Distribuir por sedes</strong>
-                  <small>{branchQuotaDraft.enabled ? "Cada sede tendrá su propio cupo, dentro del total del aliado."
-                    : "Las sedes comparten el cupo diario del aliado."}</small></span>
-              </label>
-              {branchQuotaAlly.dailyQueryLimit === null ? <p id="branch-quota-parent-help" className={styles.warning}>
-                Define y guarda primero un cupo diario total para este aliado. Después podrás distribuirlo por sedes.
-              </p> : branchQuotaParentDirty ? <p className={styles.warning}>Guarda primero el cambio del cupo diario del aliado; luego distribuye el total actualizado.</p> : null}
-              {!branchQuotaAlly.branches.some((branch) => branch.active) ? <p className={styles.muted}>Este aliado no tiene sedes activas para distribuir el cupo.</p> : null}
-              {branchQuotaAlly.branches.length ? <div className={styles.reviewTableWrap}>
-                <table className={styles.reviewTable}>
-                  <caption>Cupos de las sedes de {branchQuotaAlly.name}</caption>
-                  <thead><tr><th scope="col">Sede</th><th scope="col">Cupo diario</th><th scope="col">Usadas hoy</th><th scope="col">Disponibles hoy</th></tr></thead>
-                  <tbody>{branchQuotaAlly.branches.map((branch) => {
-                    const draftValue = branchQuotaDraft.limits[String(branch.id)] ?? String(branch.dailyQueryLimit ?? 0);
-                    const value = parseInteger(draftValue);
-                    const invalid = branch.active && branchQuotaDraft.enabled && (value === null || value < 0 || value > MAX_ALLY_DAILY_QUERY_LIMIT);
-                    return <tr key={branch.id}>
-                      <th scope="row">{branch.name}{!branch.active ? <small className={styles.muted}> · Inactiva</small> : null}</th>
-                      <td><label className="sr-only" htmlFor={`branch-quota-limit-${branch.id}`}>Cupo diario de {branch.name}</label>
-                        <Input id={`branch-quota-limit-${branch.id}`} type="number" inputMode="numeric" min={0} max={MAX_ALLY_DAILY_QUERY_LIMIT} step={1}
-                          value={draftValue} aria-invalid={invalid}
-                          disabled={!branch.active || !branchQuotaDraft.enabled || loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave)}
-                          onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current,
-                            limits: { ...current.limits, [String(branch.id)]: event.target.value } }))} />
-                        {invalid ? <span className={styles.error} role="alert">Ingresa un entero igual o mayor que 0.</span> : null}
-                      </td>
-                      <td>{branch.usedToday}</td><td>{branchQuotaAlly.branchQuotaEnabled ? branch.remainingToday : "Compartido"}</td>
-                    </tr>;
-                  })}</tbody>
-                </table>
-              </div> : null}
-              <p className={styles.muted}>El cupo 0 bloquea nuevas consultas de esa sede. El uso de hoy se conserva al guardar.</p>
-              <label className={styles.branchQuotaReason}>Motivo del cambio (opcional)
-                <Input id="branch-quota-reason" value={branchQuotaDraft.reason} maxLength={240}
-                  disabled={loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave)}
-                  onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current, reason: event.target.value }))}
-                  placeholder="Ej. Distribución del cupo diario entre sedes" />
-              </label>
-              {branchQuotaValidation.issues.length ? <ul className={styles.error} role="alert">
-                {branchQuotaValidation.issues.map((issue) => <li key={issue}>{issue}</li>)}
-              </ul> : null}
-              {branchQuotaError ? <p className={styles.error} role="alert">{branchQuotaError}
-                {correlationId ? <small className="block">Código de seguimiento: {correlationId}</small> : null}
-              </p> : null}
-              <div className={styles.saveBar}>
-                <p className={styles.muted}>{branchQuotaHasChanges ? "Distribución pendiente de guardar." : "La distribución coincide con lo guardado."}</p>
-                <Button id="branch-quota-save" onClick={openBranchQuotaConfirmation}
-                  disabled={loading || savingBranchQuotas || !branchQuotaHasChanges || !branchQuotaValidation.valid || Boolean(pendingBranchQuotaSave)}>
-                  {savingBranchQuotas ? "Guardando..." : "Guardar cupos por sede"}
-                </Button>
-              </div>
-            </section> : null}
-
             {filteredAllies.length ? (
-              <DataTable className={styles.table}>
-                <table className="min-w-[1180px]">
-                  <thead>
-                    <tr>
+              <DataTable className={`${styles.table} ${allyStyles.alliesTable}`}>
+                <table role="table" aria-label="Políticas y cupos por aliado">
+                  <thead role="rowgroup">
+                    <tr role="row">
                       <th scope="col">Aliado</th>
-                      <th scope="col">Estado</th>
-                      <th scope="col">Política asignada</th>
-                      <th scope="col">Versión vigente</th>
+                      <th scope="col">Política vigente</th>
                       <th scope="col">Cupo diario</th>
                       <th scope="col">Uso hoy</th>
+                      <th scope="col"><span className="sr-only">Acciones</span></th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody role="rowgroup">
                     {filteredAllies.map((ally) => {
+                      const savedProfile = profiles.find((profile) => profile.id === ally.policyId);
                       const allyKey = allyDraftKey(ally.id);
-                      const draftPolicyId =
-                        assignmentDrafts[allyKey] || ally.policyId;
-                      const draftProfile = profiles.find(
-                        (profile) => profile.id === draftPolicyId
-                      );
-                      const changed = draftPolicyId !== ally.policyId;
-                      const dailyQueryLimitDraft =
-                        dailyQueryLimitDrafts[allyKey] ??
-                        dailyQueryLimitDraftValue(ally);
-                      const dailyQueryLimitError =
-                        dailyQueryLimitValidations[allyKey]?.error || null;
-                      const dailyQueryLimitChanged =
-                        !dailyQueryLimitError &&
-                        dailyQueryLimitValidations[allyKey]?.value !==
-                          ally.dailyQueryLimit;
-                      const quotaExhausted =
-                        ally.dailyQueryLimit !== null &&
-                        ally.dailyQueriesRemaining === 0;
-
+                      const branchDraft = branchQuotaDrafts[allyKey];
+                      const limitDraft = dailyQueryLimitDrafts[allyKey] ?? dailyQueryLimitDraftValue(ally);
+                      const pending =
+                        (assignmentDrafts[allyKey] || ally.policyId) !== ally.policyId ||
+                        (dailyQueryLimitValidations[allyKey]?.error
+                          ? limitDraft.trim() !== dailyQueryLimitDraftValue(ally)
+                          : dailyQueryLimitValidations[allyKey]?.value !== ally.dailyQueryLimit) ||
+                        Boolean(branchDraft && branchQuotaDraftChanged(ally, branchDraft));
                       return (
-                        <tr key={ally.id}>
-                          <td>
-                            <strong className="block text-[var(--fp-graphite)]">
-                              {ally.name}
-                            </strong>
-                            <span className="mt-1 block text-xs text-[var(--fp-muted)]">
-                              {ally.code || "Sin código"}
-                            </span>
+                        <tr key={ally.id} role="row">
+                          <th scope="row" role="rowheader">
+                            <strong>{ally.name}</strong>
+                            {!ally.active ? <small>Inactivo</small> : null}
+                            {ally.branchQuotaEnabled ? <small>Distribución por sedes activa</small> : null}
+                            {pending ? <small className={allyStyles.pending}>Cambios pendientes</small> : null}
+                          </th>
+                          <td role="cell" data-label="Política vigente">
+                            {ally.policyName}{savedProfile ? ` / v${savedProfile.version}` : null}
                           </td>
-                          <td>
-                            <StatusPill
-                              tone={ally.active ? "positive" : "neutral"}
-                            >
-                              {ally.active ? "Activo" : "Inactivo"}
-                            </StatusPill>
+                          <td role="cell" data-label="Cupo diario">
+                            {ally.dailyQueryLimit === null ? "Sin límite" : ally.dailyQueryLimit === 0
+                              ? <span className={allyStyles.blocked}>Consultas bloqueadas</span>
+                              : ally.dailyQueryLimit.toLocaleString("es-CO")}
                           </td>
-                          <td className="min-w-[300px]">
-                            <Select
-                              aria-label={`Política para ${ally.name}`}
-                              value={draftPolicyId}
-                              onChange={(event) => {
-                                if (loading) return;
-                                setNotice(null);
-                                setAssignmentDrafts((current) => ({
-                                  ...current,
-                                  [allyDraftKey(ally.id)]: event.target.value,
-                                }));
-                              }}
-                              disabled={loading || savingAssignments}
-                              className={
-                                changed
-                                  ? "border-[var(--fp-lime)] bg-[var(--fp-lime-soft)]"
-                                  : undefined
-                              }
-                            >
-                              {profiles
-                                .filter(
-                                  (profile) =>
-                                    profile.active ||
-                                    profile.id === draftPolicyId
-                                )
-                                .map((profile) => (
-                                  <option key={profile.id} value={profile.id}>
-                                    {profile.name}
-                                  </option>
-                                ))}
-                            </Select>
-                            {changed ? (
-                              <span className="mt-2 block text-xs font-bold text-[var(--fp-client-green)]">
-                                Cambio pendiente
-                              </span>
+                          <td role="cell" data-label="Uso hoy">
+                            {ally.dailyQueriesUsed.toLocaleString("es-CO")} usadas
+                            {ally.dailyQueryLimit !== null && ally.dailyQueryLimit > 0 ? (
+                              <ProgressBar value={(ally.dailyQueriesUsed / ally.dailyQueryLimit) * 100}
+                                className={allyStyles.quotaProgress}
+                                label={`${ally.dailyQueriesUsed} de ${ally.dailyQueryLimit} consultas usadas hoy`} />
                             ) : null}
                           </td>
-                          <td>
-                            <span className="font-black">
-                              {draftProfile
-                                ? `v${draftProfile.version}`
-                                : "No disponible"}
-                            </span>
-                          </td>
-                          <td className="min-w-[230px]">
-                            <label
-                              htmlFor={`datacredito-daily-limit-${ally.id}`}
-                              className="sr-only"
-                            >
-                              Cupo diario para {ally.name}
-                            </label>
-                            <Input
-                              id={`datacredito-daily-limit-${ally.id}`}
-                              aria-label={`Cupo diario para ${ally.name}`}
-                              aria-invalid={Boolean(dailyQueryLimitError)}
-                              aria-describedby={`datacredito-daily-limit-help-${ally.id}${
-                                dailyQueryLimitError ? ` datacredito-daily-limit-error-${ally.id}` : ""
-                              }`}
-                              type="number"
-                              inputMode="numeric"
-                              min={0}
-                              max={MAX_ALLY_DAILY_QUERY_LIMIT}
-                              step={1}
-                              value={dailyQueryLimitDraft}
-                              onChange={(event) =>
-                                updateDailyQueryLimitDraft(
-                                  ally.id,
-                                  event.target.value
-                                )
-                              }
-                              placeholder="Sin límite"
-                              disabled={loading || savingAssignments}
-                              className={
-                                dailyQueryLimitChanged
-                                  ? "border-[var(--fp-lime)] bg-[var(--fp-lime-soft)]"
-                                  : undefined
-                              }
-                            />
-                            <span
-                              id={`datacredito-daily-limit-help-${ally.id}`}
-                              className="mt-2 block text-xs leading-5 text-[var(--fp-muted)]"
-                            >
-                              Vacío: sin límite · 0: consultas bloqueadas
-                            </span>
-                            {dailyQueryLimitError ? (
-                              <span
-                                id={`datacredito-daily-limit-error-${ally.id}`}
-                                className="mt-2 block text-xs font-bold text-[var(--fp-danger)]"
-                                role="alert"
-                              >
-                                {dailyQueryLimitError}
-                              </span>
-                            ) : null}
-                          </td>
-                          <td className="min-w-[210px]">
-                            <StatusPill
-                              tone={
-                                quotaExhausted
-                                  ? "warning"
-                                  : ally.dailyQueryLimit === null
-                                    ? "neutral"
-                                    : "positive"
-                              }
-                            >
-                              {ally.dailyQueryLimit === null
-                                ? `${ally.dailyQueriesUsed} usadas`
-                                : `${ally.dailyQueriesUsed} de ${ally.dailyQueryLimit}`}
-                            </StatusPill>
-                            <span className="mt-2 block text-xs font-bold text-[var(--fp-graphite)]">
-                              {ally.dailyQueriesRemaining === null
-                                ? "Sin límite diario"
-                                : ally.dailyQueryLimit === 0
-                                  ? "Consultas bloqueadas"
-                                  : `${ally.dailyQueriesRemaining} restantes`}
-                            </span>
-                            <span className="mt-1 block text-xs leading-5 text-[var(--fp-muted)]">
-                              Reinicia {formatDailyQuotaReset(ally.dailyQuotaResetsAt)} (hora de Bogotá).
-                            </span>
-                            <Button variant="secondary" className="mt-3" aria-label={`Distribuir cupo de ${ally.name} por sedes`}
+                          <td role="cell" className={allyStyles.rowAction}>
+                            <Button variant="ghost" className={allyStyles.configure} aria-label={`Configurar ${ally.name}`}
                               disabled={loading || savingAssignments || savingBranchQuotas || creating || saving || deleting || Boolean(pendingBranchQuotaSave)}
-                              onClick={() => openBranchQuotaEditor(ally.id)}>Distribuir por sedes</Button>
-                            {ally.branchQuotaEnabled ? <span className="mt-2 block text-xs font-bold text-[var(--fp-graphite)]">Distribución por sedes activa</span> : null}
-                            {branchQuotaDrafts[allyKey] && branchQuotaDraftChanged(ally, branchQuotaDrafts[allyKey])
-                              ? <span className="mt-2 block text-xs font-bold text-[var(--fp-graphite)]">Cupos de sedes pendientes</span> : null}
+                              onClick={() => openBranchQuotaEditor(ally.id)}>
+                              Configurar <ArrowRight size={17} aria-hidden="true" />
+                            </Button>
                           </td>
                         </tr>
                       );
@@ -4331,59 +4148,18 @@ export default function DatacreditoPolicyConsole() {
                 </table>
               </DataTable>
             ) : (
-              <EmptyState
-                className="mt-5"
-                title={allies.length ? "Sin coincidencias" : "No hay aliados"}
-                description={
-                  allies.length
-                    ? "Prueba con otro nombre, código o política."
-                    : "Cuando exista un aliado, su política y su cupo diario aparecerán aquí."
-                }
-              />
+              <EmptyState className={allyStyles.empty} title={allies.length ? "Sin coincidencias" : "No hay aliados"}
+                description={allies.length ? "Prueba con otro nombre, código o política." : undefined} />
             )}
 
-            <div className={styles.saveBar}>
-              <div>
-                <Badge
-                  tone={
-                    assignmentChanges.length || !dailyQueryLimitsValid
-                      ? "warning"
-                      : "positive"
-                  }
-                >
-                  {!dailyQueryLimitsValid
-                    ? "Hay cupos por corregir"
-                    : assignmentChanges.length
-                      ? `${assignmentChanges.length} aliado(s) con cambios`
-                      : "Políticas y cupos al día"}
-                </Badge>
-                <p
-                  id="datacredito-assignment-save-help"
-                  className="mt-2 text-sm leading-6 text-[var(--fp-muted)]"
-                >
-                  Las consultas anteriores y las ofertas vigentes no se
-                  recalculan. Vacío deja al aliado sin límite diario; 0 bloquea
-                  nuevas consultas.
-                </p>
-              </div>
-              <Button
-                onClick={openAssignmentConfirmation}
-                disabled={
-                  loading ||
-                  savingAssignments ||
-                  !assignmentChanges.length ||
-                  !dailyQueryLimitsValid
-                }
-                aria-describedby="datacredito-assignment-save-help"
-              >
-                <Save className="h-4 w-4" aria-hidden="true" />
-                {savingAssignments
-                  ? "Guardando..."
-                  : `Guardar ${assignmentChanges.length || ""} ${
-                      assignmentChanges.length === 1 ? "aliado" : "aliados"
-                    }`}
-              </Button>
-            </div>
+            {!branchQuotaAlly && (assignmentChanges.length > 0 || !dailyQueryLimitsValid) ? assignmentSaveActions : null}
+            <footer className={allyStyles.alliesFooter}>
+              <ParameterHelp title="Cómo funcionan los cupos">
+                Cada aliado debe conservar exactamente una política. Un cambio de política o cupo solo afecta las nuevas
+                consultas después de guardarlo. Deja el cupo vacío para permitir consultas sin límite e ingresa 0 para bloquearlas.
+              </ParameterHelp>
+              <p>Reinicio a medianoche · Bogotá</p>
+            </footer>
           </Card>
         </div>
       ) : null}
@@ -4423,15 +4199,201 @@ export default function DatacreditoPolicyConsole() {
 
       </fieldset>
 
-      <ConfirmDialog
-        open={Boolean(pendingBranchQuotaSave)}
-        title="Guardar cupos por sede"
-        description={pendingBranchQuotaSave?.description || "Revisa la distribución del cupo diario del aliado."}
-        confirmLabel="Confirmar distribución"
-        busy={savingBranchQuotas}
-        onCancel={() => { if (!savingBranchQuotas && !mutationBusyRef.current) setPendingBranchQuotaSave(null); }}
-        onConfirm={() => void saveBranchQuotas()}
-      />
+      {catalogInPolicyPanel && selectedProfile && !createOpen && !policyEditing ? (
+        <FinserSidePanel open title="Detalle de política" closeLabel="Cerrar detalle de política"
+          busy={deleting} onClose={() => setPolicyDetailOpen(false)}>
+          <div className={styles.policyDrawer}>
+            <div className={styles.panelHeading}>
+              <div>
+                <h3 className={styles.heading}>{selectedProfile.name}</h3>
+                <p className={styles.muted}>Versión {selectedProfile.version} · {formatDate(updatedAt)}</p>
+              </div>
+              <StatusPill tone={selectedProfile.active ? "positive" : "neutral"}>{selectedProfile.active ? "Activa" : "Inactiva"}</StatusPill>
+            </div>
+            {selectedProfile.description ? <p className={styles.muted}>{selectedProfile.description}</p> : null}
+            <dl className={styles.policyDetailFacts}>
+              <div><dt>Aliados asignados</dt><dd>{selectedProfile.assignedAlliesCount}</dd></div>
+              <div><dt>Interés E.A.</dt><dd>{selectedProfile.financialSettings ? `${selectedProfile.financialSettings.tasaInteresEa} %` : "Sin configurar"}</dd></div>
+              <div><dt>Frecuencia</dt><dd>{selectedProfile.financialSettings?.frecuenciaPago.toLocaleLowerCase("es-CO") || "Sin configurar"}</dd></div>
+            </dl>
+            <ParameterDisclosure title="Consultar reglas de mora">
+              {(["ANDROID", "IPHONE"] as const).map((platform) => <p key={platform}>{platformLabel(platform)}. TELCOS superior a {formatCop(selectedProfile.priorityRules?.telcoDelinquency.rejectAboveCopByPlatform[platform] ?? null)} · Mora total superior a {formatCop(selectedProfile.priorityRules?.totalDelinquency?.rejectAboveCopByPlatform[platform] ?? null)}</p>)}
+            </ParameterDisclosure>
+            <ParameterDisclosure title="Consultar condiciones por banda" badge={<Badge>{bands.length} bandas</Badge>}>
+              {renderPolicyBandSummary(bands)}
+            </ParameterDisclosure>
+            {catalogFeedback}
+            {catalogRecoveryPanel}
+            <div className={styles.policyDetailActions}>
+              <Button variant="secondary" disabled={policyActionDisabled || hasUnsavedChanges} onClick={openCreatePolicy}>Duplicar como nueva</Button>
+              <Button disabled={policyActionDisabled || !selectedProfile.active} onClick={() => startPolicyEditing(selectedProfile)}>
+                <Settings2 size={17} aria-hidden="true" />Editar política
+              </Button>
+            </div>
+            {selectedProfile.id === defaultPolicyId ? <p className={styles.muted}>La política predeterminada queda disponible para asignaciones.</p>
+              : selectedProfile.assignedAlliesCount > 0 ? <p className={styles.muted}>Reasigna {selectedProfile.assignedAlliesCount} aliado(s) en Aliados para poder retirarla.</p>
+              : selectedProfile.active ? <div>
+                <Button variant="ghost" className={styles.retirePolicy} aria-label="Retirar política"
+                  disabled={policyActionDisabled || hasUnsavedChanges || Boolean(pendingBandRemoval)}
+                  onClick={() => { if (!latestBandRemovalRef.current.pending) setDeleteConfirmOpen(true); }}>
+                  <Trash2 size={16} aria-hidden="true" />Retirar política
+                </Button>
+              </div> : null}
+            <ConfirmDialog
+              open={deleteConfirmOpen}
+              title="Retirar política"
+              description="La política dejará de estar disponible para usos futuros. Se conservarán sus revisiones, evaluaciones, ofertas y auditoría histórica."
+              confirmLabel="Retirar política"
+              busy={deleting}
+              danger
+              onCancel={() => setDeleteConfirmOpen(false)}
+              onConfirm={() => void retirePolicy()}
+            />
+          </div>
+        </FinserSidePanel>
+      ) : null}
+
+      {branchQuotaAlly && activeTab === "ASSIGNMENTS" ? (
+        <FinserSidePanel open title={`Configurar ${branchQuotaAlly.name}`}
+          closeLabel="Cerrar configuración"
+          busy={loading || savingAssignments || savingBranchQuotas || assignmentConfirmOpen || Boolean(pendingBranchQuotaSave)}
+          onClose={() => setBranchQuotaAllyId(null)}>
+          <div className={allyStyles.drawer}>
+            <p className={allyStyles.drawerIdentity}>
+              {[branchQuotaAlly.code || "Sin código", branchQuotaAlly.active ? "Activo" : "Inactivo",
+                branchQuotaAlly.branchQuotaEnabled ? "Distribución por sedes activa" : null].filter(Boolean).join(" · ")}
+            </p>
+            {catalogRecoveryPanel}
+            <fieldset className={allyStyles.drawerFields} disabled={Boolean(catalogRecovery)}>
+              {(() => {
+                const ally = branchQuotaAlly;
+                const allyKey = allyDraftKey(ally.id);
+                const draftPolicyId = assignmentDrafts[allyKey] || ally.policyId;
+                const dailyQueryLimitError = dailyQueryLimitValidations[allyKey]?.error;
+                const dailyInputId = `datacredito-daily-limit-${ally.id}`;
+                const busy = loading || savingAssignments || savingBranchQuotas || Boolean(pendingBranchQuotaSave);
+                return (
+                  <section aria-labelledby="branch-quota-editor-title" className={allyStyles.allySettings}>
+                    <h3 id="branch-quota-editor-title" className={allyStyles.drawerHeading} tabIndex={-1}>Política y cupo diario</h3>
+                    <label className={allyStyles.fullField}>Política vigente
+                      <Select aria-label={`Política para ${ally.name}`} value={draftPolicyId} disabled={busy}
+                        onChange={(event) => {
+                          if (loading || mutationBusyRef.current || catalogRecoveryRef.current) return;
+                          setNotice(null);
+                          setError(null);
+                          setAssignmentDrafts((current) => ({ ...current, [allyKey]: event.target.value }));
+                        }}>
+                        {profiles.filter((profile) => profile.active || profile.id === draftPolicyId).map((profile) => (
+                          <option key={profile.id} value={profile.id}>{profile.name} / v{profile.version}</option>
+                        ))}
+                      </Select>
+                    </label>
+
+                    <div className={allyStyles.dailySettings}>
+                      <label className={allyStyles.fullField} htmlFor={dailyInputId}>Cupo diario
+                        <Input id={dailyInputId} aria-label={`Cupo diario para ${ally.name}`}
+                          aria-invalid={Boolean(dailyQueryLimitError)}
+                          aria-describedby={`${dailyInputId}-help${dailyQueryLimitError ? ` ${dailyInputId}-error` : ""}`}
+                          type="number" inputMode="numeric" min={0} max={MAX_ALLY_DAILY_QUERY_LIMIT} step={1}
+                          value={dailyQueryLimitDrafts[allyKey] ?? dailyQueryLimitDraftValue(ally)}
+                          onChange={(event) => updateDailyQueryLimitDraft(ally.id, event.target.value)}
+                          placeholder="Sin límite" disabled={busy} />
+                      </label>
+                      <dl className={allyStyles.today}>
+                        <dt>Uso hoy</dt>
+                        <dd>{ally.dailyQueriesUsed.toLocaleString("es-CO")} usadas</dd>
+                      </dl>
+                    </div>
+                    <p id={`${dailyInputId}-help`} className={allyStyles.hint}>Vacío: sin límite · 0: consultas bloqueadas</p>
+                    <p className={allyStyles.hint}>Reinicia {formatDailyQuotaReset(ally.dailyQuotaResetsAt)} (hora de Bogotá).</p>
+                    {dailyQueryLimitError ? <p id={`${dailyInputId}-error`} className={styles.error} role="alert">{dailyQueryLimitError}</p> : null}
+                    {assignmentSaveActions}
+                  </section>
+                );
+              })()}
+            {branchQuotaAlly && branchQuotaDraft && branchQuotaValidation ? <section className={allyStyles.branchEditor}
+              aria-labelledby="branch-quota-distribution-title" aria-busy={savingBranchQuotas}>
+              <h3 id="branch-quota-distribution-title" className={allyStyles.drawerHeading}>Distribución por sedes</h3>
+              <div className={allyStyles.branchTotals}>
+                <div><span>Total diario del aliado</span><strong>{branchQuotaAlly.dailyQueryLimit === null ? "Sin límite" : branchQuotaAlly.dailyQueryLimit}</strong></div>
+                <div><span>Usadas hoy</span><strong>{branchQuotaAlly.dailyQueriesUsed}</strong></div>
+                <div><span>Disponibles del total hoy</span><strong>{branchQuotaAlly.dailyQueriesRemaining === null ? "Sin límite" : branchQuotaAlly.dailyQueriesRemaining}</strong></div>
+                <div><span>Repartidas entre sedes</span><strong>{branchQuotaDraft.enabled ? branchQuotaValidation.allocated : "Cupo compartido"}</strong></div>
+                <div><span>Sin asignar</span><strong>{branchQuotaDraft.enabled ? branchQuotaValidation.unallocated ?? "—" : "—"}</strong></div>
+              </div>
+              <label className={styles.branchQuotaToggle}>
+                <input id="branch-quota-enabled" type="checkbox" checked={branchQuotaDraft.enabled}
+                  disabled={loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave) ||
+                    (!branchQuotaDraft.enabled && (branchQuotaAlly.dailyQueryLimit === null || branchQuotaParentDirty || !branchQuotaAlly.branches.some((branch) => branch.active)))}
+                  onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current, enabled: event.target.checked,
+                    limits: event.target.checked ? current.limits : Object.fromEntries(branchQuotaAlly.branches.filter((branch) => branch.active).map((branch) => {
+                      const value = current.limits[String(branch.id)] ?? "0", parsed = parseInteger(value);
+                      return [String(branch.id), parsed !== null && parsed >= 0 && parsed <= MAX_ALLY_DAILY_QUERY_LIMIT ? value : String(branch.dailyQueryLimit ?? 0)];
+                    })),
+                  }))} />
+                <span><strong>Distribuir por sedes</strong>
+                  <small>{branchQuotaDraft.enabled ? "Cada sede tendrá su propio cupo, dentro del total del aliado."
+                    : "Las sedes comparten el cupo diario del aliado."}</small></span>
+              </label>
+              {branchQuotaAlly.dailyQueryLimit === null ? <p id="branch-quota-parent-help" className={styles.warning}>
+                Define y guarda primero un cupo diario total para este aliado. Después podrás distribuirlo por sedes.
+              </p> : branchQuotaParentDirty ? <p className={styles.warning}>Guarda primero el cambio del cupo diario del aliado; luego distribuye el total actualizado.</p> : null}
+              {!branchQuotaAlly.branches.some((branch) => branch.active) ? <p className={styles.muted}>Este aliado no tiene sedes activas para distribuir el cupo.</p> : null}
+              {branchQuotaAlly.branches.length ? <div className={allyStyles.branchTable}>
+                <table role="table">
+                  <caption className="sr-only">Cupos de las sedes de {branchQuotaAlly.name}</caption>
+                  <thead role="rowgroup"><tr role="row"><th scope="col">Sede</th><th scope="col">Cupo diario</th><th scope="col">Usadas hoy</th><th scope="col">Disponibles hoy</th></tr></thead>
+                  <tbody role="rowgroup">{branchQuotaAlly.branches.map((branch) => {
+                    const draftValue = branchQuotaDraft.limits[String(branch.id)] ?? String(branch.dailyQueryLimit ?? 0);
+                    const value = parseInteger(draftValue);
+                    const invalid = branch.active && branchQuotaDraft.enabled && (value === null || value < 0 || value > MAX_ALLY_DAILY_QUERY_LIMIT);
+                    return <tr key={branch.id} role="row">
+                      <th scope="row">{branch.name}{!branch.active ? <small className={styles.muted}> · Inactiva</small> : null}</th>
+                      <td role="cell" data-label="Cupo diario"><label className="sr-only" htmlFor={`branch-quota-limit-${branch.id}`}>Cupo diario de {branch.name}</label>
+                        <Input id={`branch-quota-limit-${branch.id}`} type="number" inputMode="numeric" min={0} max={MAX_ALLY_DAILY_QUERY_LIMIT} step={1}
+                          value={draftValue} aria-invalid={invalid}
+                          disabled={!branch.active || !branchQuotaDraft.enabled || loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave)}
+                          onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current,
+                            limits: { ...current.limits, [String(branch.id)]: event.target.value } }))} />
+                        {invalid ? <span className={styles.error} role="alert">Ingresa un entero igual o mayor que 0.</span> : null}
+                      </td>
+                      <td role="cell" data-label="Usadas hoy">{branch.usedToday}</td><td role="cell" data-label="Disponibles hoy">{branchQuotaAlly.branchQuotaEnabled ? branch.remainingToday : "Compartido"}</td>
+                    </tr>;
+                  })}</tbody>
+                </table>
+              </div> : null}
+              <ParameterHelp title="Cómo se reparte el cupo por sedes">
+                Las sedes activas pueden recibir parte del total diario. El cupo 0 bloquea nuevas consultas de esa sede. El uso de hoy se conserva al guardar.
+              </ParameterHelp>
+              <label className={styles.branchQuotaReason}>Motivo del cambio (opcional)
+                <Input id="branch-quota-reason" value={branchQuotaDraft.reason} maxLength={240}
+                  disabled={loading || savingBranchQuotas || Boolean(pendingBranchQuotaSave)}
+                  onChange={(event) => updateBranchQuotaDraft((current) => ({ ...current, reason: event.target.value }))}
+                  placeholder="Ej. Distribución del cupo diario entre sedes" />
+              </label>
+              {branchQuotaValidation.issues.length ? <ul className={styles.error} role="alert">
+                {branchQuotaValidation.issues.map((issue) => <li key={issue}>{issue}</li>)}
+              </ul> : null}
+              {branchQuotaError ? <p className={styles.error} role="alert">{branchQuotaError}
+                {correlationId ? <small className="block">Código de seguimiento: {correlationId}</small> : null}
+              </p> : null}
+              {branchQuotaNotice ? <p className={styles.notice} role="status">{branchQuotaNotice}</p> : null}
+              <div className={styles.saveBar}>
+                <p className={styles.muted}>{branchQuotaHasChanges ? "Distribución pendiente de guardar." : "La distribución coincide con lo guardado."}</p>
+                <Button id="branch-quota-save" onClick={openBranchQuotaConfirmation}
+                  disabled={loading || savingBranchQuotas || !branchQuotaHasChanges || !branchQuotaValidation.valid || Boolean(pendingBranchQuotaSave)}>
+                  {savingBranchQuotas ? "Guardando..." : "Guardar cupos por sede"}
+                </Button>
+              </div>
+            </section> : null}
+
+            </fieldset>
+            {branchQuotaConfirmation}
+            {assignmentConfirmation}
+          </div>
+        </FinserSidePanel>
+      ) : assignmentConfirmation}
+
 
       <ConfirmDialog
         open={bandRemovalConfirmOpen}
@@ -4472,28 +4434,7 @@ export default function DatacreditoPolicyConsole() {
         onConfirm={() => void savePolicy()}
       />
 
-      <ConfirmDialog
-        open={assignmentConfirmOpen}
-        title="Guardar políticas y cupos diarios"
-        description={`Se guardarán ${policyAssignmentChangeCount} cambio(s) de política y ${dailyQueryLimitChangeCount} cambio(s) de cupo en ${assignmentChanges.length} ${
-          assignmentChanges.length === 1 ? "aliado" : "aliados"
-        }. ${assignmentChanges.filter((change) => change.policyChanged).map((change) => `${change.ally.name}: ${change.ally.policyName} → ${profiles.find((profile) => profile.id === change.policyId)?.name || "política seleccionada"}`).join(". ")}${policyAssignmentChangeCount ? ". " : ""}El campo vacío significa sin límite y 0 bloquea nuevas consultas. Las consultas y ofertas ya emitidas conservarán sus condiciones.`}
-        confirmLabel="Guardar cambios"
-        busy={savingAssignments}
-        onCancel={() => setAssignmentConfirmOpen(false)}
-        onConfirm={() => void saveAssignments()}
-      />
 
-      <ConfirmDialog
-        open={deleteConfirmOpen}
-        title="Retirar política"
-        description="La política dejará de estar disponible para usos futuros. No se borrarán sus revisiones, evaluaciones, ofertas ni auditoría histórica."
-        confirmLabel="Retirar política"
-        busy={deleting}
-        danger
-        onCancel={() => setDeleteConfirmOpen(false)}
-        onConfirm={() => void retirePolicy()}
-      />
 
       <ConfirmDialog
         open={editDiscardConfirmOpen}

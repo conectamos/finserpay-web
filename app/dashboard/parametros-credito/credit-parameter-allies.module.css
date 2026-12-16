@@ -1,0 +1,289 @@
+.alliesCard {
+  min-width: 0;
+}
+
+.alliesCard .alliesTable {
+  border: 0;
+  border-radius: 0;
+}
+
+.alliesHeader, .headingGroup, .alliesFooter, .saveActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.alliesHeader, .alliesFooter, .saveActions {
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 16px 18px;
+}
+
+.headingGroup {
+  gap: 8px 14px;
+}
+
+.alliesCount {
+  border-inline-start: 1px solid var(--fp-border);
+  padding-inline-start: 14px;
+  color: var(--fp-muted);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.search {
+  position: relative;
+  width: min(100%, 320px);
+}
+
+.search svg {
+  position: absolute;
+  inset-inline-start: 12px;
+  top: 50%;
+  translate: 0 -50%;
+  color: var(--fp-muted);
+  pointer-events: none;
+}
+
+.search input {
+  padding-inline-start: 39px;
+}
+
+.alliesTable table, .branchTable table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.alliesTable tbody th, .alliesTable td, .branchTable tbody th, .branchTable td {
+  border-bottom: 1px solid var(--fp-border);
+  background: var(--fp-surface);
+  color: var(--fp-graphite);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.alliesTable tbody th, .alliesTable td {
+  padding: 12px 18px;
+  font-size: 14px;
+}
+
+.alliesTable thead th, .branchTable thead th {
+  padding: 12px 18px;
+  background: var(--fp-bg);
+  color: var(--fp-graphite);
+  font-size: 13px;
+  text-align: start;
+}
+
+.alliesTable th:first-child { width: 25%; }
+.alliesTable td:nth-child(4) { width: 25%; }
+.alliesTable .rowAction { width: 1%; text-align: end; }
+.alliesTable tbody th strong { display: block; font-weight: 750; }
+
+.alliesTable small, .branchTable small {
+  display: block;
+  margin-top: 3px;
+  color: var(--fp-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.alliesTable small.pending { color: var(--fp-client-green); }
+.blocked { color: var(--fp-danger); font-weight: 650; }
+
+.alliesTable .configure {
+  min-height: 44px;
+  color: var(--fp-client-green);
+  white-space: nowrap;
+}
+
+.alliesTable .configure:hover {
+  background: var(--fp-client-soft);
+}
+
+.quotaProgress {
+  height: 5px;
+  max-width: 220px;
+  margin: 6px 0 0;
+}
+
+.quotaProgress > span { background: var(--fp-lime-strong); }
+
+.alliesFooter > p, .hint, .drawerIdentity {
+  color: var(--fp-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.alliesFooter summary {
+  min-height: 44px;
+  align-items: center;
+}
+
+.empty { margin: 0 18px 12px; }
+
+.targetPolicy {
+  margin: 16px 18px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-lime-soft);
+  font-size: 14px;
+}
+
+.drawer, .drawerFields, .allySettings, .branchEditor {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+
+.drawerFields { gap: 24px; }
+
+.drawerHeading {
+  color: var(--fp-graphite);
+  font-size: 18px;
+  font-weight: 750;
+  line-height: 1.3;
+}
+
+.drawerHeading:focus-visible {
+  outline: 2px solid var(--fp-lime-strong);
+  outline-offset: 3px;
+}
+
+.fullField {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 6px;
+  color: var(--fp-graphite);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.dailySettings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.today {
+  min-height: 42px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--fp-border);
+  font-size: 14px;
+}
+
+.today dt { color: var(--fp-muted); }
+.today dd { font-weight: 700; }
+
+.allySettings .hint + .hint { margin-top: -12px; }
+
+.saveActions { border-top: 1px solid var(--fp-border); }
+.allySettings .saveActions { padding: 12px 0 0; }
+
+.branchEditor {
+  padding-top: 20px;
+  border-top: 1px solid var(--fp-border);
+}
+
+.branchTotals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-bg);
+}
+
+.branchTotals div { display: grid; align-content: start; gap: 4px; }
+.branchTotals span { color: var(--fp-muted); font-size: 12px; }
+.branchTotals strong { color: var(--fp-graphite); font-size: 15px; overflow-wrap: anywhere; }
+
+.branchTable {
+  min-width: 0;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+}
+
+.branchTable tbody th, .branchTable td, .branchTable thead th {
+  padding: 10px 12px;
+  font-size: 13px;
+  text-align: start;
+}
+
+.branchTable tbody tr:last-child > * { border-bottom: 0; }
+.branchTable input { width: 100%; min-width: 64px; padding-inline: 8px; }
+
+@media (max-width: 740px) {
+  .alliesTable table, .alliesTable tbody, .alliesTable tbody th, .alliesTable td {
+    display: block;
+  }
+
+  .alliesTable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .alliesTable tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    border-bottom: 1px solid var(--fp-border);
+    padding: 6px 0;
+  }
+
+  .alliesTable tbody th, .alliesTable td {
+    min-width: 0;
+    padding: 8px 12px;
+    border: 0;
+    text-align: start;
+  }
+  .alliesTable th:first-child, .alliesTable td:nth-child(4), .alliesTable .rowAction { width: auto; }
+
+  .alliesTable tbody th, .alliesTable td:nth-child(2) { grid-column: 1 / -1; }
+  .alliesTable .rowAction { grid-column: 1 / -1; text-align: start; }
+
+  .alliesTable td[data-label]::before, .branchTable td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 3px;
+    color: var(--fp-muted);
+    font-size: 12px;
+    font-weight: 650;
+  }
+
+  .alliesTable .configure { padding-inline-start: 0; }
+}
+
+@media (max-width: 480px) {
+  .alliesHeader, .alliesFooter, .saveActions { padding-inline: 12px; }
+  .headingGroup { align-items: flex-start; flex-direction: column; }
+  .alliesCount { border: 0; padding-inline-start: 0; }
+  .search { width: 100%; }
+  .branchTotals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  .branchTable table, .branchTable tbody { display: block; }
+  .branchTable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .branchTable tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: center;
+    border-bottom: 1px solid var(--fp-border);
+  }
+  .branchTable tbody tr:last-child { border-bottom: 0; }
+  .branchTable tbody th, .branchTable td { display: block; border: 0; min-width: 0; }
+}

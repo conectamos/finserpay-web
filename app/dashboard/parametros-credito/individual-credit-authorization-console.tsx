@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowRight, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { ArrowRight, RefreshCw, Search } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, EmptyState, Input, LoadingState, StatusPill } from "@/app/_components/finser-ui";
 import { ParameterHelp, ParameterSection } from "./credit-parameters-ui";
@@ -203,28 +203,8 @@ export default function IndividualCreditAuthorizationConsole() {
   const currentId = authorization?.solicitudId ?? preview?.solicitudId;
   const currentCap = authorization?.maxFinancedAmount ?? preview?.offer.maxFinancedAmount;
   const currentExpiry = authorization?.expiresAt ?? preview?.expiresAt;
-
-  return <section className={styles.tabContent} aria-label="Habilitación de la venta autorizada">
-    <ParameterSection title="Habilitación de venta" action={<ParameterHelp title="Alcance de la habilitación">
-      Revisión de la solicitud autorizada. El administrador central confirma una habilitación vinculada
-      únicamente a esa solicitud, su evaluación, plataforma y condiciones, con un cupo máximo de $1.500.000.
-      Se consume con una sola venta y conserva su fecha de vencimiento.
-    </ParameterHelp>}>
-      <form onSubmit={(event) => void search(event)} className={styles.lookup}>
-        <label className={styles.field} htmlFor="individual-credit-document">Buscar cédula exacta
-          <Input id="individual-credit-document" inputMode="numeric" autoComplete="off" maxLength={13}
-            value={documentNumber} onChange={(event) => updateDocument(event.target.value)} disabled={inputsLocked}
-            placeholder="Número de cédula" aria-describedby="individual-credit-search-help" />
-        </label>
-        <Button type="submit" variant="secondary" disabled={inputsLocked || !documentNumber}>
-          <Search className="h-4 w-4" aria-hidden="true" /> {loading ? "Consultando..." : "Consultar cédula"}
-        </Button>
-      </form>
-      <p id="individual-credit-search-help" className={styles.muted}>Consulta la cédula de la solicitud autorizada para revisar su habilitación.</p>
-    </ParameterSection>
-
-    {loading ? <LoadingState label="Consultando la solicitud y el crédito anterior..." /> : null}
-    {error ? <div role="alert" className={styles.error}>
+  const feedback = error ? (
+    <div role="alert" className={styles.error}>
       <p>{error}</p>
       {pendingMutation && !busy ? <>
         <p className="mt-2">El resultado aún no está confirmado. Reintenta esta misma operación antes de iniciar otra.</p>
@@ -232,56 +212,95 @@ export default function IndividualCreditAuthorizationConsole() {
           <RefreshCw className="h-4 w-4" aria-hidden="true" /> Comprobar autorización
         </Button>
       </> : !busy && !lookup ? <Button className="mt-3" variant="secondary" onClick={() => void search()}>Reintentar consulta</Button> : null}
-    </div> : null}
+    </div>
+  ) : null;
 
-    {authorized && currentId && currentCap && currentExpiry ? <div role="status" aria-live="polite" className={styles.successAction}>
-      <div><strong>Autorización registrada para {requestLabel(currentId)}</strong>
-        <p>Cupo máximo {formatCop(currentCap)}. Vigente hasta {formatDate(currentExpiry)} o hasta completar esta venta.</p>
-        <p>El resultado original de DataCrédito se conserva. Continúan las validaciones de identidad, firma y entrega.</p>
+  return <section className={styles.tabContent} aria-label="Habilitación de la venta autorizada">
+    <ParameterSection title="Habilitación de venta" action={<ParameterHelp title="Alcance de la habilitación">
+      Revisión de la solicitud autorizada. El administrador central confirma una habilitación vinculada
+      únicamente a esa solicitud, su evaluación, plataforma y condiciones, con un cupo máximo de $1.500.000.
+      Se consume con una sola venta y conserva su fecha de vencimiento.
+    </ParameterHelp>}>
+      <div className={styles.controlStack}>
+        <form onSubmit={(event) => void search(event)} className={styles.controlLookup}>
+          <label className={styles.field} htmlFor="individual-credit-document">Cédula de la solicitud
+            <Input id="individual-credit-document" inputMode="numeric" autoComplete="off" maxLength={13}
+              value={documentNumber} onChange={(event) => updateDocument(event.target.value)} disabled={inputsLocked}
+              placeholder="Número de cédula" />
+          </label>
+          <Button type="submit" disabled={inputsLocked || !documentNumber}>
+            <Search className="h-4 w-4" aria-hidden="true" /> {loading ? "Consultando..." : "Consultar cédula"}
+          </Button>
+        </form>
+        {!preview ? feedback : null}
       </div>
-      <Link href={continueUrl(currentId)} className="fp-ui-button is-primary">Continuar solicitud <ArrowRight size={18} aria-hidden="true" /></Link>
-    </div> : preview ? <>
-      <ParameterSection title={`${requestLabel(preview.solicitudId)} · Cédula terminada en ${preview.documentLast4}`}
-        action={<StatusPill tone="warning">Rechazo por {preview.decisionRule === "TOTAL_DELINQUENCY_THRESHOLD" ? "mora total" : "mora TELCOS"}</StatusPill>}>
-        <dl className={styles.reviewGrid}>
-          <div><dt>Plataforma</dt><dd>{preview.platform === "IPHONE" ? "iPhone" : "Android"}</dd></div>
-          <div><dt>Cupo máximo de esta habilitación</dt><dd>{formatCop(financingCeiling)}</dd></div>
-          <div><dt>Inicial</dt><dd>{preview.offer.initialPaymentPercentage} %</dd></div>
-          <div><dt>Fianza</dt><dd>{preview.offer.suretyPercentage} %</dd></div>
-          <div><dt>Plazo máximo</dt><dd>{preview.offer.installmentCount} cuotas</dd></div>
-          {preview.offer.maxInstallmentAmount !== null ? <div><dt>Tope por cuota</dt><dd>{formatCop(preview.offer.maxInstallmentAmount)}</dd></div> : null}
-          <div><dt>Vencimiento de la autorización</dt><dd>{formatDate(preview.expiresAt)}</dd></div>
-        </dl>
-        <p className={`${styles.warning} mt-5`}>Esta decisión autoriza una sola venta a pesar del rechazo por mora reportada.
-          El resultado de DataCrédito y las políticas generales se conservan.</p>
-      </ParameterSection>
-      <ParameterSection title="Preparar autorización" action={<ShieldCheck className="h-5 w-5" aria-hidden="true" />}>
-        <div className={styles.form}>
-          <label className={styles.field} htmlFor="individual-credit-amount">Cupo máximo financiable (COP)
-            <Input id="individual-credit-amount" inputMode="numeric" autoComplete="off" placeholder="Valor en pesos"
-              value={amount} disabled={inputsLocked} aria-describedby="individual-credit-amount-help"
-              onChange={(event) => { setAmount(event.target.value.replace(/\D/g, "").slice(0, 9)); setError(null); }} />
-          </label>
-          <p id="individual-credit-amount-help" className={styles.muted}>{formatCop(amountNumber)}. Hasta {formatCop(financingCeiling)} únicamente para esta solicitud.</p>
-          <label className={styles.field} htmlFor="individual-credit-reason">Motivo de la autorización
-            <textarea id="individual-credit-reason" className="fp-ui-input min-h-24 w-full" rows={3} maxLength={500}
-              value={reason} disabled={inputsLocked} aria-describedby="individual-credit-reason-help"
-              placeholder="Registra la razón de la decisión individual"
-              onChange={(event) => { setReason(event.target.value); setError(null); }} />
-          </label>
-          <p id="individual-credit-reason-help" className={styles.muted}>De 10 a 500 caracteres. Se registra el motivo, el responsable y la fecha.</p>
-          <label className="flex min-h-11 cursor-pointer items-start gap-3 text-sm leading-6">
-            <input type="checkbox" className="mt-1 h-5 w-5 accent-[var(--fp-graphite)]" checked={riskAcknowledged} disabled={inputsLocked}
-              onChange={(event) => { setRiskAcknowledged(event.target.checked); setError(null); }} />
-            <span>Como administrador central, autorizo esta venta individual a pesar del rechazo por mora reportada y acepto dejar registro de la decisión.</span>
-          </label>
-          <div className={styles.actions}><Button onClick={prepareAuthorization}
-            disabled={inputsLocked || !amountValid || !reasonValid || !riskAcknowledged}>
-            Revisar autorización
-          </Button></div>
+    </ParameterSection>
+
+    {loading ? <LoadingState label="Consultando la solicitud y el crédito anterior..." /> : null}
+
+    {authorized && currentId && currentCap && currentExpiry ? (
+      <ParameterSection title={`Autorización registrada para ${requestLabel(currentId)}`} action={
+        <StatusPill tone="positive">Habilitación vigente</StatusPill>
+      }>
+        <div role="status" aria-live="polite" className={styles.controlStack}>
+          <dl className={styles.controlMetrics}>
+            <div><dt>Cupo máximo</dt><dd>{formatCop(currentCap)}</dd></div>
+            <div><dt>Vigente hasta</dt><dd>{formatDate(currentExpiry)} o hasta completar esta venta</dd></div>
+          </dl>
+          <p className={styles.muted}>El resultado original de DataCrédito se conserva. Continúan las validaciones de identidad, firma y entrega.</p>
+          <div className={styles.actions}>
+            <Link href={continueUrl(currentId)} className="fp-ui-button is-primary">Continuar solicitud <ArrowRight size={18} aria-hidden="true" /></Link>
+          </div>
         </div>
       </ParameterSection>
-    </> : !busy && !error ? <EmptyState className={styles.empty}
+    ) : preview ? (
+      <ParameterSection title={`${requestLabel(preview.solicitudId)} · Cédula terminada en ${preview.documentLast4}`}
+        action={<StatusPill tone="warning">Pendiente de habilitación</StatusPill>}>
+        <div className={styles.controlLayout}>
+          <div className={styles.controlStack}>
+            <dl className={styles.controlMetrics}>
+              <div><dt>Plataforma</dt><dd>{preview.platform === "IPHONE" ? "iPhone" : "Android"}</dd></div>
+              <div><dt>Cupo máximo de esta habilitación</dt><dd>{formatCop(financingCeiling)}</dd></div>
+              <div><dt>Inicial</dt><dd>{preview.offer.initialPaymentPercentage} %</dd></div>
+              <div><dt>Fianza</dt><dd>{preview.offer.suretyPercentage} %</dd></div>
+              <div><dt>Plazo máximo</dt><dd>{preview.offer.installmentCount} cuotas</dd></div>
+              {preview.offer.maxInstallmentAmount !== null ? <div><dt>Tope por cuota</dt><dd>{formatCop(preview.offer.maxInstallmentAmount)}</dd></div> : null}
+              <div><dt>Vencimiento de la autorización</dt><dd>{formatDate(preview.expiresAt)}</dd></div>
+            </dl>
+            <div className={styles.warning}>
+              <strong>Rechazo por {preview.decisionRule === "TOTAL_DELINQUENCY_THRESHOLD" ? "mora total" : "mora TELCOS"}</strong>
+              <p>Esta decisión autoriza una sola venta. El resultado de DataCrédito y las políticas generales se conservan.</p>
+            </div>
+          </div>
+          <div className={styles.controlEditor}>
+            <h4 className={styles.controlHeading}>Preparar autorización</h4>
+            <label className={styles.field} htmlFor="individual-credit-amount">Cupo máximo financiable (COP)
+              <Input id="individual-credit-amount" inputMode="numeric" autoComplete="off" placeholder="Valor en pesos"
+                value={amount} disabled={inputsLocked} aria-describedby="individual-credit-amount-help"
+                onChange={(event) => { setAmount(event.target.value.replace(/\D/g, "").slice(0, 9)); setError(null); }} />
+              <span id="individual-credit-amount-help" className={styles.muted}>{formatCop(amountNumber)}. Hasta {formatCop(financingCeiling)} únicamente para esta solicitud.</span>
+            </label>
+            <label className={styles.field} htmlFor="individual-credit-reason">Motivo de la autorización
+              <textarea id="individual-credit-reason" className="fp-ui-input resize-y" rows={3} maxLength={500}
+                value={reason} disabled={inputsLocked} aria-describedby="individual-credit-reason-help"
+                placeholder="Registra la razón de la decisión individual"
+                onChange={(event) => { setReason(event.target.value); setError(null); }} />
+              <span id="individual-credit-reason-help" className={styles.muted}>De 10 a 500 caracteres. Se registra el motivo, el responsable y la fecha.</span>
+            </label>
+            <label className="flex min-h-11 cursor-pointer items-start gap-3 text-sm leading-6">
+              <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[var(--fp-client-green)]" checked={riskAcknowledged} disabled={inputsLocked}
+                onChange={(event) => { setRiskAcknowledged(event.target.checked); setError(null); }} />
+              <span>Como administrador central, autorizo esta venta individual a pesar del rechazo por mora reportada y acepto dejar registro de la decisión.</span>
+            </label>
+            <div className={styles.actions}><Button onClick={prepareAuthorization}
+              disabled={inputsLocked || !amountValid || !reasonValid || !riskAcknowledged}>
+              Revisar autorización
+            </Button></div>
+            {feedback}
+          </div>
+        </div>
+      </ParameterSection>
+    ) : !busy && !error ? <EmptyState className={styles.empty}
       title={lookup ? "La cédula no tiene una solicitud autorizada para esta habilitación" : "Consulta la cédula de la solicitud autorizada"}
       description="Esta habilitación se limita a la solicitud expresamente autorizada. Solo el administrador central puede confirmarla." /> : null}
 

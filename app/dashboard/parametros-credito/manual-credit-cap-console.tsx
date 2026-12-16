@@ -53,6 +53,7 @@ type ManualCreditCapItem = {
 };
 
 type StatusFilter = "ALL" | "ACTIVE" | "INACTIVE";
+type SaveNotice = { message: string; place: "list" | "form" };
 
 type Draft = {
   documentNumber: string;
@@ -197,7 +198,7 @@ export default function ManualCreditCapConsole() {
   const [error, setError] = useState<string | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<SaveNotice | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [correlationId, setCorrelationId] = useState<string | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -248,8 +249,14 @@ export default function ManualCreditCapConsole() {
   }, [documentFilter, statusFilter]);
 
   useEffect(() => {
-    void loadItems();
-    return () => loadAbortRef.current?.abort();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) return loadItems();
+    });
+    return () => {
+      active = false;
+      loadAbortRef.current?.abort();
+    };
   }, [loadItems]);
 
   const parsedAmount = useMemo(
@@ -262,6 +269,10 @@ export default function ManualCreditCapConsole() {
     setDraft({ ...EMPTY_DRAFT, documentNumber });
     setFormError(null);
     setNotice(null);
+    document.getElementById("manual-credit-cap-form")?.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+    });
   };
 
   const beginEdit = (item: ManualCreditCapItem) => {
@@ -422,7 +433,10 @@ export default function ManualCreditCapConsole() {
               ? "Cupo manual reactivado correctamente."
               : "Cupo manual desactivado correctamente.";
 
-      setNotice(successMessage);
+      setNotice({
+        message: successMessage,
+        place: pendingMutation.kind === "STATUS" ? "list" : "form",
+      });
       setPendingMutation(null);
       if (pendingMutation.kind !== "STATUS") cancelEdit();
       await loadItems();
@@ -478,35 +492,6 @@ export default function ManualCreditCapConsole() {
 
   return (
     <section className={styles.tabContent} aria-label="Cupos máximos por cédula">
-      {notice ? (
-        <div
-          className={styles.notice}
-          role="status"
-          aria-live="polite"
-        >
-          {notice}
-        </div>
-      ) : null}
-
-      {error ? (
-        <div
-          className={styles.error}
-          role="alert"
-        >
-          <div className="flex items-start gap-2">
-            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div>
-              <strong>{error}</strong>
-              {correlationId ? (
-                <span className="mt-1 block break-all text-xs">
-                  Código de seguimiento: <code>{correlationId}</code>
-                </span>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
       <ParameterSection
         title="Cupos por cédula"
         action={
@@ -525,7 +510,8 @@ export default function ManualCreditCapConsole() {
         }
       >
 
-          <form className={styles.lookup} onSubmit={submitSearch}>
+        <div className={styles.controlStack}>
+          <form className={`${styles.controlLookup} ${styles.controlLookupWithFilter}`} onSubmit={submitSearch}>
             <label className={styles.field} htmlFor="manual-cap-search">
               Buscar cédula exacta
               <Input
@@ -556,7 +542,7 @@ export default function ManualCreditCapConsole() {
               </Select>
             </label>
             <div className={styles.actions}>
-              <Button type="submit" disabled={loading} className="flex-1 md:flex-none">
+              <Button type="submit" disabled={loading}>
                 <Search className="h-4 w-4" aria-hidden="true" />
                 Buscar
               </Button>
@@ -574,6 +560,26 @@ export default function ManualCreditCapConsole() {
             </p>
           ) : null}
 
+          {error && !pendingMutation ? (
+            <div className={styles.error} role="alert">
+              <div className="flex items-start gap-2">
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <div>
+                  <strong>{error}</strong>
+                  {correlationId ? (
+                    <span className="mt-1 block break-all text-xs">
+                      Código de seguimiento <code>{correlationId}</code>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {notice?.place === "list" ? (
+            <div className={styles.notice} role="status" aria-live="polite">{notice.message}</div>
+          ) : null}
+
           {documentFilter ? (
             <div className={styles.toolbar}>
               <Badge>Búsqueda exacta</Badge>
@@ -584,44 +590,49 @@ export default function ManualCreditCapConsole() {
           ) : null}
 
           {loading ? (
-            <div className="py-12">
-              <LoadingState label="Cargando cupos manuales..." />
-            </div>
+            <LoadingState label="Cargando cupos manuales..." />
           ) : items.length ? (
-            <DataTable className={styles.table}>
-              <table className="min-w-[900px]">
-                <thead>
-                  <tr>
-                    <th scope="col">Cédula</th>
-                    <th scope="col">Cupo máximo</th>
-                    <th scope="col">Razón</th>
-                    <th scope="col">Estado</th>
-                    <th scope="col">Actualización</th>
-                    <th scope="col" className="text-right">Acciones</th>
+            <DataTable className={`${styles.table} ${styles.controlTable}`}>
+              <table role="table" aria-label="Cupos manuales">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th role="columnheader" scope="col">Cédula</th>
+                    <th role="columnheader" scope="col">Cupo máximo</th>
+                    <th role="columnheader" scope="col">Estado</th>
+                    <th role="columnheader" scope="col">Razón</th>
+                    <th role="columnheader" scope="col">Actualización</th>
+                    <th role="columnheader" scope="col">Acciones</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {items.map((item) => (
-                    <tr key={item.id}>
-                      <td>
-                        <strong className="font-black text-[var(--fp-graphite)]">
+                    <tr key={item.id} role="row">
+                      <td role="cell">
+                        <span className={styles.controlTableLabel} aria-hidden="true">Cédula</span>
+                        <strong className="font-semibold text-[var(--fp-graphite)]">
                           {maskedDocument(item.documentLast4)}
                         </strong>
                       </td>
-                      <td className="font-black tabular-nums">{formatCop(item.maxFinancedAmount)}</td>
-                      <td className="max-w-xs whitespace-normal text-sm leading-5 text-[var(--fp-muted)]">
-                        {item.reason || "Sin razón registrada"}
+                      <td role="cell" className="font-semibold tabular-nums">
+                        <span className={styles.controlTableLabel} aria-hidden="true">Cupo máximo</span>
+                        {formatCop(item.maxFinancedAmount)}
                       </td>
-                      <td>
+                      <td role="cell">
+                        <span className={styles.controlTableLabel} aria-hidden="true">Estado</span>
                         <StatusPill tone={item.active ? "positive" : "neutral"}>
                           {item.active ? "Activo" : "Inactivo"}
                         </StatusPill>
                       </td>
-                      <td>
-                        <span className="block text-sm">{formatDate(item.updatedAt)}</span>
-                        <span className="mt-1 block text-sm text-[var(--fp-muted)]">Versión {item.version}</span>
+                      <td role="cell" className={styles.controlTableReason}>
+                        <span className={styles.controlTableLabel} aria-hidden="true">Razón</span>
+                        {item.reason || "Sin razón registrada"}
                       </td>
-                      <td>
+                      <td role="cell">
+                        <span className={styles.controlTableLabel} aria-hidden="true">Actualización</span>
+                        <span className="block">{formatDate(item.updatedAt)}</span>
+                        <span className="block text-[var(--fp-muted)]">Versión {item.version}</span>
+                      </td>
+                      <td role="cell" className={styles.controlTableActions}>
                         <div className={styles.actions}>
                           <Button
                             variant="secondary"
@@ -668,6 +679,7 @@ export default function ManualCreditCapConsole() {
               }
             />
           )}
+        </div>
       </ParameterSection>
 
       <ParameterSection
@@ -686,7 +698,7 @@ export default function ManualCreditCapConsole() {
           </div>
         }
       >
-        <form className={styles.form} onSubmit={prepareSave} noValidate>
+        <form className={styles.controlStack} onSubmit={prepareSave} noValidate>
           <div className={styles.formGrid}>
             <label className={styles.field} htmlFor="manual-cap-document">
               Cédula
@@ -742,7 +754,8 @@ export default function ManualCreditCapConsole() {
             Razón del cupo
             <textarea
               id="manual-cap-reason"
-              className="fp-ui-input min-h-24 resize-y py-3"
+              className="fp-ui-input resize-y"
+              rows={2}
               value={draft.reason}
               onChange={(event) =>
                 setDraft((current) => ({
@@ -776,6 +789,9 @@ export default function ManualCreditCapConsole() {
               {editingItem ? "Revisar actualización" : "Revisar asignación"}
             </Button>
           </div>
+          {notice?.place === "form" ? (
+            <div className={styles.notice} role="status" aria-live="polite">{notice.message}</div>
+          ) : null}
         </form>
       </ParameterSection>
 
