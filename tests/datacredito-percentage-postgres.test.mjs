@@ -153,6 +153,22 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   await query(migration);
   const configure = (ally,enabled,queryPercentage,expectedVersion,unitPriceCop=null,mutationId=randomUUID()) =>
     tx(client => changeSettings(client,ally,77,{ enabled, queryPercentage, expectedVersion, unitPriceCop, mutationId, reason:"Prueba aislada" }));
+  // El panel actual omite el precio, incluso al desactivar o reintentar.
+  await query(`INSERT INTO "Aliado" (id,codigo) VALUES (6,'DEMO')`);
+  await configure(6,true,75,0,"1234.50");
+  const edit = {enabled:true,queryPercentage:55,expectedVersion:1,mutationId:randomUUID(),reason:"Ajustar porcentaje"};
+  const save = input => tx(client => changeSettings(client,6,77,input));
+  const updated = await save(edit);
+  assert.equal(updated.unitPriceCop,"1234.50");
+  assert.equal(updated.version,2);
+  assert.deepEqual(await save(edit),updated);
+  await assert.rejects(save({...edit,unitPriceCop:null}),e=>e.status===409);
+  const reset = await save({...edit,enabled:false,expectedVersion:2,mutationId:randomUUID()});
+  assert.equal(reset.unitPriceCop,"1234.50");
+  assert.equal(reset.enabled,false);
+  await configure(6,false,55,3,"1350.00");
+  assert.equal((await save(edit)).unitPriceCop,"1350.00");
+
   const draft = (ally=1,branch=ally*10) => tx(async client => {
     const [{ id }] = await client.$queryRawUnsafe('INSERT INTO "CreditoBorrador"("sedeId") VALUES($1) RETURNING id',branch);
     const input = { aliadoId:ally,sedeId:branch,userId:9,sellerId:5,solicitudId:id,providerEnvironment:"test",

@@ -4,9 +4,9 @@
 
 ## Operación por aliado
 
-En el administrador central, abrir **Aliados → detalle del aliado → Control de consultas DataCrédito**. Sin registro de configuración, el filtro está inactivo, el selector indica 100 % y la tarifa está vacía. La operación habitual permanece disponible para aliados nuevos y existentes.
+En el administrador central, abrir **Aliados → detalle del aliado → Control de consultas DataCrédito**. Sin registro de configuración, el filtro está inactivo y el selector indica 100 %. La operación habitual permanece disponible para aliados nuevos y existentes.
 
-- Un administrador central puede ajustar el porcentaje entero entre 0 y 100, indicar el motivo y confirmar. El 0 % activo exige una confirmación adicional en la petición. **Restablecer operación normal** desactiva el filtro y conserva la preferencia y la tarifa.
+- Un administrador central puede ajustar el porcentaje entero entre 0 y 100, indicar el motivo y confirmar. El 0 % activo exige una confirmación adicional en la petición. **Restablecer operación normal** desactiva el filtro y conserva el porcentaje elegido. El panel permite guardar y restablecer sin ingresar ni enviar una tarifa.
 - La API privada `/api/creditos/datacredito/admin/control-consultas/[allyId]` comprueba la sesión en cada GET y PATCH. Valida el aliado y registra el actor desde el servidor. Cada escritura utiliza versión esperada y un identificador de operación. Ante un conflicto 409, recargar y revisar la revisión vigente.
 - El aliado y la sede se obtienen del borrador y del acceso autorizado. La creación de la solicitud de precalificación y la captura de la versión se confirman en la misma transacción. Una activación posterior no cambia los borradores anteriores, incluidos los creados antes de instalar el control.
 
@@ -23,6 +23,7 @@ El contador pertenece al aliado y a la versión de secuencia. El orden correspon
 - Cambiar el porcentaje, activar o desactivar abre una nueva versión de secuencia. La primera posición activa es 1. Cambiar solo la tarifa incrementa la revisión administrativa y mantiene el contador. Medianoche, reinicios y despliegues conservan la posición. Las solicitudes anteriores continúan con su versión original.
 - La decisión, el avance y, según corresponda, el cierre o la reserva de cupos y evaluación se confirman juntos antes del envío. Un fallo transaccional revierte el conjunto. Un error posterior a la reserva conserva la decisión. El porcentaje asignado puede diferir del porcentaje de consultas confirmadas.
 - Un rechazo cierra el borrador en el paso uno como `CERRADO / RECHAZADA`, con origen FINSER y motivo interno `FINSER_PERCENTAGE_REJECTION`. Se responde **RECHAZADO**. Quedan sin evaluación, puntaje, historia del proveedor, consumo de cupo ni envío facturable.
+- En el muro, el detalle de una solicitud **Rechazada** muestra **Solicitud cerrada** y omite la fecha de desistimiento automático. Las fechas de solicitud y última actualización siguen visibles.
 - El mismo ID conserva el rechazo. Un intento de crear otra solicitud para el mismo aliado, ambiente y huella HMAC de documento durante los 15 días posteriores al rechazo devuelve la decisión anterior. Esta ventana sigue la vigencia de los borradores y debe validarse antes de activar. Mantener estable la clave de huellas durante ese período o planificar su rotación con compatibilidad.
 - Tras un fallo local previo al envío cabe reintentar bajo las reglas vigentes. Si el resultado es ambiguo, conciliar antes de autorizar cualquier reintento operativo. Las autorizaciones de TX06, de TX07 con vigencia cerrada y de resultado ambiguo conservan la posición y generan un intento trazable. Una caída entre el despacho y la confirmación impide deducir la facturación únicamente del estado local.
 
@@ -51,7 +52,7 @@ Las decisiones `WAITING` aún no han consumido posición. `REUSED` indica una ev
 | Aprobación sobre evaluadas | Aprobadas divididas entre aprobadas más rechazadas por evaluación, incluidas las decisiones crediticias reutilizadas |
 | Costo y ahorro | Suma de tarifas de intentos confirmados y suma de tarifas de rechazos internos, respectivamente |
 
-El administrador debe validar con el contrato la unidad facturable y registrar la tarifa real en COP. Cada intento conserva la tarifa vigente al reservar y cada rechazo la vigente al decidir. Un cambio posterior no recalcula importes anteriores. Si falta alguna tarifa aplicable se muestra **Tarifa pendiente**. Conciliar con el proveedor los envíos inciertos y los códigos cobrables antes de usar los importes para contabilidad. Los denominadores vacíos se muestran con un guion.
+La configuración del porcentaje conserva cualquier tarifa registrada. El tablero muestra cada importe solo si hay operaciones de ese tipo y todas cuentan con una tarifa. Cada intento conserva la tarifa vigente al reservar y cada rechazo la vigente al decidir. Los cambios posteriores no recalculan importes anteriores. Conciliar con el proveedor los envíos inciertos y los códigos cobrables antes de usar los importes para contabilidad. Los denominadores vacíos se muestran con un guion.
 
 ## Conservación de la evidencia
 

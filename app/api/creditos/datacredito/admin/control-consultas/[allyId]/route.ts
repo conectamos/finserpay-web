@@ -25,7 +25,7 @@ async function handle(request: Request, context: Context, write: boolean) {
         return json({ error: "Petición no admitida." }, 403);
       }
       const change = parseChange(await request.json().catch(() => null));
-      if (!change) return json({ error: "Revisa el porcentaje, la tarifa, la confirmación y el motivo." }, 400);
+      if (!change) return json({ error: "Revisa el porcentaje, la confirmación y el motivo." }, 400);
       if (paused && change.enabled) return json({ error: "El control está suspendido globalmente." }, 409);
       const settings = await prisma.$transaction(tx => changeSettings(tx, id, access.user.id, change));
       return json({ settings, paused });

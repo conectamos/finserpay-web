@@ -9,7 +9,10 @@ import styles from "./datacredito-query-control.module.css";
 
 type Stats = Awaited<ReturnType<typeof percentageReport>>;
 type State = { settings: ControlSettings; stats: Stats; paused: boolean };
-type Draft = Pick<ControlSettings, "enabled" | "queryPercentage" | "unitPriceCop">;
+type Draft = Pick<ControlSettings, "enabled" | "queryPercentage">;
+function draftFrom({ enabled, queryPercentage }: ControlSettings): Draft {
+  return { enabled, queryPercentage };
+}
 const counts = [
   ["received","Recibidas"], ["eligible","Elegibles"], ["sent","Enviadas a DataCrédito"],
   ["confirmed","Consultas confirmadas"], ["excluded","Rechazadas sin consulta"],
@@ -51,7 +54,7 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
         if (!response.ok) throw new Error(result.error);
         if (!controller.signal.aborted) {
           setData(result);
-          setDraft(result.settings);
+          setDraft(draftFrom(result.settings));
           setReason("");
         }
       } catch (cause) {
@@ -70,7 +73,7 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
   const settings = data?.settings;
   const disabled = busy || saving || loading;
   const changed = draft && settings && (draft.enabled !== settings.enabled ||
-    draft.queryPercentage !== settings.queryPercentage || draft.unitPriceCop !== settings.unitPriceCop);
+    draft.queryPercentage !== settings.queryPercentage);
   const zero = confirmation?.enabled && confirmation.queryPercentage === 0;
   const active = settings?.enabled && !data?.paused;
   const save = async () => {
@@ -129,16 +132,11 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
           {draft.queryPercentage === 0 && <div role="alert" className={styles.warning}>
             Al activar el 0 %, se rechazarán todas las solicitudes que requieran una nueva consulta.
           </div>}
-          <label>Tarifa por consulta confirmada (COP)
-            <Input type="number" min="0" max="999999999999.99" step="0.01" placeholder="Sin tarifa configurada"
-              value={draft.unitPriceCop ?? ""} onChange={e => { setMessage(""); setDraft({ ...draft, unitPriceCop: e.target.value || null }); }} />
-          </label>
-          <small>Usa la tarifa contractual por respuesta aceptada con código de transacción.</small>
           {changed && <label>Motivo del cambio<Input required maxLength={240} value={reason}
             onChange={e => setReason(e.target.value)} /></label>}
           <div className={styles.actions}>
             {settings.enabled && <Button variant="secondary" onClick={() => setConfirmation({
-              enabled: false, queryPercentage: settings.queryPercentage, unitPriceCop: settings.unitPriceCop,
+              enabled: false, queryPercentage: settings.queryPercentage,
               reason: "Restablecer operación normal", mutationId: crypto.randomUUID(),
             })}>Restablecer operación normal</Button>}
             <Button type="submit" disabled={!changed || !reason.trim()}>Guardar cambios</Button>
@@ -154,7 +152,7 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
         <Button type="submit" variant="secondary" disabled={disabled || Boolean(changed)}>Filtrar</Button>
       </form>
       {changed && <Button variant="ghost" disabled={disabled} onClick={() => {
-        setDraft(settings);
+        setDraft(draftFrom(settings));
         setReason("");
       }}>Descartar cambios para filtrar</Button>}
       <small>Recibidas del {filter.from} al {filter.to} · Bogotá · Desde la instalación del control</small>
@@ -164,8 +162,10 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
           <div><dt>Consulta efectiva sobre elegibles</dt><dd>{percent(data.stats.effectiveRate)}</dd></div>
           <div><dt>Aprobación general</dt><dd>{percent(data.stats.approvalRate)}</dd></div>
           <div><dt>Aprobación sobre evaluadas</dt><dd>{percent(data.stats.evaluatedRate)}</dd></div>
-          <div><dt>Costo de confirmadas</dt><dd>{data.stats.cost === null ? "Tarifa pendiente" : cop.format(Number(data.stats.cost))}</dd></div>
-          <div><dt>Ahorro estimado</dt><dd>{data.stats.saved === null ? "Tarifa pendiente" : cop.format(Number(data.stats.saved))}</dd></div>
+          {data.stats.confirmed > 0 && data.stats.cost !== null &&
+            <div><dt>Costo de confirmadas</dt><dd>{cop.format(Number(data.stats.cost))}</dd></div>}
+          {data.stats.excluded > 0 && data.stats.saved !== null &&
+            <div><dt>Ahorro estimado</dt><dd>{cop.format(Number(data.stats.saved))}</dd></div>}
         </dl>
         <small>Las aprobaciones corresponden a la precalificación. Los envíos inciertos requieren conciliación.</small>
       </>)}
@@ -175,8 +175,7 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
           ? "Consultar " + confirmation.queryPercentage + " % y rechazar " + (100-confirmation.queryPercentage) + " %."
           : "Filtro inactivo. Se restablece la operación normal.") +
           (zero ? " Todas las solicitudes elegibles serán rechazadas sin consulta." : "") +
-          " Tarifa " + (confirmation.unitPriceCop === null ? "sin configurar" : cop.format(Number(confirmation.unitPriceCop))) +
-          ". Se conservan las decisiones anteriores." : ""}
+          " Se conservan las decisiones anteriores." : ""}
         confirmLabel={zero ? "Confirmar rechazo del 100 %" : "Confirmar cambios"}
         onCancel={() => setConfirmation(null)} onConfirm={() => void save()} />
     </>}

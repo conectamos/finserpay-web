@@ -510,6 +510,7 @@ export default function SolicitudesWallClient({
   const totalPages = list
     ? Math.max(1, Math.ceil(list.total / Math.max(1, list.pageSize)))
     : 1;
+  const rejected = detail?.estado === "RECHAZADA";
   const options = list?.options || {};
   const hasFilters = FILTER_KEYS.some((key) => Boolean(searchParams.get(key)));
   const exportAction = viewerRole === "ADMIN" ? (
@@ -1016,7 +1017,9 @@ export default function SolicitudesWallClient({
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <StateBadges item={detail} />
-                    <Badge tone="neutral">{detail.source === "DRAFT" ? "Solicitud en proceso" : "Crédito finalizado"}</Badge>
+                    <Badge tone="neutral">
+                      {rejected ? "Solicitud cerrada" : detail.source === "DRAFT" ? "Solicitud en proceso" : "Crédito finalizado"}
+                    </Badge>
                   </div>
 
                   <section className="mt-5" aria-labelledby="detail-client-title">
@@ -1054,7 +1057,7 @@ export default function SolicitudesWallClient({
                       <DetailLine label={detail.source === "CREDIT" ? "Fecha del crédito" : "Fecha de solicitud"} value={displayDate(detail.operationAt)} />
                       {detail.source === "CREDIT" ? <DetailLine label="Fecha de solicitud" value={displayDate(detail.createdAt || detail.fechaCreacion)} /> : null}
                       <DetailLine label="Última actualización" value={displayDate(detail.updatedAt || detail.fechaActualizacion)} />
-                      {detail.expiresAt || detail.fechaVencimiento ? (
+                      {!rejected && (detail.expiresAt || detail.fechaVencimiento) ? (
                         <DetailLine label="Desistimiento automático" value={displayDate(detail.expiresAt || detail.fechaVencimiento)} />
                       ) : null}
                     </dl>

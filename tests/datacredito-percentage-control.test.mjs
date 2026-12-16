@@ -44,6 +44,22 @@ test("validación estricta de configuración, confirmación de cero, revisión y
   assert.equal(validRange("2026-06-02","2026-06-02"),true);
 });
 
+test("cambiar el porcentaje o desactivar sin tarifa mantiene el valor guardado", () => {
+  const input = { ...change };
+  delete input.unitPriceCop;
+  const parsed = parseChange(input);
+  assert.ok(parsed);
+  for (const unitPriceCop of [null, "1325.75"]) {
+    const configured = nextSettings({ ...initial, unitPriceCop }, parsed);
+    assert.equal(configured.unitPriceCop, unitPriceCop);
+    assert.equal(configured.queryPercentage, 50);
+    assert.equal(nextSettings(configured, parsed), configured);
+    const reset = nextSettings(configured, { ...parsed, enabled: false });
+    assert.equal(reset.enabled, false);
+    assert.equal(reset.unitPriceCop, unitPriceCop);
+  }
+});
+
 test("GET y PATCH requieren administrador central antes de tocar datos. El actor proviene de sesión", async () => {
   let user=null;
   const events=[];
@@ -79,6 +95,11 @@ test("GET y PATCH requieren administrador central antes de tocar datos. El actor
   assert.deepEqual(events,[]);
   assert.equal((await write()).status,200);
   assert.deepEqual(events[0],[17,5,change]);
+  assert.equal((await write({unitPriceCop:undefined})).status,200);
+  assert.equal(events[1][2].unitPriceCop,undefined);
+  const invalid = await write({unitPriceCop:undefined,queryPercentage:0});
+  assert.equal(invalid.status,400);
+  assert.doesNotMatch((await invalid.json()).error,/tarifa/i);
   const read=await route.GET(new Request(url),context);
   assert.equal(read.status,200);
   assert.match(read.headers.get("cache-control"),/no-store/);

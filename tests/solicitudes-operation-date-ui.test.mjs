@@ -55,17 +55,18 @@ function renderUI(filename, initialState, props, selectedId = "") {
   return renderToStaticMarkup(React.createElement(componentModule.exports.default, props));
 }
 
-function renderWall(item) {
+function renderWall(item, viewerRole = "ADMIN") {
   return renderUI("solicitudes-wall-client.tsx", {
     1: { items: [item], total: 1, page: 1, pageSize: 25, options: {} },
     2: item, 3: false,
-  }, { viewerRole: "ADMIN" }, item.id);
+  }, { viewerRole, redesign: viewerRole === "SELLER" }, item.id);
 }
 
 test("tabla clásica, tarjeta móvil y detalle muestran la finalización del 17 y conservan la solicitud del 13 en trazabilidad", () => {
   const html = renderWall(credit);
   const trace = html.match(/<section[^>]*aria-labelledby="detail-dates-title"[^>]*>(.*?)<\/section>/)?.[1];
   assert.ok(trace);
+  assert.match(html, /Crédito finalizado/);
   const list = html.slice(0, html.indexOf('aria-labelledby="solicitud-detail-title"'));
   assert.ok(list.includes("Fecha de operación"));
   assert.ok(list.includes('title="Fecha del crédito"'));
@@ -80,11 +81,31 @@ test("tabla clásica, tarjeta móvil y detalle muestran la finalización del 17 
 
 test("el borrador mantiene su fecha de solicitud sin presentar una fecha de crédito", () => {
   const draft = { ...credit, id: "D-38", source: "DRAFT", estado: "PROCESO", operationAt: credit.createdAt };
-  const html = renderWall(draft);
+  const html = renderWall({ ...draft, expiresAt: "2026-10-28T18:00:00Z" });
+  assert.match(html, /Solicitud en proceso/);
+  assert.match(html, /Desistimiento automático/);
+  assert.ok(html.includes(date("2026-10-28T18:00:00Z")));
   assert.ok(html.includes(date(draft.operationAt)));
   assert.ok(html.includes("Fecha de solicitud"));
   assert.ok(!html.includes("Fecha del crédito"));
   assert.ok(!html.includes(date(credit.operationAt)));
+});
+
+test("una solicitud rechazada aparece cerrada y sin desistimiento futuro, incluso con vencimiento registrado", () => {
+  const expiry = "2026-10-28T18:00:00Z";
+  for (const viewerRole of ["SELLER", "ADMIN"]) {
+    for (const field of ["expiresAt", "fechaVencimiento"]) {
+      const html = renderWall({
+        ...credit, id: "D-39", source: "DRAFT", estado: "RECHAZADA", [field]: expiry,
+      }, viewerRole);
+      const detail = html.slice(html.indexOf('aria-labelledby="solicitud-detail-title"'));
+      assert.match(detail, /Rechazada/);
+      assert.match(detail, /Solicitud cerrada/);
+      assert.doesNotMatch(detail, /Solicitud en proceso|Desistimiento automático/);
+      assert.ok(!detail.includes(date(expiry)));
+      assert.ok(detail.includes(date(credit.updatedAt)));
+    }
+  }
 });
 
 test("la descarga explica la misma fecha de operación y conserva los rangos abiertos", () => {

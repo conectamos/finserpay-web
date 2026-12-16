@@ -28,10 +28,11 @@ export async function changeSettings(db: Database, allyId: number, actor: number
   const [prior] = await db.$queryRawUnsafe<Array<{ same: boolean }>>(`
     SELECT ("allyId"=$2 AND "actorUserId"=$3 AND previous->>'version'=$4 AND reason=$5
       AND "current"->>'enabled'=$6 AND "current"->>'queryPercentage'=$7
-      AND ("current"->>'unitPriceCop') IS NOT DISTINCT FROM $8::text) AS same
+      AND ("current"->>'unitPriceCop') IS NOT DISTINCT FROM
+        CASE WHEN $8::boolean THEN previous->>'unitPriceCop' ELSE $9::text END) AS same
     FROM "DataCreditoPercentageControlAudit" WHERE "mutationId"=$1::uuid`,
     change.mutationId, allyId, actor, String(change.expectedVersion), change.reason, String(change.enabled),
-    String(change.queryPercentage), change.unitPriceCop);
+    String(change.queryPercentage), change.unitPriceCop === undefined, change.unitPriceCop ?? null);
   if (prior?.same) return current;
   if (prior || current.version !== change.expectedVersion) {
     throw new ControlError(409, "La configuración cambió. Recarga y revisa los valores antes de guardar.");
