@@ -50,6 +50,38 @@ function harness({ count = 1, fetchError = false, missingId = false, ambiguous =
   return { api, calls, intents };
 }
 
+test("la conciliación tardía devuelve la aprobación que ganó la carrera y no sobrescribe el abono", async () => {
+  const pending = { id: 1, reference: "FP-CONCURRENCY", transactionId: "TX-TEST", processedAbonoId: null, status: "PENDING" };
+  const current = { ...pending };
+  let saves = 0;
+  const api = load("lib/wompi-reconciliation.ts", {
+    "@/lib/credit-abono-audit": {}, "@/lib/wompi-payment-processing": {},
+    "@/lib/credit-factory": { sanitizeText: value => String(value || "").trim() },
+    "@/lib/wompi": {
+      async fetchWompiTransaction() {
+        Object.assign(current, { status: "APPROVED", processedAbonoId: 101 });
+        return { reference: pending.reference, id: pending.transactionId, status: "PENDING" };
+      },
+    },
+    "@/lib/prisma": { default: { wompiPaymentIntent: {
+      async updateMany({ where }) {
+        saves++;
+        assert.equal(where.processedAbonoId, null);
+        assert.equal(where.status.equals, "PENDING");
+        assert.ok(where.status.notIn.includes("PROCESSING_APPROVED"));
+        assert.equal(where.transactionId, pending.transactionId);
+        return { count: 0 };
+      },
+      async findUnique() { return current; },
+    } } },
+  });
+  const result = await api.reconcileWompiIntent(pending);
+  assert.equal(saves, 1);
+  assert.equal(result.alreadyProcessed, true);
+  assert.equal(result.abonoId, 101);
+  assert.equal(result.status, "APPROVED");
+});
+
 test("recuperación de fecha toma como máximo cinco pendientes y solo repara metadata", async () => {
   const f = harness({ count: 8 });
   const result = await f.api.reconcileUnverifiedWompiPaymentDates(99);

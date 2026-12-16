@@ -176,8 +176,20 @@ export async function reconcileWompiIntent(
     };
   }
 
-  await prisma.wompiPaymentIntent.update({
-    where: { id: intent.id },
+  // A webhook may have committed while the provider lookup was in flight.
+  const saved = await prisma.wompiPaymentIntent.updateMany({
+    where: {
+      id: intent.id,
+      processedAbonoId: null,
+      transactionId: intent.transactionId,
+      status: {
+        equals: intent.status,
+        notIn: [
+          "PROCESSING_APPROVED", "APPROVED", "APPROVED_REVIEW_REQUIRED",
+          "APPROVED_DUPLICATE_REVIEW_REQUIRED", "AMOUNT_MISMATCH",
+        ],
+      },
+    },
     data: {
       status: transactionStatus || "UPDATED",
       transactionId: transaction.id || intent.transactionId,
@@ -185,6 +197,22 @@ export async function reconcileWompiIntent(
       payload: buildStatusPayload(transaction) as Prisma.InputJsonValue,
     },
   });
+
+  if (!saved.count) {
+    const current = await prisma.wompiPaymentIntent.findUnique({
+      where: { id: intent.id },
+      select: { processedAbonoId: true, status: true, transactionId: true },
+    });
+    return {
+      applied: false,
+      alreadyProcessed: Boolean(current?.processedAbonoId),
+      abonoId: current?.processedAbonoId,
+      intentId: intent.id,
+      reference: intent.reference,
+      status: current?.status || "NOT_FOUND",
+      transactionId: current?.transactionId,
+    };
+  }
 
   return {
     applied: false,

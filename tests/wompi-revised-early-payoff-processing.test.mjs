@@ -63,7 +63,7 @@ function fixture() {
 }
 
 function harness(initial = fixture(), options = {}) {
-  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map() };
+  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map(), dispatches: 0 };
   const intentRead = () => ({ ...clone(state.intent), credito: clone(state.credit) });
   const tx = {
     $queryRaw: async (parts) => { state.locks.push(parts.join("?")); return [{ id: 7 }]; },
@@ -119,7 +119,7 @@ function harness(initial = fixture(), options = {}) {
     },
   };
   const enqueue = async ({ commandKey }) => {
-    if (!state.unlocks.has(commandKey)) state.unlocks.set(commandKey, { id: "UNLOCK-TEST-1", status: "CONFIRMED" });
+    if (!state.unlocks.has(commandKey)) state.unlocks.set(commandKey, { id: "UNLOCK-TEST-1", status: options.queued ? "PENDING" : "CONFIRMED" });
     return state.unlocks.get(commandKey);
   };
   const dependencies = {
@@ -139,7 +139,10 @@ function harness(initial = fixture(), options = {}) {
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/device-unlock-queue": {
       ensureDeviceUnlockCommandTable: async () => {}, enqueueDeviceUnlockCommand: enqueue,
-      enqueueUnlockForCurrentCredit: enqueue, processDeviceUnlockCommand: async () => ({ status: "CONFIRMED" }),
+      enqueueUnlockForCurrentCredit: enqueue, processDeviceUnlockCommand: async () => {
+        state.dispatches++;
+        return { status: "CONFIRMED" };
+      },
     },
   };
   const loaded = { exports: {} };
@@ -151,11 +154,24 @@ function harness(initial = fixture(), options = {}) {
   async function process(overrides = {}, payloadOverrides = {}) {
     const transaction = { id: "WOMPI-TRANSACTION-TEST-1", reference: state.intent.reference,
       status: "APPROVED", amount_in_cents: state.intent.amountInCents, currency: "COP", payment_method_type: "NEQUI", ...overrides };
-    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated", ...payloadOverrides });
+    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated", ...payloadOverrides }, { deferUnlock: options.deferUnlock });
   }
   return { state, initial, process, repair: () => loaded.exports.repairProcessedWompiEarlyPayoffIntent(state.intent.id),
     recoverDate: transaction => loaded.exports.repairProcessedWompiEffectivePaymentDate(state.intent.id, transaction) };
 }
+
+test("webhook repetido conserva un abono, una caja, una orden y no espera al equipo", async () => {
+  const flow = harness(fixture(), { queued: true, deferUnlock: true });
+  assert.equal((await flow.process()).applied, true);
+  assert.equal((await flow.process()).alreadyProcessed, true);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+  assert.equal(flow.state.dispatches, 0);
+  const immediate = harness(fixture(), { queued: true });
+  assert.equal((await immediate.process()).applied, true);
+  assert.equal(immediate.state.dispatches, 1);
+});
 
 function assertNoFinancialWrite(flow) {
   assert.equal(flow.state.receiptWrites.length, 0);
@@ -368,7 +384,7 @@ const checkoutSource = readFileSync(new URL("../app/api/clientes/wompi-checkout/
 const checkoutOutput = ts.transpileModule(checkoutSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-function checkoutHarness(changeLockedState = () => {}) {
+function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}, onApproval) {
   const initial = fixture();
   const locked = { credit: clone(initial.credit), payments: clone(initial.payments) };
   changeLockedState(locked);
@@ -394,11 +410,17 @@ function checkoutHarness(changeLockedState = () => {}) {
       scopedReads.push(snapshot(args.where));
       return { ...clone(initial.credit), abonos: clone(initial.payments) };
     } },
-    wompiPaymentIntent: { update: async (args) => {
-      const intent = intents.find((item) => item.id === args.where.id);
-      Object.assign(intent, clone(args.data));
-      return clone(intent);
-    } },
+    wompiPaymentIntent: {
+      findUnique: async ({ where }) => clone(intents.find(item => item.id === where.id)),
+      updateMany: async ({ where, data }) => {
+        const intent = intents.find(item => item.id === where.id);
+        assert.equal(where.processedAbonoId, null);
+        assert.equal(where.status, "CREATING_NEQUI");
+        if (intent.processedAbonoId || where.status !== intent.status) return { count: 0 };
+        Object.assign(intent, clone(data));
+        return { count: 1 };
+      },
+    },
     $transaction: async (work) => work(tx),
   };
   const dependencies = {
@@ -408,13 +430,17 @@ function checkoutHarness(changeLockedState = () => {}) {
     "@/lib/credit-early-payoff": earlyPayoffs,
     "@/lib/credit-factory": factory,
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
-    "@/lib/wompi-payment-processing": { processApprovedWompiPayment: async () => { throw new Error("El proveedor simulado devuelve PENDING"); } },
+    "@/lib/wompi-payment-processing": { processApprovedWompiPayment: async transaction => {
+      if (!onApproval) throw new Error("El proveedor simulado devuelve PENDING");
+      return onApproval(intents[0], transaction);
+    } },
     "@/lib/wompi": {
       isWompiConfigured: () => true, isWompiDirectApiConfigured: () => true,
       buildWompiCheckoutUrl: () => { throw new Error("Esta prueba usa Nequi directo"); },
       createWompiNequiTransaction: async (args) => {
         providerCalls.push(snapshot(args));
-        return { id: "WOMPI-PENDING-TEST-1", status: "PENDING", payment_method_type: "NEQUI" };
+        const status = beforeResponse(intents[0]) || "PENDING";
+        return { id: "WOMPI-PENDING-TEST-1", status, payment_method_type: "NEQUI" };
       },
     },
   };
@@ -431,6 +457,39 @@ function checkoutHarness(changeLockedState = () => {}) {
   }));
   return { initial, locked, intents, providerCalls, scopedReads, locks, post };
 }
+
+test("la aprobación directa se procesa si antes llegó una notificación pendiente", async () => {
+  let processed = 0;
+  const flow = checkoutHarness(undefined, intent => {
+    Object.assign(intent, { status: "PENDING", transactionId: "WOMPI-PENDING-TEST-1" });
+    return "APPROVED";
+  }, (intent, transaction) => {
+    assert.equal(transaction.id, intent.transactionId);
+    processed++;
+    Object.assign(intent, { status: "APPROVED", processedAbonoId: 88 });
+  });
+  const response = await flow.post();
+  assert.equal((await response.json()).status, "APPROVED");
+  assert.equal(flow.intents[0].processedAbonoId, 88);
+  assert.equal(processed, 1);
+});
+
+test("Nequi no revierte un pago confirmado si llega tarde la respuesta inicial o falla la conexión", async () => {
+  for (const fails of [false, true]) {
+    const flow = checkoutHarness(undefined, intent => {
+      Object.assign(intent, { status: "APPROVED", transactionId: "test-approved", processedAbonoId: 91 });
+      if (fails) throw new Error("synthetic timeout");
+    });
+    const response = await flow.post();
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.status, "APPROVED");
+    assert.equal(data.transactionId, "test-approved");
+    assert.equal(flow.intents[0].status, "APPROVED");
+    assert.equal(flow.intents[0].processedAbonoId, 91);
+    assert.equal(flow.providerCalls.length, 1);
+  }
+});
 
 test("checkout crea una intención por capital real revisado y guarda revisión y recaudo cotizados", async () => {
   const flow = checkoutHarness();

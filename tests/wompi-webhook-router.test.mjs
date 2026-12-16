@@ -29,45 +29,63 @@ function loadModule(path, dependencies, globals) {
   return loaded.exports;
 }
 
-function fixture({ env = {}, resultStatus = 200, fetchError = false } = {}) {
-  const calls = [], logs = [], timeouts = [];
+function fixture({ env = {}, resultStatus = 200, fetchError = false,
+  direct = false, apiTransaction, processResult, failWrite = false } = {}) {
+  const calls = [], logs = [], timeouts = [], payments = [], updates = [], lookups = [];
   const globals = {
     process: { env: { WOMPI_EVENTS_SECRET: eventSecret, ...env } },
-    console: { error: (...args) => logs.push(args) },
+    Error, console: { error: (...args) => logs.push(args), warn: (...args) => logs.push(args) },
     AbortSignal: { timeout: milliseconds => { timeouts.push(milliseconds); return AbortSignal.timeout(milliseconds); } },
   };
   const wompi = loadModule("lib/wompi.ts", { "node:crypto": crypto }, globals);
-  const route = loadModule("app/api/wompi/webhook-router/route.ts", {
-    "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
-    "@/lib/wompi": wompi,
+  const handler = loadModule("lib/wompi-webhook.ts", {
+    "@/lib/wompi": { ...wompi, fetchWompiTransaction: async (id, { signal }) => {
+      lookups.push({ id, signal });
+      if (!apiTransaction) throw new Error("synthetic API outage");
+      return apiTransaction;
+    } },
+    "@/lib/prisma": { default: { wompiPaymentIntent: { updateMany: async query => {
+      if (failWrite) throw new Error("synthetic write error");
+      updates.push(query);
+    } } } },
+    "@/lib/wompi-payment-processing": { processApprovedWompiPayment: async (...args) => {
+      if (failWrite) throw new Error("synthetic write error");
+      payments.push(args);
+      return processResult || { applied: true, status: "APPROVED" };
+    } },
+  }, globals);
+  const route = loadModule(direct ? "app/api/wompi/webhook/route.ts" : "app/api/wompi/webhook-router/route.ts", {
+    "@/lib/wompi-webhook": handler,
   }, {
     ...globals,
     fetch: async (url, options) => {
       calls.push({ url, options });
-      if (fetchError) throw new Error("Synthetic network failure");
+      if (fetchError) throw Object.assign(new Error("Synthetic network failure"), {
+        name: fetchError === "timeout" ? "TimeoutError" : "Error",
+      });
       return new Response(null, { status: resultStatus });
     },
   });
-  return { calls, logs, timeouts, post: (bodyText, checksum) => route.POST(new Request(routerEndpoint, {
+  return { calls, logs, payments, updates, lookups, timeouts, post: (bodyText, checksum) => route.POST(new Request(routerEndpoint, {
     method: "POST", body: bodyText,
     headers: { "Content-Type": "application/json", ...(checksum ? { "X-Event-Checksum": checksum } : {}) },
   })) };
 }
 
-function event(reference) {
+function event(reference, status = "APPROVED", signReference = true) {
   const payload = {
     event: "transaction.updated", environment: "test", timestamp: 1_800_000_000,
-    data: { transaction: { id: "fixture-tx-1", reference, status: "APPROVED", amount_in_cents: 10000, currency: "COP" } },
+    data: { transaction: { id: "fixture-tx-1", reference, status, amount_in_cents: 10000, currency: "COP" } },
     signature: { properties: ["transaction.id", "transaction.status", "transaction.amount_in_cents", "transaction.reference"] },
   };
+  if (!signReference) payload.signature.properties.pop();
   payload.signature.checksum = createHash("sha256")
-    .update("fixture-tx-1APPROVED10000" + reference + payload.timestamp + eventSecret).digest("hex");
+    .update("fixture-tx-1" + status + "10000" + (signReference ? reference : "") + payload.timestamp + eventSecret).digest("hex");
   return { payload, checksum: payload.signature.checksum, body: JSON.stringify(payload, null, 2) };
 }
 
-test("FP references keep the Finser destination and legacy references retain both existing configurations", async () => {
+test("legacy references retain both existing configurations with a bounded timeout", async () => {
   for (const scenario of [
-    { reference: "FP-TEST-123", env: {}, target: "finserpay", url: "https://finser.example.test/api/wompi/webhook" },
     { reference: "LEGACY-TEST-123", env: { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint }, target: "legacy", url: legacyEndpoint },
     { reference: "LEGACY-TEST-123", env: {}, target: "legacy", url: "https://kaiowa.app/APIS/API_PASARELA_ABONOS_CREDITO/services/transactions/registrar_response_wompi" },
   ]) {
@@ -79,8 +97,8 @@ test("FP references keep the Finser destination and legacy references retain bot
     assert.equal(f.calls[0].url, scenario.url);
     assert.equal(f.calls[0].options.body, input.body);
     assert.equal(f.calls[0].options.headers["X-Event-Checksum"], input.checksum);
-    assert.equal(f.calls[0].options.redirect, undefined, "Existing forwarding behavior stays unchanged.");
-    assert.deepEqual(f.timeouts, [], "Existing destinations keep their timeout behavior.");
+    assert.equal(f.calls[0].options.redirect, "manual");
+    assert.deepEqual(f.timeouts, [15000]);
   }
 });
 
@@ -141,8 +159,92 @@ test("a failed or redirecting store receiver keeps the event retryable and is ne
     assert.equal(f.calls[0].url, storeEndpoint);
   }
   const f = fixture({ env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint }, fetchError: true });
-  assert.equal((await f.post(event(storeReference).body)).status, 500);
+  assert.equal((await f.post(event(storeReference).body)).status, 502);
   assert.equal(f.calls.length, 1);
+});
+
+test("ambas entradas procesan FP localmente, sin redirección al servidor ni espera de Trustonic", async () => {
+  for (const direct of [false, true]) {
+    const f = fixture({ direct, fetchError: true });
+    const response = await f.post(event("FP-001").body);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), direct ? { ok: true } : { ok: true, target: "finserpay" });
+    assert.equal(f.calls.length + f.lookups.length, 0);
+    assert.equal(f.payments.length, 1);
+    assert.equal(f.payments[0][2].deferUnlock, true);
+    assert.equal(f.payments[0][0].reference, "FP-001");
+  }
+});
+
+test("una referencia fuera de la firma se comprueba por ID antes de aplicar dinero", async () => {
+  const input = event("FP-001", "APPROVED", false);
+  const verified = input.payload.data.transaction;
+  for (const [apiTransaction, expected] of [
+    [undefined, 500], [{ ...verified, reference: "FP-OTHER" }, 409],
+    [{ ...verified, id: "other" }, 409], [{ ...verified, status: "PENDING" }, 503],
+    [{ ...verified, amount_in_cents: 500 }, 409], [{ ...verified, currency: "USD" }, 409],
+    [verified, 200],
+  ]) {
+    const f = fixture({ apiTransaction });
+    assert.equal((await f.post(input.body)).status, expected);
+    assert.deepEqual(f.timeouts, [4000]);
+    assert.equal(f.lookups[0].id, verified.id);
+    assert.equal(f.payments.length, Number(expected === 200));
+    assert.equal(f.calls.length + f.updates.length, 0);
+    if (expected === 200) assert.equal(f.payments[0][1].event, "transaction.status_check");
+  }
+});
+
+test("no se confirma recepción ante errores de persistencia o abonos sin procesar", async () => {
+  for (const status of ["APPROVED", "PENDING"]) {
+    const f = fixture({ failWrite: true });
+    assert.equal((await f.post(event("FP-001", status).body)).status, 500);
+    assert.doesNotMatch(JSON.stringify(f.logs), /FP-001|synthetic write error/);
+  }
+  for (const [processResult, expected] of [
+    [{ applied: false, status: "NOT_FOUND" }, 503],
+    [{ applied: false, status: "PROCESSING_APPROVED" }, 503],
+    [{ applied: false, alreadyProcessed: true, status: "APPROVED" }, 200],
+    [{ applied: false, status: "APPROVED_REVIEW_REQUIRED" }, 200],
+  ]) {
+    const f = fixture({ processResult });
+    assert.equal((await f.post(event("FP-001").body)).status, expected);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test("los eventos tardíos no sobrescriben abonos, aprobaciones en curso ni otra transacción", async () => {
+  const f = fixture();
+  assert.equal((await f.post(event("FP-001", "DECLINED").body)).status, 200);
+  const { where, data } = f.updates[0];
+  assert.equal(where.processedAbonoId, null);
+  assert.ok(where.status.notIn.includes("PROCESSING_APPROVED"));
+  assert.ok(where.status.notIn.includes("APPROVED_REVIEW_REQUIRED"));
+  assert.deepEqual(Array.from(where.OR, item => item.transactionId), [null, "fixture-tx-1"]);
+  assert.equal(data.status, "DECLINED");
+  assert.equal(f.payments.length + f.calls.length, 0);
+});
+
+test("un evento inválido nunca modifica pagos ni se reenvía", async () => {
+  for (const direct of [false, true]) {
+    const f = fixture({ direct });
+    for (const body of ["{", "null", "{}", event("").body, event("FP-001").body.replace("10000", "10001")]) {
+      assert.ok((await f.post(body)).status >= 400);
+    }
+    assert.equal(f.calls.length + f.payments.length + f.updates.length + f.lookups.length, 0);
+  }
+});
+
+test("un 404, una redirección o un timeout de legacy no se ocultan ni llegan a otro receptor", async () => {
+  for (const options of [{ resultStatus: 404 }, { resultStatus: 307 }, { fetchError: "timeout" }]) {
+    const f = fixture({ ...options, env: { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint } });
+    const response = await f.post(event("LEGACY-123").body);
+    assert.equal(response.status, options.fetchError ? 504 : 502);
+    assert.deepEqual(f.calls.map(call => call.url), [legacyEndpoint]);
+    assert.deepEqual(f.timeouts, [15000]);
+    assert.equal(f.payments.length + f.updates.length, 0);
+    assert.doesNotMatch(JSON.stringify(f.logs), /LEGACY-123|fixture-tx|example.test/);
+  }
 });
 
 test("provider retries forward the unchanged event again so the recipient can finish idempotently", async () => {

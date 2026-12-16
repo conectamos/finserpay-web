@@ -507,15 +507,44 @@ export async function POST(req: Request) {
     );
     const customerPhone = nequiPhone || sanitizeText(credit.clienteTelefono) || undefined;
 
+    // A webhook can win the race with the direct Nequi response. Read the
+    // persisted outcome instead of reverting an approval to pending or failed.
+    const pendingIntent = {
+      id: paymentIntent.id,
+      status: paymentIntent.status,
+      processedAbonoId: null,
+      transactionId: paymentIntent.transactionId,
+    };
+    const currentIntentResponse = async () => {
+      const current = await prisma.wompiPaymentIntent.findUnique({
+        where: { id: paymentIntent.id },
+        select: { status: true, transactionId: true },
+      });
+      if (!current) {
+        return NextResponse.json({ error: "Pago no encontrado", reference }, { status: 409 });
+      }
+      return NextResponse.json({
+        ok: true,
+        amount,
+        amountInCents,
+        paymentMode: wantsNequiDirect ? "NEQUI_DIRECT" : "CHECKOUT",
+        reference,
+        status: current.status,
+        statusMessage: null,
+        transactionId: current.transactionId,
+      });
+    };
+
     const buildCheckoutResponse = async (directError?: string) => {
       if (directError) {
-        await prisma.wompiPaymentIntent.update({
-          where: { id: paymentIntent.id },
+        const saved = await prisma.wompiPaymentIntent.updateMany({
+          where: pendingIntent,
           data: {
             status: "CHECKOUT_FALLBACK",
             payload: { directError } as Prisma.InputJsonValue,
           },
         });
+        if (!saved.count) return currentIntentResponse();
       }
 
       if (!isWompiConfigured()) {
@@ -550,13 +579,14 @@ export async function POST(req: Request) {
       directError: string,
       status = 502
     ) => {
-      await prisma.wompiPaymentIntent.update({
-        where: { id: paymentIntent.id },
+      const saved = await prisma.wompiPaymentIntent.updateMany({
+        where: pendingIntent,
         data: {
           status: "NEQUI_DIRECT_FAILED",
           payload: { directError } as Prisma.InputJsonValue,
         },
       });
+      if (!saved.count) return currentIntentResponse();
 
       return NextResponse.json(
         {
@@ -611,8 +641,8 @@ export async function POST(req: Request) {
         const status = sanitizeText(transaction.status) || "PENDING";
         const statusMessage = sanitizeText(transaction.status_message) || null;
 
-        await prisma.wompiPaymentIntent.update({
-          where: { id: paymentIntent.id },
+        const saved = await prisma.wompiPaymentIntent.updateMany({
+          where: pendingIntent,
           data: {
             status,
             transactionId,
@@ -621,7 +651,8 @@ export async function POST(req: Request) {
             payload: transaction as Prisma.InputJsonValue,
           },
         });
-
+        // An earlier PENDING notification can also win the update. Always
+        // submit a direct approval to the idempotent payment processor.
         if (status.toUpperCase() === "APPROVED") {
           await processApprovedWompiPayment(
             {
@@ -651,6 +682,7 @@ export async function POST(req: Request) {
           );
         }
 
+        if (!saved.count) return currentIntentResponse();
         return NextResponse.json({
           ok: true,
           amount,

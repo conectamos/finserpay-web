@@ -1,14 +1,17 @@
 import type { Prisma } from "@/app/generated/prisma/client";
+import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { resolveCreditState } from "@/lib/credit-factory";
 import {
   extractEqualityDeviceSnapshot,
+  getDeviceQueryIssue,
   getEqualityDeviceMeta,
   type EqualityDeviceSnapshot,
 } from "@/lib/equality-device-meta";
 import {
   isEqualityApiError,
   isEqualityConfigured,
+  normalizeEqualityDeviceUid,
   queryEqualityDevices,
   unlockEqualityDevice,
 } from "@/lib/equality-zero-touch";
@@ -84,10 +87,15 @@ export async function enqueueDeviceUnlockCommand(options: {
   client?: RawSqlClient;
   commandKey: string;
   creditoId: number;
+  contratoSnapshot: unknown;
+  equipoMarca: string | null;
   deviceUid: string | null | undefined;
   source: string;
   sourceReference?: string | null;
 }) {
+  if (resolveAllyPaymentPlatform(options.contratoSnapshot, options.equipoMarca) === "IPHONE") {
+    return null;
+  }
   const client = options.client || prisma;
   const rows = await client.$queryRaw<Array<{ id: number; status: string }>>`
     INSERT INTO "DeviceUnlockCommand" AS command (
@@ -131,6 +139,7 @@ export async function enqueueDeviceUnlockCommand(options: {
         ELSE NULL
       END,
       "updatedAt" = CURRENT_TIMESTAMP
+    WHERE command."source" NOT IN ('WOMPI', 'WOMPI_RECOVERY')
     RETURNING "id", "status"
   `;
 
@@ -164,17 +173,8 @@ export function isConfirmedUnlockedSnapshot(
     return false;
   }
 
-  const state = normalizeRemoteState(snapshot.stateInfo);
-  const explicitlyLocked = /\blocked\b/.test(state) && !/\bunlocked\b/.test(state);
-
-  if (!state || explicitlyLocked) {
-    return false;
-  }
-
-  return (
-    /\bunlocked\b/.test(state) ||
-    /\bactive\b/.test(state) ||
-    state.includes("ready for use")
+  return /^(?:device )?(?:unlocked|active|ready for use)$/.test(
+    normalizeRemoteState(snapshot.stateInfo)
   );
 }
 
@@ -290,6 +290,10 @@ export async function processDeviceUnlockCommand(
     select: {
       id: true,
       deviceUid: true,
+      contratoSnapshot: true,
+      equipoMarca: true,
+      estado: true,
+      updatedAt: true,
       planCapitalVigente: true,
       montoCredito: true,
       valorCuota: true,
@@ -320,6 +324,21 @@ export async function processDeviceUnlockCommand(
       commandId: command.id,
       confirmed: false,
       reason: "CREDIT_NOT_FOUND",
+      status: "CANCELLED",
+    };
+  }
+
+  if (credit.estado === "ANULADO") {
+    await markCommandCancelled(command.id, "Crédito anulado.");
+    return { commandId, confirmed: false, reason: "CREDIT_CANCELLED", status: "CANCELLED" };
+  }
+
+  if (resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca) === "IPHONE") {
+    await markCommandCancelled(command.id, "Trustonic no aplica a iPhone. Estado del equipo sin verificar.");
+    return {
+      commandId: command.id,
+      confirmed: false,
+      reason: "IPHONE_NOT_APPLICABLE",
       status: "CANCELLED",
     };
   }
@@ -372,7 +391,12 @@ export async function processDeviceUnlockCommand(
     };
   }
 
-  const deviceUid = String(credit.deviceUid || command.deviceUid || "").trim();
+  const deviceUid = normalizeEqualityDeviceUid(credit.deviceUid);
+  const originalUid = normalizeEqualityDeviceUid(command.deviceUid);
+  if (originalUid && deviceUid && deviceUid !== originalUid) {
+    await markCommandCancelled(command.id, "El equipo actual no coincide con la orden de desbloqueo.");
+    return { commandId, confirmed: false, reason: "DEVICE_CHANGED", status: "CANCELLED" };
+  }
 
   if (!deviceUid) {
     await markCommandRetry(command, "El credito no tiene deviceUid para desbloquear.");
@@ -394,18 +418,41 @@ export async function processDeviceUnlockCommand(
     };
   }
 
+  // Do not overwrite a new theft flag, a different device or a newer credit
+  // decision while waiting for the provider to answer.
+  const unchangedCredit = {
+    id: credit.id,
+    updatedAt: credit.updatedAt,
+    deviceUid: credit.deviceUid,
+    bloqueoRobo: false,
+    estado: { not: "ANULADO" },
+  };
   let commandPayload: unknown = null;
   let lastQueryPayload: unknown = null;
 
+  async function readDevice() {
+    lastQueryPayload = await queryEqualityDevices(deviceUid, { signal: AbortSignal.timeout(10000) });
+    const issue = getDeviceQueryIssue(lastQueryPayload, deviceUid);
+    if (issue) throw new Error(issue);
+    return extractEqualityDeviceSnapshot(lastQueryPayload);
+  }
+
   try {
-    lastQueryPayload = await queryEqualityDevices(deviceUid);
-    let snapshot = extractEqualityDeviceSnapshot(lastQueryPayload);
+    let snapshot = await readDevice();
     let confirmedPayload: unknown = isConfirmedUnlockedSnapshot(snapshot)
       ? lastQueryPayload
       : null;
 
     if (!confirmedPayload && !hasPendingRemoteTransition(snapshot)) {
-      commandPayload = await unlockEqualityDevice(deviceUid);
+      if (!/^(?:device )?locked$/.test(normalizeRemoteState(snapshot?.stateInfo))) {
+        throw new Error("No hay un estado de bloqueo verificable en Trustonic.");
+      }
+      const eligible = await prisma.credito.findFirst({
+        where: unchangedCredit,
+        select: { id: true },
+      });
+      if (!eligible) throw new Error("El crédito cambió durante la consulta. Requiere nueva validación.");
+      commandPayload = await unlockEqualityDevice(deviceUid, { signal: AbortSignal.timeout(10000) });
     }
 
     for (const delayMs of confirmedPayload ? [] : [0, 1500, 3000]) {
@@ -413,8 +460,7 @@ export async function processDeviceUnlockCommand(
         await wait(delayMs);
       }
 
-      lastQueryPayload = await queryEqualityDevices(deviceUid);
-      snapshot = extractEqualityDeviceSnapshot(lastQueryPayload);
+      snapshot = await readDevice();
 
       if (!isConfirmedUnlockedSnapshot(snapshot)) {
         continue;
@@ -430,7 +476,7 @@ export async function processDeviceUnlockCommand(
 
       await prisma.$transaction(async (tx) => {
         await tx.credito.update({
-          where: { id: credit.id },
+          where: unchangedCredit,
           data: {
             estado: resolveCreditState({
               bloqueoRobo: false,
@@ -480,7 +526,6 @@ export async function processDeviceUnlockCommand(
       };
     }
 
-    snapshot = extractEqualityDeviceSnapshot(lastQueryPayload);
     const state = snapshot?.stateInfo || "sin estado remoto";
     const transitions = [
       snapshot?.transitionState,
@@ -530,6 +575,8 @@ export async function enqueueUnlockForCurrentCredit(options: {
     select: {
       id: true,
       deviceUid: true,
+      contratoSnapshot: true,
+      equipoMarca: true,
       planCapitalVigente: true,
       montoCredito: true,
       valorCuota: true,
@@ -574,6 +621,8 @@ export async function enqueueUnlockForCurrentCredit(options: {
   return enqueueDeviceUnlockCommand({
     commandKey: options.commandKey,
     creditoId: credit.id,
+    contratoSnapshot: credit.contratoSnapshot,
+    equipoMarca: credit.equipoMarca,
     deviceUid: credit.deviceUid,
     source: options.source,
     sourceReference: options.sourceReference,
@@ -634,6 +683,7 @@ export async function recoverRecentApprovedWompiUnlockCommands(options?: {
       intent."processedAbonoId",
       intent."reference"
     FROM "WompiPaymentIntent" AS intent
+    JOIN "Credito" AS credit ON credit."id" = intent."creditoId"
     LEFT JOIN "DeviceUnlockCommand" AS command
       ON command."commandKey" = CONCAT(
         'WOMPI:',
@@ -644,6 +694,13 @@ export async function recoverRecentApprovedWompiUnlockCommands(options?: {
     WHERE intent."status" = 'APPROVED'
       AND intent."processedAbonoId" IS NOT NULL
       AND command."id" IS NULL
+      -- Exclude iPhone before LIMIT so newer payments cannot starve Android recovery.
+      AND CASE UPPER(TRIM(COALESCE(credit."contratoSnapshot" #>> '{equipo,plataforma}', '')))
+        WHEN 'IPHONE' THEN FALSE
+        WHEN 'ANDROID' THEN TRUE
+        ELSE REGEXP_REPLACE(UPPER(COALESCE(credit."equipoMarca", '')), '[^A-Z0-9]', '', 'g')
+          NOT IN ('IPHONE', 'APPLE', 'APPLEIPHONE')
+      END
       AND COALESCE(intent."processedAt", intent."updatedAt") >=
         CURRENT_TIMESTAMP - INTERVAL '30 days'
     ORDER BY COALESCE(intent."processedAt", intent."updatedAt") DESC

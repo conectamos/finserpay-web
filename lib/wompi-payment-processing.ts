@@ -48,6 +48,8 @@ export type WompiPaymentEventPayload = {
     transaction?: WompiPaymentTransaction;
   };
   event?: string;
+  source?: "webhook";
+  webhookTimestamp?: number | string;
   signature?: {
     checksum?: string;
     properties?: string[];
@@ -227,6 +229,7 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
   creditoId: number;
   intentId: number;
   reference: string;
+  deferUnlock?: boolean;
 }) {
   const command = await enqueueUnlockForCurrentCredit({
     commandKey: `WOMPI:${options.intentId}:${options.abonoId}`,
@@ -235,7 +238,7 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
     sourceReference: options.reference,
   });
 
-  if (!command || command.status === "CONFIRMED") {
+  if (!command || command.status === "CONFIRMED" || options.deferUnlock) {
     return {
       status: command?.status || "NOT_ENQUEUED",
     };
@@ -269,7 +272,8 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
 }
 
 export async function repairProcessedWompiEarlyPayoffIntent(
-  intentId: number
+  intentId: number,
+  options: { deferUnlock?: boolean } = {}
 ): Promise<WompiEarlyPayoffRepairResult> {
   await ensureCreditAbonoAuditColumns();
   await ensureDeviceUnlockCommandTable();
@@ -580,6 +584,7 @@ export async function repairProcessedWompiEarlyPayoffIntent(
     unlockResult = await ensureAndTryApprovedPaymentUnlock({
       abonoId: result.abonoId,
       creditoId: result.creditoId,
+      deferUnlock: options.deferUnlock,
       intentId,
       reference: result.reference || "",
     });
@@ -643,7 +648,8 @@ export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
 
 export async function processApprovedWompiPayment(
   transaction: WompiPaymentTransaction | undefined,
-  payload: WompiPaymentEventPayload
+  payload: WompiPaymentEventPayload,
+  options: { deferUnlock?: boolean } = {}
 ): Promise<WompiPaymentProcessingResult> {
   if (!transaction?.reference) {
     return { applied: false, status: "NO_REFERENCE" };
@@ -732,10 +738,11 @@ export async function processApprovedWompiPayment(
       intent.cuotaNumeros,
       intent.reference
     )
-      ? await repairProcessedWompiEarlyPayoffIntent(intent.id)
+      ? await repairProcessedWompiEarlyPayoffIntent(intent.id, options)
       : null;
 
     await ensureAndTryApprovedPaymentUnlock({
+      deferUnlock: options.deferUnlock,
       abonoId: intent.processedAbonoId,
       creditoId: intent.creditoId,
       intentId: intent.id,
@@ -761,8 +768,13 @@ export async function processApprovedWompiPayment(
     Number(transaction.amount_in_cents || 0) !== intent.amountInCents ||
     String(transaction.currency || "COP").toUpperCase() !== intent.currency
   ) {
-    await prisma.wompiPaymentIntent.update({
-      where: { id: intent.id },
+    const recorded = await prisma.wompiPaymentIntent.updateMany({
+      where: {
+        id: intent.id,
+        processedAbonoId: null,
+        transactionId: intent.transactionId,
+        status: { equals: intent.status, not: "PROCESSING_APPROVED" },
+      },
       data: {
         status: "AMOUNT_MISMATCH",
         transactionId: transaction.id || intent.transactionId,
@@ -772,6 +784,9 @@ export async function processApprovedWompiPayment(
       },
     });
 
+    if (!recorded.count) {
+      return { applied: false, intentId: intent.id, status: "INTENT_CHANGED" };
+    }
     return {
       applied: false,
       intentId: intent.id,
@@ -783,6 +798,9 @@ export async function processApprovedWompiPayment(
   const claim = await prisma.wompiPaymentIntent.updateMany({
     where: {
       id: intent.id,
+      ...(receivedTransactionId
+        ? { AND: [{ OR: [{ transactionId: null }, { transactionId: receivedTransactionId }] }] }
+        : { transactionId: intent.transactionId }),
       processedAbonoId: null,
       OR: [
         {
@@ -931,6 +949,7 @@ export async function processApprovedWompiPayment(
     });
     if (effective) await repairUnverifiedEffectivePaymentDate(existingReferencePayment.id, intent.creditoId, intent.amountInCents / 100, effective);
     await ensureAndTryApprovedPaymentUnlock({
+      deferUnlock: options.deferUnlock,
       abonoId: existingReferencePayment.id,
       creditoId: intent.creditoId,
       intentId: intent.id,
@@ -976,6 +995,7 @@ export async function processApprovedWompiPayment(
       select: {
         clienteNombre: true,
         deviceUid: true,
+        equipoMarca: true,
         estado: true,
         fechaPrimerPago: true,
         fechaProximoPago: true,
@@ -1297,6 +1317,8 @@ export async function processApprovedWompiPayment(
           client: tx,
           commandKey: `WOMPI:${intent.id}:${created.id}`,
           creditoId: intent.creditoId,
+          contratoSnapshot: lockedCredit.contratoSnapshot,
+          equipoMarca: lockedCredit.equipoMarca,
           deviceUid: lockedCredit.deviceUid,
           source: "WOMPI",
           sourceReference: intent.reference,
@@ -1366,7 +1388,9 @@ export async function processApprovedWompiPayment(
     };
   }
 
-  if (transactionResult.unlockCommandId) {
+  // A webhook can acknowledge the committed payment while the durable queue
+  // handles Trustonic. Other entry points retain their immediate attempt.
+  if (transactionResult.unlockCommandId && !options.deferUnlock) {
     try {
       const result = await processDeviceUnlockCommand(
         transactionResult.unlockCommandId
