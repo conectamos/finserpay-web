@@ -275,6 +275,52 @@ test("los eventos tardíos no sobrescriben abonos, aprobaciones en curso ni otra
   assert.equal(f.payments.length + f.calls.length, 0);
 });
 
+test("un aviso pendiente sin medio de pago conserva la reserva del envío de Nequi", async () => {
+  for (const direct of [true, false]) {
+    const f = fixture({ direct });
+    assert.equal((await f.post(event("FP-001", "PENDING").body)).status, 200);
+    assert.equal(f.updates.length, 1);
+    assert.equal(Object.hasOwn(f.updates[0].data, "paymentMethodType"), false);
+  }
+});
+
+test("consulta pública y errores de conciliación omiten datos técnicos en respuesta y registro", async () => {
+  const diagnostic = "FAKE_PRIVATE_DETAIL";
+  const logs = [];
+  const globals = {
+    process: { env: { WOMPI_RECONCILE_TOKEN: "LOCAL" } },
+    console: { error: (...args) => logs.push(args.map(String)) },
+  };
+  let fail = false;
+  const dependencies = {
+    "next/server": { NextResponse: Response },
+    "@/lib/credit-factory": { sanitizeSearch: String, sanitizeText: String },
+    "@/lib/wompi-reconciliation": {
+      reconcileWompiIntentForClient: async () => {
+        if (fail) throw new Error(diagnostic);
+        return { status: "APPROVED", applied: true, intentId: 1, reason: diagnostic, reference: "FP-QA" };
+      },
+      reconcilePendingWompiPayments: async () => { throw new Error(diagnostic); },
+    },
+  };
+  const client = loadModule("app/api/clientes/wompi-status/route.ts", dependencies, globals);
+  const request = new Request("https://local.test/?documento=1111111&reference=FP-QA");
+  assert.deepEqual(await (await client.GET(request)).json(),
+    { ok: true, status: "APPROVED", applied: true, alreadyProcessed: false });
+  fail = true;
+  const internal = loadModule("app/api/wompi/reconcile-pending/route.ts", dependencies, globals);
+  const unauthorized = await internal.POST(new Request("https://local.test/", { method: "POST" }));
+  assert.equal(unauthorized.status, 401);
+  const failed = await client.GET(request);
+  const job = await internal.POST(new Request("https://local.test/", {
+    method: "POST", headers: { authorization: "Bearer LOCAL" }, body: "{}",
+  }));
+  assert.equal(failed.status, 500);
+  assert.equal(job.status, 500);
+  assert.equal(logs.length, 2);
+  assert.ok(!JSON.stringify([await failed.json(), await job.json(), logs]).includes(diagnostic));
+});
+
 test("un evento inválido nunca modifica pagos ni se reenvía", async () => {
   for (const direct of [false, true]) {
     const f = fixture({ direct });

@@ -113,7 +113,8 @@ test("una aprobación Nequi debe corresponder a la solicitud exacta antes de apl
 });
 
 test("un fallo después de enviar el cobro no provoca un segundo POST automático", async () => {
-  for (const failure of [new TypeError("fetch failed"), { http: 503 }, { http: 408 },
+  for (const failure of [new TypeError("fetch failed"), { http: 503 }, { http: 408 }, { http: 409 },
+    { ...approval, status: "UNEXPECTED" },
     { body: {} }, { ...approval, status: "PENDING", reference: "FP-OTRO" }]) {
     const { client, requests } = sandboxClient([merchant, failure]);
     await assert.rejects(client.createWompiNequiTransaction(input), client.WompiNequiUnconfirmedError);

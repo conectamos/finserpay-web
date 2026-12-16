@@ -28,7 +28,7 @@ export async function POST(req: Request) {
 
     if (!token) {
       return NextResponse.json(
-        { error: "WOMPI_RECONCILE_TOKEN no esta configurado" },
+        { error: "La conciliación no está disponible." },
         { status: 503 }
       );
     }
@@ -44,8 +44,8 @@ export async function POST(req: Request) {
       ok: true,
       ...result,
     });
-  } catch (error) {
-    console.error("ERROR CONCILIANDO PAGOS WOMPI:", error);
+  } catch {
+    console.error("[wompi] No se pudo completar la conciliación.");
     return NextResponse.json(
       { error: "No se pudieron conciliar los pagos Wompi" },
       { status: 500 }

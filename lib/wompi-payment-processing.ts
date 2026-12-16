@@ -249,24 +249,17 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
     const result = await processDeviceUnlockCommand(command.id);
 
     if (result.status === "RETRY") {
-      console.warn(
-        `[wompi-unlock] Desbloqueo pendiente de confirmacion para credito ${options.creditoId}:`,
-        result.reason
-      );
+      console.warn("[wompi-unlock] Desbloqueo pendiente de confirmación.");
     }
 
     return {
       reason: result.reason,
       status: result.status,
     };
-  } catch (error) {
-    console.error(
-      `[wompi-unlock] La orden ${command.id} quedo en cola para reintento:`,
-      error
-    );
-
+  } catch {
+    console.error("[wompi-unlock] La orden quedó en cola para reintento.");
     return {
-      reason: error instanceof Error ? error.message : "Error desconocido",
+      reason: "UNLOCK_PENDING",
       status: "RETRY",
     };
   }
@@ -600,7 +593,10 @@ export async function repairProcessedWompiEarlyPayoffIntent(
     : result;
 }
 
-export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
+export async function repairRecentProcessedWompiEarlyPayoffs(
+  limit = 200,
+  options: { deferUnlock?: boolean; deadlineAt?: number } = {}
+) {
   const safeLimit = Math.min(Math.max(Math.trunc(limit) || 200, 1), 500);
   const cutoff = new Date(Date.now() - 1000 * 60 * 60 * 24 * 90);
   const intents = await prisma.wompiPaymentIntent.findMany({
@@ -631,11 +627,12 @@ export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
   const results: WompiEarlyPayoffRepairResult[] = [];
 
   for (const intent of candidates) {
-    results.push(await repairProcessedWompiEarlyPayoffIntent(intent.id));
+    if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) break;
+    results.push(await repairProcessedWompiEarlyPayoffIntent(intent.id, options));
   }
 
   return {
-    checked: candidates.length,
+    checked: results.length,
     alreadyFinalized: results.filter(
       (item) => item.action === "ALREADY_FINALIZED"
     ).length,
@@ -1414,16 +1411,10 @@ export async function processApprovedWompiPayment(
       );
 
       if (result.status === "RETRY") {
-        console.warn(
-          `[wompi-unlock] Pago ${intent.reference} aplicado; desbloqueo pendiente de confirmacion:`,
-          result.reason
-        );
+        console.warn("[wompi-unlock] Pago aplicado con desbloqueo pendiente de confirmación.");
       }
-    } catch (error) {
-      console.error(
-        `[wompi-unlock] Pago ${intent.reference} aplicado; la orden ${transactionResult.unlockCommandId} sigue persistida:`,
-        error
-      );
+    } catch {
+      console.error("[wompi-unlock] Pago aplicado con orden persistida para reintento.");
     }
   }
 

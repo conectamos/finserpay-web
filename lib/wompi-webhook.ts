@@ -95,7 +95,8 @@ async function applyFinserEvent(verified: Extract<Awaited<ReturnType<typeof veri
     data: {
       status: transaction.status,
       transactionId: transaction.id,
-      paymentMethodType: payment.payment_method_type || null,
+      // A partial notification must not erase a direct Nequi reservation.
+      ...(payment.payment_method_type && { paymentMethodType: payment.payment_method_type }),
       payload: event as Prisma.InputJsonValue,
     },
   });

@@ -20,6 +20,7 @@ type WompiIntentSnapshot = {
   id: number;
   processedAbonoId: number | null;
   reference: string;
+  paymentMethodType?: string | null;
   status: string;
   transactionId: string | null;
 };
@@ -58,12 +59,24 @@ function selectTransactionByReference(
   );
 }
 
+// The cron runs every five minutes. Stop starting work when the budget is
+// spent, without abandoning a database transaction already in progress.
+const CYCLE_MS = 90_000;
+const REPAIR_RESERVE_MS = 10_000;
+const READ_TIMEOUT_MS = 5_000;
+
+function readSignal(deadlineAt?: number, timeout = READ_TIMEOUT_MS) {
+  const remaining = deadlineAt === undefined ? timeout : deadlineAt - Date.now();
+  if (remaining <= 0) throw new Error("Se agotó el tiempo de conciliación.");
+  return AbortSignal.timeout(Math.min(timeout, remaining));
+}
+
 export async function reconcileWompiIntent(
   intent: WompiIntentSnapshot,
-  options: { auditProcessedReference?: boolean } = {}
+  options: { auditProcessedReference?: boolean; deadlineAt?: number } = {}
 ): Promise<WompiReconciliationResult> {
   if (intent.processedAbonoId) {
-    const repair = await repairProcessedWompiEarlyPayoffIntent(intent.id);
+    const repair = await repairProcessedWompiEarlyPayoffIntent(intent.id, { deferUnlock: true });
 
     if (!options.auditProcessedReference) {
       return {
@@ -80,9 +93,9 @@ export async function reconcileWompiIntent(
       };
     }
 
-    const transactions = await fetchWompiTransactionsByReference(
-      intent.reference
-    );
+    const transactions = await fetchWompiTransactionsByReference(intent.reference, {
+      signal: readSignal(options.deadlineAt),
+    });
     const approvedTransactions = transactions.filter(
       (transaction) =>
         sanitizeText(transaction.reference) === intent.reference &&
@@ -102,6 +115,8 @@ export async function reconcileWompiIntent(
       await prisma.wompiPaymentIntent.updateMany({
         where: {
           id: intent.id,
+          status: intent.status,
+          processedAbonoId: intent.processedAbonoId,
           transactionId: null,
         },
         data: {
@@ -113,7 +128,8 @@ export async function reconcileWompiIntent(
     for (const duplicate of duplicateTransactions) {
       duplicateResult = await processApprovedWompiPayment(
         duplicate,
-        buildStatusPayload(duplicate)
+        buildStatusPayload(duplicate),
+        { deferUnlock: true }
       );
     }
 
@@ -131,10 +147,11 @@ export async function reconcileWompiIntent(
   }
 
   const failedAttempt = ["DECLINED", "ERROR", "VOIDED"].includes(intent.status);
+  const signal = readSignal(options.deadlineAt);
   const transaction = intent.transactionId && !failedAttempt
-    ? ((await fetchWompiTransaction(intent.transactionId)) as WompiPaymentTransaction)
+    ? await fetchWompiTransaction(intent.transactionId, { signal })
     : selectTransactionByReference(
-        await fetchWompiTransactionsByReference(intent.reference, { signal: AbortSignal.timeout(5000) }),
+        await fetchWompiTransactionsByReference(intent.reference, { signal }),
         intent.reference
       );
 
@@ -167,7 +184,8 @@ export async function reconcileWompiIntent(
   if (transactionStatus === "APPROVED") {
     const result = await processApprovedWompiPayment(
       transaction,
-      buildStatusPayload(transaction)
+      buildStatusPayload(transaction),
+      { deferUnlock: true }
     );
 
     return {
@@ -201,7 +219,10 @@ export async function reconcileWompiIntent(
     data: {
       status: transactionStatus || "UPDATED",
       transactionId: transaction.id || intent.transactionId,
-      paymentMethodType: transaction.payment_method_type || null,
+      // A pending response can omit the method. Keep the direct-payment
+      // identity so a retry cannot start a second charge for the same debt.
+      paymentMethodType: sanitizeText(transaction.payment_method_type) ||
+        intent.paymentMethodType || (intent.status === "CREATING_NEQUI" ? "NEQUI" : undefined),
       payload: buildStatusPayload(transaction) as Prisma.InputJsonValue,
     },
   });
@@ -244,6 +265,7 @@ export async function reconcileWompiIntentForClient(options: {
       id: true,
       processedAbonoId: true,
       reference: true,
+      paymentMethodType: true,
       status: true,
       transactionId: true,
     },
@@ -258,112 +280,122 @@ export async function reconcileWompiIntentForClient(options: {
 
 export async function reconcilePendingWompiPayments(limit = 25) {
   const safeLimit = Math.min(Math.max(Math.trunc(limit) || 25, 1), 50);
-  const effectiveDates = await reconcileUnverifiedWompiPaymentDates(Math.min(safeLimit, 5));
-  const payoffRepairs = await repairRecentProcessedWompiEarlyPayoffs(200);
-  const checkoutFallbackCutoff = new Date(Date.now() - 1000 * 60 * 60 * 24 * 14);
-  const processedAuditCutoff = new Date(
-    Date.now() - 1000 * 60 * 60 * 24 * 90
-  );
+  const deadlineAt = Date.now() + CYCLE_MS;
+  const readDeadline = deadlineAt - REPAIR_RESERVE_MS;
+  const effectiveDates = await reconcileUnverifiedWompiPaymentDates(Math.min(safeLimit, 5), readDeadline);
+  const checkoutFallbackCutoff = new Date(Date.now() - 14 * 86_400_000);
+  const processedAuditCutoff = new Date(Date.now() - 90 * 86_400_000);
+  // updatedAt is also the payment processor's five-minute lease. An active
+  // claim must not be rotated, or a crashed payment could stay leased forever.
+  const staleClaimCutoff = new Date(Date.now() - 5 * 60_000);
+  const select = {
+    id: true, processedAbonoId: true, reference: true, status: true, transactionId: true,
+    paymentMethodType: true, createdAt: true, updatedAt: true,
+  } as const;
+  const orderBy: Prisma.WompiPaymentIntentOrderByWithRelationInput[] = [
+    { updatedAt: "asc" }, { id: "asc" },
+  ];
   const [pendingIntents, processedIntents, recentFailures] = await Promise.all([
     prisma.wompiPaymentIntent.findMany({
       where: {
         processedAbonoId: null,
         OR: [
-          {
-            transactionId: {
-              not: null,
-            },
-          },
-          {
-            createdAt: {
-              gte: checkoutFallbackCutoff,
-            },
-            transactionId: null,
-          },
+          { transactionId: { not: null } },
+          { createdAt: { gte: checkoutFallbackCutoff } },
+          // Never age a possibly dispatched Nequi payment out of recovery.
+          { status: "CREATING_NEQUI" },
+          { status: "PENDING", paymentMethodType: "NEQUI" },
         ],
+        NOT: { status: "PROCESSING_APPROVED", updatedAt: { gte: staleClaimCutoff } },
         status: {
           notIn: ["AMOUNT_MISMATCH", "DECLINED", "ERROR", "VOIDED", "APPROVED_DUPLICATE_REVIEW_REQUIRED", "APPROVED_REVIEW_REQUIRED"],
         },
       },
-      select: {
-        id: true,
-        processedAbonoId: true,
-        reference: true,
-        status: true,
-        transactionId: true,
-      },
-      orderBy: {
-        createdAt: "desc",
-      },
-      take: safeLimit,
+      select, orderBy, take: safeLimit,
     }),
     prisma.wompiPaymentIntent.findMany({
       where: {
         createdAt: { gte: processedAuditCutoff },
         processedAbonoId: { not: null },
-        status: {
-          in: ["APPROVED", "APPROVED_DUPLICATE_REVIEW_REQUIRED"],
-        },
+        status: { in: ["APPROVED", "APPROVED_DUPLICATE_REVIEW_REQUIRED"] },
       },
-      select: {
-        id: true,
-        processedAbonoId: true,
-        reference: true,
-        status: true,
-        transactionId: true,
-      },
-      orderBy: {
-        createdAt: "desc",
-      },
-      take: safeLimit,
+      select, orderBy, take: safeLimit,
     }),
-    // Keep this bounded and separate from pending attempts. Rotate unchanged
-    // failures so that one busy interval cannot monopolize the retry checks.
     prisma.wompiPaymentIntent.findMany({
       where: {
         processedAbonoId: null,
         status: { in: ["DECLINED", "ERROR", "VOIDED"] },
-        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+        createdAt: { gte: new Date(Date.now() - 86_400_000) },
       },
-      select: { id: true, processedAbonoId: true, reference: true, status: true, transactionId: true },
-      orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-      take: Math.min(safeLimit, 5),
+      select, orderBy, take: Math.min(safeLimit, 5),
     }),
   ]);
+
+  // Give each queue a turn even when a few slow lookups exhaust the cycle.
   const dateChecked = new Set(effectiveDates.checkedIntentIds);
-  const intents = [...pendingIntents, ...recentFailures, ...processedIntents.filter(intent => !dateChecked.has(intent.id))];
-
-  const results: WompiReconciliationResult[] = [];
-  const errors: Array<{ error: string; reference: string }> = [];
-
-  for (const intent of intents) {
-    try {
-      results.push(
-        await reconcileWompiIntent(intent, {
-          auditProcessedReference: Boolean(intent.processedAbonoId),
-        })
-      );
-    } catch (error) {
-      console.error("[wompi] Falló la conciliación de una intención.");
-      errors.push({
-        error: error instanceof Error ? error.message : "Error desconocido",
-        reference: intent.reference,
-      });
-    } finally {
-      if (recentFailures.includes(intent)) {
-        await prisma.wompiPaymentIntent.updateMany({
-          where: { id: intent.id, status: intent.status, processedAbonoId: null, transactionId: intent.transactionId },
-          data: { updatedAt: new Date() },
-        });
-      }
+  const audits = processedIntents.filter(intent => !dateChecked.has(intent.id));
+  const intents: typeof pendingIntents = [];
+  for (let index = 0; index < safeLimit; index++) {
+    for (const group of [pendingIntents, recentFailures, audits]) {
+      if (group[index]) intents.push(group[index]);
     }
   }
 
+  const results: WompiReconciliationResult[] = [];
+  const errors: Array<{ error: string; reference: string }> = [];
+  const manualReviewIntentIds: number[] = [];
+  let checked = 0;
+  for (const intent of intents) {
+    if (Date.now() >= readDeadline) break;
+    checked++;
+    let result: WompiReconciliationResult | undefined;
+    try {
+      result = await reconcileWompiIntent(intent, {
+        auditProcessedReference: Boolean(intent.processedAbonoId),
+        deadlineAt: readDeadline,
+      });
+      results.push(result);
+    } catch {
+      console.error("[wompi] Falló la conciliación de una intención.");
+      errors.push({ error: "No se pudo verificar la transacción.", reference: intent.reference });
+    }
+
+    // Rotate empty lookups and provider failures too. Match the exact snapshot
+    // to leave a concurrent payment, fresh processing lease or webhook alone.
+    try {
+      await prisma.wompiPaymentIntent.updateMany({
+        where: {
+          id: intent.id, status: intent.status, processedAbonoId: intent.processedAbonoId,
+          transactionId: intent.transactionId, updatedAt: intent.updatedAt,
+        },
+        data: { updatedAt: new Date() },
+      });
+    } catch {
+      console.error("[wompi] Falló la rotación de una intención.");
+      if (result) errors.push({ error: "No se pudo registrar la revisión.", reference: intent.reference });
+    }
+
+    // Leave the active status intact for checkout reuse and webhook recovery.
+    // IDs stay in the authenticated report. The cron logs counts only.
+    if (intent.createdAt < checkoutFallbackCutoff &&
+        (intent.status === "CREATING_NEQUI" ||
+          (intent.status === "PENDING" && intent.paymentMethodType === "NEQUI")) &&
+        !result?.applied && !result?.alreadyProcessed &&
+        !["DECLINED", "ERROR", "VOIDED"].includes(result?.status ?? "")) {
+      manualReviewIntentIds.push(intent.id);
+    }
+  }
+
+  const payoffRepairs = await repairRecentProcessedWompiEarlyPayoffs(200, { deferUnlock: true, deadlineAt });
+  const applied = results.filter(item => item.applied).length;
+  const deferred = intents.length - checked;
   return {
-    applied: results.filter((item) => item.applied).length,
-    checked: intents.length,
-    errors,
-    payoffRepairs,
+    applied, checked, errors, payoffRepairs, manualReviewIntentIds,
+    summary: {
+      applied, checked, errors: errors.length, deferred,
+      manualReview: manualReviewIntentIds.length,
+      budgetExhausted: deferred > 0 || Date.now() >= deadlineAt,
+    },
     effectiveDates: { checked: effectiveDates.checked, verified: effectiveDates.verified, unresolved: effectiveDates.unresolved },
     results,
   };
@@ -372,7 +404,7 @@ export async function reconcilePendingWompiPayments(limit = 25) {
 /** Recover only missing payment dates. Reuses the existing cron but performs no
  * payment, cash, plan, or device operation. Oldest check first avoids starvation.
  */
-export async function reconcileUnverifiedWompiPaymentDates(limit = 5) {
+export async function reconcileUnverifiedWompiPaymentDates(limit = 5, deadlineAt?: number) {
   const safeLimit = Math.min(Math.max(Math.trunc(limit) || 5, 1), 5);
   await ensureCreditAbonoAuditColumns();
   const intents = await prisma.$queryRawUnsafe<WompiIntentSnapshot[]>(`SELECT intent.id,intent."processedAbonoId",intent.reference,intent.status,intent."transactionId"
@@ -380,10 +412,13 @@ export async function reconcileUnverifiedWompiPaymentDates(limit = 5) {
     WHERE payment."fechaEfectivaPagoVerificada"=FALSE AND upper(trim(payment.estado))='ACTIVO' AND payment."anuladoAt" IS NULL
       AND intent.status IN ('APPROVED','APPROVED_DUPLICATE_REVIEW_REQUIRED')
     ORDER BY intent."updatedAt",intent.id LIMIT $1`, safeLimit);
-  const report = { checked: intents.length, verified: 0, unresolved: 0, checkedIntentIds: intents.map(intent => intent.id) };
+  const report = { checked: 0, verified: 0, unresolved: 0, checkedIntentIds: [] as number[] };
   for (const intent of intents) {
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) break;
+    report.checked++;
+    report.checkedIntentIds.push(intent.id);
     try {
-      const signal = AbortSignal.timeout(4000);
+      const signal = readSignal(deadlineAt, 4000);
       let transaction: WompiPaymentTransaction | null;
       if (intent.transactionId) transaction = await fetchWompiTransaction(intent.transactionId, { signal });
       else {

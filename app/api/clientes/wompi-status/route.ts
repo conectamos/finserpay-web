@@ -32,11 +32,13 @@ export async function GET(req: Request) {
     }
 
     return NextResponse.json({
-      ...result,
       ok: true,
+      status: result.status,
+      applied: result.applied,
+      alreadyProcessed: Boolean(result.alreadyProcessed),
     });
-  } catch (error) {
-    console.error("ERROR CONSULTANDO ESTADO WOMPI:", error);
+  } catch {
+    console.error("[wompi] No se pudo consultar el estado del pago.");
     return NextResponse.json(
       { error: "No se pudo consultar el estado del pago en Wompi" },
       { status: 500 }

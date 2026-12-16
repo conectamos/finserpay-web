@@ -127,7 +127,17 @@ Usar las llaves del mismo [ambiente de Wompi](https://docs.wompi.co/docs/colombi
 
 La consulta de [tokens de aceptación](https://docs.wompi.co/docs/colombia/tokens-de-aceptacion/) usa `GET /merchants/info` y el encabezado `x-merchant-public-key`. El plazo es de ocho segundos. Se exigen los dos tokens antes de iniciar el pago. La solicitud de cobro usa la llave privada en el servidor, tiene un plazo de quince segundos y no sigue redirecciones ni se repite automáticamente.
 
-Si se pierde la respuesta al cobro, Wompi devuelve HTTP 408 o 5xx, o los datos devueltos no corresponden al pago, la intención queda pendiente con `awaitingVerification` y sin adoptar un identificador dudoso. El aviso de Wompi o la conciliación por la referencia original pueden resolverla. El segundo clic en el mismo pago reutiliza la intención activa. Si sigue pendiente, comprobar la referencia en Wompi y el abono y movimiento de caja en FINSER PAY antes de considerar otro cobro. La espera por sí sola no demuestra que un pago haya fallado.
+Antes de solicitar el cobro se reserva la referencia en el crédito con estado `CREATING_NEQUI`. Si se pierde la respuesta, Wompi devuelve HTTP 408, 409 o 5xx, o la respuesta es incoherente, se mantiene la reserva para verificarla. Se intenta guardar `PENDING` y `awaitingVerification`. Si falla la base, la reserva original sigue permitiendo la consulta. Cuando ya se recibió una respuesta válida, se puede repetir una sola vez la escritura local condicionada al estado original. Nunca se reenvía el cobro por un error de persistencia. Una aprobación concurrente conserva su prioridad.
+
+Para el mismo crédito, valor y selección de cuotas o liquidación, el segundo clic recupera la referencia activa de Nequi. Se impide abrir un nuevo checkout para esa operación mientras está en curso o en revisión. Los avisos, la consulta del cliente y la conciliación pueden completar el registro. Si el pago sigue pendiente, verificar la referencia en Wompi, el abono y el ingreso en caja antes de considerar otro cobro. Una demora por sí sola no acredita un rechazo.
+
+### Supervisión de la conciliación
+
+El proceso periódico solicita hasta 50 pendientes cada cinco minutos. Alterna pendientes, intentos fallidos recientes y auditorías de operaciones procesadas. Se da prioridad a los registros con revisión más antigua, usando el identificador para desempatar. Las búsquedas vacías o fallidas también rotan. Una reserva de procesamiento activa conserva su plazo. Los pagos inciertos de Nequi sin identificador del proveedor siguen recuperables después de 14 días.
+
+Las lecturas externas tienen un máximo de cinco segundos por solicitud y las de fecha efectiva, cuatro. El ciclo reserva 80 segundos para consultas y diez adicionales para reparaciones. El límite es cooperativo y permite terminar una operación en curso. Las órdenes de desbloqueo quedan en la cola persistente de Trustonic.
+
+El cron registra conteos agregados. Revisar `errors`, `manualReview`, `deferred` y `budgetExhausted` si aparecen de forma sostenida. El informe de ejecución autenticado incluye `manualReviewIntentIds` para las intenciones antiguas que se revisaron y siguen sin resolución. El acceso POST a `/api/wompi/reconcile-pending` ejecuta la conciliación y puede aplicar pagos. No usarlo como una consulta de solo lectura. En una auditoría de producción usar únicamente registros y vistas de lectura autorizados. No copiar diagnósticos internos al portal del cliente.
 
 ## Paso 5. Comandos de build y arranque
 

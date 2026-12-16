@@ -316,7 +316,7 @@ export async function createWompiNequiTransaction(options: {
     },
     body: JSON.stringify(payload),
   }).catch(() => null);
-  if (!response || response.status >= 500 || response.status === 408) {
+  if (!response || response.status >= 500 || response.status === 408 || response.status === 409) {
     throw new WompiNequiUnconfirmedError("Falta confirmar la respuesta de Nequi.");
   }
   const data = (await response.json().catch(() => ({}))) as {
@@ -337,7 +337,8 @@ export async function createWompiNequiTransaction(options: {
   const transaction = (data?.data || data) as WompiNequiTransaction;
   // Never bind the intent to an unrelated ID, even on a pending response.
   if (typeof transaction?.id !== "string" || !transaction.id.trim() ||
-      typeof transaction.status !== "string" || !transaction.status.trim() ||
+      typeof transaction.status !== "string" ||
+      !["PENDING", "APPROVED", "DECLINED", "ERROR", "VOIDED"].includes(transaction.status) ||
       transaction.reference !== options.reference || transaction.currency !== "COP" ||
       transaction.amount_in_cents !== options.amountInCents ||
       transaction.payment_method_type !== "NEQUI") {

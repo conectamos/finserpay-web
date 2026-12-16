@@ -761,9 +761,11 @@ export async function recoverRecentApprovedWompiUnlockCommands(options?: {
         ELSE REGEXP_REPLACE(UPPER(COALESCE(credit."equipoMarca", '')), '[^A-Z0-9]', '', 'g')
           NOT IN ('IPHONE', 'APPLE', 'APPLEIPHONE')
       END
-      AND COALESCE(intent."processedAt", intent."updatedAt") >=
+      -- Reconciliation rotates updatedAt on reads. Only a processing or
+      -- receipt date can establish that the payment is recent.
+      AND COALESCE(intent."processedAt", receipt."fechaAbono") >=
         CURRENT_TIMESTAMP - INTERVAL '30 days'
-    ORDER BY COALESCE(intent."processedAt", intent."updatedAt") DESC
+    ORDER BY COALESCE(intent."processedAt", receipt."fechaAbono") DESC
     LIMIT ${limit}
   `;
 

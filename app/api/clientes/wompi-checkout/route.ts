@@ -94,7 +94,7 @@ export async function POST(req: Request) {
   try {
     if (!isWompiConfigured() && !isWompiDirectApiConfigured()) {
       return NextResponse.json(
-        { error: "Wompi no esta configurado para recibir pagos en linea" },
+        { error: "El pago en línea no está disponible en este momento." },
         { status: 503 }
       );
     }
@@ -421,38 +421,37 @@ export async function POST(req: Request) {
           amountInCents,
           currency: "COP",
           processedAbonoId: null,
-          status: {
-            in: [
-              "APPROVED",
-              "CHECKOUT_FALLBACK",
-              "CREATING_NEQUI",
-              "PENDING",
-              "PROCESSING_APPROVED",
-            ],
-          },
+          status: { in: [
+            "CREATING_NEQUI", "PENDING", "CHECKOUT_FALLBACK", "APPROVED",
+            "PROCESSING_APPROVED", "APPROVED_REVIEW_REQUIRED",
+            "APPROVED_DUPLICATE_REVIEW_REQUIRED", "AMOUNT_MISMATCH",
+          ] },
         },
-        orderBy: {
-          createdAt: "desc",
+        select: {
+          id: true, reference: true, cuotaNumeros: true, status: true,
+          transactionId: true, paymentMethodType: true,
         },
-        take: 20,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       });
       const purpose = canonicalJson(intentCuotaNumeros);
-      const reusable = activeIntents.find(
-        (candidate) =>
-          canonicalJson(candidate.cuotaNumeros) === purpose &&
-          (wantsNequiDirect
-            ? candidate.status === "CREATING_NEQUI" ||
-              candidate.paymentMethodType === "NEQUI"
-            : candidate.status !== "CREATING_NEQUI" &&
-              candidate.paymentMethodType !== "NEQUI")
+      const samePayment = activeIntents.filter(intent => canonicalJson(intent.cuotaNumeros) === purpose);
+      // Never open another payment channel for a request already in flight.
+      // An unused hosted checkout link alone is not a dispatched charge.
+      const reserved = samePayment.find(intent =>
+        (intent.status !== "PENDING" && intent.status !== "CHECKOUT_FALLBACK") ||
+        intent.paymentMethodType === "NEQUI" || Boolean(intent.transactionId)
       );
+      if (reserved) {
+        const isNequi = reserved.status === "CREATING_NEQUI" || reserved.paymentMethodType === "NEQUI";
+        if (!wantsNequiDirect || !isNequi ||
+            !["CREATING_NEQUI", "PENDING", "APPROVED", "PROCESSING_APPROVED"].includes(reserved.status)) {
+          return { kind: "VERIFY" as const, reference: reserved.reference };
+        }
+        return { kind: "READY" as const, paymentIntent: reserved, reused: true };
+      }
 
-      if (reusable) {
-        return {
-          kind: "READY" as const,
-          paymentIntent: reusable,
-          reused: true,
-        };
+      if (!wantsNequiDirect && samePayment.length) {
+        return { kind: "READY" as const, paymentIntent: samePayment[0], reused: true };
       }
 
       const paymentIntent = await tx.wompiPaymentIntent.create({
@@ -468,6 +467,7 @@ export async function POST(req: Request) {
             resolveCustomerEmail(credit.clienteCorreo, credit.clienteDocumento),
           customerDocument: credit.clienteDocumento,
           status: wantsNequiDirect ? "CREATING_NEQUI" : "PENDING",
+          paymentMethodType: wantsNequiDirect ? "NEQUI" : null,
         },
       });
 
@@ -495,69 +495,22 @@ export async function POST(req: Request) {
       );
     }
 
+    if (intentResolution.kind === "VERIFY") {
+      return NextResponse.json({
+        error: "Ya hay un pago en verificación. Consulta su estado antes de iniciar otro.",
+        reference: intentResolution.reference,
+      }, { status: 409 });
+    }
+
     const { paymentIntent, reused } = intentResolution;
     const reference = paymentIntent.reference;
-    const redirectUrl = buildAbsoluteUrl(
-      req,
-      `/clientes?credito=${credit.id}&wompiReference=${encodeURIComponent(reference)}`
-    );
-    const storedCustomerEmail = sanitizeText(credit.clienteCorreo) || null;
-    const customerEmail = resolveCustomerEmail(
-      credit.clienteCorreo,
-      credit.clienteDocumento
-    );
-    const customerPhone = nequiPhone || sanitizeText(credit.clienteTelefono) || undefined;
+    const customerEmail = resolveCustomerEmail(credit.clienteCorreo, credit.clienteDocumento);
 
-    // A webhook can win the race with the direct Nequi response. Read the
-    // persisted outcome instead of reverting an approval to pending or failed.
-    const pendingIntent = {
-      id: paymentIntent.id,
-      status: paymentIntent.status,
-      processedAbonoId: null,
-      transactionId: paymentIntent.transactionId,
-    };
-    const currentIntentResponse = async () => {
-      const current = await prisma.wompiPaymentIntent.findUnique({
-        where: { id: paymentIntent.id },
-        select: { status: true, transactionId: true },
-      });
-      if (!current) {
-        return NextResponse.json({ error: "Pago no encontrado", reference }, { status: 409 });
-      }
-      return NextResponse.json({
-        ok: true,
-        amount,
-        amountInCents,
-        paymentMode: wantsNequiDirect ? "NEQUI_DIRECT" : "CHECKOUT",
-        reference,
-        status: current.status,
-        statusMessage: null,
-        transactionId: current.transactionId,
-      });
-    };
-
-    const buildCheckoutResponse = async (directError?: string) => {
-      if (directError) {
-        const saved = await prisma.wompiPaymentIntent.updateMany({
-          where: pendingIntent,
-          data: {
-            status: "CHECKOUT_FALLBACK",
-            payload: { directError } as Prisma.InputJsonValue,
-          },
-        });
-        if (!saved.count) return currentIntentResponse();
-      }
-
-      if (!isWompiConfigured()) {
-        return NextResponse.json(
-          {
-            error: directError || "Wompi Checkout no esta configurado",
-            reference,
-          },
-          { status: 502 }
-        );
-      }
-
+    if (!wantsNequiDirect) {
+      const redirectUrl = buildAbsoluteUrl(
+        req,
+        `/clientes?credito=${credit.id}&wompiReference=${encodeURIComponent(reference)}`
+      );
       return NextResponse.json({
         ok: true,
         amount,
@@ -565,169 +518,133 @@ export async function POST(req: Request) {
         checkoutUrl: buildWompiCheckoutUrl({
           amountInCents,
           customerDocument: credit.clienteDocumento,
-          customerEmail: storedCustomerEmail || undefined,
+          customerEmail: sanitizeText(credit.clienteCorreo) || undefined,
           customerName: credit.clienteNombre,
-          customerPhone,
+          customerPhone: nequiPhone || sanitizeText(credit.clienteTelefono) || undefined,
           redirectUrl,
           reference,
         }),
-        directError,
-        paymentMode: directError ? "CHECKOUT_FALLBACK" : "CHECKOUT",
+        paymentMode: "CHECKOUT",
         reference,
       });
-    };
-    const buildNequiDirectErrorResponse = async (
-      directError: string,
-      status = 502
-    ) => {
-      const saved = await prisma.wompiPaymentIntent.updateMany({
-        where: pendingIntent,
-        data: {
-          status: "NEQUI_DIRECT_FAILED",
-          payload: { directError } as Prisma.InputJsonValue,
-        },
-      });
-      if (!saved.count) return currentIntentResponse();
-
-      return NextResponse.json(
-        {
-          error: directError,
-          paymentMode: "NEQUI_DIRECT_ERROR",
-          reference,
-        },
-        { status }
-      );
-    };
-
-    if (
-      reused &&
-      ["APPROVED", "PROCESSING_APPROVED"].includes(paymentIntent.status)
-    ) {
-      return NextResponse.json(
-        {
-          error:
-            "Este pago ya fue aprobado y esta terminando su conciliacion.",
-          reference,
-          status: paymentIntent.status,
-        },
-        { status: 409 }
-      );
     }
 
-    if (wantsNequiDirect && reused) {
-      return NextResponse.json({
+    const nequiResponse = (status: string, transactionId?: string | null) =>
+      NextResponse.json({
         ok: true,
         amount,
         amountInCents,
         paymentMode: "NEQUI_DIRECT",
         reference,
-        reused: true,
-        status: paymentIntent.status,
+        reused,
+        status: status === "CREATING_NEQUI" ? "PENDING" : status,
         statusMessage: null,
-        transactionId: paymentIntent.transactionId,
+        transactionId: transactionId ?? null,
       });
-    }
+    if (reused) return nequiResponse(paymentIntent.status, paymentIntent.transactionId);
 
-    if (wantsNequiDirect && isWompiDirectApiConfigured()) {
+    // A notification can commit before, during or after the direct response.
+    // Only write while we still own the original unprocessed reservation.
+    const pendingIntent = {
+      id: paymentIntent.id,
+      status: "CREATING_NEQUI",
+      processedAbonoId: null,
+      transactionId: null,
+    };
+    const currentIntentResponse = async () => {
       try {
-        const transaction = await createWompiNequiTransaction({
-          amountInCents,
-          customerDocument: credit.clienteDocumento,
-          customerEmail,
-          customerName: credit.clienteNombre,
-          nequiPhone,
-          reference,
+        const current = await prisma.wompiPaymentIntent.findUnique({
+          where: { id: paymentIntent.id },
+          select: { status: true, transactionId: true },
         });
-        const transactionId = sanitizeText(transaction.id) || null;
-        const status = sanitizeText(transaction.status) || "PENDING";
-        const statusMessage = sanitizeText(transaction.status_message) || null;
-
-        const saved = await prisma.wompiPaymentIntent.updateMany({
-          where: pendingIntent,
-          data: {
-            status,
-            transactionId,
-            paymentMethodType:
-              sanitizeText(transaction.payment_method_type) || "NEQUI",
-            payload: transaction as Prisma.InputJsonValue,
-          },
-        });
-        // An earlier PENDING notification can also win the update. Always
-        // submit a direct approval to the idempotent payment processor.
-        if (status.toUpperCase() === "APPROVED") {
-          await processApprovedWompiPayment(
-            {
-              amount_in_cents: amountInCents,
-              currency: "COP",
-              id: transactionId,
-              payment_method_type:
-                sanitizeText(transaction.payment_method_type) || "NEQUI",
-              reference,
-              status,
-            },
-            {
-              data: {
-                transaction: {
-                  amount_in_cents: amountInCents,
-                  currency: "COP",
-                  id: transactionId,
-                  payment_method_type:
-                    sanitizeText(transaction.payment_method_type) || "NEQUI",
-                  reference,
-                  status,
-                },
-              },
-              event: "transaction.direct_create",
-              timestamp: Date.now(),
-            }
-          );
-        }
-
-        if (!saved.count) return currentIntentResponse();
-        return NextResponse.json({
-          ok: true,
-          amount,
-          amountInCents,
-          paymentMode: "NEQUI_DIRECT",
-          reference,
-          status,
-          statusMessage,
-          transactionId,
-        });
-      } catch (error) {
-        if (error instanceof WompiNequiUnconfirmedError) {
-          // Keep the original reference available for reconciliation and
-          // reuse. A concurrent webhook always takes precedence.
-          await prisma.wompiPaymentIntent.updateMany({
-            where: pendingIntent,
-            data: {
-              status: "PENDING",
-              paymentMethodType: "NEQUI",
-              payload: { awaitingVerification: true },
-            },
-          });
-          console.warn("[wompi] Respuesta de Nequi pendiente de verificación por referencia.");
-          return currentIntentResponse();
-        }
-        const directError =
-          error instanceof Error
-            ? error.message
-            : "No se pudo crear la transaccion Nequi";
-        console.error("ERROR CREANDO PAGO NEQUI WOMPI:", error);
-        return buildNequiDirectErrorResponse(directError);
+        if (current) return nequiResponse(current.status, current.transactionId);
+      } catch {
+        console.warn("[wompi] Lectura de Nequi pendiente de verificación.");
       }
+      // Keep the original reference on the client even during a database outage.
+      return nequiResponse("PENDING");
+    };
+
+    const failedBeforeAcceptance = async (status: number) => {
+      const saved = await prisma.wompiPaymentIntent.updateMany({
+        where: pendingIntent,
+        data: {
+          status: "NEQUI_DIRECT_FAILED",
+          payload: { reason: "NEQUI_REQUEST_FAILED" },
+        },
+      });
+      if (!saved.count) return currentIntentResponse();
+      return NextResponse.json({
+        error: "No pudimos iniciar el pago con Nequi. Inténtalo más tarde.",
+        paymentMode: "NEQUI_DIRECT_ERROR",
+        reference,
+      }, { status });
+    };
+
+    if (!isWompiDirectApiConfigured()) return await failedBeforeAcceptance(503);
+
+    let transaction: Awaited<ReturnType<typeof createWompiNequiTransaction>>;
+    try {
+      transaction = await createWompiNequiTransaction({
+        amountInCents,
+        customerDocument: credit.clienteDocumento,
+        customerEmail,
+        customerName: credit.clienteNombre,
+        nequiPhone,
+        reference,
+      });
+    } catch (error) {
+      if (!(error instanceof WompiNequiUnconfirmedError)) {
+        console.warn("[wompi] No se pudo iniciar la solicitud de Nequi.");
+        return await failedBeforeAcceptance(502);
+      }
+      try {
+        await prisma.wompiPaymentIntent.updateMany({
+          where: pendingIntent,
+          data: { status: "PENDING", paymentMethodType: "NEQUI", payload: { awaitingVerification: true } },
+        });
+      } catch {
+        // CREATING_NEQUI is itself a durable, reconcilable reservation.
+        console.warn("[wompi] La solicitud de Nequi conserva su reserva original.");
+      }
+      return currentIntentResponse();
     }
 
-    if (wantsNequiDirect && !isWompiDirectApiConfigured()) {
-      return buildNequiDirectErrorResponse(
-        "Nequi directo no esta configurado. Falta WOMPI_PRIVATE_KEY en el servidor.",
-        503
-      );
+    // From here on, a local failure must never be interpreted as a failed
+    // charge. Only the conditional database write can be retried, never POST.
+    try {
+      const transactionId = sanitizeText(transaction.id);
+      const status = sanitizeText(transaction.status).toUpperCase() || "PENDING";
+      const payment = {
+        id: transactionId,
+        reference,
+        amount_in_cents: amountInCents,
+        currency: "COP",
+        payment_method_type: "NEQUI",
+        status,
+        ...(typeof transaction.created_at === "string" && { created_at: transaction.created_at }),
+        ...(typeof transaction.finalized_at === "string" && { finalized_at: transaction.finalized_at }),
+      };
+      const event = { event: "transaction.direct_create", data: { transaction: payment }, timestamp: Date.now() };
+      const save = () => prisma.wompiPaymentIntent.updateMany({
+        where: pendingIntent,
+        data: { status, transactionId, paymentMethodType: "NEQUI", payload: event },
+      });
+      const saved = await save().catch(() => save());
+      if (status === "APPROVED") {
+        // A PENDING notification may have won the write. Always pass a
+        // verified approval through the idempotent processor exactly once.
+        const result = await processApprovedWompiPayment(payment, event, { deferUnlock: true });
+        if (!result?.applied) return currentIntentResponse();
+      }
+      if (!saved.count) return currentIntentResponse();
+      return nequiResponse(status, transactionId);
+    } catch {
+      console.warn("[wompi] Aplicación de Nequi pendiente de conciliación.");
+      return currentIntentResponse();
     }
-
-    return buildCheckoutResponse();
-  } catch (error) {
-    console.error("ERROR CREANDO CHECKOUT WOMPI:", error);
+  } catch {
+    console.error("[wompi] No se pudo preparar el pago.");
     return NextResponse.json(
       { error: "No se pudo preparar el pago con Wompi" },
       { status: 500 }

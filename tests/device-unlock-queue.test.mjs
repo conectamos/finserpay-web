@@ -62,7 +62,7 @@ const queue = load("lib/device-unlock-queue.ts", {
 before(async () => {
   await db.exec(`
     CREATE TABLE "Credito" ("id" int PRIMARY KEY, "equipoMarca" text, "contratoSnapshot" jsonb);
-    CREATE TABLE "CreditoAbono" ("id" int PRIMARY KEY, "creditoId" int, valor float, estado text, "anuladoAt" timestamp);
+    CREATE TABLE "CreditoAbono" ("id" int PRIMARY KEY, "creditoId" int, valor float, estado text, "anuladoAt" timestamp, "fechaAbono" timestamp DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE "WompiPaymentIntent" (
       "id" int PRIMARY KEY, "creditoId" int, "processedAbonoId" int, "reference" text,
       "processedAt" timestamp, "updatedAt" timestamp, "status" text, currency text DEFAULT 'COP', "amountInCents" int DEFAULT 1000000
@@ -282,6 +282,18 @@ test("la recuperación filtra iPhone y Apple antes del límite y conserva la pri
   assert.equal(recovery.enqueued, 1);
   assert.equal((await sql`SELECT "creditoId" FROM "DeviceUnlockCommand"`)[0].creditoId, 3);
   assert.equal((await queue.recoverRecentApprovedWompiUnlockCommands()).checked, 0);
+});
+
+test("una revisión reciente no convierte en elegible un pago histórico sin fecha de procesamiento", async () => {
+  await seed(1);
+  await seed(2);
+  await sql`UPDATE "WompiPaymentIntent" SET "processedAt"=NULL, "updatedAt"=CURRENT_TIMESTAMP`;
+  await sql`UPDATE "CreditoAbono" SET "fechaAbono"=CURRENT_TIMESTAMP - INTERVAL '45 days' WHERE id=1`;
+  const recovery = await queue.recoverRecentApprovedWompiUnlockCommands();
+  assert.equal(recovery.checked, 1);
+  assert.equal(recovery.enqueued, 1);
+  assert.deepEqual((await sql`SELECT "creditoId" FROM "DeviceUnlockCommand"`).map(x => x.creditoId), [2]);
+  assert.deepEqual(calls, { queries: [], unlocks: [], writes: [] });
 });
 
 test("un abono anulado o eliminado no permite ejecutar ni recuperar una orden", async () => {
