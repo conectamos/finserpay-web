@@ -168,8 +168,8 @@ export function ProgressBar({
   );
 }
 
-export function DataTable({ children, className }: HTMLAttributes<HTMLDivElement>) {
-  return <div className={classes("fp-ui-table", className)}>{children}</div>;
+export function DataTable({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
+  return <div className={classes("fp-ui-table", className)} {...props} />;
 }
 
 export function EmptyState({

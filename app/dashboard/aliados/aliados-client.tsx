@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronLeft, ChevronRight, MapPin, Plus, Search, Store } from "lucide-react";
-import { Button, Card, DataTable, EmptyState, Input, LoadingState, PageHeader, Select, StatusPill, Tabs } from "@/app/_components/finser-ui";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { ArrowRight, ChevronLeft, ChevronRight, MapPin, MoreHorizontal, Plus, Search, Store } from "lucide-react";
+import { Button, Card, DataTable, EmptyState, Input, LoadingState, PageHeader, Select, Tabs } from "@/app/_components/finser-ui";
 import { normalizeAllyEmail, normalizeAllyWhatsApp } from "@/lib/ally-contact";
 import { AllyDetailPanel, NewAllyPanel, type AllyPanelFeedback, type NewAllyFields } from "./ally-panels";
 import {
@@ -112,13 +112,88 @@ function InternalOperations({ system }: { system: AliadoItem | null }) {
   );
 }
 
+function AllyAccessMenu({ ally, onManageAccess }: {
+  ally: AliadoItem;
+  onManageAccess: (ally: AliadoItem) => void;
+}) {
+  const menuId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const action = ally.activo ? "Desactivar" : "Reactivar";
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = () => {
+      if (menu.current?.matches(":popover-open")) menu.current.hidePopover();
+    };
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [open]);
+
+  function placeMenu(button: HTMLButtonElement) {
+    if (!menu.current) return;
+    trigger.current = button;
+    const rect = button.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom >= 60;
+    menu.current.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+    menu.current.style.top = below ? `${rect.bottom + 4}px` : "";
+    menu.current.style.bottom = below ? "" : `${window.innerHeight - rect.top + 4}px`;
+  }
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        className={styles.moreActions}
+        aria-label={`Más acciones de ${ally.nombre}`}
+        popoverTarget={menuId}
+        onClick={event => placeMenu(event.currentTarget)}
+      >
+        <MoreHorizontal size={20} aria-hidden="true" />
+      </Button>
+      <div
+        id={menuId}
+        ref={menu}
+        popover="auto"
+        className={styles.rowMenu}
+        role="group"
+        aria-label={`Acciones de ${ally.nombre}`}
+        onToggle={event => {
+          const isOpen = event.newState === "open";
+          setOpen(isOpen);
+          if (isOpen) event.currentTarget.querySelector("button")?.focus({ preventScroll: true });
+        }}
+      >
+        <Button
+          variant="ghost"
+          className={ally.activo ? styles.accessDanger : undefined}
+          aria-haspopup="dialog"
+          aria-label={`${action} ${ally.nombre}`}
+          onClick={() => {
+            menu.current?.hidePopover();
+            trigger.current?.focus({ preventScroll: true });
+            onManageAccess(ally);
+          }}
+        >
+          {action}
+        </Button>
+      </div>
+    </>
+  );
+}
+
 function AllyTable({ allies, onOpen, onManageAccess }: {
   allies: AliadoItem[];
   onOpen: (id: number) => void;
   onManageAccess?: (ally: AliadoItem) => void;
 }) {
   return (
-    <DataTable className={styles.tableWrap}>
+    <DataTable className={styles.tableWrap} role="region" aria-label="Directorio desplazable de aliados" tabIndex={0}>
       <table className={styles.table} aria-labelledby="registered-allies-title" role="table">
         <thead role="rowgroup">
           <tr role="row">
@@ -128,34 +203,31 @@ function AllyTable({ allies, onOpen, onManageAccess }: {
             <th scope="col" role="columnheader">Recaudos</th>
             <th scope="col" role="columnheader">Redesc. Android</th>
             <th scope="col" role="columnheader">Redesc. iPhone</th>
-            <th scope="col" role="columnheader"><span className={styles.srOnly}>Acciones</span></th>
+            <th scope="col" role="columnheader">Acción</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
           {allies.map(ally => <tr key={ally.id} role="row">
             <th scope="row" role="rowheader" className={styles.allyCell}>
               <div className={styles.identity}>
-                <span><strong>{ally.nombre}</strong><small>{ally.codigo || "Sin código"}</small></span>
-                <StatusPill tone={ally.activo ? "positive" : "neutral"}>{ally.activo ? "Activo" : "Inactivo"}</StatusPill>
+                <strong>{ally.nombre}</strong>
+                <div className={styles.allyMeta}>
+                  <small>{ally.codigo || "Sin código"}</small>
+                  <span className={styles.allyStatus} data-active={ally.activo}>{ally.activo ? "Activo" : "Inactivo"}</span>
+                </div>
               </div>
             </th>
-            <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Sedes</span>{formatNumber(ally.totalSedes)}</td>
-            <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Créditos</span>{formatNumber(ally.totalCreditos)}</td>
-            <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Recaudos</span>{formatNumber(ally.totalRecaudos)}</td>
-            <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">Android</span>{formatPercent(redescuentoPorPlataforma(ally, "android"))} %</td>
-            <td role="cell"><span className={styles.mobileLabel} aria-hidden="true">iPhone</span>{formatPercent(redescuentoPorPlataforma(ally, "iphone"))} %</td>
+            <td role="cell">{formatNumber(ally.totalSedes)}</td>
+            <td role="cell">{formatNumber(ally.totalCreditos)}</td>
+            <td role="cell">{formatNumber(ally.totalRecaudos)}</td>
+            <td role="cell">{formatPercent(redescuentoPorPlataforma(ally, "android"))} %</td>
+            <td role="cell">{formatPercent(redescuentoPorPlataforma(ally, "iphone"))} %</td>
             <td role="cell" className={styles.actionCell}>
               <div className={styles.rowActions}>
-                <Button variant="secondary" aria-haspopup="dialog" aria-label={`Ver detalle de ${ally.nombre}`} onClick={() => onOpen(ally.id)}>Ver detalle</Button>
-                {onManageAccess && <Button
-                  variant="ghost"
-                  className={ally.activo ? styles.accessDanger : undefined}
-                  aria-haspopup="dialog"
-                  aria-label={(ally.activo ? "Desactivar " : "Reactivar ") + ally.nombre}
-                  onClick={() => onManageAccess(ally)}
-                >
-                  {ally.activo ? "Desactivar" : "Reactivar"}
-                </Button>}
+                <Button variant="ghost" className={styles.detailLink} aria-haspopup="dialog" aria-label={`Ver detalle de ${ally.nombre}`} onClick={() => onOpen(ally.id)}>
+                  Ver detalle <ArrowRight size={16} aria-hidden="true" />
+                </Button>
+                {onManageAccess && <AllyAccessMenu ally={ally} onManageAccess={onManageAccess} />}
               </div>
             </td>
           </tr>)}
@@ -215,6 +287,7 @@ export default function AliadosClient() {
   const totals = commercialTotals(allies);
   const filtered = filterAllies(allies, query, status);
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const resultsLabel = filtered.length === 1 ? "aliado" : "aliados";
   const currentPage = Math.min(page, totalPages);
   const firstIndex = (currentPage - 1) * PAGE_SIZE;
   const visible = filtered.slice(firstIndex, firstIndex + PAGE_SIZE);
@@ -341,7 +414,6 @@ export default function AliadosClient() {
   return (
     <main className={styles.main}>
       <PageHeader className={styles.heading} title="Aliados y cobertura"
-        description="Administra aliados, condiciones de redescuento y sedes comerciales."
         actions={<>
           <Link href="/dashboard/sedes" className="fp-ui-button is-secondary"><MapPin size={17} aria-hidden="true" />Gestionar sedes</Link>
           {central && <Button aria-haspopup="dialog" disabled={loading} onClick={() => { setFeedback(null); setCreating(true); }}>
@@ -397,9 +469,10 @@ export default function AliadosClient() {
               action={allies.length ? <Button variant="secondary" onClick={() => { setQuery(""); setStatus("todos"); setPage(1); }}>Limpiar filtros</Button> : undefined}
             />}
             <footer className={styles.directoryFooter}>
-              <p role="status">{filtered.length
-                ? `${firstIndex + 1}–${firstIndex + visible.length} de ${formatNumber(filtered.length)} ${filtered.length === 1 ? "aliado" : "aliados"}`
-                : "0 aliados"}</p>
+              <p role="status">
+                {totalPages > 1 ? `${firstIndex + 1}–${firstIndex + visible.length} de ` : ""}
+                {formatNumber(filtered.length)} {resultsLabel}
+              </p>
               {totalPages > 1 && <nav className={styles.pages} aria-label="Páginas de aliados">
                 <Button variant="secondary" aria-label="Página anterior" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>
                   <ChevronLeft size={19} aria-hidden="true" />

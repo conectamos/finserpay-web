@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Bell, ChevronRight, CircleHelp, Home } from "lucide-react";
+import type { ReactNode } from "react";
 import FinserSupportLink from "@/app/_components/finser-support-link";
 
 function initials(value: string) {
@@ -17,23 +18,25 @@ export default function AdminWorkspaceTopbar({
   userName,
   userRole,
   accentAvatar = false,
+  homeLink,
 }: {
   current: string;
   parent: string;
   userName: string;
   userRole: string;
   accentAvatar?: boolean;
+  homeLink?: ReactNode;
 }) {
   return (
     <header className="fp-workspace-topbar">
       <nav className="flex min-w-0 items-center gap-2 text-sm text-[#667085]" aria-label="Ruta actual">
-        <Link
+        {homeLink ?? <Link
           href="/dashboard"
           className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-[#344054] transition hover:bg-[#f2f4f7]"
           aria-label="Ir al panel central"
         >
           <Home className="h-4 w-4" strokeWidth={1.9} />
-        </Link>
+        </Link>}
         <ChevronRight className="h-4 w-4 shrink-0 text-[#98a2b3]" strokeWidth={1.7} />
         <span className="truncate">{parent}</span>
         <ChevronRight className="h-4 w-4 shrink-0 text-[#98a2b3]" strokeWidth={1.7} />
