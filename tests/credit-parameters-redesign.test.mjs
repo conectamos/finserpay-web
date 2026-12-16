@@ -59,8 +59,9 @@ function mountConsole(sourceName, fetch, { renderTabChildren = false } = {}) {
       if (name === "react") return hooks;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
       if (name === "lucide-react" || name === "@/app/_components/finser-ui" || name === "./credit-parameters-ui") return controls;
-      if (name === "./credit-parameters.module.css") return { default: controls };
+      if (name === "./credit-parameters.module.css" || name === "./credit-parameter-allies.module.css") return { default: controls };
       if (name === "@/app/_components/finser-confirm-dialog") return { default: "ConfirmDialog" };
+      if (name === "@/app/_components/finser-side-panel") return { default: "FinserSidePanel" };
       if (name === "@/lib/datacredito/policy-band-removal") return removalModule.exports;
       if (name === "@/app/dashboard/parametros-credito/individual-credit-authorization-console") return { default: "IndividualCreditAuthorizationConsole" };
       if (name.endsWith("/manual-credit-cap-console") || name.endsWith("/second-credit-authorization-console")) {
@@ -241,15 +242,52 @@ function branchCatalog() {
   }));
   return value;
 }
+const configuredAllyPanel = (h) =>
+  h.all(node => node.type === "FinserSidePanel" && node.props.open && node.props.closeLabel === "Cerrar configuración")[0];
+async function closeBranchEditor(h) {
+  const panel = configuredAllyPanel(h);
+  if (panel) { panel.props.onClose(); await h.flush(); }
+}
 async function openBranchEditor(h, allyName = "Aliado Alfa QA") {
-  byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
-  h.find(node => node.type === "Button" && node.props["aria-label"] === `Distribuir cupo de ${allyName} por sedes`).props.onClick(); await h.flush();
+  const title = `Configurar ${allyName}`;
+  if (configuredAllyPanel(h)?.props.title === title) return;
+  await closeBranchEditor(h);
+  const tab = byId(h, "datacredito-assignments-tab");
+  if (!tab.props["aria-selected"]) { tab.props.onClick(); await h.flush(); }
+  h.find(node => node.type === "Button" && node.props["aria-label"] === title).props.onClick(); await h.flush();
+  assert.equal(configuredAllyPanel(h)?.props.title, title);
 }
 async function fillBranchDistribution(h, first = "12", second = "8") {
   byId(h, "branch-quota-enabled").props.onChange({ target: { checked: true } }); await h.flush();
   byId(h, "branch-quota-limit-101").props.onChange({ target: { value: first } });
   byId(h, "branch-quota-limit-102").props.onChange({ target: { value: second } }); await h.flush();
 }
+
+test("ally rows distinguish unlimited, blocked and positive quotas before opening their configuration", async () => {
+  const snapshot = branchCatalog();
+  const [withLimit, blocked] = snapshot.allies;
+  withLimit.branchQuotaEnabled = true;
+  blocked.dailyQueryLimit = 0;
+  blocked.dailyQueriesRemaining = 0;
+  snapshot.allies.push({
+    ...blocked, id: 3, name: "Aliado sin límite QA", code: "QA3",
+    dailyQueryLimit: null, dailyQueriesRemaining: null,
+  });
+  const h = mountPolicy(async () => Response.json(snapshot));
+  await h.flush();
+  byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  const row = (name) => h.find(node => node.type === "tr" && text(node).includes(name));
+  assert.match(text(row(withLimit.name)), /Distribución por sedes activa/);
+  assert.match(text(row(blocked.name)), /Consultas bloqueadas/);
+  assert.match(text(row("Aliado sin límite QA")), /Sin límite/);
+  const progress = h.all(node => node.type === "ProgressBar");
+  assert.equal(progress.length, 1, "Solo los cupos positivos muestran una barra");
+  assert.equal(progress[0].props.value, 15);
+  await openBranchEditor(h, blocked.name);
+  assert.equal(byId(h, "datacredito-daily-limit-2").props.value, "0");
+  await openBranchEditor(h, "Aliado sin límite QA");
+  assert.equal(byId(h, "datacredito-daily-limit-3").props.value, "");
+});
 
 test("branch distribution is opt-in and only opens a contextual editor without changing the shared quota", async () => {
   const requests = [], initial = branchCatalog();
@@ -345,10 +383,14 @@ test("branch drafts survive search, tab changes and a conflict without changing 
     return options?.method === "PATCH" ? Response.json({ ok: false, code: "BRANCH_DAILY_QUOTA_CONFLICT", error: "Conflicto", correlationId: "BRANCH-409" }, { status: 409 }) : Response.json(branchCatalog());
   });
   await h.flush(); await openBranchEditor(h); await fillBranchDistribution(h, "10", "5");
+  await closeBranchEditor(h);
   byId(h, "policy-assignment-search").props.onChange({ target: { value: "Beta" } }); await h.flush();
-  assert.equal(byId(h, "branch-quota-limit-101").props.value, "10");
+  assert.equal(h.all(node => node.props["aria-label"] === "Configurar Aliado Alfa QA").length, 0);
   byId(h, "datacredito-policies-tab").props.onClick(); await h.flush();
   byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  byId(h, "policy-assignment-search").props.onChange({ target: { value: "" } }); await h.flush();
+  await openBranchEditor(h);
+  assert.equal(byId(h, "branch-quota-limit-101").props.value, "10");
   byId(h, "branch-quota-save").props.onClick(); await h.flush();
   policyDialog(h, "Guardar cupos por sede").props.onConfirm(); await h.flush();
   assert.match(h.text(), /cambió en otra sesión/);
@@ -371,8 +413,9 @@ test("a committed branch save recovers through GET without resending and preserv
     }
     return Response.json(server);
   });
-  await h.flush(); await openBranchEditor(h); await fillBranchDistribution(h);
+  await h.flush(); await openBranchEditor(h, "Aliado Beta QA");
   h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Beta QA").props.onChange({ target: { value: "other" } }); await h.flush();
+  await openBranchEditor(h); await fillBranchDistribution(h);
   byId(h, "branch-quota-save").props.onClick(); await h.flush();
   const staleConfirm = policyDialog(h, "Guardar cupos por sede").props.onConfirm;
   staleConfirm(); await h.flush();
@@ -383,6 +426,7 @@ test("a committed branch save recovers through GET without resending and preserv
   assert.equal(recoveryFieldset(h).props.disabled, false);
   assert.equal(byId(h, "branch-quota-save").props.disabled, true);
   assert.equal(byId(h, "branch-quota-limit-101").props.value, "12");
+  await openBranchEditor(h, "Aliado Beta QA");
   assert.equal(h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Beta QA").props.value, "other");
   assert.equal(requests.filter(request => request.body?.action === "SET_BRANCH_DAILY_QUOTAS").length, 1);
 });
@@ -468,15 +512,23 @@ async function goCopyStep(h, destination) {
   assert.equal(currentCopyStep(h), destination);
   assertCreationFocus(h);
 }
-async function beginPolicyCopy(h, name = "Recuperar cartera", step = 3) {
-  policyButton(h, "Nueva política").props.onClick();
+async function beginPolicyCopy(h, name = "Recuperar cartera", step = 3, label = "Nueva política") {
+  policyButton(h, label).props.onClick();
   await h.flush();
   byId(h, "new-policy-name").props.onChange({ target: { value: name } });
   await h.flush();
   await goCopyStep(h, step);
 }
-async function enablePolicyEditing(h) {
-  const edit = h.all(node => node.type === "Button" && text(node).trim() === "Editar política")[0];
+function catalogPolicyRow(h, name) {
+  return h.find(node => node.type === "tr" && nodes(node).some(child => child.type === "strong" && text(child) === name));
+}
+async function openPolicyDetail(h, name) {
+  nodes(catalogPolicyRow(h, name)).find(node => node.type === "Button" && text(node).trim() === "Ver detalle").props.onClick();
+  await h.flush();
+}
+async function enablePolicyEditing(h, name) {
+  const edit = name ? nodes(catalogPolicyRow(h, name)).find(node => node.type === "Button" && text(node).trim() === "Editar política")
+    : h.all(node => node.type === "Button" && text(node).trim() === "Editar política")[0];
   if (edit) { edit.props.onClick(); await h.flush(); }
 }
 async function openCopyFinancialSettings(h) {
@@ -581,9 +633,10 @@ test("canceling an explicit policy edit preserves independent ally drafts withou
   const requests = [];
   const h = mountPolicy(async (url, options) => { requests.push({ url, options }); return Response.json(catalog()); });
   await h.flush();
-  byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  await openBranchEditor(h);
   h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA").props.onChange({ target: { value: "other" } });
   byId(h, "datacredito-daily-limit-1").props.onChange({ target: { value: "35" } }); await h.flush();
+  await closeBranchEditor(h);
   byId(h, "datacredito-policies-tab").props.onClick(); await h.flush();
   await enablePolicyEditing(h);
   policyButton(h, "Cancelar edición").props.onClick(); await h.flush();
@@ -598,7 +651,7 @@ test("canceling an explicit policy edit preserves independent ally drafts withou
   policyDialog(h, "Descartar edición de política").props.onConfirm(); await h.flush();
   assert.equal(h.all(node => typeof node.type === "function" && node.type.name === "PlatformEditor").length, 0);
   assert.equal(policyButton(h, "Editar política").props.disabled, false);
-  byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  await openBranchEditor(h);
   assert.equal(h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA").props.value, "other");
   assert.equal(byId(h, "datacredito-daily-limit-1").props.value, "35");
   assert.equal(requests.length, 1, "Descartar esta edición no recarga ni escribe los borradores de aliados");
@@ -650,11 +703,13 @@ test("duplicating isolates bands, finances and priorities and creates only the n
   const requestsBeforeAssignment = requests.length;
   policyButton(h, "Asignar a aliado").props.onClick(); await h.flush();
   assert.equal(byId(h, "datacredito-assignments-tab").props["aria-selected"], true);
+  await openBranchEditor(h);
   assert.equal(h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA").props.value, "general");
   assert.equal(requests.length, requestsBeforeAssignment, "El acceso a asignación no asigna ni guarda automáticamente");
   assert.equal(requests.filter(request => request.options?.method === "PATCH").length, 0);
+  await closeBranchEditor(h);
   byId(h, "datacredito-policies-tab").props.onClick(); await h.flush();
-  await enablePolicyEditing(h);
+  await enablePolicyEditing(h, "Recuperar cartera");
   assert.equal(platformEditor(h).props.bands.find(band => band.id === "android-high").maxFinancedAmount, "2500000");
   assert.equal(JSON.stringify(original), before);
 });
@@ -663,7 +718,7 @@ test("creation hides catalog controls and changing its source requires canceling
   const original = catalog(), before = JSON.stringify(original), requests = [];
   const h = mountPolicy(async (url, options) => { requests.push({ url, options }); return Response.json(original); });
   await h.flush();
-  assert.equal(h.find(node => node.type === "Select" && !node.props["aria-label"] && node.props.value === "general").props.value, "general");
+  assert.match(text(catalogPolicyRow(h, "Política general")), /Predeterminada.*v10/);
   assert.equal(policyButton(h, "Nueva política").props.disabled, false);
   assert.equal(policyButton(h, "Editar política").props.disabled, false);
   await beginPolicyCopy(h, "Mi nueva política");
@@ -680,13 +735,12 @@ test("creation hides catalog controls and changing its source requires canceling
   policyButton(h, "Cancelar").props.onClick(); await h.flush();
   policyDialog(h, "Descartar la nueva política").props.onConfirm(); await h.flush();
   assert.equal(h.all(node => node.props?.id === "policy-create-step-title").length, 0);
-  const select = () => h.find(node => node.type === "Select" && !node.props["aria-label"] && node.props.value === "general");
-  assert.equal(select().props.value, "general");
+  assert.match(text(catalogPolicyRow(h, "Política general")), /Predeterminada.*v10/);
   assert.equal(policyButton(h, "Nueva política").props.disabled, false);
   assert.equal(policyButton(h, "Editar política").props.disabled, false);
   assert.equal(JSON.stringify(original), before);
-  select().props.onChange({ target: { value: "other" } }); await h.flush();
-  await beginPolicyCopy(h, "Copia de otra política");
+  await openPolicyDetail(h, "Otra política");
+  await beginPolicyCopy(h, "Copia de otra política", 3, "Duplicar como nueva");
   assert.match(h.text(), /Base:.*Otra política.*versión 3.*política independiente/);
   assert.equal(platformEditor(h).props.bands.find(band => band.id === "android-high").initialPaymentPercentage, "20");
   assertCreationFocus(h);
@@ -824,8 +878,10 @@ test("a committed creation blocks resend and recovers its exact new profile thro
   policyButton(h, "Actualizar listado").props.onClick(); await h.flush();
   assert.equal(recoveryFieldset(h).props.disabled, false);
   assert.equal(h.all(node => node.props?.id === "new-policy-name").length, 0);
-  assert.equal(h.find(node => node.type === "Select" && node.props.value === "saved-copy").props.value, "saved-copy");
+  assert.match(text(catalogPolicyRow(h, "Copia guardada")), /v1/);
   assert.match(h.text(), /catálogo ya está actualizado/);
+  await beginPolicyCopy(h, "Copia de la política recuperada", 1);
+  assert.match(h.text(), /Base:.*Copia guardada.*versión 1/);
   assert.equal(requests.filter(request => request.options?.method === "POST").length, 1);
 });
 
@@ -878,9 +934,10 @@ for (const committedAction of ["ASSIGN_ALLY", "SET_ALLY_DAILY_QUOTA"]) {
       }
       return Response.json(server);
     });
-    await h.flush(); byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+    await h.flush(); await openBranchEditor(h);
     h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA").props.onChange({ target: { value: "other" } });
     byId(h, "datacredito-daily-limit-1").props.onChange({ target: { value: "35" } });
+    await h.flush(); await openBranchEditor(h, "Aliado Beta QA");
     h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Beta QA").props.onChange({ target: { value: "other" } });
     await h.flush();
     const save = () => h.find(node => node.type === "Button" && node.props["aria-describedby"] === "datacredito-assignment-save-help");
@@ -890,7 +947,9 @@ for (const committedAction of ["ASSIGN_ALLY", "SET_ALLY_DAILY_QUOTA"]) {
     assert.equal(recoveryFieldset(h).props.disabled, true);
     staleConfirm(); await h.flush();
     policyButton(h, "Actualizar listado").props.onClick(); await h.flush();
+    await openBranchEditor(h);
     assert.equal(byId(h, "datacredito-daily-limit-1").props.value, "35");
+    await openBranchEditor(h, "Aliado Beta QA");
     assert.equal(h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Beta QA").props.value, "other");
     save().props.onClick(); await h.flush();
     policyDialog(h, "Guardar políticas y cupos diarios").props.onConfirm(); await h.flush();
@@ -912,7 +971,7 @@ test("a committed retirement is displayed as saved and recovers the default sele
     return Response.json(server);
   });
   await h.flush();
-  h.find(node => node.type === "Select" && node.props.value === "general").props.onChange({ target: { value: "other" } }); await h.flush();
+  await openPolicyDetail(h, "Otra política");
   h.find(node => node.type === "Button" && node.props["aria-label"] === "Retirar política").props.onClick(); await h.flush();
   const staleConfirm = policyDialog(h, "Retirar política").props.onConfirm;
   staleConfirm(); await h.flush();
@@ -920,7 +979,9 @@ test("a committed retirement is displayed as saved and recovers the default sele
   assert.equal(recoveryFieldset(h).props.disabled, true);
   staleConfirm(); await h.flush();
   policyButton(h, "Actualizar listado").props.onClick(); await h.flush();
-  assert.equal(h.find(node => node.type === "Select" && node.props.value === "general").props.value, "general");
+  assert.match(text(catalogPolicyRow(h, "Otra política")), /Inactiva/);
+  await beginPolicyCopy(h, "Copia tras el retiro", 1);
+  assert.match(h.text(), /Base:.*Política general.*versión 10/);
   assert.equal(requests.filter(request => request.options?.method === "DELETE").length, 1);
 });
 
@@ -961,14 +1022,16 @@ test("ally search does not discard assignment or daily quota drafts and sends th
     }
     return Response.json(next);
   });
-  await h.flush(); byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  await h.flush(); await openBranchEditor(h);
   const allySelector = () => h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA");
   allySelector().props.onChange({ target: { value: "other" } });
   byId(h, "datacredito-daily-limit-1").props.onChange({ target: { value: "35" } }); await h.flush();
-  const query = () => h.find(node => node.type === "Input" && node.props.placeholder === "Nombre, código o política");
+  await closeBranchEditor(h);
+  const query = () => byId(h, "policy-assignment-search");
   query().props.onChange({ target: { value: "Beta" } }); await h.flush();
-  assert.equal(h.all(node => node.type === "Select" && String(node.props["aria-label"]).startsWith("Política para ")).length, 1);
+  assert.equal(h.all(node => node.type === "Button" && String(node.props["aria-label"]).startsWith("Configurar ")).length, 1);
   query().props.onChange({ target: { value: "" } }); await h.flush();
+  await openBranchEditor(h);
   assert.equal(allySelector().props.value, "other");
   assert.equal(byId(h, "datacredito-daily-limit-1").props.value, "35");
   h.find(node => node.type === "Button" && node.props["aria-describedby"] === "datacredito-assignment-save-help").props.onClick(); await h.flush();
@@ -1050,7 +1113,7 @@ test("partial ally save retains only the unfinished quota edit and retry does no
     }
     return Response.json(current);
   });
-  await h.flush(); byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  await h.flush(); await openBranchEditor(h);
   const selector = () => h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA");
   selector().props.onChange({ target: { value: "other" } });
   byId(h, "datacredito-daily-limit-1").props.onChange({ target: { value: "35" } }); await h.flush();
@@ -1148,7 +1211,7 @@ test("catalog reload locks the catalog selector and ally edits until the respons
     if (requests.length === 1) return Response.json(catalog());
     return await new Promise(resolve => { resolveRefresh = resolve; });
   });
-  await h.flush(); byId(h, "datacredito-assignments-tab").props.onClick(); await h.flush();
+  await h.flush(); await enablePolicyEditing(h); await openBranchEditor(h);
   const policySelector = () => h.find(node => node.type === "Select" && !node.props["aria-label"] && node.props.value === "general");
   const allySelector = () => h.find(node => node.type === "Select" && node.props["aria-label"] === "Política para Aliado Alfa QA");
   const save = () => h.find(node => node.type === "Button" && node.props["aria-describedby"] === "datacredito-assignment-save-help");
@@ -1168,9 +1231,12 @@ test("catalog reload locks the catalog selector and ally edits until the respons
   assert.equal(policyDialog(h, "Guardar políticas y cupos diarios").props.open, false);
   assert.equal(requests.length, 2);
   resolveRefresh(Response.json(catalog())); await h.flush();
-  assert.equal(policySelector().props.disabled, false);
   assert.equal(allySelector().props.disabled, false);
   assert.equal(byId(h, "datacredito-daily-limit-1").props.disabled, false);
+  await closeBranchEditor(h);
+  byId(h, "datacredito-policies-tab").props.onClick(); await h.flush();
+  await enablePolicyEditing(h);
+  assert.equal(policySelector().props.disabled, false);
   assert.equal(requests.length, 2);
 });
 

@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { LayoutGrid, Settings2 } from "lucide-react";
-import FinserBrand from "@/app/_components/finser-brand";
 import { requireCentralAdminDashboardAccess } from "@/lib/dashboard-access";
 import DatacreditoPolicyConsole from "./datacredito-policy-console";
 import styles from "./credit-parameters.module.css";
@@ -8,7 +7,7 @@ import styles from "./credit-parameters.module.css";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Políticas de crédito | FINSER PAY",
+  title: "Parámetros de crédito | FINSER PAY",
   description:
     "Configuración administrativa de las políticas DataCrédito y sus condiciones financieras",
 };
@@ -19,7 +18,9 @@ export default async function ParametrosCreditoPage() {
   return (
     <main className={styles.page}>
       <header className={styles.topbar}><div className={styles.topbarInner}>
-        <Link href="/dashboard" aria-label="FINSER PAY, ir al Dashboard"><FinserBrand wordmarkOnly accentPay compact showTagline={false} /></Link>
+        <Link href="/dashboard" className={styles.brand} aria-label="FINSER PAY, ir al Dashboard">
+          <span className={styles.wordmark} aria-hidden="true" />
+        </Link>
         <nav
           className={styles.topbarActions}
           aria-label="Accesos de administración"

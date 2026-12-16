@@ -1,7 +1,7 @@
 "use client";
 
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { RefreshCw, Search } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, EmptyState, Input, LoadingState, StatusPill } from "@/app/_components/finser-ui";
 import { ParameterDisclosure, ParameterHelp, ParameterSection } from "./credit-parameters-ui";
@@ -194,6 +194,16 @@ export default function SecondCreditAuthorizationConsole() {
   const authorization = lookup?.authorization;
   const authorizing = pendingMutation?.action === "AUTHORIZE";
   const reasonValid = reason.trim().length >= 5 && reason.trim().length <= 500;
+  const feedback = error ? (
+    <div role="alert" className={styles.error}>
+      <p>{error}</p>
+      {!busy && pendingMutation ? <Button variant="secondary" className="mt-3" onClick={() => setConfirmOpen(true)}>
+        <RefreshCw className="h-4 w-4" aria-hidden="true" /> Reintentar {pendingMutation.action === "AUTHORIZE" ? "autorización" : "revocación"}
+      </Button> : !busy && !lookup ? <Button variant="secondary" className="mt-3" disabled={!documentNumber} onClick={() => void search()}>
+        <RefreshCw className="h-4 w-4" aria-hidden="true" /> Reintentar consulta
+      </Button> : null}
+    </div>
+  ) : null;
 
   return (
     <section className={styles.tabContent} aria-label="Autorizaciones para segundo crédito">
@@ -204,78 +214,73 @@ export default function SecondCreditAuthorizationConsole() {
           administrador central puede registrar o revocar esta autorización.
         </ParameterHelp>
       }>
-        <form onSubmit={(event) => void search(event)} className={styles.lookup}>
-          <div className={styles.field}>
-            <label htmlFor="second-credit-document" className="mb-2 block text-sm font-bold">Buscar cédula exacta</label>
-            <Input id="second-credit-document" inputMode="numeric" autoComplete="off" maxLength={13}
-              value={documentNumber} onChange={(event) => updateDocument(event.target.value)} disabled={busy}
-              placeholder="Número de cédula" aria-describedby="second-credit-search-help" />
-          </div>
-          <Button type="submit" variant="secondary" disabled={busy || !documentNumber}>
-            <Search className="h-4 w-4" aria-hidden="true" /> {loading ? "Consultando..." : "Consultar cédula"}
-          </Button>
-        </form>
-        <p id="second-credit-search-help" className={styles.muted}>
-          Consulta y autorización para esta cédula.
-        </p>
+        <div className={styles.controlStack}>
+          <form onSubmit={(event) => void search(event)} className={styles.controlLookup}>
+            <label className={styles.field} htmlFor="second-credit-document">
+              Buscar cédula exacta
+              <Input id="second-credit-document" inputMode="numeric" autoComplete="off" maxLength={13}
+                value={documentNumber} onChange={(event) => updateDocument(event.target.value)} disabled={busy}
+                placeholder="Número de cédula" />
+            </label>
+            <Button type="submit" disabled={busy || !documentNumber}>
+              <Search className="h-4 w-4" aria-hidden="true" /> {loading ? "Consultando..." : "Consultar cédula"}
+            </Button>
+          </form>
+          {!lookup ? feedback : null}
+        </div>
       </ParameterSection>
 
-      {notice ? <div role="status" aria-live="polite" className={styles.notice}>{notice}</div> : null}
-      {error ? <div role="alert" className={styles.error}>
-        <p>{error}</p>
-        {!busy && pendingMutation ? <Button variant="secondary" className="mt-3" onClick={() => setConfirmOpen(true)}>
-          <RefreshCw className="h-4 w-4" aria-hidden="true" /> Reintentar {pendingMutation.action === "AUTHORIZE" ? "autorización" : "revocación"}
-        </Button> : !busy && !lookup ? <Button variant="secondary" className="mt-3" disabled={!documentNumber} onClick={() => void search()}>
-          <RefreshCw className="h-4 w-4" aria-hidden="true" /> Reintentar consulta
-        </Button> : null}
-      </div> : null}
-
       {loading ? <LoadingState label="Consultando créditos vigentes y autorización..." /> : lookup ? (
-        <>
-          <ParameterSection title={`Cédula terminada en ${lookup.documento.slice(-4)}`} action={
+        <ParameterSection title={`Cédula terminada en ${lookup.documento.slice(-4)}`} action={
             <StatusPill tone={authorization?.active ? "positive" : "neutral"}>
               {authorization?.active ? "Autorización activa · máximo 2" : "Sin autorización activa"}
             </StatusPill>
-          }>
-            <dl className={styles.compactMetrics}>
-              <div><dt>Créditos vigentes</dt><dd>{lookup.activeCredits} crédito(s) vigente(s)</dd></div>
-              <div><dt>Límite con autorización</dt><dd>2 créditos vigentes</dd></div>
-              <div><dt>Nueva solicitud</dt><dd>{lookup.canCreate ? "Permitida" : "Bloqueada"}</dd></div>
-            </dl>
-            {lookup.activeFolios.length ? <p className={`${styles.muted} break-words`}>Créditos vigentes: {lookup.activeFolios.join(", ")}</p> : null}
-            <p className={lookup.activeCredits >= 2 || !lookup.canCreate ? styles.warning : styles.muted}>
-              {lookup.activeCredits >= 2 ? "Ya tiene dos o más créditos vigentes. No puede crear otro aunque la autorización esté activa."
-                : lookup.canCreate ? "Puede solicitar un nuevo crédito, sujeto a las evaluaciones y aprobaciones vigentes."
-                  : "El crédito vigente bloquea una nueva solicitud. El administrador puede autorizar el segundo crédito."}
-            </p>
-            {authorization ? <ParameterDisclosure title="Última decisión" badge={`Versión ${authorization.version}`}>
-              <dl className={styles.compactMetrics}>
-                <div><dt>Actualización</dt><dd>{formatDate(authorization.updatedAt)}</dd></div>
-                <div><dt>Responsable</dt><dd>{authorization.updatedByName || "Sin registro"}</dd></div>
+        }>
+          <div className={styles.controlLayout}>
+            <div className={styles.controlStack}>
+              <dl className={styles.controlMetrics}>
+                <div><dt>Créditos vigentes</dt><dd>{lookup.activeCredits}</dd></div>
+                <div><dt>Límite con autorización</dt><dd>2 créditos vigentes</dd></div>
+                <div><dt>Nueva solicitud</dt><dd>{lookup.canCreate ? "Permitida" : "Bloqueada"}</dd></div>
               </dl>
-              <p className="whitespace-pre-wrap break-words"><strong>Último motivo:</strong> {authorization.reason}</p>
-            </ParameterDisclosure> : null}
-          </ParameterSection>
-          <ParameterSection title="Gestionar autorización" action={<ShieldCheck className="h-5 w-5" aria-hidden="true" />}>
-            <div className={styles.field}>
-              <label htmlFor="second-credit-reason" className="mb-2 block text-sm font-bold">Motivo de la decisión</label>
-              <textarea id="second-credit-reason" className="fp-ui-input min-h-24 w-full" rows={3} maxLength={500}
-                value={reason} disabled={busy} aria-describedby="second-credit-reason-help"
-                onChange={(event) => { setReason(event.target.value); setPendingMutation(null); setError(null); setNotice(null); }}
-                placeholder="Describe por qué autorizas o revocas el segundo crédito" />
-              <p id="second-credit-reason-help" className={styles.muted}>
-                De 5 a 500 caracteres. Se registra motivo, responsable y fecha.
+              {lookup.activeFolios.length ? <p className={styles.muted}>Créditos vigentes {lookup.activeFolios.join(", ")}</p> : null}
+              <p className={lookup.activeCredits >= 2 || !lookup.canCreate ? styles.warning : styles.muted}>
+                {lookup.activeCredits >= 2 ? "Ya tiene dos o más créditos vigentes. No puede crear otro aunque la autorización esté activa."
+                  : lookup.canCreate ? "Puede solicitar un nuevo crédito, sujeto a las evaluaciones y aprobaciones vigentes."
+                    : "El crédito vigente bloquea una nueva solicitud. El administrador puede autorizar el segundo crédito."}
               </p>
+              {authorization ? <ParameterDisclosure title="Última decisión" badge={`Versión ${authorization.version}`}>
+                <dl className={styles.controlMetrics}>
+                  <div><dt>Actualización</dt><dd>{formatDate(authorization.updatedAt)}</dd></div>
+                  <div><dt>Responsable</dt><dd>{authorization.updatedByName || "Sin registro"}</dd></div>
+                </dl>
+                <p className="mt-3 whitespace-pre-wrap break-words"><strong>Último motivo</strong> {authorization.reason}</p>
+              </ParameterDisclosure> : null}
             </div>
-            <div className={styles.actions}>
-              <Button variant={authorization?.active ? "danger" : "primary"}
-                disabled={busy || !reasonValid || Boolean(pendingMutation) || (!authorization?.active && lookup.activeCredits >= 2)}
-                onClick={() => prepareMutation(authorization?.active ? "REVOKE" : "AUTHORIZE")}>
-                {saving ? "Guardando..." : authorization?.active ? "Revocar autorización" : "Autorizar segundo crédito"}
-              </Button>
+            <div className={styles.controlEditor}>
+              <h4 className={styles.controlHeading}>Gestionar autorización</h4>
+              <div className={styles.field}>
+                <label htmlFor="second-credit-reason">Motivo de la decisión</label>
+                <textarea id="second-credit-reason" className="fp-ui-input resize-y" rows={3} maxLength={500}
+                  value={reason} disabled={busy} aria-describedby="second-credit-reason-help"
+                  onChange={(event) => { setReason(event.target.value); setPendingMutation(null); setError(null); setNotice(null); }}
+                  placeholder="Describe por qué autorizas o revocas el segundo crédito" />
+                <p id="second-credit-reason-help" className={styles.muted}>
+                  De 5 a 500 caracteres. Se registra motivo, responsable y fecha.
+                </p>
+              </div>
+              <div className={styles.actions}>
+                <Button variant={authorization?.active ? "danger" : "primary"}
+                  disabled={busy || !reasonValid || Boolean(pendingMutation) || (!authorization?.active && lookup.activeCredits >= 2)}
+                  onClick={() => prepareMutation(authorization?.active ? "REVOKE" : "AUTHORIZE")}>
+                  {saving ? "Guardando..." : authorization?.active ? "Revocar autorización" : "Autorizar segundo crédito"}
+                </Button>
+              </div>
+              {feedback}
+              {notice ? <div role="status" aria-live="polite" className={styles.notice}>{notice}</div> : null}
             </div>
-          </ParameterSection>
-        </>
+          </div>
+        </ParameterSection>
       ) : !error ? <EmptyState title="Consulta una cédula para autorizar un segundo crédito"
         description="Solo el administrador central puede gestionar la autorización." className={styles.empty} /> : null}
 

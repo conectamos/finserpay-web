@@ -102,7 +102,7 @@ test("el catalogo carga defaults V2 con perfiles mixtos y preserva bandas, mora 
     assert.deepEqual(profile.priorityRules, payload.profiles[index].priorityRules);
     assert.equal(profile.version, payload.profiles[index].version);
   });
-  assert.deepEqual(parsed.allies, payload.allies);
+  assert.deepEqual(parsed.allies, payload.allies.map(ally => ({ ...ally, branchQuotaEnabled: false, branches: [] })));
   assert.equal(JSON.stringify(payload), original);
 });
 

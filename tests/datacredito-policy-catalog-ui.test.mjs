@@ -38,7 +38,7 @@ test("usa una sola vista de edición basada en políticas", () => {
   assert.doesNotMatch(pageSource, /CreditParametersConsole/);
   assert.match(pageSource, /href="\/dashboard"/);
   assert.match(pageSource, /href="\/dashboard\/creditos"/);
-  assert.match(pageSource, /Políticas de crédito \| FINSER PAY/);
+  assert.match(pageSource, /Parámetros de crédito \| FINSER PAY/);
   assert.equal((consoleSource.match(/<h1\b/g) || []).length, 1);
   assert.doesNotMatch(consoleSource, /Fianza de banda legada/);
   assert.doesNotMatch(
@@ -98,13 +98,13 @@ test("guarda política y cupo diario por aliado con concurrencia optimista", () 
 });
 
 test("la consola conserva navegación accesible y estados responsivos", () => {
-  assert.match(consoleSource, /<Tabs\b[^>]*aria-label="Gestión de políticas DataCrédito"/);
+  assert.match(consoleSource, /<Tabs\b[^>]*aria-label="Vistas de parámetros de crédito"/);
   assert.match(consoleSource, /role="tab"/);
   assert.match(consoleSource, /role="tabpanel"/);
   assert.match(consoleSource, /aria-controls="datacredito-policies-panel"/);
   assert.match(consoleSource, /aria-controls="datacredito-assignments-panel"/);
   assert.match(consoleSource, /aria-controls="datacredito-document-limits-panel"/);
-  assert.match(consoleSource, /<DataTable className=\{styles\.table\}>/);
+  assert.match(consoleSource, /<DataTable className=\{[^\n]+styles\.table[^\n]+\}>/);
   assert.match(consoleSource, /aria-label=\{`Política para \$\{ally\.name\}`\}/);
 });
 
@@ -161,7 +161,7 @@ test("confirma crear, editar, desactivar y reactivar un cupo manual", () => {
 
 test("tolera aliados sin código y muestra un fallback legible", () => {
   assert.match(consoleSource, /code: string \| null/);
-  assert.match(consoleSource, /ally\.code \|\| "Sin código"/);
+  assert.match(consoleSource, /branchQuotaAlly\.code \|\| "Sin código"/);
   assert.match(consoleSource, /ally\.code \|\| ""/);
   assert.doesNotMatch(consoleSource, /!name \|\|\s*!code \|\|\s*!policyId/);
 });
@@ -184,7 +184,7 @@ test("bloquea duplicar un borrador y usa la fecha de la revisión publicada", ()
   );
   assert.match(
     consoleSource,
-    /!selectedProfile \|\| loading \|\| saving \|\| creating \|\| createOpen \|\| hasUnsavedChanges/
+    /disabled=\{policyActionDisabled \|\| hasUnsavedChanges \|\| Boolean\(pendingBandRemoval\)\}/
   );
   assert.match(consoleSource, /Publica los cambios o recarga para descartarlos/);
 });
