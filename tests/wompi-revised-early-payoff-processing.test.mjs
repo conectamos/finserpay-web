@@ -16,6 +16,7 @@ const payoffIntents = await jiti.import("../lib/wompi-early-payoff-intent.ts");
 const effectivePaymentDates = await jiti.import("../lib/wompi-effective-payment-date.ts");
 const nextPaymentDate = await jiti.import("../lib/credit-next-payment-date.ts");
 const factory = await jiti.import("../lib/credit-factory.ts");
+const { WompiNequiUnconfirmedError } = await jiti.import("../lib/wompi.ts");
 const source = readFileSync(new URL("../lib/wompi-payment-processing.ts", import.meta.url), "utf8");
 const output = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -63,7 +64,7 @@ function fixture() {
 }
 
 function harness(initial = fixture(), options = {}) {
-  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map() };
+  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map(), dispatches: 0 };
   const intentRead = () => ({ ...clone(state.intent), credito: clone(state.credit) });
   const tx = {
     $queryRaw: async (parts) => { state.locks.push(parts.join("?")); return [{ id: 7 }]; },
@@ -104,6 +105,8 @@ function harness(initial = fixture(), options = {}) {
       update: async (args) => { Object.assign(state.intent, clone(args.data)); return intentRead(); },
       updateMany: async (args) => {
         if (state.intent.processedAbonoId && args.where.processedAbonoId === null) return { count: 0 };
+        if (typeof args.where.status === "string" && state.intent.status !== args.where.status) return { count: 0 };
+        if ("transactionId" in args.where && state.intent.transactionId !== args.where.transactionId) return { count: 0 };
         Object.assign(state.intent, clone(args.data));
         return { count: 1 };
       },
@@ -119,7 +122,7 @@ function harness(initial = fixture(), options = {}) {
     },
   };
   const enqueue = async ({ commandKey }) => {
-    if (!state.unlocks.has(commandKey)) state.unlocks.set(commandKey, { id: "UNLOCK-TEST-1", status: "CONFIRMED" });
+    if (!state.unlocks.has(commandKey)) state.unlocks.set(commandKey, { id: "UNLOCK-TEST-1", status: options.queued ? "PENDING" : "CONFIRMED" });
     return state.unlocks.get(commandKey);
   };
   const dependencies = {
@@ -130,7 +133,14 @@ function harness(initial = fixture(), options = {}) {
     "@/lib/mass-credit-financial-components": massFinancial,
     "@/lib/wompi-early-payoff-intent": payoffIntents,
     "@/lib/wompi-effective-payment-date": effectivePaymentDates,
-    "@/lib/wompi": { fetchWompiTransaction: async () => {
+    "@/lib/wompi": {
+      fetchWompiTransactionsByReference: async (reference, { signal }) => {
+        assert.equal(reference, state.intent.reference);
+        assert.ok(signal instanceof AbortSignal);
+        if (!options.attempts) throw new Error("Provider unavailable");
+        return clone(options.attempts);
+      },
+      fetchWompiTransaction: async () => {
       if (!options.providerTransaction) throw new Error("Fecha de proveedor no disponible en la prueba");
       return clone(options.providerTransaction);
     } },
@@ -139,7 +149,10 @@ function harness(initial = fixture(), options = {}) {
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/device-unlock-queue": {
       ensureDeviceUnlockCommandTable: async () => {}, enqueueDeviceUnlockCommand: enqueue,
-      enqueueUnlockForCurrentCredit: enqueue, processDeviceUnlockCommand: async () => ({ status: "CONFIRMED" }),
+      enqueueUnlockForCurrentCredit: enqueue, processDeviceUnlockCommand: async () => {
+        state.dispatches++;
+        return { status: "CONFIRMED" };
+      },
     },
   };
   const loaded = { exports: {} };
@@ -151,11 +164,85 @@ function harness(initial = fixture(), options = {}) {
   async function process(overrides = {}, payloadOverrides = {}) {
     const transaction = { id: "WOMPI-TRANSACTION-TEST-1", reference: state.intent.reference,
       status: "APPROVED", amount_in_cents: state.intent.amountInCents, currency: "COP", payment_method_type: "NEQUI", ...overrides };
-    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated", ...payloadOverrides });
+    return loaded.exports.processApprovedWompiPayment(transaction, { data: { transaction }, event: "transaction.updated", ...payloadOverrides }, { deferUnlock: options.deferUnlock });
   }
   return { state, initial, process, repair: () => loaded.exports.repairProcessedWompiEarlyPayoffIntent(state.intent.id),
     recoverDate: transaction => loaded.exports.repairProcessedWompiEffectivePaymentDate(state.intent.id, transaction) };
 }
+
+function retryScenario(previous = "DECLINED", overrides = {}) {
+  const initial = fixture();
+  const intent = initial.intent;
+  intent.transactionId = "FIRST";
+  intent.status = previous;
+  const common = { reference: intent.reference, currency: "COP", amount_in_cents: intent.amountInCents };
+  const first = { ...common, id: "FIRST", status: previous, payment_method_type: "NEQUI" };
+  const second = { ...common, id: "SECOND", status: "APPROVED", payment_method_type: "PSE", ...overrides };
+  return { initial, first, second };
+}
+
+test("un reintento confirmado con otro ID y otro método aplica un abono, una caja y una orden", async () => {
+  for (const prior of ["DECLINED", "ERROR", "VOIDED"]) {
+    const { initial, first, second } = retryScenario(prior);
+    const flow = harness(initial, { attempts: [second, first], queued: true, deferUnlock: true });
+    const result = await flow.process(second);
+    assert.equal(result.applied, true);
+    assert.equal(flow.state.intent.status, "APPROVED");
+    assert.equal(flow.state.intent.transactionId, second.id);
+    assert.equal(flow.state.intent.paymentMethodType, "PSE");
+    assert.equal(flow.state.intent.payload.previousTransactionId, first.id);
+    assert.equal((await flow.process(second)).alreadyProcessed, true);
+    assert.equal(flow.state.receiptWrites.length, 1);
+    assert.equal(flow.state.caja.length, 1);
+    assert.equal(flow.state.unlocks.size, 1);
+    assert.equal(flow.state.dispatches, 0);
+  }
+});
+
+test("dos aprobaciones compitiendo por el mismo reintento conservan una sola aplicación", async () => {
+  const { initial, first, second } = retryScenario();
+  const flow = harness(initial, { attempts: [first, second], deferUnlock: true });
+  const results = await Promise.all([flow.process(second), flow.process(second)]);
+  assert.equal(results.filter(result => result.applied).length, 1);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+});
+
+test("una respuesta parcial, un importe diferente o dos aprobaciones no sustituyen un pago sin verificar", async () => {
+  const { initial, first, second } = retryScenario();
+  for (const attempts of [
+    [first], [second], [first, { ...second, reference: "FP-OTHER" }],
+    [first, { ...second, currency: "USD" }], [first, { ...second, amount_in_cents: 1 }],
+    [{ ...first, status: "PENDING" }, second], [{ ...first, status: "APPROVED" }, second],
+  ]) {
+    const flow = harness(initial, { attempts });
+    const outcome = await flow.process(second);
+    assert.equal(outcome.applied, false);
+    assert.equal(flow.state.intent.transactionId, first.id);
+    if (attempts[0].id === first.id && attempts[0].status === "APPROVED") {
+      assert.equal(flow.state.intent.status, "APPROVED_DUPLICATE_REVIEW_REQUIRED");
+    }
+    assertNoFinancialWrite(flow);
+    assert.equal(flow.state.unlocks.size, 0);
+  }
+  const offline = harness(initial);
+  await assert.rejects(offline.process(second), /Provider unavailable/);
+  assertNoFinancialWrite(offline);
+});
+
+test("webhook repetido conserva un abono, una caja, una orden y no espera al equipo", async () => {
+  const flow = harness(fixture(), { queued: true, deferUnlock: true });
+  assert.equal((await flow.process()).applied, true);
+  assert.equal((await flow.process()).alreadyProcessed, true);
+  assert.equal(flow.state.receiptWrites.length, 1);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.unlocks.size, 1);
+  assert.equal(flow.state.dispatches, 0);
+  const immediate = harness(fixture(), { queued: true });
+  assert.equal((await immediate.process()).applied, true);
+  assert.equal(immediate.state.dispatches, 1);
+});
 
 function assertNoFinancialWrite(flow) {
   assert.equal(flow.state.receiptWrites.length, 0);
@@ -368,11 +455,12 @@ const checkoutSource = readFileSync(new URL("../app/api/clientes/wompi-checkout/
 const checkoutOutput = ts.transpileModule(checkoutSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-function checkoutHarness(changeLockedState = () => {}) {
+function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}, onApproval, faults = {}) {
   const initial = fixture();
   const locked = { credit: clone(initial.credit), payments: clone(initial.payments) };
   changeLockedState(locked);
   const intents = [];
+  const logs = [];
   const providerCalls = [];
   const scopedReads = [];
   const locks = [];
@@ -381,9 +469,10 @@ function checkoutHarness(changeLockedState = () => {}) {
     credito: { findUnique: async () => clone(locked.credit) },
     creditoAbono: { findMany: async () => clone(locked.payments) },
     wompiPaymentIntent: {
-      findMany: async () => [],
+      findMany: async ({ where }) => clone(intents.filter(intent =>
+        !intent.processedAbonoId && where.status.in.includes(intent.status))),
       create: async (args) => {
-        const created = { id: 81, ...clone(args.data) };
+        const created = { id: 81 + intents.length, ...clone(args.data) };
         intents.push(created);
         return clone(created);
       },
@@ -394,11 +483,23 @@ function checkoutHarness(changeLockedState = () => {}) {
       scopedReads.push(snapshot(args.where));
       return { ...clone(initial.credit), abonos: clone(initial.payments) };
     } },
-    wompiPaymentIntent: { update: async (args) => {
-      const intent = intents.find((item) => item.id === args.where.id);
-      Object.assign(intent, clone(args.data));
-      return clone(intent);
-    } },
+    wompiPaymentIntent: {
+      findUnique: async ({ where }) => {
+        faults.read?.();
+        return clone(intents.find(item => item.id === where.id));
+      },
+      updateMany: async ({ where, data }) => {
+        const intent = intents.find(item => item.id === where.id);
+        faults.save?.(intent, data);
+        assert.equal(where.processedAbonoId, null);
+        assert.equal(where.status, "CREATING_NEQUI");
+        if (intent.processedAbonoId || where.status !== intent.status ||
+            (where.transactionId ?? null) !== (intent.transactionId ?? null)) return { count: 0 };
+        Object.assign(intent, clone(data));
+        faults.afterSave?.(intent);
+        return { count: 1 };
+      },
+    },
     $transaction: async (work) => work(tx),
   };
   const dependencies = {
@@ -408,29 +509,246 @@ function checkoutHarness(changeLockedState = () => {}) {
     "@/lib/credit-early-payoff": earlyPayoffs,
     "@/lib/credit-factory": factory,
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
-    "@/lib/wompi-payment-processing": { processApprovedWompiPayment: async () => { throw new Error("El proveedor simulado devuelve PENDING"); } },
+    "@/lib/wompi-payment-processing": { processApprovedWompiPayment: async transaction => {
+      if (!onApproval) throw new Error("El proveedor simulado devuelve PENDING");
+      return onApproval(intents[0], transaction);
+    } },
     "@/lib/wompi": {
+      WompiNequiUnconfirmedError,
       isWompiConfigured: () => true, isWompiDirectApiConfigured: () => true,
-      buildWompiCheckoutUrl: () => { throw new Error("Esta prueba usa Nequi directo"); },
+      buildWompiCheckoutUrl: () => "https://checkout.example.test/",
       createWompiNequiTransaction: async (args) => {
         providerCalls.push(snapshot(args));
-        return { id: "WOMPI-PENDING-TEST-1", status: "PENDING", payment_method_type: "NEQUI" };
+        const status = beforeResponse(intents[0]) || "PENDING";
+        return { id: "WOMPI-PENDING-TEST-1", status, payment_method_type: "NEQUI", status_message: faults.message };
       },
     },
   };
   const loaded = { exports: {} };
   runInNewContext(checkoutOutput, {
-    module: loaded, exports: loaded.exports, Date, Number, Request, Response, URL,
-    process: { env: {} }, console: { error() {} },
+    module: loaded, exports: loaded.exports, Date, Number, Request, Response, URL, Error,
+    process: { env: {} }, console: { error: (...a) => logs.push(a.map(String)), warn: (...a) => logs.push(a.map(String)) },
     require(name) { assert.ok(name in dependencies, "Dependencia de checkout no simulada: " + name); return dependencies[name]; },
   }, { filename: "app/api/clientes/wompi-checkout/route.ts" });
-  const post = () => loaded.exports.POST(new Request("https://finser.test/api/clientes/wompi-checkout", {
+  const post = (paymentMethod = "NEQUI", cuotaNumeros = []) => loaded.exports.POST(new Request("https://finser.test/api/clientes/wompi-checkout", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ creditoId: 7, documento: initial.credit.clienteDocumento,
-      paymentMethod: "NEQUI", paymentMode: "LIQUIDACION_ANTICIPADA", nequiPhone: "3001234567", acceptWompiTerms: true, cuotaNumeros: [] }),
+      paymentMethod, paymentMode: cuotaNumeros.length ? "CUOTAS" : "LIQUIDACION_ANTICIPADA",
+      nequiPhone: "3001234567", acceptWompiTerms: true, cuotaNumeros }),
   }));
-  return { initial, locked, intents, providerCalls, scopedReads, locks, post };
+  return { initial, locked, intents, providerCalls, scopedReads, logs, locks, post };
 }
+
+const internalMessage = "QA_PRIVATE_DIAGNOSTIC";
+for (const state of ["APPROVED", "PENDING"]) {
+  for (const phase of ["save", "afterSave"]) {
+    test(`Nequi ${state} conserva una sola referencia si falla ${phase} al persistir`, async () => {
+      let failed = false;
+      let processed = 0;
+      const flow = checkoutHarness(undefined, () => state, () => { processed++; }, {
+        [phase]() {
+          if (!failed) { failed = true; throw new Error(internalMessage); }
+        },
+        message: internalMessage,
+      });
+      const first = await flow.post();
+      const data = await first.json();
+      assert.equal(failed, true);
+      assert.equal(first.status, 200);
+      assert.equal(data.paymentMode, "NEQUI_DIRECT");
+      assert.equal(data.status, state);
+      assert.equal(processed, Number(state === "APPROVED"));
+      assert.equal(flow.intents[0].status, state);
+      const second = await (await flow.post()).json();
+      assert.equal(second.reference, data.reference);
+      assert.equal(flow.providerCalls.length, 1);
+      assert.equal(flow.intents.length, 1);
+      assert.ok(!JSON.stringify([data, second, flow.logs]).includes(internalMessage));
+    });
+  }
+}
+
+test("si la base sigue sin responder tras el envío, queda la reserva y se puede consultar la referencia", async () => {
+  const unavailable = () => { throw new Error(internalMessage); };
+  const flow = checkoutHarness(undefined, () => "APPROVED", undefined, { save: unavailable, read: unavailable });
+  const initial = await flow.post();
+  const first = await initial.json();
+  assert.equal(initial.status, 200);
+  assert.equal(first.status, "PENDING");
+  assert.equal(first.paymentMode, "NEQUI_DIRECT");
+  assert.equal(flow.intents[0].status, "CREATING_NEQUI");
+  assert.equal(flow.intents[0].paymentMethodType, "NEQUI");
+  const retry = await (await flow.post()).json();
+  assert.equal(first.reference, retry.reference);
+  assert.equal(flow.providerCalls.length, 1);
+  assert.ok(!JSON.stringify([first, retry, flow.logs]).includes(internalMessage));
+});
+
+test("la aprobación simultánea prevalece si falla el primer guardado local de Nequi", async () => {
+  let failed = false;
+  const flow = checkoutHarness(undefined, () => "PENDING", undefined, {
+    save(intent) {
+      if (failed) return;
+      failed = true;
+      Object.assign(intent, { status: "APPROVED", transactionId: "QA-APPROVED", processedAbonoId: 81 });
+      throw new Error(internalMessage);
+    },
+  });
+  const data = await (await flow.post()).json();
+  assert.equal(data.status, "APPROVED");
+  assert.equal(data.transactionId, "QA-APPROVED");
+  assert.equal(flow.intents[0].processedAbonoId, 81);
+  assert.ok(!JSON.stringify([data, flow.logs]).includes(internalMessage));
+});
+
+test("un fallo de aplicación posterior a la aprobación no habilita otro cobro", async () => {
+  const flow = checkoutHarness(undefined, () => "APPROVED", () => { throw new Error(internalMessage); });
+  const data = await (await flow.post()).json();
+  const retry = await (await flow.post()).json();
+  assert.equal(flow.intents[0].status, "APPROVED");
+  assert.equal(data.reference, retry.reference);
+  assert.equal(flow.providerCalls.length, 1);
+  assert.ok(!JSON.stringify([data, retry, flow.logs]).includes(internalMessage));
+});
+
+test("un error previo al cobro no expone el mensaje técnico ni impide una nueva solicitud", async () => {
+  const flow = checkoutHarness(undefined, () => { throw new Error(internalMessage); });
+  const response = await flow.post();
+  const data = await response.json();
+  assert.equal(response.status, 502);
+  assert.ok(data.error && data.reference);
+  assert.equal(flow.intents[0].status, "NEQUI_DIRECT_FAILED");
+  assert.ok(!JSON.stringify([data, flow.logs, flow.intents]).includes(internalMessage));
+  await flow.post();
+  assert.equal(flow.intents.length, 2);
+});
+
+test("cambiar de medio no habilita otro cobro mientras Nequi sigue pendiente o en revisión", async () => {
+  const flow = checkoutHarness();
+  const first = await (await flow.post()).json();
+  for (const status of ["PENDING","CREATING_NEQUI","PROCESSING_APPROVED","APPROVED","APPROVED_REVIEW_REQUIRED","AMOUNT_MISMATCH","APPROVED_DUPLICATE_REVIEW_REQUIRED"]) {
+    flow.intents[0].status = status;
+    const other = await flow.post("CHECKOUT");
+    assert.equal(other.status, 409, status);
+    assert.equal((await other.json()).reference, first.reference);
+    assert.equal(flow.intents.length, 1);
+  }
+  assert.equal(flow.providerCalls.length, 1);
+});
+
+test("una cuota ordinaria conserva su reserva si fallan tanto la red como el registro de la incertidumbre", async () => {
+  const flow = checkoutHarness(undefined, () => { throw new WompiNequiUnconfirmedError(internalMessage); },
+    undefined, { save() { throw new Error(internalMessage); } });
+  const ordinary = () => flow.post("NEQUI", [4]);
+  const first = await (await ordinary()).json();
+  const repeated = await (await ordinary()).json();
+  assert.equal(first.status, "PENDING");
+  assert.equal(first.reference, repeated.reference);
+  assert.equal(repeated.reused, true);
+  assert.equal(flow.providerCalls.length, 1);
+  assert.deepEqual(snapshot(flow.intents[0].cuotaNumeros), [4]);
+  assert.ok(!JSON.stringify([first, repeated, flow.logs]).includes(internalMessage));
+});
+
+test("el checkout alojado conserva su enlace y la misma referencia si todavía no se ha enviado un cobro", async () => {
+  const flow = checkoutHarness();
+  const first = await (await flow.post("CHECKOUT")).json();
+  const second = await (await flow.post("CHECKOUT")).json();
+  assert.equal(first.paymentMode, "CHECKOUT");
+  assert.equal(first.checkoutUrl, "https://checkout.example.test/");
+  assert.equal(second.reference, first.reference);
+  assert.equal(flow.intents.length, 1);
+  assert.equal(flow.providerCalls.length, 0);
+});
+
+test("un error al guardar la aprobación y dos avisos posteriores dejan un abono, un ingreso y una orden", async () => {
+  let writes = 0;
+  let accounting;
+  const flow = checkoutHarness(undefined, () => "APPROVED", async (intent, transaction) => {
+    const initial = fixture();
+    Object.assign(initial.intent, clone(intent));
+    accounting = harness(initial, { queued: true, deferUnlock: true });
+    return accounting.process(transaction, { event: "transaction.direct_create" });
+  }, { save() { if (++writes === 1) throw new Error(internalMessage); } });
+  const response = await (await flow.post()).json();
+  assert.equal(response.status, "APPROVED");
+  assert.equal(writes, 2);
+  assert.equal(flow.providerCalls.length, 1);
+  for (let i = 0; i < 2; i++) {
+    const replay = await accounting.process({ id: response.transactionId });
+    assert.equal(replay.alreadyProcessed, true);
+  }
+  assert.equal(accounting.state.receiptWrites.length, 1);
+  assert.equal(accounting.state.caja.length, 1);
+  assert.equal(accounting.state.unlocks.size, 1);
+  assert.equal(accounting.state.dispatches, 0);
+});
+
+test("un rechazo definitivo permite un nuevo pago con una nueva referencia", async () => {
+  const flow = checkoutHarness(undefined, () => "DECLINED");
+  await flow.post();
+  await flow.post();
+  assert.equal(flow.providerCalls.length, 2);
+  assert.equal(flow.intents.length, 2);
+});
+
+test("la respuesta incierta de Nequi conserva la referencia y un segundo clic no repite el cobro", async () => {
+  const flow = checkoutHarness(undefined, () => { throw new WompiNequiUnconfirmedError("timeout"); });
+  const first = await (await flow.post()).json();
+  assert.equal(first.status, "PENDING");
+  assert.equal(flow.intents[0].paymentMethodType, "NEQUI");
+  assert.equal(flow.intents[0].payload.awaitingVerification, true);
+  assert.ok(!flow.intents[0].processedAbonoId);
+  const second = await (await flow.post()).json();
+  assert.equal(second.reference, first.reference);
+  assert.equal(second.reused, true);
+  assert.equal(flow.intents.length, 1);
+  assert.equal(flow.providerCalls.length, 1);
+});
+
+test("una aprobación por aviso prevalece sobre una respuesta incierta de Nequi", async () => {
+  const flow = checkoutHarness(undefined, intent => {
+    Object.assign(intent, { status: "APPROVED", transactionId: "qa-approved", processedAbonoId: 88 });
+    throw new WompiNequiUnconfirmedError("timeout");
+  });
+  const result = await (await flow.post()).json();
+  assert.equal(result.status, "APPROVED");
+  assert.equal(result.transactionId, "qa-approved");
+  assert.equal(flow.intents[0].processedAbonoId, 88);
+});
+
+test("la aprobación directa se procesa si antes llegó una notificación pendiente", async () => {
+  let processed = 0;
+  const flow = checkoutHarness(undefined, intent => {
+    Object.assign(intent, { status: "PENDING", transactionId: "WOMPI-PENDING-TEST-1" });
+    return "APPROVED";
+  }, (intent, transaction) => {
+    assert.equal(transaction.id, intent.transactionId);
+    processed++;
+    Object.assign(intent, { status: "APPROVED", processedAbonoId: 88 });
+  });
+  const response = await flow.post();
+  assert.equal((await response.json()).status, "APPROVED");
+  assert.equal(flow.intents[0].processedAbonoId, 88);
+  assert.equal(processed, 1);
+});
+
+test("Nequi no revierte un pago confirmado si llega tarde la respuesta inicial o falla la conexión", async () => {
+  for (const fails of [false, true]) {
+    const flow = checkoutHarness(undefined, intent => {
+      Object.assign(intent, { status: "APPROVED", transactionId: "test-approved", processedAbonoId: 91 });
+      if (fails) throw new Error("synthetic timeout");
+    });
+    const response = await flow.post();
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.status, "APPROVED");
+    assert.equal(data.transactionId, "test-approved");
+    assert.equal(flow.intents[0].status, "APPROVED");
+    assert.equal(flow.intents[0].processedAbonoId, 91);
+    assert.equal(flow.providerCalls.length, 1);
+  }
+});
 
 test("checkout crea una intención por capital real revisado y guarda revisión y recaudo cotizados", async () => {
   const flow = checkoutHarness();

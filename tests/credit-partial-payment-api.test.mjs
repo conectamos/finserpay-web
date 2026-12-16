@@ -78,8 +78,11 @@ function harness(options = {}) {
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map([[7, "QA-00007"]]) },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/device-unlock-queue": {
-      enqueueUnlockForCurrentCredit: async input => { state.unlocks.push(input); return { id: 1, status: "CONFIRMED" }; },
-      processDeviceUnlockCommand: async () => ({ confirmed: true }),
+      enqueueUnlockForCurrentCredit: async input => {
+        state.unlocks.push(input);
+        return { id: 1, status: options.unlockResult ? "PENDING" : "CONFIRMED" };
+      },
+      processDeviceUnlockCommand: async () => options.unlockResult ?? { confirmed: true },
     },
     "@/lib/equality-zero-touch": { isEqualityConfigured: () => false },
     "@/lib/equality-device-meta": {},
@@ -99,6 +102,19 @@ function harness(options = {}) {
     get: () => loaded.exports.GET(new Request("https://test.invalid/api/creditos/7/abonos"), context),
   };
 }
+
+test("la liquidación con equipo liberado registra el pago e informa de la revisión manual", async () => {
+  const flow = harness({ unlockResult: { confirmed: false, status: "REVIEW_REQUIRED", reason: "DEVICE_RELEASED" } });
+  const response = await flow.post({ valor: 4_348_600, cuotaNumeros: Array.from({ length: 34 }, (_, i) => i + 3) });
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.payments.length, 3);
+  assert.equal(flow.state.unlocks.length, 1);
+  assert.equal(result.automation.action, "REVIEW_REQUIRED");
+  assert.match(result.automation.message, /revisión manual/i);
+  assert.equal(result.automation.remote, null);
+});
 
 test("100000 sobre una cuota de 127900 guarda abono, caja e historial y deja 27900 pendientes", async () => {
   const flow = harness();

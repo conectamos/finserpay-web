@@ -48,6 +48,9 @@ export type WompiPaymentEventPayload = {
     transaction?: WompiPaymentTransaction;
   };
   event?: string;
+  source?: "webhook";
+  webhookTimestamp?: number | string;
+  previousTransactionId?: string;
   signature?: {
     checksum?: string;
     properties?: string[];
@@ -227,6 +230,7 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
   creditoId: number;
   intentId: number;
   reference: string;
+  deferUnlock?: boolean;
 }) {
   const command = await enqueueUnlockForCurrentCredit({
     commandKey: `WOMPI:${options.intentId}:${options.abonoId}`,
@@ -235,7 +239,7 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
     sourceReference: options.reference,
   });
 
-  if (!command || command.status === "CONFIRMED") {
+  if (!command || command.status === "CONFIRMED" || options.deferUnlock) {
     return {
       status: command?.status || "NOT_ENQUEUED",
     };
@@ -245,31 +249,25 @@ async function ensureAndTryApprovedPaymentUnlock(options: {
     const result = await processDeviceUnlockCommand(command.id);
 
     if (result.status === "RETRY") {
-      console.warn(
-        `[wompi-unlock] Desbloqueo pendiente de confirmacion para credito ${options.creditoId}:`,
-        result.reason
-      );
+      console.warn("[wompi-unlock] Desbloqueo pendiente de confirmación.");
     }
 
     return {
       reason: result.reason,
       status: result.status,
     };
-  } catch (error) {
-    console.error(
-      `[wompi-unlock] La orden ${command.id} quedo en cola para reintento:`,
-      error
-    );
-
+  } catch {
+    console.error("[wompi-unlock] La orden quedó en cola para reintento.");
     return {
-      reason: error instanceof Error ? error.message : "Error desconocido",
+      reason: "UNLOCK_PENDING",
       status: "RETRY",
     };
   }
 }
 
 export async function repairProcessedWompiEarlyPayoffIntent(
-  intentId: number
+  intentId: number,
+  options: { deferUnlock?: boolean } = {}
 ): Promise<WompiEarlyPayoffRepairResult> {
   await ensureCreditAbonoAuditColumns();
   await ensureDeviceUnlockCommandTable();
@@ -580,6 +578,7 @@ export async function repairProcessedWompiEarlyPayoffIntent(
     unlockResult = await ensureAndTryApprovedPaymentUnlock({
       abonoId: result.abonoId,
       creditoId: result.creditoId,
+      deferUnlock: options.deferUnlock,
       intentId,
       reference: result.reference || "",
     });
@@ -594,7 +593,10 @@ export async function repairProcessedWompiEarlyPayoffIntent(
     : result;
 }
 
-export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
+export async function repairRecentProcessedWompiEarlyPayoffs(
+  limit = 200,
+  options: { deferUnlock?: boolean; deadlineAt?: number } = {}
+) {
   const safeLimit = Math.min(Math.max(Math.trunc(limit) || 200, 1), 500);
   const cutoff = new Date(Date.now() - 1000 * 60 * 60 * 24 * 90);
   const intents = await prisma.wompiPaymentIntent.findMany({
@@ -625,11 +627,12 @@ export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
   const results: WompiEarlyPayoffRepairResult[] = [];
 
   for (const intent of candidates) {
-    results.push(await repairProcessedWompiEarlyPayoffIntent(intent.id));
+    if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) break;
+    results.push(await repairProcessedWompiEarlyPayoffIntent(intent.id, options));
   }
 
   return {
-    checked: candidates.length,
+    checked: results.length,
     alreadyFinalized: results.filter(
       (item) => item.action === "ALREADY_FINALIZED"
     ).length,
@@ -643,7 +646,8 @@ export async function repairRecentProcessedWompiEarlyPayoffs(limit = 200) {
 
 export async function processApprovedWompiPayment(
   transaction: WompiPaymentTransaction | undefined,
-  payload: WompiPaymentEventPayload
+  payload: WompiPaymentEventPayload,
+  options: { deferUnlock?: boolean } = {}
 ): Promise<WompiPaymentProcessingResult> {
   if (!transaction?.reference) {
     return { applied: false, status: "NO_REFERENCE" };
@@ -693,33 +697,68 @@ export async function processApprovedWompiPayment(
   const receivedTransactionId = String(transaction.id || "").trim();
   const storedTransactionId = String(intent.transactionId || "").trim();
 
-  if (
-    receivedTransactionId &&
-    storedTransactionId &&
-    receivedTransactionId !== storedTransactionId
-  ) {
-    await prisma.wompiPaymentIntent.update({
-      where: { id: intent.id },
-      data: {
-        ...(intent.processedAbonoId
-          ? { status: WOMPI_DUPLICATE_REVIEW_STATUS }
-          : {}),
-        payload: buildDuplicateTransactionReviewPayload({
-          duplicatePayload: payload,
-          duplicateTransactionId: receivedTransactionId,
-          originalTransactionId: storedTransactionId,
-        }),
-      },
-    });
+  // Checkout retries may have a different transaction ID for a single
+  // reference. Never replace an applied or in-flight payment.
+  let replacingFailedAttempt = false;
+  if (receivedTransactionId && storedTransactionId && receivedTransactionId !== storedTransactionId) {
+    if (!intent.processedAbonoId && intent.status !== WOMPI_DUPLICATE_REVIEW_STATUS) {
+      if (intent.status === "PROCESSING_APPROVED") {
+        return { applied: false, status: "PROCESSING_APPROVED", intentId: intent.id };
+      }
+      const { fetchWompiTransactionsByReference } = await import("@/lib/wompi");
+      const rows = await fetchWompiTransactionsByReference(intent.reference, {
+        signal: AbortSignal.timeout(5000),
+      });
+      const sameReference = rows.filter(row => row.reference === intent.reference);
+      const previous = sameReference.find(row => row.id === storedTransactionId);
+      const approved = sameReference.filter(row => row.status === "APPROVED");
+      const next = approved.find(row => row.id === receivedTransactionId);
+      if (!previous || !next || !["DECLINED", "ERROR", "VOIDED", "APPROVED"].includes(previous.status || "")) {
+        return { applied: false, status: "RETRY_NOT_VERIFIED", intentId: intent.id };
+      }
+      if (approved.length === 1 && previous.status !== "APPROVED") {
+        if (next.currency !== intent.currency || next.amount_in_cents !== intent.amountInCents ||
+            transaction.currency !== next.currency || transaction.amount_in_cents !== next.amount_in_cents) {
+          return { applied: false, status: "RETRY_VALUE_CONFLICT", intentId: intent.id };
+        }
+        replacingFailedAttempt = true;
+        transaction = next;
+        payload = {
+          event: "transaction.status_check", timestamp: Date.now(), data: { transaction: next },
+          source: payload.source, webhookTimestamp: payload.webhookTimestamp,
+          previousTransactionId: storedTransactionId,
+        };
+      }
+    }
 
-    return {
-      abonoId: intent.processedAbonoId,
-      alreadyProcessed: Boolean(intent.processedAbonoId),
-      applied: false,
-      intentId: intent.id,
-      reason: "DUPLICATE_APPROVED_TRANSACTION_REQUIRES_REVIEW",
-      status: WOMPI_DUPLICATE_REVIEW_STATUS,
-    };
+    if (!replacingFailedAttempt) {
+      const saved = await prisma.wompiPaymentIntent.updateMany({
+        where: {
+          id: intent.id, transactionId: intent.transactionId, status: intent.status,
+          processedAbonoId: intent.processedAbonoId,
+        },
+        data: {
+          status: WOMPI_DUPLICATE_REVIEW_STATUS,
+          payload: buildDuplicateTransactionReviewPayload({
+            duplicatePayload: payload,
+            duplicateTransactionId: receivedTransactionId,
+            originalTransactionId: storedTransactionId,
+          }),
+        },
+      });
+      if (!saved.count) return { applied: false, status: "INTENT_CHANGED", intentId: intent.id };
+      return {
+        abonoId: intent.processedAbonoId,
+        alreadyProcessed: Boolean(intent.processedAbonoId),
+        applied: false, intentId: intent.id,
+        reason: "DUPLICATE_APPROVED_TRANSACTION_REQUIRES_REVIEW",
+        status: WOMPI_DUPLICATE_REVIEW_STATUS,
+      };
+    }
+  }
+
+  if (!intent.processedAbonoId && intent.status === WOMPI_DUPLICATE_REVIEW_STATUS) {
+    return { applied: false, status: WOMPI_DUPLICATE_REVIEW_STATUS, intentId: intent.id };
   }
 
   if (intent.processedAbonoId) {
@@ -732,10 +771,11 @@ export async function processApprovedWompiPayment(
       intent.cuotaNumeros,
       intent.reference
     )
-      ? await repairProcessedWompiEarlyPayoffIntent(intent.id)
+      ? await repairProcessedWompiEarlyPayoffIntent(intent.id, options)
       : null;
 
     await ensureAndTryApprovedPaymentUnlock({
+      deferUnlock: options.deferUnlock,
       abonoId: intent.processedAbonoId,
       creditoId: intent.creditoId,
       intentId: intent.id,
@@ -761,8 +801,13 @@ export async function processApprovedWompiPayment(
     Number(transaction.amount_in_cents || 0) !== intent.amountInCents ||
     String(transaction.currency || "COP").toUpperCase() !== intent.currency
   ) {
-    await prisma.wompiPaymentIntent.update({
-      where: { id: intent.id },
+    const recorded = await prisma.wompiPaymentIntent.updateMany({
+      where: {
+        id: intent.id,
+        processedAbonoId: null,
+        transactionId: intent.transactionId,
+        status: { equals: intent.status, not: "PROCESSING_APPROVED" },
+      },
       data: {
         status: "AMOUNT_MISMATCH",
         transactionId: transaction.id || intent.transactionId,
@@ -772,6 +817,9 @@ export async function processApprovedWompiPayment(
       },
     });
 
+    if (!recorded.count) {
+      return { applied: false, intentId: intent.id, status: "INTENT_CHANGED" };
+    }
     return {
       applied: false,
       intentId: intent.id,
@@ -783,6 +831,8 @@ export async function processApprovedWompiPayment(
   const claim = await prisma.wompiPaymentIntent.updateMany({
     where: {
       id: intent.id,
+      transactionId: intent.transactionId,
+      status: intent.status,
       processedAbonoId: null,
       OR: [
         {
@@ -799,6 +849,7 @@ export async function processApprovedWompiPayment(
     },
     data: {
       status: "PROCESSING_APPROVED",
+      ...(replacingFailedAttempt ? { payload: payload as Prisma.InputJsonValue } : {}),
       transactionId: transaction.id || intent.transactionId,
       paymentMethodType:
         transaction.payment_method_type || intent.paymentMethodType,
@@ -823,28 +874,9 @@ export async function processApprovedWompiPayment(
     );
 
     if (current && duplicateTransaction) {
-      await prisma.wompiPaymentIntent.update({
-        where: { id: intent.id },
-        data: {
-          ...(current.processedAbonoId
-            ? { status: WOMPI_DUPLICATE_REVIEW_STATUS }
-            : {}),
-          payload: buildDuplicateTransactionReviewPayload({
-            duplicatePayload: payload,
-            duplicateTransactionId: receivedTransactionId,
-            originalTransactionId: currentTransactionId,
-          }),
-        },
-      });
-
-      return {
-        abonoId: current.processedAbonoId,
-        alreadyProcessed: Boolean(current.processedAbonoId),
-        applied: false,
-        intentId: intent.id,
-        reason: "DUPLICATE_APPROVED_TRANSACTION_REQUIRES_REVIEW",
-        status: WOMPI_DUPLICATE_REVIEW_STATUS,
-      };
+      // Another attempt won the compare-and-set. Retry from a fresh snapshot
+      // instead of deciding whether it is a duplicate from stale data.
+      return { applied: false, status: "INTENT_CHANGED", intentId: intent.id };
     }
 
     return {
@@ -931,6 +963,7 @@ export async function processApprovedWompiPayment(
     });
     if (effective) await repairUnverifiedEffectivePaymentDate(existingReferencePayment.id, intent.creditoId, intent.amountInCents / 100, effective);
     await ensureAndTryApprovedPaymentUnlock({
+      deferUnlock: options.deferUnlock,
       abonoId: existingReferencePayment.id,
       creditoId: intent.creditoId,
       intentId: intent.id,
@@ -976,6 +1009,7 @@ export async function processApprovedWompiPayment(
       select: {
         clienteNombre: true,
         deviceUid: true,
+        equipoMarca: true,
         estado: true,
         fechaPrimerPago: true,
         fechaProximoPago: true,
@@ -1297,6 +1331,8 @@ export async function processApprovedWompiPayment(
           client: tx,
           commandKey: `WOMPI:${intent.id}:${created.id}`,
           creditoId: intent.creditoId,
+          contratoSnapshot: lockedCredit.contratoSnapshot,
+          equipoMarca: lockedCredit.equipoMarca,
           deviceUid: lockedCredit.deviceUid,
           source: "WOMPI",
           sourceReference: intent.reference,
@@ -1366,23 +1402,19 @@ export async function processApprovedWompiPayment(
     };
   }
 
-  if (transactionResult.unlockCommandId) {
+  // A webhook can acknowledge the committed payment while the durable queue
+  // handles Trustonic. Other entry points retain their immediate attempt.
+  if (transactionResult.unlockCommandId && !options.deferUnlock) {
     try {
       const result = await processDeviceUnlockCommand(
         transactionResult.unlockCommandId
       );
 
       if (result.status === "RETRY") {
-        console.warn(
-          `[wompi-unlock] Pago ${intent.reference} aplicado; desbloqueo pendiente de confirmacion:`,
-          result.reason
-        );
+        console.warn("[wompi-unlock] Pago aplicado con desbloqueo pendiente de confirmación.");
       }
-    } catch (error) {
-      console.error(
-        `[wompi-unlock] Pago ${intent.reference} aplicado; la orden ${transactionResult.unlockCommandId} sigue persistida:`,
-        error
-      );
+    } catch {
+      console.error("[wompi-unlock] Pago aplicado con orden persistida para reintento.");
     }
   }
 

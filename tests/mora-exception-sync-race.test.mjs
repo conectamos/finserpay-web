@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
+import { loadReissueModule as load } from "./credit-approval-reissue-fixture.mjs";
 
-function loadSync({ exceptionAppears = false, exceptionSequence = null, unlockError = null, lockedForTheft = false, latestOverrides = {} } = {}) {
+function loadSync({ responses = null, exceptionAppears = false, exceptionSequence = null, unlockError = null, lockedForTheft = false, latestOverrides = {} } = {}) {
   const source = readFileSync(new URL("../lib/credit-mora-sync.ts", import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -30,14 +31,23 @@ function loadSync({ exceptionAppears = false, exceptionSequence = null, unlockEr
     $transaction: async (callback) => callback(tx),
   };
   const dependencies = {
+    "@/lib/ally-payments-core": load("lib/ally-payments-core.ts"),
     "@/lib/credit-payment-plan": { buildCreditPaymentPlan: input => { calls.planInputs.push(input); return ({ estadoPago: input.abonos.some(payment => payment.valor >= 100) ? "PAGADO" : "MORA", saldoPendiente: 100, overdueCount: 1, nextInstallment: { fechaVencimiento: "2026-10-02" }, installments: [] }); } },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
-    "@/lib/equality-device-meta": { getEqualityDeviceMeta: () => ({ deliveryStatus: null, deviceState: null, serviceDetails: null }), getPayloadSummary: () => ({}) },
+    "@/lib/equality-device-meta": load("lib/equality-device-meta.ts"),
     "@/lib/equality-zero-touch": {
       isEqualityApiError: () => false,
       isEqualityConfigured: () => true,
       lockEqualityDevice: async () => { calls.order.push("remote-lock"); calls.locks += 1; return { ok: true }; },
-      queryEqualityDevices: async () => null,
+      queryEqualityDevices: async deviceUid => {
+        if (responses) {
+          const answer = responses.shift();
+          if (answer instanceof Error) throw answer;
+          return answer;
+        }
+        const locked = calls.locks || (!calls.unlocks && (exceptionAppears || exceptionSequence?.at(-1)));
+        return { deviceResponseList: [{ deviceUid, stateInfo: locked ? "Locked" : "Active" }] };
+      },
       unlockEqualityDevice: async () => { calls.order.push("remote-unlock"); calls.unlocks += 1; if (unlockError) throw unlockError; return { ok: true }; },
     },
     "@/lib/credit-factory": { resolveCreditState: () => "INSCRITO", sanitizeText: (value) => String(value || "") },
@@ -113,6 +123,35 @@ function credit() {
     abonos: [],
   };
 }
+
+test("la tarea forzada y los acuerdos excluyen iPhone, incluso si solo consta la marca", async () => {
+  for (const exceptionAppears of [false, true]) {
+    for (const fields of [{ equipoMarca: "Apple" }, { contratoSnapshot: { equipo: { plataforma: "IPHONE" } } }]) {
+      const { sync, calls } = loadSync({ exceptionAppears, responses: [] });
+      const result = await sync({ ...credit(), ...fields }, { forceRemoteAudit: true });
+      assert.equal(result.action, "SKIPPED");
+      assert.equal(calls.locks + calls.unlocks + calls.updates.length, 0);
+    }
+  }
+});
+
+test("la tarea nocturna y los acuerdos requieren confirmación del dispositivo correcto", async () => {
+  const device = (stateInfo, fields = {}) => ({ deviceResponseList: [{ deviceUid: "DEVICE-41", stateInfo, ...fields }] });
+  for (const exceptionAppears of [false, true]) {
+    for (const response of [device(null, { resultCode: "DEVICE_UID_NOT_FOUND" }), device("Locked"),
+      device("Active", { deviceUid: "OTHER" }), device("Active", { transitionQueue: ["pending"] }),
+      null, new Error("timeout")]) {
+      const { sync, calls } = loadSync({ exceptionAppears, responses: [device("Locked"), response] });
+      const result = await sync({ ...credit(), abonos: [{ valor: 100, fechaAbono: new Date() }] }, { forceRemoteAudit: true });
+      assert.equal(result.action, "FAILED");
+      assert.equal(calls.unlocks, 1);
+      assert.equal(calls.updates.length, 0);
+    }
+    const { sync, calls } = loadSync({ exceptionAppears, responses: [device(null, { resultCode: "DEVICE_UID_NOT_FOUND" })] });
+    assert.equal((await sync(credit(), { forceRemoteAudit: true })).action, "FAILED");
+    assert.equal(calls.locks + calls.unlocks + calls.updates.length, 0);
+  }
+});
 
 test("snapshot antiguo del cron no bloquea un crédito con excepción vigente", async () => {
   const { sync, calls } = loadSync({ exceptionAppears: true });

@@ -101,11 +101,9 @@ function getTrustonicResultFromList(record: Record<string, unknown>) {
   return null;
 }
 
-export function extractEqualityDeviceSnapshot(
-  payload: unknown
-): EqualityDeviceSnapshot | null {
+function getQueryDevices(payload: unknown): Record<string, unknown>[] {
   if (typeof payload !== "object" || payload === null) {
-    return null;
+    return [];
   }
 
   const record = payload as Record<string, unknown>;
@@ -131,14 +129,32 @@ export function extractEqualityDeviceSnapshot(
         : rootDeviceResponseList.length > 0
           ? rootDeviceResponseList
           : rootDeviceList;
-  const firstItem =
-    deviceResponseList.length > 0 &&
-    typeof deviceResponseList[0] === "object" &&
-    deviceResponseList[0] !== null
-      ? (deviceResponseList[0] as Record<string, unknown>)
-      : null;
+  return deviceResponseList;
+}
 
-  if (!firstItem) {
+// A successful HTTP response may contain a per-device failure.
+export function getDeviceQueryIssue(payload: unknown, deviceUid: string) {
+  const devices = getQueryDevices(payload);
+  const device = devices[0];
+  if (devices.length !== 1 || !device || typeof device !== "object") {
+    return "DEVICE_RESPONSE_INVALID";
+  }
+  if (typeof device.deviceUid !== "string" || device.deviceUid.replace(/\s+/g, "") !== deviceUid) {
+    return "DEVICE_UID_MISMATCH";
+  }
+  const resultCodes = [getPayloadSummary(payload).resultCode, device.resultCode];
+  if (resultCodes.includes("DEVICE_UID_NOT_FOUND")) return "DEVICE_UID_NOT_FOUND";
+  if (resultCodes.some(code => code && /ERROR|FAIL|INVALID|DENIED|NOT_FOUND/i.test(String(code)))) {
+    return "DEVICE_QUERY_FAILED";
+  }
+  return null;
+}
+
+export function extractEqualityDeviceSnapshot(
+  payload: unknown
+): EqualityDeviceSnapshot | null {
+  const firstItem = getQueryDevices(payload)[0];
+  if (!firstItem || typeof firstItem !== "object") {
     return null;
   }
 
@@ -204,6 +220,43 @@ export function extractEqualityDeviceSnapshot(
         ? firstItem.transitionState
         : null,
   };
+}
+
+export function normalizeRemoteState(value: string | null | undefined) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+export function hasPendingRemoteTransition(snapshot: EqualityDeviceSnapshot | null) {
+  return Boolean(
+    snapshot &&
+      (String(snapshot.transitionState || "").trim() ||
+        snapshot.transitionQueue.length > 0)
+  );
+}
+
+export function isConfirmedUnlockedSnapshot(
+  snapshot: EqualityDeviceSnapshot | null
+) {
+  if (!snapshot) {
+    return false;
+  }
+
+  if (hasPendingRemoteTransition(snapshot)) {
+    return false;
+  }
+
+  return /^(?:device )?(?:unlocked|active|ready for use)$/.test(
+    normalizeRemoteState(snapshot.stateInfo)
+  );
+}
+
+export function isConfirmedLockedSnapshot(snapshot: EqualityDeviceSnapshot | null) {
+  return !!snapshot && !hasPendingRemoteTransition(snapshot) &&
+    /^(?:device )?locked$/.test(normalizeRemoteState(snapshot.stateInfo));
 }
 
 export function deriveEqualityDeliveryStatus(

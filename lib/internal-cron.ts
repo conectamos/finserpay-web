@@ -235,7 +235,8 @@ async function runScheduledTask(
     if (taskName === "wompi") {
       logCron("Conciliando pagos Wompi.");
       const result = await reconcilePendingWompiPayments(50);
-      logCron("Pagos Wompi conciliados.", summarizeReport(result));
+      // The full result contains private payment references and review details.
+      logCron("Pagos Wompi conciliados.", result.summary);
       completed = true;
       return;
     }
@@ -280,6 +281,8 @@ async function runScheduledTask(
     } else if (taskName === "merchant-applications") {
       // Never expose provider/database errors containing merchant data or secrets.
       console.error("[finserpay-cron] No se pudo procesar la cola de postulaciones.");
+    } else if (taskName === "wompi" || taskName === "unlock") {
+      console.error(`[finserpay-cron] No se pudo completar la tarea ${taskName}.`);
     } else {
       console.error(
         `[finserpay-cron] Fallo ${taskName}:`,
@@ -355,11 +358,8 @@ async function runStartupRecovery() {
       limit: 200,
     });
     logCron("Ordenes Wompi recientes recuperadas.", recovered);
-  } catch (error) {
-    console.error(
-      "[finserpay-cron] Fallo la recuperacion de desbloqueos Wompi:",
-      error instanceof Error ? error.message : error,
-    );
+  } catch {
+    console.error("[finserpay-cron] No se pudieron recuperar las órdenes de desbloqueo Wompi.");
   }
 
   await runScheduledTask(
