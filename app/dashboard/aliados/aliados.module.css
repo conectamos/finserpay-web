@@ -1,9 +1,27 @@
 .shell {
-  background: var(--fp-client-bg);
+  background: var(--fp-bg);
 }
 
 .shell > aside {
   background: var(--fp-graphite);
+}
+
+.brand {
+  display: block;
+  flex: none;
+  width: clamp(112px, 13vw, 172px);
+}
+
+.wordmark {
+  display: block;
+  aspect-ratio: 4 / 1;
+  background: linear-gradient(90deg, var(--fp-graphite) 0 64%, var(--fp-lime-strong) 64% 100%);
+  mask: url("/branding/finserpay-wordmark-transparent.png") center / cover no-repeat;
+}
+
+.brand:focus-visible, .tableWrap:focus-visible {
+  outline: 2px solid var(--fp-client-green);
+  outline-offset: -2px;
 }
 
 .main {
@@ -52,7 +70,8 @@
 }
 
 .tabs > button[aria-selected="true"] {
-  border-bottom-color: var(--fp-lime);
+  border-bottom-color: var(--fp-lime-strong);
+  color: var(--fp-client-green);
 }
 
 .tabs > button:focus-visible {
@@ -99,6 +118,20 @@
   overflow-wrap: anywhere;
 }
 
+[id="alli-panel-commercial"] .metrics > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+[id="alli-panel-commercial"] .metrics dd {
+  order: -1;
+  margin: 0;
+  font-size: clamp(1.48rem, 2.75vw, 2.55rem);
+  letter-spacing: -0.04em;
+}
+
 .directory {
   container: ally-directory / inline-size;
   margin-top: clamp(16px, 2.15vw, 30px);
@@ -110,8 +143,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px;
-  padding: 20px clamp(14px, 2vw, 26px);
-  border-bottom: 1px solid var(--fp-border);
+  padding: 16px clamp(14px, 2vw, 24px);
 }
 
 .directoryHeader h2,
@@ -128,6 +160,8 @@
   gap: 12px;
   align-items: stretch;
 }
+
+.filters select, .search input { min-height: 44px; }
 
 .filters > select {
   flex: 0.7 1 156px;
@@ -156,13 +190,19 @@
 }
 
 .tableWrap {
+  margin-inline: 10px;
+  max-width: 100%;
+  overflow-x: auto;
   border: 0;
   border-radius: 0;
+  scrollbar-color: var(--fp-border) var(--fp-surface);
 }
 
 .table {
   width: 100%;
-  border-collapse: collapse;
+  min-width: 865px;
+  border-collapse: separate;
+  border-spacing: 0;
   color: var(--fp-graphite);
   text-align: left;
   font-variant-numeric: tabular-nums;
@@ -174,14 +214,18 @@
 
 .table thead th {
   white-space: nowrap;
-  color: var(--fp-muted);
+  color: var(--fp-graphite);
   font-size: 0.83rem;
   font-weight: 700;
 }
 
+.table thead th:first-child { border-radius: var(--fp-radius-md) 0 0 var(--fp-radius-md); }
+.table thead th:last-child { border-radius: 0 var(--fp-radius-md) var(--fp-radius-md) 0; }
+.table th:not(:first-child, :last-child), .table td:not(:last-child) { text-align: end; }
+
 .table th,
 .table td {
-  padding: 13px clamp(8px, 1.25vw, 18px);
+  padding: 8px clamp(8px, 1vw, 16px);
   border-bottom: 1px solid var(--fp-border);
 }
 
@@ -190,7 +234,7 @@
 }
 
 .table td:last-child {
-  padding-right: clamp(14px, 2vw, 26px);
+  padding-right: 8px;
 }
 
 .table tbody td {
@@ -200,22 +244,35 @@
 }
 
 .allyCell {
-  width: 32%;
+  width: 28%;
 }
 
-.identity {
+.allyMeta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  column-gap: 12px;
-  row-gap: 5px;
+  gap: 4px 12px;
+  margin-top: 3px;
+  color: var(--fp-muted);
+  font-size: 0.8rem;
+  font-weight: 500;
 }
 
-.identity > span:first-child,
+.identity,
 .systemSites li span {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+.allyStatus { display: inline-flex; align-items: center; gap: 6px; }
+.allyStatus::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fp-muted);
+}
+.allyStatus[data-active="true"]::before { background: var(--fp-lime-strong); }
 
 .identity strong,
 .identity small,
@@ -242,30 +299,61 @@
 
 .rowActions {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  flex-wrap: nowrap;
   justify-content: flex-end;
   gap: 4px;
 }
 
-.actionCell button {
-  padding-inline: 13px;
+.rowActions .detailLink {
+  padding-inline: 8px;
+  white-space: nowrap;
+  color: var(--fp-client-green);
 }
 
-.rowActions button.accessDanger {
+.rowActions .detailLink:hover {
+  background: var(--fp-client-soft);
+  color: var(--fp-client-green);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.rowActions .moreActions {
+  min-width: 42px;
+  padding-inline: 8px;
+  color: var(--fp-graphite);
+}
+
+.rowMenu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: 148px;
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-surface);
+  box-shadow: var(--fp-shadow-md);
+}
+
+.rowMenu button {
+  width: 100%;
+  justify-content: flex-start;
+  color: var(--fp-client-green);
+}
+
+.rowMenu button.accessDanger {
   color: var(--fp-danger);
 }
 
-.rowActions button.accessDanger:hover {
+.rowMenu button.accessDanger:hover {
   background: var(--fp-danger-soft);
-}
-
-.mobileLabel {
-  display: none;
 }
 
 .directoryFooter {
   display: flex;
-  min-height: 62px;
+  min-height: 52px;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -398,60 +486,6 @@
   }
 }
 
-@container ally-directory (max-width: 720px) {
-  .table,
-  .table tbody {
-    display: block;
-  }
-
-  .table thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-
-  .table tbody tr {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px 12px;
-    padding: 14px;
-    border-bottom: 1px solid var(--fp-border);
-  }
-
-  .table tbody th:first-child,
-  .table tbody td,
-  .table tbody td:last-child {
-    padding: 0;
-    border: 0;
-  }
-
-  .allyCell {
-    grid-column: 1 / -1;
-    width: auto;
-  }
-
-  .mobileLabel {
-    display: block;
-    margin-bottom: 2px;
-    color: var(--fp-muted);
-    font-size: 0.74rem;
-    font-weight: 500;
-  }
-
-  .table tbody .actionCell {
-    grid-column: 1 / -1;
-  }
-
-  .actionCell button {
-    max-width: 100%;
-    padding-inline: 8px;
-    white-space: nowrap;
-    font-size: 0.8rem;
-  }
-}
-
 @media (max-width: 639px) {
   .heading {
     align-items: stretch;
@@ -501,15 +535,5 @@
   .filters > select,
   .search {
     flex-basis: auto;
-  }
-}
-
-@media (max-width: 350px) {
-  .actionCell {
-    grid-column: 1 / -1;
-  }
-
-  .rowActions button {
-    flex: 1;
   }
 }

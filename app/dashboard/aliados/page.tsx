@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { AppShell } from "@/app/_components/finser-ui";
 import AdminSidebar from "@/app/dashboard/_components/admin-sidebar";
 import AdminWorkspaceTopbar from "@/app/dashboard/_components/admin-workspace-topbar";
@@ -32,6 +33,11 @@ export default async function AliadosPage() {
         current="Aliados"
         userName={session.nombre}
         userRole={session.rolNombre}
+        homeLink={
+          <Link href="/dashboard" aria-label="FINSER PAY, ir al panel central" className={styles.brand}>
+            <span className={styles.wordmark} aria-hidden="true" />
+          </Link>
+        }
       />
       <AliadosClient />
     </AppShell>
