@@ -53,13 +53,14 @@ export function isWompiDirectApiConfigured() {
 export function getWompiApiBaseUrl() {
   const configured = clean(process.env.WOMPI_API_BASE_URL).replace(/\/+$/, "");
 
-  if (configured) {
-    return configured;
+  const keys = [getWompiPublicKey(), getWompiPrivateKey(), getWompiIntegritySecret(), getWompiEventsSecret()];
+  const test = keys.some(key => /^(?:pub_test_|prv_test_|test_)/.test(key));
+  const production = keys.some(key => /^(?:pub_prod_|prv_prod_|prod_)/.test(key));
+  if ((test && production) || (test && configured === WOMPI_PRODUCTION_API_URL) ||
+      (production && configured === WOMPI_SANDBOX_API_URL)) {
+    throw new Error("Las llaves y la URL de Wompi deben pertenecer al mismo ambiente.");
   }
-
-  return getWompiPrivateKey().startsWith("prv_test_")
-    ? WOMPI_SANDBOX_API_URL
-    : WOMPI_PRODUCTION_API_URL;
+  return configured || (test ? WOMPI_SANDBOX_API_URL : WOMPI_PRODUCTION_API_URL);
 }
 
 export function sha256Hex(value: string) {
@@ -219,15 +220,15 @@ export async function getWompiMerchantAcceptanceTokens() {
     throw new Error("WOMPI_PUBLIC_KEY no esta configurada");
   }
 
-  const response = await fetch(
-    `${getWompiApiBaseUrl()}/merchants/${encodeURIComponent(publicKey)}`,
-    {
-      cache: "no-store",
-      headers: {
-        Accept: "application/json",
-      },
-    }
-  );
+  const response = await fetch(`${getWompiApiBaseUrl()}/merchants/info`, {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+    headers: {
+      Accept: "application/json",
+      "x-merchant-public-key": publicKey,
+    },
+  });
   const data = (await response.json().catch(() => ({}))) as WompiMerchantResponse;
 
   if (!response.ok) {
@@ -236,10 +237,10 @@ export async function getWompiMerchantAcceptanceTokens() {
     );
   }
 
-  const acceptanceToken = clean(data.data?.presigned_acceptance?.acceptance_token);
-  const personalDataAcceptanceToken = clean(
-    data.data?.presigned_personal_data_auth?.acceptance_token
-  );
+  const terms = data?.data?.presigned_acceptance?.acceptance_token;
+  const personal = data?.data?.presigned_personal_data_auth?.acceptance_token;
+  const acceptanceToken = typeof terms === "string" ? terms.trim() : "";
+  const personalDataAcceptanceToken = typeof personal === "string" ? personal.trim() : "";
 
   if (!acceptanceToken || !personalDataAcceptanceToken) {
     throw new Error("Wompi no entrego los tokens de aceptacion");
@@ -254,6 +255,9 @@ export async function getWompiMerchantAcceptanceTokens() {
     personalDataAcceptanceToken,
   };
 }
+
+// After dispatch, a missing response is not proof that no charge was created.
+export class WompiNequiUnconfirmedError extends Error {}
 
 export async function createWompiNequiTransaction(options: {
   amountInCents: number;
@@ -303,13 +307,18 @@ export async function createWompiNequiTransaction(options: {
   const response = await fetch(`${getWompiApiBaseUrl()}/transactions`, {
     method: "POST",
     cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
     headers: {
       Accept: "application/json",
       Authorization: `Bearer ${privateKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
-  });
+  }).catch(() => null);
+  if (!response || response.status >= 500 || response.status === 408) {
+    throw new WompiNequiUnconfirmedError("Falta confirmar la respuesta de Nequi.");
+  }
   const data = (await response.json().catch(() => ({}))) as {
     data?: WompiNequiTransaction;
   };
@@ -325,7 +334,17 @@ export async function createWompiNequiTransaction(options: {
     );
   }
 
-  return (data.data || data) as WompiNequiTransaction;
+  const transaction = (data?.data || data) as WompiNequiTransaction;
+  // Never bind the intent to an unrelated ID, even on a pending response.
+  if (typeof transaction?.id !== "string" || !transaction.id.trim() ||
+      typeof transaction.status !== "string" || !transaction.status.trim() ||
+      transaction.reference !== options.reference || transaction.currency !== "COP" ||
+      transaction.amount_in_cents !== options.amountInCents ||
+      transaction.payment_method_type !== "NEQUI") {
+    throw new WompiNequiUnconfirmedError("La respuesta de Wompi no coincide con la solicitud de Nequi.");
+  }
+
+  return transaction;
 }
 
 export async function fetchWompiTransaction(transactionId: string, options: { signal?: AbortSignal } = {}) {
@@ -347,6 +366,7 @@ export async function fetchWompiTransaction(transactionId: string, options: { si
     {
       cache: "no-store",
       ...(options.signal ? { signal: options.signal } : {}),
+      redirect: "error",
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${publicKey}`,
@@ -387,6 +407,7 @@ export async function fetchWompiTransactionsByReference(reference: string, optio
 
   const response = await fetch(url.toString(), {
     cache: "no-store",
+    redirect: "error",
     ...(options.signal ? { signal: options.signal } : {}),
     headers: {
       Accept: "application/json",
@@ -418,12 +439,13 @@ function getPathValue(source: unknown, path: string) {
 
 export function validateWompiEventSignature(event: {
   data?: unknown;
+  environment?: unknown;
   signature?: {
     checksum?: string;
     properties?: string[];
   };
   timestamp?: number | string;
-}) {
+}, headerChecksum?: string | null) {
   const secret = getWompiEventsSecret();
 
   if (!secret) {
@@ -435,7 +457,10 @@ export function validateWompiEventSignature(event: {
     : [];
   const checksum = clean(event.signature?.checksum).toLowerCase();
 
-  if (!properties.length || !checksum) {
+  const environment = /^(test|prod)_events_/.exec(secret)?.[1];
+  if (!properties.length || !checksum ||
+      (headerChecksum != null && clean(headerChecksum).toLowerCase() !== checksum) ||
+      (environment && event.environment !== undefined && event.environment !== environment)) {
     return false;
   }
 

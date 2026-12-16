@@ -16,6 +16,7 @@ const payoffIntents = await jiti.import("../lib/wompi-early-payoff-intent.ts");
 const effectivePaymentDates = await jiti.import("../lib/wompi-effective-payment-date.ts");
 const nextPaymentDate = await jiti.import("../lib/credit-next-payment-date.ts");
 const factory = await jiti.import("../lib/credit-factory.ts");
+const { WompiNequiUnconfirmedError } = await jiti.import("../lib/wompi.ts");
 const source = readFileSync(new URL("../lib/wompi-payment-processing.ts", import.meta.url), "utf8");
 const output = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -467,7 +468,8 @@ function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}
     credito: { findUnique: async () => clone(locked.credit) },
     creditoAbono: { findMany: async () => clone(locked.payments) },
     wompiPaymentIntent: {
-      findMany: async () => [],
+      findMany: async ({ where }) => clone(intents.filter(intent =>
+        !intent.processedAbonoId && where.status.in.includes(intent.status))),
       create: async (args) => {
         const created = { id: 81, ...clone(args.data) };
         intents.push(created);
@@ -505,6 +507,7 @@ function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}
       return onApproval(intents[0], transaction);
     } },
     "@/lib/wompi": {
+      WompiNequiUnconfirmedError,
       isWompiConfigured: () => true, isWompiDirectApiConfigured: () => true,
       buildWompiCheckoutUrl: () => { throw new Error("Esta prueba usa Nequi directo"); },
       createWompiNequiTransaction: async (args) => {
@@ -517,7 +520,7 @@ function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}
   const loaded = { exports: {} };
   runInNewContext(checkoutOutput, {
     module: loaded, exports: loaded.exports, Date, Number, Request, Response, URL,
-    process: { env: {} }, console: { error() {} },
+    process: { env: {} }, console: { error() {}, warn() {} },
     require(name) { assert.ok(name in dependencies, "Dependencia de checkout no simulada: " + name); return dependencies[name]; },
   }, { filename: "app/api/clientes/wompi-checkout/route.ts" });
   const post = () => loaded.exports.POST(new Request("https://finser.test/api/clientes/wompi-checkout", {
@@ -527,6 +530,31 @@ function checkoutHarness(changeLockedState = () => {}, beforeResponse = () => {}
   }));
   return { initial, locked, intents, providerCalls, scopedReads, locks, post };
 }
+
+test("la respuesta incierta de Nequi conserva la referencia y un segundo clic no repite el cobro", async () => {
+  const flow = checkoutHarness(undefined, () => { throw new WompiNequiUnconfirmedError("timeout"); });
+  const first = await (await flow.post()).json();
+  assert.equal(first.status, "PENDING");
+  assert.equal(flow.intents[0].paymentMethodType, "NEQUI");
+  assert.equal(flow.intents[0].payload.awaitingVerification, true);
+  assert.ok(!flow.intents[0].processedAbonoId);
+  const second = await (await flow.post()).json();
+  assert.equal(second.reference, first.reference);
+  assert.equal(second.reused, true);
+  assert.equal(flow.intents.length, 1);
+  assert.equal(flow.providerCalls.length, 1);
+});
+
+test("una aprobación por aviso prevalece sobre una respuesta incierta de Nequi", async () => {
+  const flow = checkoutHarness(undefined, intent => {
+    Object.assign(intent, { status: "APPROVED", transactionId: "qa-approved", processedAbonoId: 88 });
+    throw new WompiNequiUnconfirmedError("timeout");
+  });
+  const result = await (await flow.post()).json();
+  assert.equal(result.status, "APPROVED");
+  assert.equal(result.transactionId, "qa-approved");
+  assert.equal(flow.intents[0].processedAbonoId, 88);
+});
 
 test("la aprobación directa se procesa si antes llegó una notificación pendiente", async () => {
   let processed = 0;

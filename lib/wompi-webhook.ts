@@ -10,6 +10,18 @@ type ForwardToConectamos = (body: string, checksum: string) => Promise<Response>
 
 const CONECTAMOS_REFERENCE = /^wp_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
+// Retry only the read-only lookup on a transport failure. Both attempts
+// share the original deadline. Never repeat a charge or a store delivery here.
+async function lookupWebhookTransaction(id: string) {
+  const signal = AbortSignal.timeout(4000);
+  try {
+    return await fetchWompiTransaction(id, { signal });
+  } catch (error) {
+    if (signal.aborted || !(error instanceof Error) || error.name !== "TypeError") throw error;
+    return fetchWompiTransaction(id, { signal });
+  }
+}
+
 async function verifyDestination(payload: WompiPaymentEventPayload) {
   const transaction = payload.data?.transaction;
   const properties = payload.signature?.properties || [];
@@ -27,14 +39,22 @@ async function verifyDestination(payload: WompiPaymentEventPayload) {
   let event = payload;
   let payment = transaction;
   if (!properties.includes("transaction.reference")) {
-    const verified = await fetchWompiTransaction(transaction.id, {
-      signal: AbortSignal.timeout(4000),
-    });
+    const verified = await lookupWebhookTransaction(transaction.id).catch(() => null);
+    if (!verified) {
+      console.warn("[wompi] Consulta de verificación pendiente", {
+        transactionHash: sha256Hex(transaction.id),
+      });
+      return { status: 503 } as const;
+    }
     if (verified.id !== transaction.id || verified.reference !== transaction.reference ||
         verified.amount_in_cents !== transaction.amount_in_cents || verified.currency !== "COP") {
       return { status: 409 } as const;
     }
-    if (verified.status !== transaction.status) return { status: 503 } as const;
+    // A late pending event may arrive after the provider approved the payment.
+    // Use the fresh API record locally. Never rewrite a signed store payload.
+    const nowApproved = transaction.reference.startsWith("FP-") &&
+      transaction.status === "PENDING" && verified.status === "APPROVED";
+    if (verified.status !== transaction.status && !nowApproved) return { status: 503 } as const;
     payment = verified;
     event = {
       event: "transaction.status_check",
@@ -96,7 +116,8 @@ export async function handleWompiWebhook(req: Request, forwardToConectamos?: For
     const signature = payload?.signature;
     if (!Array.isArray(signature?.properties) ||
         !signature.properties.every(key => typeof key === "string") ||
-        typeof signature.checksum !== "string" || !validateWompiEventSignature(payload)) {
+        typeof signature.checksum !== "string" ||
+        !validateWompiEventSignature(payload, req.headers.get("X-Event-Checksum"))) {
       return Response.json({ ok: false }, { status: 401 });
     }
     if (payload.event !== "transaction.updated") return Response.json({ ok: true });

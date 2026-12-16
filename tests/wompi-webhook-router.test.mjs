@@ -30,7 +30,7 @@ function loadModule(path, dependencies, globals) {
 }
 
 function fixture({ env = {}, resultStatus = 200, fetchError = false,
-  direct = false, apiTransaction, processResult, failWrite = false } = {}) {
+  direct = false, apiTransaction, processResult, failWrite = false, temporaryFailures = 0 } = {}) {
   const calls = [], logs = [], timeouts = [], payments = [], updates = [], lookups = [];
   const globals = {
     process: { env: { WOMPI_EVENTS_SECRET: eventSecret, ...env } },
@@ -41,6 +41,7 @@ function fixture({ env = {}, resultStatus = 200, fetchError = false,
   const handler = loadModule("lib/wompi-webhook.ts", {
     "@/lib/wompi": { ...wompi, fetchWompiTransaction: async (id, { signal }) => {
       lookups.push({ id, signal });
+      if (lookups.length <= temporaryFailures) throw new TypeError("fetch failed");
       if (!apiTransaction) throw new Error("synthetic API outage");
       return apiTransaction;
     } },
@@ -83,6 +84,53 @@ function event(reference, status = "APPROVED", signReference = true) {
     .update("fixture-tx-1" + status + "10000" + (signReference ? reference : "") + payload.timestamp + eventSecret).digest("hex");
   return { payload, checksum: payload.signature.checksum, body: JSON.stringify(payload, null, 2) };
 }
+
+test("las dos entradas rechazan cabeceras contradictorias y eventos de otro ambiente", async () => {
+  for (const direct of [true, false]) {
+    const f = fixture({ direct });
+    const input = event("FP-001");
+    assert.equal((await f.post(input.body, "0".repeat(64))).status, 401);
+    assert.equal((await f.post(JSON.stringify({ ...input.payload, environment: "prod" }))).status, 401);
+    assert.equal(f.calls.length + f.payments.length + f.lookups.length + f.updates.length, 0);
+    assert.equal((await f.post(input.body, input.checksum.toUpperCase())).status, 200);
+    assert.equal(f.payments.length, 1);
+  }
+});
+
+test("un fallo de red en la consulta por ID se recupera sin repetir el pago ni ampliar el plazo", async () => {
+  const input = event("FP-001", "APPROVED", false);
+  const f = fixture({ apiTransaction: input.payload.data.transaction, temporaryFailures: 1 });
+  assert.equal((await f.post(input.body)).status, 200);
+  assert.equal(f.lookups.length, 2);
+  assert.equal(f.lookups[0].signal, f.lookups[1].signal);
+  assert.deepEqual(f.timeouts, [4000]);
+  assert.equal(f.payments.length, 1);
+  assert.equal(f.calls.length + f.updates.length, 0);
+});
+
+test("si Wompi no responde se solicita reintento sin reenviar datos ni acusar recibo", async () => {
+  const f = fixture({ temporaryFailures: 2, env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint } });
+  assert.equal((await f.post(event(storeReference, "APPROVED", false).body)).status, 503);
+  assert.equal(f.lookups.length, 2);
+  assert.equal(f.calls.length + f.payments.length + f.updates.length, 0);
+  assert.doesNotMatch(JSON.stringify(f.logs), /fixture-tx|wp_|example.test|fetch failed/);
+});
+
+test("un aviso PENDING atrasado permite aplicar solo la aprobación actual verificada para FINSER PAY", async () => {
+  const input = event("FP-001", "PENDING", false);
+  const approved = { ...input.payload.data.transaction, status: "APPROVED" };
+  const f = fixture({ apiTransaction: approved });
+  assert.equal((await f.post(input.body)).status, 200);
+  assert.equal(f.payments.length, 1);
+  assert.equal(f.payments[0][0].status, "APPROVED");
+  assert.equal(f.payments[0][1].event, "transaction.status_check");
+  assert.equal(f.updates.length + f.calls.length, 0);
+  const store = event(storeReference, "PENDING", false);
+  const other = fixture({ apiTransaction: { ...approved, reference: storeReference },
+    env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint } });
+  assert.equal((await other.post(store.body)).status, 503);
+  assert.equal(other.payments.length + other.calls.length, 0);
+});
 
 test("el router reconoce eventos sin destino sin reenviar, acreditar ni registrar datos de pago", async () => {
   for (const env of [{}, { WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint, WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint }]) {
@@ -182,7 +230,7 @@ test("una referencia fuera de la firma se comprueba por ID antes de aplicar dine
   const input = event("FP-001", "APPROVED", false);
   const verified = input.payload.data.transaction;
   for (const [apiTransaction, expected] of [
-    [undefined, 500], [{ ...verified, reference: "FP-OTHER" }, 409],
+    [undefined, 503], [{ ...verified, reference: "FP-OTHER" }, 409],
     [{ ...verified, id: "other" }, 409], [{ ...verified, status: "PENDING" }, 503],
     [{ ...verified, amount_in_cents: 500 }, 409], [{ ...verified, currency: "USD" }, 409],
     [verified, 200],
@@ -250,7 +298,7 @@ test("una referencia fuera de la firma se verifica antes de decidir su destino",
     const input = event(reference, "APPROVED", false);
     const transaction = input.payload.data.transaction;
     for (const [apiTransaction, expected] of [
-      [undefined, 500], [{ ...transaction, reference: "OTHER" }, 409], [transaction, 200],
+      [undefined, 503], [{ ...transaction, reference: "OTHER" }, 409], [transaction, 200],
     ]) {
       const f = fixture({ env: { WOMPI_CONECTAMOS_WEBHOOK_URL: storeEndpoint, WOMPI_LEGACY_WEBHOOK_URL: legacyEndpoint }, apiTransaction });
       const result = await f.post(input.body);

@@ -15,6 +15,7 @@ import {
   createWompiNequiTransaction,
   isWompiConfigured,
   isWompiDirectApiConfigured,
+  WompiNequiUnconfirmedError,
 } from "@/lib/wompi";
 import { processApprovedWompiPayment } from "@/lib/wompi-payment-processing";
 
@@ -694,6 +695,20 @@ export async function POST(req: Request) {
           transactionId,
         });
       } catch (error) {
+        if (error instanceof WompiNequiUnconfirmedError) {
+          // Keep the original reference available for reconciliation and
+          // reuse. A concurrent webhook always takes precedence.
+          await prisma.wompiPaymentIntent.updateMany({
+            where: pendingIntent,
+            data: {
+              status: "PENDING",
+              paymentMethodType: "NEQUI",
+              payload: { awaitingVerification: true },
+            },
+          });
+          console.warn("[wompi] Respuesta de Nequi pendiente de verificación por referencia.");
+          return currentIntentResponse();
+        }
         const directError =
           error instanceof Error
             ? error.message

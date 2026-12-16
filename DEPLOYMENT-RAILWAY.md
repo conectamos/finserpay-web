@@ -25,6 +25,7 @@ En Railway debes crear estas variables:
 - `EQUALITY_HBM_ACCESS_TOKEN`
 - `EQUALITY_HBM_BASE_URL`
 - `WOMPI_PUBLIC_KEY`
+- `WOMPI_PRIVATE_KEY` para Nequi directo y conciliación por referencia
 - `WOMPI_INTEGRITY_SECRET`
 - `WOMPI_EVENTS_SECRET`
 - `WOMPI_CONECTAMOS_WEBHOOK_URL` para los eventos de la tienda
@@ -72,6 +73,7 @@ Si todavia no lo tienes en GitHub:
    - `EQUALITY_HBM_ACCESS_TOKEN`
    - `EQUALITY_HBM_BASE_URL`
    - `WOMPI_PUBLIC_KEY`
+   - `WOMPI_PRIVATE_KEY` para Nequi directo y conciliación por referencia
    - `WOMPI_INTEGRITY_SECRET`
    - `WOMPI_EVENTS_SECRET`
    - `WOMPI_CONECTAMOS_WEBHOOK_URL` para los eventos de la tienda
@@ -109,13 +111,23 @@ Mientras la integracion de Veriff este marcada como `PRUEBA`, deja `VERIFF_ENVIR
 
 En Wompi, la URL única de eventos es `https://TU-DOMINIO/api/wompi/webhook-router`.
 
-El enrutador valida la firma y comprueba la referencia con Wompi cuando la firma no la incluye.
+El enrutador valida la firma y comprueba la referencia con Wompi cuando la firma no la incluye. Si llega `X-Event-Checksum`, debe coincidir con la firma del cuerpo. Se rechaza un ambiente declarado distinto al del secreto de eventos. Solo la consulta de lectura por identificador puede repetirse una vez ante un fallo de transporte, con un plazo compartido de cuatro segundos. Si no se puede verificar la operación, se devuelve HTTP 503 para que Wompi [reintente el aviso](https://docs.wompi.co/docs/colombia/eventos/).
+
+Un aviso pendiente de FINSER PAY cuya consulta devuelve una aprobación permite procesar los datos actuales del proveedor cuando coinciden identificador, referencia, importe y moneda. Se conserva el procesamiento por referencia y el control de abonos repetidos. La tienda recibe únicamente el cuerpo firmado original de sus avisos verificados.
 
 - Las referencias `FP-` se procesan localmente en FINSER PAY.
 - Solo las referencias `wp_` seguidas de un UUID en minúsculas se envían a CONECTAMOS. La variable `WOMPI_CONECTAMOS_WEBHOOK_URL` debe contener la URL HTTPS de la tienda con la ruta exacta `/api/payments/wompi/events`, sin credenciales, parámetros ni fragmentos. Si falta o es inválida, el enrutador responde 503 para que se reintente la entrega. No sigue redirecciones.
 - Para las demás referencias verificadas, el enrutador confirma la recepción con HTTP 200 y `target=unrouted`. No registra abonos ni reenvía el evento. Para la revisión manual se puede buscar `[wompi] Referencia sin destino` en los registros del servicio. El campo `transactionHash` contiene el SHA-256 hexadecimal del identificador de la transacción de Wompi en UTF-8. Los reintentos de una misma transacción conservan la misma huella.
 
 La llave privada de Wompi se usa únicamente en el servidor. `WOMPI_INTEGRITY_SECRET` protege el checkout y `WOMPI_EVENTS_SECRET` permite validar los eventos. Son secretos distintos y deben mantenerse fuera del repositorio.
+
+### Verificación de pagos directos por Nequi
+
+Usar las llaves del mismo [ambiente de Wompi](https://docs.wompi.co/docs/colombia/ambientes-y-llaves/). Si se configura `WOMPI_API_BASE_URL`, validar que corresponda al mismo entorno. Asignar una URL de eventos independiente a Sandbox, con datos ficticios y destinos de prueba. Nunca enviar eventos de ensayo a producción.
+
+La consulta de [tokens de aceptación](https://docs.wompi.co/docs/colombia/tokens-de-aceptacion/) usa `GET /merchants/info` y el encabezado `x-merchant-public-key`. El plazo es de ocho segundos. Se exigen los dos tokens antes de iniciar el pago. La solicitud de cobro usa la llave privada en el servidor, tiene un plazo de quince segundos y no sigue redirecciones ni se repite automáticamente.
+
+Si se pierde la respuesta al cobro, Wompi devuelve HTTP 408 o 5xx, o los datos devueltos no corresponden al pago, la intención queda pendiente con `awaitingVerification` y sin adoptar un identificador dudoso. El aviso de Wompi o la conciliación por la referencia original pueden resolverla. El segundo clic en el mismo pago reutiliza la intención activa. Si sigue pendiente, comprobar la referencia en Wompi y el abono y movimiento de caja en FINSER PAY antes de considerar otro cobro. La espera por sí sola no demuestra que un pago haya fallado.
 
 ## Paso 5. Comandos de build y arranque
 
