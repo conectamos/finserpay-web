@@ -41,7 +41,7 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
       "usuarioId" integer, "vendedorId" integer, "sedeId" integer,
       "currentStep" integer DEFAULT 1, "clienteDocumento" text,
       "imei" text, "plataforma" text, "dataCreditoStatus" text,
-      "dataCreditoAssessmentId" uuid, "payload" jsonb DEFAULT '{}',
+      "dataCreditoAssessmentId" uuid, "payload" jsonb DEFAULT '{}', "percentageContext" jsonb,
       "createdAt" timestamptz DEFAULT CURRENT_TIMESTAMP,
       "expiresAt" timestamptz DEFAULT '2300-01-01',
       "updatedAt" timestamptz DEFAULT CURRENT_TIMESTAMP, "closedReason" text

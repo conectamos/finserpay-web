@@ -283,6 +283,12 @@ test("setup SQL instala auditoría inmutable e idempotente compatible con el esq
     const setup = readFileSync(new URL("../scripts/setup-datacredito.sql", import.meta.url), "utf8");
     const block = setup.slice(setup.indexOf('-- Componentes de firma revisados por ADMIN;')).replace(/COMMIT;\s*$/, "");
     assert.match(block, /CREATE TABLE IF NOT EXISTS "FirmaSeguroIdentityReview"/);
+    // The remaining setup also installs percentage controls and its assessment
+    // trigger. Supply those existing parent tables in this isolated database.
+    await installDb.exec(`CREATE TABLE "Aliado" ("id" INTEGER PRIMARY KEY);
+      CREATE TABLE "DataCreditoAssessment" ("id" UUID PRIMARY KEY,"status" VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+        "offer" JSONB,"transactionCode" VARCHAR(32),"providerStatus" VARCHAR(64),"errorCode" VARCHAR(64),
+        "retainedUntil" TIMESTAMP(3) NOT NULL);`);
     await installDb.exec(block);await installDb.exec(block);
     const values = [randomUUID(), assessmentId, canonical, "María del Mar", "De la Peña", "Muñoz"];
     await installDb.query(`INSERT INTO "FirmaSeguroIdentityReview" ("id","draftId","assessmentId","validationId","documentHash","canonicalFullName","firstNames","firstSurname","secondSurname","actorUserId","actorName","reason","attestation","inputHash","original")
