@@ -27,6 +27,7 @@ export type AttentionConversation = {
 export type AttentionMessage = {
   id: string; direction: "inbound" | "outbound"; text: string; sentAt: string;
   author: string | null;
+  template?: { body: string; footer: string | null; buttons: string[] };
   deliveryStatus?: "queued" | "sending" | "accepted" | "sent" | "delivered" | "read" | "failed" | "uncertain";
   deliveryError?: string | null;
   canReplyTo?: boolean;

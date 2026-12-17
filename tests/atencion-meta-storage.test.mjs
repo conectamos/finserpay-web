@@ -9,6 +9,7 @@ import { PGlite } from "@electric-sql/pglite";
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createAttentionMetaStore,attentionMetaReplyMessage}=await jiti.import("../lib/atencion-meta-storage.ts");
+const {readMetaManualTemplate}=await jiti.import("../lib/atencion-meta-templates.ts");
 const {createAttentionStore}=await jiti.import("../lib/atencion-storage.ts");
 const {createAttentionReadModel}=await jiti.import("../lib/atencion-read-model.ts");
 const {createWhatsAppAutomationMetaStore}=await jiti.import("../lib/whatsapp-automation-meta-storage.ts");
@@ -523,6 +524,57 @@ test("eco de plantilla ya confirmada no duplica ni sustituye el registro de auto
   assert.deepEqual((await f.db.query('SELECT * FROM "AttentionMessage" WHERE id=$1',[row.messageId])).rows[0],before);
   assert.equal(before.author,"Automatización FINSER PAY");assert.equal(before.deliveryStatus,"read");
   assert.equal((await f.db.query('SELECT count(*)::int n FROM "AttentionMessage"')).rows[0].n,1);
+});
+
+test("historial de plantilla manual conserva variables, muestra las etiquetas y no agrega los destinos a la tarjeta",async t=>{
+  const f=await fixture(t),chat=await f.ingest();
+  await f.assign(chat.id);
+  const definition=readMetaManualTemplate({id:"1234567",name:"consulta_prueba",language:"es",status:"APPROVED",category:"UTILITY",components:[
+    {type:"HEADER",format:"TEXT",text:"Aviso para {{1}}"},
+    {type:"BODY",text:"Hola, {{1}}.\nRevisa los datos."},
+    {type:"FOOTER",text:"Servicio al cliente"},
+    {type:"BUTTONS",buttons:[{type:"URL",text:"Consultar cuota",url:"https://cliente.example/consulta/{{1}}"},{type:"QUICK_REPLY",text:"Ya realicé el pago"}]},
+  ]});
+  const template={definition,parameters:{"header:1":"Laura","body:1":"Laura","button:0":"clave-de-prueba"}};
+  const queued=await f.queue(chat.id,central,{template});
+  const expected={body:"Aviso para Laura\nHola, Laura.\nRevisa los datos.",footer:"Servicio al cliente",buttons:["Consultar cuota","Ya realicé el pago"]};
+  assert.deepEqual(attentionMetaReplyMessage(queued).template,expected);
+  const claim=await f.meta.claimReply(central,chat.id,queued.requestId);
+  await f.meta.beforeSend(central,queued.id,claim.reply.leaseToken);
+  const sent=await f.meta.acceptReply(queued.id,claim.reply.leaseToken,"wamid.manual-template");
+  await f.meta.ingest(events([],[delivery("wamid.manual-template",{status:"read"})]));
+  const result=(await f.legacy.getAttentionDetail(analyst,chat.id)).messages.find(m=>m.id===sent.messageId);
+  assert.deepEqual(result.template,expected);
+  assert.equal(result.deliveryStatus,"read");
+  assert.equal(result.text,queued.text);
+  assert.ok(!JSON.stringify(result.template).includes("clave-de-prueba"));
+  await f.db.query('UPDATE "AttentionMessage" SET text=$1 WHERE id=$2',["Texto histórico sin estructura",sent.messageId]);
+  const fallback=(await f.legacy.getAttentionDetail(analyst,chat.id)).messages.find(m=>m.id===sent.messageId);
+  assert.equal(fallback.template,undefined);
+  assert.equal(fallback.text,"Texto histórico sin estructura");
+});
+
+test("historial de plantilla automática une la imagen y el recibo reales con los botones del envío original",async t=>{
+  const f=await fixture(t);
+  await f.db.exec(readFileSync(path.join(root,"scripts/setup-whatsapp-automation-meta.sql"),"utf8"));
+  const automation=createWhatsAppAutomationMetaStore(f.database,{now:()=>new Date(instant)});
+  const {row}=await automation.reserve({operationKey:"vencehoy:credito:173",template:"vencehoy",phone:contact,body:["Laura"]});
+  await f.assign(row.conversationId);
+  const body="Hola, Laura. Hoy vence tu cuota.";
+  const buttons=["Consultar cuota: https://cliente.example/consulta","Ya realicé el pago","No enviar mensajes"];
+  await automation.prepare(row.id,row.leaseToken,{text:[body,"FINSER PAY",...buttons].join("\n"),
+    metadata:{body:"Hola, {{1}}. Hoy vence tu cuota.",footer:"FINSER PAY",buttons,image:true},
+    mediaId:"1234567890",mimeType:"image/png"});
+  await automation.start(row.id,row.leaseToken);
+  await automation.accept(row.id,"wamid.automated-template");
+  await f.meta.ingest(events([],[delivery("wamid.automated-template",{status:"read"})]));
+  const result=(await f.legacy.getAttentionDetail(analyst,row.conversationId)).messages.find(m=>m.id===row.messageId);
+  assert.deepEqual(result.template,{body,footer:"FINSER PAY",buttons:["Consultar cuota","Ya realicé el pago","No enviar mensajes"]});
+  assert.equal(result.attachment.url,`/api/atencion/${row.conversationId}/messages/${row.messageId}/media`);
+  assert.equal(result.attachment.kind,"image");
+  assert.equal(result.deliveryStatus,"read");
+  assert.ok(!JSON.stringify(result).includes("1234567890"));
+  await assert.rejects(f.legacy.getAttentionDetail(other,row.conversationId),{status:404});
 });
 
 test("recibos de ecos coinciden con destinatario, reconcilian llegada anticipada y nunca inventan outbox",async t=>{

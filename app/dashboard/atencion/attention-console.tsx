@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode, type RefObject } from "react";
-import { ArrowDown, ArrowLeft, ArrowRight, CalendarClock, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock3, Columns3, Download, ExternalLink, FileCheck2, FileText, Image as ImageIcon, Inbox, LayoutDashboard, LockKeyhole, MessageCircle, Mic, MoreVertical, Paperclip, Plus, RefreshCw, Search, Send, Settings, ShieldCheck, Smartphone, Tag, UserRound, Users, Video, Wallet, X, type LucideIcon } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowRight, CalendarClock, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock3, Columns3, Download, Ellipsis, ExternalLink, FileText, Image as ImageIcon, Inbox, LayoutDashboard, LockKeyhole, MessageCircle, Mic, Paperclip, Plus, RefreshCw, Search, Send, Settings, ShieldCheck, Sparkles, Tag, UserRound, Users, Video, Wallet, X, type LucideIcon } from "lucide-react";
 import FinserNavigation from "@/app/dashboard/_components/finser-navigation";
 import AnalystNavigation from "@/app/dashboard/aprobaciones/analyst-navigation";
 import FinserSidePanel from "@/app/_components/finser-side-panel";
@@ -36,7 +36,7 @@ type View = "enrollment" | "welcome" | "dashboard" | "conversations" | "board" |
 const DAPTA_INBOX_URL = "https://app.dapta.ai/agents-studio/inbox";
 const statusNames = { pending: "Pendiente", open: "En atención", closed: "Finalizada" } as const;
 const money = (value: number | null) => value === null ? "No disponible" : new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(value);
-const dayFormatter = new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "short" });
+const dayFormatter = new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", day: "numeric", month: "long" });
 const dateFormatter = new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 const timeFormatter = new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", hour: "2-digit", minute: "2-digit", hour12: false });
 const messageDayFormatter = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Bogota", year: "numeric", month: "2-digit", day: "2-digit" });
@@ -147,7 +147,7 @@ type MessagePhoneActions = {
   disabled: boolean;
   contextKey: string;
 };
-function MessageContent({ text, dapta, media, mediaReady, phoneActions, deliveryStatus }: { text: string; dapta: boolean; media?: AttentionMessage["attachment"]; mediaReady?: () => void; phoneActions?: MessagePhoneActions; deliveryStatus?: AttentionMessage["deliveryStatus"] }) {
+function MessageContent({ text, dapta, media, mediaReady, phoneActions, deliveryStatus, compactTemplate = false }: { text: string; dapta: boolean; media?: AttentionMessage["attachment"]; mediaReady?: () => void; phoneActions?: MessagePhoneActions; deliveryStatus?: AttentionMessage["deliveryStatus"]; compactTemplate?: boolean }) {
   if (media) {
     const url = privateMediaUrl(media.url);
     const name = media.fileName || ({ image: "Imagen", sticker: "Sticker", audio: "Audio", video: "Video", document: "Documento" }[media.kind]);
@@ -155,7 +155,7 @@ function MessageContent({ text, dapta, media, mediaReady, phoneActions, delivery
       {(media.kind === "image" || media.kind === "sticker") && <MediaImage key={url} url={url} name={name} onLoad={mediaReady} />}
       {media.kind === "audio" && <audio controls preload="none" src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este audio.</audio>}
       {media.kind === "video" && <video controls preload="none" playsInline src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este video.</video>}
-      <a href={url} target={media.kind === "image" || media.kind === "sticker" ? undefined : "_blank"} download={media.kind === "image" || media.kind === "sticker" ? name : undefined} rel="noopener noreferrer" className={styles.mediaDownload}><Download aria-hidden="true" size={16} />{media.kind === "document" ? name : media.kind === "image" || media.kind === "sticker" ? "Descargar imagen" : "Abrir o descargar archivo"}</a>
+      {(!compactTemplate || (media.kind !== "image" && media.kind !== "sticker")) && <a href={url} target={media.kind === "image" || media.kind === "sticker" ? undefined : "_blank"} download={media.kind === "image" || media.kind === "sticker" ? name : undefined} rel="noopener noreferrer" className={styles.mediaDownload}><Download aria-hidden="true" size={16} />{media.kind === "document" ? name : media.kind === "image" || media.kind === "sticker" ? "Descargar imagen" : "Abrir o descargar archivo"}</a>}
     </> : <div className={styles.mediaUnavailable}><FileText aria-hidden="true" size={20} /><span>{name}<small>{deliveryStatus === "failed" ? "El archivo no se envió." : "El archivo todavía no está disponible."}</small></span></div>}{text && <p><AttentionMessageText text={text} {...phoneActions} /></p>}</div>;
   }
   const attachment = dapta ? /^\[(Imagen|Audio|Video|Documento|Sticker) de WhatsApp(?: · [^\]]*)?\]$/.exec(text) : null;
@@ -281,9 +281,11 @@ function ReplyComposer({ detail, draft, busy, submitting = false, refreshing = f
     return () => { clearTimeout(refresh); if (timer) clearTimeout(timer); };
   }, [detail.messaging?.windowExpiresAt]);
   const canReply = replyWindowOpen(detail, now);
-  const blockedReason = !detail.permissions.canSend || !detail.messaging?.canReply
-    ? detail.messaging?.reason || "La conexión de envío con Meta está pendiente de configuración."
-    : "La ventana de 24 horas terminó. Se necesita una plantilla aprobada para volver a contactar al cliente.";
+  const expiresAt = Date.parse(detail.messaging?.windowExpiresAt || "");
+  const windowClosed = Number.isFinite(expiresAt) && expiresAt <= now;
+  const blockedReason = windowClosed
+    ? "Ventana de respuesta de 24 horas cerrada"
+    : detail.messaging?.reason || "La conexión de envío con Meta está pendiente de configuración.";
   const invalid = replyValidation(draft);
   const attachmentPreview = Boolean(draft.file) && !submitting;
   const replyInput = useRef<HTMLTextAreaElement | null>(null);
@@ -313,14 +315,14 @@ function ReplyComposer({ detail, draft, busy, submitting = false, refreshing = f
     if (error) change({ error });
   }
   const sendButton = !draft.locked && <Button className={composerLayout.send} type="submit" title={busy ? "Enviando…" : refreshing ? "Actualizando estado del chat…" : "Enviar mensaje"} disabled={busy || refreshing || !canReply || Boolean(invalid)}><Send aria-hidden="true" size={20} /><span className={styles.srOnly}>{busy ? "Enviando…" : draft.file?.type === "image/webp" ? "Enviar sticker" : isAudioFile(draft.file) ? "Enviar audio" : "Enviar"}</span></Button>;
-  return <form data-attention="composer" data-media-preview={attachmentPreview} className={`${styles.replyComposer} ${composerLayout.composer} ${attachmentPreview ? composerLayout.mediaComposer : ""}`} aria-label="Responder por WhatsApp" onKeyDown={event => {
+  return <form data-attention="composer" data-cannot-reply={!canReply} data-media-preview={attachmentPreview} className={`${styles.replyComposer} ${composerLayout.composer} ${attachmentPreview ? composerLayout.mediaComposer : ""}`} aria-label="Responder por WhatsApp" onKeyDown={event => {
     if (attachmentPreview && event.key === "Escape" && !event.defaultPrevented && !busy && !draft.locked && !document.querySelector?.("dialog[open]") && !event.currentTarget.querySelector('[aria-label="Emojis disponibles"]')) { event.preventDefault(); removeAttachment(); }
   }} onSubmit={event => { event.preventDefault(); if (canReply && !busy && !refreshing && !draft.locked && !invalid) send(); }}>
     {attachmentPreview && draft.file && <>
       <header className={composerLayout.mediaHeader}><Button type="button" variant="ghost" aria-label="Quitar archivo" title="Volver al chat sin enviar el archivo" disabled={busy || draft.locked} onClick={removeAttachment}><X aria-hidden="true" size={24} /></Button><div><strong>Para {contactName(detail.conversation)}</strong><span title={draft.file.name}>{draft.file.name} · {replyFileSize(draft.file.size)}</span></div></header>
       <div data-attention="media-preview" className={composerLayout.mediaStage} aria-label="Vista previa antes de enviar"><ReplyAudioPreview file={draft.file} expanded /></div>
     </>}
-    {!canReply && <p className={styles.replyUnavailable} role="status">{blockedReason}</p>}
+    {!canReply && <p className={chatSkin.replyNotice} id={`reply-notice-${detail.conversation.id}`} role="status"><Clock3 aria-hidden="true" size={18} />{blockedReason}</p>}
     {!submitting && draft.replyTo && <AttentionReplyReference quote={draft.replyTo} disabled={busy || draft.locked} onCancel={() => change({ replyTo: null })} />}
     <div data-attention="reply-draft" className={`${styles.replyDraftBody} ${composerLayout.draft}`}>
     {separateText(draft.file) && draft.text.trim() && <p className={styles.replyLimit}>El texto quedará como borrador para enviarlo después.</p>}
@@ -328,20 +330,20 @@ function ReplyComposer({ detail, draft, busy, submitting = false, refreshing = f
     {!draft.error && invalid && (draft.text || draft.file) && <p className={styles.replyError} role="status">{invalid}</p>}
     {refreshing && <div className={styles.replyLimit}><p role="status">Puedes escribir tu próxima respuesta mientras se actualiza la conversación…</p>{refresh && <Button type="button" variant="ghost" disabled={busy || refreshBusy} onClick={refresh}>{refreshBusy ? "Actualizando estado…" : "Actualizar estado"}</Button>}</div>}
     </div>
-    <div data-attention="reply-actions" data-has-draft={Boolean(draft.text.trim() || draft.file)} data-locked={draft.locked} className={composerLayout.row}>
+    <div data-attention="reply-actions" data-has-draft={Boolean(draft.text.trim() || draft.file)} data-reply-closed={!canReply} data-locked={draft.locked} className={composerLayout.row}>
       <details ref={optionsMenu} className={composerLayout.menu} onKeyDown={event => { if (event.key === "Escape" && !event.currentTarget.querySelector("dialog[open]")) { event.preventDefault(); event.currentTarget.removeAttribute("open"); event.currentTarget.querySelector("summary")?.focus(); } }}>
         <summary aria-label="Adjuntar y más opciones" title="Adjuntar y más opciones"><Plus aria-hidden="true" size={24} /></summary>
         <div className={composerLayout.options}>
           <label title="JPG/PNG hasta 5 MB; otros formatos hasta 16 MB" className={`${styles.attachButton} ${composerLayout.attach} ${busy || draft.locked || !canReply ? styles.attachDisabled : ""}`}><Paperclip aria-hidden="true" size={20} /><span>Adjuntar archivo</span><input ref={fileInput} type="file" aria-label="Adjuntar archivo" accept={replyMimeTypes.join(",")} disabled={busy || draft.locked || !canReply} onChange={event => { const file = event.target.files?.[0] || null; if (file) change({ file }); event.target.value = ""; }} /></label>
           <div className={composerLayout.stickers}><AttentionStickerPicker key={actorKey} disabled={busy || draft.locked || !canReply} onSelect={file => change({ file })} /><span aria-hidden="true">Stickers</span></div>
           <div className={composerLayout.quickReplies}><span>Respuestas rápidas</span><AttentionQuickReplies replies={quickReplies} disabled={busy || draft.locked || !canReply} insert={text => { const next = `${draft.text}${draft.text ? "\n" : ""}${text}`; if (next.length <= (draft.file && !separateText(draft.file) ? 1024 : 4096)) change({ text: next }); else change({ error: "La respuesta rápida supera el espacio disponible. Acorta el borrador antes de insertarla." }); }} /></div>
-          <AttentionTemplateComposer key={`template:${detail.conversation.id}`} chatTheme="dark" actorKey={actorKey} detail={detail} disabled={busy || draft.locked || !detail.permissions.manage} onSent={templateSent} onBusyChange={templateBusyChanged} />
+          <AttentionTemplateComposer key={`template:${detail.conversation.id}`} actorKey={actorKey} detail={detail} disabled={busy || draft.locked || !detail.permissions.manage} onSent={templateSent} onBusyChange={templateBusyChanged} />
         </div>
       </details>
       <AttentionComposerTools inline key={detail.conversation.id} conversationId={detail.conversation.id} disabled={busy || draft.locked || !canReply} audioDisabled={Boolean(draft.file)} onAudio={file => { if (!draft.file) change({ file }); }} onEmoji={emoji => { if (draft.text.length + emoji.length <= (draft.file && !separateText(draft.file) ? 1024 : 4096)) change({ text: `${draft.text}${emoji}` }); }} />
       <label className={styles.srOnly} htmlFor={`reply-${detail.conversation.id}`}>Responder al cliente</label>
       {shortcuts.menu}
-      <textarea ref={replyInput} id={`reply-${detail.conversation.id}`} rows={1} value={submitting ? "" : draft.text} disabled={busy || draft.locked || !canReply} onChange={event => { change({ text: event.target.value }); shortcuts.onCaretChange(); }} onClick={shortcuts.onCaretChange} onSelect={shortcuts.onCaretChange} {...shortcuts.popupProps} onKeyDown={shortcuts.onKeyDown} onPaste={pasteReplyFile} enterKeyHint="enter" title="Enter para nueva línea. Pulsa Enviar para enviar el mensaje. / para respuestas rápidas. Ctrl + V para pegar un archivo." maxLength={draft.file && !separateText(draft.file) ? 1024 : 4096} placeholder={canReply ? "Escribe un mensaje…" : "El envío aún no está disponible"} />
+      <textarea ref={replyInput} id={`reply-${detail.conversation.id}`} rows={1} aria-describedby={canReply ? undefined : `reply-notice-${detail.conversation.id}`} value={submitting ? "" : draft.text} disabled={busy || draft.locked || !canReply} onChange={event => { change({ text: event.target.value }); shortcuts.onCaretChange(); }} onClick={shortcuts.onCaretChange} onSelect={shortcuts.onCaretChange} {...shortcuts.popupProps} onKeyDown={shortcuts.onKeyDown} onPaste={pasteReplyFile} enterKeyHint="enter" title="Enter para nueva línea. Pulsa Enviar para enviar el mensaje. / para respuestas rápidas. Ctrl + V para pegar un archivo." maxLength={draft.file && !separateText(draft.file) ? 1024 : 4096} placeholder={canReply ? "Escribe un mensaje…" : "El envío aún no está disponible"} />
       {!attachmentPreview && sendButton}
     </div>
     {attachmentPreview && draft.file && <div className={composerLayout.mediaTray}><div className={composerLayout.mediaSelection}><span className={composerLayout.mediaThumbnail} aria-label="Archivo preparado"><ReplyAudioPreview file={draft.file} thumbnail /></span><Button type="button" variant="ghost" disabled={busy || draft.locked || !canReply} onClick={() => fileInput.current?.click()}><Paperclip aria-hidden="true" size={18} />Cambiar archivo</Button></div>{sendButton}</div>}
@@ -1073,7 +1075,47 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
   }
   const historyLocked = Boolean(detail && replyDrafts[detail.conversation.id]?.locked);
   const historyCanReply = Boolean(detail && replyWindowOpen(detail));
-  const messageHistory = useMemo(() => detail ? <>{detail.historyTruncated && <p className={styles.historyNotice}>Se muestra una parte del historial disponible. La siguiente sincronización incorpora más mensajes.</p>}{detail.messages.length ? detail.messages.map((message, index) => <Fragment key={message.id}>{(index === 0 || messageDay(message.sentAt) !== messageDay(detail.messages[index - 1].sentAt)) && <p data-attention="day" className={styles.daySeparator}>{date(message.sentAt, true)}</p>}<article id={`attention-message-${message.id}`} tabIndex={-1} data-attention="message" data-direction={message.direction} className={`${styles.message} ${message.direction === "outbound" ? styles.outbound : ""}`}>{message.direction === "outbound" && (index === 0 || detail.messages[index - 1].direction !== "outbound" || detail.messages[index - 1].author !== message.author) && <span>{message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</span>}<AttentionMessageQuote message={message} messages={detail.messages} log={messageLog} />{message.forwarded && <small className={styles.muted}>Reenviado</small>}<MessageContent text={message.text} deliveryStatus={message.deliveryStatus} media={message.attachment} mediaReady={keepLatestAfterMedia} phoneActions={{ onOpenPhone: lookupPhoneChat, onOpenConversation: id => openPhoneChat(id, detail.conversation.id), disabled: busy || syncing || workBusy || view !== "conversations", contextKey: `${currentActor.key}:${view}:${detail.conversation.id}:${message.id}` }} dapta={detail.conversation.channel === "whatsapp" && Boolean(detail.conversation.externalId)} /><div data-attention="message-meta" className={styles.messageMeta}><time dateTime={message.sentAt} title={date(message.sentAt)}>{time(message.sentAt)}</time><MessageDelivery message={message} /><AttentionMessageActions message={message} disabled={busy || syncing || workBusy || historyLocked} canReply={message.canReplyTo === true && historyCanReply} canForward={message.canForward === true && detail.permissions.manage} onReply={() => { if (message.canReplyTo && !busyRef.current && replyWindowOpen(detail)) changeReply(detail.conversation.id, { replyTo: { id: message.id, author: message.direction === "inbound" ? contactName(detail.conversation) : message.author || "Equipo FINSER PAY", text: message.text, ...(message.attachment ? { attachment: { kind: message.attachment.kind, fileName: message.attachment.fileName } } : {}) } }); }} onForward={() => { if (message.canForward && !busyRef.current) setForwardSource({ conversationId: detail.conversation.id, contactName: contactName(detail.conversation), message }); }} onSaveSticker={message.attachment?.kind === "sticker" && privateMediaUrl(message.attachment.url) ? () => setSaveStickerSource({ conversationId: detail.conversation.id, message }) : undefined} /></div></article></Fragment>) : <DashboardEmpty icon={MessageCircle} title={detail.conversation.channel === "internal" ? "Gestión interna" : "Historial pendiente de sincronización"} text={detail.conversation.channel === "internal" ? "Registra el seguimiento en notas y tareas de la ficha." : "Los mensajes aparecerán al actualizar el canal de WhatsApp."} />}</> : null,
+  const messageHistory = useMemo(() => {
+    if (!detail) return null;
+    return <>
+      {detail.historyTruncated && <p className={styles.historyNotice}>Se muestra una parte del historial disponible. La siguiente sincronización incorpora más mensajes.</p>}
+      {detail.messages.length ? detail.messages.map((message, index) => {
+        const previous = detail.messages[index - 1];
+        const outbound = message.direction === "outbound";
+        const template = outbound ? message.template : null;
+        const showAuthor = outbound && (Boolean(template) || !previous || previous.direction !== "outbound" || previous.author !== message.author);
+        const phoneActions: MessagePhoneActions = {
+          onOpenPhone: lookupPhoneChat,
+          onOpenConversation: id => openPhoneChat(id, detail.conversation.id),
+          disabled: busy || syncing || workBusy || view !== "conversations",
+          contextKey: `${currentActor.key}:${view}:${detail.conversation.id}:${message.id}`,
+        };
+        return <Fragment key={message.id}>
+          {(!previous || messageDay(message.sentAt) !== messageDay(previous.sentAt)) && <div data-attention="day" className={chatSkin.day}><span>{date(message.sentAt, true)}</span></div>}
+          <article id={`attention-message-${message.id}`} tabIndex={-1} data-attention="message" data-direction={message.direction} data-template={Boolean(template)} className={`${styles.message} ${outbound ? styles.outbound : ""}`}>
+            {showAuthor && (template
+              ? <header className={chatSkin.templateAuthor}><Sparkles aria-hidden="true" size={17} /><strong>{message.author || "Equipo FINSER PAY"}</strong></header>
+              : <span>{message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</span>)}
+            <AttentionMessageQuote message={message} messages={detail.messages} log={messageLog} />
+            {message.forwarded && <small className={styles.muted}>Reenviado</small>}
+            <MessageContent text={template ? template.body ?? (template.footer ? "" : message.text) : message.text} deliveryStatus={message.deliveryStatus} media={message.attachment} mediaReady={keepLatestAfterMedia} phoneActions={phoneActions} dapta={detail.conversation.channel === "whatsapp" && Boolean(detail.conversation.externalId)} compactTemplate={Boolean(template)} />
+            {template?.footer && <p className={chatSkin.templateFooter}><AttentionMessageText text={template.footer} {...phoneActions} /></p>}
+            {template && template.buttons.length > 0 && <ul className={chatSkin.templateButtons} aria-label="Botones recibidos por el cliente">
+              {template.buttons.map((label, position) => <li key={`${position}:${label}`}><span>{label}</span><ChevronRight aria-hidden="true" size={15} /></li>)}
+            </ul>}
+            <div data-attention="message-meta" className={styles.messageMeta}>
+              <time dateTime={message.sentAt} title={date(message.sentAt)}>{time(message.sentAt)}</time>
+              <MessageDelivery message={message} />
+              <AttentionMessageActions message={message} disabled={busy || syncing || workBusy || historyLocked} canReply={message.canReplyTo === true && historyCanReply} canForward={message.canForward === true && detail.permissions.manage}
+                onReply={() => { if (message.canReplyTo && !busyRef.current && replyWindowOpen(detail)) changeReply(detail.conversation.id, { replyTo: { id: message.id, author: message.direction === "inbound" ? contactName(detail.conversation) : message.author || "Equipo FINSER PAY", text: message.text, ...(message.attachment ? { attachment: { kind: message.attachment.kind, fileName: message.attachment.fileName } } : {}) } }); }}
+                onForward={() => { if (message.canForward && !busyRef.current) setForwardSource({ conversationId: detail.conversation.id, contactName: contactName(detail.conversation), message }); }}
+                onSaveSticker={message.attachment?.kind === "sticker" && privateMediaUrl(message.attachment.url) ? () => setSaveStickerSource({ conversationId: detail.conversation.id, message }) : undefined} />
+            </div>
+          </article>
+        </Fragment>;
+      }) : <DashboardEmpty icon={MessageCircle} title={detail.conversation.channel === "internal" ? "Gestión interna" : "Historial pendiente de sincronización"} text={detail.conversation.channel === "internal" ? "Registra el seguimiento en notas y tareas de la ficha." : "Los mensajes aparecerán al actualizar el canal de WhatsApp."} />}
+    </>;
+  },
     [detail, busy, syncing, workBusy, view, currentActor.key, historyLocked, historyCanReply, keepLatestAfterMedia, lookupPhoneChat, openPhoneChat, changeReply]);
   const viewTitles = { enrollment: "Enrolamientos", welcome: "Aprobaciones · bienvenida", dashboard: "Resumen del equipo", conversations: "Conversaciones", board: "Tablero de conversaciones", agenda: "Agenda", team: "Equipo de analistas", settings: "Configuración" };
   const agendaCount = (inbox?.agendaCounts?.today || 0) + (inbox?.agendaCounts?.overdue || 0);
@@ -1081,23 +1123,49 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
   function navButton(target: View, label: string, count = 0) {
     return <button type="button" className={view === target ? styles.activeNav : undefined} aria-current={view === target ? "page" : undefined} onClick={() => navigate(target)}>{label}{count > 0 && <span className={styles.navCount} aria-label={`${count} seguimientos para hoy o vencidos`}>{count}</span>}</button>;
   }
-  const darkConversation = view === "conversations" || view === "enrollment" || view === "welcome";
-  function railButton(target: View, label: string, Icon: LucideIcon, count = 0) {
-    return <button type="button" className={`${chatSkin.railButton} ${view === target ? chatSkin.railActive : ""}`} aria-label={label} title={label} aria-current={view === target ? "page" : undefined} disabled={workBusy} onClick={() => navigate(target)}><Icon aria-hidden="true" size={23} /><span className={chatSkin.railLabel}>{label}</span>{count > 0 && <span className={chatSkin.railBadge} aria-label={`${count} seguimientos para hoy o vencidos`}>{count}</span>}</button>;
-  }
-  const typeNavigation = <div data-attention="type-filters" className={chatSkin.inboxTypes} role="group" aria-label="Tipo de conversación">{([{ target: "conversations", label: "Clientes", icon: Users }, { target: "enrollment", label: "Enrolamientos", icon: Smartphone }, { target: "welcome", label: "Aprobaciones", icon: FileCheck2 }] as const).map(({ target, label, icon: Icon }) => <button type="button" key={target} className={`${chatSkin.inboxType} ${view === target ? chatSkin.inboxTypeActive : ""}`} aria-pressed={view === target} disabled={workBusy} onClick={() => navigate(target)}><Icon size={20} aria-hidden="true" /><span>{label}</span></button>)}</div>;
-  const messagingRail = <nav className={chatSkin.rail} aria-label="Navegación de atención"><h1 className={styles.srOnly}>Atención</h1><div className={chatSkin.railTop}>{railButton("conversations", "Conversaciones", MessageCircle)}{railButton("enrollment", "Enrolamientos", Smartphone)}{railButton("welcome", "Aprobaciones", FileCheck2)}{railButton("board", "Tablero", Columns3)}{railButton("agenda", "Agenda", CalendarClock, agendaCount)}{railButton("dashboard", "Resumen", LayoutDashboard)}</div><div className={chatSkin.railBottom}>{railButton("team", "Equipo", Users)}{railButton("settings", "Configuración", Settings)}{!currentActor.central && <Link className={chatSkin.railButton} href="/dashboard/aprobaciones/centro" aria-label="Volver al Centro del analista" title="Centro del analista"><ArrowLeft aria-hidden="true" size={22} /></Link>}</div></nav>;
+  const inboxView = view === "conversations" || view === "enrollment" || view === "welcome";
+  const typeNavigation = <div data-attention="type-filters" className={chatSkin.inboxTypes} role="group" aria-label="Tipo de conversación">
+    {([{ target: "conversations", label: "Clientes" }, { target: "enrollment", label: "Enrolamientos" }, { target: "welcome", label: "Aprobaciones" }] as const).map(({ target, label }) =>
+      <button type="button" key={target} className={chatSkin.inboxType} aria-pressed={view === target} disabled={workBusy} onClick={() => navigate(target)}>{label}</button>)}
+  </div>;
+  const attentionTools = <details className={chatSkin.toolsMenu} onKeyDown={event => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary")?.focus();
+  }}>
+    <summary aria-label="Herramientas de Atención" title="Herramientas de Atención"><Ellipsis aria-hidden="true" size={21} /></summary>
+    <div className={chatSkin.toolsChoices}>
+      {view === "conversations" && currentActor.central && <button type="button" disabled={!contentReady || busy} onClick={event => {
+        event.currentTarget.closest("details")?.removeAttribute("open");
+        setShowNew(value => !value);
+        newRequestKey.current = null;
+      }}><Plus aria-hidden="true" size={17} />Nueva gestión</button>}
+      {([
+        { target: "board", label: "Tablero", icon: Columns3 },
+        { target: "agenda", label: "Agenda", icon: CalendarClock },
+        { target: "dashboard", label: "Resumen", icon: LayoutDashboard },
+        { target: "team", label: "Equipo", icon: Users },
+        { target: "settings", label: "Configuración", icon: Settings },
+      ] as const).map(({ target, label, icon: Icon }) =>
+        <button key={target} type="button" disabled={workBusy} onClick={event => {
+          event.currentTarget.closest("details")?.removeAttribute("open");
+          navigate(target);
+        }}><Icon aria-hidden="true" size={17} />{label}{target === "agenda" && agendaCount > 0 && <span className={styles.navCount}>{agendaCount}</span>}</button>)}
+      {!currentActor.central && <Link href="/dashboard/aprobaciones/centro"><ArrowLeft aria-hidden="true" size={17} />Centro del analista</Link>}
+    </div>
+  </details>;
   const connectionLabel = { connected: "Conectado", connecting: "Conectando…", reconnecting: "Reconectando…", offline: "Sin conexión", paused: "En pausa", polling: "Actualización periódica" }[liveStatus];
-  return <div data-attention="shell" data-chat-theme={darkConversation ? "dark" : undefined} className={`${styles.shell} ${darkConversation ? chatSkin.darkShell : ""} ${(view === "conversations" || view === "board" || view === "enrollment" || view === "welcome") ? styles.crmShell : ""}`}>
+  return <div data-attention="shell" className={`${styles.shell} ${chatSkin.attentionShell} ${inboxView ? chatSkin.workspaceShell : ""} ${(view === "conversations" || view === "board" || view === "enrollment" || view === "welcome") ? styles.crmShell : ""}`}>
     <div data-attention="app-navigation">{currentActor.central
-      ? <FinserNavigation plainBrand admin adminCentral nombreUsuario={currentActor.name} rolUsuario="ADMIN" variant="administration" activeSection="operation" />
-      : <AnalystNavigation plainBrand userName={currentActor.name} userRole="ANALISTA_APROBACION" compact centralAdmin={false} />}</div>
-    {!darkConversation && <div className={styles.moduleBar}>
+      ? <FinserNavigation plainBrand originalWordmark admin adminCentral nombreUsuario={currentActor.name} rolUsuario="ADMIN" variant="administration" activeSection="operation" />
+      : <AnalystNavigation plainBrand originalWordmark userName={currentActor.name} userRole="ANALISTA_APROBACION" compact centralAdmin={false} />}</div>
+    {!inboxView && <div className={styles.moduleBar}>
       <div className={styles.moduleIdentity}><h1>Atención</h1>{!currentActor.central && <Link href="/dashboard/aprobaciones/centro" aria-label="Volver al Centro del analista"><ArrowLeft aria-hidden="true" size={16} /> Centro</Link>}</div>
       <nav className={styles.moduleTabs} aria-label="Navegación de atención">{navButton("conversations", "Conversaciones")}{navButton("enrollment", "Enrolamientos")}{navButton("welcome", "Aprobaciones")}{navButton("board", "Tablero")}{navButton("agenda", "Agenda", agendaCount)}{navButton("dashboard", "Resumen")}{navButton("team", "Equipo")}{navButton("settings", "Configuración")}</nav>
       <div className={styles.moduleActions}><span className={`${styles.liveConnection} ${liveStatus === "connected" ? styles.liveConnected : ""}`} role="status"><i aria-hidden="true" />{{ connected: "Conectado", connecting: "Conectando…", reconnecting: "Reconectando…", offline: "Sin conexión", paused: "En pausa", polling: "Actualización periódica" }[liveStatus]}</span><Button variant="ghost" aria-label="Actualizar" title="Actualizar vista" onClick={refreshCurrentView} disabled={loading || detailLoading || busy}><RefreshCw aria-hidden="true" size={18} /></Button></div>
     </div>}
-    <main data-attention="main" className={`${styles.main} ${darkConversation ? chatSkin.darkMain : ""} ${(view === "conversations" || view === "board" || view === "enrollment" || view === "welcome") ? styles.crmMain : ""} ${view === "board" ? styles.boardMain : ""}`}>
+    <main data-attention="main" className={`${styles.main} ${inboxView ? chatSkin.workspaceMain : ""} ${(view === "conversations" || view === "board" || view === "enrollment" || view === "welcome") ? styles.crmMain : ""} ${view === "board" ? styles.boardMain : ""}`}>
       {view !== "conversations" && view !== "board" && view !== "enrollment" && view !== "welcome" && <div className={styles.pageHeading}><h2>{viewTitles[view]}</h2>{view === "dashboard" && <p>Actividad y seguimiento del equipo de atención</p>}</div>}
         {error && <div data-attention="error" className={styles.error} role="alert"><span>{error}</span><Button variant="secondary" onClick={() => void loadInbox()} disabled={loading || busy}>Reintentar</Button></div>}
         {notice && <div data-attention="notice" className={styles.notice} role="status"><Check aria-hidden="true" size={18} /><span>{notice}</span><Button variant="ghost" aria-label="Ocultar confirmación" onClick={() => setNotice("")}><X size={16} aria-hidden="true" /></Button></div>}
@@ -1126,10 +1194,59 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
 
           {showNew && <Card className={styles.formCard}><div className={styles.cardHeading}><div><h2>Nueva gestión interna</h2><p>No envía mensajes ni crea otro registro de cliente.</p></div><Button variant="ghost" aria-label="Cerrar nueva gestión" disabled={busy} onClick={() => setShowNew(false)}><X aria-hidden="true" size={18} /></Button></div><form className={styles.newForm} onSubmit={createCase} onChange={() => { if (!busy) newRequestKey.current = null; }}><label>Nombre del contacto<Input name="name" required maxLength={120} autoComplete="off" disabled={busy} /></label><label>Teléfono<Input name="phone" type="tel" required maxLength={24} placeholder="Con indicativo de país" autoComplete="off" disabled={busy} /></label><Button type="submit" disabled={busy}>{busy ? "Guardando…" : "Registrar gestión"}</Button></form></Card>}
           <section data-attention="workspace" data-has-selection={Boolean(selected)} className={`${styles.workspace} ${chatSkin.conversationLayout} ${selected ? styles.hasSelection : ""}`} aria-label="Bandeja de atención">
-            {messagingRail}
-            <aside data-attention="inbox" className={styles.inbox} aria-label="Conversaciones"><div data-attention="inbox-heading" className={styles.inboxHeading}><h2>Conversaciones <span>{inbox?.total ?? "—"}</span></h2><div className={chatSkin.inboxTitleActions}><div data-attention="connection"><span className={`${styles.liveConnection} ${liveStatus === "connected" ? styles.liveConnected : ""}`} role="status" aria-label={connectionLabel} title={connectionLabel}><i aria-hidden="true" /><span className={styles.srOnly}>{connectionLabel}</span></span></div><Button variant="ghost" aria-label="Actualizar" title="Actualizar vista" disabled={loading || detailLoading || busy} onClick={refreshCurrentView}><RefreshCw aria-hidden="true" size={18} /></Button>{currentActor.central && <Button variant="ghost" aria-label="Nueva gestión" title="Nueva gestión interna" disabled={!contentReady || busy} onClick={() => { setShowNew(value => !value); newRequestKey.current = null; }}><Plus aria-hidden="true" size={20} /></Button>}</div></div><label data-attention="search" className={styles.search}><Search aria-hidden="true" size={18} /><span className={styles.srOnly}>Buscar conversación</span><Input value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder="Buscar nombre o teléfono…" maxLength={100} /></label>{typeNavigation}<AttentionWorkFilters compact showClientTag={false} filter={filter} tag={tag} central={currentActor.central} inbox={inbox} change={(nextFilter, nextTag) => { setFilter(nextFilter); setTag(nextTag); setPage(1); }} /><div data-attention="conversation-list" className={styles.conversationList} aria-busy={loading}>{loading && !inbox ? <LoadingState label="Cargando conversaciones…" /> : error ? <EmptyState title="No se pudo abrir la bandeja" description="Vuelve a intentar la consulta." /> : !inbox?.conversations.length ? <DashboardEmpty icon={Inbox} title={search ? "Sin coincidencias" : "No hay conversaciones en este filtro"} text={search ? "Prueba con otro nombre o teléfono." : currentActor.central ? "Las conversaciones aparecerán al recibir mensajes en el canal conectado." : "Las conversaciones asignadas a tu perfil aparecerán aquí."} /> : inbox.conversations.map(conversation => <button type="button" key={conversation.id} data-attention="conversation" data-selected={selected === conversation.id} className={`${styles.conversation} ${selected === conversation.id ? styles.selected : ""}`} aria-pressed={selected === conversation.id} onClick={() => selectConversation(conversation.id)}><span data-attention="avatar" className={styles.avatar}>{initials(contactName(conversation))}</span><span data-attention="conversation-body" className={styles.conversationBody}><span data-attention="conversation-title" className={styles.conversationTitle}><strong>{contactName(conversation)}</strong><time dateTime={conversation.lastContactAt || undefined}>{time(conversation.lastContactAt)}</time></span>{conversation.customerIdentity && <span className={styles.contactDocument}>{conversation.customerIdentity.documentLabel || "Cédula"} {conversation.customerIdentity.document}</span>}<span data-attention="preview" className={styles.preview}>{conversation.preview || "Abre la conversación para consultar su historial"}</span><ConversationLabels conversation={conversation} /><span className={styles.conversationFooter}><small title={`${conversation.assigneeName || "Sin asignar"} · ${statusNames[conversation.status]}`}>{conversation.assigneeName || "Sin asignar"}</small><span className={styles.srOnly}>Estado: {statusNames[conversation.status]}</span><AttentionConversationIndicators conversation={conversation} /></span></span></button>)}</div><div data-attention="pagination" className={styles.pagination}><Button variant="ghost" aria-label="Página anterior" disabled={page <= 1 || loading} onClick={() => setPage(value => value - 1)}><ChevronLeft aria-hidden="true" size={18} /></Button><span>{page} / {Math.max(1, Math.ceil((inbox?.total ?? 0) / (inbox?.pageSize || 40)))}</span><Button variant="ghost" aria-label="Página siguiente" disabled={loading || !inbox || page * inbox.pageSize >= inbox.total} onClick={() => setPage(value => value + 1)}><ChevronRight aria-hidden="true" size={18} /></Button></div></aside>
+            <aside data-attention="inbox" className={styles.inbox} aria-label="Conversaciones">
+              <div data-attention="inbox-heading" className={styles.inboxHeading}>
+                <h2>Conversaciones{inbox && <span>({inbox.total})</span>}</h2>
+                <div className={chatSkin.inboxTitleActions}>
+                  <div data-attention="connection">
+                    <span className={`${styles.liveConnection} ${liveStatus === "connected" ? styles.liveConnected : ""}`} role="status" aria-label={connectionLabel} title={connectionLabel}><i aria-hidden="true" /><span className={styles.srOnly}>{connectionLabel}</span></span>
+                  </div>
+                  <Button variant="ghost" aria-label="Actualizar" title="Actualizar vista" disabled={loading || detailLoading || busy} onClick={refreshCurrentView}><RefreshCw aria-hidden="true" size={17} /></Button>
+                  {attentionTools}
+                </div>
+              </div>
+              <label data-attention="search" className={styles.search}>
+                <Search aria-hidden="true" size={18} /><span className={styles.srOnly}>Buscar conversación</span>
+                <Input value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder="Buscar nombre o teléfono…" maxLength={100} />
+              </label>
+              {typeNavigation}
+              <AttentionWorkFilters compact showClientTag={false} filter={filter} tag={tag} central={currentActor.central} inbox={inbox} change={(nextFilter, nextTag) => { setFilter(nextFilter); setTag(nextTag); setPage(1); }} />
+              <div data-attention="conversation-list" className={styles.conversationList} aria-busy={loading}>
+                {loading && !inbox ? <LoadingState label="Cargando conversaciones…" />
+                  : error ? <EmptyState title="No se pudo abrir la bandeja" description="Vuelve a intentar la consulta." />
+                  : !inbox?.conversations.length ? <DashboardEmpty icon={Inbox} title={search ? "Sin coincidencias" : "No hay conversaciones en este filtro"} text={search ? "Prueba con otro nombre o teléfono." : currentActor.central ? "Las conversaciones aparecerán al recibir mensajes en el canal conectado." : "Las conversaciones asignadas a tu perfil aparecerán aquí."} />
+                  : inbox.conversations.map(conversation => (
+                    <button type="button" key={conversation.id} data-attention="conversation" data-selected={selected === conversation.id} className={`${styles.conversation} ${selected === conversation.id ? styles.selected : ""}`} aria-pressed={selected === conversation.id} onClick={() => selectConversation(conversation.id)}>
+                      <span data-attention="avatar" className={styles.avatar}><UserRound aria-hidden="true" size={22} /></span>
+                      <span data-attention="conversation-body" className={styles.conversationBody}>
+                        <span data-attention="conversation-title" className={styles.conversationTitle}><strong>{contactName(conversation)}</strong><time dateTime={conversation.lastContactAt || undefined}>{time(conversation.lastContactAt)}</time></span>
+                        <span data-attention="preview" className={styles.preview}>{conversation.preview || "Abre la conversación para consultar su historial"}</span>
+                        <span className={styles.conversationFooter}>
+                          <small title={`${conversation.assigneeName || "Sin asignar"} · ${statusNames[conversation.status]}`}>{conversation.assigneeName || "Sin asignar"}</small>
+                          <ConversationLabels conversation={conversation} />
+                          <AttentionConversationIndicators conversation={conversation} />
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+              </div>
+              {inbox && inbox.total > inbox.pageSize && <div data-attention="pagination" className={styles.pagination}>
+                <Button variant="ghost" aria-label="Página anterior" disabled={page <= 1 || loading} onClick={() => setPage(value => value - 1)}><ChevronLeft aria-hidden="true" size={18} /></Button>
+                <span>{page} / {Math.ceil(inbox.total / inbox.pageSize)}</span>
+                <Button variant="ghost" aria-label="Página siguiente" disabled={loading || page * inbox.pageSize >= inbox.total} onClick={() => setPage(value => value + 1)}><ChevronRight aria-hidden="true" size={18} /></Button>
+              </div>}
+            </aside>
             <ChatDropSurface key={selected || "no-chat"} receive={receiveReplyFiles} previewOpen={Boolean(detail && Boolean(replyDrafts[detail.conversation.id]?.file)) && !activeSendingReply}>{!selected ? <div className={styles.selectPrompt}><span><MessageCircle aria-hidden="true" size={37} /></span><h2>Tu espacio de atención</h2><p>Selecciona una conversación para responder y consultar su seguimiento.</p></div> : <>
-              <div data-attention="chat-header" className={styles.chatHeader}><Button variant="ghost" className={styles.backButton} aria-label="Volver a conversaciones" onClick={() => selectConversation(null)}><ArrowLeft aria-hidden="true" size={18} /></Button><span data-attention="avatar" className={styles.avatar}>{initials(detail ? contactName(detail.conversation) : "Contacto")}</span><div className={styles.chatIdentity}><div className={styles.chatTitle}><h2 ref={chatHeading} tabIndex={-1}>{detail ? contactName(detail.conversation) : "Conversación"}</h2>{detail && <CustomerBadge conversation={detail.conversation} />}</div>{detail?.conversation.customerIdentity && <span className={styles.contactDocument}>{detail.conversation.customerIdentity.documentLabel || "Cédula"} {detail.conversation.customerIdentity.document}</span>}<span>{detail ? detail.conversation.phone || "Teléfono no disponible" : "Consultando historial…"}{detail && ` · ${detail.conversation.channel === "whatsapp" ? "WhatsApp" : "Gestión interna"}`}</span></div><Button variant="secondary" className={styles.customerToggle} aria-expanded={showCustomer} onClick={() => setShowCustomer(value => !value)}><UserRound aria-hidden="true" size={16} /> Ficha</Button>{detail && <details data-attention="chat-menu" className={styles.chatMenu} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.currentTarget.removeAttribute("open"); event.currentTarget.querySelector("summary")?.focus(); } }}><summary aria-label="Gestionar conversación" title="Gestionar conversación"><MoreVertical aria-hidden="true" size={21} /></summary><div data-attention="chat-actions" className={styles.chatActions}><Status conversation={detail.conversation} /><span className={styles.assignee}><UserRound aria-hidden="true" size={14} />{detail.conversation.assigneeName || "Sin analista asignado"}</span>{detail.permissions.claim && detail.conversation.status !== "open" && <Button disabled={busy} onClick={() => void mutate({ action: "claim" })}>Atender</Button>}{detail.permissions.manage && <Button variant="secondary" aria-label="Marcar como leído para el equipo" title="Marcar los mensajes actuales como leídos para el equipo" disabled={busy || syncing || detailLoading} onClick={() => void markTeamRead()}><CheckCheck aria-hidden="true" size={16} />Marcar como leído</Button>}{detail.permissions.manage && <Button variant="secondary" disabled={busy} onClick={() => void mutate({ action: detail.conversation.status === "closed" ? "reopen" : "close" })}>{detail.conversation.status === "closed" ? "Reabrir" : "Finalizar"}</Button>}{detail.permissions.assign && <details data-attention="assignment-menu" className={styles.assignmentMenu}><summary><Users aria-hidden="true" size={17} /> Asignar</summary><div data-attention="assignment" className={styles.assignment}><label className={styles.srOnly} htmlFor="attention-transfer">Asignar analista</label><Select id="attention-transfer" value="" disabled={busy || !analysts.length} onChange={event => { if (event.target.value) { event.currentTarget.closest("details")?.removeAttribute("open"); void mutate({ action: "transfer", assigneeKey: event.target.value }); } }}><option value="">{detail.conversation.assigneeKey ? "Cambiar analista…" : "Asignar analista…"}</option>{analysts.filter(person => person.key !== detail.conversation.assigneeKey).map(person => <option key={person.key} value={person.key}>{person.name}</option>)}</Select><span>Solo analistas activos</span></div></details>}</div></details>}</div>
+              <div data-attention="chat-header" className={styles.chatHeader}><Button variant="ghost" className={styles.backButton} aria-label="Volver a conversaciones" onClick={() => selectConversation(null)}><ArrowLeft aria-hidden="true" size={18} /></Button><span data-attention="avatar" className={styles.avatar}><UserRound aria-hidden="true" size={24} /></span>
+                <div className={styles.chatIdentity}>
+                  <div className={styles.chatTitle}><h2 ref={chatHeading} tabIndex={-1}>{detail ? contactName(detail.conversation) : "Conversación"}</h2>{detail && <CustomerBadge conversation={detail.conversation} />}</div>
+                  <div className={chatSkin.identityLine}>
+                    {detail?.conversation.customerIdentity?.document && <span>{detail.conversation.customerIdentity.documentLabel || "Cédula"} {detail.conversation.customerIdentity.document}</span>}
+                    {detail?.conversation.phone && <span>Cel. {detail.conversation.phone}</span>}
+                    <span>{detail ? detail.conversation.channel === "whatsapp" ? "WhatsApp" : "Gestión interna" : "Consultando historial…"}</span>
+                  </div>
+                </div>
+                {detail && <Button variant="secondary" className={styles.customerToggle} aria-expanded={showCustomer} onClick={() => setShowCustomer(value => !value)}><FileText aria-hidden="true" size={17} /> Ficha</Button>}{detail && <details data-attention="chat-menu" className={styles.chatMenu} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.currentTarget.removeAttribute("open"); event.currentTarget.querySelector("summary")?.focus(); } }}><summary aria-label="Gestionar conversación" title="Gestionar conversación"><Ellipsis aria-hidden="true" size={22} /></summary><div data-attention="chat-actions" className={styles.chatActions}><Status conversation={detail.conversation} /><span className={styles.assignee}><UserRound aria-hidden="true" size={14} />{detail.conversation.assigneeName || "Sin analista asignado"}</span>{detail.permissions.claim && detail.conversation.status !== "open" && <Button disabled={busy} onClick={() => void mutate({ action: "claim" })}>Atender</Button>}{detail.permissions.manage && <Button variant="secondary" aria-label="Marcar como leído para el equipo" title="Marcar los mensajes actuales como leídos para el equipo" disabled={busy || syncing || detailLoading} onClick={() => void markTeamRead()}><CheckCheck aria-hidden="true" size={16} />Marcar como leído</Button>}{detail.permissions.manage && <Button variant="secondary" disabled={busy} onClick={() => void mutate({ action: detail.conversation.status === "closed" ? "reopen" : "close" })}>{detail.conversation.status === "closed" ? "Reabrir" : "Finalizar"}</Button>}{detail.permissions.assign && <details data-attention="assignment-menu" className={styles.assignmentMenu}><summary><Users aria-hidden="true" size={17} /> Asignar</summary><div data-attention="assignment" className={styles.assignment}><label className={styles.srOnly} htmlFor="attention-transfer">Asignar analista</label><Select id="attention-transfer" value="" disabled={busy || !analysts.length} onChange={event => { if (event.target.value) { event.currentTarget.closest("details")?.removeAttribute("open"); void mutate({ action: "transfer", assigneeKey: event.target.value }); } }}><option value="">{detail.conversation.assigneeKey ? "Cambiar analista…" : "Asignar analista…"}</option>{analysts.filter(person => person.key !== detail.conversation.assigneeKey).map(person => <option key={person.key} value={person.key}>{person.name}</option>)}</Select><span>Solo analistas activos</span></div></details>}</div></details>}</div>
               {detailError && <div data-attention="error" className={styles.error} role="alert"><span>{detailError}</span><Button variant="secondary" disabled={busy || detailLoading} onClick={() => void loadDetail(selected)}>Actualizar</Button></div>}
               {detailLoading && !detail ? <LoadingState label="Consultando historial y ficha…" /> : detail && <>
 
@@ -1156,7 +1273,7 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
 
         {boardOpened && contentReady && <div className={styles.boardPane} hidden={view !== "board"}><AttentionBoard key={currentActor.key} actor={currentActor} active={view === "board"} onRefresh={boardRevision} onOpenConversation={selectConversation} onAccessDenied={clearInaccessibleData} busyChanged={quickReplyBusyChanged} /></div>}
 
-        {contentReady && openedWorkKinds.map(kind => <section key={kind} hidden={view !== kind} data-attention="workspace" className={`${styles.workspace} ${chatSkin.conversationLayout}`} aria-label={kind === "enrollment" ? "Bandeja de enrolamientos" : "Bandeja de aprobaciones"}>{messagingRail}<div className={chatSkin.workSurface}><AttentionWorkQueues quickReplies={inbox?.quickReplies || []} kind={kind} initialId={view === kind ? workSelection : null} active={view === kind} embedded navigation={typeNavigation} canAssignFilter={currentActor.central} onBusyChange={kind === "enrollment" ? enrollmentBusyChanged : welcomeBusyChanged} /></div></section>)}
+        {contentReady && openedWorkKinds.map(kind => <section key={kind} hidden={view !== kind} data-attention="workspace" className={`${styles.workspace} ${chatSkin.conversationLayout}`} aria-label={kind === "enrollment" ? "Bandeja de enrolamientos" : "Bandeja de aprobaciones"}><div className={chatSkin.workSurface}><AttentionWorkQueues quickReplies={inbox?.quickReplies || []} kind={kind} initialId={view === kind ? workSelection : null} active={view === kind} embedded navigation={typeNavigation} tools={attentionTools} canAssignFilter={currentActor.central} onBusyChange={kind === "enrollment" ? enrollmentBusyChanged : welcomeBusyChanged} /></div></section>)}
         {view === "agenda" && contentReady && <AttentionAgendaView request={api} revision={inbox} disabled={busy || syncing} openChat={selectConversation} busyChanged={quickReplyBusyChanged} saved={() => { void loadInbox(); if (selectionRef.current) void loadDetail(selectionRef.current); }} accessDenied={(error, id) => { if (id) return handleFinancialAccessError(id, error); if (error instanceof ApiError && [401, 403].includes(error.status)) { clearInaccessibleData(errorMessage(error)); return true; } return false; }} /> }
 
         {view === "team" && <Card className={styles.fullTeam}><div className={styles.cardHeading}><div><h2>Analistas de atención</h2><p>Las conversaciones solo se asignan a perfiles de analista activos.</p></div><Badge>{analysts.length} analistas</Badge></div><TeamRows team={team} loading={loading && !inbox} /><div className={styles.teamNote}><ShieldCheck aria-hidden="true" size={17} /><p>Administración asigna los chats. Cada analista consulta y gestiona únicamente las conversaciones de su bandeja.</p></div></Card>}
