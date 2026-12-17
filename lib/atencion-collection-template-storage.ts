@@ -10,6 +10,8 @@ import { documentKey } from "./cuotavencida-whatsapp-policy";
 import { attentionDocumentKey, attentionPhoneSql } from "./atencion-classification";
 import { isCollectionContactRestricted, COLLECTION_CONTACT_RESTRICTION_REASON } from "./collection-contact-restriction";
 import { isCollectionMessagePaused, COLLECTION_MESSAGE_PAUSE_REASON } from "./collection-message-pause-eligibility";
+import { isCreditReminderOptedOut } from "./credit-reminder-opt-out";
+import { normalizeColombianMobile } from "./dapta-welcome";
 import { attentionCollectionCandidate, attentionCollectionReview, attentionCollectionReminderKey, attentionCollectionTemplateNames,
   isAttentionCollectionTemplateName, type AttentionCollectionReview, type AttentionCollectionOption,
   type AttentionCollectionTemplateList, type AttentionCollectionTemplateName } from "./atencion-collection-template-policy";
@@ -106,8 +108,10 @@ export function createAttentionCollectionTemplateStore(database: AttentionDataba
   }
   type Context = Awaited<ReturnType<typeof load>>;
   async function eligibility(db: AttentionDb, context: Context, own: string | null = null): Promise<AttentionCollectionTemplateList> {
-    const at = now(), protectedIds = new Set<number>(), pausedIds = new Set<number>(), contactReasons = new Map<string, boolean>();
+    const at = now(), protectedIds = new Set<number>(), pausedIds = new Set<number>(), reminderOptedOutIds = new Set<number>(), contactReasons = new Map<string, boolean>();
     for (const credit of context.credits) {
+      const phone = normalizeColombianMobile(credit.clienteTelefono);
+      if (phone && await isCreditReminderOptedOut(phone, credit.clienteDocumento, db)) reminderOptedOutIds.add(credit.id);
       if (!isCollectionContactRestricted(credit.clienteDocumento, env()) && await isCollectionMessagePaused(credit, at, { database: db })) pausedIds.add(credit.id);
       if (await hasActiveMoraMessageProtection(credit.id, credit.clienteDocumento, db as Parameters<typeof hasActiveMoraMessageProtection>[2])) protectedIds.add(credit.id);
       const document = documentKey(credit.clienteDocumento);
@@ -131,6 +135,7 @@ export function createAttentionCollectionTemplateStore(database: AttentionDataba
       const options: AttentionCollectionOption[] = [];
       for (const templateName of attentionCollectionTemplateNames) {
         let reason = common;
+        if (!reason && templateName !== "data" && reminderOptedOutIds.has(credit.id)) reason = "El cliente solicitó no recibir recordatorios de cuota.";
         if (!reason && templateName === "data" && context.dataIdentityAmbiguous) reason = "El teléfono está compartido por distintas identidades; el aviso Datos requiere verificar un único titular para todos los créditos cubiertos.";
         if (!reason && templateName === "data" && alreadyCovered.has(credit.id)) reason = "Este crédito ya tiene un aviso Datos registrado o pendiente de conciliación.";
         if (!reason) {

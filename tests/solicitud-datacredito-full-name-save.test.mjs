@@ -9,6 +9,7 @@ import * as canonical from "../lib/solicitudes.ts";
 import * as clientName from "../lib/credit-client-name.ts";
 import * as phones from "../lib/credit-contact-phones.ts";
 import * as deliveryEvidence from "../lib/delivery-evidence-draft.ts";
+import * as paidCreditCaseScope from "../lib/datacredito/paid-credit-case-scope.ts";
 import { imeiConfirmation, loadImeiConfirmationStorage } from "./credit-imei-confirmation-fixture.mjs";
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -100,6 +101,7 @@ async function fixture(t) {
     numeroDocumento: document,
   } } } } };
   const customer = load(read("lib/datacredito/customer-identity.ts"), {
+    "./paid-credit-case-scope": paidCreditCaseScope,
     "server-only": {}, "@/lib/prisma": { default: prisma }, "./identity": identity,
     "./storage": {
       getDataCreditoAssessmentById: async (id) => id === assessmentId ? { id, status: "APROBADO" } : null,

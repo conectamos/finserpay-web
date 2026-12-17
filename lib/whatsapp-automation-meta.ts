@@ -2,7 +2,7 @@ import "server-only";
 import { createHash } from "node:crypto";
 import type { AttentionDatabase } from "./atencion-storage";
 import { validateMetaAttentionMedia } from "./atencion-meta";
-import { isMetaAutomationConfigured, metaAutomationHeaderUrl, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES, PRORROGA_ACTIVADA_TEMPLATE_BODY, PRORROGA_ACTIVADA_V2_TEMPLATE_BODY, PRORROGA_ACTIVADA_V3_TEMPLATE_BODY, PRORROGA_INCUMPLIDA_TEMPLATE_BODY, type MetaAutomationEnv } from "./whatsapp-automation-meta-config";
+import { isMetaAutomationConfigured, metaAutomationHeaderUrl, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES, PRORROGA_ACTIVADA_TEMPLATE_BODY, PRORROGA_ACTIVADA_V2_TEMPLATE_BODY, PRORROGA_ACTIVADA_V3_TEMPLATE_BODY, PRORROGA_INCUMPLIDA_TEMPLATE_BODY, VENCEHOY_TEMPLATE_BODY, VENCEHOY_META_TEMPLATE_ID, type MetaAutomationEnv, type MetaAutomationTemplate } from "./whatsapp-automation-meta-config";
 import { AutomationError, createWhatsAppAutomationMetaStore, type AutomationInput, type AutomationRow } from "./whatsapp-automation-meta-storage";
 import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError, MetaRateLimitStorageError } from "./whatsapp-meta-rate-limit";
 export { isMetaAutomationConfigured, isWhatsAppAutomationMetaConfigured } from "./whatsapp-automation-meta-config";
@@ -28,7 +28,7 @@ function result(row: AutomationRow): MetaAutomationResult {
   return { status: ["accepted","sent","delivered","read"].includes(row.status) ? "accepted" : row.status === "failed" ? "failed" : "unknown",
     code: row.errorCode || (row.wamid ? "META_ACCEPTED" : "META_CONFIRMATION_PENDING"), ...(row.wamid ? {providerMessageId:row.wamid} : {}), outboxId:row.id };
 }
-function metadata(value: unknown, input: AutomationInput): TemplateMetadata {
+function metadata(value: unknown, input: Pick<AutomationInput, "template">): TemplateMetadata {
   const rule = META_AUTOMATION_TEMPLATES[input.template];
   const rows = list(dict(value).data).map(dict).filter(row => row.name === input.template && row.language === rule.language);
   if (rows.length !== 1 || rows[0].status !== "APPROVED" || rows[0].parameter_format !== "POSITIONAL" || !safeId(rows[0].id)) throw new AutomationError("TEMPLATE_NOT_APPROVED");
@@ -47,9 +47,76 @@ function metadata(value: unknown, input: AutomationInput): TemplateMetadata {
     || /\{\{|\}\}/.test(body.replace(/\{\{\d+\}\}/g, ""))) throw new AutomationError("TEMPLATE_SHAPE_CHANGED");
   const footer = components.filter(c => c.type === "FOOTER").map(c => str(c.text)).join("\n");
   const buttons = components.filter(c => c.type === "BUTTONS").flatMap(c => list(c.buttons).map(dict)).map(b => [str(b.text),str(b.url)].filter(Boolean).join(": "));
+  if (input.template === "vencehoy") {
+    const actualButtons = components.filter(c => c.type === "BUTTONS").flatMap(c => list(c.buttons).map(dict))
+      .map(b => ({ type: str(b.type), text: str(b.text), ...(b.url === undefined ? {} : { url: str(b.url) }) }));
+    const expectedButtons = [{ type: "URL", text: "CONSULTAR CUOTA", url: "https://finserpay.com/clientes" },
+      { type: "QUICK_REPLY", text: "YA REALICE EL PAGO" }, { type: "QUICK_REPLY", text: "NO ENVIAR MENSAJES" }];
+    if (rows[0].id !== VENCEHOY_META_TEMPLATE_ID || rows[0].category !== "UTILITY" || components.length !== 4
+      || components.filter(c => c.type === "FOOTER").length !== 1 || components.filter(c => c.type === "BUTTONS").length !== 1
+      || body !== VENCEHOY_TEMPLATE_BODY || footer !== "FINSER PAY" || JSON.stringify(actualButtons) !== JSON.stringify(expectedButtons))
+      throw new AutomationError("TEMPLATE_CONTENT_CHANGED");
+  }
   if ([footer,...buttons].some(value => value.includes("{{") || value.length > 2000)
     || components.some(c => !["BODY","HEADER","FOOTER","BUTTONS"].includes(str(c.type)))) throw new AutomationError("TEMPLATE_UNSUPPORTED_COMPONENTS");
   return {id:str(rows[0].id),name:input.template,language:rule.language,body,footer,buttons,image:Boolean(rule.imageEnv)};
+}
+
+export type MetaAutomationTemplateReadiness = { ready: boolean; code: string };
+const readinessCache = new Map<string, { until: number; result: MetaAutomationTemplateReadiness }>();
+const readinessChecks = new Map<string, Promise<MetaAutomationTemplateReadiness>>();
+/** Approval is checked before a scheduled campaign consumes any financial claim or outbox row. */
+export async function verifyWhatsAppAutomationTemplateReady(template: MetaAutomationTemplate, options: MetaAutomationOptions = {}): Promise<MetaAutomationTemplateReadiness> {
+  const env = options.env ?? process.env, at = options.now?.() ?? Date.now();
+  if (!Number.isFinite(at) || !META_AUTOMATION_TEMPLATES[template] || !isMetaAutomationConfigured(env, template))
+    return { ready: false, code: "META_AUTOMATION_DISABLED" };
+  const key = createHash("sha256").update(String(env.WHATSAPP_ATTENTION_ACCESS_TOKEN)).digest("hex") + ":" + template;
+  let guard: ReturnType<typeof createMetaRateLimitGuard>;
+  try {
+    const database = options.database ?? (await import("./prisma")).default;
+    guard = options.rateLimitGuard ?? createMetaRateLimitGuard(database, { now: options.now });
+    await guard.assertAllowed(META_AUTOMATION_SCOPE);
+  } catch (error) {
+    return { ready: false, code: error instanceof MetaRateLimitError || error instanceof MetaRateLimitStorageError
+      ? error.code : "META_TEMPLATE_CHECK_FAILED" };
+  }
+  const cached = readinessCache.get(key);
+  if (cached && cached.until > at && cached.until - at <= 60000) return cached.result;
+  const existing = readinessChecks.get(key); if (existing) return existing;
+  const check = (async (): Promise<MetaAutomationTemplateReadiness> => {
+    try {
+      const url = new URL(`https://graph.facebook.com/v25.0/${META_AUTOMATION_SCOPE.wabaId}/message_templates`);
+      Object.entries({ name: template, fields: "id,name,status,category,language,parameter_format,components", limit: "100" }).forEach(([k,v]) => url.searchParams.set(k,v));
+      const response = await (options.fetcher ?? fetch)(url, { headers: { Authorization: `Bearer ${env.WHATSAPP_ATTENTION_ACCESS_TOKEN}` },
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8000) });
+      const reader = response.body?.getReader(); if (!reader) throw new AutomationError("META_EMPTY_RESPONSE");
+      const chunks: Uint8Array[] = []; let size = 0;
+      try { for (;;) { const part = await reader.read(); if (part.done) break; size += part.value.length;
+        if (size > 1024 * 1024) { await reader.cancel(); throw new AutomationError("META_RESPONSE_TOO_LARGE"); } chunks.push(part.value); } }
+      finally { reader.releaseLock(); }
+      let parsed: Dict;
+      try { parsed = dict(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+      catch {
+        if (isMetaRateLimitResponse(response.status, null)) await guard.observe(META_AUTOMATION_SCOPE, { status: response.status, code: null, headers: response.headers });
+        throw new AutomationError("META_INVALID_RESPONSE");
+      }
+      if (!response.ok || parsed.error) {
+        const code = Number(dict(parsed.error).code);
+        await guard.observe(META_AUTOMATION_SCOPE, { status: response.status, code: Number.isSafeInteger(code) ? code : null, headers: response.headers });
+        throw new AutomationError("META_TEMPLATE_CHECK_FAILED");
+      }
+      metadata(parsed, { template }); return { ready: true, code: "TEMPLATE_APPROVED" };
+    } catch (error) {
+      return { ready: false, code: error instanceof AutomationError || error instanceof MetaRateLimitError || error instanceof MetaRateLimitStorageError
+        ? error.code : "META_TEMPLATE_CHECK_FAILED" };
+    }
+  })();
+  readinessChecks.set(key, check);
+  try {
+    const result = await check;
+    if (readinessCache.size >= 28) readinessCache.clear(); readinessCache.set(key, { until: at + 60000, result });
+    return result;
+  } finally { if (readinessChecks.get(key) === check) readinessChecks.delete(key); }
 }
 
 export function createWhatsAppAutomationMetaSender(options: MetaAutomationOptions & {database: AttentionDatabase}) {
@@ -132,7 +199,7 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
         if(!matches(phone))throw new AutomationError("META_SCOPE_MISMATCH");
         const numbers=await graph(`${META_AUTOMATION_SCOPE.wabaId}/phone_numbers`,{fields:"id,display_phone_number",limit:"100"});
         if(!list(numbers.data).map(dict).some(matches))throw new AutomationError("META_SCOPE_MISMATCH");
-        const value=metadata(await graph(`${META_AUTOMATION_SCOPE.wabaId}/message_templates`,{name:input.template,fields:"id,name,status,language,parameter_format,components",limit:"100"}),normalized);
+        const value=metadata(await graph(`${META_AUTOMATION_SCOPE.wabaId}/message_templates`,{name:input.template,fields:"id,name,status,category,language,parameter_format,components",limit:"100"}),normalized);
         if(cache.size>=28)cache.clear(); template={value,expires:now()+60000};cache.set(templateKey,template);
       }
       const content=template.value;

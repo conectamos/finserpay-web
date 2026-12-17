@@ -15,7 +15,7 @@ function native(){return{event:'new_message_sent',delivery_id:'delivery.test',cr
   message:{id:messageId,conversation_id:conversationId,direction:'outbound',content_type:'text',content:'Artificial private text',recipient_identifier:contactId,status:'pending',created_at:now.toISOString(),metadata:{agent_attribution:{agent_id:scope.agentId}}}};}
 const env={DAPTA_ATTENTION_EVENTS_ENABLED:'true',DAPTA_ATTENTION_EVENT_TOKEN:token,DAPTA_ATTENTION_WORKSPACE_ID:scope.workspaceId,DAPTA_ATTENTION_AGENT_ID:scope.agentId,DAPTA_ATTENTION_AGENT_CHANNEL_ID:scope.agentChannelId,WHATSAPP_ATTENTION_PHONE_NUMBER_ID:scope.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:scope.wabaId};
 test('event receiver is disabled without explicit activation, dedicated token and the fixed Meta line',()=>{
-  assert.deepEqual(attentionDaptaEventConfig(env),{scope,token});
+  assert.deepEqual(attentionDaptaEventConfig(env),{scope,token,reminderOptOutEnabled:true});
   for(const patch of [{DAPTA_ATTENTION_EVENTS_ENABLED:'false'},{DAPTA_ATTENTION_EVENT_TOKEN:'short'},{DAPTA_ATTENTION_AGENT_CHANNEL_ID:''},{WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1234567890'}])assert.equal(attentionDaptaEventConfig({...env,...patch}),null);
 });
 test('authentication and unavailable configuration fail before reading the request or writing a job',async()=>{

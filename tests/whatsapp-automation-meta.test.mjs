@@ -10,9 +10,9 @@ import { installWhatsAppAutomationMetaSchema } from "../scripts/whatsapp-automat
 
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
-const {createWhatsAppAutomationMetaSender}=await jiti.import("../lib/whatsapp-automation-meta.ts");
+const {createWhatsAppAutomationMetaSender,verifyWhatsAppAutomationTemplateReady}=await jiti.import("../lib/whatsapp-automation-meta.ts");
 const {createWhatsAppAutomationMetaStore}=await jiti.import("../lib/whatsapp-automation-meta-storage.ts");
-const {isMetaAutomationConfigured,META_AUTOMATION_TEMPLATES,PRORROGA_ACTIVADA_TEMPLATE_BODY,PRORROGA_ACTIVADA_V2_TEMPLATE_BODY}=await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const {isMetaAutomationConfigured,META_AUTOMATION_TEMPLATES,PRORROGA_ACTIVADA_TEMPLATE_BODY,PRORROGA_ACTIVADA_V2_TEMPLATE_BODY,VENCEHOY_TEMPLATE_BODY,VENCEHOY_META_TEMPLATE_ID,VENCEHOY_TEMPLATE_IMAGE_URL}=await jiti.import("../lib/whatsapp-automation-meta-config.ts");
 const {createAttentionMetaStore}=await jiti.import("../lib/atencion-meta-storage.ts");
 const scope={phoneNumberId:"1162059967000416",wabaId:"2148284059050848"};
 const instant="2026-10-30T20:00:00.000Z",phone="573001234567";
@@ -33,7 +33,7 @@ async function fixture(t,options={}) {
   const requests=[];
   const fetcher=async(url,init)=>{
     const u=new URL(url);requests.push({url:u,init});
-    if(u.origin==="https://finserpay.com") {
+    if(u.origin==="https://finserpay.com" || u.href===VENCEHOY_TEMPLATE_IMAGE_URL) {
       assert.equal(init.headers,undefined);assert.equal(init.redirect,"error");
       return new Response(Buffer.from([137,80,78,71,13,10,26,10]),{headers:{"Content-Type":"image/png"}});
     }
@@ -46,6 +46,7 @@ async function fixture(t,options={}) {
     if(u.pathname.endsWith("/phone_numbers"))return reply({data:[{id:scope.phoneNumberId,display_phone_number:"+573124085562"}]});
     if(u.pathname.endsWith("/media"))return reply({id:"987654321987654"});
     if(u.pathname.endsWith("/message_templates")) {
+      if(options.metadataResponse)return options.metadataResponse();
       const name=u.searchParams.get("name"),rule=META_AUTOMATION_TEMPLATES[name];
       const row={id:"123456789012345",name,language:rule.language,status:"APPROVED",parameter_format:"POSITIONAL",
         components:[{type:"BODY",text:name==="prorroga_activada_v2"?PRORROGA_ACTIVADA_V2_TEMPLATE_BODY:name==="prorroga_activada"?PRORROGA_ACTIVADA_TEMPLATE_BODY:rule.parameters===0?"Mensaje aprobado":`Hola {{1}}${rule.parameters===2?", {{2}}":""}.`},...(rule.imageEnv?[{type:"HEADER",format:"IMAGE"}]:[])]};
@@ -57,8 +58,55 @@ async function fixture(t,options={}) {
   const send=createWhatsAppAutomationMetaSender(senderOptions),store=createWhatsAppAutomationMetaStore(database,{now:()=>new Date(clock)});
   const meta=createAttentionMetaStore(database,{scope,now:()=>new Date(clock)});
   const statuses=events=>meta.ingest({scope,messages:[],statuses:events,ignored:0});
-  return {db,database,client,env,requests,send,store,meta,statuses,get messages(){return messages;},advance(ms){clock+=ms;}};
+  return {db,database,client,env,requests,send,store,meta,statuses,ready:()=>verifyWhatsAppAutomationTemplateReady("vencehoy",senderOptions),get messages(){return messages;},advance(ms){clock+=ms;}};
 }
+
+const approvedVencehoy=()=>({id:VENCEHOY_META_TEMPLATE_ID,name:"vencehoy",language:"es",status:"APPROVED",category:"UTILITY",parameter_format:"POSITIONAL",components:[
+  {type:"HEADER",format:"IMAGE"},{type:"BODY",text:VENCEHOY_TEMPLATE_BODY},{type:"FOOTER",text:"FINSER PAY"},
+  {type:"BUTTONS",buttons:[{type:"URL",text:"CONSULTAR CUOTA",url:"https://finserpay.com/clientes"},
+    {type:"QUICK_REPLY",text:"YA REALICE EL PAGO"},{type:"QUICK_REPLY",text:"NO ENVIAR MENSAJES"}]},
+]});
+const vencehoyEnv={WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL:VENCEHOY_TEMPLATE_IMAGE_URL};
+
+test("Vencehoy comprueba aprobación sin reservar y envía exactamente imagen, nombre y plantilla aprobada",async t=>{
+  const f=await fixture(t,{env:vencehoyEnv,template:approvedVencehoy});
+  assert.deepEqual(await f.ready(),{ready:true,code:"TEMPLATE_APPROVED"});
+  await f.ready();assert.equal(f.requests.filter(r=>r.url.pathname.endsWith("/message_templates")).length,1);
+  assert.equal(f.messages,0);assert.equal((await f.db.query('SELECT count(*)::int n FROM "WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+  const intent=input({template:"vencehoy"});const sent=await f.send(intent);assert.equal(sent.status,"accepted");
+  const body=JSON.parse(f.requests.find(r=>r.url.pathname.endsWith("/messages")).init.body);
+  assert.deepEqual(body.template,{name:"vencehoy",language:{code:"es"},components:[
+    {type:"header",parameters:[{type:"image",image:{id:"987654321987654"}}]},
+    {type:"body",parameters:[{type:"text",text:"Persona de prueba"}]},
+  ]});
+  assert.equal(f.requests.filter(r=>r.url.href===VENCEHOY_TEMPLATE_IMAGE_URL).length,1);
+  assert.equal((await f.send(intent)).status,"accepted");assert.equal(f.messages,1);
+});
+
+test("Vencehoy pendiente no consume reservas; consulta de nuevo al vencer caché y acepta aprobación posterior",async t=>{
+  let status="PENDING";const f=await fixture(t,{env:vencehoyEnv,template:()=>({...approvedVencehoy(),status})});
+  assert.equal((await f.ready()).ready,false);status="APPROVED";assert.equal((await f.ready()).ready,false);
+  f.advance(60001);assert.equal((await f.ready()).ready,true);
+  assert.equal(f.messages,0);assert.equal((await f.db.query('SELECT count(*)::int n FROM "WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+});
+
+test("Vencehoy rechaza cambios de identidad, idioma, categoría, cuerpo o botones y URLs de imagen ajenas",async t=>{
+  for(const change of [r=>({...r,id:"123456789012345"}),r=>({...r,language:"es_MX"}),r=>({...r,category:"MARKETING"}),
+    r=>({...r,components:r.components.map(c=>c.type==="BODY"?{...c,text:c.text+" Otro aviso."}:c)}),
+    r=>({...r,components:r.components.map(c=>c.type==="BUTTONS"?{...c,buttons:c.buttons.slice(0,2)}:c)})]){
+    const f=await fixture(t,{env:vencehoyEnv,template:()=>change(approvedVencehoy())});
+    assert.equal((await f.ready()).ready,false);assert.equal(f.messages,0);
+  }
+  const f=await fixture(t,{env:{WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL:VENCEHOY_TEMPLATE_IMAGE_URL+"?changed=1"},template:approvedVencehoy});
+  assert.equal((await f.ready()).ready,false);assert.equal(f.requests.length,0);
+});
+
+test("la comprobación de Vencehoy registra HTTP429 incluso sin JSON y respeta el bloqueo antes de la caché",async t=>{
+  let limited=false,observed=0;const guard={assertAllowed:async()=>{if(limited)throw new Error("limited");},observe:async(_scope,result)=>{assert.equal(result.status,429);limited=true;observed++;return {limited:true,retryAt:Date.parse(instant)+60000};}};
+  const f=await fixture(t,{env:vencehoyEnv,metadataResponse:()=>new Response("limited",{status:429}),sender:{rateLimitGuard:guard}});
+  assert.equal((await f.ready()).ready,false);assert.equal(observed,1);f.advance(61000);
+  assert.equal((await f.ready()).ready,false);assert.equal(f.requests.length,1);assert.equal(f.messages,0);
+});
 
 test("plantilla aprobada usa misma línea sin ventana24h, conserva chat/analista/cierre y actor sistema",async t=>{
   const f=await fixture(t),id=randomUUID();

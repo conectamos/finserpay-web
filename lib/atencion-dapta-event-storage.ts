@@ -3,6 +3,7 @@ import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import { attentionText } from "./atencion-core";
 import { metaRecipientPhone } from "./atencion-meta-identity";
 import type { DaptaFinancialWitness } from "./atencion-dapta";
+import { isCreditReminderOptOutText, recordCreditReminderOptOut } from "./credit-reminder-opt-out";
 import { assertDaptaEventScope, canonicalDaptaEventContact, daptaEventFingerprint, daptaEventTimestamp,
   DaptaEventError, type DaptaAttentionEvent, type DaptaEventScope } from "./atencion-dapta-events";
 
@@ -83,6 +84,26 @@ export function createAttentionDaptaEventStore(database: AttentionDatabase, opti
     return { sentAt, text };
   }
   return {
+    /** Preference recording does not require a local CRM binding or enable financial tools. */
+    async consumeVerifiedReminderOptOut(job: DaptaEventJob, confirmed: DaptaConfirmedEventMessage,
+      completeWithoutExtensions = false) {
+      return transact(async db => {
+        const row = await leased(db, job);
+        if (row.event !== "new_message_received") fail("DAPTA_EVENT_SCOPE_MISMATCH", 403);
+        const { text, sentAt } = verifiedMessage(row, confirmed, true);
+        const optedOut = isCreditReminderOptOutText(text) && typeof row.phone === "string" && /^\+?573\d{9}$/.test(row.phone);
+        if (optedOut) await recordCreditReminderOptOut(db, { source: "DAPTA", sourceMessageId: row.messageId,
+          phone: row.phone!, messageAt: sentAt });
+        if (optedOut || completeWithoutExtensions) {
+          await db.$queryRawUnsafe(`UPDATE "AttentionDaptaEvent" SET status='complete',"leaseToken"=NULL,"leaseUntil"=NULL,
+            "errorCode"=NULL,"completedAt"=$2::timestamptz,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, row.id, now());
+          // Do not take a conversation FK lock after the preference fence:
+          // native ingest locks the conversation before recording its opt-out.
+          await audit(db, optedOut ? "DAPTA_REMINDER_OPT_OUT_VERIFIED" : "DAPTA_INBOUND_VERIFIED", null, row.id);
+        }
+        return { handled: optedOut || completeWithoutExtensions, optedOut };
+      });
+    },
     async ingest(event: DaptaAttentionEvent) {
       validateEvent(event);
       return transact(async db => {

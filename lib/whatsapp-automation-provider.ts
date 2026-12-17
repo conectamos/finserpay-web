@@ -1,5 +1,5 @@
 import { isMetaAutomationConfigured, type MetaAutomationTemplate } from "./whatsapp-automation-meta-config";
-import type { sendWhatsAppAutomationTemplate } from "./whatsapp-automation-meta";
+import type { sendWhatsAppAutomationTemplate, verifyWhatsAppAutomationTemplateReady } from "./whatsapp-automation-meta";
 
 export type WhatsAppAutomationProvider = "dapta" | "meta";
 export type MetaAutomationSender = typeof sendWhatsAppAutomationTemplate;
@@ -18,4 +18,9 @@ export type { MetaAutomationTemplate };
 export const sendMetaAutomation: MetaAutomationSender = async (input, options) => {
   const { sendWhatsAppAutomationTemplate } = await import("./whatsapp-automation-meta");
   return sendWhatsAppAutomationTemplate(input, options);
+};
+
+export const checkMetaAutomationTemplateReady: typeof verifyWhatsAppAutomationTemplateReady = async (template, options) => {
+  const { verifyWhatsAppAutomationTemplateReady: check } = await import("./whatsapp-automation-meta");
+  return check(template, options);
 };

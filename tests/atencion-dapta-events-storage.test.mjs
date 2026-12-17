@@ -6,7 +6,7 @@ import test from "node:test";
 import {PGlite} from "@electric-sql/pglite";
 import {createJiti} from "jiti";
 const root=path.resolve(import.meta.dirname,"..");
-const jiti=createJiti(import.meta.url,{alias:{"@":root}});
+const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createAttentionDaptaEventStore}=await jiti.import("../lib/atencion-dapta-event-storage.ts");
 const {parseDaptaAttentionEvent}=await jiti.import("../lib/atencion-dapta-events.ts");
 const migration=readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8");

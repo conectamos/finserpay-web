@@ -6,12 +6,15 @@ import { loadReissueModule } from "./credit-approval-reissue-fixture.mjs";
 import { analystMoraSchemaStatements } from "../scripts/analyst-mora-schema.mjs";
 import { creditDueReminderSchemaStatements } from "../scripts/credit-due-reminders-schema.mjs";
 import { automationProtectionFixture } from "./whatsapp-automation-protection-fixture.mjs";
+import { installCreditReminderOptOutSchema } from "../scripts/credit-reminder-opt-out-schema.mjs";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": new URL("../", import.meta.url).pathname.replace(/^\/(.:\/)/, "$1") } });
 const reminderPolicy = await jiti.import("../lib/credit-due-reminder-policy.ts");
 const datePolicy = await jiti.import("../lib/colombia-date.ts");
 const collectionPolicy = await jiti.import("../lib/collection-voice-policy.ts");
 const automation = await jiti.import("../lib/whatsapp-automation-provider.ts");
+const automationConfig = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const reminderOptOut = loadReissueModule("lib/credit-reminder-opt-out.ts", { "./whatsapp-automation-meta-config": automationConfig });
 const restriction = loadReissueModule("lib/collection-contact-restriction.ts");
 const normalize = value => typeof value === "string" && /^(?:57)?3\d{9}$/.test(value) ? value.length === 10 ? "57" + value : value : null;
 class BusinessError extends Error { constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; } }
@@ -32,6 +35,7 @@ async function fixture(t, options = {}) {
     CREATE TABLE "CreditWelcomeVoiceEvent" ("creditoId" integer,"status" text,"identityVerifiedAt" timestamptz);`);
   for (const sql of analystMoraSchemaStatements()) await db.exec(sql);
   for (const sql of creditDueReminderSchemaStatements) await db.exec(sql);
+  await installCreditReminderOptOutSchema({query:(sql,args=[])=>db.query(sql,args)});
   const initial = { id: 81, clienteNombre: "CLIENTE SINTETICO", clienteDocumento: "100000081", clienteTelefono: "3001234567", folio: "TEST-81", estado: "INSCRITO",
     montoCredito: 300, valorCuota: 100, plazoMeses: 3, frecuenciaPago: "MENSUAL", fechaPrimerPago: "2026-10-14", fechaProximoPago: "2026-10-14", abonos: [], ...options.credit };
   for (const credit of [initial, { ...initial, id: 82, clienteDocumento: "100000082", clienteTelefono: "3007654321", folio: "TEST-82" }])
@@ -60,6 +64,7 @@ async function fixture(t, options = {}) {
     "@/lib/whatsapp-automation-provider": automation,
     "@/lib/mora-message-protection": automationProtectionFixture(database),
     "@/lib/collection-contact-restriction": restriction,
+    "@/lib/credit-reminder-opt-out": reminderOptOut,
     "@/lib/collection-message-pause-eligibility": {
       isCollectionMessagePaused: options.messagePause ?? (async () => false),
       COLLECTION_MESSAGE_PAUSE_REASON: "Pausa de mensajes de cobro hasta cinco días de mora.",
@@ -89,6 +94,7 @@ async function fixture(t, options = {}) {
       COLLECTION_MESSAGE_PAUSE_REASON: "Pausa de mensajes de cobro hasta cinco días de mora.",
     },
     "@/lib/collection-contact-restriction": restriction,
+    "@/lib/credit-reminder-opt-out": reminderOptOut,
     "@/lib/collection-voice-policy": collectionPolicy,
     "@/lib/collection-voice-runtime": { ensureCollectionVoiceSchema: async () => {}, runCollectionVoice: async input => {
       calls.push(input); await input.beforeDispatch();
@@ -104,6 +110,7 @@ async function fixture(t, options = {}) {
     return new Response(options.rawResponse ?? JSON.stringify(options.providerResponse ?? { ok: true }), { status: 200, headers: { "content-type": "application/json" } });
   } });
   return { db, service, loaded, sends, calls, assertions, env: runtimeEnv, inTransaction: () => transactionDepth > 0, setClock: value => { clock = new Date(value); },
+    recordOptOut: () => database.$transaction(tx=>reminderOptOut.recordCreditReminderOptOut(tx,{source:"META",sourceMessageId:"wamid.synthetic-refusal",phone:"573001234567",messageAt:"2026-10-13T17:00:00Z"})),
     update: (id, values) => db.query(`UPDATE "Credito" SET "data"="data"||$2::jsonb WHERE "id"=$1`, [id, JSON.stringify(values)]),
     rows: () => db.query(`SELECT * FROM "CreditCollectionCommunicationEvent" ORDER BY "createdAt","id"`) };
 }
@@ -125,6 +132,33 @@ const nativeEnvironment = { WHATSAPP_AUTOMATIONS_PROVIDER: "meta", WHATSAPP_ATTE
   WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true", WHATSAPP_GRAPH_API_VERSION: "v25.0",
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID: "1162059967000416", WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: "2148284059050848",
   WHATSAPP_ATTENTION_ACCESS_TOKEN: "synthetic-not-a-real-token", DAPTA_RECORDATORIO_1_DIA_WEBHOOK_URL: "" };
+
+test("la baja permanente de recordatorios se revalida antes de reservar y conserva la llamada de cobranza",async t=>{
+  const f=await fixture(t,{overdue:true});await f.recordOptOut();
+  const state=await f.service.state(81);
+  assert.equal(state.capabilities.reminder.available,false);assert.match(state.capabilities.reminder.reason,/no recibir recordatorios/);
+  assert.equal(state.capabilities.call.available,true);
+  assert.equal((await f.service.state(82)).capabilities.reminder.available,true);
+  await assert.rejects(f.service.dispatch(81,input(),actor),{code:"CREDIT_REMINDER_OPTED_OUT",status:409});
+  assert.equal((await f.rows()).rows.length,0);assert.equal(f.sends.length,0);
+  await f.service.dispatch(81,input({action:"CALL"}),actor);
+  assert.equal(f.calls.length,1);assert.equal(f.calls[0].creditId,81);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
+});
+
+test("la baja recibida después de reservar bloquea el POST manual y libera sólo la cuota conocida sin envío",async t=>{
+  let f,posts=0;
+  f=await fixture(t,{env:nativeEnvironment,sendMeta:async(_request,options)=>{
+    await f.recordOptOut();
+    await options.withSendGuard(async()=>{posts++;});
+    return{status:"accepted",code:"META_ACCEPTED",providerMessageId:"wamid.must-not-send"};
+  }});
+  const result=await f.service.dispatch(81,input(),actor);
+  assert.equal(posts,0);assert.equal(f.sends.length,0);
+  assert.equal(result.state.history[0].status,"SKIPPED");assert.match(result.state.history[0].message,/no recibir recordatorios/);
+  assert.equal((await f.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
+  await f.service.dispatch(81,input(),actor);assert.equal(posts,0,"replaying the same request never resends");
+});
 
 test("contact restriction hides manual contact links and rejects both collection actions before booking", async t => {
   const f = await fixture(t, { overdue: true, env: { COLLECTION_CONTACT_EXCLUDED_DOCUMENTS: "100.000.081" } });

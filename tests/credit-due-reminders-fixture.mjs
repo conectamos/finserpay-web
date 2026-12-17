@@ -5,6 +5,7 @@ import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
 import { loadReissueModule } from "./credit-approval-reissue-fixture.mjs";
 import { creditDueReminderSchemaStatements } from "../scripts/credit-due-reminders-schema.mjs";
+import { creditReminderOptOutSchemaStatements } from "../scripts/credit-reminder-opt-out-schema.mjs";
 import { automationProtectionFixture } from "./whatsapp-automation-protection-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -13,6 +14,8 @@ const policy = await jiti.import("../lib/credit-due-reminder-policy.ts");
 const dates = await jiti.import("../lib/colombia-date.ts");
 const welcome = await jiti.import("../lib/dapta-welcome.ts");
 const automation = await jiti.import("../lib/whatsapp-automation-provider.ts");
+const automationConfig = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const optOut = loadReissueModule("lib/credit-reminder-opt-out.ts", { "./whatsapp-automation-meta-config": automationConfig });
 export const sampleCredit = (id = 1, overrides = {}) => ({
   id, clienteNombre: "CLIENTE PRUEBA", clienteTelefono: "3000000001", estado: "INSCRITO",
   montoCredito: 300, valorCuota: 100, plazoMeses: 3, frecuenciaPago: "MENSUAL",
@@ -26,6 +29,7 @@ export async function reminderFixture(t, options = {}) {
   await database.exec('CREATE TABLE "Credito" ("id" INTEGER PRIMARY KEY, "data" JSONB NOT NULL)');
   await database.exec('CREATE TABLE "CreditMoraExceptionRequest" ("creditoId" integer,"status" text,"expiresOn" date); CREATE TABLE "ExcepcionBloqueoMora" ("documento" text,"activa" boolean,"fechaFin" timestamp)');
   for (const sql of creditDueReminderSchemaStatements) await database.exec(sql);
+  for (const sql of creditReminderOptOutSchemaStatements) await database.exec(sql);
   const credits = options.credits || [sampleCredit()];
   for (const credit of credits) await database.query('INSERT INTO "Credito" ("id","data") VALUES ($1,$2::jsonb)', [credit.id, JSON.stringify(credit)]);
   const counts = { reads: 0, writes: 0, pages: 0, sends: 0, transactions: 0 };
@@ -90,7 +94,10 @@ export async function reminderFixture(t, options = {}) {
     "@/lib/colombia-date": dates,
     "@/lib/dapta-welcome": welcome,
     "@/lib/credit-due-reminder-policy": policy,
-    "@/lib/whatsapp-automation-provider": automation,
+    "@/lib/whatsapp-automation-provider": { ...automation,
+      checkMetaAutomationTemplateReady: options.templateReady ?? (async () => ({ ready: true, code: "TEMPLATE_APPROVED" })),
+    },
+    "@/lib/credit-reminder-opt-out": optOut,
     "@/lib/mora-message-protection": automationProtectionFixture(client),
     "@/lib/collection-contact-restriction": loadReissueModule("lib/collection-contact-restriction.ts"),
     "@/lib/collection-message-pause-eligibility": {

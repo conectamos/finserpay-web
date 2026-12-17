@@ -68,7 +68,10 @@ test("catálogo aprobado sanea identidad privada, razones de disponibilidad y pr
   assert.match(renderAttentionTemplatePreview(publicTemplate,{}),/\{\{1\}\}/);
   assert.deepEqual(compiled.template.components[0],{type:"header",parameters:[{type:"text",text:"FINSER PAY"}]});
   assert.equal(compiled.template.components[2].sub_type,"quick_reply");assert.equal(compiled.template.components[3].sub_type,"url");
-  for(const name of ["bienvenida","1_dia_falta","hoyvence","data","2dias","cuotavencida","bloqueo","liquidacion_aliado_pdf","liquidacion_aliado","vencido","fechap"]){const blocked=templates.readMetaManualTemplate(raw({name}));assert.equal(blocked.available,false);assert.throws(()=>templates.compileMetaTemplate({definition:blocked,parameters}),{status:409});}
+  for(const name of ["bienvenida","1_dia_falta","hoyvence","vencehoy","data","2dias","cuotavencida","bloqueo","liquidacion_aliado_pdf","liquidacion_aliado","vencido","fechap"]){const blocked=templates.readMetaManualTemplate(raw({name}));assert.equal(blocked.available,false);assert.throws(()=>templates.compileMetaTemplate({definition:blocked,parameters}),{status:409});}
+  const once=templates.readMetaManualTemplate(raw({name:"vencehoy"}));
+  assert.match(once.reason,/otro proceso financiero/);
+  assert.throws(()=>templates.compileMetaTemplate({definition:{...once,available:true,reason:null},parameters}),{status:409});
   for(const patch of [{category:"AUTHENTICATION"},{category:undefined},{category:"UNKNOWN"},{parameter_format:"NAMED"},{components:[{type:"BODY",text:"Hola"},{type:"HEADER",format:"IMAGE"}]},{components:[{type:"BODY",text:"Hola {{2}}"}]},{components:[{type:"BODY",text:"Hola"},{type:"BUTTONS",buttons:[{type:"FLOW",text:"Flujo"}]}]}])assert.equal(templates.readMetaManualTemplate(raw(patch)).available,false);
   assert.equal(templates.readMetaManualTemplate(raw({status:"PAUSED"})),null);assert.equal(templates.readMetaManualTemplate(raw({status:"REJECTED"})),null);
 });

@@ -16,6 +16,7 @@ import { ensureCollectionVoiceSchema, runCollectionVoice } from "@/lib/collectio
 import type { CreditCommunicationInput, CreditCommunicationItem, CreditCommunicationStatus, CreditCommunicationState } from "@/lib/credit-collection-communication-types";
 import { isCollectionContactRestricted, COLLECTION_CONTACT_RESTRICTION_REASON } from "@/lib/collection-contact-restriction";
 import { isCollectionMessagePaused, COLLECTION_MESSAGE_PAUSE_REASON } from "@/lib/collection-message-pause-eligibility";
+import { isCreditReminderOptedOut } from "@/lib/credit-reminder-opt-out";
 
 const campaigns: CreditDueReminderCampaign[] = ["two_days_before_due", "before_due", "due_today"];
 const labels = { two_days_before_due: "Recordatorio: faltan 2 días", before_due: "Recordatorio: vence mañana", due_today: "Recordatorio: vence hoy" };
@@ -61,6 +62,18 @@ export function createCreditCommunicationService(deps: {
   const env = () => deps.env ?? process.env;
   const schema = deps.schema ?? (async () => { await ensureAnalystMoraSchema(); await ensureCollectionVoiceSchema(); });
   const read = deps.read ?? getCreditManagement;
+  async function reminderPreference(credit: { clienteTelefono?: string | null; clienteDocumento?: string | null },
+    db: NonNullable<Parameters<typeof isCreditReminderOptedOut>[2]> = database) {
+    const phone = normalizeColombianMobile(credit.clienteTelefono);
+    if (!phone) return null;
+    try {
+      return await isCreditReminderOptedOut(phone, credit.clienteDocumento, db)
+        ? { code: "CREDIT_REMINDER_OPTED_OUT", message: "El cliente solicitó no recibir recordatorios de cuota.", status: 409 } : null;
+    } catch {
+      // A preference outage blocks reminders without disabling the independent call action.
+      return { code: "CREDIT_REMINDER_PREFERENCE_UNAVAILABLE", message: "No se pudo verificar la autorización para enviar el recordatorio. Intenta más tarde.", status: 503 };
+    }
+  }
 
   async function list(id: number): Promise<CreditCommunicationItem[]> {
     validCredit(id); await schema();
@@ -84,6 +97,7 @@ export function createCreditCommunicationService(deps: {
     const credit = await database.credito.findUnique({ where: { id }, select: moraCreditSelect });
     if (!credit) throw new CreditApprovalError("CREDIT_NOT_FOUND", "Crédito no encontrado.", 404);
     if (isCollectionContactRestricted(credit.clienteDocumento, env()) || await isCollectionMessagePaused(credit, date, { database })) return null;
+    if (await reminderPreference(credit)) return null;
     for (const campaign of campaigns) {
       const reminder = getCreditDueReminder(credit, date, campaign);
       if (reminder) return { campaign, reminder, config: creditDueReminderConfiguration(campaign, env()) };
@@ -98,9 +112,10 @@ export function createCreditCommunicationService(deps: {
     const raw = await database.credito.findUnique({ where: { id }, select: moraCreditSelect });
     const messagePaused = !contactRestricted && await isCollectionMessagePaused(raw, now(), { database });
     const phone = normalizeColombianMobile(detail.credit.clienteTelefono);
+    const preference = raw && await reminderPreference(raw);
     const open = collectionCallingAllowed(now());
     const inactive = ["PAGADO", "ANULADO"].includes(detail.credit.estadoCartera);
-    const reminderReason = contactRestricted ? COLLECTION_CONTACT_RESTRICTION_REASON : messagePaused ? COLLECTION_MESSAGE_PAUSE_REASON : !phone ? "El cliente no tiene un celular colombiano válido." : inactive ? "Este crédito está pagado o anulado." :
+    const reminderReason = contactRestricted ? COLLECTION_CONTACT_RESTRICTION_REASON : messagePaused ? COLLECTION_MESSAGE_PAUSE_REASON : preference ? preference.message : !phone ? "El cliente no tiene un celular colombiano válido." : inactive ? "Este crédito está pagado o anulado." :
       detail.credit.prorrogaActiva ? "El crédito tiene una prórroga activa; el recordatorio está suspendido." : !candidate ?
         "Las plantillas disponibles aplican 2 días antes, 1 día antes y el día del vencimiento." : !candidate.config ?
           "La plantilla de recordatorio correspondiente no está habilitada." : !open ? "Fuera del horario de contacto configurado." : null;
@@ -145,6 +160,7 @@ export function createCreditCommunicationService(deps: {
       await db.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`, request.creditoId);
       const credit = await db.credito.findUnique({ where: { id: request.creditoId }, select: moraCreditSelect });
       if (isCollectionContactRestricted(credit?.clienteDocumento, env()) || await isCollectionMessagePaused(credit, now(), { database: db })) return false;
+      if (credit && await reminderPreference(credit, db)) return false;
       const current = credit && getCreditDueReminder(credit, now(), candidate.campaign);
       if (!current || current.phone !== request.phone || current.installmentNumber !== candidate.reminder.installmentNumber || current.dueDate !== candidate.reminder.dueDate ||
         (await readActiveMoraExtensions([request.creditoId], now(), db)).has(request.creditoId)) return false;
@@ -188,6 +204,11 @@ export function createCreditCommunicationService(deps: {
         }
         if (await isCollectionMessagePaused(credit, now(), { database: db })) {
           restrictedBeforeSend = true; restrictionMessage = COLLECTION_MESSAGE_PAUSE_REASON;
+          return null;
+        }
+        const preference = credit && await reminderPreference(credit, db);
+        if (preference) {
+          restrictedBeforeSend = true; restrictionMessage = preference.message;
           return null;
         }
         const current = credit && getCreditDueReminder(credit, now(), candidate.campaign);
@@ -265,6 +286,10 @@ export function createCreditCommunicationService(deps: {
       if (input.action === "REMINDER" && await isCollectionMessagePaused(credit, now(), { database: db }))
         throw new CreditApprovalError("COLLECTION_MESSAGE_PAUSED", COLLECTION_MESSAGE_PAUSE_REASON, 409);
       if (normalizeColombianMobile(credit.clienteTelefono) !== input.expectedPhone) throw new CreditApprovalError("CONTACT_CHANGED", "El celular cambió. Actualiza el crédito antes de enviar.", 409);
+      if (input.action === "REMINDER") {
+        const preference = await reminderPreference(credit, db);
+        if (preference) throw new CreditApprovalError(preference.code, preference.message, preference.status);
+      }
       const rows = await db.$queryRawUnsafe<StoredEvent[]>(`INSERT INTO "CreditCollectionCommunicationEvent"
         ("id","requestId","creditoId","action","stage","phone","actorUserId","actorName","requestHash","message")
         VALUES($1::uuid,$2::uuid,$3,$4,'REQUESTED',$5,$6,$7,$8,$9) RETURNING *`,
