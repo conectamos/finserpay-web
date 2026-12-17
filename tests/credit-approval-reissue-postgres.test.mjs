@@ -124,6 +124,7 @@ test("PostgreSQL aislado: reemisión persistente, conservación, callbacks y con
       sealCreditApprovalReissueCall:async(_db,creditId,source,event)=>{continuitySeals.push({creditId,source,event});return true;},
     },
     "@/lib/credit-approval-actor":loadReissueModule("lib/credit-approval-actor.ts"),
+    "@/lib/credit-contact-correction-chain":loadReissueModule("lib/credit-contact-correction-chain.ts"),
     "@/lib/firmaseguro-folio-pdf":{buildFirmaSeguroCreditPdf:async frozen => Buffer.from("%PDF-1.4\n"+JSON.stringify(frozen)+"\n%%EOF")},
     "@/lib/firmaseguro-credit":provider,"@/lib/credit-approval-reissue-source":source,
     "@/lib/credit-approval-reissue-state":state,"@/lib/firmaseguro":{isFirmaSeguroCompletedStatus:s=>s==="COMPLETED"},

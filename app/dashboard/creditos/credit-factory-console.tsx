@@ -75,6 +75,7 @@ import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import CreditPrincipalPaymentPanel from "@/app/dashboard/creditos/credit-principal-payment-panel";
 import CreditHistoricalPlanCorrectionPanel from "@/app/dashboard/creditos/credit-historical-plan-correction-panel";
 import CreditInformativeBalancePanel from "./credit-informative-balance-panel";
+import ClientPhoneEditor from "@/app/dashboard/clientes/client-phone-editor";
 import ClientWarrantyPanel from "@/app/dashboard/clientes/client-warranty-panel";
 import type { CreditInformativeBalanceResult } from "@/lib/credit-informative-balance";
 import {
@@ -19539,7 +19540,21 @@ export default function CreditFactoryConsole({
                             <div className="fp-client-contact-grid mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm font-semibold text-slate-500">
                               <span>{selectedCreditDocumentLabel}</span>
                               <span aria-hidden="true">·</span>
-                              <span>{selectedCredit.clienteTelefono || "Sin telefono"}</span>
+                              <span>{selectedCredit.clienteTelefono || "Sin teléfono"}</span>
+                              {embeddedClientLookup && canSeeInternalPricing && !isCreditAnnulled(selectedCredit.estado) && (
+                                <ClientPhoneEditor
+                                  key={selectedCredit.id}
+                                  creditId={selectedCredit.id}
+                                  clientName={selectedCredit.clienteNombre}
+                                  currentPhone={selectedCredit.clienteTelefono}
+                                  onPhoneConfirmed={(phone, creditIds) => {
+                                    const updatedIds = new Set(creditIds);
+                                    setCredits((items) => items.map((item) => updatedIds.has(item.id)
+                                      ? { ...item, clienteTelefono: phone }
+                                      : item));
+                                  }}
+                                />
+                              )}
                               <span aria-hidden="true">·</span>
                               <span>{selectedCredit.clienteCorreo || "Sin correo"}</span>
                             </div>

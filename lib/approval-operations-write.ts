@@ -1,6 +1,6 @@
 import "server-only";
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { canDispatchReservedVersion, exactImei, hasVerifiedDraftSignature, isVerifiedTerminalOperationalRetry, isVerifiedTerminalSignatureFailure,
   operationalCreditEligibility, operationalImeiEligibility, operationalDraftCorrectionStatus, operationalProcessToSupersede,
   operationalSignatureLineage,
@@ -30,7 +30,7 @@ import {
   getUnresolvedDraftDispatch,
 } from "@/lib/firmaseguro-draft-dispatch-ledger";
 import { requestSafeDraftSignature } from "@/lib/firmaseguro-draft-safe-request";
-import type { ApprovalDataCorrectionChainEntry } from "@/lib/credit-approval-data-core";
+import { readCreditContactCorrectionChain } from "@/lib/credit-contact-correction-chain";
 import type { CreditForFirmaSeguroPdf } from "@/lib/firmaseguro-credit-pdf";
 
 export type OperationalActor = { id: number; nombre: string };
@@ -48,6 +48,8 @@ type Evidence = { name: string; mime: string; data: Buffer; hash: string } | nul
 type Credit = Record<string, unknown> & {
   id: number; folio: string; imei: string | null; deviceUid: string | null;
   clienteTelefono: string | null; clienteCorreo: string | null; clienteNombre: string;
+  clienteDepartamento: string | null; clienteCiudad: string | null;
+  clienteDireccion: string | null; referenciaEquipo: string | null;
   clienteDocumento: string | null; estado: string; contratoSnapshot: unknown;
   platform: string; paidToAlly: boolean; finishedDraft: boolean; hasApprovalReview: boolean;
 };
@@ -247,7 +249,10 @@ async function insertAction(db: Db, input: {
   return { replayed: false, status: input.status };
 }
 
-function snapshot(credit: Credit) {
+export type CreditContactSnapshot = Pick<Credit, "clienteNombre" | "clienteCorreo" | "clienteTelefono" |
+  "clienteDepartamento" | "clienteCiudad" | "clienteDireccion" | "referenciaEquipo">;
+
+function snapshot(credit: CreditContactSnapshot) {
   return {
     clienteNombre: credit.clienteNombre, clienteCorreo: credit.clienteCorreo,
     clienteTelefono: credit.clienteTelefono, clienteDepartamento: credit.clienteDepartamento ?? null,
@@ -255,18 +260,21 @@ function snapshot(credit: Credit) {
     referenciaEquipo: credit.referenciaEquipo ?? null,
   };
 }
-async function correctionChain(db: Db, creditId: number) {
-  const corrections = await db.$queryRawUnsafe<Array<ApprovalDataCorrectionChainEntry & { createdAt: Date }>>(
-    `SELECT "before","after","requestedRevision","resultingRevision","createdAt" FROM "CreditApprovalDataCorrection"
-     WHERE "creditoId"=$1 ORDER BY "createdAt","id"`, creditId);
-  const operational = await db.$queryRawUnsafe<Array<{ beforeContact: unknown; afterContact: unknown; createdAt: Date }>>(
-    `SELECT "beforeContact","afterContact","createdAt" FROM "ApprovalOperationalAction"
-     WHERE "creditId"=$1 AND "eventType"='CONTACT_UPDATED' ORDER BY "createdAt","id"`, creditId);
-  return [...corrections.map((row) => ({ ...row, sort: new Date(row.createdAt).getTime() })),
-    ...operational.map((row) => ({ before: row.beforeContact, after: row.afterContact, sort: new Date(row.createdAt).getTime() }))]
-    .sort((a, b) => a.sort - b.sort);
+export async function recordClientPhoneUpdate(db: Db, credit: CreditContactSnapshot & { id: number },
+  phone: string, actor: OperationalActor) {
+  const beforeContact = snapshot(credit);
+  await insertAction(db, {
+    id: randomUUID(),
+    kind: "CREDIT",
+    targetId: credit.id,
+    eventType: "CONTACT_UPDATED",
+    actor,
+    reason: "Actualización de celular desde Clientes",
+    beforeContact,
+    afterContact: { ...beforeContact, clienteTelefono: phone },
+    status: "UPDATED",
+  });
 }
-
 export async function getOperationalEvidence(actionId: string) {
   const id = operationId(actionId);
   const rows = await prisma.$queryRawUnsafe<Array<{ evidenceMime: string | null; evidenceName: string | null; evidenceData: Uint8Array | null }>>(
@@ -389,7 +397,7 @@ async function requestOperationalVersion(input: {
     const contractualSource = await contractualSourceProcess(db, input.creditId, process);
     let sealed: ReturnType<typeof frozenReissueCredit>;
     try { sealed = frozenReissueCredit(credit, contractualSource,
-      await correctionChain(db, input.creditId)); }
+      await readCreditContactCorrectionChain(db, input.creditId)); }
     catch { throw new ApprovalOperationalError("CONTRACT_NOT_VERIFIED", "No se pudo verificar el contrato y sus condiciones originales. Requiere revisión técnica."); }
     const sourcePdf = checkPdf(terminalRetry ? contractualSource.signedDocumentBase64 : process.signedDocumentBase64);
     if (!sourcePdf) throw new ApprovalOperationalError("SIGNED_DOCUMENT_REQUIRED", "No se pudo verificar el documento firmado vigente.");
@@ -522,7 +530,7 @@ async function reserveReplacementVersion(db: Prisma.TransactionClient, input: {
     throw new ApprovalOperationalError("SIGNED_DOCUMENT_REQUIRED", "El contrato firmado vigente no está disponible. Requiere revisión técnica.");
   let sealed: ReturnType<typeof frozenReissueCredit>;
   try { sealed = frozenReissueCredit(credit, await contractualSourceProcess(db, input.creditId, process),
-    await correctionChain(db, input.creditId)); }
+    await readCreditContactCorrectionChain(db, input.creditId)); }
   catch { throw new ApprovalOperationalError("CONTRACT_NOT_VERIFIED", "El contrato original no pudo verificarse. Requiere revisión técnica."); }
   const frozenCredit: CreditForFirmaSeguroPdf = operationalFrozenCredit(sealed.credit,
     input.replacement.newImei, credit.clienteTelefono, credit.clienteCorreo);
@@ -656,7 +664,7 @@ export async function mutateOperationalImei(kind: OperationalKind, targetId: num
       || !(process.completedAt || isFirmaSeguroCompletedStatus(process.status)))
       throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma cambió. Actualiza el caso.");
     try { frozenReissueCredit(credit, await contractualSourceProcess(prisma, targetId, process),
-      await correctionChain(prisma, targetId)); }
+      await readCreditContactCorrectionChain(prisma, targetId)); }
     catch { throw new ApprovalOperationalError("CONTRACT_NOT_VERIFIED",
       "El contrato firmado no pudo verificarse. Requiere revisión técnica."); }
     const replacement = await createCreditDeviceReplacement({ creditId: targetId, newImei: imei, reason: motive,
@@ -670,7 +678,7 @@ export async function mutateOperationalImei(kind: OperationalKind, targetId: num
         if (!active || active.processUuid !== input.expectedProcessUuid || !checkPdf(active.signedDocumentBase64))
           throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma cambió. Actualiza el caso.");
         try { frozenReissueCredit(lockedCredit, await contractualSourceProcess(db, targetId, active),
-          await correctionChain(db, targetId)); }
+          await readCreditContactCorrectionChain(db, targetId)); }
         catch { throw new ApprovalOperationalError("CONTRACT_NOT_VERIFIED",
           "El contrato cambió durante la solicitud. Requiere revisión técnica."); }
         await insertAction(db, { id, kind, targetId, creditId: targetId,
@@ -817,7 +825,7 @@ export async function updateOperationalContact(kind: OperationalKind, targetId: 
       if (!process || process.processUuid !== input.expectedProcessUuid || (!signedActive && !terminalRetry))
         throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma vigente cambió. Actualiza el caso.");
       try { frozenReissueCredit(credit, await contractualSourceProcess(db, targetId, process),
-        await correctionChain(db, targetId)); }
+        await readCreditContactCorrectionChain(db, targetId)); }
       catch { throw new ApprovalOperationalError("CONTRACT_NOT_VERIFIED",
         "El contrato firmado no pudo verificarse. Requiere revisión técnica."); }
       const before = snapshot(credit);
