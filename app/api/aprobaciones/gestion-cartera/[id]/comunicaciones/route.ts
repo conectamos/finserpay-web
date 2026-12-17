@@ -1,15 +1,35 @@
 import { getMoraActor } from "@/lib/analyst-mora-access";
-import { approvalErrorResponse, approvalPrivateHeaders, readApprovalRequest } from "@/lib/credit-approval-http";
+import { approvalErrorResponse, approvalPrivateHeaders, isSameApprovalOrigin, readApprovalRequest } from "@/lib/credit-approval-http";
 import { dispatchCreditCommunication, getCreditCommunicationState, parseCreditCommunication } from "@/lib/credit-collection-communications";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
-export async function GET(_request: Request, context: Context) {
+export async function GET(request: Request, context: Context) {
   try {
     await getMoraActor();
+    const openWhatsApp = new URL(request.url).searchParams.get("open") === "whatsapp";
+    if (openWhatsApp && !isSameApprovalOrigin(request)) {
+      return Response.json({ ok: false, error: "Abre WhatsApp desde FINSER PAY." }, {
+        status: 403, headers: approvalPrivateHeaders,
+      });
+    }
     const { id } = await context.params;
-    return Response.json({ ok: true, ...await getCreditCommunicationState(Number(id)) }, { headers: approvalPrivateHeaders });
+    const state = await getCreditCommunicationState(Number(id));
+    if (!openWhatsApp) {
+      return Response.json({ ok: true, ...state }, { headers: approvalPrivateHeaders });
+    }
+
+    const destination = state.capabilities.whatsappHref;
+    if (!destination) {
+      return Response.json({ ok: false, error: "El crédito no tiene un celular disponible para este contacto por WhatsApp." }, {
+        status: 409, headers: approvalPrivateHeaders,
+      });
+    }
+    return new Response(null, {
+      status: 303,
+      headers: { ...approvalPrivateHeaders, Location: destination, "Referrer-Policy": "no-referrer" },
+    });
   } catch (error) { return approvalErrorResponse(error); }
 }
 export async function POST(request: Request, context: Context) {

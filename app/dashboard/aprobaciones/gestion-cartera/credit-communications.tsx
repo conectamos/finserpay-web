@@ -102,7 +102,7 @@ export default function CreditCommunications({ creditId, phone, disabled = false
     {capabilities ? <>
       <div className={styles.manual}>
         {capabilities.phone ? <a className="fp-ui-button is-secondary" href={`tel:+${capabilities.phone}`} aria-disabled={busy} onClick={event => { if (busy) event.preventDefault(); }}><Phone size={16} />Abrir marcador</a> : null}
-        {capabilities.whatsappHref ? <a className="fp-ui-button is-secondary" href={capabilities.whatsappHref} target="_blank" rel="noopener noreferrer" aria-disabled={busy} onClick={event => { if (busy) event.preventDefault(); }}><MessageCircle size={16} />Abrir WhatsApp</a> : null}
+        {capabilities.whatsappHref ? <a className="fp-ui-button is-secondary" href={`/api/aprobaciones/gestion-cartera/${creditId}/comunicaciones?open=whatsapp`} target="_blank" rel="noopener noreferrer" aria-disabled={busy} onClick={event => { if (busy) event.preventDefault(); }}><MessageCircle size={16} />Abrir WhatsApp</a> : null}
       </div>
       {capabilities.contactRestricted
         ? <p role="status" className={styles.help}>Restricción de cobro activa. Este cliente tiene suspendidos los contactos de cobro por WhatsApp y llamadas.</p>
