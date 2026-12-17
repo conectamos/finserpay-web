@@ -19,9 +19,11 @@ const config = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
 const scope = config.META_AUTOMATION_SCOPE;
 const instant = "2026-12-03T15:00:00.000Z", recipient = "573001234567";
 const response = (value, status = 200) => Response.json(value, { status });
-function adapter(connection) {
-  return { $queryRawUnsafe: async (sql, ...params) => (await connection.query(sql, params)).rows,
-    $transaction: fn => connection.transaction(tx => fn(adapter(tx))) };
+function adapter(connection, onQuery) {
+  return { $queryRawUnsafe: async (sql, ...params) => {
+    onQuery?.(sql);
+    return (await connection.query(sql, params)).rows;
+  }, $transaction: fn => connection.transaction(tx => fn(adapter(tx, onQuery))) };
 }
 async function fixture(t, options = {}) {
   const db = new PGlite(); t.after(() => db.close());
@@ -36,7 +38,7 @@ async function fixture(t, options = {}) {
   await installWhatsAppAutomationMetaSchema({ query: async (sql, params) => sql.includes("pg_advisory_lock(") ? { rows: [] }
     : sql.startsWith("BEGIN;") ? (await db.exec(sql)).at(-1) : db.query(sql, params) });
   const startedAt = options.instant || instant;
-  const database = adapter(db), id = randomUUID(); let clock = Date.parse(startedAt), messages = 0;
+  const database = adapter(db, options.onQuery), id = randomUUID(); let clock = Date.parse(startedAt), messages = 0;
   const env = { WHATSAPP_AUTOMATIONS_PROVIDER: "meta", WHATSAPP_ATTENTION_SEND_ENABLED: "true",
     WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true", WHATSAPP_ATTENTION_PHONE_NUMBER_ID: scope.phoneNumberId,
     WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: scope.wabaId, WHATSAPP_ATTENTION_ACCESS_TOKEN: `fixture-${randomUUID()}`,
@@ -83,6 +85,24 @@ test("dos workers notifican una sola vez con el texto exacto y snapshots de los 
     "Hola, Cliente sintético. Hemos identificado que no cumpliste con el compromiso de pago de tu última prórroga.\n\nPor este motivo, la posibilidad de solicitar nuevas prórrogas estará restringida durante 30 días, hasta el 02/01/2027.\n\nRecuerda que el cumplimiento de tus compromisos de pago te permite continuar disfrutando de nuestros beneficios.\n\nFINSER PAY.");
   assert.equal((await f.service().run()).selected, 0); assert.equal(f.messages, 1);
   assert.deepEqual((await f.db.query('SELECT to_jsonb(c) AS c FROM "Credito" c')).rows[0].c, before);
+});
+
+test("bloquea el contacto del crédito antes del cumplimiento y conserva el bloqueo hasta el POST", async t => {
+  const order = [];
+  const f = await fixture(t, {
+    onQuery(sql) {
+      if (sql.includes('SELECT estado,"clienteNombre","clienteTelefono" FROM "Credito"') && sql.includes("FOR UPDATE")) order.push("credito");
+      if (sql.includes("SELECT pg_advisory_xact_lock(hashtextextended($1,3042026))")) order.push("cliente");
+      if (sql.includes('SELECT * FROM "CreditMoraExtensionCompliance"') && sql.includes('WHERE "requestId"=$1::uuid FOR UPDATE')) order.push("cumplimiento");
+    },
+    post(body) {
+      order.push("post");
+      return response({ messaging_product: "whatsapp", contacts: [{ input: body.to, wa_id: body.to }],
+        messages: [{ id: "wamid.current-contact" }] });
+    },
+  });
+  assert.equal((await f.service().run()).sent, 1);
+  assert.deepEqual(order, ["credito", "cliente", "cumplimiento", "post"]);
 });
 
 test("un rechazo definitivo reintenta con backoff y una nueva operación", async t => {

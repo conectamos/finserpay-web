@@ -349,6 +349,25 @@ test("a phone change after reservation releases unsent coverage and revalidates 
   assert.deepEqual(f.payloads.map(payload => payload.telefono), ["573000000002"]);
 });
 
+test("a phone change between preparation and Dapta's final dispatch never sends to the stale number", async t => {
+  const f = await overdueDataFixture(t);
+  const transaction = f.client.$transaction;
+  let transactions = 0;
+  f.client.$transaction = async work => {
+    // The claim and preparation have committed before the final send transaction.
+    if (++transactions === 3) await f.updateCredit(1, { clienteTelefono: "3000000002" });
+    return transaction(work);
+  };
+
+  const changed = await f.run(live);
+  assert.equal(changed.summary.revalidatedOut, 1);
+  assert.deepEqual(f.payloads, []);
+  assert.deepEqual(await f.rows(), []);
+  assert.deepEqual(await f.coverages(), []);
+  assert.equal((await f.run(live)).summary.accepted, 1);
+  assert.deepEqual(f.payloads.map(payload => payload.telefono), ["573000000002"]);
+});
+
 test("a competing UNKNOWN transition is never erased by known-unsent cleanup", async t => {
   const f = await overdueDataFixture(t, { afterActiveClaim: async ({ database }) => {
     await database.query('UPDATE "CreditOverdueDataAttempt" SET "status"=\'UNKNOWN\',"resultCode"=\'CLAIM_EXPIRED\' WHERE "status"=\'CLAIMED\'');

@@ -237,6 +237,62 @@ test("selected-credit native guard stops a prórroga approved after the claim", 
   await f.service.dispatch(81, input(), actor); assert.equal(posts, 0); assert.equal(f.sends.length, 0);
 });
 
+test("Abrir WhatsApp consulta el número vigente al pulsar y protege el acceso al destino", async t => {
+  const f = await fixture(t);
+  const http = loadReissueModule("lib/credit-approval-http.ts", {
+    "next/server": { NextResponse: Response },
+    "@/lib/auth": {},
+    "@/lib/roles": {},
+    "@/lib/approval-shared-session": {},
+    "@/lib/credit-approval-actor": { ApprovalActorAccessError: BusinessError, ApprovalActorCreditAccessError: BusinessError },
+    "@/lib/credit-approval": { CreditApprovalError: BusinessError },
+  });
+  let authorized = true;
+  let reads = 0;
+  const { GET } = loadReissueModule("app/api/aprobaciones/gestion-cartera/[id]/comunicaciones/route.ts", {
+    "@/lib/analyst-mora-access": { getMoraActor: async () => {
+      if (!authorized) throw new BusinessError("FORBIDDEN", "Sin acceso", 403);
+      return actor;
+    } },
+    "@/lib/credit-approval-http": http,
+    "@/lib/credit-collection-communications": { getCreditCommunicationState: id => {
+      reads++;
+      return f.service.state(id);
+    } },
+  });
+  const baseUrl = "https://finser.test/api/aprobaciones/gestion-cartera/81/comunicaciones";
+  const context = { params: Promise.resolve({ id: "81" }) };
+  const before = await GET(new Request(baseUrl), context);
+  assert.equal(new URL((await before.json()).capabilities.whatsappHref).pathname, "/573001234567");
+
+  await f.update(81, { clienteTelefono: "3011234567" });
+  const link = baseUrl + "?open=whatsapp&phone=573001234567";
+  const opened = await GET(new Request(link, { headers: { "sec-fetch-site": "same-origin" } }), context);
+  assert.equal(opened.status, 303);
+  assert.equal(opened.headers.get("cache-control"), "private, no-store, max-age=0");
+  assert.equal(opened.headers.get("referrer-policy"), "no-referrer");
+  const destination = new URL(opened.headers.get("location"));
+  assert.equal(destination.origin, "https://wa.me");
+  assert.equal(destination.pathname, "/573011234567");
+
+  const crossSite = await GET(new Request(link, { headers: { "sec-fetch-site": "cross-site" } }), context);
+  assert.equal(crossSite.status, 403);
+  assert.equal(crossSite.headers.get("location"), null);
+  authorized = false;
+  const forbidden = await GET(new Request(link), context);
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.headers.get("location"), null);
+  assert.equal(reads, 2);
+
+  authorized = true;
+  await f.update(81, { estado: "ANULADO" });
+  const inactive = await GET(new Request(link), context);
+  assert.equal(inactive.status, 409);
+  assert.equal(inactive.headers.get("location"), null);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.calls.length, 0);
+});
+
 test("manual reminder sends exactly selected credit outside cron hour and preserves audit when paid", async t => {
   const f = await fixture(t);
   const state = await f.service.state(81);

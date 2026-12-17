@@ -289,7 +289,7 @@ export function createCreditOverdueDataRunner(deps: {
           if (!await releaseKnownUnsent()) report.summary.unknown += 1;
           continue;
         }
-        let restrictedBeforeSend = false;
+        let skippedBeforeSend = false;
         if (provider === "meta") {
           try {
             const native = await (deps.sendMeta ?? sendMetaAutomation)({
@@ -308,7 +308,7 @@ export function createCreditOverdueDataRunner(deps: {
                 const credit = await tx.credito.findUnique({ where: { id: creditoId }, select: creditSelect });
                 if (isCollectionContactRestricted(credit?.clienteDocumento, deps.env ?? process.env)
                   || await isCollectionMessagePaused(credit, now(), { database: tx })) {
-                  restrictedBeforeSend = true;
+                  skippedBeforeSend = true;
                   throw new Error(COLLECTION_CONTACT_RESTRICTION_REASON);
                 }
                 const current = credit && getCreditOverdueDataCandidate(credit, now());
@@ -331,15 +331,17 @@ export function createCreditOverdueDataRunner(deps: {
             for (const id of prepared.creditIds) await tx.$queryRawUnsafe(`SELECT "id" FROM "Credito" WHERE "id"=$1 FOR UPDATE`, id);
             for (const id of prepared.creditIds) {
               const current = await tx.credito.findUnique({ where: { id }, select: creditSelect });
-              if (isCollectionContactRestricted(current?.clienteDocumento, deps.env ?? process.env)
-                || await isCollectionMessagePaused(current, now(), { database: tx })) return null;
+              const at = now();
+              if (!current || isCollectionContactRestricted(current.clienteDocumento, deps.env ?? process.env)
+                || await isCollectionMessagePaused(current, at, { database: tx })
+                || getCreditOverdueDataCandidate(current, at)?.phone !== prepared.candidate.phone) return null;
             }
             return dispatch(webhook!, prepared.candidate, deps.fetcher ?? fetch);
           }, { timeout: 15_000 });
-          restrictedBeforeSend = outcome === null;
+          skippedBeforeSend = outcome === null;
           result = outcome ?? { status: "FAILED", code: "COLLECTION_CONTACT_RESTRICTED", httpStatus: null };
         }
-        if (restrictedBeforeSend) {
+        if (skippedBeforeSend) {
           report.summary.revalidatedOut += 1;
           if (!await releaseKnownUnsent()) report.summary.unknown += 1;
           continue;
