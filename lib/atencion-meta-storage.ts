@@ -392,6 +392,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
       return transact(async db => {
         await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('attention:provider-import',0))`);
         let messagesImported = 0, echoesImported = 0, statusesApplied = 0;
+        const reminderOptOuts: Array<Parameters<NonNullable<AttentionMetaStorageOptions["onReminderOptOut"]>>[1]> = [];
         const incoming = [...events.messages.map(message => ({message,echo:false,contactId:message.from})),
           ...echoes.map(message => ({message,echo:true,contactId:message.to}))];
         for (const entry of incoming.sort((a,b) => a.contactId.localeCompare(b.contactId) || a.message.id.localeCompare(b.message.id))) {
@@ -472,9 +473,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             "closedAt"=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN NULL ELSE "closedAt" END,
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
-          // The signed customer inbound and its preference commit together. This
-          // hook runs independently of reply, AI and extension enablement.
-          if(message.type==="text")await options.onReminderOptOut?.(db,{conversationId,message,scope,boundPhone:phone??conversation.phone});
+          if(message.type==="text")reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
           if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);
           if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);
@@ -501,6 +500,10 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           randomUUID(),scope.phoneNumberId,scope.wabaId,event.id,persistedRecipient,event.status,event.timestamp,event.errorCodes?.[0]?.toString() ?? null,event.requestId ?? null);
           if(await applyDelivery(db,event) || await applyAutomationDelivery(db,event) || await options.onPaymentReceiptDelivery?.(db,event,scope) || await applyEchoDelivery(db,event)) statusesApplied++;
         }
+        // Capture every contact/status first. The preference writer takes an
+        // exclusive fence, so no conversation/binding/FK work may follow it in
+        // this batch. Messages and preferences still commit or roll back together.
+        for(const input of reminderOptOuts)await options.onReminderOptOut?.(db,input);
         return {messagesImported,echoesImported,statusesApplied};
       });
     },

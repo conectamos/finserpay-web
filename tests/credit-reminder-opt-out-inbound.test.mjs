@@ -18,7 +18,7 @@ const {attentionDaptaEventConfig,createAttentionDaptaEventHandler,dispatchAttent
 const scope={phoneNumberId:META_ATTENTION_LINE.phoneNumberId,wabaId:META_ATTENTION_LINE.wabaId};
 const daptaScope={...scope,workspaceId:"00000000-0000-4000-8000-000000000001",agentId:"00000000-0000-4000-8000-000000000002",agentChannelId:"00000000-0000-4000-8000-000000000003"};
 const now=new Date("2026-12-17T14:00:00Z"),phone="573001234567",secret="synthetic-native-signature-secret";
-const wrap=db=>({$queryRawUnsafe:async(sql,...args)=>(await db.query(sql,args)).rows,$transaction:run=>db.transaction(tx=>run(wrap(tx)))});
+const wrap=(db,queries)=>({$queryRawUnsafe:async(sql,...args)=>{queries?.push({sql,args});return(await db.query(sql,args)).rows;},$transaction:run=>db.transaction(tx=>run(wrap(tx,queries)))});
 
 async function fixture(t,hook=persistAttentionReminderOptOut,additionalOptions={}){
   const pg=new PGlite();t.after(()=>pg.close());
@@ -26,7 +26,7 @@ async function fixture(t,hook=persistAttentionReminderOptOut,additionalOptions={
     CREATE TABLE "Vendedor"(id integer PRIMARY KEY);CREATE TABLE "Credito"(id integer PRIMARY KEY);`);
   await pg.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));
   await installCreditReminderOptOutSchema({query:(sql,args=[])=>pg.query(sql,args)});
-  const db=wrap(pg),store=createAttentionMetaStore(db,{scope,sendingEnabled:false,cutoverConfirmed:false,now:()=>now,onReminderOptOut:hook,...additionalOptions});
+  const queries=[],db=wrap(pg,queries),store=createAttentionMetaStore(db,{scope,sendingEnabled:false,cutoverConfirmed:false,now:()=>now,onReminderOptOut:hook,...additionalOptions});
   const adapter=createMetaAttentionAdapter({env:{WHATSAPP_ATTENTION_PHONE_NUMBER_ID:scope.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:scope.wabaId,
     WHATSAPP_ATTENTION_APP_SECRET:secret,WHATSAPP_ATTENTION_SEND_ENABLED:"false",WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"false"},
     now:()=>+now,fetch:()=>assert.fail("native inbound must not send or read Graph")});
@@ -35,7 +35,7 @@ async function fixture(t,hook=persistAttentionReminderOptOut,additionalOptions={
   const ingest=async(message,patch)=>{const bytes=raw(message,patch),signature=`sha256=${createHmac("sha256",secret).update(bytes).digest("hex")}`;
     const events=adapter.parseWebhook(bytes,signature);return store.ingest(events);};
   const rows=async()=>(await pg.query('SELECT source,phone,method,"sourceMessageId" FROM "CreditReminderOptOut"')).rows;
-  return{pg,db,store,adapter,raw,ingest,rows};
+  return{pg,db,store,adapter,raw,ingest,rows,queries};
 }
 const native=(text="NO ENVIAR MENSAJES",patch={})=>({id:`wamid.${randomUUID()}`,from:phone,timestamp:String(+now/1000),type:"text",text:{body:text},...patch});
 
@@ -140,4 +140,30 @@ test("a bound Dapta refusal does not acquire a conversation audit FK after the o
   const [audit]=(await f.pg.query(`SELECT "conversationId",metadata FROM "AttentionAudit" WHERE action='DAPTA_REMINDER_OPT_OUT_VERIFIED'`)).rows;
   assert.equal(audit.conversationId,null);assert.equal(audit.metadata.eventId,job.id);
   assert.equal((await f.rows()).length,1);
+});
+
+test("a multi-contact native batch completes all CRM/status work before any opt-out fence, with atomic rollback",async t=>{
+  for(const rollback of[false,true]){
+    let f,hooks=0;
+    f=await fixture(t,async(db,input)=>{
+      if(hooks===0){
+        assert.equal((await db.$queryRawUnsafe('SELECT count(*)::int n FROM "AttentionMessage"'))[0].n,2);
+        assert.equal((await db.$queryRawUnsafe('SELECT count(*)::int n FROM "AttentionMetaDelivery"'))[0].n,1);
+      }
+      await persistAttentionReminderOptOut(db,input);hooks++;
+      if(rollback&&hooks===2)throw new Error("synthetic late preference failure");
+    });
+    const first=native(),other="573009876543",second=native("NO ENVIAR MENSAJES",{from:other});
+    const bytes=f.raw(first,{messages:[first,second],contacts:[{wa_id:phone},{wa_id:other}],statuses:[{
+      id:"wamid.synthetic-unrelated-delivery",recipient_id:phone,timestamp:String(+now/1000),status:"delivered"}]});
+    const events=f.adapter.parseWebhook(bytes,`sha256=${createHmac("sha256",secret).update(bytes).digest("hex")}`);
+    if(rollback)await assert.rejects(f.store.ingest(events),/synthetic late preference failure/);
+    else await f.store.ingest(events);
+    const fence=f.queries.findIndex(q=>q.args.includes("finserpay:credit-reminder-opt-out:write"));assert.ok(fence>=0);
+    assert.ok(f.queries.slice(fence).every(q=>!/(?:AttentionConversation|AttentionMetaBinding|AttentionMessage|AttentionAudit|AttentionMetaDelivery)/.test(q.sql)),
+      "no conversation/binding/audit FK locks may follow the preference writer in the batch");
+    assert.equal((await f.rows()).length,rollback?0:2);
+    assert.equal((await f.pg.query('SELECT count(*)::int n FROM "AttentionMessage"')).rows[0].n,rollback?0:2);
+    assert.equal((await f.pg.query('SELECT count(*)::int n FROM "AttentionMetaDelivery"')).rows[0].n,rollback?0:1);
+  }
 });

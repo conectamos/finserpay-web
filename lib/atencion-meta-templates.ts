@@ -18,7 +18,7 @@ export function isAttentionCollectionTemplate(name:string): name is AttentionCol
 const dict = (v: unknown): Dict => v && typeof v === "object" && !Array.isArray(v) ? v as Dict : {};
 const text = (v: unknown, max = 4096) => typeof v === "string" && v.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v) ? v : "";
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const restricted = new Set(["bienvenida","1_dia_falta","hoyvence","data","2dias","cuotavencida","bloqueo","liquidacion_aliado_pdf","liquidacion_aliado","vencido","fechap"]);
+const restricted = new Set(["bienvenida","1_dia_falta","hoyvence","vencehoy","data","2dias","cuotavencida","bloqueo","liquidacion_aliado_pdf","liquidacion_aliado","vencido","fechap"]);
 const restrictedName = (name: string) => restricted.has(name) || name.startsWith("liquidacion_aliado");
 const tokens = (value: string) => [...new Set([...value.matchAll(/\{\{([a-z_]+|[1-9]\d*)\}\}/g)].map(match => match[1]))];
 function tokenShape(value: string, format: string) {

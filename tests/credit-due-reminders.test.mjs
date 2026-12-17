@@ -389,13 +389,17 @@ test("campaign environment flags and URLs never fall back to the other campaign"
       DAPTA_RECORDATORIO_2_DIAS_ENABLED: "true", DAPTA_RECORDATORIO_2_DIAS_WEBHOOK_URL: "https://api.dapta.ai/api/two-only",
     }, true],
   ]) {
-    const f = await reminderFixture(t, { useEnvironmentConfig: true, campaign, now, env });
-    const report = await f.run({ campaign, dryRun: false });
-    assert.equal(report.summary.accepted, accepted ? 1 : 0);
-    assert.equal(f.counts.sends, accepted ? 1 : 0);
-    if (accepted) assert.deepEqual(f.webhooks, [campaign === "two_days_before_due"
-      ? env.DAPTA_RECORDATORIO_2_DIAS_WEBHOOK_URL : env.DAPTA_HOYVENCE_WEBHOOK_URL]);
-    else assert.equal(f.counts.writes, 0);
+    // Dispose each embedded database before opening the next environment case.
+    // Bound hosted-runner memory instead of retaining nine PGlite instances.
+    await t.test(`${campaign}: ${JSON.stringify(env)}`, async subtest => {
+      const f = await reminderFixture(subtest, { useEnvironmentConfig: true, campaign, now, env });
+      const report = await f.run({ campaign, dryRun: false });
+      assert.equal(report.summary.accepted, accepted ? 1 : 0);
+      assert.equal(f.counts.sends, accepted ? 1 : 0);
+      if (accepted) assert.deepEqual(f.webhooks, [campaign === "two_days_before_due"
+        ? env.DAPTA_RECORDATORIO_2_DIAS_WEBHOOK_URL : env.DAPTA_HOYVENCE_WEBHOOK_URL]);
+      else assert.equal(f.counts.writes, 0);
+    });
   }
 });
 
