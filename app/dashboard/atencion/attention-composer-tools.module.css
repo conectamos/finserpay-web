@@ -30,3 +30,6 @@
 :global([data-chat-theme='dark']) .preview audio { color-scheme:dark; max-width:100%; }
 :global([data-chat-theme='dark']) .preview .buttons { gap:8px; }
 @media(max-width:600px) { :global([data-chat-theme='dark']) .inline > .buttons > button { min-width:40px; width:40px; padding:8px; } }
+.inline > .buttons > button { width:44px; min-width:0; justify-content:center; padding:8px; }
+.inline > .buttons > button > span { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
+@media(max-width:600px) { .inline > .buttons > button { width:40px; } }

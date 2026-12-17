@@ -69,3 +69,8 @@
   .mediaThumbnail { width:44px; height:44px; }
   .mediaComposer[data-media-preview='true'] .row textarea { max-height:80px; }
 }
+.composer:not(.mediaComposer) .row[data-reply-closed='true'] { grid-template-columns:44px minmax(0,1fr) 44px; }
+.composer:not(.mediaComposer) .row[data-reply-closed='true'] textarea { grid-column:2; }
+.composer:not(.mediaComposer) .row[data-reply-closed='true'] [aria-label='Elegir emoji'],
+.composer:not(.mediaComposer) .row[data-reply-closed='true'] :global([data-attention='record-audio']) { display:none; }
+.composer:not(.mediaComposer) .row[data-reply-closed='true'] .send { display:inline-flex; grid-column:3; }

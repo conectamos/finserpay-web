@@ -88,7 +88,8 @@ function mount() {
   const all = () => nodes(tree);
   const button = label => all().find(node => ["button", "Button"].includes(typeof node.type === "string" ? node.type : node.type?.name) && (text(node) === label || node.props["aria-label"] === label));
   render();
-  return { requests, document, navigator, advance, flush, all, button, dispatch,
+  const click = label => button(label).props.onClick({ currentTarget: { closest: () => null } });
+  return { requests, document, navigator, advance, flush, all, button, click, dispatch,
     async ready(payload = inbox) { await advance(250); requests.at(-1).respond(payload); await flush(); },
     async select() {
       all().find(node => node.type === "button" && text(node).includes(chat.name)).props.onClick(); await flush(); await advance(0);
@@ -105,7 +106,7 @@ function mount() {
 test("tablero abre el chat y conserva su montaje inactivo al volver a conversaciones", async () => {
   const f = mount(); await f.ready();
   assert.equal(f.all().some(node => node.type?.name === "./attention-board"), false);
-  f.button("Tablero").props.onClick(); await f.flush();
+  f.click("Tablero"); await f.flush();
   let board = f.all().find(node => node.type?.name === "./attention-board");
   assert.equal(board.props.active, true);
   board.props.onOpenConversation(chat.id); await f.flush(); await f.advance(0);
@@ -113,13 +114,13 @@ test("tablero abre el chat y conserva su montaje inactivo al volver a conversaci
   board = f.all().find(node => node.type?.name === "./attention-board");
   assert.equal(board.props.active, false);
   assert.ok(f.all().some(node => node.props.hidden === true && nodes(node).includes(board)));
-  f.button("Tablero").props.onClick(); await f.flush();
+  f.click("Tablero"); await f.flush();
   assert.equal(f.all().find(node => node.type?.name === "./attention-board").props.active, true);
   f.unmount();
 });
 
 test("la actualización local invalida el tablero y la revocación retira sus datos protegidos", async () => {
-  const f = mount(); await f.ready(); f.button("Tablero").props.onClick(); await f.flush();
+  const f = mount(); await f.ready(); f.click("Tablero"); await f.flush();
   const previous = f.all().find(node => node.type?.name === "./attention-board").props.onRefresh;
   await f.advance(20_000); f.requests.at(-1).respond(inbox); await f.flush();
   const board = f.all().find(node => node.type?.name === "./attention-board");
@@ -236,7 +237,7 @@ test("404 tardío de una mutación no retira el chat diferente que acaba de sele
 
 test("sincronización manual cancela el refresco local y bloquea nuevos polls", async () => {
   const f = mount(); await f.ready(); await f.select(); await f.advance(20_000);
-  f.button("Configuración").props.onClick(); await f.flush(); f.button("Importar historial Dapta").props.onClick(); await f.flush();
+  f.click("Configuración"); await f.flush(); f.button("Importar historial Dapta").props.onClick(); await f.flush();
   assert.equal(f.requests[4].url, "/api/atencion/sync");
   assert.ok(f.requests.slice(2, 4).every(request => request.init.signal.aborted));
   f.requests[2].respond(inbox); f.requests[3].respond(detail); await f.flush();

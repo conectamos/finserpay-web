@@ -89,13 +89,17 @@ function timestamp(value: unknown) {
   if (typeof value !== "string" || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) throw new AttentionError("Fecha de Meta inválida.");
   return new Date(value).toISOString();
 }
-export async function attentionMetaSchemaReady(db: AttentionDb) {
-  const [row] = await db.$queryRawUnsafe<{ready: boolean}[]>(`SELECT to_regclass('public."AttentionMetaBinding"') IS NOT NULL
+export async function attentionMetaSchemaFeatures(db: AttentionDb) {
+  const [row] = await db.$queryRawUnsafe<{ready: boolean; automation: boolean}[]>(`SELECT to_regclass('public."AttentionMetaBinding"') IS NOT NULL
     AND to_regclass('public."AttentionMetaOutbox"') IS NOT NULL AND to_regclass('public."AttentionMetaDelivery"') IS NOT NULL
     AND to_regclass('public."AttentionTeamReadState"') IS NOT NULL
     AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='AttentionMetaOutbox' AND column_name='messageContext' AND data_type='jsonb')
-    AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='AttentionMessage' AND column_name='teamReadReply' AND data_type='boolean') AS ready`);
-  return row?.ready === true;
+    AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='AttentionMessage' AND column_name='teamReadReply' AND data_type='boolean') AS ready,
+    to_regclass('public."WhatsAppAutomationMetaOutbox"') IS NOT NULL AS automation`);
+  return { ready: row?.ready === true, automation: row?.automation === true };
+}
+export async function attentionMetaSchemaReady(db: AttentionDb) {
+  return (await attentionMetaSchemaFeatures(db)).ready;
 }
 async function systemAudit(db: AttentionDb, action: string, conversationId: string | null, metadata: object = {}) {
   await db.$queryRawUnsafe(`INSERT INTO "AttentionAudit"("conversationId","actorKind","actorKey",action,metadata)
@@ -122,10 +126,82 @@ async function scopedConversation(db: AttentionDb, actor: AttentionActor, id: st
   if (!row) throw new AttentionError("Conversación no encontrada o no autorizada.", 404);
   return row;
 }
+type HistoryTemplate = NonNullable<AttentionMessage["template"]>;
+type HistoryTemplateSnapshot = { kind: "manual" | "automation"; metadata: unknown };
+
+function jsonObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function historyTemplate(text: string, source: HistoryTemplateSnapshot): HistoryTemplate | null {
+  const metadata = jsonObject(source.metadata);
+  const definition = source.kind === "manual" ? jsonObject(metadata?.definition) : metadata;
+  if (!definition || typeof definition.body !== "string" || !definition.body.trim() ||
+    !Array.isArray(definition.buttons) || definition.buttons.length > 10 ||
+    (definition.footer != null && typeof definition.footer !== "string")) return null;
+
+  const footer = typeof definition.footer === "string" ? definition.footer : null;
+  const parameters = jsonObject(metadata?.parameters);
+  const buttons: string[] = [];
+  const renderedButtons: string[] = [];
+  for (const [index, raw] of definition.buttons.entries()) {
+    let label: string;
+    let rendered: string;
+    if (source.kind === "manual") {
+      const button = jsonObject(raw);
+      if (!button || typeof button.text !== "string") return null;
+      label = button.text;
+      const parameter = parameters?.[`button:${index}`];
+      rendered = typeof button.url === "string" && button.url
+        ? `${label}: ${button.url.replace("{{1}}", typeof parameter === "string" ? parameter : "{{1}}")}`
+        : label;
+    } else {
+      if (typeof raw !== "string") return null;
+      rendered = raw;
+      label = raw.replace(/: https?:\/\/\S+$/i, "");
+    }
+    if (!label.trim() || label.length > 80 || /[\r\n]/.test(label) || /^https?:\/\//i.test(label)) return null;
+    buttons.push(label);
+    renderedButtons.push(rendered);
+  }
+
+  // Preserve the stored personalization and formatting. Only separate a footer and
+  // button suffix that matches the snapshot recorded for this exact message.
+  const suffix = [footer, ...renderedButtons].filter(Boolean).join("\n");
+  if (suffix && !text.endsWith(`\n${suffix}`)) return null;
+  const body = suffix ? text.slice(0, -suffix.length - 1) : text;
+  return body.trim() ? { body, footer: footer || null, buttons } : null;
+}
+
+export async function attentionMetaHistoryTemplates(db: AttentionDb, conversationId: string, messageIds: string[], automation: boolean) {
+  const rows = await db.$queryRawUnsafe<(HistoryTemplateSnapshot & { messageId: string })[]>(`
+    SELECT o."messageId",'manual' AS kind,to_jsonb(o)->'template' AS metadata
+    FROM "AttentionMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"
+    WHERE o."conversationId"=$1::uuid AND m."conversationId"=o."conversationId" AND m."metaPhoneNumberId"=o."phoneNumberId"
+      AND o."messageId"=ANY($2::uuid[]) AND jsonb_typeof(to_jsonb(o)->'template')='object'
+    ${automation ? `UNION ALL
+    SELECT o."messageId",'automation' AS kind,to_jsonb(o)->'templateMetadata' AS metadata
+    FROM "WhatsAppAutomationMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"
+    WHERE o."conversationId"=$1::uuid AND m."conversationId"=o."conversationId" AND m."metaPhoneNumberId"=o."phoneNumberId"
+      AND o."messageId"=ANY($2::uuid[]) AND jsonb_typeof(to_jsonb(o)->'templateMetadata')='object'` : ""}`,
+    conversationId,messageIds);
+  const templates = new Map<string, HistoryTemplateSnapshot>();
+  const ambiguous = new Set<string>();
+  for (const { messageId, kind, metadata } of rows) {
+    if (templates.has(messageId)) ambiguous.add(messageId);
+    templates.set(messageId, { kind, metadata });
+  }
+  for (const id of ambiguous) templates.delete(id);
+  return templates;
+}
+
 export function attentionMetaMessage(row: {id: string; conversationId: string; direction: "inbound" | "outbound"; text: string;
   sentAt: Date | string; author: string | null; attachment?: StoredAttachment | null; deliveryStatus?: AttentionMessage["deliveryStatus"] | null;
-  metaWamid?: string | null; metaPhoneNumberId?: string | null; replyToWamid?: string | null; quotedMessage?: MessageSource | null; forwarded?: boolean}): AttentionMessage {
+  metaWamid?: string | null; metaPhoneNumberId?: string | null; replyToWamid?: string | null; quotedMessage?: MessageSource | null; forwarded?: boolean},
+  snapshot?: HistoryTemplateSnapshot): AttentionMessage {
+  const template = row.direction === "outbound" && snapshot ? historyTemplate(row.text, snapshot) : null;
   return { id: row.id, direction: row.direction, text: row.text, sentAt: date(row.sentAt), author: row.author,
+    ...(template ? { template } : {}),
     canReplyTo: nativeSource({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,deliveryStatus:row.deliveryStatus??null}),
     canForward: forwardable({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,attachment:row.attachment??null,deliveryStatus:row.deliveryStatus??null}),
     ...(row.forwarded ? {forwarded:true}:{}),
@@ -135,7 +211,9 @@ export function attentionMetaMessage(row: {id: string; conversationId: string; d
       fileName: row.attachment.fileName, url: `/api/atencion/${row.conversationId}/messages/${row.id}/media` } } : {}) };
 }
 export function attentionMetaReplyMessage(row: MetaReply): AttentionMessage {
+  const template = row.template ? historyTemplate(row.text, { kind: "manual", metadata: row.template }) : null;
   return { id: row.messageId || row.id, direction: "outbound", text: row.text, sentAt: date(row.acceptedAt || row.createdAt), author: row.authorName,
+    ...(template ? { template } : {}),
     deliveryStatus: row.status, deliveryError: row.status === "failed" ? attentionMetaFailureMessage(row.errorCode) : row.status === "uncertain" ? "El envío está pendiente de confirmación. No lo reenvíes." : null,
     ...(row.messageContext?.reply?{replyTo:row.messageContext.reply.quote}:{}),
     ...(row.messageContext?.forward?{forwarded:true}:{}),

@@ -135,7 +135,9 @@ test("los atajos del chat interno usan solo el catálogo autorizado del personal
 
 test("Atención integra navegación y ficha cerrada; conserva mensaje y nota al consultar y cerrar",async()=>{
   const navigation=jsx("nav",{"aria-label":"Tipos de conversación",children:"Clientes · Enrolamientos · Aprobaciones"});
-  const f=mount({mode:"attention",embedded:true,canAssignFilter:true,navigation});await resolveReads(f);
+  const tools=jsx("button",{"aria-label":"Herramientas de atención",children:"Herramientas"});
+  const f=mount({mode:"attention",embedded:true,canAssignFilter:true,navigation,tools});await resolveReads(f);
+  assert.ok(f.all().some(n=>n.props["aria-label"]==="Herramientas de atención"));
   assert.match(text(f.tree),/Tipos|Clientes · Enrolamientos · Aprobaciones/);assert.ok(f.tree.props.className.includes("embedded"));
   assert.equal(panel(f).props.open,false);assert.equal(panel(f).props.keepMounted,true);
   await selectWork(f);
@@ -173,7 +175,7 @@ test("la lectura observada usa conversationId real y JSON; no equivale a leer un
   const request=f.requests.at(-1);assert.equal(request.url,`/api/atencion/${itemA.conversationId}/read`);assert.equal(request.init.headers["Content-Type"],"application/json");
   assert.equal(f.requests.some(r=>/notifications/.test(r.url)),false);request.respond({unreadCount:0,changed:true});await pending;
   f.button("Validar enrolamiento").props.onClick();await f.flush();assert.equal(observer(f).props.active,false);
-  const management=f.all().find(n=>n.type?.name==="./attention-work-management");assert.equal(management.props.open,true);assert.equal(management.props.chatTheme,"dark");
+  const management=f.all().find(n=>n.type?.name==="./attention-work-management");assert.equal(management.props.open,true);assert.equal(management.props.chatTheme,undefined);
   management.props.onClose();await f.flush();assert.equal(observer(f).props.active,true);f.unmount();
 });
 

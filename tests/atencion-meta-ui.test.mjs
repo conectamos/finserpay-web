@@ -130,7 +130,7 @@ function mount(options = {}) {
     dispatch(target, name) { events.get(`${target}:${name}`)?.(); },
     financial: () => all().find(node => node.type?.name === "CustomerPanel")?.props.financial,
     rerender() { render(); },
-    async ready() { await advance(250); requests.at(-1).respond({ ...inbox, actor: options.actor || actor }); await flush(); all().find(node => node.type === "button" && text(node) === "Conversaciones").props.onClick(); await flush(); },
+    async ready() { await advance(250); requests.at(-1).respond({ ...inbox, actor: options.actor || actor }); await flush(); all().find(node => node.type === "button" && text(node) === "Clientes").props.onClick(); await flush(); },
     async select(payload = detail) { all().find(node => node.type === "button" && text(node).includes(payload.conversation.name)).props.onClick(); await flush(); await advance(0); requests.at(-1).respond(payload); await flush(); },
     async change(patch) { composer().props.change(patch); await flush(); },
     async completeReads(payload = detail) { for (const r of requests.filter(r => !r.done && r.init.method !== "POST")) r.respond(r.url.includes("?") ? inbox : payload); await flush(); },
@@ -1205,7 +1205,7 @@ test("revocar acceso o cambiar actor durante un envío descarta la burbuja y su 
 test("la bandeja pide resumen solo cuando se abre la vista Resumen", async () => {
   const f = mount(); await f.ready();
   assert.equal(new URL(f.requests[0].url, "https://finserpay.test").searchParams.get("dashboard"), "0");
-  f.all().find(node => node.type === "button" && text(node) === "Resumen").props.onClick(); await f.flush(); await f.advance(250);
+  f.all().find(node => node.type === "button" && text(node) === "Resumen").props.onClick({ currentTarget: { closest: () => null } }); await f.flush(); await f.advance(250);
   const request = f.requests.filter(item => item.url.startsWith("/api/atencion?")).at(-1);
   assert.equal(new URL(request.url, "https://finserpay.test").searchParams.get("dashboard"), "1"); f.unmount();
 });
@@ -1258,7 +1258,7 @@ test("un poll correcto con otro actor retira el chat anterior y descarta su deta
 
 test("Equipo conserva sus cargas reales al abrir y durante las actualizaciones en vivo", async () => {
   const f = mount({ sse: true }); await f.ready();
-  f.all().find(node => node.type === "button" && text(node) === "Equipo").props.onClick(); await f.flush(); await f.advance(250);
+  f.all().find(node => node.type === "button" && text(node) === "Equipo").props.onClick({ currentTarget: { closest: () => null } }); await f.flush(); await f.advance(250);
   const initial = f.requests.filter(request => !request.done && request.url.startsWith("/api/atencion?")).at(-1);
   assert.equal(new URL(initial.url, "https://finserpay.test").searchParams.get("dashboard"), "1");
   const payload = { ...inbox, dashboard: { team: [{ key: "analyst:9", name: "Analista real de prueba", assigned: 4, pending: 2 }], daily: [], activity: [], activeConversations: [] } };
@@ -1287,4 +1287,25 @@ test("el menú de adjuntos se cierra al preparar archivos y al enviar sin modifi
   f.setProps({ draft: { ...draft, file, locked: true }, submitting: true, busy: true }); await f.flush();
   assert.equal(menu.open, false); assert.equal(focuses, 1, "iniciar el envío no fuerza el foco al campo deshabilitado");
   assert.equal(changes, 0, "cerrar las opciones no cambia ni quita el archivo guardado por el intento"); f.unmount();
+});
+
+test("la tarjeta de plantilla presenta botones históricos como texto y conserva el estado de entrega", async () => {
+  const f = mount(); await f.ready();
+  const body = "Prueba de recordatorio";
+  const buttons = ["Consultar cuota", "Ya realicé el pago", "No enviar mensajes"];
+  const attachment = { kind: "image", url: `/api/atencion/${chat.id}/messages/${outbound.id}/media` };
+  await f.select({ ...detail, messages: [{ ...outbound, deliveryStatus: "read", attachment,
+    text: [body, ...buttons].join("\n"), template: { body, footer: null, buttons } }] });
+  const card = f.all().find(node => node.type === "article" && node.props["data-template"] === true);
+  assert.ok(card);
+  const rowList = nodes(card).find(node => node.props["aria-label"] === "Botones recibidos por el cliente");
+  assert.deepEqual(nodes(rowList).filter(node => node.type === "li").map(text), buttons);
+  assert.ok(nodes(rowList).every(node => !node.props.onClick && !node.props.href));
+  const content = nodes(card).find(node => node.type?.name === "MessageContent");
+  assert.equal(content.props.text, body);
+  assert.equal(content.props.media.url, attachment.url);
+  const delivery = nodes(card).find(node => node.type?.name === "MessageDelivery");
+  assert.match(text(f.ui.MessageDelivery(delivery.props)), /Leído/);
+  assert.equal(f.requests.filter(request => request.init.method === "POST").length, 0);
+  f.unmount();
 });

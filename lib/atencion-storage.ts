@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AttentionError, assertAttentionActor, attentionText, attentionUuid, isAttentionSystemTag, normalizeAttentionPhone, parseAttentionMutation, parseAttentionRead } from "./atencion-core";
 import { colombiaDateKey } from "./colombia-date";
 import { buildCreditPaymentPlan } from "./credit-payment-plan";
-import { attentionMetaSchemaReady, attentionMetaMessage, attentionMetaPendingMessages } from "./atencion-meta-storage";
+import { attentionMetaHistoryTemplates, attentionMetaSchemaFeatures, attentionMetaSchemaReady, attentionMetaMessage, attentionMetaPendingMessages } from "./atencion-meta-storage";
 import { attentionDocumentKey, attentionPhoneOrNull, attentionPhoneSql, resolveAttentionCreditIdentity } from "./atencion-classification";
 import type { AttentionCreditIdentityRecord, AttentionCreditResolution } from "./atencion-classification";
 import type { AttentionActor, AttentionAgenda, AttentionAgendaFilters, AttentionAssignee, AttentionConversation, AttentionCustomer, AttentionDetail, AttentionFilters, AttentionInbox, AttentionMutation, AttentionQuickReply, DaptaConversationSnapshot } from "./atencion-types";
@@ -375,7 +375,7 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
         await requireSchema(tx); const row = await loadConversation(tx, actor, id);
         const access = scope(actor);
         const [operation] = await tx.$queryRawUnsafe<Pick<ConversationRow,"unreadCount"|"lastInboundAt"|"waitingSince">[]>(`SELECT ${operationSelect} FROM "AttentionConversation" c ${operationJoin} WHERE ${access.sql} AND c.id=$4::uuid`,...access.values,id);
-        const metaReady = await attentionMetaSchemaReady(tx);
+        const { ready: metaReady, automation } = await attentionMetaSchemaFeatures(tx);
         const messages = await tx.$queryRawUnsafe<Parameters<typeof attentionMetaMessage>[0][]>(`
           SELECT m.id,m."conversationId",m.direction,m.text,m."sentAt",m.author${metaReady ? `,m.attachment,m."deliveryStatus",m."metaWamid",m."metaPhoneNumberId",m."replyToWamid",
             (SELECT row_to_json(q) FROM (SELECT original.id,original."conversationId",original.direction,original.text,original.author,original.attachment
@@ -383,8 +383,10 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
                 AND original."metaWamid"=m."replyToWamid" LIMIT 1) q) AS "quotedMessage",
             EXISTS(SELECT 1 FROM "AttentionMetaOutbox" forwarded WHERE forwarded."messageId"=m.id AND forwarded."messageContext"->'forward' IS NOT NULL) AS forwarded` : ''}
           FROM "AttentionMessage" m WHERE m."conversationId"=$1::uuid ORDER BY m."sentAt" DESC,m.id DESC LIMIT 501`, id);
+        const outboundIds = messages.filter(message => message.direction === "outbound" && message.metaPhoneNumberId).map(message => message.id);
+        const templates = outboundIds.length ? await attentionMetaHistoryTemplates(tx,id,outboundIds,automation) : null;
         const pending = metaReady ? await attentionMetaPendingMessages(tx,id) : [];
-        const displayMessages = [...messages.map(attentionMetaMessage),...pending].sort((a,b) => Date.parse(a.sentAt)-Date.parse(b.sentAt)||a.id.localeCompare(b.id));
+        const displayMessages = [...messages.map(message => attentionMetaMessage(message,templates?.get(message.id))),...pending].sort((a,b) => Date.parse(a.sentAt)-Date.parse(b.sentAt)||a.id.localeCompare(b.id));
         const notes = await tx.$queryRawUnsafe<{id: string; text: string; author: string; createdAt: Date | string}[]>(`SELECT id,text,author,"createdAt" FROM "AttentionNote" WHERE "conversationId"=$1::uuid ORDER BY "createdAt" DESC,id DESC LIMIT 301`, id);
         const tasks = await tx.$queryRawUnsafe<{id: string; title: string; author: string; dueAt: Date | string | null; completedAt: Date | string | null}[]>(`SELECT id,title,author,"dueAt","completedAt" FROM "AttentionTask" WHERE "conversationId"=$1::uuid ORDER BY ("completedAt" IS NOT NULL),"dueAt" ASC NULLS LAST,"createdAt" DESC,id LIMIT 301`, id);
         const customer = await customerDetail(tx, actor, row);
