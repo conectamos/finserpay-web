@@ -161,3 +161,54 @@ test("estado seguro no expone PDF, datos contractuales ni cargas del proveedor",
   assert.equal(item.operation.canRefresh,false);
   assert.doesNotMatch(JSON.stringify(item), /secret|documentBase64|requestPayload/);
 });
+
+test("la corrección de celular desde Clientes integra ambas bitácoras al verificar el contrato original", async () => {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const { readCreditContactCorrectionChain } = loadReissueModule("lib/credit-contact-correction-chain.ts");
+  const db = new PGlite();
+  const raw = { $queryRawUnsafe: async (sql, ...params) => (await db.query(sql, params)).rows };
+  const { credit, process } = createReissueFixture();
+  const before = {
+    clienteNombre: credit.clienteNombre, clienteTelefono: credit.clienteTelefono, clienteCorreo: credit.clienteCorreo,
+    clienteDepartamento: credit.clienteDepartamento ?? null, clienteCiudad: credit.clienteCiudad ?? null,
+    clienteDireccion: credit.clienteDireccion, referenciaEquipo: credit.referenciaEquipo ?? null,
+  };
+  const reviewed = { ...before, clienteCorreo: "revisado@example.invalid" };
+  const updated = { ...reviewed, clienteTelefono: "3000000002" };
+  try {
+    await db.exec(`
+      CREATE TABLE "CreditApprovalDataCorrection" (
+        id INT, "creditoId" INT, "before" JSONB, "after" JSONB,
+        "requestedRevision" INT, "resultingRevision" INT, "createdAt" TIMESTAMP
+      );
+    `);
+    await db.query(`
+      INSERT INTO "CreditApprovalDataCorrection" VALUES (1,$1,$2,$3,1,2,'2026-12-15')
+    `, [credit.id, before, reviewed]);
+    const originalChain = await readCreditContactCorrectionChain(raw, credit.id);
+    assert.equal(originalChain.length, 1);
+    assert.equal(source.frozenReissueCredit({ ...credit, ...reviewed }, process, originalChain).credit.clienteTelefono,
+      before.clienteTelefono);
+
+    await db.exec(`
+      CREATE TABLE "ApprovalOperationalAction" (
+        id INT, "targetKind" TEXT, "targetId" INT, "eventType" TEXT,
+        "beforeContact" JSONB, "afterContact" JSONB, "createdAt" TIMESTAMP
+      );
+    `);
+    await db.query(`
+      INSERT INTO "ApprovalOperationalAction" VALUES
+        (1,'DRAFT',$1,'CONTACT_UPDATED',$2,$3,'2026-12-16'),
+        (2,'CREDIT',$1,'CONTACT_UPDATED',$2,$3,'2026-12-16')
+    `, [credit.id, reviewed, updated]);
+
+    const chain = await readCreditContactCorrectionChain(raw, credit.id);
+    assert.equal(chain.length, 2);
+    assert.equal(chain[1].requestedRevision, undefined);
+    const frozen = source.frozenReissueCredit({ ...credit, ...updated }, process, chain);
+    assert.equal(frozen.credit.clienteTelefono, before.clienteTelefono);
+    assert.equal(frozen.credit.clienteCorreo, before.clienteCorreo);
+  } finally {
+    await db.close();
+  }
+});

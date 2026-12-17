@@ -6,6 +6,7 @@ import prisma from "@/lib/prisma";
 import { getCreditApprovalDetail, CreditApprovalError } from "@/lib/credit-approval";
 import { readFinancingTermsSeal, type FinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { frozenReissueCredit } from "@/lib/credit-approval-reissue-source";
+import { readCreditContactCorrectionChain } from "@/lib/credit-contact-correction-chain";
 import { operationalFrozenCredit } from "@/lib/approval-operations-core";
 import { isVerifiedTerminalSignatureFailure } from "@/lib/approval-operations-core";
 import { ensureApprovalOperationalSchema } from "@/lib/approval-operations-schema";
@@ -109,11 +110,7 @@ async function frozenSource(db: Db, credit: Credit) {
   const seal = readFinancingTermsSeal(financial.selloFinanciero);
   if (!seal) throw invalid("CONTRACT_SOURCE_UNVERIFIED",
     "No se pudo verificar el origen contractual de este crédito. Requiere revisión técnica.");
-  const corrections = await db.$queryRawUnsafe<Array<{ before: unknown; after: unknown;
-    requestedRevision: number; resultingRevision: number }>>(
-    `SELECT "before","after","requestedRevision","resultingRevision"
-      FROM "CreditApprovalDataCorrection" WHERE "creditoId"=$1
-      ORDER BY "resultingRevision","createdAt","id"`, credit.id);
+  const corrections = await readCreditContactCorrectionChain(db, credit.id);
   let frozen: ReturnType<typeof frozenReissueCredit>;
   try {
     frozen = frozenReissueCredit(credit, {
