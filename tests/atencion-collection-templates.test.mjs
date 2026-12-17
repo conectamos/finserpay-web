@@ -10,9 +10,11 @@ import { installCreditOverdueDataSchema } from "../scripts/credit-overdue-data-s
 import { installMoraExceptionRequestSchema } from "../scripts/mora-exception-requests-schema.mjs";
 import { installAnalystMoraSchema } from "../scripts/analyst-mora-schema.mjs";
 import { installCollectionMessagePauseSchema } from "../scripts/collection-message-pause-schema.mjs";
+import { installCreditReminderOptOutSchema } from "../scripts/credit-reminder-opt-out-schema.mjs";
 
 const root=path.resolve(import.meta.dirname,".."),jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createAttentionCollectionTemplateStore}=await jiti.import("../lib/atencion-collection-template-storage.ts");
+const {recordCreditReminderOptOut}=await jiti.import("../lib/credit-reminder-opt-out.ts");
 const policy=await jiti.import("../lib/atencion-collection-template-policy.ts");
 const actor={userId:5,sellerId:null,key:"analyst:5",name:"Untrusted display",central:false,admin:false,analyst:true,supervisor:false,aliadoId:1,sedeId:10};
 const central={...actor,userId:1,key:"admin:1",central:true,admin:true,analyst:false};
@@ -34,7 +36,7 @@ async function fixture(t,instant="2026-10-01T17:00:00Z"){
     INSERT INTO "Credito"(id,folio,"clienteNombre","clienteDocumento","clienteTelefono") VALUES(77,'FC-77','Cliente sintético','100000077','3001234567');`);
   await db.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));
   const client={query:(sql,args=[])=>db.query(sql,args)};
-  for(const install of [installMoraExceptionRequestSchema,installAnalystMoraSchema,installCreditDueReminderSchema,installCreditOverdueDataSchema,installCollectionMessagePauseSchema])await install(client);
+  for(const install of [installMoraExceptionRequestSchema,installAnalystMoraSchema,installCreditDueReminderSchema,installCreditOverdueDataSchema,installCollectionMessagePauseSchema,installCreditReminderOptOutSchema])await install(client);
   let clock=new Date(instant),depth=0;
   const wrap=connection=>({$queryRawUnsafe:async(sql,...args)=>(await connection.query(sql,args)).rows,$transaction:run=>connection.transaction(async tx=>{depth++;try{return await run(wrap(tx));}finally{depth--;}})});
   const id=randomUUID();await db.query(`INSERT INTO "AttentionConversation"(id,phone,name,channel,"assigneeUserId","assigneeKey") VALUES($1,$2,'Contacto','whatsapp',5,'analyst:5')`,[id,phone]);
@@ -51,8 +53,21 @@ async function fixture(t,instant="2026-10-01T17:00:00Z"){
   }
   const reserve=async(name="1_dia_falta",creditId=77)=>{const prepared=await prepare(name,creditId);return {...prepared,reservation:await store.claim(actor,id,prepared.input)};};
   const pay=(amount=25)=>db.query(`INSERT INTO "CreditoAbono"(id,"creditoId",valor,"fechaAbono") VALUES(1,77,$1,'2026-10-01 12:00:00')`,[amount]);
-  return {db,store,id,option,prepare,reserve,pay,env,setNow:value=>{clock=new Date(value);},inTransaction:()=>depth>0};
+  return {db,database:wrap(db),store,id,option,prepare,reserve,pay,env,setNow:value=>{clock=new Date(value);},inTransaction:()=>depth>0};
 }
+
+test("la baja del cliente bloquea los cuatro alias de recordatorio y revalida una reserva, sin afectar Datos",async t=>{
+  const decline=async f=>f.database.$transaction(db=>recordCreditReminderOptOut(db,{source:"META",sourceMessageId:`wamid.${randomUUID()}`,phone,messageAt:"2026-09-30T16:00:00Z"}));
+  const f=await fixture(t);await decline(f);
+  for(const [name,at] of [["2dias","2026-09-30T17:00:00Z"],["1_dia_falta","2026-10-01T17:00:00Z"],["hoyvence","2026-10-02T17:00:00Z"],["fechap","2026-10-02T17:00:00Z"]]){
+    f.setNow(at);const selected=await f.option(name);assert.equal(selected.eligible,false);assert.match(selected.reason,/no recibir recordatorios/);
+  }
+  f.setNow("2026-10-22T17:00:00Z");assert.equal((await f.option("data")).eligible,true,"Datos conserva su política propia");
+  const g=await fixture(t),reserved=await g.reserve();await decline(g);let posts=0;
+  await assert.rejects(g.store.withSendGuard(actor,g.id,reserved.reservation,async()=>posts++),{status:409});assert.equal(posts,0);
+  await g.store.finish(reserved.reservation,{status:"FAILED",started:false});
+  assert.equal((await g.db.query('SELECT count(*)::int n FROM "CreditDueReminder"')).rows[0].n,0);
+});
 
 test("política reusa fechas de cuota, alias hoyvence y parámetros registrados; no habilita promesas de bloqueo",()=>{
   assert.equal(policy.isAttentionCollectionTemplate("cuotavencida"),false);assert.equal(policy.isAttentionCollectionTemplate("vencido"),false);

@@ -81,6 +81,18 @@ test("invalid descriptors or configuration never make a network request", async 
 const requestMessage = (changes = {}) => ({ ...message, kind: "lead", direction: "inbound",
   content: "Necesito prórroga de 2 días crédito FC-20260925220309-TEST", ...changes });
 const requestInput = { ...input, direction: "inbound", requireRequestContext: true };
+
+test("Kapso support is limited to a fresh exact inbound lead; outbound and foreign channel reads stay rejected",async()=>{
+  const lead={...message,kind:"lead",direction:"inbound",content:"NO ENVIAR MENSAJES"};
+  const f=mock(()=>detail([lead],{conversation:{...conversation,channel_type:"kapso_whatsapp"}}));
+  const result=await f.adapter.fetchConfirmedEventMessage({...input,direction:"inbound",requireFresh:true});
+  assert.equal(result.state,"confirmed");assert.deepEqual(result.verification,{fresh:true,kind:"lead"});
+  assert.equal(result.message.text,lead.content);
+  const outbound=mock(()=>detail([message],{conversation:{...conversation,channel_type:"kapso_whatsapp"}}));
+  await assert.rejects(outbound.adapter.fetchConfirmedEventMessage(input),{code:"SCOPE_MISMATCH"});
+  const stale=mock(()=>detail([lead],{conversation:{...conversation,channel_type:"kapso_whatsapp"},fresh:{applied:false}}));
+  assert.equal((await stale.adapter.fetchConfirmedEventMessage({...input,direction:"inbound"})).reason,"LIVE_READ_PENDING");
+});
 test("a private direct-request witness uses original folio and only authorizes after the full fresh EOF", async () => {
   const first = requestMessage(), later = requestMessage({ id: otherMessageId, content: "Gracias", created_at: "2026-11-01 20:00:01.123456-05" });
   const f = mock(args => args.messages_cursor ? detail([later]) : detail([first], { messages_next_cursor: "tail" }));

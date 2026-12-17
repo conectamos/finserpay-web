@@ -35,6 +35,10 @@ nombre usan únicamente la posición 1.
 | Cuota vencida | `DAPTA_CUOTAVENCIDA_ENABLED` | `cuotavencida` / `es_AR` | Lote manual existente, procesado por el worker |
 | Bloqueo | `DAPTA_BLOQUEO_ENABLED` | `bloqueo` / `es` | Lote manual existente, procesado por el worker |
 
+El envío puntual autorizado del **17 de diciembre de 2026 a las 10:00 Colombia** usa `vencehoy` / `es` (Meta `1694330599059537`, categoría `UTILITY`), con una variable de nombre, imagen original y los botones **CONSULTAR CUOTA**, **YA REALICE EL PAGO** y **NO ENVIAR MENSAJES**. Requiere `CREDIT_DUE_TODAY_ONCE_DATE=2026-12-17`, `CREDIT_DUE_TODAY_ONCE_TEMPLATE=vencehoy` y `WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL`. El adaptador acepta para esta plantilla el PNG propio estable o la URL exacta del original de Dapta fijada en código, sin parámetros, redirecciones ni otros archivos del CDN. El original se verificó desde producción el 17 de diciembre: HTTP200, `image/png`, 948595 bytes y firma PNG. El catálogo debe conservar identificador, idioma, categoría, cuerpo y botones aprobados. No se alteran otros cortes o campañas.
+
+La respuesta del cliente **NO ENVIAR MENSAJES** produce una baja persistente de los recordatorios de cuota. El webhook firmado y el consumidor de eventos verificados de Dapta pueden registrarla incluso con prórrogas pausadas. Las selecciones y el control final antes del envío consultan esa baja; no se reactiva a los cinco días de mora. Recibos y otras familias de mensajes mantienen sus reglas. Véase `DAPTA_RECORDATORIO_1_DIA.md` para auditoría, concurrencia y alcance.
+
 Las cabeceras con imagen requieren los archivos originales estables en:
 
 - `WHATSAPP_AUTOMATIONS_2DIAS_HEADER_IMAGE_URL`

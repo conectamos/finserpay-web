@@ -374,7 +374,8 @@ export function createDaptaAttentionAdapter(dependencies: AdapterDependencies = 
             messages_limit: MESSAGE_LIMIT, ...(inputCursor ? { messages_cursor: inputCursor } : {}) });
           validateWorkspace(detail, config);
           const row = object(detail.conversation);
-          if (!row || row.id !== externalConversationId || row.text_agent_id !== config.agent || row.channel_type !== "meta_whatsapp"
+          if (!row || row.id !== externalConversationId || row.text_agent_id !== config.agent
+            || !(row.channel_type === "meta_whatsapp" || direction === "inbound" && row.channel_type === "kapso_whatsapp")
             || eventContactId(row.channel_identifier) !== contactId) {
             throw new AttentionDaptaError("SCOPE_MISMATCH", 502, "Dapta devolvió una conversación diferente a la del evento.");
           }

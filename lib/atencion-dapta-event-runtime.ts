@@ -12,14 +12,14 @@ import { createDianaExtensionEventProcessor } from "./diana-extension-events";
 import { dianaExtensionsEnabled, dianaExtensionRuntime } from "./diana-extension-runtime";
 import { dianaRequestExtensionsEnabled, dianaExtensionRequestRuntime } from "./diana-extension-request-runtime";
 
-type EventConfig = { scope: DaptaEventScope; token: string; extensionsEnabled?: true };
+type EventConfig = { scope: DaptaEventScope; token: string; extensionsEnabled?: true; reminderOptOutEnabled?: true };
 export function attentionDaptaEventConfig(env: NodeJS.ProcessEnv = process.env): EventConfig | null {
   if (env.DAPTA_ATTENTION_EVENTS_ENABLED !== "true") return null;
   const scope = getDaptaEventScope(env), meta = getMetaAttentionScope(env);
   const token = env.DAPTA_ATTENTION_EVENT_TOKEN?.trim() || "";
   if (!scope || !meta || scope.phoneNumberId !== meta.phoneNumberId || scope.wabaId !== meta.wabaId
       || token.length < 32 || token.length > 4096 || /\s/.test(token)) return null;
-  return { scope, token, ...(dianaExtensionsEnabled(env) || dianaRequestExtensionsEnabled(env) ? { extensionsEnabled: true as const } : {}) };
+  return { scope, token, reminderOptOutEnabled: true, ...(dianaExtensionsEnabled(env) || dianaRequestExtensionsEnabled(env) ? { extensionsEnabled: true as const } : {}) };
 }
 function eventJson(body: unknown) {
   return Response.json(body, { headers: { "Cache-Control": "private, no-store", Vary: "Authorization", "X-Content-Type-Options": "nosniff" } });
@@ -40,7 +40,8 @@ export function createAttentionDaptaEventHandler(deps: {
       let body: unknown;
       try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)); }
       catch { throw new AttentionError("Los datos enviados no son válidos.", 400); }
-      const event = parseDaptaAttentionEvent(body, config.scope, deps.now?.(), { allowInbound: config.extensionsEnabled === true });
+      const event = parseDaptaAttentionEvent(body, config.scope, deps.now?.(), {
+        allowInbound: config.reminderOptOutEnabled === true || config.extensionsEnabled === true });
       await deps.ingest(event);
       return eventJson({ ok: true });
     } catch (error) { return attentionHttpError(error); }
@@ -67,7 +68,7 @@ export async function attentionDaptaEventRuntime() {
   return { config, store: createAttentionDaptaEventStore(prisma as unknown as AttentionDatabase, { scope: config.scope }), extensionProcessor };
 }
 type EventStore = Pick<ReturnType<typeof createAttentionDaptaEventStore>, "claim" | "retry" | "persistConfirmed">
-  & Partial<Pick<ReturnType<typeof createAttentionDaptaEventStore>, "getVerifiedConversation" | "completeVerifiedInbound">>;
+  & Partial<Pick<ReturnType<typeof createAttentionDaptaEventStore>, "getVerifiedConversation" | "completeVerifiedInbound" | "consumeVerifiedReminderOptOut">>;
 type ExtensionWorkerOptions = {
   enabled: () => boolean;
   requestEnabled?: () => boolean;
@@ -88,15 +89,19 @@ export async function dispatchAttentionDaptaEvents(store: EventStore, read = fet
   await Promise.all(jobs.map(async job => {
     try {
       const inbound = job.event === "new_message_received", extensionActive = Boolean(extensions && extensions.enabled());
-      if (inbound && !extensionActive) {
+      if (inbound && !extensionActive && !store.consumeVerifiedReminderOptOut) {
         await store.retry(job, { delaySeconds: 60, code: "DAPTA_EXTENSION_PENDING" });
         result.pending++; return;
       }
       const reply = await read({ externalConversationId: job.externalConversationId, contactId: job.contactId,
         messageId: job.messageId, historyCursor: job.historyCursor,
-        ...(extensionActive ? { direction: inbound ? "inbound" as const : "outbound" as const, requireFresh: true,
+        ...(extensionActive || inbound ? { direction: inbound ? "inbound" as const : "outbound" as const, requireFresh: true,
           ...(inbound && extensions?.requestEnabled?.() ? { requireRequestContext: true } : {}) } : {}) });
       if (reply.state === "confirmed") {
+        if (inbound && store.consumeVerifiedReminderOptOut) {
+          const preference = await store.consumeVerifiedReminderOptOut(job, reply, !extensionActive);
+          if (preference.handled) return;
+        }
         if (extensionActive) {
           if (!store.getVerifiedConversation) throw new DaptaEventError("DAPTA_EVENT_NOT_CONFIGURED", 503);
           const context = await store.getVerifiedConversation(job, reply);

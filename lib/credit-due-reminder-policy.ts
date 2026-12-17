@@ -29,10 +29,17 @@ export type CreditDueReminder = {
 };
 
 export type CreditDueReminderCampaign = "before_due" | "due_today" | "two_days_before_due";
+export type CreditDueReminderDateAuthorization = {
+  readonly campaign: "due_today";
+  readonly template: "vencehoy";
+  readonly dueDate: "2026-12-17";
+};
 
 /** One explicitly excluded installment cut; other months and years keep their policy. */
-export function isCreditDueReminderDateExcluded(dueDate: string): boolean {
-  return dueDate === "2026-12-17";
+export function isCreditDueReminderDateExcluded(dueDate: string, authorization?: CreditDueReminderDateAuthorization, at?: DateValue): boolean {
+  if (dueDate !== "2026-12-17") return false;
+  return !(authorization?.campaign === "due_today" && authorization.template === "vencehoy"
+    && authorization.dueDate === "2026-12-17" && at != null && colombiaDateKey(at) === "2026-12-17");
 }
 
 const reminderHourFormatter = new Intl.DateTimeFormat("en-US", {
@@ -61,7 +68,8 @@ export function isCreditDueReminderWindow(now: Date, campaign: CreditDueReminder
 export function getCreditDueReminder(
   credit: CreditDueReminderCredit,
   today: DateValue,
-  campaign: CreditDueReminderCampaign = "before_due"
+  campaign: CreditDueReminderCampaign = "before_due",
+  authorization?: CreditDueReminderDateAuthorization,
 ): CreditDueReminder | null {
   if (campaign !== "before_due" && campaign !== "due_today" && campaign !== "two_days_before_due") return null;
   const state = String(credit.estado || "").trim().toUpperCase();
@@ -95,7 +103,7 @@ export function getCreditDueReminder(
     const next = plan.nextInstallment;
     if (plan.estadoPago === "PAGADO" || !(plan.saldoPendiente > 0) || !(plan.pendingCount > 0) ||
         !next || !(next.saldoPendiente > 0)) return null;
-    if (isCreditDueReminderDateExcluded(next.fechaVencimiento)) return null;
+    if (isCreditDueReminderDateExcluded(next.fechaVencimiento, campaign === "due_today" ? authorization : undefined, today)) return null;
     const daysPastDue = resolveCarteraDaysPastDue(plan, today);
     if (campaign === "due_today") {
       if (daysPastDue !== 0 || next.fechaVencimiento !== colombiaDateKey(today)) return null;

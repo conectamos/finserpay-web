@@ -3,8 +3,11 @@ import { createHash } from "node:crypto";
 import { AttentionError } from "./atencion-core";
 import { AttentionMetaError, createMetaAttentionAdapter, getMetaAttentionScope, validateMetaAttentionMedia } from "./atencion-meta";
 import { attentionMetaReplyMessage, createAttentionMetaStore } from "./atencion-meta-storage";
+import { isCreditReminderOptOutText, recordCreditReminderOptOut } from "./credit-reminder-opt-out";
+import { metaRecipientPhone } from "./atencion-meta-identity";
 import type { AttentionActor } from "./atencion-types";
-import type { AttentionDatabase } from "./atencion-storage";
+import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
+import type { MetaInboundMessage, MetaScope } from "./atencion-meta";
 import type { readAttentionMetaReply } from "./atencion-meta-http";
 import { compileMetaTemplate, isAttentionCollectionTemplate, parseAttentionTemplateIntent, publicMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import type { AttentionTemplateCatalogue, AttentionTemplateIntent } from "./atencion-template-types";
@@ -14,6 +17,16 @@ type Adapter = ReturnType<typeof createMetaAttentionAdapter>;
 type Store = ReturnType<typeof createAttentionMetaStore>;
 type ReplyInput = Awaited<ReturnType<typeof readAttentionMetaReply>>;
 type CollectionStore = ReturnType<typeof createAttentionCollectionTemplateStore>;
+
+/** Only a signed, persisted customer message can change reminder preference. */
+export async function persistAttentionReminderOptOut(db: AttentionDb,
+  input: { conversationId: string; message: MetaInboundMessage; scope: MetaScope; boundPhone?: string | null }) {
+  if (input.message.type !== "text" || !isCreditReminderOptOutText(input.message.text)) return false;
+  const phone = input.message.phone ?? metaRecipientPhone(input.message.from) ?? input.boundPhone;
+  if (!phone || !/^\+?573\d{9}$/.test(phone)) return false; // An opaque BSUID is never converted into a phone.
+  return recordCreditReminderOptOut(db, { source: "META", sourceMessageId: input.message.id,
+    phone, messageAt: input.message.timestamp, conversationId: input.conversationId });
+}
 
 /** A request owns one durable outbox lease; an ambiguous provider POST is never repeated. */
 export function createAttentionMetaService(store: Store, adapter: Adapter, collection?: CollectionStore) {
@@ -191,6 +204,7 @@ export async function attentionMetaRuntime() {
     ?await import("./payment-applied-receipt-store"):null;
   const store = createAttentionMetaStore(prisma as unknown as AttentionDatabase, { scope,
     sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
+    onReminderOptOut: persistAttentionReminderOptOut,
     ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
     ...(receipts||appliedReceipts?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
       !!(await receipts?.applyAttentionPaymentReceiptDelivery(db,event,deliveryScope)

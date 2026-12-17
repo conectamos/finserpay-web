@@ -1,4 +1,7 @@
 export type MetaAutomationEnv = Record<string, string | undefined>;
+export const VENCEHOY_TEMPLATE_BODY = "👋 ¡Hola {{1}}! Te recordamos que hoy vence tu cuota de FINSER PAY. Puedes consultar el detalle en nuestro portal. Si ya realizaste el pago, ¡gracias!";
+export const VENCEHOY_META_TEMPLATE_ID = "1694330599059537";
+export const VENCEHOY_TEMPLATE_IMAGE_URL = "https://d2kcea25wd6k9c.cloudfront.net/template_images/7496b9a3-2fe6-4e28-8411-7d54ee788b2c/22f038bc-15da-4fbd-8492-e1b7ba61891d-23653b52-8e3c-41c1-8772-869e19d68dcb-FINSER_PAY__Tu_cuota_vence_hoy.png";
 export const PRORROGA_ACTIVADA_TEMPLATE_BODY = [
   "🔓 *FINSER PAY | PRÓRROGA ACTIVADA*",
   "",
@@ -42,6 +45,7 @@ export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bienvenida: { language: "es", parameters: 1, imageEnv: null },
   "1_dia_falta": { language: "es", parameters: 2, imageEnv: null },
   hoyvence: { language: "es", parameters: 2, imageEnv: null },
+  vencehoy: { language: "es", parameters: 1, imageEnv: "WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL" },
   data: { language: "es", parameters: 1, imageEnv: null },
   "2dias": { language: "es", parameters: 1, imageEnv: "WHATSAPP_AUTOMATIONS_2DIAS_HEADER_IMAGE_URL" },
   cuotavencida: { language: "es_AR", parameters: 1, imageEnv: "WHATSAPP_AUTOMATIONS_CUOTAVENCIDA_HEADER_IMAGE_URL" },
@@ -55,6 +59,7 @@ export type MetaAutomationTemplate = keyof typeof META_AUTOMATION_TEMPLATES;
 export const META_AUTOMATION_SCOPE = Object.freeze({ phoneNumberId: "1162059967000416", wabaId: "2148284059050848" });
 export function metaAutomationHeaderUrl(value: string, template: MetaAutomationTemplate): string | null {
   if (!META_AUTOMATION_TEMPLATES[template]?.imageEnv) return null;
+  if (template === "vencehoy" && value === VENCEHOY_TEMPLATE_IMAGE_URL) return value;
   try {
     const url = new URL(value);
     return url.origin === "https://finserpay.com" && !url.username && !url.password && !url.search && !url.hash

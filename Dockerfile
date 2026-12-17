@@ -78,6 +78,8 @@ COPY --from=builder \
   /app/scripts/setup-atencion.sql \
   /app/scripts/setup-atencion-push.sql \
   /app/scripts/ensure-atencion-schema.mjs \
+  /app/scripts/credit-reminder-opt-out-schema.mjs \
+  /app/scripts/ensure-credit-reminder-opt-out-schema.mjs \
   /app/scripts/atencion-payment-receipt-schema.mjs \
   /app/scripts/ensure-atencion-payment-receipt-schema.mjs \
   /app/scripts/payment-applied-receipt-schema.mjs \

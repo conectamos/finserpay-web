@@ -55,6 +55,7 @@ export type MetaReply = {
   createdAt: Date | string; updatedAt: Date | string; attempts: number;
 };
 export type AttentionMetaStorageOptions = { scope: MetaScope; sendingEnabled?: boolean; cutoverConfirmed?: boolean; now?: () => Date;
+  onReminderOptOut?: (db: AttentionDb, input: {conversationId:string;message:MetaInboundMessage;scope:MetaScope;boundPhone?:string|null}) => Promise<void | boolean>;
   onPaymentReceiptRequested?: (db: AttentionDb, input: {conversationId:string;message:MetaInboundMessage;scope:MetaScope}) => Promise<void | boolean>;
   onPaymentReceiptDelivery?: (db: AttentionDb, event: MetaDeliveryStatus, scope: MetaScope) => Promise<boolean>;
   beforeReplySend?: (db: AttentionDb, actor: AttentionActor, reply: MetaReply) => Promise<void> };
@@ -471,6 +472,9 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             "closedAt"=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN NULL ELSE "closedAt" END,
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
+          // The signed customer inbound and its preference commit together. This
+          // hook runs independently of reply, AI and extension enablement.
+          if(message.type==="text")await options.onReminderOptOut?.(db,{conversationId,message,scope,boundPhone:phone??conversation.phone});
           if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);
           if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);

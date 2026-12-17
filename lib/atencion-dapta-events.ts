@@ -80,14 +80,16 @@ export function parseDaptaAttentionEvent(value: unknown, scope: DaptaEventScope,
   const input = record(value), conversation = record(input?.conversation), message = record(input?.message);
   const metadata = record(conversation?.metadata), attribution = record(record(message?.metadata)?.agent_attribution);
   const inbound = input?.event === "new_message_received";
+  const channelType = conversation?.channel_type;
+  const supportedChannel = channelType === "meta_whatsapp" || inbound && channelType === "kapso_whatsapp";
   if (!input || !conversation || !message || (!inbound && input.event !== "new_message_sent")
       || (inbound && options.allowInbound !== true) || message.direction !== (inbound ? "inbound" : "outbound")
       || message.content_type !== "text" || !(inbound ? ["delivered", "read"] : ["pending", "sent", "delivered", "read"]).includes(String(message.status))) invalid("DAPTA_EVENT_UNSUPPORTED");
   if (input.workspace_id !== scope.workspaceId || input.agent_id !== scope.agentId || input.agent_channel_id !== scope.agentChannelId
       || input.phone_number !== scope.phoneNumberId || conversation.organization_id !== scope.workspaceId
-      || conversation.text_agent_id !== scope.agentId || conversation.channel_type !== "meta_whatsapp"
+      || conversation.text_agent_id !== scope.agentId || !supportedChannel
       || metadata?.channel_id !== scope.agentChannelId || metadata.organization_id !== scope.workspaceId
-      || metadata.agent_channel_type !== "meta_whatsapp" || (!inbound && attribution?.agent_id !== scope.agentId)
+      || metadata.agent_channel_type !== channelType || (!inbound && attribution?.agent_id !== scope.agentId)
       || (inbound && attribution !== null)) invalid("DAPTA_EVENT_SCOPE_MISMATCH", 403);
   const externalConversationId = uuid(conversation.id), messageId = uuid(message.id);
   if (message.conversation_id !== externalConversationId) invalid("DAPTA_EVENT_SCOPE_MISMATCH", 403);

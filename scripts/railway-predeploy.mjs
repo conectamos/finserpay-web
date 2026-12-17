@@ -51,6 +51,7 @@ await import("./ensure-credit-welcome-voice-schema.mjs");
 await import("./ensure-cut-collection-schema.mjs");
 
 await import("./ensure-atencion-schema.mjs");
+await import("./ensure-credit-reminder-opt-out-schema.mjs");
 await import("./ensure-atencion-payment-receipt-schema.mjs");
 await import("./ensure-payment-applied-receipt-schema.mjs");
 await import("./ensure-whatsapp-meta-rate-limit-schema.mjs");
