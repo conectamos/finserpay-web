@@ -348,6 +348,13 @@
   .identityLine > span + span::before { padding-right: 6px; }
   .workspaceShell [data-attention="messages"] { padding: 12px 10px 16px; }
   .workspaceShell [data-attention="message"][data-template="true"] { width: min(440px, 96%); }
+  .workspaceShell [data-template="true"] img { max-height: 184px; }
+}
+@media (max-width: 480px) {
+  .attentionShell [data-attention="app-navigation"] nav[aria-label="Navegación principal"] {
+    gap: 0 clamp(6px, 2.2vw, 12px);
+    font-size: 12px;
+  }
 }
 @media (max-width: 360px) {
   .workspaceShell [data-attention="inbox-heading"] { padding-inline: 10px; }
