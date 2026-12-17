@@ -52,11 +52,14 @@ function approvedPolicy(platform, bandSurety, settings = policyFinancialSettings
 }
 
 function draftFixture(platform, { bandSurety = 60, settings = policyFinancialSettings, exception = false,
-  approvalAvailable = true, globalSettings = {} } = {}) {
+  approvalAvailable = true, globalSettings = {}, manualSale = false } = {}) {
   const revision = approvedPolicy(platform, bandSurety, settings, exception);
+  if (manualSale) revision.bands[0].maxFinancedAmount = 3_000_000;
   const offer = exception ? buildInternalExceptionOffer(revision, platform)
     : policy.resolveDataCreditoDecision(revision, platform, 700).offer;
-  const assessment = { id: "assessment-policy", policyVersion: 8, policyRevisionId: "revision-policy", offer };
+  const authorizedOffer = manualSale ? { ...offer, initialPaymentPercentage: 20, maxFinancedAmount: 2_500_000 } : offer;
+  const internalAuthority = exception || manualSale;
+  const assessment = { id: "assessment-policy", status: manualSale ? "RECHAZADO" : "APROBADO", policyVersion: 8, policyRevisionId: "revision-policy", offer };
   let calculationCalls = 0;
   let authorizationCalls = 0;
   const checkScope = input => {
@@ -73,15 +76,16 @@ function draftFixture(platform, { bandSurety = 60, settings = policyFinancialSet
     getDataCreditoPublicConfig: () => ({ enabled: true, configured: true, environment: "test" }),
     isDataCreditoAuditConfigured: () => true,
     getApprovedDataCreditoAssessmentForCredit: async input => {
-      assert.equal(exception, false); checkScope(input); authorizationCalls++; return approvalAvailable ? assessment : null;
+      assert.equal(internalAuthority, false); checkScope(input); authorizationCalls++; return approvalAvailable ? assessment : null;
     },
     require: name => {
       assert.equal(name, "@/lib/datacredito/risk-exception");
       return { getCreditRiskAuthorizationForDraft: async input => {
-        assert.equal(exception, true); checkScope(input); assert.equal(input.solicitudId, 530);
+        assert.equal(internalAuthority, true); checkScope(input); assert.equal(input.solicitudId, 530);
         authorizationCalls++;
         return { source: "INTERNAL_EXCEPTION", exceptionId: "exception-authorized", assessment,
-          offer, policyVersion: 8, policyRevisionId: "revision-policy" };
+          ...(manualSale ? { authorizationKind: "MANUAL_SALE" } : {}),
+          offer: authorizedOffer, policyVersion: 8, policyRevisionId: "revision-policy" };
       } };
     },
     resolveDataCreditoManualCreditLimit: async input => ({ source: "POLICY",
@@ -110,13 +114,13 @@ function draftFixture(platform, { bandSurety = 60, settings = policyFinancialSet
       plataformaDispositivo: platform, imei: "123456789012345", firmaSeguroDraftFolio: "FP-POLICY-TEST",
       valorEquipoTotal: "2600000", cuotaInicial: "780000", plazoMeses: "40",
       dataCreditoAssessmentId: assessment.id,
-      ...(exception ? { creditRiskExceptionId: "exception-authorized" } : {}),
+      ...(internalAuthority ? { creditRiskExceptionId: "exception-authorized" } : {}),
       fianzaPorcentaje: 0, fianzaCuotaPorcentaje: 0, fianzaTotalPorcentaje: 0,
       tasaInteresEa: 0, seguroCuotaPorcentaje: 0, calculoVersion: "FRANCES_V1",
       frecuenciaPago: "MENSUAL", valorCuota: 1, montoCredito: 1,
       financialSettings: { ...policyFinancialSettings, fianzaTotalPorcentaje: 0 },
     } };
-  return { ...operations, row, offer, calculationCalls: () => calculationCalls,
+  return { ...operations, row, offer, assessment, authorizedOffer, calculationCalls: () => calculationCalls,
     authorizationCalls: () => authorizationCalls };
 }
 
@@ -132,6 +136,62 @@ function assertPolicyPlan(built) {
   assert.equal(parameters.fianzaFuente, "POLITICA"); assert.equal(parameters.fianzaTotalPorcentaje, 75);
   assert.equal(parameters.policyVersion, 8); assert.equal(parameters.policyRevisionId, "revision-policy");
 }
+
+test("manual sale: the complete signature builder and signed closing keep 20% and 2.5m instead of the source 30% and 3m", async () => {
+  const f = draftFixture("IPHONE", { manualSale: true });
+  f.row.payload.cuotaInicial = "0";
+  const sourceBefore = JSON.stringify(f.assessment);
+  const built = await f.buildDraftCredit(f.row);
+  assert.equal(built.credit.cuotaInicial, 520_000);
+  assert.equal(built.amortizationPlan.valorFinanciado, 2_080_000);
+  assert.equal(built.credit.contratoSnapshot.dataCredito.maxFinancedAmount, 2_500_000);
+  assert.equal(built.credit.contratoSnapshot.creditAuthorization.offer.initialPaymentPercentage, 20);
+  assert.equal(built.credit.contratoSnapshot.creditAuthorization.authorizationKind, "MANUAL_SALE");
+  assert.equal(built.credit.contratoSnapshot.creditAuthorization.providerStatus, "RECHAZADO");
+  assert.equal(f.offer.initialPaymentPercentage, 30);
+  assert.equal(f.offer.maxFinancedAmount, 3_000_000);
+  assert.equal(JSON.stringify(f.assessment), sourceBefore);
+  const seal = createFinancingTermsSeal({ folio: built.credit.folio, documento: built.credit.clienteDocumento,
+    contrato: { ...built.credit, tipoDocumento: built.credit.clienteTipoDocumento },
+    amortizacion: built.amortizationPlan, parametros: built.financingParameters });
+  const closed = buildSignedCreditClosePayload(f.row.payload, { ...f.row.payload,
+    cuotaInicial: 1, valorEquipoTotal: 1, plazoMeses: 1 }, seal.snapshot);
+  assert.equal(Number(closed.cuotaInicial), 520_000);
+  assert.equal(Number(closed.valorEquipoTotal), 2_600_000);
+  assert.equal(Number(closed.plazoMeses), 40);
+});
+
+test("the final factory resolves initial payment and maximum financing from the manual server offer", async () => {
+  const f = draftFixture("IPHONE", { manualSale: true });
+  const source = readFileSync(path.join(root, "app/api/creditos/route.ts"), "utf8");
+  const tree = ts.createSourceFile("route.ts", source, ts.ScriptTarget.Latest, true);
+  const names = ["dataCreditoOffer", "dataCreditoInitialPaymentPercentage", "dataCreditoSuretyPercentage",
+    "dataCreditoPolicyMaxFinancedAmount", "dataCreditoCreditLimit", "dataCreditoMaxFinancedAmount",
+    "creditSettings", "initialPaymentBreakdown", "cuotaInicialMinima", "cuotaInicialInput", "cuotaInicial"];
+  const nodes = new Map();
+  function collect(node) {
+    if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(tree))) nodes.set(node.name.getText(tree), node);
+    ts.forEachChild(node, collect);
+  }
+  collect(tree); assert.equal(nodes.size, names.length);
+  const loadedModule = { exports: {} };
+  const code = ts.transpileModule(`exports.resolve=async price=>{ const valorEquipoTotalInput=price;
+    const precioBaseVentaCatalogo=price; ${names.map(name => `const ${nodes.get(name).getText(tree)};`).join("\n")}
+    return {cuotaInicial,maxFinancedAmount:dataCreditoMaxFinancedAmount}; };`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  runInNewContext(code, { module: loadedModule, exports: loadedModule.exports, ...factory, Number,
+    creditRiskAuthorization: { source: "INTERNAL_EXCEPTION", authorizationKind: "MANUAL_SALE", offer: f.authorizedOffer },
+    dataCreditoAssessment: f.assessment, plataformaDispositivo: "IPHONE", clienteDocumento: "123456789",
+    effectiveCreditSettings: { globalSettings: { cuotaInicialPorcentaje: 50, iphoneTopeFinanciado: 3_500_000 } },
+    signedTermsSnapshot: null, body: { cuotaInicial: 0, maxFinancedAmount: 9_000_000 }, toNumber: Number,
+    resolveDataCreditoManualCreditLimit: async () => assert.fail("a general manual cap cannot replace this grant"),
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(await loadedModule.exports.resolve(2_600_000))), { cuotaInicial: 520_000, maxFinancedAmount: 2_500_000 });
+  assert.deepEqual(JSON.parse(JSON.stringify(await loadedModule.exports.resolve(3_500_000))), { cuotaInicial: 1_000_000, maxFinancedAmount: 2_500_000 });
+  assert.equal(f.assessment.status, "RECHAZADO");
+  assert.equal(f.assessment.offer.initialPaymentPercentage, 30);
+});
 
 for (const platform of ["ANDROID", "IPHONE"]) {
   test(`${platform}: firma real usa la politica aunque banda, globales y borrador discrepen`, async () => {

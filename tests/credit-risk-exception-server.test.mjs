@@ -21,18 +21,18 @@ const offer = { initialPaymentPercentage: 20, suretyPercentage: 75,
   policyVersion: 9, financialSettings: null };
 
 function load(source, globals, risk) {
-  const module = { exports: {} };
+  const loadedModule = { exports: {} };
   const code = ts.transpileModule(source.replace(/^import\b[^;]*;\r?\n/gm, ""), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  runInNewContext(code, { module, exports: module.exports, Error, Date, console,
+  runInNewContext(code, { module: loadedModule, exports: loadedModule.exports, Error, Date, console,
     process: { env: { NODE_ENV: "test" } }, ...globals,
     require: name => {
       assert.match(name, /(?:^|\/)risk-exception$/);
       return risk;
     },
   });
-  return module.exports;
+  return loadedModule.exports;
 }
 function declarations(file, names) {
   const source = read(file);
@@ -53,7 +53,7 @@ function matchingNodes(file, predicate) {
 async function fixture(t, options = {}) {
   const assessmentId = options.paidCase ? PAID_CREDIT_CASE_ASSESSMENT_ID : "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const draftId = options.paidCase ? PAID_CREDIT_CASE_SOLICITUD_ID : 31;
-  const assessmentStatus = options.paidCase || options.rejected ? "RECHAZADO" : "NO_EVALUADO";
+  const assessmentStatus = options.paidCase || options.rejected || options.manualSale ? "RECHAZADO" : "NO_EVALUADO";
   const authorizedOffer = options.paidCase ? { ...offer, maxFinancedAmount: 1_500_000, maxInstallmentAmount: null } : offer;
   const db = new PGlite(); t.after(() => db.close());
   await db.exec(`CREATE TABLE "DataCreditoAssessment" ("id" UUID PRIMARY KEY,
@@ -75,11 +75,12 @@ async function fixture(t, options = {}) {
       return active && input.solicitudId === draftId && input.assessmentId === assessmentId &&
         input.documentNumber === documentNumber && input.platform === row.platform &&
         input.providerEnvironment === row.providerEnvironment && Object.entries(scope).every(([key, value]) => input[key] === value)
-        ? { id: exceptionId, offer: authorizedOffer } : null;
+        ? { id: exceptionId, offer: authorizedOffer, ...(options.manualSale ? { authorizationKind: "MANUAL_SALE" } : {}) } : null;
     },
     getCreditRiskAuthorizationForDraft: async input => {
       const grant = await risk.getActiveCreditRiskExceptionForDraft(input);
       return grant ? { source: "INTERNAL_EXCEPTION", assessment: row, offer: authorizedOffer,
+        ...(options.manualSale ? { authorizationKind: "MANUAL_SALE" } : {}),
         policyVersion: 9, policyRevisionId: "exception-revision", exceptionId,
         expiresAt: new Date(Date.now() + 3600000) } : null;
     },
@@ -138,6 +139,29 @@ test("only the specifically authorized rejected case passes identity, Veriff and
   await assert.rejects(other.complete(), /UNAUTHORIZED/,
     "the old exception authority cannot complete an unrelated rejected identity even if a stub returns a grant");
   assert.equal(other.row.status, "RECHAZADO");
+});
+
+test("a separate server-validated manual grant enables a rejected request with its authorized terms and immutable provider status", async t => {
+  const f = await fixture(t, { manualSale: true });
+  await f.complete();
+  assert.equal((await f.veriff.readiness(f.draft, "IPHONE")).ok, true);
+  const terms = await f.firma.getDraftDataCreditoOffer(f.draft, { ...f.payload }, "IPHONE");
+  assert.equal(terms.authorizationSource, "INTERNAL_EXCEPTION");
+  assert.equal(terms.authorizationKind, "MANUAL_SALE");
+  assert.equal(terms.providerAssessmentStatus, "RECHAZADO");
+  assert.equal(terms.initialPaymentPercentage, 20);
+  assert.equal(terms.maxFinancedAmount, offer.maxFinancedAmount);
+  assert.equal(f.row.status, "RECHAZADO");
+  assert.equal(f.row.score, null);
+  assert.equal(f.approvedReads(), 0);
+  for (const [payload, inputScope, id] of [
+    [f.payload, scope, f.draftId + 1],
+    [f.payload, { ...scope, sellerId: scope.sellerId + 1 }, f.draftId],
+    [{ ...f.payload, creditRiskExceptionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }, scope, f.draftId],
+  ]) await assert.rejects(f.customer.enforceDataCreditoCustomerIdentity({ ...payload }, inputScope, false, undefined, id), /UNAUTHORIZED/);
+  f.revoke();
+  await assert.rejects(f.veriff.readiness(f.draft, "IPHONE"), /UNAUTHORIZED/);
+  await assert.rejects(f.firma.getDraftDataCreditoOffer(f.draft, { ...f.payload }, "IPHONE"), /UNAUTHORIZED/);
 });
 
 test("la excepción de riesgo no completa ni verifica una identidad ausente", async t => {

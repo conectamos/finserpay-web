@@ -48,19 +48,19 @@ export async function getDataCreditoCustomerIdentityForDisplay(row: DataCreditoA
 }
 async function hasDraftRiskException(row: DataCreditoAssessmentRow, scope: DataCreditoAssessmentScope, payload: Record<string, unknown>, solicitudId?: number) {
   const exceptionId = String(payload.creditRiskExceptionId || "").trim();
-  if (!exceptionId || !Number.isSafeInteger(solicitudId) || Number(solicitudId) <= 0) return false;
+  if (!exceptionId || !Number.isSafeInteger(solicitudId) || Number(solicitudId) <= 0) return null;
   const { getActiveCreditRiskExceptionForDraft } = await import("./risk-exception");
   const exception = await getActiveCreditRiskExceptionForDraft({
     solicitudId: Number(solicitudId), assessmentId: row.id,
     documentNumber: String(payload.clienteDocumento || "").replace(/\D/g, ""),
     platform: row.platform, providerEnvironment: row.providerEnvironment, ...scope,
   });
-  return exception?.id === exceptionId;
+  return exception?.id === exceptionId ? exception : null;
 }
-function allowsAuthorizedIdentityStatus(row: DataCreditoAssessmentRow, riskExceptionAuthorized: boolean, solicitudId?: number) {
+function allowsAuthorizedIdentityStatus(row: DataCreditoAssessmentRow, riskExceptionAuthorized: Awaited<ReturnType<typeof hasDraftRiskException>> | false, solicitudId?: number) {
   return row.status === "APROBADO" || (riskExceptionAuthorized &&
     (row.status === "NO_EVALUADO" || (row.status === "RECHAZADO" &&
-      isPaidCreditCaseScope({ solicitudId, assessmentId: row.id }))));
+      (riskExceptionAuthorized.authorizationKind === "MANUAL_SALE" || isPaidCreditCaseScope({ solicitudId, assessmentId: row.id })))));
 }
 export async function enforceDataCreditoCustomerIdentity(payload: Record<string, unknown>, scope: DataCreditoAssessmentScope, saveCorrection = true, actor = { userId: scope.userId, sellerId: scope.sellerId }, solicitudId?: number) {
   const id = String(payload.dataCreditoAssessmentId || "");

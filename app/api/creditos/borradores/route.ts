@@ -490,7 +490,14 @@ export async function POST(req: Request) {
     }
     // Risk authority is linked by the server, never by a browser payload.
     delete payload.creditAuthorization;
-    if (existingDraft?.creditRiskExceptionId) {
+    delete payload.manualSaleAuthorizationId;
+    delete payload.creditAuthorizationKind;
+    if (existingDraft?.manualSaleAuthorizationId) {
+      payload.manualSaleAuthorizationId = existingDraft.manualSaleAuthorizationId;
+      payload.creditRiskExceptionId = existingDraft.manualSaleAuthorizationId;
+      payload.creditAuthorizationSource = "INTERNAL_EXCEPTION";
+      payload.creditAuthorizationKind = "MANUAL_SALE";
+    } else if (existingDraft?.creditRiskExceptionId) {
       payload.creditRiskExceptionId = existingDraft.creditRiskExceptionId;
       payload.creditAuthorizationSource = "INTERNAL_EXCEPTION";
     } else {

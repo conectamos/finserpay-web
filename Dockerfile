@@ -53,6 +53,8 @@ COPY --from=builder \
   /app/scripts/ensure-solicitudes-schema.mjs \
   /app/scripts/ensure-paid-credit-case-authorization-schema.mjs \
   /app/scripts/setup-paid-credit-case-authorization.sql \
+  /app/scripts/ensure-manual-sale-authorization-schema.mjs \
+  /app/scripts/setup-manual-sale-authorization.sql \
   /app/scripts/ensure-solicitudes-export-schema.mjs \
   /app/scripts/ensure-iphone-enrollment-schema.mjs \
   /app/scripts/ensure-credit-device-replacement-schema.mjs \

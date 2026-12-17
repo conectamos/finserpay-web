@@ -68,6 +68,7 @@ async function fixture(t) {
     "@/lib/datacredito/percentage-control-storage": {},
     "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
     "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
+    "@/lib/datacredito/manual-sale-authorization-display-sql": { activeManualSaleAuthorizationSql: () => "false" },
     "@/lib/prisma": { default: prisma },
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async () => {} },
     "@/lib/second-credit-authorization": secondCredit,

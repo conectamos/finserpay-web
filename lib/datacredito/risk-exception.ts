@@ -19,6 +19,7 @@ export const SINGLE_CASE_RISK_SOLICITUD_ID = 4098;
 type Database = Pick<Prisma.TransactionClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 type Match = DataCreditoAssessmentMatchInput & { solicitudId: number };
 export type CreditRiskExceptionRow = {
+  authorizationKind?: "MANUAL_SALE";
   id: string; mutationId: string; requestHash: string; solicitudId: number; assessmentId: string;
   documentHash: string; surnameHash: string; platform: "ANDROID" | "IPHONE"; providerEnvironment: string;
   userId: number; sellerId: number | null; sedeId: number; aliadoId: number | null;
@@ -30,6 +31,7 @@ export type CreditRiskExceptionRow = {
   consumedAt: Date | null; creditId: number | null;
 };
 export type CreditRiskAuthorization = {
+  authorizationKind?: "MANUAL_SALE";
   source: "DATACREDITO" | "INTERNAL_EXCEPTION"; assessment: DataCreditoAssessmentRow;
   offer: DataCreditoOffer; policyVersion: number; policyRevisionId: string;
   expiresAt: Date; exceptionId: string | null;
@@ -106,10 +108,26 @@ async function hasCompetition(db: Database, row: CreditRiskExceptionRow) {
           )
         ))
       )
+    ) OR EXISTS (
+      SELECT 1 FROM "ManualSaleAuthorization" m
+      WHERE m."documentHash"=$1 AND m."providerEnvironment"=$2 AND (
+        (m."consumedAt" IS NULL AND m."revokedAt" IS NULL AND m."expiresAt">clock_timestamp())
+        OR (m."claimTokenHash" IS NOT NULL AND m."claimExpiresAt">clock_timestamp())
+        OR (m."consumedAt" IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM "Credito" c WHERE c."id"=m."creditId" AND (
+            c."estado"='ANULADO' OR c."montoCredito"<=GREATEST(0,COALESCE((
+              SELECT SUM(p."valor") FROM "CreditoAbono" p WHERE p."creditoId"=c."id" AND p."estado"<>'ANULADO'
+            ),0))
+          )
+        ))
+      )
     )
   ) AS "blocked"`, row.documentHash, row.providerEnvironment, row.id);
   return rows[0]?.blocked !== false;
-}async function activeException(input: Omit<Match, "firstSurname"> & { firstSurname?: string }, db: Database) {
+}
+async function activeException(input: Omit<Match, "firstSurname"> & { firstSurname?: string }, db: Database) {
+  const manual = await (await import("./manual-sale-authorization")).getActiveManualSaleAuthorizationForDraft(input, db);
+  if (manual) return manual;
   // This independent, nominal authority does not relax the original exception
   // table, source guards, or any other rejected customer's eligibility.
   if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
@@ -153,7 +171,8 @@ export async function getCreditRiskAuthorizationForDraft(input: Match): Promise<
     const assessment = await getDataCreditoAssessmentById(exception.assessmentId);
     if (!assessment) return null;
     return { source: "INTERNAL_EXCEPTION", assessment, offer: exception.offer, policyVersion: exception.policyVersion,
-      policyRevisionId: exception.policyRevisionId, expiresAt: exception.expiresAt, exceptionId: exception.id };
+      policyRevisionId: exception.policyRevisionId, expiresAt: exception.expiresAt, exceptionId: exception.id,
+      ...(exception.authorizationKind ? { authorizationKind: exception.authorizationKind } : {}) };
   }
   // Preserve the normal matching path; an invalid exception cannot turn an
   // original NO_EVALUADO assessment into an ordinary approval.
@@ -241,6 +260,9 @@ export async function createSingleCaseCreditRiskException(input: {
   });
 }
 export async function claimCreditRiskException(input: Match & { exceptionId: string; actorUserId?: number }) {
+  const manual = await import("./manual-sale-authorization");
+  const authorization = await manual.getActiveManualSaleAuthorizationForDraft(input);
+  if (authorization) return authorization.id === input.exceptionId ? manual.claimManualSaleAuthorization(input) : null;
   if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).claimPaidCreditCaseAuthorization(input);
   }
@@ -258,6 +280,9 @@ export async function claimCreditRiskException(input: Match & { exceptionId: str
   });
 }
 export async function consumeCreditRiskException(input: Match & {exceptionId:string;claimToken:string;creditId:number;actorUserId?:number},tx:Prisma.TransactionClient) {
+  const manual = await import("./manual-sale-authorization");
+  const authorization = await manual.getActiveManualSaleAuthorizationForDraft(input, tx);
+  if (authorization) return authorization.id === input.exceptionId ? manual.consumeManualSaleAuthorization(input, tx) : false;
   if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).consumePaidCreditCaseAuthorization(input, tx);
   }
@@ -273,6 +298,12 @@ export async function consumeCreditRiskException(input: Match & {exceptionId:str
   await audit(tx,normalizeRow(rows[0]),"CONSUMED",input.actorUserId??null);return true;
 }
 export async function releaseCreditRiskException(input: Match & {exceptionId:string;claimToken:string;actorUserId?:number}) {
+  const manual = await import("./manual-sale-authorization");
+  const authorization = await manual.getActiveManualSaleAuthorizationForDraft(input);
+  if (authorization) {
+    if (authorization.id === input.exceptionId) await manual.releaseManualSaleAuthorization(input);
+    return;
+  }
   if (input.solicitudId === 7909 && input.assessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990") {
     return (await import("./paid-credit-case-authorization")).releasePaidCreditCaseAuthorization(input);
   }

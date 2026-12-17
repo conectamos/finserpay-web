@@ -14,14 +14,15 @@ const jsx = (type, props) => typeof type === "function" ? type(props) : { type, 
 const controls = new Proxy({}, { get: (_, key) => String(key) });
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === "object" ? [node, ...nodes(node.props?.children)] : [];
 const text = node => Array.isArray(node) ? node.map(text).join("") : typeof node === "string" || typeof node === "number" ? String(node) : text(node?.props?.children ?? node?.props?.title ?? "");
-const endpoint = "/api/creditos/datacredito/autorizaciones-individuales";
-const documentNumber = "123459203";
-const preview = (changes = {}) => ({ solicitudId: 7909, assessmentId: "27d9c5c1-ed96-40c5-8a3c-bd409159c990",
-  documentLast4: "9203", platform: "ANDROID", decisionRule: "TOTAL_DELINQUENCY_THRESHOLD", expiresAt: "2030-12-30T17:00:00.000Z",
-  offer: { maxFinancedAmount: 1800000, initialPaymentPercentage: 10, suretyPercentage: 60, installmentCount: 16, maxInstallmentAmount: null },
-  alreadyAuthorized: false, ...changes });
-const saved = (changes = {}) => ({ authorization: { id: "22222222-2222-4222-8222-222222222222", solicitudId: 7909,
-  maxFinancedAmount: 1500000, expiresAt: "2030-12-30T17:00:00.000Z", ...changes }, idempotent: false });
+const endpoint = "/api/creditos/datacredito/autorizaciones-manuales";
+const documentNumber = "12345678";
+const preview = (changes = {}) => ({ solicitudId: 123, assessmentId: "11111111-1111-4111-8111-111111111111",
+  documentLast4: "5678", platform: "IPHONE", decisionRule: "TOTAL_DELINQUENCY_THRESHOLD", providerAssessmentStatus: "RECHAZADO", expiresAt: "2030-12-30T17:00:00.000Z",
+  offer: { maxFinancedAmount: 3000000, initialPaymentPercentage: 30, suretyPercentage: 85, installmentCount: 40, maxInstallmentAmount: 160000 },
+  alreadyAuthorized: false, authorizationId: null, ...changes });
+const saved = (changes = {}) => ({ authorization: { id: "22222222-2222-4222-8222-222222222222", solicitudId: 123,
+  maxFinancedAmount: 3000000, initialPaymentPercentage: 30, expiresAt: "2030-12-30T17:00:00.000Z", ...changes }, idempotent: false });
+const candidates = (...items) => ({ candidates: items.length ? items : [preview()] });
 
 function mount(fetch) {
   const slots = []; let index = 0, dirty = true, effects = [], tree;
@@ -75,57 +76,62 @@ async function prepare(h) {
   button(h, "Revisar autorización").props.onClick(); await h.flush();
 }
 
-test("private lookup, bounded amount and administrator decision must precede final confirmation", async () => {
+test("private lookup and review confirm the exact manual initial and cap for one request", async () => {
   const requests = [];
   const h = mount(async (url, options) => { requests.push({ url, options, body: JSON.parse(options.body) });
-    return Response.json(url.endsWith("/buscar") ? { preview: preview() } : saved()); });
+    return Response.json(url.endsWith("/buscar") ? candidates() : saved({ maxFinancedAmount: 2500000, initialPaymentPercentage: 20 })); });
   await h.flush(); assert.equal(requests.length, 0);
-  assert.match(h.text(), /Habilitación de venta/);
+  assert.match(h.text(), /Autorizaciones de venta/);
   await search(h);
   assert.equal(requests.length, 1); assert.equal(requests[0].url, `${endpoint}/buscar`);
   assert.equal(requests[0].options.method, "POST"); assert.equal(requests[0].options.cache, "no-store");
   assert.deepEqual(requests[0].body, { documentNumber }); assert.ok(requests.every(r => !r.url.includes(documentNumber)));
-  assert.equal(input(h, "individual-credit-amount").props.value, "1500000");
+  assert.equal(input(h, "individual-credit-amount").props.value, "3000000");
+  assert.equal(input(h, "individual-credit-initial").props.value, "30");
+  assert.match(h.text(), /85 %/); assert.match(h.text(), /40 cuotas/);
   assert.equal(button(h, "Revisar autorización").props.disabled, true);
   await setReason(h, "Demasiado"); await acknowledge(h);
   assert.equal(button(h, "Revisar autorización").props.disabled, true);
   await setReason(h);
-  input(h, "individual-credit-amount").props.onChange({ target: { value: "1500001" } }); await h.flush();
+  input(h, "individual-credit-amount").props.onChange({ target: { value: "100000001" } }); await h.flush();
   assert.equal(button(h, "Revisar autorización").props.disabled, true);
-  input(h, "individual-credit-amount").props.onChange({ target: { value: "1500000" } }); await h.flush();
+  input(h, "individual-credit-amount").props.onChange({ target: { value: "2500000" } });
+  input(h, "individual-credit-initial").props.onChange({ target: { value: "20" } }); await h.flush();
   assert.equal(button(h, "Revisar autorización").props.disabled, false);
   button(h, "Revisar autorización").props.onClick(); await h.flush();
   assert.equal(requests.length, 1); assert.equal(dialog(h).props.open, true);
-  assert.match(dialog(h).props.description, /únicamente SOL-007909/);
-  assert.match(dialog(h).props.description, /1\.500\.000/);
-  assert.match(dialog(h).props.description, /rechazo original de DataCrédito/);
+  assert.match(dialog(h).props.description, /únicamente SOL-000123/);
+  assert.match(dialog(h).props.description, /2\.500\.000/);
+  assert.match(dialog(h).props.description, /inicial mínima de 20 %/);
+  assert.match(dialog(h).props.description, /resultado original de DataCrédito/);
   assert.equal(dialog(h).props.confirmLabel, "Autorizar esta venta");
   dialog(h).props.onConfirm(); await h.flush();
   assert.equal(requests.length, 2); assert.equal(requests[1].url, endpoint);
-  assert.deepEqual({ ...requests[1].body, mutationId: "uuid" }, { documentNumber, solicitudId: 7909,
-    assessmentId: "27d9c5c1-ed96-40c5-8a3c-bd409159c990", maxFinancedAmount: 1500000,
+  assert.deepEqual({ ...requests[1].body, mutationId: "uuid" }, { documentNumber, solicitudId: 123,
+    assessmentId: "11111111-1111-4111-8111-111111111111", maxFinancedAmount: 2500000, initialPaymentPercentage: 20,
     reason: "Crédito anterior pagado; habilitación solicitada por el administrador", riskAcknowledged: true, mutationId: "uuid" });
-  assert.match(h.text(), /Autorización registrada para SOL-007909/);
+  assert.match(h.text(), /Autorización registrada para SOL-000123/);
+  assert.match(h.text(), /20 %/);
   assert.equal(dialog(h).props.open, false);
-  assert.equal(h.find(node => node.type === "Link").props.href, "/dashboard/creditos?draft=7909&mode=create-client&returnTo=%2Fdashboard%2Fsolicitudes");
+  assert.equal(h.find(node => node.type === "Link").props.href, "/dashboard/creditos?draft=123&mode=create-client&returnTo=%2Fdashboard%2Fsolicitudes");
 });
 
 test("canceling confirmation leaves server unchanged, and changing cédula removes loaded request", async () => {
   let calls = 0;
-  const h = mount(async () => { calls++; return Response.json({ preview: preview() }); });
+  const h = mount(async () => { calls++; return Response.json(candidates()); });
   await h.flush(); await search(h); await prepare(h);
   dialog(h).props.onCancel(); await h.flush(); assert.equal(calls, 1); assert.equal(dialog(h).props.open, false);
   assert.equal(input(h, "individual-credit-amount").props.disabled, false);
   input(h, "individual-credit-document").props.onChange({ target: { value: "123456789" } }); await h.flush();
   assert.equal(h.has(node => node.type === "textarea"), false);
-  assert.doesNotMatch(h.text(), /SOL-007909/);
+  assert.doesNotMatch(h.text(), /SOL-000123/);
 });
 
 test("uncertain commit retries the exact confirmed mutation and locks changing its scope", async () => {
   const requests = []; let fail = true;
   const h = mount(async (url, options) => {
     requests.push({ url, body: JSON.parse(options.body) });
-    if (url.endsWith("/buscar")) return Response.json({ preview: preview() });
+    if (url.endsWith("/buscar")) return Response.json(candidates());
     if (fail) { fail = false; throw new Error("La conexión se interrumpió"); }
     return Response.json({ ...saved(), idempotent: true });
   });
@@ -133,6 +139,7 @@ test("uncertain commit retries the exact confirmed mutation and locks changing i
   assert.match(h.text(), /La conexión se interrumpió/); assert.doesNotMatch(h.text(), /Autorización registrada/);
   assert.equal(input(h, "individual-credit-document").props.disabled, true);
   assert.equal(input(h, "individual-credit-amount").props.disabled, true);
+  assert.equal(input(h, "individual-credit-initial").props.disabled, true);
   button(h, "Comprobar autorización").props.onClick(); await h.flush();
   assert.equal(requests.length, 2); assert.equal(dialog(h).props.confirmLabel, "Comprobar la misma autorización");
   dialog(h).props.onCancel(); await h.flush();
@@ -147,8 +154,10 @@ test("rejected or malformed responses never report a successful habilitation", a
     { status: 409, body: { error: "La solicitud cambió. Consulta nuevamente." } },
     { status: 200, body: saved({ solicitudId: 999 }) },
     { status: 200, body: saved({ maxFinancedAmount: 2000000 }) },
+    { status: 200, body: saved({ initialPaymentPercentage: 10 }) },
+    { status: 200, body: saved({ expiresAt: "2031-12-30T17:00:00.000Z" }) },
   ]) {
-    const h = mount(async url => Response.json(url.endsWith("/buscar") ? { preview: preview() } : result.body,
+    const h = mount(async url => Response.json(url.endsWith("/buscar") ? candidates() : result.body,
       { status: url.endsWith("/buscar") ? 200 : result.status }));
     await h.flush(); await search(h); await prepare(h); dialog(h).props.onConfirm(); await h.flush();
     assert.doesNotMatch(h.text(), /Autorización registrada/);
@@ -160,25 +169,25 @@ test("rejected or malformed responses never report a successful habilitation", a
   }
 });
 
-test("ineligible, stale or different preview cannot be used to authorize", async () => {
-  for (const candidate of [null, preview({ documentLast4: "9999" }), preview({ decisionRule: "SCORE_BAND" }),
-    preview({ expiresAt: "fecha inválida" })]) {
-    const h = mount(async () => Response.json({ preview: candidate }));
+test("empty, malformed, expired or different candidates cannot be used to authorize", async () => {
+  for (const body of [{ candidates: [] }, candidates(null), candidates(preview({ documentLast4: "9999" })),
+    candidates(preview({ providerAssessmentStatus: null })), candidates(preview({ expiresAt: "fecha inválida" })),
+    candidates(preview({ expiresAt: "2020-01-01T00:00:00.000Z" })), candidates(preview(), preview())]) {
+    const h = mount(async () => Response.json(body));
     await h.flush(); await search(h);
     assert.equal(h.has(node => node.type === "textarea"), false);
     assert.equal(h.has(node => node.type === "Button" && text(node) === "Revisar autorización"), false);
     assert.doesNotMatch(h.text(), /Autorización registrada/);
   }
-  const h = mount(async () => Response.json({ preview: preview({ expiresAt: "2020-01-01T00:00:00.000Z" }) }));
-  await h.flush(); await search(h); await prepare(h);
-  assert.equal(dialog(h).props.open, false); assert.match(h.text(), /ya no está vigente/);
 });
 
 test("existing server-authorized request is displayed without a second grant action", async () => {
-  const h = mount(async () => Response.json({ preview: preview({ alreadyAuthorized: true,
-    offer: { ...preview().offer, maxFinancedAmount: 1500000 } }) }));
+  const h = mount(async () => Response.json(candidates(preview({ alreadyAuthorized: true,
+    authorizationId: "22222222-2222-4222-8222-222222222222",
+    offer: { ...preview().offer, maxFinancedAmount: 2500000, initialPaymentPercentage: 20 } }))));
   await h.flush(); await search(h);
-  assert.match(h.text(), /Autorización registrada para SOL-007909/);
+  assert.match(h.text(), /Autorización registrada para SOL-000123/);
+  assert.match(h.text(), /20 %/); assert.match(h.text(), /2\.500\.000/);
   assert.ok(h.find(node => node.type === "Link"));
   assert.equal(h.has(node => node.type === "textarea"), false);
 });
@@ -186,11 +195,80 @@ test("existing server-authorized request is displayed without a second grant act
 test("a repeated final click cannot start another mutation while saving", async () => {
   let mutationCalls = 0, resolveSave;
   const h = mount(async url => {
-    if (url.endsWith("/buscar")) return Response.json({ preview: preview() });
+    if (url.endsWith("/buscar")) return Response.json(candidates());
     mutationCalls++; await new Promise(resolve => { resolveSave = resolve; }); return Response.json(saved());
   });
   await h.flush(); await search(h); await prepare(h);
   const confirm = dialog(h).props.onConfirm; confirm(); confirm(); await h.flush();
   assert.equal(mutationCalls, 1); assert.equal(dialog(h).props.busy, true);
   resolveSave(); await h.flush(); assert.match(h.text(), /Autorización registrada/);
+});
+
+test("multiple eligible requests require an explicit selection and reset the edited decision when switching", async () => {
+  const requests = [];
+  const second = preview({ solicitudId: 456, assessmentId: "33333333-3333-4333-8333-333333333333", platform: "ANDROID" });
+  const h = mount(async (url, options) => { requests.push(JSON.parse(options.body));
+    return Response.json(candidates(preview(), second)); });
+  await h.flush(); await search(h);
+  const select = () => h.find(node => node.type === "Select" && node.props.id === "individual-credit-request");
+  assert.equal(select().props.value, "");
+  assert.equal(h.has(node => node.type === "textarea"), false);
+  select().props.onChange({ target: { value: "456" } }); await h.flush();
+  assert.match(h.text(), /SOL-000456 · Cédula/);
+  await setReason(h); await acknowledge(h);
+  input(h, "individual-credit-initial").props.onChange({ target: { value: "15" } }); await h.flush();
+  select().props.onChange({ target: { value: "123" } }); await h.flush();
+  assert.equal(input(h, "individual-credit-initial").props.value, "30");
+  assert.equal(h.find(node => node.type === "textarea").props.value, "");
+  assert.equal(h.find(node => node.type === "input" && node.props.type === "checkbox").props.checked, false);
+  await prepare(h);
+  assert.equal(select().props.disabled, true);
+  assert.match(dialog(h).props.description, /únicamente SOL-000123/);
+  assert.equal(requests.length, 1);
+});
+
+test("initial accepts up to two decimal places and cap accepts only integer pesos within the general range", async () => {
+  const h = mount(async () => Response.json(candidates()));
+  await h.flush(); await search(h); await setReason(h); await acknowledge(h);
+  for (const value of ["", "-1", "100.01", "20.123", "1e1", "20%", "20."]) {
+    input(h, "individual-credit-initial").props.onChange({ target: { value } }); await h.flush();
+    assert.equal(button(h, "Revisar autorización").props.disabled, true, value);
+  }
+  for (const value of ["0", "100", "20,25", "20.25"]) {
+    input(h, "individual-credit-initial").props.onChange({ target: { value } }); await h.flush();
+    assert.equal(button(h, "Revisar autorización").props.disabled, false, value);
+  }
+  for (const value of ["0", "-1", "2.5", "2,5", "1e6", "100000001"]) {
+    input(h, "individual-credit-amount").props.onChange({ target: { value } }); await h.flush();
+    assert.equal(button(h, "Revisar autorización").props.disabled, true, value);
+  }
+  input(h, "individual-credit-amount").props.onChange({ target: { value: "5000000" } }); await h.flush();
+  assert.equal(button(h, "Revisar autorización").props.disabled, false, "manual cap can exceed the original offer");
+  button(h, "Revisar autorización").props.onClick(); await h.flush();
+  assert.match(dialog(h).props.description, /20\.25 %/);
+  assert.match(dialog(h).props.description, /5\.000\.000/);
+});
+
+test("approved source evaluations are eligible without rewriting their original decision", async () => {
+  const h = mount(async () => Response.json(candidates(preview({ providerAssessmentStatus: "APROBADO", decisionRule: "SCORE_BAND" }))));
+  await h.flush(); await search(h);
+  assert.match(h.text(), /Resultado original: APROBADO/);
+  assert.match(h.text(), /SCORE_BAND/);
+  assert.ok(input(h, "individual-credit-initial"));
+});
+
+test("save accepts a shorter or seconds-shifted deadline and shows the final server expiry", async () => {
+  for (const expiresAt of ["2030-12-29T17:00:00.000Z", "2030-12-30T17:00:30.000Z"]) {
+    const h = mount(async url => Response.json(url.endsWith("/buscar") ? candidates() : saved({ expiresAt })));
+    await h.flush(); await search(h); await prepare(h); dialog(h).props.onConfirm(); await h.flush();
+    assert.match(h.text(), /Autorización registrada/);
+    const expected = new Intl.DateTimeFormat("es-CO", { dateStyle: "medium", timeStyle: "short", timeZone: "America/Bogota" }).format(new Date(expiresAt));
+    assert.ok(h.text().includes(expected));
+  }
+  for (const expiresAt of ["2030-12-30T17:01:01.000Z", "2020-12-30T17:00:00.000Z"]) {
+    const h = mount(async url => Response.json(url.endsWith("/buscar") ? candidates() : saved({ expiresAt })));
+    await h.flush(); await search(h); await prepare(h); dialog(h).props.onConfirm(); await h.flush();
+    assert.doesNotMatch(h.text(), /Autorización registrada/);
+    assert.ok(button(h, "Comprobar autorización"));
+  }
 });

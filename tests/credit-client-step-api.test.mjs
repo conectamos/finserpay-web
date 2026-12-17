@@ -30,7 +30,7 @@ const complete = {
   referenciaFamiliar2Nombre: "Luis Peña", referenciaFamiliar2Parentesco: "Padre", referenciaFamiliar2Telefono: "3021234567",
   dataCreditoAssessmentId: "approved-assessment", wizardStep: 2,
 };
-function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAvailable = true } = {}) {
+function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAvailable = true, manualAuthorizationId = null } = {}) {
   const saves = []; const recoveries = [];
   const globals = { ...step, ...imeiConfirmation, ...operationAccess, Buffer, console,
     NextResponse: { json: (body, init) => Response.json(body, init) },
@@ -40,7 +40,7 @@ function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAva
     sanitizeText: (value) => String(value || "").trim(), parsePositiveId: (value) => Number(value) || null,
     clampStep: (value) => Math.max(1, Math.min(5, Number(value) || 1)),
     extractDraftFields: (payload) => payload,
-    getActiveSolicitudCreditContext: async () => ({ id: 11, currentStep: storedStep, usuarioId: 7, vendedorId: null, sedeId: 3, aliadoId: 9, clienteDocumento: complete.clienteDocumento, dataCreditoAssessmentId: complete.dataCreditoAssessmentId }),
+    getActiveSolicitudCreditContext: async () => ({ id: 11, currentStep: storedStep, usuarioId: 7, vendedorId: null, sedeId: 3, aliadoId: 9, clienteDocumento: complete.clienteDocumento, dataCreditoAssessmentId: complete.dataCreditoAssessmentId, manualSaleAuthorizationId: manualAuthorizationId, creditRiskExceptionId: null }),
     canOperateSolicitud: () => true, assertDocumentNotBlacklisted: async () => {},
     prisma: { $queryRawUnsafe: async () => [{ signed }] },
     enforceDataCreditoCustomerIdentity: async (payload, scope, save, actor) => {
@@ -84,6 +84,28 @@ test("la transición acepta datos completos y el nombre íntegro sólo si lo rec
   const recovered = fixture({ verifiedFullName: whole }); assert.equal((await recovered.request(client)).status, 200);
   assert.equal(recovered.saves[0].payload.clienteNombre, whole);
   assert.equal(recovered.saves[0].payload.clientePrimerNombre, ""); assert.equal(recovered.saves[0].payload.clientePrimerApellido, "");
+});
+
+test("autosave y avance recuperan la autorización manual de su columna propia y descartan una autoridad enviada por el navegador", async () => {
+  const grantId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  for (const body of [{ action: "AUTOSAVE", currentStep: 1 }, { action: "ADVANCE_CLIENT", currentStep: 2 }]) {
+    const f = fixture({ manualAuthorizationId: grantId });
+    const result = await f.request({ ...complete, creditRiskExceptionId: "forged", manualSaleAuthorizationId: "forged",
+      creditAuthorization: { source: "APPROVED" }, creditAuthorizationKind: "forged" }, body);
+    assert.equal(result.status, 200);
+    assert.equal(f.recoveries[0].payload.creditRiskExceptionId, grantId);
+    assert.equal(f.recoveries[0].payload.manualSaleAuthorizationId, grantId);
+    assert.equal(f.recoveries[0].payload.creditAuthorizationKind, "MANUAL_SALE");
+    assert.equal(f.recoveries[0].payload.creditAuthorization, undefined);
+    assert.equal(f.saves[0].payload.creditRiskExceptionId, grantId);
+    assert.equal(f.saves[0].payload.creditAuthorizationSource, "INTERNAL_EXCEPTION");
+  }
+  const ordinary = fixture();
+  assert.equal((await ordinary.request({ ...complete, creditRiskExceptionId: grantId,
+    manualSaleAuthorizationId: grantId, creditAuthorizationKind: "MANUAL_SALE" })).status, 200);
+  assert.equal(ordinary.saves[0].payload.creditRiskExceptionId, undefined);
+  assert.equal(ordinary.saves[0].payload.manualSaleAuthorizationId, undefined);
+  assert.equal(ordinary.saves[0].payload.creditAuthorizationKind, undefined);
 });
 
 test("el API aplica formato y unicidad de teléfonos, fechas y correo", async () => {

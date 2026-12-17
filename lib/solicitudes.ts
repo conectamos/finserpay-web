@@ -73,6 +73,8 @@ export type SolicitudSignals = {
   dataCreditoErrorCode?: string | null;
   creditRiskExceptionAuthorized?: boolean;
   creditRejectedCaseAuthorized?: boolean;
+  manualSaleAuthorized?: boolean;
+  manualSaleAuthorizationId?: string | null;
   solicitudId?: number;
   dataCreditoAssessmentId?: string | null;
   veriffStatus?: string | null;
@@ -502,6 +504,15 @@ function hasPaidCreditCaseAuthority(signals: SolicitudSignals) {
     signals.solicitudId === 7909 &&
     signals.dataCreditoAssessmentId === "27d9c5c1-ed96-40c5-8a3c-bd409159c990";
 }
+function hasManualSaleAuthority(signals: SolicitudSignals) {
+  // The flag is computed by the server's active grant projection. Require the
+  // corresponding request, assessment and grant identifiers in this read model.
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return signals.manualSaleAuthorized === true && signals.draftState === "ABIERTO" &&
+    Number.isSafeInteger(signals.solicitudId) && Number(signals.solicitudId) > 0 &&
+    uuid.test(signals.dataCreditoAssessmentId || "") && uuid.test(signals.manualSaleAuthorizationId || "") &&
+    ["APROBADO", "RECHAZADO", "NO_EVALUADO"].includes(normalized(signals.dataCreditoStatus));
+}
 
 export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState {
   const creditState = normalized(signals.creditState);
@@ -530,12 +541,12 @@ export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState
     return "CANCELADA";
   }
 
-  if ((dataCreditoStatus === "RECHAZADO" || closedReason === "RECHAZADA") && !hasPaidCreditCaseAuthority(signals)) {
+  if ((dataCreditoStatus === "RECHAZADO" || closedReason === "RECHAZADA") && !hasPaidCreditCaseAuthority(signals) && !hasManualSaleAuthority(signals)) {
     return "RECHAZADA";
   }
 
   if (
-    (dataCreditoStatus === "NO_EVALUADO" && Boolean(dataCreditoError) && !signals.creditRiskExceptionAuthorized) ||
+    (dataCreditoStatus === "NO_EVALUADO" && Boolean(dataCreditoError) && !signals.creditRiskExceptionAuthorized && !hasManualSaleAuthority(signals)) ||
     veriffStatus === "ERROR" ||
     Boolean(compactText(signals.firmaLastError, 200))
   ) {
@@ -560,7 +571,7 @@ export function resolveSolicitudProcessStage(
   if (!dataCreditoStatus || dataCreditoStatus === "PENDING") {
     return "CONSULTA_PENDIENTE";
   }
-  if (dataCreditoStatus !== "APROBADO" && !signals.creditRiskExceptionAuthorized && !hasPaidCreditCaseAuthority(signals)) return "CONSULTA_PENDIENTE";
+  if (dataCreditoStatus !== "APROBADO" && !signals.creditRiskExceptionAuthorized && !hasPaidCreditCaseAuthority(signals) && !hasManualSaleAuthority(signals)) return "CONSULTA_PENDIENTE";
   if (
     ["SIGNED", "COMPLETED", "COMPLETADO", "FIRMADO"].includes(firmaStatus) ||
     currentStep >= 5

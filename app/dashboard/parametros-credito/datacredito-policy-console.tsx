@@ -3599,7 +3599,7 @@ export default function DatacreditoPolicyConsole() {
           aria-controls="datacredito-individual-authorizations-panel"
           onClick={() => switchTab("INDIVIDUAL_AUTHORIZATIONS")}
         >
-          Habilitación de venta
+          Autorizaciones de venta
         </button>
       </Tabs>
       {!catalogInAllyPanel && !catalogInPolicyPanel && (activeTab !== "POLICIES" || (!policyEditing && !createOpen)) ? catalogFeedback : null}

@@ -74,6 +74,7 @@ async function fixture(t, documentNumber = "123456789") {
   `);
   await pg.exec(pendingGuardSql);
   await pg.exec(readFileSync(new URL("../scripts/setup-paid-credit-case-authorization.sql", import.meta.url), "utf8"));
+  await pg.exec(readFileSync(new URL("../scripts/setup-manual-sale-authorization.sql", import.meta.url), "utf8"));
   await pg.exec(usageGuardSql);
   const database = databaseFor(pg);
   const loaded = { exports: {} };
@@ -374,4 +375,35 @@ test("el trigger pending bloquea una nueva consulta durante un claim de aprobaci
   assert.equal(inserted.rows[0].id, pendingId);
   assert.equal(inserted.rows[0].status, "PENDING");
   assert.ok((await f.row()).claimTokenHash, "vence la reserva sin borrar su evidencia");
+});
+
+test("a current manual grant blocks ordinary reservation and revalidates an earlier ordinary claim until its credit is fully paid", async t => {
+  const f = await fixture(t);
+  const claimed = await f.claim(); assert.ok(claimed);
+  const grantId = randomUUID(), sourceId = randomUUID();
+  const hashes = f.operations.buildDataCreditoIdentityHashes(f.match);
+  const baseline = { ...f.offer, policyVersion: 3 };
+  await f.pg.query(`INSERT INTO "ManualSaleAuthorization" (
+    "id","mutationId","requestHash","solicitudId","assessmentId","rootAssessmentId","documentHash","surnameHash",
+    "platform","providerEnvironment","userId","sellerId","sedeId","aliadoId","actorUserId","reason","riskAcknowledged",
+    "maxFinancedAmount","initialPaymentPercentage","policyVersion","policyRevisionId","sourcePolicyVersion","sourcePolicyRevisionId",
+    "sourceStatus","termsSource","providerStatus","transactionCode","sourceOffer","baselineOffer","offer","expiresAt")
+    VALUES($1,$2,'test-manual',93,$3,$3,$4,$5,'IPHONE','production',77,78,79,80,1,
+      'Central administrator manual authorization fixture',TRUE,2500000,20,3,$6,3,$6,
+      'RECHAZADO','ASSESSMENT_OFFER','ACCEPTED','01',$7,$7,$7,CURRENT_TIMESTAMP+INTERVAL '1 day')`,
+    [grantId, randomUUID(), sourceId, hashes.documentHash, hashes.surnameHash, f.revisionId, JSON.stringify(baseline)]);
+  await f.finalize();
+  assert.equal(await f.consume(claimed.claimToken), null, "a grant created after the ordinary claim prevents consumption");
+  assert.equal((await f.row()).consumedAt, null);
+  await f.pg.query('UPDATE "DataCreditoAssessment" SET "claimTokenHash"=NULL,"claimExpiresAt"=NULL WHERE "id"=$1', [f.assessmentId]);
+  await f.pg.exec(`UPDATE "CreditoBorrador" SET "estado"='ABIERTO',"closedReason"=NULL,"creditoId"=NULL WHERE "id"=92`);
+  assert.equal(await f.claim(), null, "an unused active manual grant cannot be bypassed by an ordinary claim");
+  await f.pg.query(`UPDATE "ManualSaleAuthorization" SET "claimedAt"=CURRENT_TIMESTAMP,"claimTokenHash"='manual-claim',
+    "claimExpiresAt"=CURRENT_TIMESTAMP+INTERVAL '1 minute' WHERE "id"=$1`, [grantId]);
+  assert.equal(await f.claim(), null);
+  await f.pg.query(`UPDATE "ManualSaleAuthorization" SET "consumedAt"=CURRENT_TIMESTAMP,"creditId"=1,
+    "claimTokenHash"=NULL,"claimExpiresAt"=NULL WHERE "id"=$1`, [grantId]);
+  assert.equal(await f.claim(), null, "the manual grant's unpaid credit still competes");
+  await f.pg.exec(`INSERT INTO "CreditoAbono" VALUES(1,1000000,'REGISTRADO')`);
+  assert.ok(await f.claim(), "full actual payment releases ordinary origination eligibility");
 });

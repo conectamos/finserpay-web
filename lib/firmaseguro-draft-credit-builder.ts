@@ -79,6 +79,7 @@ export type DraftDataCreditoOffer = {
   assessmentId: string;
   providerAssessmentStatus: "APROBADO" | "RECHAZADO" | "NO_EVALUADO" | "PENDING";
   authorizationSource?: "DATACREDITO" | "INTERNAL_EXCEPTION";
+  authorizationKind?: "MANUAL_SALE";
   creditRiskExceptionId?: string | null;
   policyVersion: number;
   policyRevisionId: string;
@@ -228,6 +229,7 @@ export async function getDraftDataCreditoOffer(
     providerAssessmentStatus: assessment.status,
     ...(riskAuthorization?.source === "INTERNAL_EXCEPTION" ? {
       authorizationSource: "INTERNAL_EXCEPTION" as const,
+      ...(riskAuthorization.authorizationKind ? { authorizationKind: riskAuthorization.authorizationKind } : {}),
       creditRiskExceptionId: riskAuthorization.exceptionId,
     } : {}),
     policyVersion: riskAuthorization?.policyVersion ?? assessment.policyVersion,
@@ -515,6 +517,7 @@ export async function buildDraftCredit(
       origen: "BORRADOR_FIRMASEGURO",
       ...(dataCreditoOffer?.authorizationSource === "INTERNAL_EXCEPTION" ? { creditAuthorization: {
         source: "INTERNAL_EXCEPTION", exceptionId: dataCreditoOffer.creditRiskExceptionId,
+        ...(dataCreditoOffer.authorizationKind ? { authorizationKind: dataCreditoOffer.authorizationKind } : {}),
         assessmentId: dataCreditoOffer.assessmentId, providerStatus: dataCreditoOffer.providerAssessmentStatus,
         policyVersion: dataCreditoOffer.policyVersion, policyRevisionId: dataCreditoOffer.policyRevisionId,
         offer: dataCreditoOffer,
@@ -538,6 +541,7 @@ export async function buildDraftCredit(
             assessmentId: dataCreditoOffer.assessmentId,
             ...(dataCreditoOffer.authorizationSource === "INTERNAL_EXCEPTION" ? {
               authorizationSource: "INTERNAL_EXCEPTION", creditRiskExceptionId: dataCreditoOffer.creditRiskExceptionId,
+              ...(dataCreditoOffer.authorizationKind ? { authorizationKind: dataCreditoOffer.authorizationKind } : {}),
               providerStatus: dataCreditoOffer.providerAssessmentStatus,
             } : {}),
             policyVersion: dataCreditoOffer.policyVersion,

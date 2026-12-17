@@ -12,6 +12,8 @@ await import("./ensure-credit-principal-payment-schema.mjs");
 await import("./ensure-solicitudes-schema.mjs");
 // Prepare the separately scoped, single-use authorization; this grants no sale.
 await import("./ensure-paid-credit-case-authorization-schema.mjs");
+// Only prepares the ledger; manual authorizations require an administrator's confirmation.
+await import("./ensure-manual-sale-authorization-schema.mjs");
 await import("./ensure-solicitudes-export-schema.mjs");
 await import("./ensure-iphone-enrollment-schema.mjs");
 await import("./ensure-credit-device-replacement-schema.mjs");

@@ -5,6 +5,7 @@ import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
 import { documentBlacklistErrorResponse } from "@/lib/document-blacklist-response";
 import { getSessionUser } from "@/lib/auth";
 import { isFinserPayCentralAlly } from "@/lib/aliados";
+import { isPaidCreditCaseScope } from "@/lib/datacredito/paid-credit-case-scope";
 import { getActiveSolicitudCreditContext } from "@/lib/solicitudes-storage";
 import { getDataCreditoPublicConfig } from "@/lib/datacredito";
 import { normalizeDataCreditoPlatform } from "@/lib/datacredito/policy";
@@ -21,7 +22,6 @@ import {
   type DataCreditoAssessmentScope,
 } from "@/lib/datacredito/storage";
 import { isAdminRole } from "@/lib/roles";
-import { isPaidCreditCaseScope } from "@/lib/datacredito/paid-credit-case-scope";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import {
   canOperateSolicitud,
@@ -319,19 +319,11 @@ export async function GET(request: Request, context: RouteContext) {
       );
     }
 
-    if (row.status === "NO_EVALUADO" && await getDataCreditoAdministrativeRejection({
+    const administrativelyRejected = row.status === "NO_EVALUADO" && Boolean(await getDataCreditoAdministrativeRejection({
       assessmentId: row.id,
-    })) {
-      return NextResponse.json({
-        ok: false, status: "NO_EVALUADO", code: "ADMINISTRATIVE_REJECTION",
-        error: "Solicitud rechazada por revisión administrativa de FINSER: información insuficiente para evaluar. La respuesta de DataCrédito se conserva sin cambios.",
-        correlationId: row.correlationId,
-        administrativeDecision: { source: "FINSER_ADMIN", status: "RECHAZADA" },
-      }, { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0" } });
-    }
+    }));
 
-    if ((row.status === "NO_EVALUADO" ||
-        (row.status === "RECHAZADO" && isPaidCreditCaseScope({ solicitudId: draftId, assessmentId: row.id }))) &&
+    if (["APROBADO", "NO_EVALUADO", "RECHAZADO"].includes(row.status) &&
         draftId && requestedDraft) {
       // The provider result remains immutable. A separate, scoped internal
       // authorization may permit this exact draft to continue without a query.
@@ -342,7 +334,10 @@ export async function GET(request: Request, context: RouteContext) {
         firstSurname: normalizeDataCreditoSurname(identitySurname),
         platform: row.platform, providerEnvironment: provider.environment,
       });
-      if (authorization?.source === "INTERNAL_EXCEPTION" && authorization.exceptionId) {
+      if (authorization?.source === "INTERNAL_EXCEPTION" && authorization.exceptionId &&
+          (!administrativelyRejected || authorization.authorizationKind === "MANUAL_SALE") &&
+          (authorization.authorizationKind === "MANUAL_SALE" || row.status === "NO_EVALUADO" ||
+            (row.status === "RECHAZADO" && isPaidCreditCaseScope({ solicitudId: draftId, assessmentId: row.id })))) {
         return NextResponse.json({
           ok: true, ...serializeDataCreditoAssessment(row),
           solicitudId: requestedDraft.id,
@@ -351,12 +346,22 @@ export async function GET(request: Request, context: RouteContext) {
           identity: await getDataCreditoCustomerIdentityForDisplay(row),
           creditAuthorization: {
             source: "INTERNAL_EXCEPTION", exceptionId: authorization.exceptionId,
+            ...(authorization.authorizationKind ? { authorizationKind: authorization.authorizationKind } : {}),
             solicitudId: requestedDraft.id, assessmentId: row.id,
             offer: { ...authorization.offer, policyVersion: authorization.policyVersion },
             expiresAt: authorization.expiresAt.toISOString(),
           },
         });
       }
+    }
+
+    if (administrativelyRejected) {
+      return NextResponse.json({
+        ok: false, status: "NO_EVALUADO", code: "ADMINISTRATIVE_REJECTION",
+        error: "Solicitud rechazada por revisión administrativa de FINSER: información insuficiente para evaluar. La respuesta de DataCrédito se conserva sin cambios.",
+        correlationId: row.correlationId,
+        administrativeDecision: { source: "FINSER_ADMIN", status: "RECHAZADA" },
+      }, { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0" } });
     }
 
     if (row.status === "NO_EVALUADO") {
@@ -405,8 +410,7 @@ export async function PATCH(request: Request, context: RouteContext) {
   try {
     const input = await request.json();
     let authorizedDraftId: number | undefined;
-    if (row.status === "NO_EVALUADO" ||
-        (row.status === "RECHAZADO" && isPaidCreditCaseScope({ solicitudId: Number(input.draftId), assessmentId: row.id }))) {
+    if (row.status === "NO_EVALUADO" || row.status === "RECHAZADO") {
       const draftId = Number(input.draftId);
       if (!isFinserPayCentralAlly(user.aliadoAccesoCodigo) || !Number.isSafeInteger(draftId) || draftId <= 0) {
         return NextResponse.json({ error: "Requiere revisión del administrador central de la solicitud autorizada" }, { status: 403 });
@@ -420,7 +424,9 @@ export async function PATCH(request: Request, context: RouteContext) {
         documentNumber: normalizeDataCreditoDocument(draft.clienteDocumento),
         platform: row.platform, providerEnvironment: getDataCreditoPublicConfig().environment,
       });
-      if (!authorization || authorization.id !== String(input.creditRiskExceptionId || "")) {
+      if (!authorization || authorization.id !== String(input.creditRiskExceptionId || "") ||
+          (row.status === "RECHAZADO" && authorization.authorizationKind !== "MANUAL_SALE" &&
+            !isPaidCreditCaseScope({ solicitudId: draftId, assessmentId: row.id }))) {
         return NextResponse.json({ error: "La autorización interna no está vigente para esta solicitud" }, { status: 409 });
       }
       authorizedDraftId = draft.id;

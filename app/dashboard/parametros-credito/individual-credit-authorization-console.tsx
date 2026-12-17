@@ -4,7 +4,7 @@ import Link from "next/link";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ArrowRight, RefreshCw, Search } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
-import { Button, EmptyState, Input, LoadingState, StatusPill } from "@/app/_components/finser-ui";
+import { Button, EmptyState, Input, LoadingState, Select, StatusPill } from "@/app/_components/finser-ui";
 import { ParameterHelp, ParameterSection } from "./credit-parameters-ui";
 import styles from "./credit-parameters.module.css";
 
@@ -21,26 +21,28 @@ type Preview = {
   assessmentId: string;
   documentLast4: string;
   platform: "ANDROID" | "IPHONE";
-  decisionRule: "TOTAL_DELINQUENCY_THRESHOLD" | "TELCO_DELINQUENCY_THRESHOLD";
+  decisionRule: string | null;
+  providerAssessmentStatus: string;
   expiresAt: string;
   offer: Offer;
   alreadyAuthorized: boolean;
+  authorizationId: string | null;
 };
 
-type Lookup = { documentNumber: string; preview: Preview | null };
+type Lookup = { documentNumber: string; candidates: Preview[] };
 type Mutation = {
   documentNumber: string;
   solicitudId: number;
   assessmentId: string;
   maxFinancedAmount: number;
+  initialPaymentPercentage: number;
   reason: string;
   riskAcknowledged: true;
   mutationId: string;
 };
 
-type Authorization = { id: string; solicitudId: number; maxFinancedAmount: number; expiresAt: string };
-const ENDPOINT = "/api/creditos/datacredito/autorizaciones-individuales";
-const AUTHORIZED_FINANCING_CEILING = 1_500_000;
+type Authorization = { id: string; solicitudId: number; maxFinancedAmount: number; initialPaymentPercentage: number; expiresAt: string };
+const ENDPOINT = "/api/creditos/datacredito/autorizaciones-manuales";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const cop = new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 });
 function formatCop(value: number) { return cop.format(value); }
@@ -68,26 +70,36 @@ function responseError(payload: unknown, fallback: string) {
 }
 function parsePreview(payload: unknown, documentNumber: string): Lookup {
   const invalid = () => new Error("No se pudo confirmar la solicitud y sus condiciones. Consulta la cédula de nuevo.");
-  if (!record(payload) || !("preview" in payload)) throw invalid();
-  if (payload.preview === null) return { documentNumber, preview: null };
-  const item = payload.preview;
-  if (!record(item) || !Number.isSafeInteger(item.solicitudId) || Number(item.solicitudId) < 1 ||
+  if (!record(payload) || !Array.isArray(payload.candidates)) throw invalid();
+  const ids = new Set<number>();
+  const assessments = new Set<string>();
+  for (const item of payload.candidates) {
+    if (!record(item) || !Number.isSafeInteger(item.solicitudId) || Number(item.solicitudId) < 1 ||
       typeof item.assessmentId !== "string" || !UUID.test(item.assessmentId) ||
       item.documentLast4 !== documentNumber.slice(-4) || (item.platform !== "ANDROID" && item.platform !== "IPHONE") ||
-      !["TOTAL_DELINQUENCY_THRESHOLD", "TELCO_DELINQUENCY_THRESHOLD"].includes(String(item.decisionRule)) ||
-      !validDate(item.expiresAt) || typeof item.alreadyAuthorized !== "boolean" || !record(item.offer)) throw invalid();
-  const offer = item.offer;
-  if (!validAmount(offer.maxFinancedAmount) || !percentage(offer.initialPaymentPercentage) ||
+      !(item.decisionRule === null || typeof item.decisionRule === "string") ||
+      typeof item.providerAssessmentStatus !== "string" || !item.providerAssessmentStatus ||
+      !validDate(item.expiresAt) || new Date(item.expiresAt).getTime() <= Date.now() ||
+      typeof item.alreadyAuthorized !== "boolean" ||
+      !(item.authorizationId === null || (typeof item.authorizationId === "string" && UUID.test(item.authorizationId))) ||
+      item.alreadyAuthorized !== Boolean(item.authorizationId) || !record(item.offer) ||
+      ids.has(Number(item.solicitudId)) || assessments.has(item.assessmentId)) throw invalid();
+    const offer = item.offer;
+    if (!validAmount(offer.maxFinancedAmount) || !percentage(offer.initialPaymentPercentage) ||
       !percentage(offer.suretyPercentage) || !Number.isSafeInteger(offer.installmentCount) || Number(offer.installmentCount) < 1 ||
       !(offer.maxInstallmentAmount === null || validAmount(offer.maxInstallmentAmount))) throw invalid();
-  return { documentNumber, preview: item as Preview };
+    ids.add(Number(item.solicitudId)); assessments.add(item.assessmentId);
+  }
+  return { documentNumber, candidates: payload.candidates as Preview[] };
 }
-function parseAuthorization(payload: unknown, mutation: Mutation): Authorization {
+function parseAuthorization(payload: unknown, mutation: Mutation, expiresAt?: string): Authorization {
   if (!record(payload) || !record(payload.authorization)) throw new Error("El servidor no confirmó la autorización. Reintenta la misma operación para comprobarla.");
   const item = payload.authorization;
   if (typeof item.id !== "string" || !UUID.test(item.id) || item.solicitudId !== mutation.solicitudId ||
-      item.maxFinancedAmount !== mutation.maxFinancedAmount || !validDate(item.expiresAt)) {
-    throw new Error("El servidor no confirmó la solicitud y el cupo autorizados. Reintenta la misma operación para comprobarlos.");
+      item.maxFinancedAmount !== mutation.maxFinancedAmount || item.initialPaymentPercentage !== mutation.initialPaymentPercentage ||
+      !validDate(item.expiresAt) || !expiresAt || new Date(item.expiresAt).getTime() <= Date.now() ||
+      new Date(item.expiresAt).getTime() > new Date(expiresAt).getTime() + 60_000) {
+    throw new Error("El servidor no confirmó la solicitud, la inicial, el cupo y la vigencia autorizados. Reintenta la misma operación para comprobarlos.");
   }
   return item as Authorization;
 }
@@ -98,7 +110,9 @@ function continueUrl(id: number) { return `/dashboard/creditos?draft=${id}&mode=
 export default function IndividualCreditAuthorizationConsole() {
   const [documentNumber, setDocumentNumber] = useState("");
   const [lookup, setLookup] = useState<Lookup | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [amount, setAmount] = useState("");
+  const [initial, setInitial] = useState("");
   const [reason, setReason] = useState("");
   const [riskAcknowledged, setRiskAcknowledged] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -112,10 +126,11 @@ export default function IndividualCreditAuthorizationConsole() {
   const savingRef = useRef(false);
   const busy = loading || saving;
   const inputsLocked = busy || Boolean(pendingMutation);
-  const preview = lookup?.preview;
-  const financingCeiling = preview ? Math.min(preview.offer.maxFinancedAmount, AUTHORIZED_FINANCING_CEILING) : 0;
+  const preview = lookup?.candidates.find(candidate => candidate.solicitudId === selectedId);
   const amountNumber = /^\d+$/.test(amount) ? Number(amount) : 0;
-  const amountValid = validAmount(amountNumber) && Boolean(preview && amountNumber <= financingCeiling);
+  const amountValid = validAmount(amountNumber);
+  const initialNumber = Number(initial.replace(",", "."));
+  const initialValid = /^\d{1,3}(?:[.,]\d{1,2})?$/.test(initial) && percentage(initialNumber);
   const reasonValid = cleanReason(reason).length >= 10 && cleanReason(reason).length <= 500;
 
   useEffect(() => () => searchAbort.current?.abort(), []);
@@ -123,7 +138,7 @@ export default function IndividualCreditAuthorizationConsole() {
   function updateDocument(value: string) {
     if (inputsLocked) return;
     setDocumentNumber(value.replace(/\D/g, "").slice(0, 13));
-    setLookup(null); setAmount(""); setReason(""); setRiskAcknowledged(false);
+    setLookup(null); setSelectedId(null); setAmount(""); setInitial(""); setReason(""); setRiskAcknowledged(false);
     setError(null); setAuthorization(null); setUncertain(false);
   }
 
@@ -136,8 +151,8 @@ export default function IndividualCreditAuthorizationConsole() {
     }
     searchAbort.current?.abort();
     const controller = new AbortController(); searchAbort.current = controller;
-    setLoading(true); setLookup(null); setError(null); setAuthorization(null);
-    setAmount(""); setReason(""); setRiskAcknowledged(false); setUncertain(false);
+    setLoading(true); setLookup(null); setSelectedId(null); setError(null); setAuthorization(null);
+    setAmount(""); setInitial(""); setReason(""); setRiskAcknowledged(false); setUncertain(false);
     try {
       const response = await fetch(`${ENDPOINT}/buscar`, {
         method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
@@ -148,7 +163,7 @@ export default function IndividualCreditAuthorizationConsole() {
       const next = parsePreview(payload, documentNumber);
       if (controller.signal.aborted) return;
       setLookup(next);
-      setAmount(next.preview ? String(Math.min(next.preview.offer.maxFinancedAmount, AUTHORIZED_FINANCING_CEILING)) : "");
+      if (next.candidates.length === 1) selectCandidate(next.candidates[0]);
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "No se pudo consultar la solicitud. Reintenta.");
     } finally {
@@ -156,10 +171,18 @@ export default function IndividualCreditAuthorizationConsole() {
     }
   }
 
+  function selectCandidate(candidate?: Preview) {
+    if (inputsLocked) return;
+    setSelectedId(candidate?.solicitudId ?? null);
+    setAmount(candidate ? String(candidate.offer.maxFinancedAmount) : "");
+    setInitial(candidate ? String(candidate.offer.initialPaymentPercentage) : "");
+    setReason(""); setRiskAcknowledged(false); setError(null); setAuthorization(null);
+  }
+
   function prepareAuthorization() {
     if (!lookup || !preview || preview.alreadyAuthorized || authorization || inputsLocked) return;
-    if (!amountValid || !reasonValid || !riskAcknowledged) {
-      setError("Revisa el cupo, registra el motivo y confirma la decisión del administrador.");
+    if (!amountValid || !initialValid || !reasonValid || !riskAcknowledged) {
+      setError("Revisa la inicial y el cupo, registra el motivo y confirma la decisión del administrador.");
       return;
     }
     if (new Date(preview.expiresAt).getTime() <= Date.now()) {
@@ -167,7 +190,7 @@ export default function IndividualCreditAuthorizationConsole() {
     }
     setError(null); setUncertain(false);
     setPendingMutation({ documentNumber: lookup.documentNumber, solicitudId: preview.solicitudId,
-      assessmentId: preview.assessmentId, maxFinancedAmount: amountNumber, reason: cleanReason(reason),
+      assessmentId: preview.assessmentId, maxFinancedAmount: amountNumber, initialPaymentPercentage: initialNumber, reason: cleanReason(reason),
       riskAcknowledged: true, mutationId: crypto.randomUUID() });
     setConfirmationOpen(true);
   }
@@ -187,7 +210,7 @@ export default function IndividualCreditAuthorizationConsole() {
         } else setUncertain(true);
         throw new Error(responseError(payload, "No se pudo confirmar la autorización. Reintenta la misma operación."));
       }
-      setAuthorization(parseAuthorization(payload, pendingMutation));
+      setAuthorization(parseAuthorization(payload, pendingMutation, preview?.expiresAt));
       setPendingMutation(null); setUncertain(false); setReason(""); setRiskAcknowledged(false);
     } catch (cause) {
       // Keep the original body and mutationId after an uncertain response. A retry
@@ -202,6 +225,7 @@ export default function IndividualCreditAuthorizationConsole() {
   const authorized = Boolean(authorization || preview?.alreadyAuthorized);
   const currentId = authorization?.solicitudId ?? preview?.solicitudId;
   const currentCap = authorization?.maxFinancedAmount ?? preview?.offer.maxFinancedAmount;
+  const currentInitial = authorization?.initialPaymentPercentage ?? preview?.offer.initialPaymentPercentage;
   const currentExpiry = authorization?.expiresAt ?? preview?.expiresAt;
   const feedback = error ? (
     <div role="alert" className={styles.error}>
@@ -215,11 +239,11 @@ export default function IndividualCreditAuthorizationConsole() {
     </div>
   ) : null;
 
-  return <section className={styles.tabContent} aria-label="Habilitación de la venta autorizada">
-    <ParameterSection title="Habilitación de venta" action={<ParameterHelp title="Alcance de la habilitación">
-      Revisión de la solicitud autorizada. El administrador central confirma una habilitación vinculada
-      únicamente a esa solicitud, su evaluación, plataforma y condiciones, con un cupo máximo de $1.500.000.
-      Se consume con una sola venta y conserva su fecha de vencimiento.
+  return <section className={styles.tabContent} aria-label="Autorizaciones de venta">
+    <ParameterSection title="Autorizaciones de venta" action={<ParameterHelp title="Alcance de la autorización">
+      El administrador central define la inicial y el cupo que la fábrica debe aceptar para una solicitud vigente.
+      La autorización se vincula a esa solicitud, evaluación y plataforma, se consume con una sola venta y conserva
+      su vencimiento. Las demás condiciones y validaciones de la venta continúan vigentes.
     </ParameterHelp>}>
       <div className={styles.controlStack}>
         <form onSubmit={(event) => void search(event)} className={styles.controlLookup}>
@@ -236,15 +260,29 @@ export default function IndividualCreditAuthorizationConsole() {
       </div>
     </ParameterSection>
 
-    {loading ? <LoadingState label="Consultando la solicitud y el crédito anterior..." /> : null}
+    {loading ? <LoadingState label="Consultando las solicitudes vigentes y sus condiciones..." /> : null}
+
+    {lookup && lookup.candidates.length > 1 ? <ParameterSection title="Seleccionar solicitud">
+      <label className={styles.field} htmlFor="individual-credit-request">Solicitud que recibirá la autorización
+        <Select id="individual-credit-request" value={selectedId ?? ""} disabled={inputsLocked}
+          onChange={(event) => selectCandidate(lookup.candidates.find(candidate => candidate.solicitudId === Number(event.target.value)))}>
+          <option value="">Selecciona una solicitud</option>
+          {lookup.candidates.map(candidate => <option key={candidate.solicitudId} value={candidate.solicitudId}>
+            {requestLabel(candidate.solicitudId)} · {candidate.platform === "IPHONE" ? "iPhone" : "Android"} · {candidate.alreadyAuthorized ? "Autorización vigente" : "Sin autorización manual"}
+          </option>)}
+        </Select>
+        <span className={styles.muted}>Hay {lookup.candidates.length} solicitudes. La decisión se aplicará únicamente a la seleccionada.</span>
+      </label>
+    </ParameterSection> : null}
 
     {authorized && currentId && currentCap && currentExpiry ? (
       <ParameterSection title={`Autorización registrada para ${requestLabel(currentId)}`} action={
-        <StatusPill tone="positive">Habilitación vigente</StatusPill>
+        <StatusPill tone="positive">Autorización vigente</StatusPill>
       }>
         <div role="status" aria-live="polite" className={styles.controlStack}>
           <dl className={styles.controlMetrics}>
             <div><dt>Cupo máximo</dt><dd>{formatCop(currentCap)}</dd></div>
+            <div><dt>Inicial mínima autorizada</dt><dd>{currentInitial} %</dd></div>
             <div><dt>Vigente hasta</dt><dd>{formatDate(currentExpiry)} o hasta completar esta venta</dd></div>
           </dl>
           <p className={styles.muted}>El resultado original de DataCrédito se conserva. Continúan las validaciones de identidad, firma y entrega.</p>
@@ -255,30 +293,37 @@ export default function IndividualCreditAuthorizationConsole() {
       </ParameterSection>
     ) : preview ? (
       <ParameterSection title={`${requestLabel(preview.solicitudId)} · Cédula terminada en ${preview.documentLast4}`}
-        action={<StatusPill tone="warning">Pendiente de habilitación</StatusPill>}>
+        action={<StatusPill tone="warning">Pendiente de autorización</StatusPill>}>
         <div className={styles.controlLayout}>
           <div className={styles.controlStack}>
             <dl className={styles.controlMetrics}>
               <div><dt>Plataforma</dt><dd>{preview.platform === "IPHONE" ? "iPhone" : "Android"}</dd></div>
-              <div><dt>Cupo máximo de esta habilitación</dt><dd>{formatCop(financingCeiling)}</dd></div>
-              <div><dt>Inicial</dt><dd>{preview.offer.initialPaymentPercentage} %</dd></div>
+              <div><dt>Cupo original</dt><dd>{formatCop(preview.offer.maxFinancedAmount)}</dd></div>
+              <div><dt>Inicial original</dt><dd>{preview.offer.initialPaymentPercentage} %</dd></div>
               <div><dt>Fianza</dt><dd>{preview.offer.suretyPercentage} %</dd></div>
               <div><dt>Plazo máximo</dt><dd>{preview.offer.installmentCount} cuotas</dd></div>
               {preview.offer.maxInstallmentAmount !== null ? <div><dt>Tope por cuota</dt><dd>{formatCop(preview.offer.maxInstallmentAmount)}</dd></div> : null}
               <div><dt>Vencimiento de la autorización</dt><dd>{formatDate(preview.expiresAt)}</dd></div>
             </dl>
             <div className={styles.warning}>
-              <strong>Rechazo por {preview.decisionRule === "TOTAL_DELINQUENCY_THRESHOLD" ? "mora total" : "mora TELCOS"}</strong>
-              <p>Esta decisión autoriza una sola venta. El resultado de DataCrédito y las políticas generales se conservan.</p>
+              <strong>Resultado original: {preview.providerAssessmentStatus}</strong>
+              {preview.decisionRule ? <p>Motivo de evaluación: {preview.decisionRule === "TOTAL_DELINQUENCY_THRESHOLD" ? "Mora total" : preview.decisionRule === "TELCO_DELINQUENCY_THRESHOLD" ? "Mora TELCOS" : preview.decisionRule}</p> : null}
+              <p>La fábrica aceptará la inicial y el cupo autorizados para esta solicitud. Se conservan la fianza, el plazo y el resultado original de DataCrédito.</p>
             </div>
           </div>
           <div className={styles.controlEditor}>
             <h4 className={styles.controlHeading}>Preparar autorización</h4>
+            <label className={styles.field} htmlFor="individual-credit-initial">Inicial mínima (%)
+              <Input id="individual-credit-initial" inputMode="decimal" autoComplete="off" placeholder="Porcentaje de inicial"
+                value={initial} disabled={inputsLocked} aria-describedby="individual-credit-initial-help"
+                onChange={(event) => { setInitial(event.target.value); setError(null); }} />
+              <span id="individual-credit-initial-help" className={styles.muted}>De 0 a 100 %, con máximo dos decimales. El cupo financiable puede requerir una inicial mayor según el precio del equipo.</span>
+            </label>
             <label className={styles.field} htmlFor="individual-credit-amount">Cupo máximo financiable (COP)
               <Input id="individual-credit-amount" inputMode="numeric" autoComplete="off" placeholder="Valor en pesos"
                 value={amount} disabled={inputsLocked} aria-describedby="individual-credit-amount-help"
-                onChange={(event) => { setAmount(event.target.value.replace(/\D/g, "").slice(0, 9)); setError(null); }} />
-              <span id="individual-credit-amount-help" className={styles.muted}>{formatCop(amountNumber)}. Hasta {formatCop(financingCeiling)} únicamente para esta solicitud.</span>
+                onChange={(event) => { setAmount(event.target.value.slice(0, 20)); setError(null); }} />
+              <span id="individual-credit-amount-help" className={styles.muted}>{formatCop(amountNumber)}. Entre $1 y $100.000.000, sin decimales.</span>
             </label>
             <label className={styles.field} htmlFor="individual-credit-reason">Motivo de la autorización
               <textarea id="individual-credit-reason" className="fp-ui-input resize-y" rows={3} maxLength={500}
@@ -290,10 +335,10 @@ export default function IndividualCreditAuthorizationConsole() {
             <label className="flex min-h-11 cursor-pointer items-start gap-3 text-sm leading-6">
               <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[var(--fp-client-green)]" checked={riskAcknowledged} disabled={inputsLocked}
                 onChange={(event) => { setRiskAcknowledged(event.target.checked); setError(null); }} />
-              <span>Como administrador central, autorizo esta venta individual a pesar del rechazo por mora reportada y acepto dejar registro de la decisión.</span>
+              <span>Como administrador central, acepto el riesgo y autorizo esta venta con la inicial y el cupo indicados. La decisión y su motivo quedarán registrados.</span>
             </label>
             <div className={styles.actions}><Button onClick={prepareAuthorization}
-              disabled={inputsLocked || !amountValid || !reasonValid || !riskAcknowledged}>
+              disabled={inputsLocked || !amountValid || !initialValid || !reasonValid || !riskAcknowledged}>
               Revisar autorización
             </Button></div>
             {feedback}
@@ -301,11 +346,11 @@ export default function IndividualCreditAuthorizationConsole() {
         </div>
       </ParameterSection>
     ) : !busy && !error ? <EmptyState className={styles.empty}
-      title={lookup ? "La cédula no tiene una solicitud autorizada para esta habilitación" : "Consulta la cédula de la solicitud autorizada"}
-      description="Esta habilitación se limita a la solicitud expresamente autorizada. Solo el administrador central puede confirmarla." /> : null}
+      title={lookup?.candidates.length ? "Selecciona la solicitud que deseas autorizar" : lookup ? "No hay solicitudes elegibles para esta cédula" : "Consulta una cédula para autorizar su venta"}
+      description={lookup && !lookup.candidates.length ? "Verifica que exista una solicitud vigente con una evaluación consultada. Una solicitud vencida o finalizada no puede recibir esta autorización." : "Solo el administrador central puede definir y confirmar la inicial y el cupo de una solicitud vigente."} /> : null}
 
     <ConfirmDialog open={confirmationOpen && Boolean(pendingMutation)} title="Autorizar venta individual"
-      description={pendingMutation ? `Se autorizará únicamente ${requestLabel(pendingMutation.solicitudId)}, de la cédula terminada en ${pendingMutation.documentNumber.slice(-4)}, con un cupo máximo de ${formatCop(pendingMutation.maxFinancedAmount)}${preview ? ` hasta el ${formatDate(preview.expiresAt)}` : ""}. Se conservan la inicial, fianza y plazo de sus condiciones. El rechazo original de DataCrédito y las políticas generales se conservan. Motivo: ${pendingMutation.reason}` : "Revisa la solicitud y el cupo antes de autorizar."}
+      description={pendingMutation ? `Se autorizará únicamente ${requestLabel(pendingMutation.solicitudId)}, de la cédula terminada en ${pendingMutation.documentNumber.slice(-4)}, con una inicial mínima de ${pendingMutation.initialPaymentPercentage} % y un cupo máximo de ${formatCop(pendingMutation.maxFinancedAmount)}${preview ? ` hasta el ${formatDate(preview.expiresAt)}` : ""}, o hasta completar esta venta. La fábrica aceptará estas dos condiciones; el precio del equipo y el cupo pueden exigir una inicial mayor. Se conservan la fianza, el plazo, el resultado original de DataCrédito y las políticas generales. Motivo: ${pendingMutation.reason}` : "Revisa la solicitud, la inicial mínima y el cupo antes de autorizar."}
       confirmLabel={uncertain ? "Comprobar la misma autorización" : "Autorizar esta venta"} busy={saving}
       onCancel={() => { if (!savingRef.current) { setConfirmationOpen(false); if (!uncertain) setPendingMutation(null); } }}
       onConfirm={() => void authorize()} />
