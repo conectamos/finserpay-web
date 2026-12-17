@@ -116,6 +116,11 @@ async function competition(db:Database,row:Pick<CaseRow,"documentHash"|"provider
     OR EXISTS(SELECT 1 FROM "CreditRiskException" e WHERE e."documentHash"=$1 AND e."providerEnvironment"=$2 AND e."revokedAt" IS NULL AND
       ((e."consumedAt" IS NULL AND e."expiresAt">clock_timestamp()) OR (e."claimTokenHash" IS NOT NULL AND e."claimExpiresAt">clock_timestamp()) OR e."consumedAt" IS NOT NULL))
     OR EXISTS(SELECT 1 FROM "PaidCreditCaseAuthorization" e WHERE e."documentHash"=$1 AND e."providerEnvironment"=$2 AND e."id"<>$3::uuid AND e."revokedAt" IS NULL AND (e."expiresAt">clock_timestamp() OR e."consumedAt" IS NOT NULL))
+    OR EXISTS(SELECT 1 FROM "ManualSaleAuthorization" e WHERE e."documentHash"=$1 AND e."providerEnvironment"=$2 AND (
+      (e."consumedAt" IS NULL AND e."revokedAt" IS NULL AND e."expiresAt">clock_timestamp())
+      OR (e."claimTokenHash" IS NOT NULL AND e."claimExpiresAt">clock_timestamp())
+      OR (e."consumedAt" IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "Credito" c WHERE c."id"=e."creditId" AND
+        (c."estado"='ANULADO' OR c."montoCredito"<=GREATEST(0,COALESCE((SELECT SUM(p."valor") FROM "CreditoAbono" p WHERE p."creditoId"=c."id" AND p."estado"<>'ANULADO'),0)))))))
     OR EXISTS(SELECT 1 FROM "CreditoBorrador" d WHERE d."id"<>$6 AND d."estado"='ABIERTO' AND d."creditoId" IS NULL AND COALESCE(d."expiresAt",d."createdAt"+INTERVAL '15 days')>clock_timestamp()
       AND EXISTS(SELECT 1 FROM "DataCreditoAssessment" a WHERE a."id"=d."dataCreditoAssessmentId" AND a."documentHash"=$1 AND a."providerEnvironment"=$2))
     ) AS blocked`,row.documentHash,row.providerEnvironment,row.id,PAID_CREDIT_CASE_ASSESSMENT_ID,ROOT_ID,PAID_CREDIT_CASE_SOLICITUD_ID);

@@ -45,6 +45,7 @@ async function fixture(){
  await pg.query('INSERT INTO "DataCreditoPolicyRevision" VALUES($1,14,$2)',[revision,JSON.stringify({bands})]);
  await pg.query('INSERT INTO "DataCreditoAssessment"("id","documentHash","surnameHash","offer") VALUES($1,\'document:1234567\',\'surname:PRUEBA\',$2)',[root,JSON.stringify(savedOffer)]);
  await pg.query('INSERT INTO "CreditoBorrador"("id","dataCreditoAssessmentId") VALUES(7909,$1)',[aid]);
+ await pg.exec(readFileSync(new URL('../scripts/setup-manual-sale-authorization.sql',import.meta.url),'utf8'));
  const calls=[];let blacklisted=false;
  const db={
   $queryRawUnsafe:async(sql,...args)=>{calls.push(sql);return(await pg.query(sql,args)).rows;},

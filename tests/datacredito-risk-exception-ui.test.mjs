@@ -31,7 +31,7 @@ function fixture(options = {}) {
     "@/lib/solicitud-operation-access": { canOperateSolicitud: ({ owner }) => !!owner && options.authorized !== false, canActAsAllySalesAdmin: () => false, isDirectSalesProfile: () => false },
     "@/lib/solicitudes-storage": { getActiveSolicitudCreditContext: async id => id === selectedDraftId ? draft : null },
     "@/lib/datacredito": { getDataCreditoPublicConfig: () => ({ environment: "production" }) },
-    "@/lib/datacredito/admin-rejection-storage": { getDataCreditoAdministrativeRejection: async () => null },
+    "@/lib/datacredito/admin-rejection-storage": { getDataCreditoAdministrativeRejection: async () => options.adminRejected ? { action: "REJECTED_BY_FINSER" } : null },
     "@/lib/datacredito/policy": { normalizeDataCreditoPlatform: value => ["IPHONE", "ANDROID"].includes(value) ? value : null },
     "@/lib/datacredito/storage": {
       buildDataCreditoIdentityHashes: ({ documentNumber, firstSurname }) => ({ documentHash: `document:${documentNumber}`, surnameHash: `surname:${firstSurname}` }),
@@ -48,8 +48,8 @@ function fixture(options = {}) {
       completeMissingDataCreditoIdentity: async (...args) => { calls.identities.push(args); return identity; },
     },
     "@/lib/datacredito/risk-exception": {
-      getCreditRiskAuthorizationForDraft: async input => { calls.grants.push(input); return options.grant === false ? null : ({ source: "INTERNAL_EXCEPTION", assessment: row, offer, policyVersion: 4, exceptionId, expiresAt: new Date("2099-10-24T05:00:00Z") }); },
-      getActiveCreditRiskExceptionForDraft: async input => { calls.grants.push(input); return options.grant === false ? null : ({ id: exceptionId }); },
+      getCreditRiskAuthorizationForDraft: async input => { calls.grants.push(input); return options.grant === false ? null : ({ source: "INTERNAL_EXCEPTION", ...(options.manualSale ? { authorizationKind: "MANUAL_SALE" } : {}), assessment: row, offer, policyVersion: 4, exceptionId, expiresAt: new Date("2099-10-24T05:00:00Z") }); },
+      getActiveCreditRiskExceptionForDraft: async input => { calls.grants.push(input); return options.grant === false ? null : ({ id: exceptionId, ...(options.manualSale ? { authorizationKind: "MANUAL_SALE" } : {}) }); },
     },
   };
   const loaded = { exports: {} };
@@ -71,7 +71,7 @@ test("only the expressly bound rejected case can restore an independently valid 
     const denied = fixture({ ...exact, ...variation });
     const deniedBody = await (await denied.get()).json();
     assert.equal(deniedBody.status, "RECHAZADO"); assert.equal(deniedBody.creditAuthorization, undefined);
-    assert.equal(denied.calls.grants.length, 0, "unrelated rejected cases never reach the new grant resolver");
+    assert.equal(denied.calls.grants.length, 1, "a rejected request may check for a manual grant but cannot reuse a legacy authority");
   }
   const completion = fixture(exact);
   assert.equal((await completion.patch({ draftId: PAID_CREDIT_CASE_SOLICITUD_ID, creditRiskExceptionId: exceptionId })).status, 200);
@@ -90,6 +90,30 @@ test("GET restores only the independent internal authority while preserving NO_E
   assert.equal(api.calls.grants.length, 1); assert.equal(api.calls.grants[0].solicitudId, api.draft.id);
   assert.equal(api.calls.grants[0].documentNumber, api.draft.clienteDocumento);
   assert.deepEqual(api.calls.blacklists, ["123456789", "123456789"]);
+});
+
+test("GET and identity completion accept a current manual grant for another rejected request while preserving its decision", async () => {
+  const api = fixture({ status: "RECHAZADO", manualSale: true, row: { errorCode: null } });
+  const response = await api.get(); const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.status, "RECHAZADO");
+  assert.equal(body.creditAuthorization.authorizationKind, "MANUAL_SALE");
+  assert.equal(body.creditAuthorization.offer.initialPaymentPercentage, 20);
+  assert.equal(body.creditAuthorization.assessmentId, assessmentId);
+  assert.equal((await api.patch({ draftId: 12, creditRiskExceptionId: exceptionId })).status, 200);
+  assert.equal(api.row.status, "RECHAZADO");
+  assert.equal(api.calls.providerQueries, 0);
+});
+
+test("only a new manual decision can supersede the saved administrative rejection for its bound live request", async () => {
+  for (const manualSale of [true, false]) {
+    const api = fixture({ manualSale, adminRejected: true });
+    const response = await api.get(); const body = await response.json();
+    assert.equal(response.status, manualSale ? 200 : 409);
+    assert.equal(body.status, "NO_EVALUADO");
+    if (manualSale) assert.equal(body.creditAuthorization.authorizationKind, "MANUAL_SALE");
+    else assert.equal(body.code, "ADMINISTRATIVE_REJECTION");
+  }
 });
 
 test("GET fails closed without an active grant and cannot restore one for an unbound or altered request", async () => {

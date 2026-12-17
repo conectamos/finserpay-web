@@ -65,6 +65,7 @@ async function fixture(){
  `);
  await pg.exec(schema);
  await assertFixtureMatchesRealSchema(pg);
+ await pg.exec(readFileSync(new URL('../scripts/setup-manual-sale-authorization.sql',import.meta.url),'utf8'));
  const calls=[];
  const db={
   $queryRawUnsafe:async(sql,...args)=>{calls.push(sql);return (await pg.query(sql,args)).rows},
@@ -83,6 +84,7 @@ async function fixture(){
   if(name==='@/lib/prisma')return{default:db};
   if(name==='@/lib/document-blacklist')return{assertDocumentNotBlacklisted:async()=>{if(blocked)throw Error('DOCUMENT_BLACKLISTED')}};
   if(name==='./storage')return storage;
+  if(name==='./manual-sale-authorization')return{getActiveManualSaleAuthorizationForDraft:async()=>null,releaseManualSaleAuthorization:async()=>{}};
   if(name==='./policy')return policyModule;
   if(name==='@/lib/credit-current-origination-terms')return termsModule;
   return require(name);

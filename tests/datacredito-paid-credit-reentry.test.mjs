@@ -76,6 +76,7 @@ async function fixture() {
   assert.ok(exceptionStart > 0 && exceptionEnd > exceptionStart);
   await pg.exec(setup.slice(exceptionStart, exceptionEnd));
   await pg.exec(readFileSync(new URL("../scripts/setup-paid-credit-case-authorization.sql", import.meta.url), "utf8"));
+  await pg.exec(readFileSync(new URL("../scripts/setup-manual-sale-authorization.sql", import.meta.url), "utf8"));
   await pg.exec(sqlSection('CREATE OR REPLACE FUNCTION "finser_guard_datacredito_pending_global"()',
     'EXECUTE FUNCTION "finser_guard_datacredito_pending_global"();'));
   await pg.exec(sqlSection('CREATE OR REPLACE FUNCTION "finser_has_bound_datacredito_draft_v1"(',

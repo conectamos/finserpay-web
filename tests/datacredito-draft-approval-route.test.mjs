@@ -31,6 +31,7 @@ function fixture(overrides = {}) {
     "@/lib/datacredito": { getDataCreditoPublicConfig: () => ({ environment: "PRODUCTION" }) },
     "@/lib/datacredito/policy": { normalizeDataCreditoPlatform: value => ["ANDROID", "IPHONE"].includes(value) ? value : null },
     "@/lib/datacredito/customer-identity": { getDataCreditoCustomerIdentityForDisplay: async () => ({ effective: { nameMode: "FULL_NAME_ONLY" } }) },
+    "@/lib/datacredito/risk-exception": { getCreditRiskAuthorizationForDraft: async () => null },
     "@/lib/datacredito/storage": {
       getDataCreditoAssessmentById: async () => row,
       dataCreditoAssessmentMatchesScope: (value, scope) => value.userId === scope.userId && value.sellerId === scope.sellerId && value.sedeId === scope.sedeId && value.aliadoId === scope.aliadoId,

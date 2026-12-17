@@ -65,6 +65,7 @@ export type DataCreditoApprovedResult = {
   offer: DataCreditoOffer;
   expiresAt: string;
   creditAuthorizationSource?: "INTERNAL_EXCEPTION";
+  creditAuthorizationKind?: "MANUAL_SALE";
   creditRiskExceptionId?: string;
 };
 
@@ -268,6 +269,8 @@ function normalizeApprovedAssessment(
     payload.creditAuthorization.source === "INTERNAL_EXCEPTION"
       ? payload.creditAuthorization : null;
   const exceptionId = authorization ? readString(authorization.exceptionId) : null;
+  const manualSale = authorization?.authorizationKind === "MANUAL_SALE" &&
+    ["APROBADO", "RECHAZADO", "NO_EVALUADO"].includes(String(source.status || "").toUpperCase());
   if (String(source.status || "").toUpperCase() === "RECHAZADO" && !authorization) return null;
   const authorizedRejectedCase = String(source.status || "").toUpperCase() === "RECHAZADO" &&
     isPaidCreditCaseScope({
@@ -278,11 +281,14 @@ function normalizeApprovedAssessment(
       assessmentId: readString(source.assessmentId) || readString(source.id),
     });
   if (authorization && (
-    (String(source.status || "").toUpperCase() !== "NO_EVALUADO" && !authorizedRejectedCase) ||
+    !isRecord(authorization.offer) ||
+    (String(source.status || "").toUpperCase() !== "NO_EVALUADO" && !authorizedRejectedCase && !manualSale) ||
     !exceptionId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(exceptionId) ||
     !fallback.solicitudId || readNumber(authorization.solicitudId) !== fallback.solicitudId ||
     readString(authorization.assessmentId) !== (fallback.assessmentId || readString(source.assessmentId)) ||
+    readString(authorization.assessmentId) !== (readString(source.assessmentId) || readString(source.id)) ||
     (fallback.documentNumber && readString(source.documentNumber) !== fallback.documentNumber) ||
+    (fallback.platform && readPlatform(source.platform) !== fallback.platform) ||
     !readString(authorization.expiresAt) || !Number.isFinite(Date.parse(String(authorization.expiresAt))) ||
     Date.parse(String(authorization.expiresAt)) <= Date.now()
   )) return null;
@@ -374,6 +380,7 @@ function normalizeApprovedAssessment(
     firstSurname,
     identity: (source.identity || payload.identity || null) as DataCreditoApprovedResult["identity"],
     ...(authorization ? { creditAuthorizationSource: "INTERNAL_EXCEPTION" as const, creditRiskExceptionId: exceptionId! } : {}),
+    ...(manualSale ? { creditAuthorizationKind: "MANUAL_SALE" as const } : {}),
     expiresAt,
     offer: {
       ...offerSource,
@@ -399,7 +406,9 @@ function normalizeDecision(payload: JsonRecord) {
       solicitudId: readNumber(payload.creditAuthorization.solicitudId),
       assessmentId: readString(payload.creditAuthorization.assessmentId),
     });
-  if ((value === "NO_EVALUADO" || rejectedCase) && isRecord(payload.creditAuthorization) &&
+  const manualSale = isRecord(payload.creditAuthorization) && payload.creditAuthorization.authorizationKind === "MANUAL_SALE" &&
+    ["APROBADO", "RECHAZADO", "NO_EVALUADO"].includes(value);
+  if ((value === "NO_EVALUADO" || rejectedCase || manualSale) && isRecord(payload.creditAuthorization) &&
       payload.creditAuthorization.source === "INTERNAL_EXCEPTION") return "INTERNAL_EXCEPTION";
   if (value === "APROBADO" || value === "APPROVED") return "APROBADO";
   if (value === "RECHAZADO" || value === "REJECTED") return "RECHAZADO";

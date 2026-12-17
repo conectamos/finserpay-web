@@ -3304,6 +3304,7 @@ export async function POST(req: Request) {
     const contratoSnapshot = {
       ...(creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" ? { creditAuthorization: {
         source: creditRiskAuthorization.source, exceptionId: creditRiskAuthorization.exceptionId,
+        ...(creditRiskAuthorization.authorizationKind ? { authorizationKind: creditRiskAuthorization.authorizationKind } : {}),
         assessmentId: creditRiskAuthorization.assessment.id, providerStatus: creditRiskAuthorization.assessment.status,
         policyVersion: creditRiskAuthorization.policyVersion, policyRevisionId: creditRiskAuthorization.policyRevisionId,
         expiresAt: creditRiskAuthorization.expiresAt.toISOString(), offer: creditRiskAuthorization.offer,
@@ -3428,6 +3429,7 @@ export async function POST(req: Request) {
               ...(creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" ? {
                 authorizationSource: creditRiskAuthorization.source,
                 creditRiskExceptionId: creditRiskAuthorization.exceptionId,
+                ...(creditRiskAuthorization.authorizationKind ? { authorizationKind: creditRiskAuthorization.authorizationKind } : {}),
                 providerStatus: dataCreditoAssessment.status,
               } : {}),
               policyVersion: dataCreditoPolicyVersion,

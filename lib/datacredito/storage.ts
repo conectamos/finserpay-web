@@ -3499,6 +3499,22 @@ export async function claimDataCreditoAssessment(input: DataCreditoAssessmentMat
               )
           )
           AND NOT EXISTS (
+            SELECT 1 FROM "ManualSaleAuthorization" manual_authority
+            WHERE manual_authority."documentHash" = target."documentHash"
+              AND manual_authority."providerEnvironment" = target."providerEnvironment"
+              AND (
+                (manual_authority."consumedAt" IS NULL AND manual_authority."revokedAt" IS NULL AND manual_authority."expiresAt" > CURRENT_TIMESTAMP)
+                OR (manual_authority."claimTokenHash" IS NOT NULL AND manual_authority."claimExpiresAt" > CURRENT_TIMESTAMP)
+                OR (manual_authority."consumedAt" IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM "Credito" prior_credit WHERE prior_credit."id" = manual_authority."creditId"
+                    AND (prior_credit."estado" = 'ANULADO' OR prior_credit."montoCredito" <= GREATEST(0, COALESCE((
+                      SELECT SUM(prior_payment."valor") FROM "CreditoAbono" prior_payment
+                      WHERE prior_payment."creditoId" = prior_credit."id" AND prior_payment."estado" <> 'ANULADO'
+                    ), 0)))
+                ))
+              )
+          )
+          AND NOT EXISTS (
             SELECT 1 FROM "PaidCreditCaseAuthorization" case_authority
             WHERE case_authority."documentHash" = target."documentHash"
               AND case_authority."providerEnvironment" = target."providerEnvironment"
@@ -3612,6 +3628,22 @@ async function consumeDataCreditoAssessmentInTransaction(
                 (exception."claimTokenHash" IS NOT NULL AND exception."claimExpiresAt" > CURRENT_TIMESTAMP)
                 OR (exception."consumedAt" IS NOT NULL AND NOT EXISTS (
                   SELECT 1 FROM "Credito" prior_credit WHERE prior_credit."id" = exception."creditId"
+                    AND (prior_credit."estado" = 'ANULADO' OR prior_credit."montoCredito" <= GREATEST(0, COALESCE((
+                      SELECT SUM(prior_payment."valor") FROM "CreditoAbono" prior_payment
+                      WHERE prior_payment."creditoId" = prior_credit."id" AND prior_payment."estado" <> 'ANULADO'
+                    ), 0)))
+                ))
+              )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM "ManualSaleAuthorization" manual_authority
+            WHERE manual_authority."documentHash" = target."documentHash"
+              AND manual_authority."providerEnvironment" = target."providerEnvironment"
+              AND (
+                (manual_authority."consumedAt" IS NULL AND manual_authority."revokedAt" IS NULL AND manual_authority."expiresAt" > CURRENT_TIMESTAMP)
+                OR (manual_authority."claimTokenHash" IS NOT NULL AND manual_authority."claimExpiresAt" > CURRENT_TIMESTAMP)
+                OR (manual_authority."consumedAt" IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM "Credito" prior_credit WHERE prior_credit."id" = manual_authority."creditId"
                     AND (prior_credit."estado" = 'ANULADO' OR prior_credit."montoCredito" <= GREATEST(0, COALESCE((
                       SELECT SUM(prior_payment."valor") FROM "CreditoAbono" prior_payment
                       WHERE prior_payment."creditoId" = prior_credit."id" AND prior_payment."estado" <> 'ANULADO'

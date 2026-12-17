@@ -19,6 +19,9 @@ function load(path, dependencies = {}) {
       if (name === "@/lib/datacredito/risk-exception-display-sql") {
         return load("lib/datacredito/risk-exception-display-sql.ts");
       }
+      if (name === "@/lib/datacredito/manual-sale-authorization-display-sql") {
+        return load("lib/datacredito/manual-sale-authorization-display-sql.ts");
+      }
       assert.ok(name in dependencies, `Dependencia inesperada: ${name}`);
       return dependencies[name];
     },

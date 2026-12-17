@@ -39,6 +39,7 @@ async function exported(day, viewer = central, changes = {}) {
 before(async () => {
   pg = new PGlite();
   await pg.exec(EXPORT_FIXTURE_SQL + `
+    ALTER TABLE "CreditoBorrador" ADD COLUMN IF NOT EXISTS "manualSaleAuthorizationId" uuid;
     TRUNCATE "Credito", "CreditoBorrador", "DataCreditoAssessment", "VeriffIdentityValidation", "FirmaSeguroProcess", "CreditSadminRegistration";
     CREATE TABLE "Usuario" (id integer PRIMARY KEY, nombre text);
     INSERT INTO "Usuario" VALUES (1,'Usuario de prueba');
@@ -73,6 +74,7 @@ before(async () => {
     "@/lib/datacredito/percentage-control-storage": {},
     "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
     "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
+    "@/lib/datacredito/manual-sale-authorization-display-sql": { activeManualSaleAuthorizationSql: () => "false" },
     "@/lib/prisma": { default: db },
     "@/lib/document-blacklist": {},
     "@/lib/solicitud-blacklist-locks": {},

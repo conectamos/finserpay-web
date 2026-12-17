@@ -15,6 +15,7 @@ import { capturePercentageSettings, findPercentageRejection, readPercentageIntak
 import { ensureDataCreditoSchema, getDataCreditoRetentionDays } from "@/lib/datacredito/storage";
 import { activeRiskExceptionSql } from "@/lib/datacredito/risk-exception-display-sql";
 import { activePaidCreditCaseSql } from "@/lib/datacredito/paid-credit-case-display-sql";
+import { activeManualSaleAuthorizationSql } from "@/lib/datacredito/manual-sale-authorization-display-sql";
 import {
   isFirmaSeguroFailedStatus,
   isFirmaSeguroSuccessfulStatus,
@@ -90,6 +91,8 @@ type SolicitudRow = {
   dataCreditoUpdatedAt: Date | string | null;
   creditRiskExceptionAuthorized?: boolean;
   creditRejectedCaseAuthorized?: boolean;
+  manualSaleAuthorized?: boolean;
+  manualSaleAuthorizationId?: string | null;
   dataCreditoAssessmentId?: string | null;
   veriffStatus: string | null;
   veriffUpdatedAt: Date | string | null;
@@ -405,6 +408,7 @@ export type ActiveSolicitudCreditContext = {
   dataCreditoAssessmentId: string | null;
   dataCreditoErrorCode: string | null;
   creditRiskExceptionId: string | null;
+  manualSaleAuthorizationId: string | null;
 };
 
 export async function getActiveSolicitudCreditContext(
@@ -442,7 +446,8 @@ export async function getActiveSolicitudCreditContext(
           NULLIF(d."payload"->>'dataCreditoAssessmentId', '')
         ) AS "dataCreditoAssessmentId",
         NULLIF(d."payload"->>'dataCreditoErrorCode', '') AS "dataCreditoErrorCode",
-        d."creditRiskExceptionId"::text AS "creditRiskExceptionId"
+        d."creditRiskExceptionId"::text AS "creditRiskExceptionId",
+        d."manualSaleAuthorizationId"::text AS "manualSaleAuthorizationId"
       FROM "CreditoBorrador" d
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
       WHERE d."id" = $1
@@ -2521,6 +2526,8 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         COALESCE(dc."updatedAt", d."updatedAt") AS "dataCreditoUpdatedAt",
         ${activeRiskExceptionSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRiskExceptionAuthorized",
         ${activePaidCreditCaseSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRejectedCaseAuthorized",
+        ${activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "manualSaleAuthorized",
+        d."manualSaleAuthorizationId"::text AS "manualSaleAuthorizationId",
         dc."id"::text AS "dataCreditoAssessmentId",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
@@ -2642,6 +2649,8 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     dataCreditoErrorCode: row.dataCreditoErrorCode,
     creditRiskExceptionAuthorized: row.creditRiskExceptionAuthorized === true,
     creditRejectedCaseAuthorized: row.creditRejectedCaseAuthorized === true,
+    manualSaleAuthorized: row.manualSaleAuthorized === true,
+    manualSaleAuthorizationId: row.manualSaleAuthorizationId,
     solicitudId: row.entityId,
     dataCreditoAssessmentId: row.dataCreditoAssessmentId,
     veriffStatus: row.veriffStatus,
@@ -2675,7 +2684,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
 
   const timeline = [
     { key: "CREADA", label: "Solicitud creada", status: "COMPLETADA", at: toIso(row.createdAt) },
-    row.creditRiskExceptionAuthorized || row.creditRejectedCaseAuthorized
+    row.creditRiskExceptionAuthorized || row.creditRejectedCaseAuthorized || row.manualSaleAuthorized
       ? { key: "RIESGO_INTERNO", label: "Autorización interna excepcional", status: "AUTORIZADA", at: null }
       : null,
     row.dataCreditoStatus
