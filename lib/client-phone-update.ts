@@ -36,12 +36,13 @@ function documentTypeKey(value: Prisma.Sql) {
   END`;
 }
 
-const liveSignatureStatuses = Prisma.sql`('PREPARING','DISPATCHING','AWAITING_SIGNATURE','UNCERTAIN')`;
+const liveSignature = Prisma.sql`status IN ('PREPARING','DISPATCHING','AWAITING_SIGNATURE','UNCERTAIN')`;
 const protectionTables = [
-  { table: "CreditApprovalInitialSignature", foreignKey: "creditoId", statuses: liveSignatureStatuses },
-  { table: "CreditApprovalReissue", foreignKey: "creditoId", statuses: liveSignatureStatuses },
-  { table: "ApprovalOperationalContractVersion", foreignKey: "creditoId", statuses: liveSignatureStatuses },
-  { table: "CreditDeviceReplacement", foreignKey: "creditId", statuses: Prisma.sql`('PENDING_ENROLLMENT','ENROLLMENT_APPROVED')` },
+  { table: "CreditApprovalInitialSignature", foreignKey: "creditoId", active: liveSignature },
+  { table: "CreditApprovalReissue", foreignKey: "creditoId", active: liveSignature },
+  { table: "AucoApprovalReissue", foreignKey: "creditoId", active: Prisma.sql`"state" <> 'SIGNED'` },
+  { table: "ApprovalOperationalContractVersion", foreignKey: "creditoId", active: liveSignature },
+  { table: "CreditDeviceReplacement", foreignKey: "creditId", active: Prisma.sql`status IN ('PENDING_ENROLLMENT','ENROLLMENT_APPROVED')` },
 ] as const;
 
 async function findProtectedPhoneUpdates(tx: Prisma.TransactionClient, creditIds: number[]) {
@@ -55,7 +56,7 @@ async function findProtectedPhoneUpdates(tx: Prisma.TransactionClient, creditIds
       && !isVerifiedTerminalSignatureFailure(process.status)
   ).map((process) => process.creditoId));
 
-  for (const { table, foreignKey, statuses } of protectionTables) {
+  for (const { table, foreignKey, active } of protectionTables) {
     const [relation] = await tx.$queryRaw<Array<{ present: boolean }>>`
       SELECT to_regclass(${'public."' + table + '"'}) IS NOT NULL AS present
     `;
@@ -64,7 +65,7 @@ async function findProtectedPhoneUpdates(tx: Prisma.TransactionClient, creditIds
     const creditColumn = Prisma.raw(`"${foreignKey}"`);
     const blocked = await tx.$queryRaw<Array<{ id: number }>>`
       SELECT DISTINCT ${creditColumn} AS id FROM ${Prisma.raw(`"${table}"`)}
-      WHERE ${creditColumn} IN (${targetIds}) AND status IN ${statuses}
+      WHERE ${creditColumn} IN (${targetIds}) AND ${active}
     `;
     for (const { id } of blocked) protectedIds.add(id);
   }

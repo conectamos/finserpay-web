@@ -96,7 +96,9 @@ export async function refreshSignatureWithAccess<Actor>(kindValue: unknown, idVa
   // short transactions: the provider updater acquires its own credit row lock.
   const origin = await prisma.$transaction(async db => {
     await access.assert(db);
-    await getOperationalCase(kind, id, db);
+    const item = await getOperationalCase(kind, id, db);
+    if (item.signature.provider === "AUCO")
+      throw new ApprovalOperationalError("AUCO_SIGNATURE", "Esta firma se verifica en AUCO.", 409);
     return currentProcess(db, kind, id, expectedProcessUuid);
   }, { timeout: 20_000 });
   const lock = await tryAcquireSolicitudOperationLock(origin.lockDraftId);
@@ -106,7 +108,7 @@ export async function refreshSignatureWithAccess<Actor>(kindValue: unknown, idVa
     const prepared = await prisma.$transaction(async db => {
       const verifiedActor = await access.assert(db);
       const item = await getOperationalCase(kind, id, db);
-      if (item.signature.processUuid !== expectedProcessUuid)
+      if (item.signature.provider === "AUCO" || item.signature.processUuid !== expectedProcessUuid)
         throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma vigente cambió. Actualiza la solicitud.");
       const current = await currentProcess(db, kind, id, expectedProcessUuid);
       if (current.lockDraftId !== origin.lockDraftId)
@@ -130,7 +132,7 @@ export async function refreshSignatureWithAccess<Actor>(kindValue: unknown, idVa
       if (current.lockDraftId !== origin.lockDraftId)
         throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma vigente cambió. Actualiza la solicitud.");
       const item = await getOperationalCase(kind, id, db);
-      if (item.signature.processUuid !== expectedProcessUuid)
+      if (item.signature.provider === "AUCO" || item.signature.processUuid !== expectedProcessUuid)
         throw new ApprovalOperationalError("PROCESS_CHANGED", "La firma vigente cambió. Actualiza la solicitud.");
       await access.audit(db, kind, id, verifiedActor, `SIGNATURE_REFRESH_${item.signature.status}`);
       const message = item.signature.status === "SIGNED"

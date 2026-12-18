@@ -2,6 +2,7 @@ import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
+import { aucoPhase } from "@/lib/auco/evidence";
 import { ensureApprovalOperationalSchema } from "@/lib/approval-operations-schema";
 import { ensureSolicitudSchema } from "@/lib/solicitudes-storage";
 import { ensureFirmaSeguroSchema, lockSolicitudOperationMutation } from "@/lib/firmaseguro-storage";
@@ -42,6 +43,11 @@ async function readDraft(db: Database, id: number, lock = false) {
   return { row: rows[0], payload: record(rows[0].payload) };
 }
 async function readEligibility(db: Database, id: number, row: Draft, payload: Record<string, unknown>) {
+  const phase = await aucoPhase(id, db);
+  if (phase !== null && phase !== "READY") {
+    return { editableFields: [], canManageContract: false,
+      reason: "Las condiciones están vinculadas a una validación o firma de AUCO y no se pueden modificar." };
+  }
   const states = await db.$queryRawUnsafe<Array<{ started: boolean; dispatchTablePresent: boolean }>>(`SELECT
     EXISTS(SELECT 1 FROM "FirmaSeguroProcess" WHERE "draftId"=$1) AS "started",
     to_regclass('public."FirmaSeguroDraftDispatch"') IS NOT NULL AS "dispatchTablePresent"`, id);

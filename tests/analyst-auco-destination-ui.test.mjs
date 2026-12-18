@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 const source = readFileSync(new URL("../app/dashboard/aprobaciones/centro/analyst-center.tsx", import.meta.url), "utf8");
-const compiled = ts.transpileModule(source + "\nexport { AnalystAucoDestination };", {
+const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
 }).outputText;
 const clientName = "Titular sintético";
@@ -71,7 +71,8 @@ function harness(center = false) {
 
 test("solo el borrador elegido por cédula monta la acción con su propia clave", async () => {
   const ui = harness(true);
-  const draft = { kind: "DRAFT", id: 41, clientName, status: "Identidad", capabilities: {} };
+  const draft = { kind: "DRAFT", id: 41, clientName, status: "Identidad", capabilities: {},
+    signature: { provider: "AUCO", status: "PENDING", rawStatus: "FACE_PENDING" } };
   async function select(item, detail = item) {
     ui.change("Input", { value: "000000001" });
     ui.submit();
@@ -83,6 +84,9 @@ test("solo el borrador elegido por cédula monta la acción con su propia clave"
   }
   const action = await select(draft);
   assert.deepEqual([action.key, action.draftId, action.clientName], [41, 41, clientName]);
+  assert.equal(await select({ ...draft, signature: { status: "PENDING" } }), undefined);
+  assert.equal(await select({ ...draft, signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" } }), undefined);
+  assert.equal(await select({ ...draft, signature: { provider: "AUCO", status: "PENDING", rawStatus: "SIGN_PENDING" } }), undefined);
   assert.equal(await select(draft, { ...draft, id: 42 }), undefined);
   assert.equal(await select({ ...draft, kind: "CREDIT" }), undefined);
   const credit = { ...draft, kind: "CREDIT", signature: { provider: "AUCO" } };

@@ -129,6 +129,7 @@ function detailFixture({ item: overrides = {}, found = true, rowFound = true, ca
   };
   class OperationalCaseReadError extends Error {}
   const detail = load("lib/approval-request-detail.ts", {
+    "@/lib/auco/solicitud-state": { ...load("lib/auco/solicitud-state.ts", {}), hasAucoRequests: async () => true },
     "server-only": {},
     "@/lib/approval-request-auco-pdf": { readRequestAucoSignature: async (_, identity) => {
       calls.push({ name: "auco", id: identity.id });
@@ -139,7 +140,7 @@ function detailFixture({ item: overrides = {}, found = true, rowFound = true, ca
       $queryRawUnsafe: async (sql, ...parameters) => {
         calls.push({ name: "sql", sql, parameters });
         assert.match(sql, /^\s*SELECT/i);
-        assert.doesNotMatch(sql, /UPDATE|INSERT|DELETE|CREATE\s+TABLE|ALTER\s+TABLE/i);
+        assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE|CREATE\s+TABLE|ALTER\s+TABLE)\b/i);
         return rowFound ? [row] : [];
       },
     } },
@@ -152,7 +153,8 @@ function detailFixture({ item: overrides = {}, found = true, rowFound = true, ca
       OperationalCaseReadError,
       getOperationalCase: async (source, id) => {
         calls.push({ name: "operational", source, id });
-        return { capabilities, timeline: [], payload: "PRIVATE-OPERATION" };
+        return { capabilities, signature: aucoPhase ? { provider: "AUCO", rawStatus: aucoPhase } : {},
+          timeline: [], payload: "PRIVATE-OPERATION" };
       },
     },
     "@/lib/firmaseguro-status": { isFirmaSeguroFailedStatus: status => status === "FAILED" },
@@ -233,6 +235,14 @@ test("la ficha AUCO solo entrega el enlace privado al verificar el folio vigente
       assert.doesNotMatch(JSON.stringify(result),/FirmaSeguro|Veriff|firma-seguro|PRIVATE-PDF/i);
     }
   }
+  for (const phase of ["READY", "FACE_PENDING", "SIGN_PENDING", "REVIEW", "BLOCKED"]) {
+    const f = detailFixture({item:{currentStep:4}, aucoPhase:phase});
+    const result = await f.detail.getAnalystRequestDetail("D-7",17);
+    assert.equal(result.aucoCorrectionsLocked, phase !== "READY");
+    for (const action of result.actions) assert.equal(action.href,"/dashboard/aprobaciones/firma-seguro?caso=D-7");
+    assert.deepEqual(plain(result.actions.map(a=>a.label)), ["READY","FACE_PENDING"].includes(phase)
+      ? ["Gestionar WhatsApp de AUCO"] : []);
+  }
   const pending=detailFixture({aucoPhase:"SIGN_PENDING"});
   const result=plain(await pending.detail.getAnalystRequestDetail("D-7",17));
   assert.equal(result.documents.find(d=>d.pdf).href,null);
@@ -290,6 +300,7 @@ test("las consultas PostgreSQL reales leen borrador/crédito, respetan el sello 
   const calls = [];
   class OperationalCaseReadError extends Error {}
   const detail = load("lib/approval-request-detail.ts", {
+    "@/lib/auco/solicitud-state": load("lib/auco/solicitud-state.ts", {}),
     "server-only": {}, "@/lib/prisma": { default: { $queryRawUnsafe: async (sql, ...params) => {
       calls.push({ sql, params });
       assert.match(sql, /^\s*SELECT/);
@@ -321,7 +332,8 @@ test("las consultas PostgreSQL reales leen borrador/crédito, respetan el sello 
   assert.equal(credit.financial.installment, 90850);
   assert.match(credit.financial.firstPayment, /^2026-10-17/);
   assert.equal(credit.equipment.reference, "IPHONE 13");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].sql, /to_regclass/);
   const after = await pg.query('SELECT "payload" FROM "CreditoBorrador" WHERE "id"=7');
   assert.deepEqual(after.rows, before.rows, "abrir no modifica evidencias ni términos del borrador");
 

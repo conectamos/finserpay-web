@@ -77,6 +77,7 @@ export type SolicitudSignals = {
   manualSaleAuthorizationId?: string | null;
   solicitudId?: number;
   dataCreditoAssessmentId?: string | null;
+  aucoPhase?: string | null;
   veriffStatus?: string | null;
   firmaStatus?: string | null;
   firmaLastError?: string | null;
@@ -547,8 +548,9 @@ export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState
 
   if (
     (dataCreditoStatus === "NO_EVALUADO" && Boolean(dataCreditoError) && !signals.creditRiskExceptionAuthorized && !hasManualSaleAuthority(signals)) ||
-    veriffStatus === "ERROR" ||
-    Boolean(compactText(signals.firmaLastError, 200))
+    (signals.aucoPhase
+      ? ["REVIEW", "BLOCKED"].includes(normalized(signals.aucoPhase))
+      : veriffStatus === "ERROR" || Boolean(compactText(signals.firmaLastError, 200)))
   ) {
     return "ERROR_TECNICO";
   }
@@ -572,6 +574,12 @@ export function resolveSolicitudProcessStage(
     return "CONSULTA_PENDIENTE";
   }
   if (dataCreditoStatus !== "APROBADO" && !signals.creditRiskExceptionAuthorized && !hasPaidCreditCaseAuthority(signals) && !hasManualSaleAuthority(signals)) return "CONSULTA_PENDIENTE";
+  const phase = normalized(signals.aucoPhase);
+  if (phase) {
+    if (phase === "SIGNED") return "LISTA_PARA_ENTREGA";
+    if (["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING"].includes(phase)) return "CONTRATOS";
+    return phase === "READY" && currentStep < 3 ? null : "VALIDACION_FACIAL";
+  }
   if (
     ["SIGNED", "COMPLETED", "COMPLETADO", "FIRMADO"].includes(firmaStatus) ||
     currentStep >= 5

@@ -79,7 +79,7 @@ function aucoMessage(value: unknown, fallback: string) {
     !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value : fallback;
 }
 
-function AnalystAucoDestination({ draftId, clientName }: { draftId: number; clientName: string }) {
+export function AnalystAucoDestination({ draftId, clientName }: { draftId: number; clientName: string }) {
   const endpoint = `/api/aprobaciones/centro/auco/${draftId}`;
   const [destination, setDestination] = useState<AucoDestination>({ status: "loading" });
   const [editing, setEditing] = useState(false);
@@ -259,8 +259,12 @@ export default function AnalystCenter() {
 
   const credit = detail?.item;
   const aucoCredit = credit?.kind === "CREDIT" && credit.signature?.provider === "AUCO";
+  const aucoDraft = credit?.kind === "DRAFT" && credit.signature?.provider === "AUCO";
+  const canManageAucoDraft = aucoDraft && credit.signature.status === "PENDING" &&
+    ["READY", "FACE_PENDING"].includes(credit.signature.rawStatus || "");
   const canImei = credit && (credit.capabilities.canChangeImei || credit.capabilities.canDispatchSignatureWithImei || credit.capabilities.canFinalizeImei || credit.capabilities.canConfirmReplacement);
-  const canSignature = credit && (credit.capabilities.canUpdateContact || credit.capabilities.canSendSignature || credit.capabilities.canResendSignature || credit.capabilities.canRedirectPendingSignature);
+  const canSignature = credit && (aucoDraft ? canManageAucoDraft : credit.capabilities.canUpdateContact ||
+    credit.capabilities.canSendSignature || credit.capabilities.canResendSignature || credit.capabilities.canRedirectPendingSignature);
   const canSadmin = credit?.kind === "CREDIT" && !isExcludedCarteraCreditState(credit.status);
   const caseId = credit ? `${credit.kind === "CREDIT" ? "C" : "D"}-${credit.id}` : "";
   const caseParams = credit ? `caso=${encodeURIComponent(caseId)}&buscar=${encodeURIComponent(credit.numeroSadmin || credit.folio || credit.document || credit.number)}` : "";
@@ -297,15 +301,16 @@ export default function AnalystCenter() {
       <dl className={styles.fields}><div><dt>Cédula</dt><dd>{identifier(credit.document)}</dd></div><div><dt>Teléfono</dt><dd>{identifier(credit.phone)}</dd></div><div><dt>Equipo</dt><dd>{credit.equipment || "No registrado"}</dd></div><div><dt>IMEI</dt><dd>{identifier(credit.imei)}</dd></div></dl>
       <div className={styles.actions}>
         {canImei && <Link href={`/dashboard/aprobaciones/cambio-imei?${caseParams}`}><Smartphone aria-hidden="true" />Cambio de IMEI<ArrowRight aria-hidden="true" /></Link>}
-        {canSignature && <Link href={`/dashboard/aprobaciones/firma-seguro?${caseParams}`}><Signature aria-hidden="true" />Gestionar firma<ArrowRight aria-hidden="true" /></Link>}
+        {canSignature && <Link href={`/dashboard/aprobaciones/firma-seguro?${aucoDraft ? `caso=${encodeURIComponent(caseId)}` : caseParams}`}><Signature aria-hidden="true" />Gestionar firma<ArrowRight aria-hidden="true" /></Link>}
         {canSadmin && <Link href={`/dashboard/aprobaciones/sadmin?buscar=${encodeURIComponent(credit.numeroSadmin || credit.folio || credit.document || credit.number)}`}><Database aria-hidden="true" />Creación Sadmin<ArrowRight aria-hidden="true" /></Link>}
         <Link href={`/dashboard/aprobaciones/solicitudes/${caseId}`}><ClipboardList aria-hidden="true" />Ver solicitud<ArrowRight aria-hidden="true" /></Link>
       </div>
-      {(!aucoCredit && !canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
+      {(!aucoCredit && !aucoDraft && !canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
       {(!aucoCredit && !canSignature && credit.capabilities.signatureReason) && <p className={styles.availability}>{credit.capabilities.signatureReason}</p>}
       {aucoCredit && selected === `CREDIT-${credit.id}` &&
         <AucoCreditReissue key={credit.id} creditId={credit.id} clientName={credit.clientName} />}
-      {credit.kind === "DRAFT" && selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
+      {canManageAucoDraft &&
+        selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
         <AnalystAucoDestination key={credit.id} draftId={credit.id} clientName={credit.clientName} />}
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}
     </section>}

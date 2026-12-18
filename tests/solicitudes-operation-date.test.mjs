@@ -71,6 +71,8 @@ before(async () => {
   const noSchemaChange = async () => {};
   storage = loadReissueModule("lib/solicitudes-storage.ts", {
     "@/lib/second-credit-authorization": {},
+    "@/lib/auco/evidence": { assignNewDraft: () => assert.fail("lectura sin asignación"), aucoPhase: () => assert.fail("el muro consulta en lote") },
+    "@/lib/auco/solicitud-state": loadReissueModule("lib/auco/solicitud-state.ts"),
     "@/lib/datacredito/percentage-control-storage": {},
     "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
     "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
@@ -188,4 +190,37 @@ test("exportación y conteo usan el mismo día Bogotá de la lista y conservan c
   assert(restricted.every((row) => row.aliadoId === 1));
   await assert.rejects(exported("2026-10-17", ally, { sedeIds: [20] }), { status: 403 });
   assert(statements.some(({ sql }) => /"operationAt" >=/.test(sql)), "el filtro de export se aplica en SQL");
+});
+
+test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso con alertas", async () => {
+  await pg.exec(`CREATE TABLE "AucoFactoryProcess" ("draftId" integer PRIMARY KEY, "creditoId" integer UNIQUE,
+    "state" text, "updatedAt" timestamptz DEFAULT now(), "completedAt" timestamptz, "faceHash" text, "docHash" text);
+    CREATE TABLE "AucoWebhookInbox" ("processHash" text, "needsReview" boolean);
+    INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash","docHash") VALUES (202,'FACE_PENDING','test-face','test-sign');
+    INSERT INTO "AucoFactoryProcess" ("draftId","creditoId","state","completedAt") VALUES (201,101,'SIGNED',now())`);
+  try {
+    for (const [phase, expected] of [
+      ["READY","VALIDACION_FACIAL"], ["SHARED","VALIDACION_FACIAL"], ["FACE_RESERVED","VALIDACION_FACIAL"],
+      ["FACE_PENDING","VALIDACION_FACIAL"], ["FACE_APPROVED","CONTRATOS"], ["SIGN_RESERVED","CONTRATOS"],
+      ["SIGN_PENDING","CONTRATOS"], ["REVIEW",null], ["BLOCKED",null], ["SIGNED","LISTA_PARA_ENTREGA"],
+    ]) {
+      await pg.query(`UPDATE "AucoFactoryProcess" SET "state"=$1, "completedAt"=CASE WHEN $1='SIGNED' THEN now() END WHERE "draftId"=202`,[phase]);
+      const draft=(await list("2026-10-13")).items.find(r=>r.id==="D-202");
+      assert.equal(draft.processStage, expected, phase);
+      assert.equal(draft.estado, expected ? "PROCESO" : "ERROR_TECNICO", phase);
+      assert.deepEqual(Array.from(draft.timeline.filter(e=>e.key.startsWith("AUCO")),e=>e.key),["AUCO_FACE","AUCO_SIGNATURE"]);
+      const rows=await exported("2026-10-13",central,{ estado:expected || "ERROR_TECNICO" });
+      assert.equal(rows.find(r=>r.entityId===202)?.processStage,expected,phase);
+      assert.doesNotMatch(JSON.stringify([draft,rows]), /test-face|test-sign|faceHash|docHash|sealed/);
+    }
+    await pg.exec(`INSERT INTO "AucoWebhookInbox" VALUES ('test-sign',true)`);
+    const pending=(await list("2026-10-13")).items.find(r=>r.id==="D-202");
+    assert.equal(pending.estado,"ERROR_TECNICO");
+    assert.equal(pending.timeline.some(e=>e.status==="SIGNED"),false);
+    assert.equal((await exported("2026-10-13",central,{estado:"LISTA_PARA_ENTREGA"})).some(r=>r.entityId===202),false);
+    const credit=(await list("2026-10-17")).items.find(r=>r.id==="C-101");
+    assert.equal(credit.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"SIGNED");
+  } finally {
+    await pg.exec('DROP TABLE "AucoFactoryProcess","AucoWebhookInbox"');
+  }
 });

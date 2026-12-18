@@ -22,7 +22,7 @@ const photo = { key: "foto-entrega", label: "Foto de entrega", pdf: false, avail
 
 // Execute both real tab selection and the real PDF loader. The test supplies the
 // browser boundary and PDF.js page count. No client document leaves the process.
-function mount(doc, { status = "ACTIVO", source = "CREDIT" } = {}) {
+function mount(doc, { status = "ACTIVO", source = "CREDIT", aucoCorrectionsLocked = false } = {}) {
   const requests = [], pages = [], unmount = [];
   let tab = "summary", current, panel;
   const modules = {
@@ -71,7 +71,7 @@ function mount(doc, { status = "ACTIVO", source = "CREDIT" } = {}) {
   const Tabs = modules["./analyst-request-tabs"].default;
   const Detail = load(detail).default;
   const view = Detail({ detail: {
-    id: source === "DRAFT" ? "D-81" : "C-81", number: "QA-81", source, status, statusLabel: status,
+    id: source === "DRAFT" ? "D-81" : "C-81", number: "QA-81", source, aucoCorrectionsLocked, status, statusLabel: status,
     client: {}, equipment: {}, financial: {}, assignment: {}, actions: [], validations: [], timeline: [],
     documents: doc ? [photo, doc] : [photo],
   } });
@@ -133,6 +133,16 @@ test("el borrador AUCO utiliza su archivo nominal y conserva el proveedor en el 
   const { panel } = await ui.next("Resumen");
   assert.deepEqual(ui.requests.map(item => item.href), [draft.href]);
   assert.equal(elements(panel).find(item => item.type === "EvidenceEditor").props.provider, "AUCO");
+  await ui.select("Resumen");
+});
+
+test("una validación AUCO iniciada permite consultar sin mostrar editores", async () => {
+  const ui = mount(signed, { source: "DRAFT", status: "ABIERTO", aucoCorrectionsLocked: true });
+  const summary = await ui.render();
+  assert.ok(!elements(summary.panel).some(node => ["DataEditor", "FinancialEditor"].includes(node.type)));
+  const docs = await ui.select("Documentos");
+  assert.ok(!elements(docs.panel).some(node => node.type === "EvidenceEditor"));
+  assert.ok(docs.viewer);
   await ui.select("Resumen");
 });
 

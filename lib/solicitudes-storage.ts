@@ -58,6 +58,8 @@ import {
   type SolicitudViewer,
 } from "@/lib/solicitudes";
 
+import { aucoRequestJoin, hasAucoRequests } from "@/lib/auco/solicitud-state";
+
 type Database = typeof prisma | Prisma.TransactionClient;
 
 type SolicitudRow = {
@@ -95,6 +97,9 @@ type SolicitudRow = {
   manualSaleAuthorized?: boolean;
   manualSaleAuthorizationId?: string | null;
   dataCreditoAssessmentId?: string | null;
+  aucoPhase: string | null;
+  aucoUpdatedAt: Date | string | null;
+  aucoCompletedAt: Date | string | null;
   veriffStatus: string | null;
   veriffUpdatedAt: Date | string | null;
   firmaStatus: string | null;
@@ -629,6 +634,10 @@ async function supersedeLowerPrioritySameOwnerDrafts(
       FROM "FirmaSeguroProcess" process
       WHERE process."draftId" = duplicate_draft."id"
     )
+    ${await hasAucoRequests(database) ? `AND NOT EXISTS (
+      SELECT 1 FROM public."AucoFactoryProcess" assigned
+      WHERE assigned."draftId" = duplicate_draft."id" AND assigned."state" <> 'READY'
+    )` : ""}
   `;
   const candidates = await database.$queryRawUnsafe<Array<{ id: number }>>(
     `
@@ -2549,11 +2558,13 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         ${activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "manualSaleAuthorized",
         d."manualSaleAuthorizationId"::text AS "manualSaleAuthorizationId",
         dc."id"::text AS "dataCreditoAssessmentId",
+        auco.phase AS "aucoPhase", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
         firma."updatedAt" AS "firmaUpdatedAt",
         NULL::boolean AS "deliverableReady", NULL::boolean AS "hasDeliveryEvidence"
       FROM "CreditoBorrador" d
+      ${aucoRequestJoin(await hasAucoRequests(prisma), "d")}
       LEFT JOIN "Usuario" u ON u."id" = d."usuarioId"
       LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
@@ -2614,11 +2625,13 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
         s."nombre" AS "sedeNombre", a."nombre" AS "aliadoNombre",
         dc."status" AS "dataCreditoStatus", dc."errorCode" AS "dataCreditoErrorCode",
         dc."updatedAt" AS "dataCreditoUpdatedAt",
+        auco.phase AS "aucoPhase", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
         firma."updatedAt" AS "firmaUpdatedAt", c."deliverableReady",
         (c."fotoEntregaDataUrl" IS NOT NULL OR c."fotoRemisionDataUrl" IS NOT NULL) AS "hasDeliveryEvidence"
       FROM "Credito" c
+      ${aucoRequestJoin(await hasAucoRequests(prisma), "c")}
       LEFT JOIN "Usuario" u ON u."id" = c."usuarioId"
       LEFT JOIN "Vendedor" v ON v."id" = c."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = c."sedeId"
@@ -2673,6 +2686,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     manualSaleAuthorizationId: row.manualSaleAuthorizationId,
     solicitudId: row.entityId,
     dataCreditoAssessmentId: row.dataCreditoAssessmentId,
+    aucoPhase: row.aucoPhase,
     veriffStatus: row.veriffStatus,
     firmaStatus: row.firmaStatus,
     firmaLastError: row.firmaLastError,
@@ -2702,6 +2716,9 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     platform: row.plataforma,
   });
 
+  const phase = row.aucoPhase;
+  const review = phase === "BLOCKED" || phase === "REVIEW";
+  const approved = ["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING", "SIGNED"].includes(phase ?? "");
   const timeline = [
     { key: "CREADA", label: "Solicitud creada", status: "COMPLETADA", at: toIso(row.createdAt) },
     row.creditRiskExceptionAuthorized || row.creditRejectedCaseAuthorized || row.manualSaleAuthorized
@@ -2715,7 +2732,14 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
           at: toIso(row.dataCreditoUpdatedAt),
         }
       : null,
-    row.veriffStatus
+    phase
+      ? {
+          key: "AUCO_FACE",
+          label: "Validación facial de AUCO",
+          status: review ? "Requiere revisión" : approved ? "APPROVED" : "PENDING",
+          at: phase === "FACE_APPROVED" || phase === "FACE_PENDING" ? toIso(row.aucoUpdatedAt) : null,
+        }
+      : row.veriffStatus
       ? {
           key: "VERIFF",
           label: "Validación facial",
@@ -2723,7 +2747,14 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
           at: toIso(row.veriffUpdatedAt),
         }
       : null,
-    row.firmaStatus
+    phase
+      ? {
+          key: "AUCO_SIGNATURE",
+          label: "Firma de AUCO",
+          status: review ? "Requiere revisión" : phase === "SIGNED" ? "SIGNED" : phase === "SIGN_PENDING" ? "SENT" : "PENDING",
+          at: phase === "SIGNED" ? toIso(row.aucoCompletedAt) : phase === "SIGN_PENDING" ? toIso(row.aucoUpdatedAt) : null,
+        }
+      : row.firmaStatus
       ? {
           key: "CONTRATOS",
           label: "Contratos",
@@ -2774,8 +2805,8 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     updatedAt: latestIso(
       row.updatedAt,
       row.dataCreditoUpdatedAt,
-      row.veriffUpdatedAt,
-      row.firmaUpdatedAt
+      phase ? row.aucoUpdatedAt : row.veriffUpdatedAt,
+      phase ? row.aucoCompletedAt : row.firmaUpdatedAt
     ),
     closedAt: toIso(row.closedAt),
     expiresAt: toIso(row.expiresAt),

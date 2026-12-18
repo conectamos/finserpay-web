@@ -28,11 +28,11 @@ const fixture = (status = "TECHNICAL_ERROR", id = 18) => ({
   replacement: null, remission: null,
 });
 
-async function workspace({ item = fixture(), sync, openLegacy = true } = {}) {
+async function workspace({ item = fixture(), sync, openLegacy = true, routeProps } = {}) {
   const slots = [], requests = [];
   let hookIndex = 0, dirty = true, effects = [], tree;
   const items = new Map([[item.id, item]]);
-  const props = { mode: "signature", initialCase: { kind: item.kind, id: item.id } };
+  const props = { mode: "signature", initialCase: { kind: item.kind, id: item.id }, ...routeProps };
   const loaded = { exports: {} };
   const hooks = {
     useState(initial) {
@@ -71,6 +71,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true } = {}) {
       if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -92,6 +93,86 @@ async function workspace({ item = fixture(), sync, openLegacy = true } = {}) {
     dispose() { slots.forEach(slot => slot?.cleanup?.()); },
   };
 }
+
+test("el enlace de Solicitudes abre el borrador AUCO exacto sin cambiar al primer resultado de búsqueda", async () => {
+  const jsx = (type, props) => ({ type, props });
+  function load(file, dependencies) {
+    const { outputText } = ts.transpileModule(readFileSync(new URL("../" + file, import.meta.url), "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+    });
+    const loaded = { exports: {} };
+    runInNewContext(outputText, { module: loaded, exports: loaded.exports, require(name) {
+      if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
+      assert.ok(Object.hasOwn(dependencies, name), name);
+      return dependencies[name];
+    } });
+    return loaded.exports;
+  }
+  let authorizations = 0;
+  const model = load("lib/approval-request-detail-model.ts", { "@/lib/credit-amortization-contract": {} });
+  const route = load("app/dashboard/aprobaciones/approval-operation-route.tsx", {
+    "next/navigation": { useRouter: () => ({}) }, "./approval-operations": { default: "ApprovalOperations" },
+  });
+  const page = load("app/dashboard/aprobaciones/firma-seguro/page.tsx", {
+    "@/app/dashboard/_components/admin-workspace-topbar": { default: "Topbar" },
+    "../approval-dashboard-access": { requireNominalApprovalDashboardAccess: async () => {
+      authorizations++;
+      return { nombre: "Analista sintético", rolNombre: "ANALISTA_APROBACION" };
+    } },
+    "../approval-dashboard-shell": { default: "Shell" }, "../approval-operation-route": route,
+    "@/lib/approval-request-detail-model": model,
+  });
+  const searchParams = Promise.resolve(Object.fromEntries(new URLSearchParams("caso=D-7&buscar=0000000")));
+  const pageTree = await page.default({ searchParams });
+  assert.equal(authorizations, 1);
+  const outlet = nodes(pageTree).find(node => node.type === route.default);
+  const routeProps = route.default(outlet.props).props;
+  assert.equal(routeProps.mode, "signature");
+  assert.equal(routeProps.initialQuery, "0000000");
+  const item = { ...fixture("PENDING", 7), signature: { provider: "AUCO", rawStatus: "READY", status: "PENDING" } };
+  const ui = await workspace({ item, routeProps, openLegacy: false });
+  try {
+    assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", "/api/aprobaciones/operativo/draft/7"]]);
+    assert.equal(nodes(ui.tree()).find(node => node.type === "AnalystAucoDestination").props.draftId, 7);
+    assert.ok(!nodes(ui.tree()).some(node => node.type?.name === "EmptyCreditWorkspace"));
+    assert.match(text(ui.tree()), /Listo para validar/);
+    assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
+  } finally { ui.dispose(); }
+});
+
+test("el borrador AUCO muestra la fase y su panel autorizado sin abrir las acciones de FirmaSeguro", async () => {
+  const draft = (id, status, rawStatus) => ({ ...fixture(status, id),
+    signature: { status, rawStatus, provider: "AUCO", processUuid: null,
+      signedAt: status === "SIGNED" ? "2026-10-17T16:50:00Z" : null } });
+  const ui = await workspace({ item: draft(18, "PENDING", "FACE_PENDING"), openLegacy: false });
+  const panel = () => nodes(ui.tree()).filter(node => node.type === "AnalystAucoDestination");
+  const pdf = () => nodes(ui.tree()).find(node => node.type === "a" && node.props.href?.endsWith("/folio-auco"));
+  try {
+    assert.equal(panel().length, 1);
+    assert.equal(panel()[0].props.draftId, 18);
+    assert.match(text(ui.tree()), /Validación facial pendiente/);
+    assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
+    assert.equal(pdf(), undefined);
+    await ui.select(draft(19, "PENDING", "SIGN_PENDING"));
+    assert.equal(panel().length, 0);
+    assert.match(text(ui.tree()), /Firma pendiente/);
+    assert.equal(pdf(), undefined);
+    await ui.select(draft(20, "TECHNICAL_ERROR", "REVIEW"));
+    assert.match(text(ui.tree()), /Requiere revisión/);
+    assert.equal(button(ui.tree(), "Consultar estado en FirmaSeguro"), undefined);
+    assert.equal(pdf(), undefined);
+    await ui.select(draft(21, "SIGNED", "SIGNED"));
+    assert.match(text(ui.tree()), /Folio firmado/);
+    assert.equal(pdf().props.href, "/api/aprobaciones/solicitudes/D-21/folio-auco");
+    assert.equal(panel().length, 0);
+    assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
+    assert.ok(ui.requests.every(r => r.method === "GET" && r.url.startsWith("/api/aprobaciones/operativo/draft/")));
+    await ui.select(fixture("PENDING", 22));
+    assert.ok(button(ui.tree(), "FirmaSeguro"));
+    assert.equal(pdf(), undefined);
+    assert.equal(panel().length, 0);
+  } finally { ui.dispose(); }
+});
 
 test("Gestionar firma aísla el crédito AUCO y retira la acción al seleccionar otro expediente", async () => {
   const item = { ...fixture("SIGNED"), kind: "CREDIT", signature: { status: "SIGNED", provider: "AUCO" } };

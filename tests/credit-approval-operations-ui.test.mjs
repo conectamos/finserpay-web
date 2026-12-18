@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoRequestJoin } from "../lib/auco/solicitud-state.ts";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
@@ -25,6 +26,7 @@ runInNewContext(ts.transpileModule(read("lib/approval-operations-read.ts"), {
     if (name === "@/lib/prisma") return { default: {} };
     if (name === "@/lib/firmaseguro-portal-rollout") return rollout.exports;
     if (name === "@/lib/approval-operations-core") return operationGuards;
+    if (name === "@/lib/auco/solicitud-state") return { aucoRequestJoin, hasAucoRequests: async () => false };
     if (name === "@/lib/firmaseguro-status") return signatureStatus;
     if (name === "@/lib/credit-amortization-contract") return { readFinancingTermsSeal: () => null };
     if (name === "@/lib/credit-device-replacement-remission") return { getReplacementRemission: async () => null };
@@ -108,6 +110,7 @@ for (const panel of ["imei", "signature"]) test(`el enlace contextual de ${panel
       if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -311,6 +314,7 @@ test("las gestiones se abren bajo demanda y la remisión firmada requiere revisi
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -494,6 +498,7 @@ test("FirmaSeguro permite corregir contacto y enviar una firma inicial sin antic
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -640,6 +645,7 @@ for (const platform of ["IPHONE", "ANDROID"]) for (const scenario of ["network",
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },

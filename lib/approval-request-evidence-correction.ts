@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
+import { aucoPhase, getAucoEvidenceForDraft } from "@/lib/auco/evidence";
 import { ensureApprovalOperationalSchema } from "@/lib/approval-operations-schema";
 import { ensureFirmaSeguroSchema, lockSolicitudOperationMutation } from "@/lib/firmaseguro-storage";
 import { ensureSolicitudSchema } from "@/lib/solicitudes-storage";
@@ -52,21 +53,34 @@ async function readState(db: Database, id: number, row: Draft, payload: Record<s
   const eligibility = requestEvidenceEligibility({ open: row.estado === "ABIERTO" && row.creditoId === null,
     expired: row.expired, identityStarted: history?.identityStarted === true,
     signatureStarted: history?.signatureStarted === true, signatureCompleted, dispatchPending, correctionPending });
-  return { ...eligibility, signature, reissue };
+  const phase = await aucoPhase(id, db);
+  if (phase !== null) {
+    // Analyst replacements also write revision and audit fields included in
+    // the AUCO fingerprint, unlike the advisor's separate delivery uploads.
+    const locked = phase !== "READY" || history?.identityStarted || history?.signatureStarted || correctionPending;
+    const documents = locked ? eligibility.documents.map(doc => ({ ...doc, editable: false,
+      reason: "Las evidencias están vinculadas a una validación o firma de AUCO y no se pueden reemplazar aquí." }))
+      : eligibility.documents;
+    return { documents, canManageContract: false, phase, signature: null, reissue: "" };
+  }
+  return { ...eligibility, signature, reissue, phase };
 }
-function view(payload: Record<string, unknown>, state: Awaited<ReturnType<typeof readState>>) {
+function view(payload: Record<string, unknown>, state: Awaited<ReturnType<typeof readState>>, aucoSigned = false) {
   return { revision: requestEvidenceRevision(payload), documents: state.documents.map((doc) => {
     const value = requestEvidenceValue(payload, doc.key);
     return { ...doc, available: Boolean(value), sha256: requestEvidenceHash(value) };
   }), canManageContract: state.canManageContract,
-    signedDocument: { available: state.signature?.hasSignedDocument === true, editable: false,
-      reason: "El documento firmado se conserva desde FirmaSeguro y no puede reemplazarse con un archivo." } };
+    signedDocument: { available: state.phase ? aucoSigned : state.signature?.hasSignedDocument === true, editable: false,
+      reason: state.phase ? "El folio de AUCO no puede reemplazarse con un archivo."
+        : "El documento firmado se conserva desde FirmaSeguro y no puede reemplazarse con un archivo." } };
 }
 export async function getAnalystRequestEvidence(id: number) {
   await ensureReadSchemas();
   return prisma.$transaction(async (db) => {
     const { row, payload } = await readDraft(db, id);
-    return view(payload, await readState(db, id, row, payload));
+    const state = await readState(db, id, row, payload);
+    const evidence = state.phase === "SIGNED" ? await getAucoEvidenceForDraft(id, db) : null;
+    return view(payload, state, Boolean(evidence?.signed && evidence.identityApproved && evidence.creditoId === null));
   }, { isolationLevel: "RepeatableRead", timeout: 20_000 });
 }
 export async function correctAnalystRequestEvidence(id: number, input: RequestEvidenceCorrectionInput, actor: Actor) {

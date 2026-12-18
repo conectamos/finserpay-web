@@ -52,7 +52,7 @@ function fixture(options = {}) {
     const status = reader.operationalSignatureState({ ...state.process,
       hasSignedDocument: Boolean(state.process.signedDocumentBase64?.startsWith("JVBERi0")) });
     return { kind: options.kind || "DRAFT", id: options.kind === "CREDIT" ? 50 : 31,
-      signature: { processUuid: state.process.processUuid, status },
+      signature: { processUuid: state.process.processUuid, status, provider: options.provider },
       capabilities: { canRedirectPendingSignature: status === "PENDING" } };
   }
   const db = {
@@ -112,6 +112,37 @@ function fixture(options = {}) {
     kind = options.kind || "DRAFT", id = options.kind === "CREDIT" ? 50 : 31) =>
     backend.refreshOperationalSignature(kind, id, input, user) };
 }
+
+test("la consulta técnica de FirmaSeguro rechaza una firma de AUCO antes de consultar al proveedor", async () => {
+  for (const kind of ["CREDIT", "DRAFT"]) {
+    const f = fixture({ kind, provider: "AUCO" });
+    await assert.rejects(f.invoke(), { code: "AUCO_SIGNATURE", status: 409 });
+    assert.equal(f.calls.provider, 0);
+    assert.equal(f.calls.lock, 0);
+    assert.equal(f.calls.audits.length, 0);
+    assert.ok(f.calls.queries.every(sql => !sql.includes("FirmaSeguroProcess")));
+  }
+});
+
+test("la asignación histórica del borrador impide cambios de contacto, IMEI y envíos por FirmaSeguro", async () => {
+  const checks = [];
+  const db = Object.freeze({});
+  const writer = load("lib/approval-operations-write.ts", {
+    "@/lib/prisma": { default: db },
+    "@/lib/auco/evidence": { isAucoAssigned: async (id, source) => {
+      assert.equal(source, db);
+      checks.push(id);
+      return true;
+    } },
+  }, true);
+  const input = { idempotencyKey: processUuid, reason: "Prueba de separación de proveedores",
+    phone: "3000000000", action: "REQUEST", confirmed: true, expectedProcessUuid: processUuid };
+  for (const action of [writer.requestOperationalSignature, writer.redirectPendingDraftSignature,
+    writer.updateOperationalContact, writer.mutateOperationalImei]) {
+    await assert.rejects(action("DRAFT", 31, input, actor), { code: "AUCO_DRAFT", status: 409 });
+  }
+  assert.deepEqual(checks, [31, 31, 31, 31]);
+});
 
 test("consulta el mismo proceso pendiente y registra usuario real sin exponer documentos ni contactos", async () => {
   const f = fixture();

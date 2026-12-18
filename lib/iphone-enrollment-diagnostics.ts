@@ -57,6 +57,7 @@ type CandidateRow = Omit<IphoneEnrollmentDiagnosticCandidate, "solicitudNumero" 
   firmaStatus: string | null;
   firmaCompleted: boolean;
   veriffStatus: string | null;
+  aucoState: string | null;
 };
 
 type DiagnosticTables = {
@@ -64,6 +65,7 @@ type DiagnosticTables = {
   replacements: boolean;
   firma: boolean;
   veriff: boolean;
+  auco: boolean;
   riskExceptions?: boolean;
   manualSaleAuthorizations?: boolean;
 };
@@ -98,6 +100,23 @@ function pendingReason(row: CandidateRow) {
   if (row.dataCreditoStatus !== "APROBADO" && !row.creditRiskExceptionAuthorized && !row.manualSaleAuthorized) return "La consulta de crédito todavía requiere verificación.";
   if (row.currentStep === null || row.currentStep < 5) {
     return `La solicitud está en ${applicationStepLabel(row.currentStep)}. Todavía no está en Enrolamiento y entrega.`;
+  }
+  if (row.aucoState) {
+    switch (row.aucoState) {
+      case "READY":
+      case "SHARED":
+      case "FACE_RESERVED":
+      case "FACE_PENDING":
+        return "La validación facial está pendiente en AUCO.";
+      case "FACE_APPROVED":
+      case "SIGN_RESERVED":
+      case "SIGN_PENDING":
+        return "La firma del folio está pendiente en AUCO.";
+      case "SIGNED":
+        return "AUCO registra un folio firmado. Debe verificarse la autorización de identidad y firma antes de enrolar.";
+      default:
+        return "La validación y la firma de AUCO requieren revisión antes de enrolar.";
+    }
   }
   if (!row.firmaCompleted) return "El proceso vigente de FirmaSeguro no registra un contrato firmado.";
   if (row.veriffStatus !== "APPROVED") return "La validación facial todavía requiere verificación.";
@@ -147,16 +166,20 @@ function candidateSql(tables: DiagnosticTables, exact: boolean) {
         ${tables.manualSaleAuthorizations ? activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' }) : 'FALSE'} AS "manualSaleAuthorized",
         ${tables.firma ? 'signature."status"' : 'NULL::text'} AS "firmaStatus",
         ${tables.firma ? 'COALESCE(signature."completed", FALSE)' : 'FALSE'} AS "firmaCompleted",
-        ${tables.veriff ? 'identity."status"' : 'NULL::text'} AS "veriffStatus"
+        ${tables.veriff ? 'identity."status"' : 'NULL::text'} AS "veriffStatus",
+        ${tables.auco ? 'auco."state"' : 'NULL::text'} AS "aucoState"
       FROM "CreditoBorrador" d
+      ${tables.auco ? 'LEFT JOIN public."AucoFactoryProcess" auco ON auco."draftId" = d."id"' : ''}
       ${tables.riskExceptions || tables.manualSaleAuthorizations ? 'LEFT JOIN "Sede" s ON s."id"=d."sedeId" LEFT JOIN "DataCreditoAssessment" dc ON dc."id"=d."dataCreditoAssessmentId"' : ''}
       ${tables.firma ? `LEFT JOIN LATERAL (
         SELECT p."status", (p."completedAt" IS NOT NULL OR NULLIF(BTRIM(p."signedDocumentBase64"), '') IS NOT NULL) AS "completed"
         FROM "FirmaSeguroProcess" p WHERE p."draftId" = d."id" AND p."supersededAt" IS NULL
+        ${tables.auco ? 'AND auco."draftId" IS NULL' : ''}
         ORDER BY p."createdAt" DESC, p."id" DESC LIMIT 1
       ) signature ON TRUE` : ''}
       ${tables.veriff ? `LEFT JOIN LATERAL (
         SELECT v."status" FROM "VeriffIdentityValidation" v WHERE v."draftId" = d."id"
+        ${tables.auco ? 'AND auco."draftId" IS NULL' : ''}
         ORDER BY v."id" DESC LIMIT 1
       ) identity ON TRUE` : ''}
       WHERE d."creditoId" IS NULL OR NOT EXISTS (SELECT 1 FROM "Credito" c WHERE c."id" = d."creditoId")
@@ -173,7 +196,7 @@ function candidateSql(tables: DiagnosticTables, exact: boolean) {
       ${tables.applications ? 'origin."currentStep"' : 'NULL::integer'} AS "currentStep", c."estado" AS "status",
       NULLIF(UPPER(BTRIM(COALESCE(${tables.applications ? 'NULLIF(origin."plataforma", \'\'),' : ''} c."contratoSnapshot"->'equipo'->>'plataforma', ''))), '') AS "platform",
       c."updatedAt", NULL::text AS "closedReason", FALSE AS "expired", NULL::text AS "dataCreditoStatus", FALSE AS "creditRiskExceptionAuthorized", FALSE AS "manualSaleAuthorized",
-      NULL::text AS "firmaStatus", FALSE AS "firmaCompleted", NULL::text AS "veriffStatus"
+      NULL::text AS "firmaStatus", FALSE AS "firmaCompleted", NULL::text AS "veriffStatus", NULL::text AS "aucoState"
     FROM "Credito" c ${originJoin}
   `);
   if (tables.replacements) {
@@ -184,7 +207,7 @@ function candidateSql(tables: DiagnosticTables, exact: boolean) {
         ${tables.applications ? 'origin."currentStep"' : 'NULL::integer'} AS "currentStep", replacement."status",
         NULLIF(UPPER(BTRIM(COALESCE(${tables.applications ? 'NULLIF(origin."plataforma", \'\'),' : ''} c."contratoSnapshot"->'equipo'->>'plataforma', ''))), '') AS "platform",
         replacement."updatedAt", NULL::text AS "closedReason", FALSE AS "expired", NULL::text AS "dataCreditoStatus", FALSE AS "creditRiskExceptionAuthorized", FALSE AS "manualSaleAuthorized",
-        NULL::text AS "firmaStatus", FALSE AS "firmaCompleted", NULL::text AS "veriffStatus"
+        NULL::text AS "firmaStatus", FALSE AS "firmaCompleted", NULL::text AS "veriffStatus", NULL::text AS "aucoState"
       FROM "CreditDeviceReplacement" replacement INNER JOIN "Credito" c ON c."id" = replacement."creditId"
       ${tables.applications ? 'LEFT JOIN "CreditoBorrador" origin ON origin."id" = replacement."solicitudId"' : ''}
     `);
@@ -193,7 +216,7 @@ function candidateSql(tables: DiagnosticTables, exact: boolean) {
     SELECT cases.*, regexp_replace("document", '[^0-9]', '', 'g') AS "documentDigits",
       regexp_replace("imei", '[^0-9]', '', 'g') AS "imeiDigits" FROM cases
   ) SELECT "source", "sourceId", "solicitudId", "creditoId", "creditoFolio", "clienteNombre", "document", "imei",
-    "currentStep", "status", "platform", "updatedAt", "closedReason", "expired", "dataCreditoStatus", "creditRiskExceptionAuthorized", "manualSaleAuthorized", "firmaStatus", "firmaCompleted", "veriffStatus",
+    "currentStep", "status", "platform", "updatedAt", "closedReason", "expired", "dataCreditoStatus", "creditRiskExceptionAuthorized", "manualSaleAuthorized", "firmaStatus", "firmaCompleted", "veriffStatus", "aucoState",
     CASE WHEN "documentDigits" = $1 AND "imeiDigits" = $2 THEN 'BOTH'
       WHEN "documentDigits" = $1 THEN 'DOCUMENT' ELSE 'IMEI' END AS "matchedBy"
     FROM normalized WHERE ${exact ? '"documentDigits" = $1 AND "imeiDigits" = $2' : '"documentDigits" = $1 OR "imeiDigits" = $2'}
@@ -232,6 +255,7 @@ export async function lookupNominalIphoneEnrollmentDiagnostics(
       to_regclass('"CreditDeviceReplacement"') IS NOT NULL AS "replacements",
       to_regclass('"FirmaSeguroProcess"') IS NOT NULL AS "firma",
       to_regclass('"VeriffIdentityValidation"') IS NOT NULL AS "veriff",
+      to_regclass('public."AucoFactoryProcess"') IS NOT NULL AS "auco",
       to_regclass('"CreditRiskException"') IS NOT NULL AS "riskExceptions",
       to_regclass('"ManualSaleAuthorization"') IS NOT NULL AS "manualSaleAuthorizations"`);
     const exactRows = await tx.$queryRawUnsafe<CandidateRow[]>(candidateSql(tables, true), document, imei);

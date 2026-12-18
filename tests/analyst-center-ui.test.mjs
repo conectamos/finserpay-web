@@ -150,4 +150,11 @@ test("el expediente conserva las acciones permitidas por el servidor y por el es
   assert.ok(active.includes("/dashboard/aprobaciones/solicitudes/C-42"));
   assert.deepEqual(await show({ ...item, status: "ANULADO", capabilities: {} }), ["/dashboard/aprobaciones/solicitudes/C-42"]);
   assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 64, status: "Identidad y firma", capabilities: {} }), ["/dashboard/aprobaciones/solicitudes/D-64"]);
+  const auco = await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
+    signature: { provider: "AUCO", status: "PENDING", rawStatus: "FACE_PENDING" }, capabilities: {} });
+  assert.ok(auco.includes("/dashboard/aprobaciones/firma-seguro?caso=D-65"));
+  assert.equal(auco.length, 2);
+  assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
+    signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" }, capabilities: {} }),
+    ["/dashboard/aprobaciones/solicitudes/D-65"]);
 });
