@@ -301,6 +301,15 @@ export const creditApprovalCallSchemaStatements = [
         AND recording."creditoId"=credit."id"
       WHERE credit."id"=target_credit_id
     $$`,
+  // This schema is installed before the optional AUCO extension. Only resolve
+  // that function once the extension's transaction has committed.
+  `CREATE OR REPLACE FUNCTION public.credit_approval_auco_call(
+      target_credit_id INTEGER, target_revision INTEGER, target_review_hash TEXT)
+    RETURNS UUID LANGUAGE plpgsql STABLE AS $$
+    BEGIN
+      IF to_regprocedure('public.auco_effective_call(integer,integer,text)') IS NULL THEN RETURN NULL; END IF;
+      RETURN public.auco_effective_call(target_credit_id,target_revision,target_review_hash);
+    END $$`,
   `CREATE OR REPLACE FUNCTION public.credit_approval_effective_call_recording(
       target_credit_id INTEGER, target_revision INTEGER, target_review_hash TEXT)
     RETURNS UUID LANGUAGE sql STABLE AS $$
@@ -357,6 +366,11 @@ export const creditApprovalCallSchemaStatements = [
           AND public.credit_approval_call_reissue_is_current(operation."id")
           AND public.credit_approval_call_reissue_event_matches(operation."id",seal."sourceReviewHash")
           AND public.credit_approval_call_reissue_terms_match(operation."id")
+        UNION ALL
+        SELECT recording."id",recording."createdAt"
+        FROM public."CreditApprovalCallRecording" recording
+        WHERE recording."creditoId"=target_credit_id
+          AND recording."id"=public.credit_approval_auco_call(target_credit_id,target_revision,target_review_hash)
         UNION ALL
         SELECT recording."id",recording."createdAt"
         FROM public."CreditApprovalCallRecording" recording

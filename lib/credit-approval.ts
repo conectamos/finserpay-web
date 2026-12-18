@@ -329,6 +329,25 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
   };
 }
 
+// Resolve both versions with the same locked credit, assessment and evidence.
+// A fresh signature changes the document part of the review hash only.
+export async function aucoCallTargetHash(
+  db: ApprovalDatabase, id: number, previous: ApprovalDocument, processUuid: string,
+  source: { sourceReviewHash: string; sourceRevision: number },
+) {
+  const credit = await readCredit(db, id, true);
+  const review = await readReview(db, id, true);
+  if (!review || review.status !== "PENDING" || review.revision !== source.sourceRevision + 2 ||
+      previous.provider !== "AUCO" || !previous.signedDocumentBase64 || previous.processUuid === processUuid) return null;
+  const assessment = await readAssessment(db, credit);
+  const version = review.reviewHashVersion === 1 ? 1 : 2;
+  if (creditApprovalReviewHash(credit, assessment, previous, version) !== source.sourceReviewHash) return null;
+  const current = await readDocument(db, credit);
+  if (current?.provider !== "AUCO" || current.processUuid !== processUuid ||
+      !current.signedDocumentBase64 || current.id !== previous.id) return null;
+  return creditApprovalReviewHash(credit, assessment, current, version);
+}
+
 export async function getCreditApprovalDetail(db: ApprovalDatabase, id: number, actor?: ApprovalActor) {
   await requirePolicy(db);
   const canSkipCallRecording = actor ? await canApprovalActorSkipCall(db, actor) : false;
