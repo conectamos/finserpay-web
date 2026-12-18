@@ -28,7 +28,7 @@ const fixture = (status = "TECHNICAL_ERROR", id = 18) => ({
   replacement: null, remission: null,
 });
 
-async function workspace({ item = fixture(), sync } = {}) {
+async function workspace({ item = fixture(), sync, openLegacy = true } = {}) {
   const slots = [], requests = [];
   let hookIndex = 0, dirty = true, effects = [], tree;
   const items = new Map([[item.id, item]]);
@@ -70,6 +70,7 @@ async function workspace({ item = fixture(), sync } = {}) {
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
+      if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -83,7 +84,7 @@ async function workspace({ item = fixture(), sync } = {}) {
     assert.fail("The signature component did not settle");
   }
   await flush();
-  button(tree, "FirmaSeguro").props.onClick();
+  if (openLegacy) button(tree, "FirmaSeguro").props.onClick();
   await flush();
   return {
     requests, flush, tree: () => tree,
@@ -91,6 +92,19 @@ async function workspace({ item = fixture(), sync } = {}) {
     dispose() { slots.forEach(slot => slot?.cleanup?.()); },
   };
 }
+
+test("Gestionar firma aísla el crédito AUCO y retira la acción al seleccionar otro expediente", async () => {
+  const item = { ...fixture("SIGNED"), kind: "CREDIT", signature: { status: "SIGNED", provider: "AUCO" } };
+  const ui = await workspace({ item, openLegacy: false });
+  try {
+    assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
+    assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue").props.creditId, item.id);
+    await ui.select(fixture("SIGNED", 78));
+    assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue"), undefined);
+    assert.ok(button(ui.tree(), "FirmaSeguro"));
+    assert.ok(ui.requests.every(request => request.method === "GET"));
+  } finally { ui.dispose(); }
+});
 
 for (const kind of ["DRAFT", "CREDIT"]) for (const status of ["PENDING", "TECHNICAL_ERROR"])
   test(`consulta manual recupera el mismo contrato ${kind} ${status} sin reenviarlo`, async () => {

@@ -49,7 +49,7 @@ type CreditDocumentSource = {
 };
 
 /** Credit views must not switch to an older document when a receipt is missing. */
-export async function readAucoCreditDocument(
+export async function readInitialAucoCreditDocument(
   credit: CreditDocumentSource,
   db?: Parameters<typeof import("@/lib/auco/evidence").getAucoEvidenceForCredit>[1],
 ) {
@@ -78,4 +78,16 @@ export async function readAucoCreditDocument(
     status: "SIGNED", signedDocumentBase64: evidence.signedDocumentBase64,
     signedDocumentFileName: `folio-auco-${credit.id}.pdf`, completedAt: verified.completedAt,
   };
+}
+
+// Always verify the immutable original against the credit snapshot first.
+// A completed correction replaces only the download, never the source evidence.
+export async function readAucoCreditDocument(
+  credit: CreditDocumentSource,
+  db?: Parameters<typeof import("@/lib/auco/evidence").getAucoEvidenceForCredit>[1],
+) {
+  const initial = await readInitialAucoCreditDocument(credit, db);
+  if (!initial) return null;
+  const { currentAucoDocument } = await import("./reissue-document");
+  return currentAucoDocument(db ?? (await import("@/lib/prisma")).default, credit.id, initial);
 }

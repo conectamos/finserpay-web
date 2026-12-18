@@ -47,11 +47,12 @@ function createHarness() {
     "@/lib/cartera-export": { isExcludedCarteraCreditState: status => status === "ANULADO" },
     "./analyst-center.module.css": { __esModule: true, default: {} },
     "../credit-welcome-voice-result": { __esModule: true, default: "WelcomeVoice" },
+    "../auco-credit-reissue": { __esModule: true, default: "AucoCreditReissue" },
   };
-  const module = { exports: {} };
+  const loaded = { exports: {} };
   runInNewContext(compiled, {
-    module,
-    exports: module.exports,
+    module: loaded,
+    exports: loaded.exports,
     AbortController,
     requestAnimationFrame: callback => callback(),
     fetch: (url, options) => new Promise(resolve => requests.push({
@@ -66,7 +67,7 @@ function createHarness() {
   });
   function render() {
     slot = 0;
-    tree = module.exports.default();
+    tree = loaded.exports.default();
     return tree;
   }
   const find = predicate => all(tree).find(predicate);

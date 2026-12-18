@@ -62,6 +62,7 @@ function bogotaDateInput(daysAgo = 0) {
 
 function operationHref(path: string, detail: ApprovalDetail) {
   const lookup = creditDisplayNumber(detail) || detail.clienteDocumento || "";
+  if (detail.document.provider === "AUCO" && path.endsWith("/firma-seguro")) return `${path}?caso=C-${detail.id}`;
   return `${path}?buscar=${encodeURIComponent(lookup)}`;
 }
 

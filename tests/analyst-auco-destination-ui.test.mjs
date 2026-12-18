@@ -39,6 +39,7 @@ function harness(center = false) {
     react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
     "lucide-react": controls, "@/app/_components/finser-ui": controls,
     "next/link": "Link", "./analyst-center.module.css": {}, "../credit-welcome-voice-result": "Voice",
+    "../auco-credit-reissue": "AucoCreditReissue",
     "@/lib/cartera-export": { isExcludedCarteraCreditState: () => false },
   };
   const exports = {};
@@ -84,6 +85,13 @@ test("solo el borrador elegido por cédula monta la acción con su propia clave"
   assert.deepEqual([action.key, action.draftId, action.clientName], [41, 41, clientName]);
   assert.equal(await select(draft, { ...draft, id: 42 }), undefined);
   assert.equal(await select({ ...draft, kind: "CREDIT" }), undefined);
+  const credit = { ...draft, kind: "CREDIT", signature: { provider: "AUCO" } };
+  assert.equal(await select(credit), undefined);
+  assert.equal(ui.find("AucoCreditReissue").creditId, draft.id);
+  await select(credit, { ...credit, id: 51 });
+  assert.equal(ui.find("AucoCreditReissue"), undefined);
+  await select({ ...credit, signature: { status: "SIGNED" } });
+  assert.equal(ui.find("AucoCreditReissue"), undefined);
 });
 
 test("el legado oculta AUCO y una firma bloqueada muestra la razón sin permitir envíos", async () => {

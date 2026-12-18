@@ -285,6 +285,11 @@ test("Aprobaciones verifica el PDF del cr√©dito AUCO y bloquea mezcla, alteraci√
   const linked = { ...f.receipt, creditoId: f.credit.id };
   let receipt = linked;
   const documents = loadApprovalModule("lib/auco/credit-close.ts", {
+    "./reissue-document": { currentAucoDocument: async (tx,id,initial) => {
+      assert.equal(tx,db); assert.equal(id,f.credit.id);
+      assert.equal(initial.processUuid,linked.processUuid);
+      return initial;
+    } },
     "@/lib/credit-amortization-contract": seals,
     "@/lib/credit-contract-imei": await jiti.import("../lib/credit-contract-imei.ts"),
     "@/lib/auco/evidence": { getAucoEvidenceForCredit: async (id, tx) => {
@@ -296,7 +301,8 @@ test("Aprobaciones verifica el PDF del cr√©dito AUCO y bloquea mezcla, alteraci√
   assert.equal(result.bytes.toString("base64"), linked.signedDocumentBase64);
   const document = await documents.readAucoCreditDocument(f.credit, db);
   const detail = approval.buildCreditApprovalDetail(state.credit, null, state.assessment, document);
-  assert.equal(detail.capabilities.canReissueSignature, false);
+  assert.equal(detail.document.provider, "AUCO");
+  assert.equal(detail.capabilities.canReissueSignature, false, "Una firma de AUCO no se env√≠a por FirmaSeguro");
   for (const change of [null, { creditoId: 93 }, { revision: 8 }, { processUuid: "otro" },
     { draftId: 88 }, { identityApproved: false }, { signedDocumentBase64: "ZmFrZQ==" },
     { fullName: "Otro titular" }, { documentNumber: "100000002" }]) {

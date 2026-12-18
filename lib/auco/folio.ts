@@ -63,7 +63,7 @@ const signatureLabels = [
   "FIRMA DEL CLIENTE", "FIRMA DEL DEUDOR", "FIRMA DIGITAL DEL CLIENTE",
 ];
 
-async function signatureLayout(bytes: Buffer) {
+export async function signatureLayout(bytes: Buffer) {
   const { getDocument, OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const task = getDocument({ data: new Uint8Array(bytes), stopAtErrors: true });
   try {

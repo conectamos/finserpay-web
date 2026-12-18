@@ -15,6 +15,7 @@ export type OperationalCaseSummary = {
 };
 
 export type OperationalSignature = {
+  provider?: "AUCO" | "FIRMA_SEGURO";
   status: "SIGNED" | "PENDING" | "TECHNICAL_ERROR" | "NOT_SENT";
   rawStatus: string | null;
   processUuid: string | null;

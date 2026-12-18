@@ -583,6 +583,7 @@ export async function getOperationalCase(kindValue: unknown, idValue: unknown, d
   const signature = signatureDetail(signatures, summary);
   const timeline = signatureTimeline(signatures);
   if (aucoCredit) {
+    signature.provider = "AUCO";
     const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
     const document = await readAucoCreditDocument(aucoCredit, db);
     signature.status = document ? "SIGNED" : "TECHNICAL_ERROR";

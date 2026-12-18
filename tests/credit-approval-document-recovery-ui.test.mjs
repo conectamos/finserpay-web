@@ -184,7 +184,7 @@ test("el bloqueo externo impide recuperar mientras se gestiona otra acción", as
 test("el muro clásico y el tab de contrato usan la recuperación sin crear otra firma", () => {
   const wall = read("app/dashboard/aprobaciones/approval-console.tsx");
   const modern = read("app/revision-creditos/shared-approval-workspace.tsx");
-  assert.match(wall, /documentRecoveryPanel: detail \? <ApprovalSignedDocumentRecovery/);
+  assert.match(wall, /documentRecoveryPanel: detail && detail\.document\.provider !== "AUCO" \? <ApprovalSignedDocumentRecovery/);
   assert.match(wall, /: <ApprovalSignedDocumentRecovery key=/);
   assert.match(wall, /signatureBusy \|\| documentBusy \|\| noveltyBusy/);
   assert.match(modern, /: activeTab === "document" \? props\.documentRecoveryPanel \|\| <EmptyState/);

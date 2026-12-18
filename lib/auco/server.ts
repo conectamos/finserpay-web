@@ -146,6 +146,10 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
       OR ("docHash"=${hash} AND ${kind}::text='document'))
       AND "state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')`;
   if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,true);
+  else if (!rows.length) {
+    const { reconcileReissue } = await import("./reissue");
+    await reconcileReissue(hash, kind);
+  }
 }
 
 export async function handleAuco(request:Request,id?:number) {

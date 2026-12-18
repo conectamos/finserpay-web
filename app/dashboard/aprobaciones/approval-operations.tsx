@@ -7,6 +7,7 @@ import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import type { OperationalCaseDetail, OperationalCaseSummary } from "@/lib/approval-operations-types";
 import styles from "./approval-operations.module.css";
 import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
+import AucoCreditReissue from "./auco-credit-reissue";
 
 type Operation = "imei" | "contact" | "signature" | "signature-state" | "remission" | "identity";
 type ActivePanel = "imei" | "signature" | "identity" | null;
@@ -226,7 +227,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const [detailError, setDetailError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState<Operation | null>(null);
+  const [operation, setBusy] = useState<Operation | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation>(null);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [newImei, setNewImei] = useState("");
@@ -263,6 +264,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const redirectionRequest = useRef<{ intent: string; key: string } | null>(null);
   const imeiKeys = useRef<{ request: string | null; confirm: string | null }>({ request: null, confirm: null });
   const identityRequest = useRef<{ key: string; fingerprint: string } | null>(null);
+  const [aucoBusy, setAucoBusy] = useState(false);
+  const busy = aucoBusy ? "auco" : operation;
 
   useEffect(() => () => {
     searchController.current?.abort();
@@ -288,6 +291,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
       "No fue posible abrir la solicitud seleccionada.")
       .then((result) => {
         if (controller.signal.aborted) return;
+        if (result.item.id !== initialCase.id || result.item.kind !== initialCase.kind) throw new Error("El expediente no corresponde a la solicitud seleccionada.");
         setSelected(result.item);
         setDetail(result.item);
       })
@@ -922,6 +926,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   }
 
   const signature = detail?.signature;
+  const aucoCredit = detail?.kind === "CREDIT" && signature?.provider === "AUCO";
   const signatureTone = signature?.status === "SIGNED" ? "positive" : signature?.status === "TECHNICAL_ERROR" ? "danger" : "warning";
   const canSendSignature = Boolean(detail?.capabilities.canSendSignature);
   const canResendSignature = Boolean(detail?.capabilities.canResendSignature);
@@ -1007,7 +1012,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               onClick={() => togglePanel("imei")} aria-expanded={activePanel === "imei"} aria-controls={activePanel === "imei" ? "approval-imei-panel" : undefined} disabled={Boolean(busy)}>
               <Smartphone size={20} aria-hidden="true" />Cambio de IMEI
             </Button> : null}
-            {mode !== "imei" ? <Button variant="secondary" className={`${styles.operationAction} ${activePanel === "signature" ? styles.operationActionActive : ""}`}
+            {mode !== "imei" && !aucoCredit ? <Button variant="secondary" className={`${styles.operationAction} ${activePanel === "signature" ? styles.operationActionActive : ""}`}
               onClick={() => togglePanel("signature")} aria-expanded={activePanel === "signature"} aria-controls={activePanel === "signature" ? "approval-signature-panel" : undefined} disabled={Boolean(busy)}>
               <FilePenLine size={20} aria-hidden="true" />FirmaSeguro
             </Button> : null}
@@ -1154,7 +1159,12 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               <p className={styles.explanation}><CheckCircle2 size={20} aria-hidden="true" /><span>El contrato anterior se conserva. La nueva versión se enviará cuando terminen las aprobaciones y controles necesarios.</span></p> : null}
           </form>
         </Card> : null}
-      {activePanel === "signature" ? <Card id="approval-signature-panel" className={styles.signature}>
+      {aucoCredit && mode === "signature" && active && selected?.id === detail.id && selected.kind === "CREDIT" &&
+        !loadingDetail && !searching && !detailError && !searchError &&
+        <AucoCreditReissue key={detail.id} creditId={detail.id} clientName={detail.clientName}
+          disabled={Boolean(operation || confirmation)} onBusyChange={setAucoBusy}
+          onUpdated={async () => { await refreshDetail(selected); }} />}
+      {activePanel === "signature" && !aucoCredit ? <Card id="approval-signature-panel" className={styles.signature}>
         <div className={styles.signatureHead}>
           <span className={styles.sectionIcon}><FilePenLine size={23} aria-hidden="true" /></span>
           <div><div className={styles.signatureTitle}><h2>FirmaSeguro</h2><StatusPill tone={signatureTone}>{signatureLabel(signature!.status)}</StatusPill></div>
