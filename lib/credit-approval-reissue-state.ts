@@ -22,6 +22,14 @@ const messages: Record<CreditApprovalReissueStatus, string> = {
   UNCERTAIN: "No se pudo confirmar el resultado del envío. La liquidación sigue bloqueada; solicita revisión al administrador central.",
 };
 export async function getCreditApprovalReissueState(db: ReissueDatabase, creditoId: number): Promise<CreditApprovalReissueState> {
+  if (typeof process !== "undefined" && process.env?.AUCO_PRODUCTION_STORAGE_KEY) {
+    const [pending] = await db.$queryRawUnsafe<{ state: string }[]>(
+      'SELECT "state" FROM public."AucoApprovalReissue" WHERE "creditoId"=$1 AND "state"<>\'SIGNED\' LIMIT 1',
+      creditoId,
+    );
+    // The AUCO panel owns refresh. Never route an AUCO operation to FirmaSeguro.
+    if (pending) return { blocked: true, available: false, operation: null };
+  }
   const rows = await db.$queryRawUnsafe<Array<{
     id: string; status: CreditApprovalReissueStatus; reason: string; requestedAt: Date;
     lastCheckedAt: Date | null; completedAt: Date | null; newProcessUuid: string | null;

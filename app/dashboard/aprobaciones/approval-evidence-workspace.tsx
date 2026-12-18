@@ -71,6 +71,7 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
         <span className={styles.creditNumber}>Crédito {creditDisplayNumber(detail)}</span>
       </aside>
     </div>
+    {detail.document.provider === "AUCO" ? props.signaturePanel : null}
     <footer className={styles.approvalFooter} aria-label="Validación para liquidación">
       <div className={styles.signatureState}><CheckCircle2 size={25} aria-hidden="true" className={detail.document.available ? styles.positive : styles.muted} /><span>{detail.document.available ? "Firma disponible" : "Firma no disponible"}</span></div>
       <div className={styles.decision}>{props.view === "pending" ? props.approvalPanel : <div className={styles.approvedState}><ShieldCheck size={20} aria-hidden="true" /><strong>Aprobación vigente</strong><span>{date(detail.review.approvedAt)}{detail.review.approvedByName ? ` · ${detail.review.approvedByName}` : ""}</span></div>}</div>
@@ -78,7 +79,7 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
     <FinserSidePanel open={managementOpen} title={`Gestión · ${detail.clienteNombre}`} closeLabel="Cerrar gestión y volver a la evidencia" busy={props.busy} onClose={() => setManagementOpen(false)}>
       <div id="approval-focused-detail" tabIndex={-1} className={styles.managementIdentity}><strong>{detail.clienteNombre}</strong><span>CC {detail.clienteDocumento} · {detail.clienteTelefono || "Celular no disponible"}</span></div>
       <Tabs aria-label="Gestión del expediente" className={styles.managementTabs}>{[{ id: "management", label: "Gestión" }, { id: "document", label: "Contrato" }, { id: "full", label: "Expediente" }, { id: "history", label: "Historial" }].map(item => <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}>{item.label}</button>)}</Tabs>
-      <div hidden={tab !== "management"} className={styles.managementSections}>{props.callPanel}{props.noveltyPanel}{props.signaturePanel}</div>
+      <div hidden={tab !== "management"} className={styles.managementSections}>{props.callPanel}{props.noveltyPanel}{detail.document.provider !== "AUCO" ? props.signaturePanel : null}</div>
       <div hidden={tab !== "document"}>{tab === "document" ? detail.document.available ? <LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}:${detail.document.processUuid}:${detail.document.href}`} href={detail.document.href} folio={creditDisplayNumber(detail)} compact /> : props.documentRecoveryPanel || <EmptyState title="Contrato no disponible" description="Revisa la firma vigente antes del OK para liquidación." /> : null}</div>
       <div hidden={tab !== "full"}><dl className={styles.fullFacts}>{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "No disponible"}{label === "Equipo" && detail.capabilities.canEditData ? <Button variant="ghost" className={styles.editReference} disabled={props.correctionDisabled} onClick={() => {
           if (dataEditorDetails.current) dataEditorDetails.current.open = true;

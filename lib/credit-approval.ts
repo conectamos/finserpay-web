@@ -324,7 +324,8 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
     canApprove: blockingReasons.length === 0 && !approved, blockingReasons, evidence: evidence.map((item) => ({ ...item, href: `${item.href}&revision=${reviewHash}` })), reissue, novelties,
     capabilities: { canCreateNovelty: correctionBlockedReason === null && novelties.available, canCorrectEvidence: correctionBlockedReason === null, canReissueSignature: document?.provider !== "AUCO" && correctionBlockedReason === null && documentAvailable && Boolean(document?.processUuid?.trim()),
       canEditData: dataCorrectionBlockedReason === null, correctionBlockedReason, dataCorrectionBlockedReason },
-    document: { processUuid: document?.processUuid || null, available: documentAvailable, href: `/api/aprobaciones/${credit.id}/documento`, fileName: document?.signedDocumentFileName || null },
+    document: { ...(record(record(credit.contratoSnapshot).firma).proveedorDigital === "AUCO" ? { provider: "AUCO" as const } : {}),
+      processUuid: document?.processUuid || null, available: documentAvailable, href: `/api/aprobaciones/${credit.id}/documento`, fileName: document?.signedDocumentFileName || null },
   };
 }
 

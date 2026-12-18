@@ -15,6 +15,7 @@ const Workspace = placeholder("Workspace"), ConfirmDialog = placeholder("Confirm
 const ui = new Proxy({}, { get: (_, name) => placeholder(String(name)) });
 const components = Object.fromEntries([
   "LastPdfPagePreview", "ApprovalEvidenceCorrection", "ApprovalSignatureReissue", "ApprovalSignedDocumentRecovery",
+  "AucoCreditReissue",
   "ApprovalCallRecording", "CreditWelcomeVoiceResult", "ApprovalNoveltyPanel", "ApprovalWelcomeChat",
 ].map(name => [name, placeholder(name)]));
 const row = id => ({ id, folio: `QA-${id}`, clienteNombre: `Cliente ${id}`, clienteDocumento: `1000000${id}`,
@@ -36,7 +37,7 @@ function nodes(node) {
 
 // Execute the real console with controlled, deliberately uncancellable reads.
 // No network, provider, database or production approval is used by this harness.
-function mount(api = {}) {
+function mount(api = {}, props = {}) {
   const slots = [], intervals = new Map(), listeners = new Map();
   let cursor = 0, dirty = true, effects = [], tree;
   const changed = (a, b) => !a || !b || a.length !== b.length || b.some((v, i) => !Object.is(v, a[i]));
@@ -75,6 +76,7 @@ function mount(api = {}) {
   for (const [name, path] of [
     ["LastPdfPagePreview", "./last-pdf-page-preview"], ["ApprovalEvidenceCorrection", "./approval-evidence-correction"],
     ["ApprovalSignatureReissue", "./approval-signature-reissue"], ["ApprovalSignedDocumentRecovery", "./approval-signed-document-recovery"],
+    ["AucoCreditReissue", "./auco-credit-reissue"],
     ["ApprovalCallRecording", "./approval-call-recording"], ["CreditWelcomeVoiceResult", "./credit-welcome-voice-result"],
     ["ApprovalNoveltyPanel", "./approval-novelty-panel"], ["ApprovalWelcomeChat", "./approval-welcome-chat"],
   ]) dependencies[path] = { default: components[name] };
@@ -89,7 +91,7 @@ function mount(api = {}) {
   return {
     async flush() {
       for (let i = 0; i < 30; i++) {
-        if (dirty) { dirty = false; cursor = 0; effects = []; tree = loaded.exports.default({ redesigned: true }); effects.forEach(effect => effect()); }
+        if (dirty) { dirty = false; cursor = 0; effects = []; tree = loaded.exports.default({ redesigned: true, ...props }); effects.forEach(effect => effect()); }
         await setImmediate(); if (!dirty) return;
       }
       assert.fail("Console did not settle");
@@ -100,6 +102,27 @@ function mount(api = {}) {
   };
 }
 function panelProps(workspace, component) { return nodes(workspace.callPanel).find(node => node.type === components[component])?.props; }
+
+test("Aprobaciones reserva el envío de AUCO a la vista nominal, sin recuperación ni reenvío por el proveedor anterior", async () => {
+  for (const props of [{ analystDesk: true }, { analystDesk: false }, { analystDesk: true, shared: true }]) {
+    const h = mount({ readApprovalCredit: async id => {
+      const item = detail(id);
+      return { ...item, document: { ...item.document, provider: "AUCO" } };
+    } }, props);
+    try {
+      await h.flush();
+      h.workspace().onSelect(81);
+      await h.flush();
+      const current = h.workspace();
+      assert.equal(current.documentRecoveryPanel, null);
+      if (!props.analystDesk || props.shared) assert.equal(current.signaturePanel, null);
+      else {
+        assert.equal(current.signaturePanel.type, components.AucoCreditReissue);
+        assert.equal(current.signaturePanel.props.creditId, 81);
+      }
+    } finally { h.unmount(); }
+  }
+});
 function approveButton(workspace) { return nodes(workspace.approvalPanel).find(node => node.type.name === "Button" && node.props.onClick?.name === "requestApproval"); }
 
 test("cambiar dos veces antes del render descarta respuestas fuera de orden y conserva identidad, fotos y acciones del seleccionado", async () => {

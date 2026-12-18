@@ -8,6 +8,7 @@ import type { AnalystCenterCase, AnalystCenterDetailResponse, AnalystCenterSearc
 import { isExcludedCarteraCreditState } from "@/lib/cartera-export";
 import styles from "./analyst-center.module.css";
 import CreditWelcomeVoiceResult from "../credit-welcome-voice-result";
+import AucoCreditReissue from "../auco-credit-reissue";
 
 const primaryModules = [
   { href: "/dashboard/aprobaciones?vista=analista", title: "Aprobaciones", icon: ClipboardList },
@@ -102,7 +103,8 @@ function AnalystAucoDestination({ draftId, clientName }: { draftId: number; clie
         if (!response.ok) return setDestination({ status: "error", message: aucoMessage(data?.error, failure) });
         if (data?.available === false) return setDestination({ status: "hidden" });
         if (data?.available !== true || typeof data.state !== "string" || typeof data.canSend !== "boolean" ||
-            (data.canSend && (typeof data.proof !== "string" || !data.proof.trim()))) {
+            (data.canSend && (typeof data.proof !== "string" || !/^[a-f0-9]{64}$/.test(data.proof) ||
+              typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix)))) {
           return setDestination({ status: "error", message: failure });
         }
         setDestination({
@@ -256,6 +258,7 @@ export default function AnalystCenter() {
   }
 
   const credit = detail?.item;
+  const aucoCredit = credit?.kind === "CREDIT" && credit.signature?.provider === "AUCO";
   const canImei = credit && (credit.capabilities.canChangeImei || credit.capabilities.canDispatchSignatureWithImei || credit.capabilities.canFinalizeImei || credit.capabilities.canConfirmReplacement);
   const canSignature = credit && (credit.capabilities.canUpdateContact || credit.capabilities.canSendSignature || credit.capabilities.canResendSignature || credit.capabilities.canRedirectPendingSignature);
   const canSadmin = credit?.kind === "CREDIT" && !isExcludedCarteraCreditState(credit.status);
@@ -298,8 +301,10 @@ export default function AnalystCenter() {
         {canSadmin && <Link href={`/dashboard/aprobaciones/sadmin?buscar=${encodeURIComponent(credit.numeroSadmin || credit.folio || credit.document || credit.number)}`}><Database aria-hidden="true" />Creación Sadmin<ArrowRight aria-hidden="true" /></Link>}
         <Link href={`/dashboard/aprobaciones/solicitudes/${caseId}`}><ClipboardList aria-hidden="true" />Ver solicitud<ArrowRight aria-hidden="true" /></Link>
       </div>
-      {(!canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
-      {(!canSignature && credit.capabilities.signatureReason) && <p className={styles.availability}>{credit.capabilities.signatureReason}</p>}
+      {(!aucoCredit && !canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
+      {(!aucoCredit && !canSignature && credit.capabilities.signatureReason) && <p className={styles.availability}>{credit.capabilities.signatureReason}</p>}
+      {aucoCredit && selected === `CREDIT-${credit.id}` &&
+        <AucoCreditReissue key={credit.id} creditId={credit.id} clientName={credit.clientName} />}
       {credit.kind === "DRAFT" && selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
         <AnalystAucoDestination key={credit.id} draftId={credit.id} clientName={credit.clientName} />}
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}

@@ -13,6 +13,7 @@ import { PAYMENT_FREQUENCY_OPTIONS } from "@/lib/credit-factory";
 import LastPdfPagePreview from "./last-pdf-page-preview";
 import ApprovalEvidenceCorrection from "./approval-evidence-correction";
 import ApprovalSignatureReissue from "./approval-signature-reissue";
+import AucoCreditReissue from "./auco-credit-reissue";
 import ApprovalSignedDocumentRecovery from "./approval-signed-document-recovery";
 import ApprovalCallRecording from "./approval-call-recording";
 import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
@@ -480,11 +481,18 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       onBack: backToList,
       onRetryDetail: () => { if (selectedId && !busy) void loadDetail(selectedId); },
       onUpdated: reloadAfterCorrection, onCorrectionBusy: setCorrectionBusy, onOpenSadmin,
-      documentRecoveryPanel: detail ? <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail}
+      documentRecoveryPanel: detail && detail.document.provider !== "AUCO" ? <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail}
         disabled={busy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setDocumentBusy} /> : null,
       callPanel: detail ? <><ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} compact readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />{!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} /> : null}</> : null,
       noveltyPanel: detail ? <ApprovalNoveltyPanel key={`approval-novelty:${detail.id}`} detail={detail} compact readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setNoveltyBusy} /> : null,
-      signaturePanel: detail ? <ApprovalSignatureReissue key={`approval-signature:${detail.id}`} detail={detail} compact sharedAccess={shared} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} /> : null,
+      signaturePanel: detail?.document.provider === "AUCO"
+        ? analystDesk && !shared && detail.id === selectedId
+          ? <AucoCreditReissue key={`auco:${detail.id}:${detail.review.revision}:${detail.review.reviewHash}`}
+              creditId={detail.id} clientName={detail.clienteNombre}
+              disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError || searchError)}
+              onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} />
+          : null
+        : detail ? <ApprovalSignatureReissue key={`approval-signature:${detail.id}`} detail={detail} compact sharedAccess={shared} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} /> : null,
       approvalPanel: detail && detail.review.required && detail.review.status === "PENDING" ? <Card data-approval-decision="true">
         <h2 className="flex items-center gap-2 font-semibold"><ShieldCheck size={18} aria-hidden="true" />Liquidación</h2>
         {detail.blockingReasons.length ? <><p className="mt-3 text-sm text-[var(--fp-muted)]">{detail.blockingReasons[0]}</p><details className="mt-3 text-sm"><summary className="min-h-10 cursor-pointer font-medium focus-visible:outline-2 focus-visible:outline-[var(--fp-graphite)]">Ver requisitos pendientes ({detail.blockingReasons.length})</summary><ul className="list-disc space-y-2 pb-2 pl-5 text-[var(--fp-danger)]">{detail.blockingReasons.map((reason, index) => <li key={index}>{reason}</li>)}</ul></details></> : <p className="mt-3 text-sm text-[var(--fp-muted)]">{detail.canApprove ? recordingRequired ? "Confirma el OK después de revisar los datos, las evidencias, la firma y la llamada." : "Confirma el OK después de revisar los datos, las evidencias y la firma." : "Actualiza el expediente para verificar los requisitos de aprobación."}</p>}
@@ -595,14 +603,16 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
           <div className={`grid items-start gap-6 ${detail.review.required ? "xl:grid-cols-[minmax(0,2fr)_minmax(20rem,1fr)]" : ""}`}>
             <Card role="region" aria-label="Documento firmado" className="min-w-0 p-4 sm:p-6">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 className="flex items-center gap-2 text-lg font-semibold"><FileText className="h-5 w-5" aria-hidden="true" />Documento firmado</h2></div>
-              {detail.document.available ? <><p className="mb-3 break-words text-sm text-[var(--fp-muted)]">{detail.document.fileName || "Documento de FirmaSeguro"}</p><LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}`} href={detail.document.href} folio={creditDisplayNumber(detail)} /></> : <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail} disabled={busy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setDocumentBusy} />}
+              {detail.document.available ? <><p className="mb-3 break-words text-sm text-[var(--fp-muted)]">{detail.document.fileName || (detail.document.provider === "AUCO" ? "Folio de AUCO" : "Documento de FirmaSeguro")}</p><LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}`} href={detail.document.href} folio={creditDisplayNumber(detail)} /></>
+                : detail.document.provider === "AUCO" ? <p>El folio de AUCO requiere verificación.</p>
+                : <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail} disabled={busy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setDocumentBusy} />}
             </Card>
 
             {detail.review.required ? <aside aria-label="Acciones de revisión" className="min-w-0 space-y-6">
               {!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} /> : null}
               <ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />
               {view === "pending" ? <ApprovalNoveltyPanel key={`approval-novelty:${detail.id}`} detail={detail} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setNoveltyBusy} /> : null}
-              {view === "pending" ? <ApprovalSignatureReissue key={`approval-signature:${detail.id}`} detail={detail} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} /> : null}
+              {view === "pending" && detail.document.provider !== "AUCO" ? <ApprovalSignatureReissue key={`approval-signature:${detail.id}`} detail={detail} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} /> : null}
             </aside> : null}
           </div>
 

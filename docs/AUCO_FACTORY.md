@@ -25,4 +25,12 @@ La activación requiere `AUCO_PRODUCTION_ENABLED` y `AUCO_PRODUCTION_WEBHOOKS_EN
 
 Ante una creación de resultado incierto, un estado reservado persistente o una alerta, no repetir el alta. Comparar el identificador interno y el reporte de AUCO bajo acceso autorizado. Escalar los casos pendientes. Las correcciones que obligan a emitir un contrato nuevo, como un cambio de IMEI, permanecen bloqueadas para AUCO hasta disponer de reemisión con el mismo proveedor. No cambiar el PDF firmado.
 
+## Correcciones desde Aprobaciones
+
+**Solicitudes abiertas.** Desde el Centro del analista, busca al titular por cédula y selecciona su solicitud. En WhatsApp de AUCO, usa «Gestionar envío» para registrar otro celular del mismo titular. Confirma la autorización con el cliente. La venta, el teléfono contractual y el correo permanecen iguales. Solo se admite un primer envío o el reemplazo de una invitación de WhatsApp que AUCO confirme en curso, sin intentos ni señales. La referencia anterior deja de servir en FINSER PAY. Esto no confirma que el enlace antiguo deje de abrir en AUCO. El cliente debe utilizar únicamente la invitación nueva.
+
+**Créditos finalizados.** Si el trazo de la firma es incorrecto, abre el crédito en Aprobaciones y selecciona «Enviar firma». Verifica el destino con el titular y registra el motivo. El cliente deberá realizar de nuevo la validación facial y la firma en el WhatsApp previamente verificado. No se puede introducir otro número en esta acción. Se usan los mismos bytes del folio original de seis páginas. Se conservan el archivo firmado inicialmente y las versiones sucesivas con su historial. Una modificación del contrato requiere otro procedimiento.
+
+La reemisión requiere un crédito de AUCO elegible para revisión y sin liquidación pagada. Al solicitarla se invalida la aprobación anterior y se impiden la aprobación y la liquidación mientras falta una firma válida. Ante un resultado incierto o bloqueado, evita un segundo envío y revisa el caso con AUCO. Una vez verificados el nuevo PDF, las seis marcas y el certificado, revisa el expediente y confirma nuevamente el OK si corresponde. Cada operación de AUCO puede afectar el saldo del plan.
+
 Referencias de AUCO para [AucoFace web](https://docs.auco.ai/sdk/aucoface), [consulta de la compañía](https://docs.auco.ai/api/company/get), [creación de la validación](https://docs.auco.ai/api/aucoface/create) y [carga del documento](https://docs.auco.ai/api/manager/documents/upload).

@@ -111,6 +111,7 @@ COPY --from=builder \
   /app/scripts/railway-predeploy.mjs \
   /app/scripts/setup-auco-webhook.sql \
   /app/scripts/setup-auco-factory.sql \
+  /app/scripts/setup-auco-reissue.sql \
   /app/scripts/ensure-auco-factory.mjs \
   /app/scripts/ensure-approval-operations-schema.mjs \
   /app/scripts/analyst-mora-schema.mjs \

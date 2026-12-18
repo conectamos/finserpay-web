@@ -83,7 +83,7 @@ export type ApprovalDetail = Omit<ApprovalListItem, "status" | "required"> & {
   canApprove: boolean;
   blockingReasons: string[];
   evidence: Array<{ key: string; label: string; available: boolean; href: string }>;
-  document: { processUuid: string | null; available: boolean; href: string; fileName: string | null };
+  document: { provider?: "AUCO" | "FIRMA_SEGURO"; processUuid: string | null; available: boolean; href: string; fileName: string | null };
 };
 
 export type ApprovalDataChanges = Partial<{

@@ -23,6 +23,7 @@ function load(file, mocks = {}) {
       if (name === "react/jsx-runtime") return { jsx: node, jsxs: node, Fragment: "fragment" };
       if (name === "react") return { useState: initial => [initial, () => {}], useRef: initial => ({ current: initial }), useEffect: () => {} };
       if (name === "next/link") return { default: stub("Link") };
+      if (name === "../auco-credit-reissue") return { default: stub("AucoCreditReissue") };
       if (name === "next/image") return { default: stub("Image") };
       if (name === "lucide-react") return icons;
       if (name === "@/lib/roles") return { isAdminRole: role => role === "ADMIN", isApprovalAnalystRole: role => role === "ANALISTA_APROBACION" };

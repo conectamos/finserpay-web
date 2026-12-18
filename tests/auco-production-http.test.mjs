@@ -138,6 +138,7 @@ for (const redirected of [false,true]) test(redirected
     };
     const modules={
       "node:crypto":crypto, "server-only":{}, "@/lib/prisma":{default:prisma},
+      "./reissue":{reconcileReissue:async()=>{}},
       "@/lib/firmaseguro-storage":{tryAcquireSolicitudOperationLock:async()=>({release:async()=>{}})},
       "./client":{createAucoCreditClient:()=>api},"./config":config,"./flow":flow,"./record":record,
       "./evidence":{...evidence,aucoPhase:id=>evidence.aucoPhase(id,adapter),
@@ -197,13 +198,15 @@ for (const redirected of [false,true]) test(redirected
         const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
         const exported={};
         runInNewContext(js,{exports:exported,require:name=>{assert.ok(name in modulesAU,name);return modulesAU[name]},
-          process,fetch,Buffer,Error,AbortSignal,Response,URL,Request,console});
+          process,fetch,Buffer,Error,Date,AbortSignal,Response,URL,Request,console});
         return exported;
       };
       let actor=22;
       modulesAU["@/lib/analyst-center-http"]={
         requireAnalystCenterActor:async()=>{if(!actor)throw Error("DENIED");return {id:actor}},
-        analystCenterQuery:req=>{if(new URL(req.url).search)throw Error("QUERY")},
+        analystCenterQuery:(req,allowed)=>{for (const key of new URL(req.url).searchParams.keys()) {
+          if(!allowed.includes(key))throw Error("QUERY");
+        }},
         analystCenterPrivateHeaders:{"cache-control":"private, no-store"},
         analystCenterErrorResponse:e=>Response.json({error:"blocked"},{status:e.message==="DENIED"?403:503}),
       };
@@ -271,6 +274,102 @@ for (const redirected of [false,true]) test(redirected
       assert.equal((await (await call()).json()).signed,true);
       assert.equal((await (await manage()).json()).available,false);
       assert.equal((await manage(edit)).status,409);
+
+      // Exercise the same archived PDF and verified WhatsApp after the credit is finalized.
+      await db.exec(`
+        CREATE TABLE "Usuario" ("id" integer PRIMARY KEY);
+        INSERT INTO "Usuario" VALUES (22);
+        CREATE TABLE "Aliado" ("id" integer PRIMARY KEY,"codigo" text);
+        INSERT INTO "Aliado" VALUES (1,'CLIENTE');
+        CREATE TABLE "Sede" ("id" integer PRIMARY KEY,"aliadoId" integer);
+        INSERT INTO "Sede" VALUES (1,1);
+        ALTER TABLE "Credito" ADD COLUMN "createdAt" timestamp, ADD COLUMN "estado" text,
+          ADD COLUMN "sedeId" int, ADD COLUMN "equalityService" text, ADD COLUMN "contratoSnapshot" jsonb,
+          ADD COLUMN "folio" text, ADD COLUMN "clienteDocumento" text, ADD COLUMN "imei" text;
+        CREATE TABLE "CreditApprovalPolicy" ("id" int, "activatedAt" timestamp);
+        INSERT INTO "CreditApprovalPolicy" VALUES (1,'2021-01-01');
+        CREATE TABLE "CreditApprovalReview" ("creditoId" int, "status" text, "revision" int);
+        INSERT INTO "CreditApprovalReview" VALUES (700,'APPROVED',1);
+        CREATE TABLE "LiquidacionAliadoCredito" ("creditoId" int);
+        CREATE TABLE "ApprovalOperationalContractVersion" ("creditoId" int, "status" text);
+        CREATE TABLE "CreditDeviceReplacement" ("creditId" int,"source" text,"status" text);
+        CREATE FUNCTION credit_approval_reject_history_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'IMMUTABLE'; END $$;
+        CREATE FUNCTION credit_approval_invalidate(k integer,why text) RETURNS void LANGUAGE sql AS $$
+          UPDATE "CreditApprovalReview" SET "status"='PENDING',"revision"="revision"+1 WHERE "creditoId"=k $$;
+      `);
+      await db.exec(sql("setup-auco-reissue.sql"));
+      const [firstRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+      const originalReceipt=record.openReceipt(firstRow);
+      const contract={ firma:{proveedorDigital:"AUCO",procesoUuid:firstRow.processUuid,borradorId:draft.id,
+        revision:firstRow.revision,sha256:originalReceipt.signed.sha}, financiero:{selloFinanciero:initial.snapshot.financialTermsSeal} };
+      await db.query(`INSERT INTO "Credito"("id","createdAt","estado","sedeId","contratoSnapshot","folio","clienteDocumento","imei")
+        VALUES(700,now(),'ACTIVO',1,$1::jsonb,$2,$3,$4)`,[JSON.stringify(contract),credit.folio,initial.documentNumber,draft.imei]);
+      assert.equal(await evidence.linkAucoEvidence(adapter,draft.id,700,firstRow.processUuid,firstRow.revision),true);
+      await db.query(`UPDATE "CreditoBorrador" SET "estado"='CERRADO',"creditoId"=700`);
+      prisma.$transaction=callback=>db.transaction(tx=>callback(transaction(tx)));
+      modulesAU["@/lib/credit-amortization-contract"]=await jiti.import("../lib/credit-amortization-contract.ts");
+      modulesAU["@/lib/credit-contract-imei"]=await jiti.import("../lib/credit-contract-imei.ts");
+      modulesAU["@/lib/auco/evidence"]=evidence;
+      modulesAU["./folio"]=await jiti.import("../lib/auco/folio.ts");
+      modulesAU["./server"]=exports;
+      modulesAU["@/lib/credit-approval"]={getCreditApprovalDetail:async()=>({
+        capabilities:{correctionBlockedReason:null},review:{revision:1},document:{available:true,processUuid:firstRow.processUuid},
+      })};
+      modulesAU["./credit-close"]=evaluateFile("lib/auco/credit-close.ts");
+      modulesAU["./reissue-document"]=evaluateFile("lib/auco/reissue-document.ts");
+      const reissue=evaluateFile("lib/auco/reissue.ts");
+      modules["./reissue"]=reissue;
+      modulesAU["@/lib/auco/reissue"]=reissue;
+      const route=evaluateFile("app/api/aprobaciones/centro/auco/credito/[id]/route.ts");
+      const again=(body,query="")=>{
+        const method=body?"POST":"GET";
+        return route[method](new Request(base+"/api/aprobaciones/centro/auco/credito/700"+query,
+          {method,headers:{origin:base,"content-type":"application/json"},body:body?JSON.stringify(body):undefined}),
+          {params:Promise.resolve({id:"700"})});
+      };
+      const view=await (await again()).json();
+      assert.equal(view.canSend,true,JSON.stringify(view));
+      assert.equal(view.suffix,"0002");
+      const requestAgain={action:"send",confirmed:true,proof:view.proof,reason:"Corregir trazo ilegible"};
+      assert.equal((await again({...requestAgain,phone:"3000000003"})).status,400);
+      assert.equal((await again({...requestAgain,reason:""})).status,400);
+      assert.equal((await again({...requestAgain,confirmed:false})).status,400);
+      actor=9;
+      assert.equal((await again(requestAgain)).status,409);
+      actor=22;
+      const delivery=[];
+      approved=false;
+      identity=undefined;
+      signed=false;
+      api.createFace=async x=>{assert.equal(x.phone,destination);delivery.push("identity");return {code:"NEWFACE123456789"}};
+      api.uploadDocument=async x=>{
+        assert.equal(x.phone,destination);
+        assert.equal(x.position.length,6);
+        assert.equal(digest(x.pdf),originalReceipt.original.sha);
+        delivery.push("sign");return {code:"NEWPDF0123",signerId:""};
+      };
+      modulesAU["./verify"].verifyAucoPdf=async()=>Buffer.from("%PDF-second-checked");
+      const submitted=await (await again(requestAgain)).json();
+      assert.equal(submitted.state,"FACE_PENDING",JSON.stringify(submitted));
+      assert.equal((await again(requestAgain)).status,409);
+      await assert.rejects(db.exec('INSERT INTO "LiquidacionAliadoCredito" VALUES (700)'),/SIGNATURE_REISSUE_PENDING/);
+      approved=true;
+      await exports.reconcileAuco(digest("veriface:NEWFACE123456789"),"veriface");
+      assert.equal((await (await again()).json()).state,"SIGN_PENDING");
+      signed=true;
+      await exports.reconcileAuco(digest("document:NEWPDF0123"),"document");
+      const finished=await (await again()).json();
+      assert.equal(finished.state,"SIGNED",JSON.stringify(finished));
+      assert.equal(finished.previous,true);
+      assert.equal((await again(requestAgain)).status,409);
+      assert.deepEqual(delivery,["identity","sign"]);
+      assert.equal(await (await again(undefined,"?original=1")).text(),"%PDF-synthetic-checked");
+      const [sameCredit]=await adapter.$queryRawUnsafe('SELECT * FROM "Credito"');
+      assert.deepEqual(sameCredit.contratoSnapshot,JSON.parse(JSON.stringify(contract)));
+      const updated=await modulesAU["./credit-close"].readAucoCreditDocument(sameCredit,adapter);
+      assert.equal(Buffer.from(updated.signedDocumentBase64,"base64").toString(),"%PDF-second-checked");
+      assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "CreditApprovalReview"'))[0].status,"PENDING");
       return;
     }
     approved=true;
