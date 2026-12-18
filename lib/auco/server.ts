@@ -108,13 +108,25 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone)};
 }
 
-async function mutate(id:number,action:Action,token?:string,system=false) {
+type Wake = { kind:"document"|"veriface"; hash:string };
+
+async function mutate(id:number,action:Action,token?:string,system?:Wake) {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
-  const lock=await tryAcquireSolicitudOperationLock(id);
+  let lock=await tryAcquireSolicitudOperationLock(id);
+  // The advisor may be polling while the approval webhook arrives. Only
+  // retry acquiring the lock, never a transition or a provider submission.
+  if (system?.kind==="veriface") {
+    for (const delay of [150, 400, 900, 1800]) {
+      if (lock) break;
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      lock=await tryAcquireSolicitudOperationLock(id);
+    }
+  }
   if(!lock) throw Error("AUCO_CONFLICT");
   try {
     const row=await byDraft(id);
+    if (system && (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
     const receipt=row.sealed?openReceipt(row):undefined;
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
@@ -128,11 +140,24 @@ async function mutate(id:number,action:Action,token?:string,system=false) {
     const draft=await prepare(id,receipt);
     if(action==="whatsapp" && (!token ||
         !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
-    return await transition({row,receipt,draft,action,actorId,token},{
+    const ports: Parameters<typeof transition>[1]={
       api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
       save:(target,state,data)=>writeReceipt(prisma,target,state,data),
       alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
-    });
+      originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
+    };
+    const status=await transition({row,receipt,draft,action,actorId,token},ports);
+    // Only a fresh face review or its matching webhook can start a comparison.
+    // A GET, an old advisor refresh and a document callback cannot authorize it.
+    if (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
+        status.state!=="REVIEW" || receipt.identityAt || receipt.signature || receipt.surnameReview ||
+        !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && system?.kind==="veriface"))) return status;
+    const { resumeAutomaticSurname }=await import("./analyst-surname");
+    const resumed=await resumeAutomaticSurname({
+      draftId:id, processUuid:row.processUuid, revision:status.revision,
+    },draft,ports.originalIdentity!);
+    if (!resumed) return status;
+    return await transition({...resumed,draft,action,actorId},ports);
   } finally { await lock.release() }
 }
 
@@ -144,8 +169,9 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
-      AND "state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')`;
-  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,true);
+      AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
+        OR ("state"='REVIEW' AND ${kind}::text='veriface' AND "docHash" IS NULL))`;
+  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash});
   else if (!rows.length) {
     const { reconcileReissue } = await import("./reissue");
     await reconcileReissue(hash, kind);

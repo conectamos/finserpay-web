@@ -7,7 +7,8 @@ import { createAucoCreditClient, type AucoSurnameReview } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { hasAlerts, writeReceipt } from "./evidence";
-import { transition } from "./flow";
+import { transition, type Prepared } from "./flow";
+import type { originalIdentityProof } from "./original-identity";
 import { fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 import { verifyAucoPdf } from "./verify";
@@ -47,6 +48,10 @@ async function selected(id: number) {
 
 async function inspect(id: number, actor: number) {
   if (!Number.isSafeInteger(actor) || actor <= 0) throw new SurnameReviewError(closed, 403);
+  return inspectEvidence(id);
+}
+
+async function inspectEvidence(id: number) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -125,6 +130,44 @@ async function resume(row: Selected, receipt: Receipt, expiresAt: number) {
   return updated;
 }
 
+type Inspected = NonNullable<Awaited<ReturnType<typeof inspectEvidence>>>;
+
+function matchesDraft({ receipt, checksum }: Inspected, draft: Prepared) {
+  const seal = readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
+  return seal && checksum === seal.checksum && draft.fingerprint === receipt.fingerprint &&
+    draft.signer.name === receipt.fullName && draft.signer.identification === receipt.documentNumber &&
+    draft.signer.phone === receipt.phone && draft.signer.email === receipt.email;
+}
+
+// Called only under the factory operation lock. The browser never supplies
+// a name, authorization, assessment or destination for this decision.
+export async function resumeAutomaticSurname(
+  expected: Pick<Row, "draftId" | "processUuid" | "revision">,
+  draft: Prepared,
+  originalIdentity: typeof originalIdentityProof,
+) {
+  const result = await inspectEvidence(expected.draftId);
+  if (!result || !matchesDraft(result, draft)) return null;
+  const { row, receipt, candidate, keys } = result;
+  const assessmentId = receipt.snapshot.dataCreditoAssessmentId;
+  if (row.processUuid !== expected.processUuid || row.revision !== expected.revision ||
+      typeof assessmentId !== "string" || !assessmentId || draft.snapshot.dataCreditoAssessmentId !== assessmentId ||
+      receipt.snapshot.creditRiskExceptionId || receipt.snapshot.manualSaleAuthorizationId) return null;
+  const originalProof = await originalIdentity(row.draftId, {
+    assessmentId, documentNumber: receipt.documentNumber, fullName: receipt.fullName,
+    registeredSurname: candidate.registeredSurname,
+  });
+  if (!originalProof || !/^[a-f0-9]{64}$/.test(originalProof)) return null;
+  await confirmOrganization(keys);
+  const reviewedAt = Date.now();
+  const expiresAt = receipt.startedAt + windowMs;
+  if (reviewedAt >= expiresAt || candidate.approvedAt > reviewedAt + 60000) return null;
+  receipt.surnameReview = {
+    ...candidate, method: "DATACREDITO", originalProof, reviewedAt, sourceRevision: row.revision,
+  };
+  return { row: await resume(row, receipt, expiresAt), receipt };
+}
+
 export async function approveAnalystSurname(id: number, actor: number, decision: Decision) {
   if (decision.confirmed !== true || !/^\d{13}\.[a-f0-9]{64}$/.test(decision.proof) ||
       !canonical(decision.surname) || decision.surname.length > 120) throw new SurnameReviewError(changed, 400);
@@ -143,10 +186,7 @@ export async function approveAnalystSurname(id: number, actor: number, decision:
       throw new SurnameReviewError("Los apellidos no coinciden con el registro. Revisa la cédula antes de continuar.", 400);
     }
     const draft = await prepare(id, receipt);
-    const seal = readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
-    if (!seal || result.checksum !== seal.checksum || draft.fingerprint !== receipt.fingerprint ||
-        draft.signer.name !== receipt.fullName || draft.signer.identification !== receipt.documentNumber ||
-        draft.signer.phone !== receipt.phone || draft.signer.email !== receipt.email) throw new SurnameReviewError(changed);
+    if (!matchesDraft(result, draft)) throw new SurnameReviewError(changed);
     await confirmOrganization(keys);
     const reviewedAt = Date.now();
     if (reviewedAt >= expiresAt || reviewedAt >= receipt.startedAt + windowMs) throw new SurnameReviewError(changed);

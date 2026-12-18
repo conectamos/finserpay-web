@@ -28,16 +28,17 @@ export type Receipt = {
   mobile?: Grant;
   face?: string;
   identityAt?: number;
-  // Written only by the nominal analyst route, inside the authenticated envelope.
+  // Existing manual decisions have no method field. Automatic ones bind the
+  // encrypted assessment to the same draft, without claiming a human approval.
   surnameReview?: {
-    actorId: number;
     reviewedAt: number;
     sourceRevision: number;
     approvedAt: number;
     digest: string;
     registeredSurname: string;
     readSurname: string;
-  };
+  } & ({ method?: "ANALYST"; actorId: number } |
+       { method: "DATACREDITO"; originalProof: string });
   original?: { folio: string; name: string; bytes: string; sha: string };
   signature?: { code: string; signerId: string };
   signed?: { bytes: string; sha: string; at: number };
