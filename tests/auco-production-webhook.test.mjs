@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { PGlite } from "@electric-sql/pglite";
+import ts from "typescript";
+import * as hooks from "../lib/auco/production-webhook.ts";
+
+const secret = "q".repeat(43);
+const config = Object.freeze({
+  NODE_ENV:"production", RAILWAY_ENVIRONMENT_NAME:"production", RAILWAY_SERVICE_NAME:"finserpay-web",
+  AUCO_PRODUCTION_ENABLED:"true", AUCO_PRODUCTION_WEBHOOKS_ENABLED:"true",
+  AUCO_PRODUCTION_WEBHOOK_URL:hooks.AUCO_WEBHOOK_URL, AUCO_PRODUCTION_WEBHOOK_SECRET:secret,
+});
+const code = "TEST_DOC01";
+const face = {type:"veriface",code:"TEST_PERSON_TEST",finish:true,status:"APPROVED"};
+const signed = {code,status:"FINISH"};
+const post = (body,opts={}) => new Request(hooks.AUCO_WEBHOOK_URL+(opts.suffix??""),{
+  method:"POST",
+  headers:{"Content-Type":"application/json",Authorization:"Bearer "+secret,...opts.headers},
+  body:typeof body==="string"?body:JSON.stringify(body)
+});
+async function send(body,overrides={},opts={}){
+  const events=[];
+  const result=await hooks.receiveAucoWebhook(post(body,opts),{...config,...overrides},async e=>{events.push(e)});
+  assert.equal(result.headers.get("Cache-Control"),"no-store");
+  assert.deepEqual(await result.json(),{ok:result.status===200});
+  assert.equal(events.length,result.status===200?1:0);
+  return {status:result.status, event:events[0]};
+}
+
+test("desactivado por defecto, solo el servicio web con ambas banderas puede recibir avisos", async()=>{
+  for(const settings of [
+    {},{...config,AUCO_PRODUCTION_ENABLED:"false"},{...config,AUCO_PRODUCTION_WEBHOOKS_ENABLED:"false"},
+    {...config,AUCO_STAGE_ENABLED:"true"},{...config,NODE_ENV:"test"},{...config,RAILWAY_ENVIRONMENT_NAME:"stage"},
+    {...config,RAILWAY_SERVICE_NAME:"firma-portal-browser"},{...config,AUCO_PRODUCTION_WEBHOOK_URL:"https://example.invalid"}
+  ]){
+    const never=new Proxy({},{get(){throw Error("No se debe leer la solicitud") }});
+    const response=await hooks.receiveAucoWebhook(never,settings,async()=>assert.fail());
+    assert.equal(response.status,404);
+  }
+});
+test("autenticación obligatoria, sin claves del proveedor ni secretos en la URL",async()=>{
+  for(const authorization of ["","Bearer "+"x".repeat(43),"Basic "+secret,"Bearer "+secret+", Bearer "+secret]){
+    assert.equal((await send(signed,{}, {headers:{Authorization:authorization}})).status,401);
+  }
+  for(const set of [{AUCO_PRODUCTION_WEBHOOK_SECRET:""},{AUCO_PRODUCTION_WEBHOOK_SECRET:"too-short"},
+    {AUCO_PRODUCTION_PUBLIC_KEY:secret},{AUCO_PRODUCTION_PRIVATE_KEY:secret}])
+    assert.equal((await send(signed,set)).status,503);
+  assert.equal((await send(signed,{}, {suffix:"?token=x"})).status,400);
+});
+test("limita el cuerpo recibido, exige JSON y rechaza estados ambiguos",async()=>{
+  assert.equal((await send(signed,{}, {headers:{"content-type":"text/plain"}})).status,415);
+  assert.equal((await send(signed,{}, {headers:{"content-length":"1048577"}})).status,413);
+  assert.equal((await send("x".repeat(1048577))).status,413);
+  for(const bad of ["{",null,[],{...face,finish:"true"},{...face,status:"FINISH"},{...signed,type:"other"},
+    {status:"APPROVED",code},{status:"FINISH"},{...signed,code:" "},{...signed,code:"x/y"}]){
+    assert.equal((await send(bad)).status,400);
+  }
+});
+test("separa avisos de identidad, firma individual y cierre sin permitir un dictamen del cliente",async()=>{
+  const cases=[
+    [face,false],[{...face,finish:false},true],[{...face,status:"VALIDATED"},true],
+    [{...face,status:"INVALIDATED"},true],[{...face,status:"BLOCKED"},true],
+    [signed,false],[{...signed,status:"CREATE"},false],[{...signed,status:"NOTIFICATION"},false],
+    [{...signed,status:"EXPIRED"},true],[{...signed,status:"REJECT"},true],
+    [{status:"BLOCKED"},true],[{status:"REJECTED"},true],
+    [{...signed,signals:[{severity:"ALERT"}]},true],[{...face,signals:[{severity:"REPORT"}]},true],
+    [{...face,signals:[{severity:"INFO"}]},false],[{...face,signals:"unexpected"},true]
+  ];
+  for(const [input,flag] of cases){
+    const {event}=await send({...input,canAdvance:true,approved:true});
+    assert.equal(event.needsReview,flag);
+    assert.equal(event.status,input.status);
+    assert.equal(event.kind,input.type??"document");
+    assert.equal(event.processHash,input.code?createHash("sha256").update(event.kind+":"+input.code).digest("hex"):null);
+    assert.deepEqual(Object.keys(event).sort(),["eventKey","finished","kind","needsReview","processHash","status"]);
+  }
+  assert.notEqual((await send({...signed,status:"NOTIFICATION"})).event.eventKey,(await send(signed)).event.eventKey);
+  assert.notEqual((await send(signed)).event.eventKey,(await send({...signed,signals:[{severity:"ALERT"}]})).event.eventKey);
+});
+
+function route(env,db) {
+  const source=readFileSync(new URL("../app/api/auco/webhook/route.ts",import.meta.url),"utf8");
+  const code=ts.transpileModule(source,{compilerOptions:{
+    target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.CommonJS,esModuleInterop:true
+  }}).outputText;
+  const exports={};
+  runInNewContext(code,{exports,process:{env},require(name){
+    if(name==="@/lib/auco/production-webhook")return hooks;
+    if(name==="@/lib/prisma")return db();
+    throw Error("Unexpected dependency");
+  }});
+  return exports.POST;
+}
+test("POST real con PostgreSQL efímero, sin red, datos de clientes ni cambios en tablas del negocio",async()=>{
+  let connections=0;
+  const disabled=route({...config,AUCO_PRODUCTION_WEBHOOKS_ENABLED:"false"},()=>{connections++;throw Error()});
+  assert.equal((await disabled(post(signed))).status,404);
+  assert.equal(connections,0);
+  const db=new PGlite();
+  try {
+    const ddl=readFileSync(new URL("../scripts/setup-auco-webhook.sql",import.meta.url),"utf8");
+    const endpoint=route(config,()=>({$executeRaw:async (parts,...values)=>{
+      const sql=parts.map((part,i)=>i===0?part:"$"+i+part).join("");
+      return db.query(sql,values);
+    }}));
+    const failed=await endpoint(post(signed));
+    assert.equal(failed.status,503);
+    assert.deepEqual(await failed.json(),{ok:false});
+    await db.exec(ddl);
+    await db.exec(ddl);
+    const notices=[
+      {...signed,url:"https://example.invalid/secret-link",signer:{name:"TESTNAME",email:"private@example.invalid"}},
+      {...signed,url:"https://example.invalid/other-link"},face,{...face,data:{name:"TESTNAME",image:"photo-data"}},
+      {...signed,status:"NOTIFICATION",signer:{id:"participant1"}},
+      {...signed,status:"NOTIFICATION",signer:{id:"participant2"}},
+      {status:"BLOCKED",signer:{id:"participant1"}}
+    ];
+    const receipts=await Promise.all(notices.map(body=>endpoint(post(body))));
+    for(const r of receipts)assert.equal(r.status,200);
+    const {rows}=await db.query('SELECT * FROM public."AucoWebhookInbox"');
+    assert.equal(rows.length,5);
+    assert.equal(rows.filter(r=>r.status==="NOTIFICATION").length,2);
+    assert.equal(rows.filter(r=>r.processHash===null && r.needsReview===true).length,1);
+    assert.doesNotMatch(JSON.stringify(rows),/TESTNAME|example\.invalid|secret-link|participant|photo-data|TEST_DOC01|TEST_PERSON_TEST/);
+  }finally{await db.close()}
+});

@@ -22,6 +22,7 @@ function mount(options={}){
     useRef(value){const index=cursor++;slots[index]??={current:value};return slots[index];},
     useId(){const index=cursor++;slots[index]??={id:`phone-popover-${index}`};return slots[index].id;},
     useCallback(fn,deps){const index=cursor++;if(!slots[index]||changed(slots[index].deps,deps))slots[index]={fn,deps};return slots[index].fn;},
+    useMemo(fn,deps){const index=cursor++;if(!slots[index]||changed(slots[index].deps,deps))slots[index]={value:fn(),deps};return slots[index].value;},
     useEffect(fn,deps){const index=cursor++;if(!slots[index]||changed(slots[index].deps,deps))effects.push(()=>{slots[index]?.cleanup?.();slots[index]={deps,cleanup:fn()};});},
   };
   const bus=events=>({addEventListener(name,fn){if(!events.has(name))events.set(name,new Set());events.get(name).add(fn);},removeEventListener(name,fn){events.get(name)?.delete(fn);}});
@@ -118,4 +119,31 @@ test("sin callbacks se conserva texto plano; disabled impide acciones y React ma
   const f=mount({onOpenPhone:undefined,onOpenConversation:undefined});assert.equal(text(f.tree),message);assert.equal(f.trigger(0),undefined);f.unmount();
   const disabled=mount({disabled:true});assert.equal(disabled.trigger(0).props.disabled,true);await disabled.open();assert.equal(disabled.popover(),undefined);assert.equal(disabled.calls.length,0);disabled.unmount();
   const html=mount({text:'<img src=x onerror="enviar()">\nhttps://finserpay.com/clientes'});assert.equal(text(html.tree),'<img src=x onerror="enviar()">\nhttps://finserpay.com/clientes');assert.equal(html.all().some(node=>node.type==="img"||node.props.dangerouslySetInnerHTML),false);html.unmount();
+});
+
+test("el formato de WhatsApp usa elementos de texto, conserva saltos y muestra el final de un mensaje largo",()=>{
+  const code = "```línea 1\nlínea 2```";
+  const longText = "Detalles del pago. ".repeat(120) + "Fin del mensaje.";
+  const f = mount({text: `*Pago _confirmado_*\n\n~Pendiente~\n${code}\nReferencia ` + "`ABC`\n" + longText});
+  const parts = f.all();
+  assert.equal(text(parts.find(node=>node.type==="strong")),"Pago confirmado");
+  assert.equal(text(parts.find(node=>node.type==="em")),"confirmado");
+  assert.equal(text(parts.find(node=>node.type==="s")),"Pendiente");
+  assert.deepEqual(parts.filter(node=>node.type==="code").map(text),["línea 1\nlínea 2","ABC"]);
+  assert.equal(text(f.tree),"Pago confirmado\n\nPendiente\nlínea 1\nlínea 2\nReferencia ABC\n" + longText);
+  f.unmount();
+});
+
+test("las marcas inválidas y las URL quedan literales, y la negrita conserva el contexto de los números",async()=>{
+  const message = "2*3*4 y **literal**.\nDocumento: *3001234567*\nLlama a *300 987 6543*\nhttps://ejemplo.test/*ruta*\n`3001234567`\n*incompleta";
+  const f = mount({text:message});
+  assert.deepEqual(f.all().filter(node=>node.type==="strong").map(text),["3001234567","300 987 6543"]);
+  assert.equal(text(f.tree),message.replace("*3001234567*","3001234567").replace("*300 987 6543*","300 987 6543").replace("`3001234567`","3001234567"));
+  assert.equal(f.trigger(0).props["aria-label"],`Opciones para ${otherPhone}`);
+  assert.equal(f.trigger(1),undefined);
+  await f.open();
+  f.button("Abrir chat").props.onClick();
+  await f.flush();
+  assert.deepEqual(f.calls,[otherPhone]);
+  f.unmount();
 });

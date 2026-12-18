@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
+import { installAttentionPaymentReceiptSchema } from "../scripts/atencion-payment-receipt-schema.mjs";
+import { installPaymentAppliedReceiptSchema, paymentAppliedReceiptSchemaStatements } from "../scripts/payment-applied-receipt-schema.mjs";
 
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -117,6 +119,58 @@ async function fixture(t,opts={}){
   const queue=async(id,actor=central,data={})=>meta.queueReply(actor,id,await input(id,data));
   return {db,database,meta,legacy,ingest,assign,input,queue,queries,advance:ms=>{clock=new Date(clock.getTime()+ms)}};
 }
+
+test("el historial marca recibos del sistema por el envío exacto, sin atribuir mensajes humanos ni de otra línea o conversación",async t=>{
+  const f=await fixture(t);
+  const chat=await f.ingest();
+  await f.assign(chat.id);
+  const differentChat=await f.ingest(inbound({from:"573009999999",phone:"+573009999999"}));
+  const foreignLine="1234567890";
+  const insertMessage=async (suffix,phoneNumberId=scope.phoneNumberId,direction="outbound",author="Sistema FINSER PAY")=>{
+    const id=randomUUID(),wamid=`wamid.${suffix}`;
+    await f.db.query(`INSERT INTO "AttentionMessage"
+      (id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId","deliveryStatus")
+      VALUES($1,$2,$3,$4,'Recibo de prueba',$5,$6,$7,$8,'read')`,
+    [id,chat.id,suffix,direction,instant,author,wamid,phoneNumberId]);
+    return {id,wamid};
+  };
+  const human=await insertMessage("human-named-system");
+  await f.db.exec('CREATE TABLE "CreditoAbono"(id integer PRIMARY KEY); INSERT INTO "Credito"(id) VALUES(7); INSERT INTO "CreditoAbono" VALUES(11),(12)');
+  await f.db.exec(paymentAppliedReceiptSchemaStatements[0]);
+  const oldDetail=await f.legacy.getAttentionDetail(analyst,chat.id);
+  assert.equal(oldDetail.messages.find(message=>message.id===human.id).system,undefined);
+
+  await installAttentionPaymentReceiptSchema(f.db);
+  await installPaymentAppliedReceiptSchema(f.db);
+  const jobId=randomUUID();
+  await f.db.query(`INSERT INTO "AttentionPaymentReceiptJob"
+    (id,"conversationId","phoneNumberId","wabaId","contactId","inboundWamid","inboundAt",day,"inboundVersion","expectedVersion","conversationFingerprint")
+    VALUES($1,$2,$3,$4,$5,'wamid.synthetic-inbound',$6,'2026-10-30',1,1,'test')`,
+  [jobId,chat.id,scope.phoneNumberId,scope.wabaId,contact,instant]);
+  const requested=await insertMessage("receipt-requested",scope.phoneNumberId,"outbound","WhatsApp Business");
+  const wrongConversation=await insertMessage("receipt-wrong-conversation");
+  const wrongLine=await insertMessage("receipt-wrong-line",foreignLine);
+  const inboundMessage=await insertMessage("receipt-inbound",scope.phoneNumberId,"inbound");
+  for(const [message,conversationId] of [[requested,chat.id],[wrongConversation,differentChat.id],[wrongLine,chat.id],[inboundMessage,chat.id]]){
+    await f.db.query(`INSERT INTO "AttentionPaymentReceiptOutbox"
+      (id,"jobId","conversationId","operationKey","phoneNumberId","wabaId","contactId",kind,"creditId","paymentId",
+       fingerprint,"identityFingerprint",status,wamid,"messageId",text)
+      VALUES($1,$2,$3,$4,$5,$6,$7,'RECEIPT',7,11,'test','test','READ',$8,$9,'Recibo de prueba')`,
+    [randomUUID(),jobId,conversationId,message.wamid,scope.phoneNumberId,scope.wabaId,contact,message.wamid,message.id]);
+  }
+  const applied=await insertMessage("receipt-applied");
+  const appliedWrongLine=await insertMessage("receipt-applied-wrong-line",foreignLine);
+  for(const [paymentId,message] of [[11,applied],[12,appliedWrongLine]]){
+    await f.db.query(`INSERT INTO "PaymentAppliedReceipt"
+      (id,"paymentId","creditId",source,status,wamid,"conversationId","messageId") VALUES($1,$2,7,'MANUAL','READ',$3,$4,$5)`,
+    [randomUUID(),paymentId,message.wamid,chat.id,message.id]);
+  }
+  const detail=await f.legacy.getAttentionDetail(analyst,chat.id);
+  assert.deepEqual(detail.messages.filter(message=>message.system).map(message=>message.id).sort(),[requested.id,applied.id].sort());
+  assert.ok(detail.messages.filter(message=>message.system).every(message=>message.deliveryStatus==="read"));
+  assert.ok(!JSON.stringify(detail).includes(requested.wamid));
+  await assert.rejects(f.legacy.getAttentionDetail(other,chat.id),{status:404});
+});
 
 test("el botón encola dentro de la misma transacción y un webhook duplicado no encola otra solicitud",async t=>{
   const queued=[];const f=await fixture(t,{onPaymentReceiptRequested:async(db,input)=>{

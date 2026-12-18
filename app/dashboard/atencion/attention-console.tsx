@@ -147,19 +147,47 @@ type MessagePhoneActions = {
   disabled: boolean;
   contextKey: string;
 };
-function MessageContent({ text, dapta, media, mediaReady, phoneActions, deliveryStatus, compactTemplate = false }: { text: string; dapta: boolean; media?: AttentionMessage["attachment"]; mediaReady?: () => void; phoneActions?: MessagePhoneActions; deliveryStatus?: AttentionMessage["deliveryStatus"]; compactTemplate?: boolean }) {
+function MessageContent({ text, dapta, media, mediaReady, phoneActions, deliveryStatus, compactTemplate = false }: {
+  text: string;
+  dapta: boolean;
+  media?: AttentionMessage["attachment"];
+  mediaReady?: () => void;
+  phoneActions?: MessagePhoneActions;
+  deliveryStatus?: AttentionMessage["deliveryStatus"];
+  compactTemplate?: boolean;
+}) {
+  const body = text && <p data-attention="message-text"><AttentionMessageText text={text} {...phoneActions} /></p>;
+
   if (media) {
     const url = privateMediaUrl(media.url);
-    const name = media.fileName || ({ image: "Imagen", sticker: "Sticker", audio: "Audio", video: "Video", document: "Documento" }[media.kind]);
-    return <div className={styles.nativeMedia}>{url ? <>
-      {(media.kind === "image" || media.kind === "sticker") && <MediaImage key={url} url={url} name={name} onLoad={mediaReady} />}
-      {media.kind === "audio" && <audio controls preload="none" src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este audio.</audio>}
-      {media.kind === "video" && <video controls preload="none" playsInline src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este video.</video>}
-      {(!compactTemplate || (media.kind !== "image" && media.kind !== "sticker")) && <a href={url} target={media.kind === "image" || media.kind === "sticker" ? undefined : "_blank"} download={media.kind === "image" || media.kind === "sticker" ? name : undefined} rel="noopener noreferrer" className={styles.mediaDownload}><Download aria-hidden="true" size={16} />{media.kind === "document" ? name : media.kind === "image" || media.kind === "sticker" ? "Descargar imagen" : "Abrir o descargar archivo"}</a>}
-    </> : <div className={styles.mediaUnavailable}><FileText aria-hidden="true" size={20} /><span>{name}<small>{deliveryStatus === "failed" ? "El archivo no se envió." : "El archivo todavía no está disponible."}</small></span></div>}{text && <p><AttentionMessageText text={text} {...phoneActions} /></p>}</div>;
+    const { kind } = media;
+    const name = media.fileName || ({ image: "Imagen", sticker: "Sticker", audio: "Audio", video: "Video", document: "Documento" }[kind]);
+    const image = kind === "image" || kind === "sticker";
+    const pdf = kind === "document" && (media.mimeType === "application/pdf" || /\.pdf$/i.test(name));
+    const FileIcon = kind === "audio" ? Mic : kind === "video" ? Video : image ? ImageIcon : FileText;
+    const showAttachment = kind !== "sticker" && !(compactTemplate && kind === "image");
+
+    return <div className={`${styles.nativeMedia} ${chatSkin.mediaContent}`} data-media-kind={kind}>
+      {kind === "document" && body}
+      {url ? <>
+        {image && <MediaImage key={url} url={url} name={name} onLoad={mediaReady} sticker={kind === "sticker"} />}
+        {kind === "audio" && <audio controls preload="none" src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este audio.</audio>}
+        {kind === "video" && <video controls preload="none" playsInline src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este video.</video>}
+        {kind !== "document" && body}
+        {showAttachment && <div data-attention="attachment-row" className={chatSkin.attachmentRow}>
+          <span className={chatSkin.attachmentIcon} data-pdf={pdf}><FileIcon aria-hidden="true" size={20} /></span>
+          <span className={chatSkin.attachmentName} title={name}>{name}</span>
+          <a className={chatSkin.attachmentDownload} href={url} download={name} aria-label={`Descargar ${name}`}><Download aria-hidden="true" size={16} /><span>Descargar</span></a>
+        </div>}
+      </> : <>
+        <div className={styles.mediaUnavailable}><FileIcon aria-hidden="true" size={20} /><span>{name}<small>{deliveryStatus === "failed" ? "El archivo no se envió." : "El archivo todavía no está disponible."}</small></span></div>
+        {kind !== "document" && body}
+      </>}
+    </div>;
   }
+
   const attachment = dapta ? /^\[(Imagen|Audio|Video|Documento|Sticker) de WhatsApp(?: · [^\]]*)?\]$/.exec(text) : null;
-  if (!attachment) return <p><AttentionMessageText text={text} {...phoneActions} /></p>;
+  if (!attachment) return body || null;
   const kind = attachment[1];
   const Icon = kind === "Audio" ? Mic : kind === "Video" ? Video : kind === "Imagen" || kind === "Sticker" ? ImageIcon : FileText;
   return <div className={styles.mediaCard}><span className={styles.mediaIcon}><Icon aria-hidden="true" size={25} /></span><div><strong>{kind} de WhatsApp</strong><p>Consulta el archivo en la bandeja de Dapta.</p><a href={DAPTA_INBOX_URL} target="_blank" rel="noopener noreferrer">Ver en Dapta <ExternalLink aria-hidden="true" size={14} /></a></div></div>;
@@ -173,12 +201,12 @@ function AttentionMessageQuote({ message, messages, log }: { message: AttentionM
     if (target && log.current?.contains(target)) { target.scrollIntoView({ block: "center", behavior: "auto" }); target.focus({ preventScroll: true }); }
   } : undefined} />;
 }
-function MediaImage({ url, name, onLoad }: { url: string; name: string; onLoad?: () => void }) {
+function MediaImage({ url, name, onLoad, sticker = false }: { url: string; name: string; onLoad?: () => void; sticker?: boolean }) {
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [viewing, setViewing] = useState(false);
   if (failed) return <div className={styles.mediaUnavailable}><ImageIcon aria-hidden="true" size={20} /><div><span role="status">{name}<small>No se pudo cargar la imagen. Puedes reintentar o abrir el archivo.</small></span><Button type="button" variant="secondary" onClick={() => { setAttempt(value => value + 1); setFailed(false); }}><RefreshCw aria-hidden="true" size={16} />Reintentar imagen</Button></div></div>;
-  return <><button type="button" className={styles.imageTrigger} aria-label={`Abrir ${name}`} aria-haspopup="dialog" aria-expanded={viewing} onClick={() => setViewing(true)}><Image key={attempt} src={url} unoptimized width={640} height={480} alt={name} onLoad={onLoad} onError={() => { setFailed(true); onLoad?.(); }} className={styles.messageImage} /></button>{viewing && <AttentionImageViewer url={url} name={name} onClose={() => setViewing(false)} />}</>;
+  return <><button type="button" className={styles.imageTrigger} aria-label={`Abrir ${name}`} aria-haspopup="dialog" aria-expanded={viewing} onClick={() => setViewing(true)}><Image key={attempt} src={url} unoptimized width={640} height={480} alt={name} onLoad={onLoad} onError={() => { setFailed(true); onLoad?.(); }} className={sticker ? chatSkin.stickerImage : styles.messageImage} /></button>{viewing && <AttentionImageViewer url={url} name={name} onClose={() => setViewing(false)} />}</>;
 }
 const deliveryNames = { pending: "Pendiente", queued: "En cola", sending: "En proceso", accepted: "Aceptado por WhatsApp", sent: "Enviado", delivered: "Entregado", read: "Leído", failed: "No enviado", uncertain: "Envío por confirmar" } as const;
 function MessageDelivery({ message }: { message: AttentionMessage }) {
@@ -1083,7 +1111,9 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
         const previous = detail.messages[index - 1];
         const outbound = message.direction === "outbound";
         const template = outbound ? message.template : null;
-        const showAuthor = outbound && (Boolean(template) || !previous || previous.direction !== "outbound" || previous.author !== message.author);
+        const sticker = message.attachment?.kind === "sticker" && !message.text.trim();
+        const kind = template ? "template" : sticker ? "sticker" : message.system === true && outbound ? "system" : "text";
+        const showAuthor = outbound && !sticker && (Boolean(template) || kind === "system" || !previous || previous.direction !== "outbound" || previous.author !== message.author);
         const phoneActions: MessagePhoneActions = {
           onOpenPhone: lookupPhoneChat,
           onOpenConversation: id => openPhoneChat(id, detail.conversation.id),
@@ -1092,10 +1122,10 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
         };
         return <Fragment key={message.id}>
           {(!previous || messageDay(message.sentAt) !== messageDay(previous.sentAt)) && <div data-attention="day" className={chatSkin.day}><span>{date(message.sentAt, true)}</span></div>}
-          <article id={`attention-message-${message.id}`} tabIndex={-1} data-attention="message" data-direction={message.direction} data-template={Boolean(template)} className={`${styles.message} ${outbound ? styles.outbound : ""}`}>
+          <article id={`attention-message-${message.id}`} tabIndex={-1} data-attention="message" data-direction={message.direction} data-template={Boolean(template)} data-message-kind={kind} className={`${styles.message} ${outbound ? styles.outbound : ""}`}>
             {showAuthor && (template
               ? <header className={chatSkin.templateAuthor}><Sparkles aria-hidden="true" size={17} /><strong>{message.author || "Equipo FINSER PAY"}</strong></header>
-              : <span>{message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</span>)}
+              : <span>{kind === "system" ? "Sistema FINSER PAY" : message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</span>)}
             <AttentionMessageQuote message={message} messages={detail.messages} log={messageLog} />
             {message.forwarded && <small className={styles.muted}>Reenviado</small>}
             <MessageContent text={template ? template.body ?? (template.footer ? "" : message.text) : message.text} deliveryStatus={message.deliveryStatus} media={message.attachment} mediaReady={keepLatestAfterMedia} phoneActions={phoneActions} dapta={detail.conversation.channel === "whatsapp" && Boolean(detail.conversation.externalId)} compactTemplate={Boolean(template)} />
@@ -1103,14 +1133,14 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
             {template && template.buttons.length > 0 && <ul className={chatSkin.templateButtons} aria-label="Botones recibidos por el cliente">
               {template.buttons.map((label, position) => <li key={`${position}:${label}`}><span>{label}</span><ChevronRight aria-hidden="true" size={15} /></li>)}
             </ul>}
-            <div data-attention="message-meta" className={styles.messageMeta}>
+            <footer data-attention="message-meta" className={styles.messageMeta}>
               <time dateTime={message.sentAt} title={date(message.sentAt)}>{time(message.sentAt)}</time>
               <MessageDelivery message={message} />
               <AttentionMessageActions message={message} disabled={busy || syncing || workBusy || historyLocked} canReply={message.canReplyTo === true && historyCanReply} canForward={message.canForward === true && detail.permissions.manage}
                 onReply={() => { if (message.canReplyTo && !busyRef.current && replyWindowOpen(detail)) changeReply(detail.conversation.id, { replyTo: { id: message.id, author: message.direction === "inbound" ? contactName(detail.conversation) : message.author || "Equipo FINSER PAY", text: message.text, ...(message.attachment ? { attachment: { kind: message.attachment.kind, fileName: message.attachment.fileName } } : {}) } }); }}
                 onForward={() => { if (message.canForward && !busyRef.current) setForwardSource({ conversationId: detail.conversation.id, contactName: contactName(detail.conversation), message }); }}
                 onSaveSticker={message.attachment?.kind === "sticker" && privateMediaUrl(message.attachment.url) ? () => setSaveStickerSource({ conversationId: detail.conversation.id, message }) : undefined} />
-            </div>
+            </footer>
           </article>
         </Fragment>;
       }) : <DashboardEmpty icon={MessageCircle} title={detail.conversation.channel === "internal" ? "Gestión interna" : "Historial pendiente de sincronización"} text={detail.conversation.channel === "internal" ? "Registra el seguimiento en notas y tareas de la ficha." : "Los mensajes aparecerán al actualizar el canal de WhatsApp."} />}
