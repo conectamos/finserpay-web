@@ -166,6 +166,73 @@ test("Un fallo temporal permite consultar de nuevo. La identidad contradictoria 
   await assert.rejects(run("continue",phone.session.token),/AUCO_ACCESS/);
   assert.equal(events.includes("POST_SIGN"),false);
 });
+test("WhatsApp continúa con la firma solo al confirmar identidad y vincula el ID tardío sin repetir envíos",async()=>{
+  const {run,ports,events,state}=trial();
+  ports.whatsapp=true;
+  delete ports.sdk;
+  const {phone}=state.draft.signer;
+  const original=ports.api.createFace;
+  ports.api.createFace=async input=>{
+    assert.equal(input.phone,phone);assert.equal(input.channel,"whatsapp");
+    assert.ok(state.receipt.contactAuthorizedAt);assert.equal(state.receipt.consentAt,undefined);
+    events.push("POST_ID");return {code:"ABCDEF1234567890"};
+  };
+  const launch=await run("whatsapp");
+  assert.equal(launch.state,"FACE_PENDING");
+  assert.equal(launch.channel,"whatsapp");
+  assert.equal(launch.frame,undefined);
+  assert.equal(launch.qr,undefined);
+  assert.equal(launch.mobileLink,undefined);
+  assert.equal(launch.mobileActive,false);
+  assert.equal(launch.ticketActive,false);
+  assert.equal((await run("whatsapp")).state,"FACE_PENDING");
+  await assert.rejects(run("share"),/AUCO_CONFLICT/);
+  ports.api.createFace=original;
+  const read=ports.api.getFace,send=ports.api.uploadDocument;
+  ports.api.getFace=async()=>({status:"INPROGRESS"});
+  assert.equal((await run("refresh")).state,"FACE_PENDING");
+  assert.equal(events.includes("POST_SIGN"),false);
+  ports.api.getFace=async input=>{
+    assert.equal(input.phone,phone);assert.equal(input.channel,"whatsapp");
+    return read(input);
+  };
+  ports.api.uploadDocument=async input=>{
+    assert.equal(input.phone,phone);assert.equal(input.channel,"whatsapp");
+    return {...await send(input),signerId:""};
+  };
+  const sent=await run("refresh");
+  assert.equal(sent.state,"SIGN_PENDING");
+  assert.equal(sent.frame,undefined);
+  const result=ports.api.getDocument;
+  ports.api.getDocument=async input=>{
+    assert.equal(input.signerId,"");assert.equal(input.phone,phone);assert.equal(input.channel,"whatsapp");
+    return {status:"CREATED",signerStatus:"PENDING",signerId:created.signerId};
+  };
+  assert.equal((await run("refresh")).state,"SIGN_PENDING");
+  assert.equal(state.receipt.signature.signerId,created.signerId);
+  ports.api.getDocument=result;
+  ports.api.getRoadmap=async input=>{
+    assert.equal(input.phone,phone);assert.equal(input.channel,"whatsapp");
+    assert.equal(input.signerId,created.signerId);return {signed:true,review:false};
+  };
+  assert.equal((await run("refresh")).signed,true);
+  assert.equal((await run("refresh")).signed,true);
+  for(const event of ["POST_ID","POST_SIGN","CHECK_PDF"])assert.equal(events.filter(e=>e===event).length,1);
+});
+test("La firma por WhatsApp no se inicia ante rechazo o si ya se entregó el QR",async()=>{
+  const {run,ports,events,share}=trial();
+  ports.whatsapp=true;
+  await share();
+  await assert.rejects(run("whatsapp"),/AUCO_CONFLICT/);
+  assert.equal(events.length,1);
+  const next=trial();
+  next.ports.whatsapp=true;
+  next.ports.api.createFace=async()=>({code:"ABCDEF1234567890"});
+  next.ports.api.getFace=async()=>({status:"BLOCKED"});
+  assert.equal((await next.run("whatsapp")).state,"FACE_PENDING");
+  assert.equal((await next.run("refresh")).state,"BLOCKED");
+  assert.equal(next.events.includes("POST_SIGN"),false);
+});
 test("Nunca entrega al móvil la llave que consulta la compañía",()=>{
   const puk="puk_"+"e".repeat(32);
   const settings={NODE_ENV:"production",RAILWAY_ENVIRONMENT_NAME:"production",RAILWAY_SERVICE_NAME:"finserpay-web",
@@ -175,5 +242,8 @@ test("Nunca entrega al móvil la llave que consulta la compañía",()=>{
     AUCO_PRODUCTION_PRIVATE_KEY:"prk_"+"e".repeat(32),AUCO_PRODUCTION_COMPANY_SHA256:"a".repeat(64),
     AUCO_PRODUCTION_WEBHOOK_SECRET:"a".repeat(43),AUCO_PRODUCTION_STORAGE_KEY:Buffer.alloc(32,2).toString("base64url")};
   assert.throws(()=>productionKeys(settings),/AUCO_SDK_SCOPE/);
+  const wa=productionKeys({...settings,AUCO_PRODUCTION_WHATSAPP_ENABLED:"true"});
+  assert.equal(wa.whatsapp,true);
+  assert.equal(wa.sdk,undefined);
   assert.throws(()=>productionKeys({...settings,AUCO_PRODUCTION_SDK_PUBLIC_KEY:puk}),/AUCO_SDK_SCOPE/);
 });

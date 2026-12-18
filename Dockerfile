@@ -11,6 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca
   && python3 -m venv /opt/auco \
   && /opt/auco/bin/python -m pip install --no-cache-dir --only-binary=:all: \
     pyHanko==0.38.2 pyhanko-certvalidator==0.33.1 asn1crypto==1.5.1
+COPY scripts/auco-pki.py ./scripts/
+COPY tests/auco-production-pki.py ./tests/
+RUN /opt/auco/bin/python -I -B /app/tests/auco-production-pki.py
 
 FROM base AS prisma-deps
 RUN npm init -y \

@@ -8,6 +8,8 @@ export type Receipt = {
   fingerprint: string;
   startedAt: number;
   actorId: number;
+  channel?: "web" | "whatsapp";
+  contactAuthorizedAt?: number;
   consentAt?: number;
   snapshot: Record<string,unknown>;
   documentNumber: string;

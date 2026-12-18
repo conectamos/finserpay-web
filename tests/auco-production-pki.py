@@ -83,7 +83,14 @@ class ValidationTests(unittest.TestCase):
     def test_operator(self):
         verifier.require_operator({"organization_name": "MiContrato S.A.S.", "country_name": "CO",
                                    "organization_identifier": "NIT 901.431.536-3"})
-        for bad in [{"organization_name":"TEST ONLY", "country_name":"CO"},
+        issued = {"common_name":"MICONTRATO S.A.S.", "country_name":"CO", "serial_number":"901431536"}
+        verifier.require_operator(issued)
+        for bad in [{**issued, "serial_number": "9014315364"},
+                    {**issued, "organization_name":"TEST ONLY"},
+                    {**issued, "organization_identifier":"999"},
+                    {**issued, "serial_number":"text901431536"},
+                    {**issued, "serial_number": None},
+                    {"organization_name":"TEST ONLY", "country_name":"CO"},
                     {"organization_name":"MiContrato S.A.S.", "country_name":"US"},
                     {"organization_name":"MiContrato S.A.S.", "country_name":"CO", "organization_identifier":"999"}]:
             with self.assertRaises(ValueError):

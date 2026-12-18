@@ -28,6 +28,15 @@ const url = "https://documents.auco.ai/mock.pdf?token=NOT_FOR_LOGGING";
 const ocr = { givenNames: "ANA", surname: "PENA", name: "ANA PENA", fullName: "PEÑA ANA", documentNumber: "123.456.789" };
 const ok = { successful: true, date: "2026-01-01T10:30:00Z", identificationCardData: ocr };
 const participant = { id: doc.signerId, name: person.name, ...contact };
+const whatsapp = { channel: "whatsapp", phone: contact.phone };
+const whatsappFace = { ...face, ...whatsapp };
+const whatsappUpload = { ...upload, ...whatsapp };
+const whatsappDoc = { ...doc, ...whatsapp };
+const whatsappAttempt = { ...ok,
+  identificationCardFront: "https://evidence.invalid/front?temporary",
+  identificationCardBack: "https://evidence.invalid/back?temporary",
+  photo: "https://evidence.invalid/photo?temporary",
+};
 
 function mock() {
   const calls = [];
@@ -123,6 +132,141 @@ test("AucoFace independiente, un PDF con seis marcas, selfie y sin envíos autom
       camera: true, otpCode: false, options: { camera: "photo" }, position }] });
   assert.equal(custom.reference, person.reference);
   assert.match(custom.signerBinding, /^[a-f0-9]{64}$/);
+});
+
+test("WhatsApp exige teléfono y canal válidos antes de cada solicitud", async () => {
+  const { client, calls } = mock();
+  for (const patch of [{ phone: undefined }, { phone: "573000000000" }, { phone: "+5730" },
+    { phone: "+12025550153" }, { channel: "email" }, { channel: null }]) {
+    await assert.rejects(client.createFace({ ...whatsappFace, ...patch }), /AUCO_INPUT/);
+    await assert.rejects(client.getFace({ ...whatsappFace, ...patch }), /AUCO_INPUT/);
+    await assert.rejects(client.uploadDocument({ ...whatsappUpload, ...patch }), /AUCO_INPUT/);
+    await assert.rejects(client.getDocument({ ...whatsappDoc, ...patch }), /AUCO_INPUT/);
+    await assert.rejects(client.getRoadmap({ ...whatsappDoc, ...patch }), /AUCO_INPUT/);
+  }
+  await assert.rejects(client.getDocument({ ...doc, signerId: "" }), /AUCO_INPUT/);
+  await assert.rejects(client.getRoadmap({ ...whatsappDoc, signerId: "" }), /AUCO_INPUT/);
+  assert.equal(calls.length, 0);
+});
+
+test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR concordante", async () => {
+  const { client, calls, replies, data } = mock();
+  const approved = { ...data, platform: "whatsapp", phone: contact.phone, validationTypes: undefined,
+    attempts: [whatsappAttempt] };
+  const receipt = await client.createFace({ ...person, ...whatsapp, email: contact.email, otp: "IGNORE" });
+  assert.equal(receipt.code, face.code);
+  assert.deepEqual(calls[0].body, { email: keys.creator, platform: "whatsapp", country: "CO", type: "CC",
+    name: person.name, identification: person.documentNumber, phone: contact.phone, custom: { reference: person.reference } });
+  replies["GET /veriface"] = approved;
+  const result = await client.getFace(whatsappFace);
+  assert.equal(result.status, "APPROVED");
+  assert.equal(result.approvedAt, Date.parse(ok.date));
+  assert.deepEqual(Object.keys(result).sort(), ["approvedAt", "status"]);
+  await assert.rejects(client.getFace(face), /AUCO_MISMATCH/);
+  for (const patch of [{ platform: "web" }, { phone: undefined }, { phone: "+573000000002" }, { name: "OTRA" },
+    { identificationNumber: "987654321" }, { custom: { reference: "other" } }]) {
+    replies["GET /veriface"] = { ...approved, ...patch };
+    await assert.rejects(client.getFace(whatsappFace), /AUCO_MISMATCH/);
+  }
+  const earlier = { ...whatsappAttempt, date: "2026-01-01T10:20:00Z", successful: false };
+  for (const patch of [{ identificationCardFront: undefined }, { identificationCardBack: "" },
+    { photo: null }, { photo: "http://evidence.invalid/photo" }, { photo: "https://user@evidence.invalid/photo" },
+    { signals: [{ severity: "REPORT" }] }, { successful: false }, { errorMessages: ["REVIEW"] },
+    { identificationCardData: { ...ocr, documentNumber: "123456780" } }, { identificationCardData: null }]) {
+    replies["GET /veriface"] = { ...approved, attempts: [earlier, { ...whatsappAttempt, ...patch }] };
+    assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  }
+  for (const patch of [{ hash: " " }, { attempts: [] }, { attempts: [whatsappAttempt, whatsappAttempt] },
+    { emailValidated: keys.creator }, { ocrData: { ...ocr, fullName: "OTRA" } }, { ocrData: null }]) {
+    replies["GET /veriface"] = { ...approved, ...patch };
+    assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  }
+  replies["GET /veriface"] = { ...approved, status: "INPROGRESS", attempts: [] };
+  assert.equal((await client.getFace(whatsappFace)).status, "INPROGRESS");
+  assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
+});
+
+test("AUCO gestiona WhatsApp y OTP telefónico, con foto y seis marcas sin segundo POST", async () => {
+  const { client, calls, replies, document } = mock();
+  replies["POST /document/upload"] = { document: doc.code };
+  const receipt = await client.uploadDocument({ ...whatsappUpload, otp: "IGNORE", notification: false });
+  assert.equal(receipt.code, doc.code);
+  assert.equal(receipt.signerId, "");
+  assert.equal(calls.length, 1);
+  const { custom, ...body } = calls[0].body;
+  assert.deepEqual(body, {
+    email: keys.creator, name: upload.documentName, file: pdf.toString("base64"), notification: true,
+    signProfile: [{ name: person.name, ...contact, role: "SIGNER", notification: true, camera: true, otpCode: true,
+      options: { camera: "photo", otpCode: "phone", whatsapp: true, both: false }, position }],
+  });
+  assert.deepEqual(Object.keys(custom).sort(), ["reference", "signerBinding"]);
+  const query = { ...whatsappDoc, ...receipt };
+  const signed = document.signProfile;
+  document.status = "CREATED";
+  document.signProfile = [{ ...participant, id: undefined, status: "PENDING" }];
+  const pending = await client.getDocument(query);
+  assert.equal(pending.signerId, undefined);
+  assert.equal(pending.signerStatus, "PENDING");
+  assert.equal(pending.url, undefined);
+  document.status = "FINISH";
+  await assert.rejects(client.getDocument(query), /AUCO_MISMATCH/);
+  document.signProfile = signed;
+  const result = await client.getDocument(query);
+  assert.equal(result.signerId, doc.signerId);
+  assert.equal(result.status, "FINISH");
+  assert.equal(result.url, url);
+  assert.deepEqual(Object.keys(result).sort(), ["certificateUrl", "signerId", "signerStatus", "status", "url"]);
+  await assert.rejects(client.getDocument(doc), /AUCO_MISMATCH/);
+  await assert.rejects(client.getDocument({ ...whatsappDoc, signerId: "AB" }), /AUCO_MISMATCH/);
+  assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/document?code=" + doc.code));
+});
+
+test("WhatsApp concilia id diferido y rechaza cambios de contacto, canal, OTP y foto", async () => {
+  const { client, replies, document } = mock();
+  for (const shape of [[], [{ ...participant, id: undefined }], [participant]]) {
+    replies["POST /document/upload"] = { document: doc.code, signProfile: shape };
+    const receipt = await client.uploadDocument(whatsappUpload);
+    assert.equal(receipt.signerId, shape[0]?.id ?? "");
+    assert.equal((await client.getDocument({ ...whatsappDoc, ...receipt })).signerId, doc.signerId);
+  }
+  const signer = document.signProfile[0];
+  for (const patch of [{ phone: "+573000000001" }, { email: "someone@demo.local" }, { notification: false },
+    { camera: false }, { otpCode: false }, { options: { otpCode: "email" } }, { options: { both: true } },
+    { options: { camera: "identification" } }, { options: { whatsapp: false } }]) {
+    document.signProfile = [{ ...signer, ...patch }];
+    await assert.rejects(client.getDocument(whatsappDoc), /AUCO_(MISMATCH|SIGNER_CONFIG)/);
+    document.signProfile = [signer];
+    document.data = { signProfile: [{ ...signer, ...patch }] };
+    await assert.rejects(client.getDocument(whatsappDoc), /AUCO_(MISMATCH|SIGNER_CONFIG)/);
+    document.data = undefined;
+  }
+  replies["POST /document/upload"] = { document: doc.code };
+  await assert.rejects(client.uploadDocument(upload), /AUCO_MISMATCH/);
+  await assert.rejects(client.getDocument(whatsappDoc), /AUCO_MISMATCH/);
+});
+
+test("trazabilidad de WhatsApp exige invitación seguida de firma por el mismo teléfono", async () => {
+  const { client, roadmap, calls } = mock();
+  const event = { participant: doc.signerId, by: contact.phone, platform: "WHATSAPP" };
+  const invite = { ...event, action: "NOTIFICATION_SIGN" };
+  const read = { ...event, action: "PARTICIPANT_READ" };
+  const sign = { ...event, action: "PARTICIPANT_SIGN" };
+  roadmap.activityLog = [invite, read, sign];
+  assert.equal((await client.getRoadmap(whatsappDoc)).signed, true);
+  assert.equal((await client.getRoadmap(doc)).signed, false);
+  roadmap.activityLog = [invite, { ...sign, by: undefined }];
+  assert.equal((await client.getRoadmap(whatsappDoc)).signed, false);
+  roadmap.participants[0].phone = contact.phone;
+  assert.equal((await client.getRoadmap(whatsappDoc)).signed, true);
+  for (const events of [[sign], [sign, invite], [invite, sign, sign],
+    [invite, { ...sign, by: "+573000000009" }], [invite, { ...sign, platform: "EMAIL" }],
+    [invite, { ...sign, participant: "AB" }], [{ ...invite, action: "NOTIFICATION_FAILED_SIGN" }, sign]]) {
+    roadmap.activityLog = events;
+    const status = await client.getRoadmap(whatsappDoc);
+    assert.equal(status.signed, false);
+    assert.equal(status.review, true);
+  }
+  assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/document/roadmap?code=" + doc.code));
 });
 
 test("no aprueba validación manual, incompleta, contradictoria, en alerta o suplantada", async () => {

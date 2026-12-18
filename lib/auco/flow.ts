@@ -8,13 +8,13 @@ import QRCode from "qrcode";
 
 type Signer={name:string;identification:string;email:string;phone:string};
 type Upload=Parameters<AucoCreditClient["uploadDocument"]>[0];
-export type Action="share"|"refresh"|"redeem"|"continue";
+export type Action="share"|"refresh"|"redeem"|"continue"|"whatsapp";
 export type Prepared={
   snapshot:Record<string,unknown>; signer:Signer; fingerprint:string;
   render:()=>Promise<{bytes:Buffer;sha256:string;folio:string;fileName:string;position:Upload["position"]}>;
 };
 type Port={
-  api:AucoCreditClient; sdk:string;
+  api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
@@ -27,6 +27,7 @@ export function summary(row:Row,receipt?:Receipt):AucoSummary {
   const state=row.state==="SIGNED" && !signed?"REVIEW":row.state;
   return {
     provider:"AUCO",state,processUuid:row.processUuid,revision:row.revision,
+    channel:receipt?.channel,
     signed,identityApproved:!!receipt?.identityAt && state!=="BLOCKED" && state!=="REVIEW",
     mobileActive:!!receipt?.mobile && receipt.mobile.expires>Date.now() && !signed,
     ticketActive:!!receipt?.ticket && receipt.ticket.expires>Date.now(),
@@ -52,6 +53,14 @@ export async function transition(input:{
     email:draft.signer.email,phone:draft.signer.phone,
   };
   const current=()=>summary(row,receipt);
+  const whatsapp=receipt.channel==="whatsapp";
+  if (action==="whatsapp" && (!ports.whatsapp || row.state!=="READY" || input.receipt)) {
+    if (whatsapp) return current();
+    throw Error("AUCO_CONFLICT");
+  }
+  if (whatsapp && (!ports.whatsapp || !receipt.contactAuthorizedAt || action!=="refresh" ||
+      receipt.ticket || receipt.mobile)) throw Error("AUCO_CONFLICT");
+  if (action!=="whatsapp" && action!=="refresh" && !ports.sdk) throw Error("AUCO_DISABLED");
   const move=async(state:Phase)=>{
     if(state==="REVIEW"||state==="BLOCKED") {
       delete receipt.ticket;
@@ -68,9 +77,23 @@ export async function transition(input:{
       receipt.fullName!==draft.signer.name || receipt.phone!==draft.signer.phone || receipt.email!==draft.signer.email ||
       await ports.alerted(row)) return move("REVIEW");
   if(Date.now()>=deadline) return move("BLOCKED");
-  const person={reference:row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName};
+  const channel=whatsapp ? {channel:"whatsapp" as const,phone:receipt.phone} : {};
+  const person={reference:row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName,...channel};
+  if (action==="whatsapp") {
+    if (!/^\+573\d{9}$/.test(receipt.phone)) throw Error("AUCO_INPUT");
+    await ports.authorize();
+    receipt.channel="whatsapp";
+    // The advisor attests permission to contact the customer. Only AUCO handles the OTP.
+    receipt.contactAuthorizedAt=Date.now();
+    await move("FACE_RESERVED");
+    try {
+      receipt.face=(await ports.api.createFace({...person,phone:receipt.phone,channel:"whatsapp"})).code;
+    } catch { return move("REVIEW"); }
+    return move("FACE_PENDING");
+  }
   const frame=():Result=>{
-    if(row.state==="FACE_PENDING"&&receipt.face) return {...current(),frame:{kind:"face",code:receipt.face,publicKey:ports.sdk}};
+    if(whatsapp) return current();
+    if(row.state==="FACE_PENDING"&&receipt.face&&ports.sdk) return {...current(),frame:{kind:"face",code:receipt.face,publicKey:ports.sdk}};
     if(row.state==="SIGN_PENDING"&&receipt.signature && !receipt.verifyingSince) {
       return {...current(),frame:{kind:"sign",code:receipt.signature.code+receipt.signature.signerId}};
     }
@@ -83,6 +106,7 @@ export async function transition(input:{
     const mobileLink=origin+"/auco/movil#"+raw;
     const qr=await QRCode.toDataURL(mobileLink,{width:360,margin:4,errorCorrectionLevel:"M"});
     delete receipt.mobile;
+    receipt.channel="web";
     receipt.ticket=grant;
     await move(row.state === "READY" ? "SHARED" : row.state);
     return {...current(),qr,mobileLink,mobilePhone:receipt.phone,expiresAt:grant.expires};
@@ -140,22 +164,23 @@ export async function transition(input:{
   if(row.state==="FACE_PENDING") {
     if(!await checkFace()) return mobile?frame():current();
   }
-  // Only a current mobile session may advance a verified identity to a paid signature.
-  if(row.state==="FACE_APPROVED" && action==="continue") {
+  // WhatsApp has an explicit dispatch mandate from the advisor. A QR always requires the phone.
+  if(row.state==="FACE_APPROVED" && (whatsapp ? action==="refresh" : action==="continue")) {
     if(!await checkFace())return current();
     await ports.authorize();
     const folio=await draft.render();
     const expected=readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
     const now=readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
     if(!expected||!now||expected.checksum!==now.checksum||folio.folio!==expected.snapshot.folio||
-        digest(folio.bytes)!==folio.sha256||!matchesGrant(token,receipt.mobile)||await ports.alerted(row)) return move("REVIEW");
+        digest(folio.bytes)!==folio.sha256||(!whatsapp&&!matchesGrant(token,receipt.mobile))||
+        Date.now()>=deadline||await ports.alerted(row)) return move("REVIEW");
     receipt.original={folio:folio.folio,name:folio.fileName,bytes:folio.bytes.toString("base64"),sha:folio.sha256};
     await move("SIGN_RESERVED");
     try {
       receipt.signature=await ports.api.uploadDocument({...person,phone:receipt.phone,email:receipt.email,
         pdf:folio.bytes,documentName:folio.fileName,position:folio.position});
     } catch {return move("REVIEW")}
-    if(receipt.signature.signerId.length!==2)return move("REVIEW");
+    if(receipt.signature.signerId.length!==2 && !(whatsapp && receipt.signature.signerId===""))return move("REVIEW");
     await move("SIGN_PENDING");
     return frame();
   }
@@ -164,6 +189,13 @@ export async function transition(input:{
   if(!original||!signature||!receipt.identityAt) return move("REVIEW");
   const result=await readProvider(ports.api.getDocument({...person,...signature,phone:receipt.phone,email:receipt.email,originalSha256:original.sha}));
   if(!result)return current();
+  if (whatsapp && result.signerId) {
+    if (!/^[\w-]{2}$/.test(result.signerId) || (signature.signerId && signature.signerId!==result.signerId)) return move("REVIEW");
+    if (!signature.signerId) {
+      signature.signerId=result.signerId;
+      await move("SIGN_PENDING");
+    }
+  }
   if(["BLOCK","REJECT"].includes(result.signerStatus)||["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED");
   if(result.status==="REVIEW"||result.signerStatus==="REVIEW") return move("REVIEW");
   const wait=async()=>{
@@ -175,7 +207,8 @@ export async function transition(input:{
   };
   if(result.status==="CREATED"&&result.signerStatus!=="FINISH"&&!receipt.verifyingSince) return mobile?frame():current();
   if(result.status!=="FINISH"||result.signerStatus!=="FINISH"||!result.url)return wait();
-  const trail=await readProvider(ports.api.getRoadmap(signature));
+  if (!signature.signerId) return wait();
+  const trail=await readProvider(ports.api.getRoadmap({...signature,...channel}));
   if(!trail)return current();
   if(trail.review)return move("REVIEW");
   if(!trail.signed)return wait();

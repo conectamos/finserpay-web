@@ -6,12 +6,14 @@ import { createHash, createHmac } from "node:crypto";
 
 type Json = Record<string, unknown>;
 type Keys = { puk: string; prk: string; creator: string };
+type Delivery = { channel?: "web" | "whatsapp" };
+type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
 type Contact = { email: string; phone: string };
 type DocumentRef = { code: string; signerId: string };
-type DocumentQuery = Person & Contact & DocumentRef & { originalSha256: string };
+type DocumentQuery = Person & Contact & Delivery & DocumentRef & { originalSha256: string };
 type Position = { page: number; x: number; y: number; w: number; h: number };
-type Upload = Person & Contact & {
+type Upload = Person & Contact & Delivery & {
   documentName: string;
   pdf: Uint8Array;
   position: readonly Position[];
@@ -19,6 +21,7 @@ type Upload = Person & Contact & {
 type DocumentResult = {
   status: "CREATED" | "FINISH" | "REJECTED" | "EXPIRED" | "REVIEW";
   signerStatus: "NOTIFICATION" | "REJECT" | "FINISH" | "BLOCK" | "PENDING" | "REVIEW";
+  signerId?: string;
   // Ephemeral, backend only. Never persist or expose these URLs to a client.
   url?: string;
   certificateUrl?: string;
@@ -56,6 +59,16 @@ function requireName(name: string) {
   if (!matches(name, /^[\p{L}\p{M} .'-]{3,120}$/u) || !/\p{L}/u.test(name)) throw Error("AUCO_INPUT");
 }
 
+function isWhatsApp(channel: Delivery["channel"], phone?: string) {
+  if (channel === undefined || channel === "web") return false;
+  if (channel !== "whatsapp" || !matches(phone, /^\+573\d{9}$/)) throw Error("AUCO_INPUT");
+  return true;
+}
+
+function matchesPhone(value: unknown, phone: string) {
+  return value === phone || value === phone.slice(1);
+}
+
 function requireDocument(code: string, signerId: string) {
   if (!matches(code, docCode) || !matches(signerId, signerCode)) {
     throw Error("AUCO_INPUT");
@@ -83,22 +96,28 @@ function matchesName(value: unknown, expected: string) {
   return typeof value === "string" && canonicalName(value) === canonicalName(expected);
 }
 
-function checkSigner(profile: unknown, expected: Person & Contact, primaryId?: string) {
+function checkSigner(profile: unknown, expected: Person & Contact & Delivery, primaryId?: string, pending = false) {
   const signer = only(profile);
-  // Only the duplicate in data.signProfile may omit id. The primary profile must
-  // always have its own identifier, and the caller checks it against the receipt.
-  const id = signer.id === undefined ? primaryId : signer.id;
-  if (!matches(id, signerCode) ||
-      (!primaryId && (signer.name == null || signer.email == null)) ||
+  const whatsapp = expected.channel === "whatsapp";
+  // When AUCO sends the invitation it can assign the id after the POST.
+  const id = signer.id === undefined ? (primaryId ?? "") : signer.id;
+  if (!(whatsapp && pending && id === "") && !matches(id, signerCode)) throw Error("AUCO_MISMATCH");
+  if ((primaryId === undefined && (signer.name == null || signer.email == null)) ||
       (signer.role !== undefined && !signerRole(signer.role)) ||
       (signer.name !== undefined && !matchesName(signer.name, expected.name)) ||
       (signer.email !== undefined && signer.email !== expected.email) ||
-      (signer.phone != null && signer.phone !== expected.phone && signer.phone !== expected.phone.slice(1)) ||
+      (signer.phone != null && !matchesPhone(signer.phone, expected.phone)) ||
       (signer.identification !== undefined && signer.identification !== expected.documentNumber)) {
     throw Error("AUCO_MISMATCH");
   }
-  const camera = signer.options == null ? undefined : object(signer.options).camera;
-  if ((signer.camera != null && signer.camera !== true) || (camera != null && camera !== "photo") ||
+  const options = signer.options == null ? {} : object(signer.options);
+  if (whatsapp && (
+      (signer.notification !== undefined && signer.notification !== true) ||
+      (signer.otpCode !== undefined && signer.otpCode !== true) ||
+      (options.otpCode !== undefined && options.otpCode !== "phone") ||
+      (options.whatsapp !== undefined && options.whatsapp !== true) ||
+      (options.both !== undefined && options.both !== false))) throw Error("AUCO_SIGNER_CONFIG");
+  if ((signer.camera != null && signer.camera !== true) || (options.camera != null && options.camera !== "photo") ||
       (signer.identificationType != null && signer.identificationType !== "CC") ||
       (signer.country != null && signer.country !== "CO")) throw Error("AUCO_SIGNER_CONFIG");
   return { id, status: signer.status };
@@ -156,6 +175,13 @@ function matchesOcrName(ocr: Json, expected: string, documentNumber: string, pro
   return fullName == null || matchesName(fullName, expected);
 }
 
+// Validate the presence of the short-lived references only. Never fetch or return them.
+function hasFaceImage(value: unknown) {
+  if (typeof value !== "string" || value.length > 8192 || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === "https:" && !url.username && !url.password && !url.hash && url.pathname !== "/";
+}
+
 function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED" | "INPROGRESS" | "INVALIDATED" | "BLOCKED" | "EXPIRED" | "REVIEW" {
   switch (data.status) {
     case "INPROGRESS": case "INVALIDATED": case "BLOCKED": case "EXPIRED": return data.status;
@@ -163,8 +189,10 @@ function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED
     default: return "REVIEW";
   }
   const types = data.validationTypes;
-  if ((data.emailValidated != null && data.emailValidated !== "") || !Array.isArray(types) || types.length !== checks.length ||
-      !checks.every(type => types.includes(type)) || !Array.isArray(data.attempts) ||
+  const whatsapp = data.platform === "whatsapp";
+  if (!whatsapp && (!Array.isArray(types) || types.length !== checks.length ||
+      !checks.every(type => types.includes(type)))) return "REVIEW";
+  if ((data.emailValidated != null && data.emailValidated !== "") || !Array.isArray(data.attempts) ||
       !data.attempts.length || typeof data.hash !== "string" || !data.hash.trim()) return "REVIEW";
 
   const attempts = data.attempts.map(object);
@@ -173,6 +201,9 @@ function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED
       (!Array.isArray(approved.errorMessages) || approved.errorMessages.length)) ||
       [data, ...attempts].some(({ signals }) => signals != null &&
         (!Array.isArray(signals) || signals.some(s => object(s).severity !== "INFO")))) return "REVIEW";
+  // validationTypes is web-only. All three images must belong to the successful attempt.
+  if (whatsapp && ![approved.identificationCardFront, approved.identificationCardBack, approved.photo]
+    .every(hasFaceImage)) return "REVIEW";
 
   // The order of attempts isn't guaranteed. Require one unambiguous latest success.
   const time = attemptTime(approved.date);
@@ -251,36 +282,41 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   // Bind the exact source bytes and the signer to this production request.
   // The provider echoes custom untouched. The binding does not certify a signed PDF.
-  function binding(reference: string, documentNumber: string, name: string, email: string, phone: string, originalSha256: string) {
+  function binding(reference: string, documentNumber: string, name: string, email: string, phone: string, originalSha256: string, whatsapp: boolean) {
     requirePerson(reference, documentNumber);
     if (!matches(originalSha256, /^[a-f0-9]{64}$/) || !matches(email, mail) || email.length > 254 ||
         placeholder.test(email) || !matches(phone, /^\+573\d{9}$/)) {
       throw Error("AUCO_INPUT");
     }
+    const context = whatsapp ? "finser.auco.production.six-photo.whatsapp-phone-otp.v1" : "finser.auco.production.six-photo.v1";
     return createHmac("sha256", prk)
-      .update(JSON.stringify(["finser.auco.production.six-photo.v1", creator, reference,
+      .update(JSON.stringify([context, creator, reference,
         documentNumber, canonicalName(name), email, phone, originalSha256]))
       .digest("hex");
   }
 
-  async function createFace({ reference, documentNumber, name }: Person) {
+  async function createFace({ reference, documentNumber, name, channel, phone }: Person & WithPhone) {
     requirePerson(reference, documentNumber);
     requireName(name);
+    const whatsapp = isWhatsApp(channel, phone);
     const { code } = await request("/veriface", {
-      email: creator, name, platform: "web", country: "CO", type: "CC",
-      identification: documentNumber, validationTypes: checks, custom: { reference },
+      email: creator, name, country: "CO", type: "CC",
+      identification: documentNumber, custom: { reference },
+      ...(whatsapp ? { platform: "whatsapp", phone } : { platform: "web", validationTypes: checks }),
     });
     if (!matches(code, faceCode)) throw Error("AUCO_CREATION_SCHEMA");
     return { code };
   }
 
-  async function getFace({ reference, documentNumber, name, code }: Person & { code: string }) {
+  async function getFace({ reference, documentNumber, name, code, channel, phone }: Person & WithPhone & { code: string }) {
     requireName(name);
     requirePerson(reference, documentNumber);
+    const whatsapp = isWhatsApp(channel, phone);
     if (!matches(code, faceCode)) throw Error("AUCO_INPUT");
     const data = await request("/veriface", code);
     if (object(data.custom).reference !== reference || (data.code !== undefined && data.code !== code) ||
-        data.email !== creator || data.platform !== "web" || data.country !== "CO" || data.identificationType !== "CC" ||
+        data.email !== creator || data.platform !== (whatsapp ? "whatsapp" : "web") ||
+        (whatsapp && (!phone || !matchesPhone(data.phone, phone))) || data.country !== "CO" || data.identificationType !== "CC" ||
         data.identificationNumber !== documentNumber) throw Error("AUCO_MISMATCH");
     if (!matchesName(data.name, name)) throw Error("AUCO_MISMATCH");
     const status = faceStatus(data, documentNumber, name);
@@ -290,8 +326,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { status, approvedAt: attemptTime(successful.date) } as const;
   }
 
-  async function uploadDocument({ reference, documentNumber, email, phone, name, documentName, pdf, position }: Upload) {
+  async function uploadDocument({ reference, documentNumber, email, phone, name, documentName, pdf, position, channel }: Upload) {
     requireName(name);
+    const whatsapp = isWhatsApp(channel, phone);
     if (typeof documentName !== "string" || !documentName.trim() || documentName.length > 200 ||
         !(pdf instanceof Uint8Array) || pdf.byteLength > 10 * 1024 * 1024 ||
         !Buffer.from(pdf.subarray(0, 5)).equals(Buffer.from("%PDF-")) ||
@@ -299,35 +336,46 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const marks = Array.from(position, signaturePosition);
     if (marks.some((p, index) => p.page !== index + 1)) throw Error("AUCO_INPUT");
     const source = Buffer.from(pdf);
-    const signerBinding = binding(reference, documentNumber, name, email, phone, createHash("sha256").update(source).digest("hex"));
+    const signerBinding = binding(reference, documentNumber, name, email, phone, createHash("sha256").update(source).digest("hex"), whatsapp);
+    // Individual options override global options in full. AUCO handles the OTP.
+    const options = whatsapp ? { camera: "photo", whatsapp: true, both: false, otpCode: "phone" } : { camera: "photo" };
     const data = await request("/document/upload", {
       email: creator, name: documentName, file: source.toString("base64"),
-      notification: false, custom: { reference, signerBinding },
-      signProfile: [{ name, email, phone, role: "SIGNER", notification: false,
-        camera: true, otpCode: false, options: { camera: "photo" }, position: marks }],
+      notification: whatsapp, custom: { reference, signerBinding },
+      signProfile: [{ name, email, phone, role: "SIGNER", notification: whatsapp,
+        camera: true, otpCode: whatsapp, options, position: marks }],
     });
     if (!matches(data.document, docCode)) throw Error("AUCO_CREATION_SCHEMA");
-    const signer = checkSigner(data.signProfile, { reference, name, email, phone, documentNumber });
+    if (whatsapp && (data.signProfile === undefined || (Array.isArray(data.signProfile) && !data.signProfile.length))) {
+      return { code: data.document, signerId: "" };
+    }
+    const signer = checkSigner(data.signProfile, { reference, name, email, phone, documentNumber, channel }, undefined, whatsapp);
     return { code: data.document, signerId: signer.id };
   }
 
   async function getDocument(input: DocumentQuery): Promise<DocumentResult> {
-    const { reference, documentNumber, name, email, phone, code, signerId, originalSha256 } = input;
+    const { reference, documentNumber, name, email, phone, code, signerId, originalSha256, channel } = input;
     requireName(name);
-    requireDocument(code, signerId);
-    const expectedSigner = { reference, documentNumber, email, phone, name };
-    const expected = binding(reference, documentNumber, name, email, phone, originalSha256);
+    const whatsapp = isWhatsApp(channel, phone);
+    const awaitingId = whatsapp && signerId === "";
+    if (!awaitingId) requireDocument(code, signerId);
+    else if (!matches(code, docCode)) throw Error("AUCO_INPUT");
+    const expectedSigner = { reference, documentNumber, email, phone, name, channel };
+    const expected = binding(reference, documentNumber, name, email, phone, originalSha256, whatsapp);
     const data = await request("/document", code);
     const custom = object(data.custom);
-    const signer = checkSigner(data.signProfile, expectedSigner);
-    if (data.code !== code || signer.id !== signerId || custom.reference !== reference || custom.signerBinding !== expected) {
+    const pending = awaitingId && data.status === "CREATED";
+    const signer = checkSigner(data.signProfile, expectedSigner, undefined, pending);
+    if (data.code !== code || (!awaitingId && signer.id !== signerId) ||
+        custom.reference !== reference || custom.signerBinding !== expected ||
+        (!signer.id && signer.status !== "PENDING" && signer.status !== "NOTIFICATION")) {
       throw Error("AUCO_MISMATCH");
     }
     if (data.data !== undefined) {
       const nested = object(data.data);
       if (nested.code !== undefined && nested.code !== code) throw Error("AUCO_MISMATCH");
       if (nested.signProfile !== undefined) {
-        const copy = checkSigner(nested.signProfile, expectedSigner, signer.id);
+        const copy = checkSigner(nested.signProfile, expectedSigner, signer.id, pending);
         if (copy.id !== signer.id || (copy.status !== undefined && copy.status !== signer.status)) {
           throw Error("AUCO_MISMATCH");
         }
@@ -339,6 +387,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       signerStatus: participant === "NOTIFICATION" || participant === "REJECT" || participant === "FINISH" ||
         participant === "BLOCK" || participant === "PENDING" ? participant : "REVIEW",
     };
+    if (whatsapp && signer.id) result.signerId = signer.id;
     if (result.status === "FINISH" && result.signerStatus === "FINISH") {
       result.url = evidenceUrl(data.url);
       result.certificateUrl = evidenceUrl(data.certificateUrl);
@@ -347,8 +396,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return result;
   }
 
-  async function getRoadmap({ code, signerId }: DocumentRef) {
+  async function getRoadmap({ code, signerId, channel, phone }: DocumentRef & WithPhone) {
     requireDocument(code, signerId);
+    const whatsapp = isWhatsApp(channel, phone);
     const data = await request("/document/roadmap", code);
     if (data.documentCode !== code) throw Error("AUCO_MISMATCH");
     const author = data.author == null ? undefined : object(data.author);
@@ -359,8 +409,21 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (signer.id === undefined && !events.length && signerRole(signer.role)) return { signed: false, review: false };
     if (signer.id !== signerId || !signerRole(signer.role)) throw Error("AUCO_MISMATCH");
     const signatures = events.filter(e => e.action === "PARTICIPANT_SIGN");
+    const allowed = ["PARTICIPANT_SIGN", "PARTICIPANT_READ", "READ_PARTICIPANT", "NOTIFICATION_FINISH"];
+    if (whatsapp && phone) {
+      allowed.push("NOTIFICATION_SIGN", "REMINDER_SIGN");
+      // The WhatsApp audit trail is chronological. Bind the invitation and
+      // signature to this participant without reading WhatsApp messages.
+      const notification = events.findIndex(e => e.action === "NOTIFICATION_SIGN");
+      if ((signer.phone !== undefined && !matchesPhone(signer.phone, phone)) ||
+          events.some(e => e.platform !== "WHATSAPP" || (e.by !== undefined && !matchesPhone(e.by, phone))) ||
+          (signatures.length && (notification < 0 || notification >= events.indexOf(signatures[0]) ||
+            (signer.phone === undefined && signatures[0].by === undefined)))) {
+        return { signed: false, review: true };
+      }
+    }
     const review = signatures.length > 1 || events.some(e => e.participant !== signerId ||
-      typeof e.action !== "string" || !["PARTICIPANT_SIGN", "PARTICIPANT_READ", "READ_PARTICIPANT", "NOTIFICATION_FINISH"].includes(e.action));
+      typeof e.action !== "string" || !allowed.includes(e.action));
     return { signed: !review && signatures.length === 1, review };
   }
 

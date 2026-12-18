@@ -60,6 +60,7 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
 
 export type AucoEvidence = {
   draftId:number;creditoId:number|null;signed:boolean;processUuid:string;revision:number;
+  channel?:"web"|"whatsapp";
   draftPayload:Record<string,unknown>;draftFolio:string|null;signedDocumentBase64:string|null;
   signedDocumentFileName:string|null;completedAt:Date|null;identityApproved:boolean;
   identityApprovedAt:Date|null;documentNumber:string;fullName:string;signedHash:string|null;
@@ -104,7 +105,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
       ${lock?"FOR UPDATE":""}`,draftId);
     if(!draft || fingerprint(draft)!==receipt.fingerprint) return empty;
   }
-  return {...empty,signed:true,identityApproved:true,identityApprovedAt:new Date(identityAt),
+  return {...empty,channel:receipt.channel,signed:true,identityApproved:true,identityApprovedAt:new Date(identityAt),
     draftPayload:snapshot,draftFolio:original.folio,completedAt:row.completedAt,documentNumber,fullName,
     signedDocumentBase64:signed.bytes,signedHash:signed.sha,signedDocumentFileName:original.name};
 }

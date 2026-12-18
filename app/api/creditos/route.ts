@@ -3548,7 +3548,8 @@ export async function POST(req: Request) {
         fechaHora: contratoAceptadoAt.toISOString(),
         ...(aucoContract ? { ip: null, ipCierre: contratoIp } : { ip: contratoIp }),
         proveedorDigital: aucoContract ? "AUCO" : firmaSeguroPasoContratos ? "FirmaSeguro" : null,
-        canalProveedorDigital: aucoContract ? "WEB" : firmaSeguroPasoContratos ? "WHATSAPP" : null,
+        canalProveedorDigital: aucoContract ? (aucoContract.channel === "whatsapp" ? "WHATSAPP" : "WEB") :
+          firmaSeguroPasoContratos ? "WHATSAPP" : null,
         procesoUuid: aucoContract?.processUuid || firmaSeguroProcess?.processUuid || null,
         ...(aucoContract ? { sha256: aucoContract.signedHash, borradorId: solicitudReservation.id,
           revision: aucoContract.revision } : {}),

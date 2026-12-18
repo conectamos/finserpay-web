@@ -63,13 +63,19 @@ def chain(status, pins):
 def require_operator(subject):
     # https://www.auco.ai/tyc/ identifies MICONTRATO S.A.S. as AUCO's operator.
     # An arbitrary GSE certificate or a string in the PDF is insufficient.
-    name = subject.get("organization_name")
+    # GSE also issues the legal name as CN with the NIT in serialNumber.
+    # Never fall back to CN when a conflicting organization is supplied.
+    organization = subject.get("organization_name")
+    name = organization if organization is not None else subject.get("common_name")
     require(subject.get("country_name") == "CO" and isinstance(name, str))
     norm = unicodedata.normalize("NFC", name).upper()
     require(re.sub(r"[.\s]", "", norm) == "MICONTRATOSAS")
-    nit = subject.get("organization_identifier", subject.get("2.5.4.97"))
-    if nit is not None:
-        require(isinstance(nit, str) and re.sub(r"\D", "", nit) in {"901431536", "9014315363"})
+    identifiers = [subject[k] for k in ("organization_identifier", "2.5.4.97") if k in subject]
+    if organization is None or not identifiers:
+        identifiers.append(subject.get("serial_number"))
+    for nit in identifiers:
+        require(isinstance(nit, str) and re.fullmatch(
+            r"(?:NIT\s*)?(?:901431536|901\.431\.536)(?:-?3)?", nit.strip().upper()))
 
 
 def streams(reader, index):

@@ -1,5 +1,5 @@
 import "server-only";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import prisma from "@/lib/prisma";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
@@ -36,6 +36,10 @@ async function readPost(request: Request, mobile: boolean) {
     }
   } finally { await reader.cancel().catch(()=>{}); }
   const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (!mobile && body?.action==="whatsapp" && Object.keys(body).length===2 &&
+      typeof body.destinationProof==="string" && /^[a-f0-9]{64}$/.test(body.destinationProof)) {
+    return {action:"whatsapp" as const,token:body.destinationProof as string};
+  }
   if (!body || Object.keys(body).length!==1) throw Error("AUCO_INPUT");
   if (mobile && typeof body.token==="string" && /^[A-Za-z0-9_-]{43}$/.test(body.token)) return {action:"redeem" as const,token:body.token as string};
   if (mobile && body.action==="continue") {
@@ -44,7 +48,7 @@ async function readPost(request: Request, mobile: boolean) {
     const token=cookies.length===1 ? cookies[0].slice(sessionName.length+1) : undefined;
     return {action:"continue" as const,token};
   }
-  if (!mobile && ["refresh","share"].includes(body.action)) return {action:body.action as Action};
+  if (!mobile && (body.action==="refresh"||body.action==="share")) return {action:body.action as Action};
   throw Error("AUCO_INPUT");
 }
 
@@ -82,6 +86,28 @@ async function resolveToken(token:string|undefined,action:Action) {
   return result[0].draftId;
 }
 
+function destinationProof(row:Row,phone:string) {
+  const key=process.env.AUCO_PRODUCTION_STORAGE_KEY;
+  if(!key)throw Error("AUCO_CONFIGURATION");
+  return createHmac("sha256",Buffer.from(key,"base64url"))
+    .update(JSON.stringify(["contact-wa-v1",row.processUuid,row.draftId,row.revision,phone])).digest("hex");
+}
+
+async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
+  if(!productionAucoEnabled() || ["BLOCKED","REVIEW","SIGNED"].includes(row.state)) return {};
+  const keys=productionKeys();
+  const qrAvailable=Boolean(keys.sdk) && receipt?.channel!=="whatsapp";
+  if(receipt||row.state!=="READY"||!keys.whatsapp) {
+    return {qrAvailable,whatsappAvailable:false,phoneSuffix:receipt?.channel==="whatsapp"?receipt.phone.slice(-4):undefined};
+  }
+  const [draft]=await prisma.$queryRaw<{phone:string|null}[]>`
+    SELECT "payload"->>'clienteTelefono' AS phone FROM "CreditoBorrador"
+    WHERE "id"=${row.draftId} AND "creditoId" IS NULL AND "estado"='ABIERTO'`;
+  const phone=draft?.phone?.trim();
+  if(!phone || !/^3\d{9}$/.test(phone))return {qrAvailable,whatsappAvailable:false};
+  return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone)};
+}
+
 async function mutate(id:number,action:Action,token?:string,system=false) {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
@@ -98,24 +124,27 @@ async function mutate(id:number,action:Action,token?:string,system=false) {
       if(!signed?.signed)throw Error("AUCO_EVIDENCE");
       return summary(row,receipt) as Awaited<ReturnType<typeof transition>>;
     }
+    if (action==="whatsapp" && (!keys.whatsapp || receipt || row.state!=="READY" || !token)) throw Error("AUCO_CONFLICT");
     const draft=await prepare(id,receipt);
+    if(action==="whatsapp" && (!token ||
+        !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
     return await transition({row,receipt,draft,action,actorId,token},{
-      api:createAucoCreditClient(keys),sdk:keys.sdk,authorize:()=>confirmOrganization(keys),
+      api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
       save:(target,state,data)=>writeReceipt(prisma,target,state,data),
       alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
     });
   } finally { await lock.release() }
 }
 
-// Webhooks only wake a read of a previously reserved operation. No payment,
-// customer lookup by name or POST to the provider occurs on this path.
+// A notification only wakes a server read. WhatsApp can advance to one signature
+// after two authoritative reads, the advisor mandate and a committed reservation.
 export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
-      AND "state" IN ('FACE_PENDING','SIGN_PENDING')`;
+      AND "state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')`;
   if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,true);
 }
 
@@ -138,7 +167,7 @@ export async function handleAuco(request:Request,id?:number) {
         if(query)return new Response(new Uint8Array(Buffer.from(signed.signedDocumentBase64,"base64")),{headers:{
           ...headers,"Content-Type":"application/pdf","Content-Disposition":'attachment; filename="folio-firmado.pdf"'}});
       }
-      return Response.json(summary(row,receipt),{headers});
+      return Response.json({...summary(row,receipt),...await delivery(row,receipt)},{headers});
     }
     if(request.method!=="POST")return failure(405);
     if(!productionAucoEnabled())return failure(409);
@@ -147,9 +176,10 @@ export async function handleAuco(request:Request,id?:number) {
     const result=await mutate(id??await resolveToken(token,action),action,token);
     if(!mobile) {
       const {provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,qr,mobileLink,mobilePhone,expiresAt}=result;
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt}=result;
       return Response.json({provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,qr,mobileLink,mobilePhone,expiresAt},{headers});
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt,
+        qrAvailable:channel==="web"&&Boolean(productionKeys().sdk),whatsappAvailable:false},{headers});
     }
     const response=Response.json({state:result.state,frame:result.frame,verifying:result.verifying,
       integrity:result.signed?"VERIFIED":result.state==="REVIEW"?"REVIEW":undefined},{headers});

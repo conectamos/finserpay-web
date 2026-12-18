@@ -22,6 +22,8 @@ export function productionKeys(env: Settings = process.env) {
   // SDK credentials leave the backend. The organization read key must never
   // reach a customer phone, even if someone accidentally copies it here.
   const sdk=env.AUCO_PRODUCTION_SDK_PUBLIC_KEY;
-  if(!sdk || sdk===puk || !/^puk_[A-Za-z0-9_-]{32}$/.test(sdk)) throw Error("AUCO_SDK_SCOPE");
-  return { puk, prk, creator, company, sdk };
+  const whatsapp=env.AUCO_PRODUCTION_WHATSAPP_ENABLED==="true";
+  if (sdk && (sdk===puk || !/^puk_[A-Za-z0-9_-]{32}$/.test(sdk))) throw Error("AUCO_SDK_SCOPE");
+  if (!sdk && !whatsapp) throw Error("AUCO_SDK_SCOPE");
+  return { puk, prk, creator, company, sdk, whatsapp };
 }

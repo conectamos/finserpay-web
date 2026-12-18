@@ -36,7 +36,7 @@ export function verifiedAucoContract(
   const pdf = Buffer.from(evidence.signedDocumentBase64, "base64");
   if (pdf.subarray(0, 5).toString() !== "%PDF-" ||
       createHash("sha256").update(pdf).digest("hex") !== evidence.signedHash) return null;
-  return { seal, processUuid: evidence.processUuid, revision: evidence.revision,
+  return { seal, processUuid: evidence.processUuid, revision: evidence.revision, channel: evidence.channel,
     signedHash: evidence.signedHash, completedAt: evidence.completedAt,
     identityApprovedAt: evidence.identityApprovedAt, fileName: evidence.signedDocumentFileName };
 }

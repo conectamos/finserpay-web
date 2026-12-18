@@ -200,20 +200,31 @@ test("rechaza enlaces alterados y no sirve la página si no está habilitada", a
 });
 
 const summaryModule = harness("../lib/auco/summary.ts").exports;
+const destinationProof = "ab09".repeat(16);
 const ready = { provider: "AUCO", state: "READY", processUuid: "12345678-aaaa-bbbb-cccc-123456789abc", revision: 0,
+  whatsappAvailable: true, qrAvailable: true, phoneSuffix: "1234", destinationProof,
   mobileActive: false, ticketActive: false, signed: false, identityApproved: false, verifying: false };
 const phoneLink = "https://finserpay.com/auco/movil#" + "A".repeat(43);
-const issued = () => ({ ...ready, state: "SHARED", revision: 1, ticketActive: true, mobileLink: phoneLink, mobilePhone: "+573000000000",
+const issued = () => ({ ...ready, state: "SHARED", revision: 1, ticketActive: true, channel: "web", whatsappAvailable: false, destinationProof: undefined,
   qr: "data:image/png;base64,AQID", expiresAt: Date.now() + 300000 });
 const button = (ui, label) => find(ui, "Button").find(item => item.children.includes(label));
+const confirm = ui => find(ui, "@/app/_components/finser-confirm-dialog")[0];
+const chat = { ...ready, state: "FACE_PENDING", revision: 1, channel: "whatsapp", whatsappAvailable: false,
+  qrAvailable: false, destinationProof: undefined };
 
 function advisor(initial, replies = []) {
   const calls = [], chats = [], updates = [];
+  const timers = new Map();
+  let timerId = 0;
   const props = { draftId: 71, summary: initial, onChange: s => {
     updates.push(s);
     props.summary = s;
   }};
   const panel = harness("dashboard/creditos/auco-draft-panel.tsx", {
+    window: {
+      setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
+      clearTimeout(id) { timers.delete(id); },
+    },
     document: { createElement(tag) {
       assert.equal(tag, "a");
       return { click() { chats.push(this); } };
@@ -228,12 +239,25 @@ function advisor(initial, replies = []) {
     const child = panel.render(props);
     return typeof child.type === "function" ? child.type(child.props) : child;
   }
-  return { calls, chats, view, updates, props };
+  function mount() {
+    view();
+    const cleanup = panel.effects.map(run => run());
+    return () => cleanup.forEach(stop => stop?.());
+  }
+  function tick() {
+    assert.equal(timers.size, 1, "solo se programa una comprobación a la vez");
+    const [id, { fn, delay }] = timers.entries().next().value;
+    timers.delete(id);
+    assert.equal(delay, 15000);
+    return fn();
+  }
+  return { calls, chats, view, updates, props, timers, mount, tick };
 }
 
-test("el asesor genera un solo QR y abre WhatsApp por acción explícita, sin enviar datos de acceso al borrador", async () => {
+test("el asesor genera un solo QR web sin exponer el enlace ni enviar datos de acceso al borrador", async () => {
   const { view, calls, chats, updates, props } = advisor(ready, [issued()]);
-  const trigger = button(view(), "Generar QR y enlace");
+  const trigger = button(view(), "Generar QR");
+  assert.equal(trigger.variant, "secondary");
   assert.equal(calls.length, 0);
   await Promise.all([trigger.onClick(), trigger.onClick()]);
   assert.equal(calls.length, 1);
@@ -242,18 +266,147 @@ test("el asesor genera un solo QR y abre WhatsApp por acción explícita, sin en
   assert.equal(calls[0].init.redirect, "error");
   assert.equal(chats.length, 0);
   assert.equal(updates.length, 1);
-  assert.doesNotMatch(JSON.stringify(updates), /mobilePhone|mobileLink|qr|expiresAt/);
+  assert.doesNotMatch(JSON.stringify(updates), /mobilePhone|mobileLink|"qr"|expiresAt/);
   assert.doesNotMatch(JSON.stringify(view()), /573000000000|movil#/);
   assert.ok(find(view(), "next/image").some(i => i.src === issued().qr));
-  button(view(), "Abrir WhatsApp").onClick();
-  assert.equal(chats.length, 1);
-  const chat = new URL(chats[0].href);
-  assert.equal(chat.origin + chat.pathname, "https://wa.me/573000000000");
-  assert.ok(chat.searchParams.get("text").endsWith(phoneLink));
-  assert.equal(chats[0].rel, "noopener noreferrer");
+  assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+  assert.equal(find(view(), "a").length, 0);
+  assert.equal(chats.length, 0);
   props.summary = { ...ready, revision: 2, state: "FACE_PENDING", mobileActive: true };
   assert.ok(!find(view(), "next/image").some(i => i.src === issued().qr));
   assert.equal(button(view(), "Abrir WhatsApp"), undefined);
+});
+
+// These tests exercise the advisor component with simulated AUCO responses,
+// no customer information and no outbound requests. They cannot verify message delivery.
+test("WhatsApp requiere confirmar el destino y la autorización, sin abrir chats externos ni pedir códigos", async () => {
+  const { view, calls, chats, updates } = advisor(ready, [chat]);
+  const primary = button(view(), "Enviar por WhatsApp");
+  assert.equal(primary.variant, "primary");
+  primary.onClick();
+  const dialog = confirm(view());
+  assert.match(dialog.title, /1234/);
+  assert.match(dialog.description, /autoriza el contacto por WhatsApp y la validación facial/);
+  assert.match(dialog.description, /mismo chat/);
+  assert.ok(!JSON.stringify(view()).includes(destinationProof));
+  assert.equal(calls.length, 0);
+  dialog.onCancel();
+  assert.equal(confirm(view()), undefined);
+  assert.equal(calls.length, 0);
+  primary.onClick();
+  const send = confirm(view()).onConfirm;
+  await Promise.all([send(), send()]);
+  await send();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/creditos/borradores/71/auco");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.credentials, "same-origin");
+  assert.equal(calls[0].init.redirect, "error");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: "whatsapp", destinationProof });
+  assert.equal(updates[0].channel, "whatsapp");
+  assert.equal(chats.length, 0);
+  assert.equal(find(view(), "a").length, 0);
+  assert.equal(find(view(), "input").length, 0);
+  assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+  assert.equal(button(view(), "Generar QR"), undefined);
+  assert.match(JSON.stringify(view()), /chat oficial de AUCO/);
+  assert.doesNotMatch(JSON.stringify([view(), updates]), /mobilePhone|mobileLink|movil#|wa\.me|data:image/);
+  assert.ok(!JSON.stringify([view(), updates, chats, calls[0].url, calls[0].init.headers]).includes(destinationProof));
+});
+
+test("WhatsApp invalida una confirmación si el número cambia en otra pestaña aunque conserve los cuatro últimos dígitos", async () => {
+  for (const invalid of [undefined, null, "", "a".repeat(63), "b".repeat(65), "A".repeat(64), "g".repeat(64), [destinationProof]]) {
+    const f = advisor({ ...ready, destinationProof: invalid });
+    assert.equal(button(f.view(), "Enviar por WhatsApp"), undefined);
+    assert.equal(f.calls.length, 0);
+  }
+  const f = advisor(ready, [chat]);
+  button(f.view(), "Enviar por WhatsApp").onClick();
+  const stale = confirm(f.view()).onConfirm;
+  const replacement = "ef01".repeat(16);
+  f.props.summary = { ...ready, destinationProof: replacement };
+  const stop = f.mount();
+  assert.equal(confirm(f.view()), undefined);
+  await stale();
+  assert.equal(f.calls.length, 0);
+  button(f.view(), "Enviar por WhatsApp").onClick();
+  await confirm(f.view()).onConfirm();
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(JSON.parse(f.calls[0].init.body), { action: "whatsapp", destinationProof: replacement });
+  assert.equal(f.calls[0].url, "/api/creditos/borradores/71/auco");
+  stop();
+});
+
+test("el seguimiento por WhatsApp concilia sin solapar peticiones, repetir envíos ni crear una firma desde el navegador", async () => {
+  const face = { ...chat, state: "FACE_APPROVED", revision: 2, identityApproved: true };
+  const signature = { ...face, state: "SIGN_PENDING", revision: 3 };
+  const complete = { ...signature, state: "SIGNED", revision: 4, signed: true,
+    financialTermsChecksum: "a".repeat(64), remission: {} };
+  const { mount, tick, timers, view, calls, updates } = advisor(chat, [face, signature, complete]);
+  const stop = mount();
+  const refresh = button(view(), "Actualizar estado").onClick;
+  const first = tick();
+  assert.equal(timers.size, 0, "no hay un segundo temporizador mientras espera la respuesta");
+  await Promise.all([first, refresh()]);
+  assert.equal(calls.length, 1);
+  assert.match(JSON.stringify(view()), /mismo chat/);
+  stop();
+  assert.equal(timers.size, 0);
+  const stopFace = mount();
+  await tick();
+  assert.match(JSON.stringify(view()), /revisar y firmar/);
+  stopFace();
+  const stopSign = mount();
+  await button(view(), "Actualizar estado").onClick();
+  stopSign();
+  const stopComplete = mount();
+  assert.equal(timers.size, 0);
+  assert.equal(find(view(), "a")[0].href, "/api/creditos/borradores/71/auco?pdf=1");
+  assert.equal(find(view(), "Button").length, 0);
+  assert.deepEqual(updates.map(s => s.state), ["FACE_APPROVED", "SIGN_PENDING", "SIGNED"]);
+  assert.deepEqual(calls.map(c => JSON.parse(c.init.body)), Array(3).fill({ action: "refresh" }));
+  stopComplete();
+});
+
+test("un error ambiguo, un destino cambiado o una respuesta de otro canal no habilitan reenvíos", async () => {
+  const changed = advisor(ready);
+  button(changed.view(), "Enviar por WhatsApp").onClick();
+  changed.props.summary = { ...ready, phoneSuffix: "4321" };
+  assert.equal(confirm(changed.view()), undefined);
+  assert.equal(changed.calls.length, 0);
+  for (const replies of [[], [issued()], [{ ...chat, mobileLink: phoneLink }], [{ ...chat, qr: issued().qr }],
+    [{ ...chat, revision: 0 }], [{ ...chat, processUuid: "12345678-aaaa-bbbb-cccc-000000000000" }]]) {
+    const { calls, view, updates } = advisor(ready, replies);
+    button(view(), "Enviar por WhatsApp").onClick();
+    const send = confirm(view()).onConfirm;
+    await send();
+    await send();
+    assert.equal(calls.length, 1);
+    assert.equal(updates.length, 0);
+    assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+    assert.equal(button(view(), "Generar QR"), undefined);
+    assert.ok(button(view(), "Actualizar estado"));
+    assert.ok(find(view(), "p").some(p => p.role === "alert"));
+    assert.doesNotMatch(JSON.stringify(view()), /movil#|data:image/);
+  }
+});
+
+test("la disponibilidad por canal y la vigencia del proceso limitan las acciones", () => {
+  for (const change of [{ whatsappAvailable: false }, { phoneSuffix: undefined }, { phoneSuffix: "1234567890" },
+    { whatsappAvailable: "true" }, { state: "FACE_PENDING" }, { mobileActive: true }, { ticketActive: true }]) {
+    assert.equal(button(advisor({ ...ready, ...change }).view(), "Enviar por WhatsApp"), undefined);
+  }
+  for (const change of [{ qrAvailable: false }, { qrAvailable: undefined }, { qrAvailable: "true" },
+    { channel: "whatsapp", state: "FACE_PENDING" }]) {
+    assert.equal(button(advisor({ ...ready, ...change }).view(), "Generar QR"), undefined);
+  }
+  for (const state of ["BLOCKED", "REVIEW"]) {
+    const { mount, timers, view } = advisor({ ...chat, state });
+    const stop = mount();
+    assert.equal(timers.size, 0);
+    assert.equal(find(view(), "Button").length, 0);
+    stop();
+  }
 });
 
 test("revocar la sesión anterior exige confirmación y actualizar nunca repite la creación", async () => {
@@ -280,14 +433,15 @@ test("rechaza destinos y respuestas de otro proceso y no ofrece acceso en revisi
     { processUuid: "12345678-aaaa-bbbb-cccc-000000000000" }, { revision: -1 },
   ]) {
     const { view, chats } = advisor(ready, [{ ...issued(), ...change }]);
-    await button(view(), "Generar QR y enlace").onClick();
+    await button(view(), "Generar QR").onClick();
     assert.equal(button(view(), "Abrir WhatsApp"), undefined);
     assert.equal(chats.length, 0);
     assert.ok(find(view(), "p").some(p => p.role === "alert"));
   }
   for (const state of ["BLOCKED", "REVIEW", "FACE_RESERVED", "SIGN_RESERVED", "SIGN_PENDING"]) {
     const { view } = advisor({ ...ready, state, verifying: state === "SIGN_PENDING", identityApproved: state.startsWith("SIGN_") });
-    assert.equal(button(view(), "Generar QR y enlace"), undefined);
+    assert.equal(button(view(), "Generar QR"), undefined);
+    assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
     assert.equal(button(view(), "Reemplazar acceso"), undefined);
     assert.equal(find(view(), "a").length, 0);
   }
