@@ -18,14 +18,14 @@ type MessagePart = string | { tag: "strong" | "em" | "s" | "code"; children: Mes
 
 // Messages use WhatsApp delimiters, not Markdown or HTML. Keep unmatched
 // markers and URL tokens as literal text.
-const whatsappSyntax = /(?:https?:\/\/|www\.|wa\.me\/)\S+|(?<!`)(?<mono>```[\s\S]+?```)(?!`)|(?<!`)(?<code>`[^`\r\n]+`)(?!`)|(?<![\p{L}\p{N}*\/\\])(?<bold>\*(?!\s)[^*\r\n]+(?<!\s)\*)(?![\p{L}\p{N}*])|(?<![\p{L}\p{N}_\/\\])(?<italic>_(?!\s)[^_\r\n]+(?<!\s)_)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}~\/\\])(?<strike>~(?!\s)[^~\r\n]+(?<!\s)~)(?![\p{L}\p{N}~])/gu;
+const whatsappSyntax = /(?:https?:\/\/|www\.|wa\.me\/)\S+|(?<!`)(```[\s\S]+?```)(?!`)|(?<!`)(`[^`\r\n]+`)(?!`)|(?<![\p{L}\p{N}*\/\\])(\*(?!\s)[^*\r\n]+(?<!\s)\*)(?![\p{L}\p{N}*])|(?<![\p{L}\p{N}_\/\\])(_(?!\s)[^_\r\n]+(?<!\s)_)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}~\/\\])(~(?!\s)[^~\r\n]+(?<!\s)~)(?![\p{L}\p{N}~])/gu;
 
 function formatMessage(text: string): MessagePart[] {
   const parts: MessagePart[] = [];
   let cursor = 0;
   for (const match of text.matchAll(whatsappSyntax)) {
     if (match.index > cursor) parts.push(text.slice(cursor, match.index));
-    const { mono, code, bold, italic, strike } = match.groups!;
+    const [, mono, code, bold, italic, strike] = match;
     if (mono || code) {
       const delimiterLength = mono ? 3 : 1;
       parts.push({ tag: "code", children: [match[0].slice(delimiterLength, -delimiterLength)] });
