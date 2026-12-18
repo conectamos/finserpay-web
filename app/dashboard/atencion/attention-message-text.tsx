@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { Button } from "@/app/_components/finser-ui";
@@ -14,6 +14,76 @@ type ClosePopup = (restoreFocus?: boolean) => void;
 type OpenPhone = { phone: string; index: number; text: string; contextKey?: string };
 let closeActivePopup: ClosePopup | null = null;
 
+type MessagePart = string | { tag: "strong" | "em" | "s" | "code"; children: MessagePart[] };
+
+// Messages use WhatsApp delimiters, not Markdown or HTML. Keep unmatched
+// markers and URL tokens as literal text.
+const whatsappSyntax = /(?:https?:\/\/|www\.|wa\.me\/)\S+|(?<!`)(```[\s\S]+?```)(?!`)|(?<!`)(`[^`\r\n]+`)(?!`)|(?<![\p{L}\p{N}*\/\\])(\*(?!\s)[^*\r\n]+(?<!\s)\*)(?![\p{L}\p{N}*])|(?<![\p{L}\p{N}_\/\\])(_(?!\s)[^_\r\n]+(?<!\s)_)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}~\/\\])(~(?!\s)[^~\r\n]+(?<!\s)~)(?![\p{L}\p{N}~])/gu;
+
+function formatMessage(text: string): MessagePart[] {
+  const parts: MessagePart[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(whatsappSyntax)) {
+    if (match.index > cursor) parts.push(text.slice(cursor, match.index));
+    const [, mono, code, bold, italic, strike] = match;
+    if (mono || code) {
+      const delimiterLength = mono ? 3 : 1;
+      parts.push({ tag: "code", children: [match[0].slice(delimiterLength, -delimiterLength)] });
+    } else if (bold || italic || strike) {
+      parts.push({ tag: bold ? "strong" : italic ? "em" : "s", children: formatMessage(match[0].slice(1, -1)) });
+    } else {
+      parts.push(match[0]);
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
+}
+
+function visibleText(parts: MessagePart[]): string {
+  return parts.map(part => typeof part === "string" ? part : visibleText(part.children)).join("");
+}
+
+function renderMessage(
+  parts: MessagePart[],
+  renderPhone?: (phone: string, index: number, label: string) => ReactNode,
+): ReactNode {
+  // Detect numbers against the complete visible text so emphasis cannot hide
+  // identifier labels or URL context from the shared phone recognizer.
+  let phoneOffset = 0;
+  const phones = renderPhone ? attentionPhoneTextParts(visibleText(parts)).flatMap(part => {
+    const start = phoneOffset;
+    phoneOffset += part.text.length;
+    return part.phone ? [{ start, end: phoneOffset, phone: part.phone, text: part.text }] : [];
+  }) : [];
+  let offset = 0, phoneIndex = 0;
+
+  function renderPart(part: MessagePart): ReactNode {
+    const start = offset;
+    if (typeof part !== "string") {
+      const Tag = part.tag;
+      if (Tag === "code") {
+        const code = visibleText(part.children);
+        offset += code.length;
+        return <code key={start}>{code}</code>;
+      }
+      return <Tag key={start}>{part.children.map(renderPart)}</Tag>;
+    }
+    offset += part.length;
+    let copied = start;
+    const content: ReactNode[] = [];
+    while (renderPhone && phoneIndex < phones.length && phones[phoneIndex].start < offset) {
+      const phone = phones[phoneIndex++];
+      if (phone.start < start || phone.end > offset) continue;
+      content.push(part.slice(copied - start, phone.start - start), renderPhone(phone.phone, phone.start, phone.text));
+      copied = phone.end;
+    }
+    return content.length ? [...content, part.slice(copied - start)] : part;
+  }
+
+  return parts.map(renderPart);
+}
+
 export default function AttentionMessageText({ text, onOpenPhone, onOpenConversation, disabled = false, contextKey }: {
   text: string;
   onOpenPhone?: (phone: string, signal?: AbortSignal) => Promise<AttentionPhoneLookup>;
@@ -21,6 +91,7 @@ export default function AttentionMessageText({ text, onOpenPhone, onOpenConversa
   disabled?: boolean;
   contextKey?: string;
 }) {
+  const parts = useMemo(() => formatMessage(text), [text]);
   const id = useId();
   const [selected, setSelected] = useState<OpenPhone | null>(null);
   const [position, setPosition] = useState({ left: 12, top: 12, width: 320, maxHeight: 420 });
@@ -140,7 +211,9 @@ export default function AttentionMessageText({ text, onOpenPhone, onOpenConversa
   }
 
   return <>
-    <span className={styles.text}>{attentionPhoneTextParts(text).map((part, index) => part.phone && onOpenPhone && onOpenConversation ? <button type="button" key={index} className={styles.phone} disabled={disabled} aria-label={`Opciones para ${part.phone}`} aria-haspopup="dialog" aria-controls={selected?.index === index ? id : undefined} aria-expanded={selected?.index === index} onClick={event => open(part.phone!, index, event.currentTarget)}>{part.text}</button> : part.text)}</span>
+    <span className={styles.text}>{renderMessage(parts, onOpenPhone && onOpenConversation ? (phone, index, label) =>
+      <button type="button" key={index} className={styles.phone} disabled={disabled} aria-label={`Opciones para ${phone}`} aria-haspopup="dialog" aria-controls={selected?.index === index ? id : undefined} aria-expanded={selected?.index === index} onClick={event => open(phone, index, event.currentTarget)}>{label}</button>
+    : undefined)}</span>
     {selected && !disabled && createPortal(<div ref={popup} id={id} className={styles.popover} role="dialog" aria-label={`Opciones para ${selected.phone}`} data-chat-theme="dark" style={position}>
       <header><strong>{selected.phone}</strong><button type="button" className={styles.close} aria-label="Cerrar opciones del teléfono" onClick={() => close()}><X aria-hidden="true" size={18}/></button></header>
       {(phase === "idle" || phase === "loading" || phase === "error") && <Button type="button" data-phone-lookup className={styles.openAction} disabled={phase === "loading"} onClick={() => void lookup()}>{phase === "loading" ? "Buscando chat…" : "Abrir chat"}</Button>}
