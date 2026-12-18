@@ -89,7 +89,7 @@ test("el motivo y consentimiento se vinculan al WhatsApp de AUCO sin capturar te
   assert.match(ui.text(), /terminado en 0001/);
   assert.match(ui.text(), /validación facial/);
   assert.match(ui.text(), /ambas versiones.*sin cambiar la venta/);
-  assert.match(ui.text(), /liquidación quedará bloqueada.*nuevo OK.*grabación de llamada/);
+  assert.match(ui.text(), /liquidación quedará bloqueada.*nuevo OK.*conservará la grabación válida.*volver a llamar/);
   for (const value of ["    ", " xyz ", "ab    c", "x".repeat(501)]) {
     ui.change("textarea", { value });
     ui.submit();

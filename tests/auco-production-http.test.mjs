@@ -313,9 +313,41 @@ for (const redirected of [false,true]) test(redirected
       modulesAU["@/lib/auco/evidence"]=evidence;
       modulesAU["./folio"]=await jiti.import("../lib/auco/folio.ts");
       modulesAU["./server"]=exports;
-      modulesAU["@/lib/credit-approval"]={getCreditApprovalDetail:async()=>({
-        capabilities:{correctionBlockedReason:null},review:{revision:1},document:{available:true,processUuid:firstRow.processUuid},
-      })};
+      // Exercise the two transaction boundaries. Full SQL guards and audio storage
+      // are covered by auco-production-call.test.mjs with the real approval schema.
+      await db.exec(`
+        CREATE TABLE "AucoApprovalCallSeal" ("processUuid" uuid PRIMARY KEY,"creditoId" int,
+          "sourceRevision" int,"sourceReviewHash" text,"recordingId" uuid,"target" text);
+        CREATE FUNCTION auco_capture_call(op uuid,rec uuid,n int,src text) RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+          INSERT INTO "AucoApprovalCallSeal"
+            SELECT op,"creditoId",n,src,rec,NULL FROM "AucoApprovalReissue"
+              WHERE "processUuid"=op AND "state"='READY' AND xmin=pg_current_xact_id()::xid;
+          RETURN FOUND;
+        END $$;
+        CREATE FUNCTION auco_complete_call(op uuid,dest text) RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+          UPDATE "AucoApprovalCallSeal" SET "target"=dest WHERE "processUuid"=op AND EXISTS
+            (SELECT 1 FROM "AucoApprovalReissue" WHERE "processUuid"=op AND "state"='SIGNED'
+              AND xmin=pg_current_xact_id()::xid);
+          RETURN FOUND;
+        END $$;`);
+      const recordingId=crypto.randomUUID();
+      let available=false;
+      modulesAU["@/lib/credit-approval"]={
+        getCreditApprovalDetail:async()=>({
+          capabilities:{correctionBlockedReason:null},review:{revision:1,reviewHash:digest("source")},
+          document:{available:true,processUuid:firstRow.processUuid},callRecording:{available,recording:{id:recordingId}},
+        }),
+        aucoCallTargetHash:async(tx,id,previous,uuid,source)=>{
+          assert.equal(id,700);
+          assert.equal(previous.processUuid,firstRow.processUuid);
+          assert.notEqual(uuid,previous.processUuid);
+          assert.equal(source.sourceReviewHash,digest("source"));
+          assert.equal(source.sourceRevision,1);
+          return digest("target");
+        },
+      };
       modulesAU["./credit-close"]=evaluateFile("lib/auco/credit-close.ts");
       modulesAU["./reissue-document"]=evaluateFile("lib/auco/reissue-document.ts");
       const reissue=evaluateFile("lib/auco/reissue.ts");
@@ -350,6 +382,9 @@ for (const redirected of [false,true]) test(redirected
         delivery.push("sign");return {code:"NEWPDF0123",signerId:""};
       };
       modulesAU["./verify"].verifyAucoPdf=async()=>Buffer.from("%PDF-second-checked");
+      assert.equal((await again(requestAgain)).status,409);
+      assert.deepEqual(delivery,[]);
+      available=true;
       // A failed reservation rolls the entire revision back, including invalidation of the OK.
       await db.exec(`CREATE FUNCTION fail_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'SYNTHETIC_RESERVATION_FAILURE'; END $$;
@@ -358,6 +393,7 @@ for (const redirected of [false,true]) test(redirected
       assert.equal((await again(requestAgain)).status,503);
       assert.deepEqual(delivery,[]);
       assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "AucoApprovalReissue"')).length,0);
+      assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "AucoApprovalCallSeal"')).length,0);
       assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "CreditApprovalReview"'))[0].status,"APPROVED");
       assert.equal((await (await again()).json()).proof,requestAgain.proof);
       await db.exec('DROP TRIGGER abort_reservation ON "AucoApprovalReissue"');
@@ -373,6 +409,9 @@ for (const redirected of [false,true]) test(redirected
       const finished=await (await again()).json();
       assert.equal(finished.state,"SIGNED",JSON.stringify(finished));
       assert.equal(finished.previous,true);
+      const [audio]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoApprovalCallSeal"');
+      assert.equal(audio.recordingId,recordingId);
+      assert.equal(audio.target,digest("target"));
       assert.equal((await again(requestAgain)).status,409);
       assert.deepEqual(delivery,["identity","sign"]);
       assert.equal(await (await again(undefined,"?original=1")).text(),"%PDF-synthetic-checked");

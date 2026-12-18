@@ -17,6 +17,8 @@ test("El predeploy de Railway instala las tablas de aprobación y fábrica antes
   const install = read("scripts/ensure-auco-factory.mjs");
   assert.match(install, /setup-auco-webhook\.sql[\s\S]*setup-auco-factory\.sql[\s\S]*setup-auco-reissue\.sql/);
   assert.ok(runnerPackagesFile(read("Dockerfile"), "scripts/setup-auco-reissue.sql"));
+  assert.match(install, /setup-auco-reissue\.sql[\s\S]*setup-auco-call\.sql/);
+  assert.ok(runnerPackagesFile(read("Dockerfile"), "scripts/setup-auco-call.sql"));
 });
 
 async function fixture(t) {

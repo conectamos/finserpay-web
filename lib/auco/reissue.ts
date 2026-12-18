@@ -1,7 +1,7 @@
 import "server-only";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import prisma from "@/lib/prisma";
-import { getCreditApprovalDetail, type ApprovalDatabase } from "@/lib/credit-approval";
+import { aucoCallTargetHash, getCreditApprovalDetail, type ApprovalDatabase } from "@/lib/credit-approval";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { confirmOrganization } from "./server";
@@ -102,6 +102,25 @@ async function save(target:Row, state:Phase, receipt:Receipt, creditId:number, d
   return {...saved,creditoId:null};
 }
 
+async function finishReissue(ctx:Context, target:Row, receipt:Receipt) {
+  const id=ctx.credit.id;
+  return prisma.$transaction(async db=>{
+    // Lock in the same order as uploads and approvals. The signed receipt and
+    // the association to the original call become visible in one commit.
+    const [source]=await db.$queryRawUnsafe<Array<{sourceRevision:number;sourceReviewHash:string}>>(`
+      SELECT s."sourceRevision",s."sourceReviewHash" FROM public."Credito" c
+      JOIN public."AucoApprovalCallSeal" s ON s."creditoId"=c."id"
+      WHERE c."id"=$1 AND s."processUuid"=$2::uuid FOR UPDATE OF c`,id,target.processUuid);
+    const saved=await save(target,"SIGNED",receipt,id,db);
+    if(source){
+      const hash=await aucoCallTargetHash(db,id,ctx.current,target.processUuid,source);
+      // A changed file keeps its new signature but needs independent call evidence.
+      if(hash)await db.$queryRawUnsafe("SELECT public.auco_complete_call($1::uuid,$2::text)",target.processUuid,hash);
+    }
+    return saved;
+  },{timeout:20000});
+}
+
 type Operation = Row & { creditoId: number; requestedByUserId: number };
 async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Receipt)=>Promise<Row>) {
   const start = !!reserve;
@@ -128,6 +147,7 @@ async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Rece
     api:createAucoCreditClient(keys),whatsapp:true,
     authorize:async()=>{ if(!start) await confirmOrganization(keys); },
     save:async(target,state,data)=>{
+      if(state==="SIGNED")return finishReissue(ctx,target,data);
       if(target.state!=="READY")return save(target,state,data,operation.creditoId);
       if(!reserve || state!=="FACE_RESERVED")throw new ReissueError(stale);
       return reserve(data);
@@ -171,12 +191,21 @@ export async function changeReissue(id:number, actor:Actor, body:ReissueAction) 
         if(detail.capabilities.correctionBlockedReason || !detail.document.available ||
           detail.document.processUuid!==ctx.current.processUuid || detail.review.revision!==ctx.credit.revision)
           throw new ReissueError(stale);
+        if(!detail.callRecording.available)
+          throw new ReissueError("No se pudo comprobar la grabación del expediente. Actualiza antes de enviar.");
         const [inserted]=await db.$queryRawUnsafe<ReissueRow[]>(`
           INSERT INTO public."AucoApprovalReissue"
             ("creditoId","draftId","previousProcessUuid","requestedByUserId","reason","sourceHash","processUuid")
           VALUES ($1,$2,$3::uuid,$4,$5,$6,$7::uuid) RETURNING *`,id,ctx.initial.id,ctx.current.processUuid,
           actor.id,body.reason,ctx.source.original.sha,operation.processUuid);
         if(!inserted)throw new ReissueError(stale);
+        const audio=detail.callRecording.recording;
+        if(audio){
+          const [seal]=await db.$queryRawUnsafe<Array<{captured:boolean}>>(
+            "SELECT public.auco_capture_call($1::uuid,$2::uuid,$3::integer,$4::text) AS captured",
+            operation.processUuid,audio.id,detail.review.revision,detail.review.reviewHash);
+          if(!seal?.captured)throw new ReissueError(stale);
+        }
         return save(inserted,"FACE_RESERVED",receipt,id,db);
       },{timeout:20000}));
     }
