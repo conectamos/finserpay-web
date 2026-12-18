@@ -206,7 +206,7 @@ export function attentionMetaMessage(row: {id: string; conversationId: string; d
   snapshot?: HistoryTemplateSnapshot): AttentionMessage {
   const template = row.direction === "outbound" && snapshot ? historyTemplate(row.text, snapshot) : null;
   return { id: row.id, direction: row.direction, text: row.text, sentAt: date(row.sentAt), author: row.author,
-    ...(row.direction === "outbound" && row.system === true ? { system: true } : {}),
+    ...(row.direction === "outbound" && row.system === true ? { system: true as const } : {}),
     ...(template ? { template } : {}),
     canReplyTo: nativeSource({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,deliveryStatus:row.deliveryStatus??null}),
     canForward: forwardable({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,attachment:row.attachment??null,deliveryStatus:row.deliveryStatus??null}),
