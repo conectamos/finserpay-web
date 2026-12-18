@@ -6,11 +6,12 @@ import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, StatusPill } from "@/app/_components/finser-ui";
 import { isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
+import { readProvider } from "./use-auco-process";
 import styles from "./auco-draft-panel.module.css";
 
 type Props = { draftId: number; summary: AucoSummary; onChange: (summary: AucoSummary) => void };
 type Access = { qr: string; expiresAt: number; revision: number };
-type Action = "share" | "refresh" | "whatsapp";
+type Action = "share" | "refresh" | "whatsapp" | "consult";
 
 function readDestinationProof(summary: AucoSummary) {
   const value = summary.destinationProof;
@@ -83,6 +84,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const [confirmRevision, setConfirmRevision] = useState<number | null>(null);
   const [destination, setDestination] = useState<{ revision: number; suffix: string; proof: string } | null>(null);
   const [attempted, setAttempted] = useState(false);
+  const [checkedReview, setCheckedReview] = useState(false);
   const [pendingAction, setPendingAction] = useState<Action | null>(null);
   const [error, setError] = useState<{ action: Action; message: string } | null>(null);
   const busy = pendingAction !== null;
@@ -93,6 +95,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const stopped = state === "REVIEW" || state === "BLOCKED";
   const reserved = state === "FACE_RESERVED" || state === "SIGN_RESERVED";
   const whatsapp = channel === "whatsapp";
+  const canConsult = whatsapp && state === "REVIEW";
   const tracking = whatsapp && !stopped && !signed && state !== "READY";
   const replacing = !!(ticketActive || mobileActive);
   const canSend = !whatsapp && !attempted && !replacing && state === "READY" &&
@@ -107,6 +110,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     ? chatProgress[state as keyof typeof chatProgress] : progress[state];
   const whatsappFlow = whatsapp || attempted || (state === "READY" && summary.whatsappAvailable === true);
   const statusNote = verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
+    : canConsult ? "Pide al analista que revise la solicitud en «Gestionar firma». Luego consulta el estado aquí. No repitas la validación ni la firma."
     : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
     : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
     : state === "READY" && canSend ? null : statusText;
@@ -134,8 +138,9 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   }, [issued]);
 
   const request = useCallback(async (action: Action) => {
-    if (flight.current || stopped || signed || (reserved && !tracking) || revision !== latestRevision.current) return;
-    if (action !== "refresh" && (dispatched.current || error)) return;
+    if (flight.current || signed || revision !== latestRevision.current) return;
+    if (action === "consult" ? !canConsult : stopped || (reserved && !tracking)) return;
+    if ((action === "share" || action === "whatsapp") && (dispatched.current || error)) return;
     if (action === "share" && (!shareable || (replacing && confirmRevision !== revision))) return;
     if (action === "whatsapp") {
       if (!confirming || !destinationProof || latestProof.current !== destinationProof) return;
@@ -149,22 +154,35 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     setConfirmRevision(null);
     setDestination(null);
     setError(null);
+    if (action === "consult") setCheckedReview(false);
     if (action === "share") setIssued(null);
     try {
-      const response = await fetch(endpoint, {
-        method: "POST", cache: "no-store", credentials: "same-origin", mode: "same-origin", redirect: "error",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action === "whatsapp" ? { action, destinationProof } : { action }),
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(100000)]),
-      });
-      if (!response.ok) throw Error("AUCO_STATUS");
-      const result = await response.json();
+      let result: unknown;
+      if (action === "consult") {
+        // Una consulta local no concilia con AUCO ni ordena el envío del folio.
+        result = await readProvider(draftId, controller.signal);
+        if (latestRevision.current !== revision) return;
+      } else {
+        const response = await fetch(endpoint, {
+          method: "POST", cache: "no-store", credentials: "same-origin", mode: "same-origin", redirect: "error",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(action === "whatsapp" ? { action, destinationProof } : { action }),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(100000)]),
+        });
+        if (!response.ok) throw Error("AUCO_STATUS");
+        result = await response.json();
+      }
       if (controller.signal.aborted) return;
       if (!consistent(result) || result.processUuid !== processUuid ||
           result.revision < Math.max(revision, latestRevision.current) ||
           ((whatsapp || action === "whatsapp") && (result.channel !== "whatsapp" || result.state === "READY")) ||
-          (action !== "refresh" && result.revision <= revision) ||
           (action === "share" && result.channel !== "web")) throw Error("AUCO_STATUS");
+      if (action === "consult") {
+        if (result.state === "FACE_RESERVED") throw Error("AUCO_STATUS");
+        setCheckedReview(result.state === "REVIEW");
+        if (result.state === "REVIEW" && result.revision === revision) return;
+      }
+      if (action !== "refresh" && result.revision <= revision) throw Error("AUCO_STATUS");
       const grant = action === "share" && result.ticketActive ? readAccess(result) : null;
       // Do not propagate QR, session, phone or other response-only data into the draft.
       const next: AucoSummary = {
@@ -184,7 +202,9 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     } catch {
       if (controller.signal.aborted) return;
       setIssued(null);
-      setError({ action, message: dispatched.current || whatsapp
+      setError({ action, message: action === "consult"
+        ? "No se pudo consultar el estado. Vuelve a intentarlo sin repetir el envío."
+        : dispatched.current || whatsapp
         ? "No se pudo confirmar el estado en AUCO. Actualiza la solicitud sin repetir el envío."
         : "No se pudo confirmar el estado. Actualiza antes de generar otro acceso." });
     } finally {
@@ -193,7 +213,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
         setPendingAction(null);
       }
     }
-  }, [confirming, confirmRevision, destinationProof, endpoint, error, issuedRevision, onChange, processUuid,
+  }, [canConsult, confirming, confirmRevision, destinationProof, draftId, endpoint, error, issuedRevision, onChange, processUuid,
     replacing, reserved, revision, shareable, signed, stopped, tracking, whatsapp]);
 
   useEffect(() => {
@@ -217,7 +237,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       <div className={styles.card}>
         <div className={styles.send}>
           <div>
-            <h3>{signed ? "Solicitud completada" : "Envía la solicitud al cliente"}</h3>
+            <h3>{signed ? "Solicitud completada" : canConsult ? "Solicitud en revisión" : "Envía la solicitud al cliente"}</h3>
             {phoneSuffix && <p>WhatsApp terminado en <strong>{phoneSuffix}</strong></p>}
             {summary.folio && <p>Folio {summary.folio}</p>}
           </div>
@@ -273,6 +293,16 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
               onClick={() => replacing ? setConfirmRevision(revision) : request("share")}>
               <QrCode size={18} aria-hidden="true" />{replacing ? "Reemplazar acceso" : "Generar QR"}
             </Button>
+          )}
+          {canConsult && (
+            <div className={styles.statusAction}>
+              <Button disabled={busy} aria-busy={pendingAction === "consult"} variant="ghost" className={styles.refresh}
+                onClick={() => request("consult")}>
+                <RefreshCw size={16} aria-hidden="true" />{pendingAction === "consult" ? "Consultando…" : "Consultar estado"}
+              </Button>
+              {checkedReview && <p role="status">La solicitud sigue en revisión.</p>}
+              {error?.action === "consult" && <p role="alert" className={styles.error}>{error.message}</p>}
+            </div>
           )}
           {!stopped && !signed && (!reserved || tracking) && (
             <div className={styles.statusAction}>

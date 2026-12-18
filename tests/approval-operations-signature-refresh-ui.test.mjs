@@ -71,7 +71,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
       if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
-      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -146,28 +146,45 @@ test("el borrador AUCO muestra la fase y su panel autorizado sin abrir las accio
       signedAt: status === "SIGNED" ? "2026-10-17T16:50:00Z" : null } });
   const ui = await workspace({ item: draft(18, "PENDING", "FACE_PENDING"), openLegacy: false });
   const panel = () => nodes(ui.tree()).filter(node => node.type === "AnalystAucoDestination");
+  const review = () => nodes(ui.tree()).find(node => node.type === "AnalystAucoSurnameReview");
   const pdf = () => nodes(ui.tree()).find(node => node.type === "a" && node.props.href?.endsWith("/folio-auco"));
   try {
     assert.equal(panel().length, 1);
     assert.equal(panel()[0].props.draftId, 18);
+    assert.equal(review(), undefined);
     assert.match(text(ui.tree()), /Validación facial pendiente/);
     assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
     assert.equal(pdf(), undefined);
     await ui.select(draft(19, "PENDING", "SIGN_PENDING"));
+    assert.equal(review(), undefined);
     assert.equal(panel().length, 0);
     assert.match(text(ui.tree()), /Firma pendiente/);
     assert.equal(pdf(), undefined);
     await ui.select(draft(20, "TECHNICAL_ERROR", "REVIEW"));
+    assert.equal(review().props.draftId, 20);
+    assert.equal(panel().length, 0);
     assert.match(text(ui.tree()), /Requiere revisión/);
     assert.equal(button(ui.tree(), "Consultar estado en FirmaSeguro"), undefined);
     assert.equal(pdf(), undefined);
+    review().props.onSent();
+    await ui.flush();
+    assert.match(text(ui.tree()), /aceptó el envío del folio/);
+    assert.equal(ui.requests.at(-1).url, "/api/aprobaciones/operativo/draft/20");
+    const refresh = ui.requests.at(-1);
+    await ui.select(draft(25, "TECHNICAL_ERROR", "BLOCKED"));
+    assert.equal(refresh.signal.aborted, true);
+    assert.doesNotMatch(text(ui.tree()), /aceptó el envío del folio/);
+    assert.equal(review(), undefined);
+    assert.equal(panel().length, 0);
     await ui.select(draft(21, "SIGNED", "SIGNED"));
+    assert.equal(review(), undefined);
     assert.match(text(ui.tree()), /Folio firmado/);
     assert.equal(pdf().props.href, "/api/aprobaciones/solicitudes/D-21/folio-auco");
     assert.equal(panel().length, 0);
     assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
     assert.ok(ui.requests.every(r => r.method === "GET" && r.url.startsWith("/api/aprobaciones/operativo/draft/")));
     await ui.select(fixture("PENDING", 22));
+    assert.equal(review(), undefined);
     assert.ok(button(ui.tree(), "FirmaSeguro"));
     assert.equal(pdf(), undefined);
     assert.equal(panel().length, 0);
@@ -180,6 +197,7 @@ test("Gestionar firma aísla el crédito AUCO y retira la acción al seleccionar
   try {
     assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
     assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue").props.creditId, item.id);
+    assert.equal(nodes(ui.tree()).find(node => node.type === "AnalystAucoSurnameReview"), undefined);
     await ui.select(fixture("SIGNED", 78));
     assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue"), undefined);
     assert.ok(button(ui.tree(), "Firma histórica"));

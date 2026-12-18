@@ -9,6 +9,13 @@ type Keys = { puk: string; prk: string; creator: string };
 type Delivery = { channel?: "web" | "whatsapp" };
 type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
+type FaceQuery = Person & WithPhone & { code: string };
+export type AucoSurnameReview = {
+  registeredSurname: string;
+  readSurname: string;
+  digest: string;
+  approvedAt: number;
+};
 type Contact = { email: string; phone: string };
 type DocumentRef = { code: string; signerId: string };
 type DocumentQuery = Person & Contact & Delivery & DocumentRef & { originalSha256: string };
@@ -96,6 +103,15 @@ function matchesName(value: unknown, expected: string) {
   return typeof value === "string" && canonicalName(value) === canonicalName(expected);
 }
 
+// AUCO can return the WhatsApp participant's address in lowercase. Keep the
+// submitted address intact for the document binding and the sealed receipt.
+function matchesSignerEmail(value: unknown, expected: string, whatsapp: boolean) {
+  if (typeof value !== "string" || !matches(expected, mail)) return false;
+  if (value === expected) return true;
+  return whatsapp && /^[\x21-\x7e]+$/.test(value) && /^[\x21-\x7e]+$/.test(expected) &&
+    value.toLowerCase() === expected.toLowerCase();
+}
+
 function checkSigner(profile: unknown, expected: Person & Contact & Delivery, primaryId?: string, pending = false) {
   const signer = only(profile);
   const whatsapp = expected.channel === "whatsapp";
@@ -105,7 +121,7 @@ function checkSigner(profile: unknown, expected: Person & Contact & Delivery, pr
   if ((primaryId === undefined && (signer.name == null || signer.email == null)) ||
       (signer.role !== undefined && !signerRole(signer.role)) ||
       (signer.name !== undefined && !matchesName(signer.name, expected.name)) ||
-      (signer.email !== undefined && signer.email !== expected.email) ||
+      (signer.email !== undefined && !matchesSignerEmail(signer.email, expected.email, whatsapp)) ||
       (signer.phone != null && !matchesPhone(signer.phone, expected.phone)) ||
       (signer.identification !== undefined && signer.identification !== expected.documentNumber)) {
     throw Error("AUCO_MISMATCH");
@@ -182,7 +198,8 @@ function hasFaceImage(value: unknown) {
   return url.protocol === "https:" && !url.username && !url.password && !url.hash && url.pathname !== "/";
 }
 
-function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED" | "INPROGRESS" | "INVALIDATED" | "BLOCKED" | "EXPIRED" | "REVIEW" {
+// The standard and analyst paths share the entire verification up to the OCR name.
+function faceEvidence(data: Json, documentNumber: string) {
   switch (data.status) {
     case "INPROGRESS": case "INVALIDATED": case "BLOCKED": case "EXPIRED": return data.status;
     case "APPROVED": break;
@@ -214,10 +231,55 @@ function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED
   const evidence = [data.ocrData, approved.identificationCardData];
   if (evidence.some(item => item == null)) return "REVIEW";
   const readings = evidence.map(object);
-  if (readings.some(ocr => !matchesOcrNumber(ocr.documentNumber, documentNumber) ||
-      !matchesOcrName(ocr, name, documentNumber, data.name))) return "REVIEW";
+  if (readings.some(ocr => !matchesOcrNumber(ocr.documentNumber, documentNumber))) return "REVIEW";
+  return { readings, approvedAt: time };
+}
+
+function faceStatus(data: Json, documentNumber: string, name: string): "APPROVED" | "INPROGRESS" | "INVALIDATED" | "BLOCKED" | "EXPIRED" | "REVIEW" {
+  const evidence = faceEvidence(data, documentNumber);
+  if (typeof evidence === "string") return evidence;
+  const { readings } = evidence;
+  if (readings.some(ocr => !matchesOcrName(ocr, name, documentNumber, data.name))) return "REVIEW";
   return readings.some(ocr => ocr.fullName || ocr.name || (ocr.givenNames && ocr.surname))
     ? "APPROVED" : "REVIEW";
+}
+
+function surnameCandidate(data: Json, input: FaceQuery): AucoSurnameReview | null {
+  if (input.channel !== "whatsapp" || data.platform !== "whatsapp" ||
+      !Array.isArray(data.attempts) || data.attempts.length !== 1) return null;
+  const evidence = faceEvidence(data, input.documentNumber);
+  if (typeof evidence === "string") return null;
+  const [first, second] = evidence.readings;
+  const { givenNames, surname, fullName } = first;
+  if (typeof givenNames !== "string" || typeof surname !== "string" || typeof fullName !== "string") return null;
+  const given = canonicalName(givenNames);
+  const registered = canonicalName(input.name);
+  if (!given || !registered.startsWith(given + " ")) return null;
+  const registeredSurname = registered.slice(given.length + 1);
+  const readSurname = canonicalName(surname);
+  const readName = given + " " + readSurname;
+  if (!matchesName(first.name, readName) || !matchesName(second.name, readName) ||
+      !matchesName(second.givenNames, given) || !matchesName(second.surname, readSurname) ||
+      !matchesName(second.fullName, fullName) ||
+      !(matchesName(fullName, readName) || matchesName(fullName, readSurname + " " + given))) return null;
+
+  // Exactly one letter substituted in the surname. No word reordering,
+  // insertions, deletions, punctuation changes or changes in the given names.
+  const expected = Array.from(registeredSurname);
+  const actual = Array.from(readSurname);
+  if (actual.length !== expected.length) return null;
+  const changes = expected.flatMap((char, i) => char === actual[i] ? [] : [i]);
+  if (changes.length !== 1) return null;
+  const index = changes[0];
+  if (![expected[index], actual[index]].every(c => /^\p{L}$/u.test(c) && /^\p{Script=Latin}$/u.test(c))) return null;
+
+  // Temporary evidence URLs rotate. Bind the decision to the provider's hash
+  // and validated attempt and retain no image references or raw OCR response.
+  const digest = createHash("sha256").update(JSON.stringify([
+    "finser.auco.whatsapp-surname.v1", data.email, input.reference, input.code, input.phone,
+    input.documentNumber, registered, data.hash, evidence.approvedAt, given, readSurname, canonicalName(fullName),
+  ])).digest("hex");
+  return { registeredSurname, readSurname, digest, approvedAt: evidence.approvedAt };
 }
 
 function evidenceUrl(value: unknown) {
@@ -308,7 +370,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { code };
   }
 
-  async function getFace({ reference, documentNumber, name, code, channel, phone }: Person & WithPhone & { code: string }) {
+  async function readFace({ reference, documentNumber, name, code, channel, phone }: FaceQuery) {
     requireName(name);
     requirePerson(reference, documentNumber);
     const whatsapp = isWhatsApp(channel, phone);
@@ -319,9 +381,27 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         (whatsapp && (!phone || !matchesPhone(data.phone, phone))) || data.country !== "CO" || data.identificationType !== "CC" ||
         data.identificationNumber !== documentNumber) throw Error("AUCO_MISMATCH");
     if (!matchesName(data.name, name)) throw Error("AUCO_MISMATCH");
+    return data;
+  }
+
+  async function inspectSurname(input: FaceQuery): Promise<AucoSurnameReview | null> {
+    if (input.channel !== "whatsapp") return null;
+    return surnameCandidate(await readFace(input), input);
+  }
+
+  async function getFace(input: FaceQuery & { surnameReviewDigest?: string }) {
+    const { documentNumber, name, surnameReviewDigest } = input;
+    const data = await readFace(input);
+    if (surnameReviewDigest !== undefined) {
+      // Only the backend may supply the analyst decision from the sealed receipt.
+      // If evidence has changed, never fall through to automatic acceptance.
+      const candidate = surnameCandidate(data, input);
+      if (!candidate || candidate.digest !== surnameReviewDigest) return { status: "REVIEW" } as const;
+      return { status: "APPROVED", approvedAt: candidate.approvedAt } as const;
+    }
     const status = faceStatus(data, documentNumber, name);
     // The analyst may replace only an untouched invitation. Missing evidence is not consent to restart.
-    if (status === "INPROGRESS" && whatsapp) {
+    if (status === "INPROGRESS" && input.channel === "whatsapp") {
       const unused = Array.isArray(data.attempts) && data.attempts.length === 0 &&
         !data.emailValidated && (data.signals == null || (Array.isArray(data.signals) && !data.signals.length));
       return { status, unused } as const;
@@ -433,7 +513,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { signed: !review && signatures.length === 1, review };
   }
 
-  return { createFace, getFace, uploadDocument, getDocument, getRoadmap };
+  return { createFace, getFace, inspectSurname, uploadDocument, getDocument, getRoadmap };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

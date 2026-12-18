@@ -189,6 +189,167 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
   </section>;
 }
 
+type SurnameReview =
+  | { status: "idle" | "loading" | "sending" }
+  | { status: "ready"; registeredSurname: string; readSurname: string; suffix: string; proof: string; expiresAt: number }
+  | { status: "unavailable" | "error" | "sent" | "pending"; message: string };
+
+function normalizeSurname(value: string) {
+  return value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function validSurname(value: unknown): value is string {
+  return typeof value === "string" && /^[\p{L}\p{M} .'-]{1,120}$/u.test(value) && /\p{L}/u.test(value);
+}
+
+const expiredReview = "Venció la revisión. Vuelve a consultar los apellidos antes de aprobar.";
+const uncertainSend = "No se pudo confirmar el envío. No lo repitas. Consulta el estado de la solicitud en Gestionar firma.";
+
+export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
+  draftId: number;
+  onSent?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
+  const endpoint = `/api/aprobaciones/centro/auco/${draftId}/apellido`;
+  const [review, setReview] = useState<SurnameReview>({ status: "idle" });
+  const [surname, setSurname] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const submitted = useRef(false);
+  const matches = review.status === "ready" && normalizeSurname(surname) === normalizeSurname(review.registeredSurname);
+  const sending = review.status === "sending";
+
+  // Both entry points remount the review on case changes. A lost POST must never be replayed.
+  useEffect(() => () => active.current?.abort(), [endpoint]);
+  useEffect(() => {
+    if (!sending) return;
+    onBusyChange?.(true);
+    return () => onBusyChange?.(false);
+  }, [sending, onBusyChange]);
+
+  function reset(next: SurnameReview) {
+    setSurname("");
+    setConfirmed(false);
+    setReview(next);
+  }
+
+  useEffect(() => {
+    if (review.status !== "ready") return;
+    const request = active.current;
+    const timer = window.setTimeout(() => {
+      if (!request?.signal.aborted && !submitted.current) reset({ status: "unavailable", message: expiredReview });
+    }, Math.max(0, review.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [review]);
+
+  async function inspect() {
+    if (submitted.current || !Number.isSafeInteger(draftId) || draftId <= 0) return;
+    active.current?.abort();
+    const request = new AbortController();
+    active.current = request;
+    reset({ status: "loading" });
+    const failure = "No se pudo verificar la diferencia de apellidos en AUCO. Vuelve a consultar la solicitud.";
+    try {
+      const response = await fetch(endpoint, {
+        cache: "no-store", redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(40000)]),
+      });
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      if (!response.ok) return setReview({ status: "unavailable", message: aucoMessage(data?.error, failure) });
+      if (data?.available === false) return setReview({ status: "unavailable",
+        message: aucoMessage(data.reason, "Esta solicitud no admite revisión manual de apellidos.") });
+      if (data?.available !== true || !validSurname(data.registeredSurname) || !validSurname(data.readSurname) ||
+          normalizeSurname(data.registeredSurname) === normalizeSurname(data.readSurname) ||
+          typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix) ||
+          typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
+          !Number.isSafeInteger(data.expiresAt)) return setReview({ status: "unavailable", message: failure });
+      if (data.expiresAt <= Date.now()) return setReview({ status: "unavailable", message: expiredReview });
+      setReview({ status: "ready", registeredSurname: data.registeredSurname, readSurname: data.readSurname,
+        suffix: data.suffix, proof: data.proof, expiresAt: data.expiresAt });
+    } catch {
+      if (!request.signal.aborted) setReview({ status: "unavailable", message: failure });
+    }
+  }
+
+  async function approve() {
+    const request = active.current;
+    if (submitted.current || !request || request.signal.aborted || review.status !== "ready" || !confirmed || !matches) return;
+    if (review.expiresAt <= Date.now()) return reset({ status: "unavailable", message: expiredReview });
+    submitted.current = true;
+    reset({ status: "sending" });
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST", cache: "no-store", redirect: "error", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmed: true, proof: review.proof, surname: normalizeSurname(surname) }),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(120000)]),
+      });
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      if (response.ok && data?.sent === true && (data.pending === false || data.pending === undefined)) {
+        setReview({ status: "sent", message: `AUCO aceptó el envío del folio al WhatsApp terminado en ${review.suffix}. Falta que el cliente firme.` });
+        onSent?.();
+      } else if (response.ok && data?.sent === false && data.pending === true) {
+        setReview({ status: "pending", message: aucoMessage(data.message, uncertainSend) });
+      } else if (response.ok && data?.sent === false) {
+        setReview({ status: "error", message: aucoMessage(data.message, uncertainSend) });
+      } else {
+        setReview({ status: "error", message: response.ok ? uncertainSend : aucoMessage(data?.error, uncertainSend) });
+      }
+    } catch {
+      if (!request.signal.aborted) setReview({ status: "error", message: uncertainSend });
+    }
+  }
+
+  function cancel() {
+    active.current?.abort();
+    reset({ status: "idle" });
+  }
+
+  return <section className={styles.auco} aria-label="Revisión manual de apellidos">
+    <div className={styles.aucoHeader}>
+      <h3><ShieldCheck aria-hidden="true" />Revisión de identidad</h3>
+      <span>{"Solicitud SOL-" + String(draftId).padStart(6, "0")}</span>
+      {review.status === "idle" && <Button variant="secondary" onClick={inspect}>Revisar apellido</Button>}
+    </div>
+    {review.status === "loading" && <div className={styles.actions}>
+      <p role="status">Comprobando la validación facial con AUCO…</p>
+      <Button variant="secondary" onClick={cancel}>Cancelar</Button>
+    </div>}
+    {sending && <p role="status">Verificando la aprobación y solicitando el envío a AUCO…</p>}
+    {review.status === "unavailable" && <div className={styles.actions}>
+      <p role="alert">{review.message}</p>
+      <Button variant="secondary" onClick={inspect}>Volver a consultar</Button>
+    </div>}
+    {review.status === "error" && <p className={styles.aucoError} role="alert">{review.message}</p>}
+    {(review.status === "sent" || review.status === "pending") && <p role="status">{review.message}</p>}
+    {review.status === "ready" && <form aria-label="Aprobar apellidos y enviar folio"
+      onSubmit={event => { event.preventDefault(); void approve(); }}>
+      <p>AUCO aprobó la validación facial. Compara los apellidos con la cédula original, en físico o en una fuente autorizada.</p>
+      <dl className={styles.surnames}>
+        <div><dt>Registrados en la solicitud</dt><dd>{review.registeredSurname}</dd></div>
+        <div><dt>Leídos por AUCO</dt><dd>{review.readSurname}</dd></div>
+      </dl>
+      <p className={styles.aucoWarning}>Si los apellidos registrados no coinciden con la cédula o no puedes verificarla, cancela la revisión. La aprobación conserva los datos de la venta.</p>
+      <label className={styles.aucoPhone}>Apellidos completos de la cédula
+        <Input type="text" required maxLength={120} autoComplete="off" spellCheck={false}
+          aria-describedby="auco-surname-help" aria-invalid={!!surname && !matches} value={surname}
+          onPaste={event => event.preventDefault()} onDrop={event => event.preventDefault()}
+          onChange={event => { setSurname(event.currentTarget.value); setConfirmed(false); }} />
+        <span id="auco-surname-help">{surname && !matches ? "Los apellidos no coinciden con la solicitud." : "Escribe los dos apellidos tal como aparecen en la cédula."}</span>
+      </label>
+      <label className={styles.aucoConsent}>
+        <input type="checkbox" required checked={confirmed} disabled={!matches} onChange={event => setConfirmed(event.currentTarget.checked)} />
+        <span>Confirmo que cotejé la cédula original y que los apellidos registrados en esta solicitud son correctos.</span>
+      </label>
+      <p>Al aprobar, AUCO enviará una sola vez el folio de seis páginas al WhatsApp terminado en <strong>{review.suffix}</strong>, sin repetir la validación facial. Solo el cliente debe ingresar el código OTP en el chat de AUCO.</p>
+      <div className={styles.actions}>
+        <Button type="submit" disabled={!matches || !confirmed}>Aprobar y enviar folio</Button>
+        <Button variant="secondary" onClick={cancel}>Cancelar</Button>
+      </div>
+    </form>}
+  </section>;
+}
+
 export default function AnalystCenter() {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<AnalystCenterCase[]>([]);
@@ -262,8 +423,10 @@ export default function AnalystCenter() {
   const aucoDraft = credit?.kind === "DRAFT" && credit.signature?.provider === "AUCO";
   const canManageAucoDraft = aucoDraft && credit.signature.status === "PENDING" &&
     ["READY", "FACE_PENDING"].includes(credit.signature.rawStatus || "");
+  const canReviewSurname = aucoDraft && credit.signature.status === "TECHNICAL_ERROR" && credit.signature.rawStatus === "REVIEW" &&
+    selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0;
   const canImei = credit && (credit.capabilities.canChangeImei || credit.capabilities.canDispatchSignatureWithImei || credit.capabilities.canFinalizeImei || credit.capabilities.canConfirmReplacement);
-  const canSignature = credit && (aucoDraft ? canManageAucoDraft : credit.capabilities.canUpdateContact ||
+  const canSignature = credit && (aucoDraft ? canManageAucoDraft || canReviewSurname : credit.capabilities.canUpdateContact ||
     credit.capabilities.canSendSignature || credit.capabilities.canResendSignature || credit.capabilities.canRedirectPendingSignature);
   const canSadmin = credit?.kind === "CREDIT" && !isExcludedCarteraCreditState(credit.status);
   const caseId = credit ? `${credit.kind === "CREDIT" ? "C" : "D"}-${credit.id}` : "";
@@ -312,6 +475,7 @@ export default function AnalystCenter() {
       {canManageAucoDraft &&
         selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
         <AnalystAucoDestination key={credit.id} draftId={credit.id} clientName={credit.clientName} />}
+      {canReviewSurname && <AnalystAucoSurnameReview key={credit.id} draftId={credit.id} />}
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}
     </section>}
 

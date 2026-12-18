@@ -220,7 +220,7 @@ function advisor(initial, replies = []) {
     updates.push(s);
     props.summary = s;
   }};
-  const panel = harness("dashboard/creditos/auco-draft-panel.tsx", {
+  const globals = {
     window: {
       setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
       clearTimeout(id) { timers.delete(id); },
@@ -234,7 +234,12 @@ function advisor(initial, replies = []) {
       if (!replies.length) throw Error("Unexpected network");
       return { ok: true, json: async () => replies.shift() };
     },
-  }, { "@/lib/auco/summary": summaryModule });
+  };
+  const modules = { "@/lib/auco/summary": summaryModule };
+  const provider = harness("dashboard/creditos/use-auco-process.ts", globals, modules);
+  const panel = harness("dashboard/creditos/auco-draft-panel.tsx", globals, {
+    ...modules, "./use-auco-process": provider.exports,
+  });
   function view() {
     const child = panel.render(props);
     return typeof child.type === "function" ? child.type(child.props) : child;
@@ -404,9 +409,74 @@ test("la disponibilidad por canal y la vigencia del proceso limitan las acciones
     const { mount, timers, view } = advisor({ ...chat, state });
     const stop = mount();
     assert.equal(timers.size, 0);
-    assert.equal(find(view(), "Button").length, 0);
+    assert.equal(find(view(), "Button").length, state === "REVIEW" ? 1 : 0);
+    assert.equal(Boolean(button(view(), "Consultar estado")), state === "REVIEW");
     stop();
   }
+  assert.equal(button(advisor({ ...ready, state: "REVIEW", channel: "web" }).view(), "Consultar estado"), undefined);
+});
+
+test("consultar una revisión solo lee el estado local y reanuda el seguimiento si el analista habilitó el folio", async () => {
+  const review = { ...chat, state: "REVIEW", revision: 3 };
+  const pending = { ...review, state: "SIGN_PENDING", revision: 6, identityApproved: true };
+  const { calls, updates, timers, mount, view } = advisor(review, [review, pending]);
+  const stop = mount();
+  assert.equal(timers.size, 0);
+  assert.equal(calls.length, 0);
+  assert.match(JSON.stringify(view()), /analista.*Gestionar firma.*No repitas/);
+  const consult = button(view(), "Consultar estado").onClick;
+  const first = consult();
+  assert.equal(button(view(), "Consultando…").disabled, true);
+  await Promise.all([first, consult()]);
+  assert.equal(calls.length, 1);
+  assert.equal(updates.length, 0);
+  assert.match(JSON.stringify(view()), /sigue en revisión/);
+  assert.equal(timers.size, 0);
+  await consult();
+  await consult();
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.url, "/api/creditos/borradores/71/auco");
+    assert.equal(call.init.method, "GET");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.body, undefined);
+  }
+  assert.deepEqual(updates.map(item => item.state), ["SIGN_PENDING"]);
+  assert.equal(button(view(), "Consultar estado"), undefined);
+  assert.ok(button(view(), "Actualizar estado"));
+  assert.match(JSON.stringify(view()), /revisar y firmar/);
+  stop();
+  const stopTracking = mount();
+  assert.equal(timers.size, 1);
+  stopTracking();
+});
+
+test("una consulta fallida, obsoleta o de otro proceso no reactiva el envío ni cambia el expediente", async () => {
+  const review = { ...chat, state: "REVIEW", revision: 3 };
+  const pending = { ...review, state: "SIGN_PENDING", revision: 6, identityApproved: true };
+  for (const replies of [[], [{ provider: "LEGACY" }], [{ ...pending, revision: 2 }], [{ ...pending, revision: 3 }],
+    [{ ...pending, channel: "web" }], [{ ...pending, processUuid: "22222222-2222-4222-8222-222222222222" }],
+    [{ ...ready, revision: 8 }], [{ ...chat, revision: 4, state: "FACE_RESERVED" }], [{ ...pending, identityApproved: false }]]) {
+    const { calls, updates, timers, mount, view } = advisor(review, replies);
+    const stop = mount();
+    await button(view(), "Consultar estado").onClick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(updates.length, 0);
+    assert.equal(timers.size, 0);
+    assert.equal(find(view(), "Button").length, 1);
+    assert.equal(button(view(), "Consultar estado").disabled, false);
+    assert.ok(find(view(), "p").some(p => p.role === "alert"));
+    stop();
+  }
+  const closed = advisor(review, [pending]);
+  const stop = closed.mount();
+  const read = button(closed.view(), "Consultar estado").onClick();
+  stop();
+  await read;
+  assert.equal(closed.updates.length, 0);
 });
 
 test("revocar la sesión anterior exige confirmación y actualizar nunca repite la creación", async () => {

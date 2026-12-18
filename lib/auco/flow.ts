@@ -125,7 +125,18 @@ export async function transition(input:{
   }
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
-    const face=await readProvider(ports.api.getFace({...person,code:receipt.face}));
+    const decision = receipt.surnameReview;
+    if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
+        !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0 ||
+        !Number.isSafeInteger(decision.sourceRevision) || decision.sourceRevision >= row.revision ||
+        !Number.isSafeInteger(decision.reviewedAt) || decision.reviewedAt < receipt.startedAt ||
+        decision.reviewedAt >= deadline)) {
+      await move("REVIEW");
+      return false;
+    }
+    const face=await readProvider(ports.api.getFace({
+      ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest } : {}),
+    }));
     if(!face) return false;
     if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;
     if(face.status!=="APPROVED") {
@@ -134,7 +145,7 @@ export async function transition(input:{
     }
     const at="approvedAt" in face ? face.approvedAt : undefined;
     if(typeof at!=="number"||!Number.isSafeInteger(at)||at<receipt.startedAt||at>Date.now()+60000||
-        (receipt.identityAt && at!==receipt.identityAt)) {
+        (decision && at !== decision.approvedAt) || (receipt.identityAt && at!==receipt.identityAt)) {
       await move("REVIEW");
       return false;
     }
