@@ -58,7 +58,9 @@ function fixture() {
   return { draft, credit, initial };
 }
 
-test("La fábrica confirma el destino, rechaza códigos del navegador y concilia por WhatsApp en PostgreSQL aislado", async t => {
+for (const redirected of [false,true]) test(redirected
+  ? "El analista cambia solo el WhatsApp de AUCO, conserva la venta y descarta el aviso anterior"
+  : "La fábrica confirma el destino, rechaza códigos del navegador y concilia por WhatsApp en PostgreSQL aislado", async t => {
   const db = new PGlite();
   const adapter = transaction(db);
   const { draft, credit, initial } = fixture();
@@ -82,6 +84,7 @@ test("La fábrica confirma el destino, rechaza códigos del navegador y concilia
     await db.exec(`
       CREATE TABLE "Credito" ("id" integer PRIMARY KEY);
       CREATE TABLE "CreditoBorrador" (
+        "currentStep" integer NOT NULL DEFAULT 4,
         "id" integer PRIMARY KEY, "usuarioId" integer NOT NULL, "vendedorId" integer, "sedeId" integer NOT NULL,
         "estado" text NOT NULL DEFAULT 'ABIERTO', "creditoId" integer, "clienteDocumento" text,
         "imei" text, "payload" jsonb NOT NULL, "createdAt" timestamptz NOT NULL DEFAULT now(), "expiresAt" timestamptz
@@ -103,21 +106,27 @@ test("La fábrica confirma el destino, rechaza códigos del navegador y concilia
       return adapter.$queryRawUnsafe(query,...values);
     }};
     const events=[];
+    let destination=initial.phone, unused=true;
     let identity, signed=false, approved=false, advisor=true;
     const api={
       createFace:async input=>{
-        events.push("identity");
-        assert.equal(input.phone,initial.phone);
+        if(events.length) {
+          assert.equal(redirected,true);
+          destination="+573000000002";
+          events.push("replacement");
+        } else events.push("identity");
+        assert.equal(input.phone,destination);
         assert.equal(input.channel,"whatsapp");
-        return {code:"FACE123456789000"};
+        return {code:events.length===1?"FACE123456789000":"FACE123456789001"};
       },
-      getFace:async()=>{
-        if(!approved)return {status:"INPROGRESS"};
+      getFace:async input=>{
+        assert.equal(input.phone,destination);
+        if(!approved)return {status:"INPROGRESS",unused};
         identity??=Date.now();
         return {status:"APPROVED",approvedAt:identity};
       },
       uploadDocument:async input=>{
-        assert.equal(input.phone,initial.phone);
+        assert.equal(input.phone,destination);
         assert.equal(input.channel,"whatsapp");
         assert.equal(input.position.length,6);
         events.push("sign");
@@ -181,6 +190,89 @@ test("La fábrica confirma el destino, rechaza códigos del navegador y concilia
     assert.equal((await call(undefined,false,base,"?pdf=1")).status,409);
     await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
     assert.deepEqual(events,["identity"]);
+    if (redirected) {
+      const modulesAU = {...modules, "./server": exports, "@/lib/auco/config":config};
+      const evaluateFile = path=>{
+        const source = readFileSync(new URL("../"+path,import.meta.url),"utf8");
+        const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+        const exported={};
+        runInNewContext(js,{exports:exported,require:name=>{assert.ok(name in modulesAU,name);return modulesAU[name]},
+          process,fetch,Buffer,Error,AbortSignal,Response,URL,Request,console});
+        return exported;
+      };
+      let actor=22;
+      modulesAU["@/lib/analyst-center-http"]={
+        requireAnalystCenterActor:async()=>{if(!actor)throw Error("DENIED");return {id:actor}},
+        analystCenterQuery:req=>{if(new URL(req.url).search)throw Error("QUERY")},
+        analystCenterPrivateHeaders:{"cache-control":"private, no-store"},
+        analystCenterErrorResponse:e=>Response.json({error:"blocked"},{status:e.message==="DENIED"?403:503}),
+      };
+      modulesAU["@/lib/auco/analyst-destination"]=evaluateFile("lib/auco/analyst-destination.ts");
+      const handler=evaluateFile("app/api/aprobaciones/centro/auco/[id]/route.ts");
+      const manage=async (body,origin=base,id=draft.id)=>{
+        const method=body?"POST":"GET";
+        return handler[method](new Request(base+"/api/aprobaciones/centro/auco/"+id,
+          {method,headers:{origin,"content-type":"application/json"},body:body?JSON.stringify(body):undefined}),
+          {params:Promise.resolve({id:String(id)})});
+      };
+      const query=await manage();
+      assert.match(query.headers.get("cache-control"),/no-store/);
+      const info=await query.json();
+      assert.equal(info.canSend,true);
+      assert.equal(info.suffix,initial.phone.slice(-4));
+      assert.equal(JSON.stringify(info).includes(initial.phone),false);
+      const edit={proof:info.proof,phone:"3000000002",confirmed:true};
+      assert.equal((await manage(edit,"https://example.invalid")).status,403);
+      assert.equal((await manage({...edit,phone:"300000000"})).status,400);
+      assert.equal((await manage({...edit,phone:initial.phone.slice(-10)})).status,400);
+      assert.equal((await manage({...edit,confirmed:false})).status,400);
+      assert.equal((await manage({...edit,clienteTelefono:edit.phone})).status,400);
+      assert.equal((await manage({...edit,otp:"000000"})).status,400);
+      assert.equal((await manage(edit,base,draft.id+1)).status,409);
+      actor=null;
+      assert.equal((await manage()).status,403);
+      assert.equal((await manage(edit)).status,403);
+      actor=9;
+      assert.equal((await manage(edit)).status,409);
+      actor=22;
+      unused=false;
+      assert.equal((await manage(edit)).status,409,"Un intento ya registrado prohíbe cambiar el destino");
+      approved=true;
+      assert.equal((await manage(edit)).status,409,"Una aprobación aún sin sincronizar prohíbe el cambio");
+      approved=false;
+      identity=undefined;
+      unused=true;
+      assert.deepEqual(events,["identity"]);
+      const send=await manage(edit);
+      assert.equal(send.status,200);
+      assert.deepEqual(await send.json(),{sent:true,suffix:"0002"});
+      assert.equal((await manage(edit)).status,409);
+      assert.equal((await call(request)).status,409);
+      assert.equal((await (await call()).json()).phoneSuffix,"0002");
+      const [live]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+      const saved=record.openReceipt(live);
+      assert.equal(saved.phone,initial.phone);
+      assert.equal(saved.destination.phone,"+57"+edit.phone);
+      assert.equal(saved.destination.changes[0].analystId,22);
+      assert.equal(saved.destination.changes[0].previousFaceHash,digest("veriface:FACE123456789000"));
+      assert.equal(saved.snapshot.clienteTelefono,draft.payload.clienteTelefono);
+      const [unchanged]=await adapter.$queryRawUnsafe('SELECT * FROM "CreditoBorrador"');
+      assert.deepEqual(unchanged.payload,JSON.parse(JSON.stringify(draft.payload)));
+      assert.notEqual(saved.destination.reference,live.processUuid);
+      approved=true;
+      await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
+      assert.deepEqual(events,["identity","replacement"],"Un aviso anterior no activa la firma");
+      await exports.reconcileAuco(digest("veriface:FACE123456789001"),"veriface");
+      assert.deepEqual(events,["identity","replacement","sign"]);
+      assert.equal((await (await manage()).json()).canSend,false);
+      assert.equal((await manage(edit)).status,409);
+      signed=true;
+      await exports.reconcileAuco(digest("document:DOC1234567"),"document");
+      assert.equal((await (await call()).json()).signed,true);
+      assert.equal((await (await manage()).json()).available,false);
+      assert.equal((await manage(edit)).status,409);
+      return;
+    }
     approved=true;
     await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
     assert.equal((await (await call(refresh)).json()).state,"SIGN_PENDING");
