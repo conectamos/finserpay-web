@@ -321,7 +321,9 @@ test("Veriff usa nombres y tipo autoritativos después del lock aunque el asesor
     clienteTipoDocumento: "CC", equipoMarca: "MARCA", equipoModelo: "MODELO", cuotaInicial: "1000000",
     frecuenciaPago: "QUINCENAL", fechaPrimerPago: "2026-11-01" };
   let locked = false;
+  let assignedToAuco = true;
   const route = load("app/api/creditos/veriff/route.ts", {
+    "@/lib/auco/evidence": { isAucoAssigned: async id => id === 7 && assignedToAuco },
     "node:crypto": { randomUUID }, "next/server": { NextResponse: { json: (body, init) => Response.json(body, init) } },
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async () => {} },
     "@/lib/document-blacklist-response": { documentBlacklistErrorResponse: () => null },
@@ -356,10 +358,18 @@ test("Veriff usa nombres y tipo autoritativos después del lock aunque el asesor
     "@/lib/veriff-retry-policy": { getVeriffRetryPolicy: async () => ({ applicationRejected: false }) },
     "@/lib/veriff-session-recovery": { isRecoverableVeriffSessionReservation: () => false },
   });
-  const response = await route.POST(new Request("https://finser.test/api/creditos/veriff", {
+  const submit = () => route.POST(new Request("https://finser.test/api/creditos/veriff", {
     method: "POST", body: JSON.stringify({ draftId: 7, clienteDocumento: payload.clienteDocumento,
       clientePrimerNombre: "MARIA", clientePrimerApellido: "APELLIDO VIEJO", clienteTipoDocumento: "PASAPORTE" }),
   }));
+  const guarded = await submit();
+  assert.equal(guarded.status, 409);
+  assert.equal((await guarded.json()).code, "AUCO_ASSIGNED");
+  assert.deepEqual(calls.map(([key]) => key), ["lock", "release"]);
+  calls.length = 0;
+  locked = false;
+  assignedToAuco = false;
+  const response = await submit();
   assert.equal(response.status, 200);
   assert.equal(calls[0][0], "lock");
   const reserved = calls.find(([type]) => type === "reservation")[1];

@@ -104,7 +104,7 @@ test("importes inválidos o ausentes no se presentan como valores financieros v�
   assert.equal(model.projectRequestFinancial({ valorEquipoTotal: 0, cuotaInicial: 0 }).authorizedAmount, 0);
 });
 
-function detailFixture({ item: overrides = {}, found = true, rowFound = true, capabilities = {} } = {}) {
+function detailFixture({ item: overrides = {}, found = true, rowFound = true, capabilities = {}, aucoPhase, verified = false } = {}) {
   const calls = [];
   const item = {
     id: "D-7", entityId: 7, source: "DRAFT", numero: "SOL-000007", numeroCreditoVisible: "SOL-000007",
@@ -123,14 +123,19 @@ function detailFixture({ item: overrides = {}, found = true, rowFound = true, ca
       frecuenciaPago: "QUINCENAL", fechaPrimerPago: "2026-10-17", referenciaEquipo: "IPHONE 13",
       providerPayload: "PRIVATE-PROVIDER", accessToken: "PRIVATE-TOKEN", fotoRemisionDataUrl: "PRIVATE-PHOTO",
     },
-    media: { fotoRemisionDataUrl: true }, seal: null, signatureStatus: null,
+    media: { fotoRemisionDataUrl: true }, seal: null, signatureStatus: null, aucoPhase,
     signatureError: "PRIVATE-PROVIDER-ERROR", signedAt: null, hasSignedDocument: false,
     payload: "PRIVATE-RAW-PAYLOAD", equalityPayload: "PRIVATE-EQUALITY",
   };
   class OperationalCaseReadError extends Error {}
   const detail = load("lib/approval-request-detail.ts", {
     "server-only": {},
+    "@/lib/approval-request-auco-pdf": { readRequestAucoSignature: async (_, identity) => {
+      calls.push({ name: "auco", id: identity.id });
+      return verified ? { signedAt: new Date("2026-11-11T16:00:00Z"), bytes: "PRIVATE-PDF" } : null;
+    } },
     "@/lib/prisma": { default: {
+      $transaction: async callback => callback({}),
       $queryRawUnsafe: async (sql, ...parameters) => {
         calls.push({ name: "sql", sql, parameters });
         assert.match(sql, /^\s*SELECT/i);
@@ -209,6 +214,30 @@ test("el expediente enlaza acciones existentes solo cuando el backend autoriza c
   assert.doesNotMatch(JSON.stringify(result.actions), /creditos\?|financ|plan|cuota|desist/i);
   const noPermission = detailFixture({ item: { currentStep: 4 }, capabilities: {} });
   assert.deepEqual(plain((await noPermission.detail.getAnalystRequestDetail("D-7", 17)).actions), []);
+});
+
+test("la ficha AUCO solo entrega el enlace privado al verificar el folio vigente, incluso anulado", async () => {
+  for(const source of ["DRAFT","CREDIT"]) {
+    const id=source==="DRAFT"?"D-7":"C-7";
+    const item={ id, source, currentStep:4, estado:source==="DRAFT"?"PROCESO":"CANCELADA",
+      timeline:[{key:"VERIFF",label:"Veriff",status:"ERROR"},{key:"CONTRATOS",label:"FirmaSeguro",status:"ERROR"}] };
+    for (const verified of [true,false]) {
+      const f=detailFixture({item,aucoPhase:"SIGNED",verified,capabilities:{canSendSignature:true}});
+      const result=plain(await f.detail.getAnalystRequestDetail(id,17));
+      const doc=result.documents.find(d=>d.pdf);
+      assert.equal(doc.provider,"AUCO");
+      assert.equal(doc.available,verified);
+      assert.equal(doc.href,verified?`/api/aprobaciones/solicitudes/${id}/folio-auco`:null);
+      assert.equal(result.validations[1].status,verified?"SIGNED":"Requiere revisión");
+      assert.equal(f.calls.filter(c=>c.name==="auco" && c.id===id).length,1);
+      assert.doesNotMatch(JSON.stringify(result),/FirmaSeguro|Veriff|firma-seguro|PRIVATE-PDF/i);
+    }
+  }
+  const pending=detailFixture({aucoPhase:"SIGN_PENDING"});
+  const result=plain(await pending.detail.getAnalystRequestDetail("D-7",17));
+  assert.equal(result.documents.find(d=>d.pdf).href,null);
+  assert.equal(result.validations.at(-1).status,"SENT");
+  assert.equal(pending.calls.some(c=>c.name==="auco"),false);
 });
 
 test("el crédito creado conserva su folio visible y enlaces dentro de aprobaciones", async () => {

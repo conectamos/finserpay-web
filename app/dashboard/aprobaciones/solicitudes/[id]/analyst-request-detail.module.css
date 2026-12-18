@@ -64,6 +64,8 @@
 .documents li { display: flex; align-items: center; gap: 20px; border-top: 1px solid var(--fp-border); padding: 20px 0; min-width: 0; }
 .documents li:first-child { border-top: 0; padding-top: 0; }
 .documents li:last-child { padding-bottom: 0; }
+.documents .withPreview { flex-wrap: wrap; }
+.signedPreview { flex: 0 0 100%; min-width: 0; height: clamp(420px, 72svh, 840px); }
 .documentIcon { display: grid; place-items: center; width: 46px; height: 46px; flex-shrink: 0; border-radius: var(--fp-radius-md); background: var(--fp-bg); color: var(--fp-muted); }
 .documentIcon.available { background: var(--fp-lime-soft); color: var(--fp-graphite); }
 .documentTitle { flex: 1; min-width: 0; }
@@ -97,4 +99,7 @@
   .documents li { flex-wrap: wrap; gap: 12px; } .documentTitle { flex-basis: calc(100% - 60px); }
   .documents li :global(.fp-ui-badge) { margin-left: 58px; } .documents li a { margin-left: auto; }
   .emptyAction { display: none; } .eventHeading { flex-direction: column; gap: 5px; }
+}
+@media(max-width: 480px) {
+  .documents .withPreview a { width: 100%; }
 }

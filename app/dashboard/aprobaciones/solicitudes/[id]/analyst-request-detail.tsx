@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { ArrowLeft, Building2, Calculator, Check, ChevronRight, FileCheck2, FileText, FolderOpen, History, Home, LockKeyholeOpen, Mail, MapPin, Phone, ShieldCheck, Smartphone, UserRound } from "lucide-react";
 import { Badge, Card, EmptyState } from "@/app/_components/finser-ui";
 import type { AnalystRequestDetail } from "@/lib/approval-request-detail-types";
+import LastPdfPagePreview from "../../last-pdf-page-preview";
 import AnalystRequestDataEditor from "./analyst-request-data-editor";
 import AnalystRequestFinancialEditor from "./analyst-request-financial-editor";
 import AnalystRequestEvidenceEditor from "./analyst-request-evidence-editor";
@@ -66,6 +67,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
   const workflow = /IPHONE|IOS/i.test(detail.equipment.platform || "") ? steps.filter(step => step.id !== 3) : steps;
   const current = detail.step === null ? -1 : workflow.findIndex(step => step.id >= (detail.step || 1));
   const attachedCount = detail.documents.filter(doc => doc.available && doc.href).length;
+  const signedDocument = detail.documents.find(doc => doc.key === "documento-firmado" && doc.pdf);
   const summary = <>
     <Card className={styles.section}>
       <header className={styles.sectionHeading}><div><h2><Calculator size={20} aria-hidden="true" />Condiciones del crédito</h2><p>Los valores del plan de esta solicitud.</p></div>{isDraft && <AnalystRequestFinancialEditor key={detail.id} requestId={detail.id} />}</header>
@@ -100,14 +102,27 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
     </Card>}
   </>;
   const documents = <Card className={styles.section}>
-    <header className={styles.sectionHeading}><div><h2><FileText size={20} aria-hidden="true" />Documentos y evidencias</h2><p>{attachedCount} de {detail.documents.length} documentos disponibles.</p></div>{isDraft && <AnalystRequestEvidenceEditor key={detail.id} requestId={detail.id} />}</header>
+    <header className={styles.sectionHeading}><div><h2><FileText size={20} aria-hidden="true" />Documentos y evidencias</h2><p>{attachedCount} de {detail.documents.length} documentos disponibles.</p></div>{isDraft && <AnalystRequestEvidenceEditor key={detail.id} requestId={detail.id} provider={signedDocument?.provider} />}</header>
     {detail.documents.length === 0 ? <EmptyState title="Sin documentos registrados" description="Los documentos disponibles aparecerán aquí." />
-      : <ul className={styles.documents}>{detail.documents.map(doc => <li key={doc.key}>
-        <span className={`${styles.documentIcon} ${doc.available ? styles.available : ""}`}>{doc.pdf ? <FileCheck2 size={23} aria-hidden="true" /> : <FileText size={23} aria-hidden="true" />}</span>
-        <div className={styles.documentTitle}><strong>{doc.label}</strong><small>{doc.pdf ? "Contrato generado por FirmaSeguro" : doc.available ? "Fotografía adjunta a la solicitud" : "Pendiente de adjuntar"}</small></div>
-        <Badge tone={doc.available && doc.href ? "positive" : "neutral"}>{doc.available && doc.href ? "Disponible" : "Pendiente"}</Badge>
-        {doc.available && doc.href ? <a href={doc.href} target="_blank" rel="noopener noreferrer" className="fp-ui-button is-secondary" aria-label={`Abrir ${doc.label}`}><FolderOpen size={17} aria-hidden="true" />Abrir</a> : <span className={styles.emptyAction}>—</span>}
-      </li>)}</ul>}
+      : <ul className={styles.documents}>{detail.documents.map(doc => {
+        const href = doc.available ? doc.href : null;
+        const preview = doc === signedDocument && doc.provider === "AUCO" ? href : null;
+        const description = doc.pdf
+          ? doc.provider === "AUCO" ? href ? "Folio firmado en AUCO" : "Firma de AUCO" : "Contrato generado por FirmaSeguro"
+          : doc.available ? "Fotografía adjunta a la solicitud" : "Pendiente de adjuntar";
+        return <li key={doc.key} className={preview ? styles.withPreview : undefined}>
+          <span className={`${styles.documentIcon} ${href ? styles.available : ""}`}>{doc.pdf ? <FileCheck2 size={23} aria-hidden="true" /> : <FileText size={23} aria-hidden="true" />}</span>
+          <div className={styles.documentTitle}><strong>{doc.label}</strong><small>{description}</small></div>
+          <Badge tone={href ? "positive" : "neutral"}>{href ? "Disponible" : "Pendiente"}</Badge>
+          {href ? <a href={href} target="_blank" rel="noopener noreferrer" className="fp-ui-button is-secondary"
+            aria-label={preview ? "Abrir PDF completo del folio firmado en AUCO" : `Abrir ${doc.label}`}>
+            <FolderOpen size={17} aria-hidden="true" />{preview ? "Abrir PDF completo" : "Abrir"}
+          </a> : <span className={styles.emptyAction}>—</span>}
+          {preview && <div className={styles.signedPreview}>
+            <LastPdfPagePreview key={`${detail.id}:${preview}`} href={preview} folio={detail.number} viewer />
+          </div>}
+        </li>;
+      })}</ul>}
   </Card>;
   const history = <Card className={styles.section}>
     <header className={styles.sectionHeading}><div><h2><History size={20} aria-hidden="true" />Historial de la solicitud</h2><p>Acciones, correcciones y estados del caso.</p></div></header>
@@ -134,6 +149,6 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
       <div className={styles.requestMeta}><span>Creada {formatDate(detail.createdAt, true)}</span><span>Actualizada {formatDate(detail.updatedAt, true)}</span>{detail.closedAt ? <span>Cierre {formatDate(detail.closedAt, true)}</span> : detail.expiresAt && <span>Vigente hasta {formatDate(detail.expiresAt)}</span>}</div>
     </Card>
     {detail.actions.length > 0 && <nav className={styles.actions} aria-label="Gestión de la solicitud">{detail.actions.map(action => <Link href={action.href} prefetch={false} key={action.kind} className={`fp-ui-button ${action.kind === "approval" ? "is-primary" : "is-secondary"}`}><ActionIcon kind={action.kind} />{action.label}</Link>)}</nav>}
-    <AnalystRequestTabs summary={summary} documents={documents} history={history} />
+    <AnalystRequestTabs key={detail.id} summary={summary} documents={documents} history={history} />
   </div>;
 }

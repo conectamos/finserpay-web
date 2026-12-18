@@ -32,7 +32,7 @@ async function preparePhoto(file: File) {
   } finally { bitmap.close(); }
 }
 
-export default function AnalystRequestEvidenceEditor({ requestId }: { requestId: string }) {
+export default function AnalystRequestEvidenceEditor({ requestId, provider }: { requestId: string; provider?: "AUCO" }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<EvidenceState | null>(null);
@@ -116,7 +116,7 @@ export default function AnalystRequestEvidenceEditor({ requestId }: { requestId:
             <label className={styles.field}>Motivo de la corrección<textarea className={`fp-ui-input ${styles.reason}`} required minLength={5} maxLength={500} disabled={saving} value={reason} onChange={event => setReason(event.target.value)} placeholder="Describe por qué adjuntas o reemplazas esta evidencia" /></label>
             <div className={styles.actions}><Button variant="secondary" disabled={saving} onClick={close}>Cancelar</Button><Button type="submit" disabled={saving || !canSave}><Upload size={17} aria-hidden="true" />{saving ? "Guardando…" : "Guardar evidencia"}</Button></div>
           </>}
-          <p className={styles.intro}>El documento firmado proviene de FirmaSeguro y se conserva como parte del contrato.</p>
+          <p className={styles.intro}>El documento firmado proviene de {provider || "FirmaSeguro"} y se conserva como parte del contrato.</p>
         </form>}
       </>}
     </FinserSidePanel>

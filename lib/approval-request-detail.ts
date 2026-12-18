@@ -23,6 +23,7 @@ const DOCUMENTS = [
 ];
 
 type DetailRow = {
+  aucoPhase?: string | null;
   data: unknown; media: unknown; seal: unknown; signatureStatus: string | null;
   signatureError: string | null; signedAt: Date | string | null; hasSignedDocument: boolean;
   closedReason?: string | null; desistedAt?: Date | string | null; desistedByName?: string | null;
@@ -36,6 +37,9 @@ async function readRequestRow(source: "DRAFT" | "CREDIT", entityId: number) {
           'clienteTelefono',COALESCE(NULLIF(draft."clienteTelefono",''),draft."payload"->>'clienteTelefono')) AS "data",
         (SELECT jsonb_object_agg(entry.key,TRUE) FROM jsonb_each(draft."payload") entry
           WHERE entry.key=ANY($3::text[]) AND entry.value <> 'null'::jsonb AND entry.value <> '""'::jsonb) AS "media",
+        ${typeof process !== "undefined" && process.env?.AUCO_PRODUCTION_STORAGE_KEY
+          ? '(SELECT "state" FROM public."AucoFactoryProcess" WHERE "draftId"=draft."id")'
+          : "NULL::text"} AS "aucoPhase",
         signature."draftPayload"->'financialTermsSeal' AS "seal", signature."status" AS "signatureStatus",
         signature."lastError" AS "signatureError", signature."completedAt" AS "signedAt",
         LEFT(COALESCE(signature."signedDocumentBase64",''),7)='JVBERi0' AS "hasSignedDocument",
@@ -66,6 +70,7 @@ async function readRequestRow(source: "DRAFT" | "CREDIT", entityId: number) {
         'iphoneSelfieCedulaDataUrl',NULLIF(credit."iphoneSelfieCedulaDataUrl",'') IS NOT NULL,
         'fotoEntregaDataUrl',NULLIF(credit."fotoEntregaDataUrl",'') IS NOT NULL,
         'fotoRemisionDataUrl',NULLIF(credit."fotoRemisionDataUrl",'') IS NOT NULL) AS "media",
+      CASE WHEN credit."contratoSnapshot" #>> '{firma,proveedorDigital}'='AUCO' THEN 'SIGNED' END AS "aucoPhase",
       NULL::jsonb AS "seal", signature."status" AS "signatureStatus",
       signature."lastError" AS "signatureError", signature."completedAt" AS "signedAt",
       LEFT(COALESCE(signature."signedDocumentBase64",''),7)='JVBERi0' AS "hasSignedDocument"
@@ -88,11 +93,37 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
   if (!row) return null;
   const data = requestRecord(row.data);
   const media = requestRecord(row.media);
-  const locked = row.signedAt || row.hasSignedDocument ||
+  const auco = !!row.aucoPhase;
+  let signedAt: string | null = null;
+  if (row.aucoPhase === "SIGNED") {
+    const { readRequestAucoSignature } = await import("@/lib/approval-request-auco-pdf");
+    // Only project the date, never the source PDF or customer evidence, into the page.
+    signedAt = await prisma.$transaction(async tx => {
+      const signature = await readRequestAucoSignature(tx, identity);
+      return signature?.signedAt.toISOString() ?? null;
+    }, { isolationLevel: "RepeatableRead", timeout: 20_000 }).catch(() => null);
+  }
+  const locked = auco ? !!signedAt : row.signedAt || row.hasSignedDocument ||
     (row.signatureStatus && !row.signatureError && !isFirmaSeguroFailedStatus(row.signatureStatus));
-  const timeline: AnalystRequestDetail["timeline"] = item.timeline.flatMap((event) => event ? [{
+  const validationEvents = item.timeline.filter(event =>
+    !auco || !event || !["VERIFF","CONTRATOS","AUCO_FACE","AUCO_SIGNATURE"].includes(event.key));
+  const timeline: AnalystRequestDetail["timeline"] = validationEvents.flatMap((event) => event ? [{
     id: event.key, label: event.label, status: event.status, at: event.at, detail: null, actor: null,
   }] : []);
+  const validations: AnalystRequestDetail["validations"] = validationEvents.flatMap(event =>
+    event && ["DATACREDITO","VERIFF","CONTRATOS"].includes(event.key)
+      ? [{ label: event.label, status: event.status }] : []);
+  if (auco) {
+    const phase = row.aucoPhase!;
+    const review = phase === "REVIEW" || phase === "BLOCKED" || (phase === "SIGNED" && !signedAt);
+    const approved = !!signedAt || ["FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"].includes(phase);
+    validations.push(
+      { label: "Validación facial de AUCO", status: approved ? "APPROVED" : review ? "Requiere revisión" : "PENDING" },
+      { label: "Firma de AUCO", status: signedAt ? "SIGNED" : review ? "Requiere revisión" : phase === "SIGN_PENDING" ? "SENT" : "PENDING" },
+    );
+    if (signedAt) timeline.push({ id: "AUCO_SIGNATURE", label: "Folio firmado en AUCO",
+      status: "SIGNED", at: signedAt, detail: null, actor: null });
+  }
   const actions: AnalystRequestDetail["actions"] = [];
   const desistedAt = requestIso(row.desistedAt);
   if (identity.source === "DRAFT" && ["DESISTIDA", "DESISTIDO"].includes(row.closedReason || "") && desistedAt) {
@@ -121,6 +152,7 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
     try {
       const operation = await getOperationalCase(identity.source, identity.entityId);
       for (const event of operation.timeline) {
+        if (auco && /veriff|firmaseguro/i.test(event.label)) continue;
         if (!timeline.some((known) => known.at === event.at && known.label === event.label)) {
           timeline.push({ id: event.id, label: event.label, status: event.status ?? null,
             at: event.at, detail: event.detail, actor: event.actor });
@@ -131,7 +163,7 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
       if (capabilities.canChangeImei || capabilities.canConfirmReplacement || capabilities.canFinalizeImei || capabilities.canDispatchSignatureWithImei) {
         actions.push({ kind: "imei", label: "Cambiar IMEI", href: `/dashboard/aprobaciones/cambio-imei?${query}` });
       }
-      if (capabilities.canUpdateContact || capabilities.canSendSignature || capabilities.canResendSignature || capabilities.canRedirectPendingSignature) {
+      if (!auco && (capabilities.canUpdateContact || capabilities.canSendSignature || capabilities.canResendSignature || capabilities.canRedirectPendingSignature)) {
         actions.push({ kind: "signature", label: "Gestionar firma", href: `/dashboard/aprobaciones/firma-seguro?${query}` });
       }
     } catch (error) {
@@ -151,7 +183,10 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
       ? identity.source === "DRAFT" ? `/api/aprobaciones/solicitudes/${identity.id}/archivo/${doc.key}`
         : `/api/aprobaciones/${identity.entityId}/evidencias?tipo=${doc.key}` : null };
   });
-  documents.push({ key: "documento-firmado", label: "Documento firmado", pdf: true,
+  if (auco) {
+    documents.push({ key: "documento-firmado", label: "Documento firmado", pdf: true, provider: "AUCO",
+      available: !!signedAt, href: signedAt ? `/api/aprobaciones/solicitudes/${identity.id}/folio-auco` : null });
+  } else documents.push({ key: "documento-firmado", label: "Documento firmado", pdf: true,
     available: row.hasSignedDocument, href: row.hasSignedDocument
       ? identity.source === "DRAFT" ? `/api/aprobaciones/solicitudes/${identity.id}/archivo/documento-firmado`
         : `/api/aprobaciones/${identity.entityId}/documento` : null });
@@ -167,8 +202,6 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
     equipment: { reference: requestText(data.referenciaEquipo) || [requestText(data.equipoMarca),requestText(data.equipoModelo)].filter(Boolean).join(" ") || null,
       platform: item.plataforma || null, imei: item.imei },
     financial: projectRequestFinancial(data, locked ? row.seal : null),
-    validations: item.timeline.flatMap((event) => event && ["DATACREDITO","VERIFF","CONTRATOS"].includes(event.key)
-      ? [{ label: event.label, status: event.status }] : []),
-    documents, timeline, actions,
+    validations, documents, timeline, actions,
   };
 }
