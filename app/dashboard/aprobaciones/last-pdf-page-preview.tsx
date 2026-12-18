@@ -14,7 +14,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false, viewe
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
-  const [zoom, setZoom] = useState(1);
+  const [manualZoom, setZoom] = useState<number | null>(null);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(0);
   const canvas = useRef<HTMLCanvasElement | null>(null);
@@ -30,7 +30,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false, viewe
       setRendering(false);
       setPage(null);
       setError("");
-      setZoom(1);
+      setZoom(null);
       try {
         // Import after hydration: PDF.js needs browser APIs. Assets and worker
         // come from the same pinned package and are served by this application.
@@ -66,6 +66,7 @@ export default function LastPdfPagePreview({ href, folio, compact = false, viewe
 
   const sideBySide = !!page?.previous && width >= 760;
   const showPair = auco && (!page || !!page.previous);
+  const zoom = manualZoom ?? (showPair ? 1.5 : 1);
   useEffect(() => {
     const target = canvas.current;
     const first = previousCanvas.current;
@@ -116,9 +117,9 @@ export default function LastPdfPagePreview({ href, folio, compact = false, viewe
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-[var(--fp-muted)]">{showPair ? "Firma y certificado de AUCO" : page ? `Última página · ${page.pageNumber} de ${page.pageNumber}` : "Última página del documento firmado"}</p>
         <div className="flex flex-wrap items-center gap-2" aria-label="Ampliación del documento">
-          <Button variant="secondary" aria-label={showPair ? "Reducir firma y certificado" : "Reducir última página"} disabled={!page || loading || zoom <= 1} onClick={() => setZoom((value) => Math.max(1, value - 0.25))}><Minus className="h-4 w-4" aria-hidden="true" /></Button>
+          <Button variant="secondary" aria-label={showPair ? "Reducir firma y certificado" : "Reducir última página"} disabled={!page || loading || zoom <= 1} onClick={() => setZoom(Math.max(1, zoom - 0.25))}><Minus className="h-4 w-4" aria-hidden="true" /></Button>
           <span className="min-w-12 text-center text-sm tabular-nums" aria-live="polite">{Math.round(zoom * 100)} %</span>
-          <Button variant="secondary" aria-label={showPair ? "Ampliar firma y certificado" : "Ampliar última página"} disabled={!page || loading || zoom >= 3} onClick={() => setZoom((value) => Math.min(3, value + 0.25))}><Plus className="h-4 w-4" aria-hidden="true" /></Button>
+          <Button variant="secondary" aria-label={showPair ? "Ampliar firma y certificado" : "Ampliar última página"} disabled={!page || loading || zoom >= 3} onClick={() => setZoom(Math.min(3, zoom + 0.25))}><Plus className="h-4 w-4" aria-hidden="true" /></Button>
           <Button variant="ghost" disabled={!page || loading || zoom === 1} onClick={() => setZoom(1)}><Maximize2 className="h-4 w-4" aria-hidden="true" />Ajustar</Button>
         </div>
       </div>
