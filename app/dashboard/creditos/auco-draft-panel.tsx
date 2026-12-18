@@ -2,11 +2,11 @@
 
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Camera, FileDown, FilePenLine, MessageCircle, QrCode, RefreshCw } from "lucide-react";
+import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, StatusPill } from "@/app/_components/finser-ui";
 import { isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
-import styles from "./equipment-signature.module.css";
+import styles from "./auco-draft-panel.module.css";
 
 type Props = { draftId: number; summary: AucoSummary; onChange: (summary: AucoSummary) => void };
 type Access = { qr: string; expiresAt: number; revision: number };
@@ -83,8 +83,9 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const [confirmRevision, setConfirmRevision] = useState<number | null>(null);
   const [destination, setDestination] = useState<{ revision: number; suffix: string; proof: string } | null>(null);
   const [attempted, setAttempted] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [pendingAction, setPendingAction] = useState<Action | null>(null);
+  const [error, setError] = useState<{ action: Action; message: string } | null>(null);
+  const busy = pendingAction !== null;
   const flight = useRef<AbortController | null>(null);
   const latestRevision = useRef(revision);
   const latestProof = useRef(destinationProof);
@@ -104,6 +105,15 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const issuedRevision = issued?.revision;
   const statusText = (tracking || canSend) && state in chatProgress
     ? chatProgress[state as keyof typeof chatProgress] : progress[state];
+  const whatsappFlow = whatsapp || attempted || (state === "READY" && summary.whatsappAvailable === true);
+  const statusNote = verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
+    : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
+    : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
+    : state === "READY" && canSend ? null : statusText;
+  const faceStatus = identityApproved ? "Validada" : stopped ? "Revisar"
+    : state === "FACE_RESERVED" ? "Preparando" : state === "FACE_PENDING" ? "En validación" : "Por validar";
+  const signatureStatus = signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando"
+    : state === "SIGN_RESERVED" ? "Preparando" : state === "SIGN_PENDING" ? "Por firmar" : "Sin firmar";
 
   useEffect(() => {
     latestRevision.current = revision;
@@ -135,10 +145,10 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     }
     const controller = new AbortController();
     flight.current = controller;
-    setBusy(true);
+    setPendingAction(action);
     setConfirmRevision(null);
     setDestination(null);
-    setError("");
+    setError(null);
     if (action === "share") setIssued(null);
     try {
       const response = await fetch(endpoint, {
@@ -174,13 +184,13 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     } catch {
       if (controller.signal.aborted) return;
       setIssued(null);
-      setError(dispatched.current || whatsapp
+      setError({ action, message: dispatched.current || whatsapp
         ? "No se pudo confirmar el estado en AUCO. Actualiza la solicitud sin repetir el envío."
-        : "No se pudo confirmar el estado. Actualiza antes de generar otro acceso.");
+        : "No se pudo confirmar el estado. Actualiza antes de generar otro acceso." });
     } finally {
       if (!controller.signal.aborted) {
         flight.current = null;
-        setBusy(false);
+        setPendingAction(null);
       }
     }
   }, [confirming, confirmRevision, destinationProof, endpoint, error, issuedRevision, onChange, processUuid,
@@ -203,82 +213,81 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   }, [request, tracking]);
 
   return (
-    <section aria-label="Identidad y firma con AUCO" className="flex flex-col gap-4 text-[var(--fp-graphite)]">
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h3 className="text-lg font-bold">Identidad y firma</h3>
-          <p className="mt-1 text-sm text-[var(--fp-muted)]">AUCO{summary.folio ? " · Folio " + summary.folio : ""}</p>
-        </div>
-        <Image alt="" width={110} height={82} className="hidden sm:block"
-          src={signed ? "/assets/creditos/identity-signature-confirmed-mascot.png" : "/assets/creditos/client-validation-peek-mascot.png"} />
-      </div>
-      <div className={styles.signatureStates}>
-        <div>
-          <span className={styles.stateIcon}><Camera aria-hidden="true" /></span>
-          <div><strong>Identidad facial</strong><p>
-            <StatusPill tone={identityApproved ? "positive" : stopped ? "warning" : "neutral"}>
-              {identityApproved ? "Confirmada" : stopped ? "Revisar" : state === "READY" ? "Por validar" : "En curso"}
-            </StatusPill>
-          </p></div>
-        </div>
-        <div>
-          <span className={styles.stateIcon}><FilePenLine aria-hidden="true" /></span>
-          <div><strong>Firma del folio</strong><p>
-            <StatusPill tone={signed ? "positive" : stopped ? "warning" : "neutral"}>
-              {signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando" : state === "SIGN_PENDING" ? "Por firmar" : "Sin firmar"}
-            </StatusPill>
-          </p></div>
-        </div>
-      </div>
-      <div role="status" aria-live="polite">
-        {verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
-          : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
-          : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
-          : statusText}
-        {(canSend || tracking) && !verifying && (
-          <div className="mt-2 space-y-1 text-sm text-[var(--fp-muted)]">
-            {phoneSuffix && <p>WhatsApp del cliente terminado en <strong>{phoneSuffix}</strong>.</p>}
-            <p>Si AUCO solicita un código personal, el cliente debe ingresarlo únicamente en el chat oficial de AUCO. No se lo pidas.</p>
-            {tracking && <p>El estado se actualiza automáticamente.</p>}
+    <section aria-label="Identidad y firma con AUCO" className={styles.panel}>
+      <div className={styles.card}>
+        <div className={styles.send}>
+          <div>
+            <h3>{signed ? "Solicitud completada" : "Envía la solicitud al cliente"}</h3>
+            {phoneSuffix && <p>WhatsApp terminado en <strong>{phoneSuffix}</strong></p>}
+            {summary.folio && <p>Folio {summary.folio}</p>}
           </div>
-        )}
-        {mobileActive && !verifying && !reserved && (
-          <p className="mt-1 text-sm text-[var(--fp-muted)]">El cliente ya abrió el acceso. Puede continuar en el mismo navegador.</p>
-        )}
-      </div>
-      {access && (
-        <div className="flex flex-col items-center gap-4 border-y border-[var(--fp-border)] py-3 sm:flex-row sm:gap-6">
-          <Image unoptimized src={access.qr} alt="QR personal de un solo uso para el cliente" width={220} height={220} />
-          <div className="space-y-3 text-center sm:text-left">
-            <strong>Escanear con el celular del cliente</strong>
-            <p>El QR vence a las {new Date(access.expiresAt).toLocaleTimeString("es-CO")}.</p>
-            <p className="text-sm text-[var(--fp-muted)]">La validación y la firma se completan en el mismo navegador.</p>
-            <Button disabled={busy} variant="ghost" onClick={() => setIssued(null)}>Ocultar QR</Button>
+          {canSend && phoneSuffix && destinationProof && !error && (
+            <Button disabled={busy} variant="primary" className={styles.sendButton}
+              onClick={() => setDestination({ revision, suffix: phoneSuffix, proof: destinationProof })}>
+              <MessageCircle size={20} aria-hidden="true" />Enviar por WhatsApp
+            </Button>
+          )}
+          {pendingAction === "whatsapp" && <p className={styles.sendStatus} role="status">Enviando por WhatsApp…</p>}
+          {error && error.action !== "refresh" && !signed && !stopped && <p role="alert" className={styles.error}>{error.message}</p>}
+        </div>
+
+        <div className={styles.timeline} aria-live="polite">
+          <div className={styles.step}>
+            <span className={styles.stateIcon}><ScanFace aria-hidden="true" /></span>
+            <strong>Validación facial</strong>
+            <StatusPill tone={identityApproved ? "positive" : stopped ? "warning" : "neutral"}>{faceStatus}</StatusPill>
+          </div>
+          <div className={styles.step}>
+            <span className={styles.stateIcon}><FilePenLine aria-hidden="true" /></span>
+            <div>
+              <strong>Firma del folio</strong>
+              <p>{whatsappFlow ? "AUCO envía el folio después de validar la identidad." : "El cliente firma el folio después de validar su identidad."}</p>
+            </div>
+            <StatusPill tone={signed ? "positive" : stopped ? "warning" : "neutral"}>{signatureStatus}</StatusPill>
           </div>
         </div>
+
+        {(statusNote || (mobileActive && !verifying && !reserved)) && (
+          <div className={styles.feedback} role="status">
+            {statusNote && <p>{statusNote}</p>}
+            {mobileActive && !verifying && !reserved && <p>El cliente ya abrió el acceso. Puede continuar en el mismo navegador.</p>}
+          </div>
+        )}
+        {access && (
+          <div className={styles.qr}>
+            <Image unoptimized src={access.qr} alt="QR personal de un solo uso para el cliente" width={220} height={220} />
+            <div>
+              <strong>Escanear con el celular del cliente</strong>
+              <p>El QR vence a las {new Date(access.expiresAt).toLocaleTimeString("es-CO")}.</p>
+              <p>La validación y la firma se completan en el mismo navegador.</p>
+              <Button disabled={busy} variant="ghost" onClick={() => setIssued(null)}>Ocultar QR</Button>
+            </div>
+          </div>
+        )}
+        <div className={styles.actions}>
+          {signed && <a className="fp-ui-button is-secondary" href={endpoint + "?pdf=1"} download>
+            <FileDown size={18} aria-hidden="true" />Descargar folio firmado
+          </a>}
+          {shareable && !error && (
+            <Button disabled={busy || confirming} variant={replacing || canSend ? "secondary" : "primary"}
+              onClick={() => replacing ? setConfirmRevision(revision) : request("share")}>
+              <QrCode size={18} aria-hidden="true" />{replacing ? "Reemplazar acceso" : "Generar QR"}
+            </Button>
+          )}
+          {!stopped && !signed && (!reserved || tracking) && (
+            <div className={styles.statusAction}>
+              <Button disabled={busy || confirming} aria-busy={pendingAction === "refresh"} variant="ghost" className={styles.refresh}
+                onClick={() => request("refresh")}>
+                <RefreshCw size={16} aria-hidden="true" />{pendingAction === "refresh" ? "Comprobando…" : "Actualizar estado"}
+              </Button>
+              {error?.action === "refresh" && <p role="alert" className={styles.error}>{error.message}</p>}
+            </div>
+          )}
+        </div>
+      </div>
+      {whatsappFlow && (
+        <p className={styles.codeNote}><Info size={18} aria-hidden="true" />Si AUCO solicita un código personal, el cliente debe ingresarlo únicamente en el chat oficial de AUCO.</p>
       )}
-      {error && !signed && !stopped && <p role="alert" className="text-[var(--fp-danger)]">{error}</p>}
-      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
-        {signed && <a className="fp-ui-button is-secondary" href={endpoint + "?pdf=1"} download>
-          <FileDown size={18} aria-hidden="true" />Descargar folio firmado
-        </a>}
-        {canSend && phoneSuffix && destinationProof && !error && (
-          <Button disabled={busy} variant="primary" onClick={() => setDestination({ revision, suffix: phoneSuffix, proof: destinationProof })}>
-            <MessageCircle size={18} aria-hidden="true" />Enviar por WhatsApp
-          </Button>
-        )}
-        {shareable && !error && (
-          <Button disabled={busy || confirming} variant={replacing || canSend ? "secondary" : "primary"}
-            onClick={() => replacing ? setConfirmRevision(revision) : request("share")}>
-            <QrCode size={18} aria-hidden="true" />{replacing ? "Reemplazar acceso" : "Generar QR"}
-          </Button>
-        )}
-        {!stopped && !signed && (!reserved || tracking) && (
-          <Button disabled={busy || confirming} variant="secondary" onClick={() => request("refresh")}>
-            <RefreshCw size={18} aria-hidden="true" />{busy ? "Comprobando…" : "Actualizar estado"}
-          </Button>
-        )}
-      </div>
       {confirming && !error && (
         <ConfirmDialog open busy={busy} title={"¿Enviar al WhatsApp terminado en " + phoneSuffix + "?"}
           description="Confirma con el cliente que este es su número y que autoriza el contacto por WhatsApp y la validación facial. Si AUCO aprueba la identidad, enviará el folio para firmar al mismo chat."

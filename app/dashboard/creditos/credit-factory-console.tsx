@@ -104,6 +104,7 @@ import IdentitySignatureOverview from "./identity-signature-overview";
 import PendingSignatureRecovery from "./pending-signature-recovery";
 import VeriffIdentityDialog from "./veriff-identity-dialog";
 import equipmentSignatureStyles from "./equipment-signature.module.css";
+import aucoSignatureStyles from "./auco-signature-workspace.module.css";
 import { useCreditProcessLiveStatus } from "./use-credit-process-live-status";
 import { useFirmaSeguroIdentityReadiness } from "./use-firma-seguro-identity-readiness";
 import FirmaSeguroIdentityReview from "./firma-seguro-identity-review";
@@ -3266,6 +3267,7 @@ export default function CreditFactoryConsole({
   const [enrollmentRequestBusy, setEnrollmentRequestBusy] = useState(false);
   const deliveryWorkspace = createClientMode && wizardStep === 5;
   const equipmentSignatureWorkspace = createClientMode && !simulatorMode && (wizardStep === 2 || wizardStep === 4);
+  const aucoSignatureWorkspace = equipmentSignatureWorkspace && wizardStep === 4 && !provider.waiting && Boolean(auco && draftId);
   const compactSaleWorkspace = deliveryWorkspace || equipmentSignatureWorkspace;
   const canSearchCreditsInCurrentView = paymentsView || lookupMode;
   const showSearchSection = paymentsView || lookupMode;
@@ -13398,7 +13400,8 @@ export default function CreditFactoryConsole({
               deliveryWorkspace ? stepFourStyles.shell : "",
               equipmentSignatureWorkspace || simulatorMode ? equipmentSignatureStyles.shell : "",
               simulatorMode ? equipmentSignatureStyles.simulatorShell : "",
-              equipmentSignatureWorkspace && wizardStep === 4 ? equipmentSignatureStyles.signatureShell : "",
+              equipmentSignatureWorkspace && wizardStep === 4 && !aucoSignatureWorkspace ? equipmentSignatureStyles.signatureShell : "",
+              aucoSignatureWorkspace ? aucoSignatureStyles.shell : "",
             ].join(" ")
       }
     >
@@ -13524,7 +13527,7 @@ export default function CreditFactoryConsole({
               clientLookupMode
                 ? "fp-client-lookup-hero"
                 : simulatorMode || (createClientMode && (showDataCreditoGate || compactSaleWorkspace))
-                  ? "fp-new-sale-header"
+                  ? ["fp-new-sale-header", aucoSignatureWorkspace ? aucoSignatureStyles.header : ""].join(" ")
                 : [
                     "fp-seller-hero rounded-[24px] border border-[#d9e6ea] bg-white px-5 py-5 shadow-sm sm:px-6",
                     simulatorMode ? "fp-tool-hero fp-simulator-hero" : deliveryMode ? "fp-tool-hero" : "",
@@ -13771,7 +13774,8 @@ export default function CreditFactoryConsole({
           </nav>
         ) : null}
 
-        {notice && !(createClientMode && notice.text === "Identidad aprobada. Datos copiados.") && (
+        {notice && !(createClientMode && notice.text === "Identidad aprobada. Datos copiados.")
+          && !(aucoSignatureWorkspace && notice.text === "Solicitud de AUCO recuperada.") && (
           <div
             ref={noticeRef}
             tabIndex={-1}
@@ -14163,7 +14167,7 @@ export default function CreditFactoryConsole({
             >
               {!simulatorMode ? <nav
                 aria-label="Pasos de la nueva venta"
-                className={[
+                className={aucoSignatureWorkspace ? aucoSignatureStyles.stepper : [
                   "fp-step-rail fp-stepper-horizontal rounded-[22px] border border-[#d8e6e5] bg-white/88 p-2.5 shadow-[0_12px_28px_rgba(15,23,42,0.05)]",
                   createClientMode ? "fp-new-sale-stepper" : "",
                 ].join(" ")}
@@ -14186,7 +14190,7 @@ export default function CreditFactoryConsole({
                       disabled={futureStepLocked || wizardStepTransitioning}
                       aria-current={active ? "step" : undefined}
                       aria-disabled={futureStepLocked || wizardStepTransitioning || undefined}
-                      className={[
+                      className={aucoSignatureWorkspace ? aucoSignatureStyles.step : [
                         "fp-seller-step-button group mb-2 flex w-full items-center gap-3 rounded-[22px] border px-3 py-3 text-left transition last:mb-0 disabled:cursor-not-allowed disabled:opacity-55",
                         active
                           ? "fp-step-active border-[#145a5a] bg-[#123f3e] text-white"
@@ -14195,6 +14199,15 @@ export default function CreditFactoryConsole({
                             : "border-transparent bg-transparent text-slate-700 hover:border-[#cde2df] hover:bg-[#f5fbfa]",
                       ].join(" ")}
                     >
+                      {aucoSignatureWorkspace ? (
+                        <span className={aucoSignatureStyles.stepLabel}>
+                          {step.label}
+                          {!active && step.ready ? <>
+                            <Check size={16} strokeWidth={2.6} aria-hidden="true" />
+                            <span className="sr-only"> Completado</span>
+                          </> : null}
+                        </span>
+                      ) : <>
                       <span
                         className={[
                           "grid h-10 w-10 shrink-0 place-items-center rounded-2xl border text-sm font-black transition",
@@ -14224,6 +14237,7 @@ export default function CreditFactoryConsole({
                           {step.detail}
                         </span>
                       </span>
+                      </>}
                     </button>
                   );
                 })}
@@ -16849,7 +16863,10 @@ export default function CreditFactoryConsole({
                 <div role="status" className="fp-factory-stage">Comprobando el estado de identidad y firma…</div>
               )}
               {wizardStep === 4 && !provider.waiting && auco && draftId && (
-                <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} onChange={provider.update} />
+                <div className={aucoSignatureStyles.content}>
+                  <h1 className={aucoSignatureStyles.title}>Identidad y firma</h1>
+                  <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} onChange={provider.update} />
+                </div>
               )}
               {wizardStep === 4 && legacyAllowed && (
                 <div className={`fp-factory-stage fp-firma-stage ${equipmentSignatureStyles.signature}`}>
@@ -18725,7 +18742,7 @@ export default function CreditFactoryConsole({
             {!simulatorMode && !showDataCreditoGate && (
               <div
                 className={[
-                  createClientMode && wizardStep === 1 ? customerDetailsStyles.actions : wizardStep === 5
+                  aucoSignatureWorkspace ? aucoSignatureStyles.footer : createClientMode && wizardStep === 1 ? customerDetailsStyles.actions : wizardStep === 5
                     ? stepFourStyles.footer
                     : "fp-flow-actions sticky bottom-4 z-20 mt-5 flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-white/95 px-4 py-4 shadow-[0_10px_28px_rgba(15,23,42,0.09)] backdrop-blur",
 
@@ -18851,11 +18868,17 @@ export default function CreditFactoryConsole({
                     </div>
                   </>
                 ) : wizardStep === 4 && equipmentSignatureWorkspace ? (
-                  <div className={equipmentSignatureStyles.signatureActions}>
+                  <div className={aucoSignatureWorkspace ? aucoSignatureStyles.actions : equipmentSignatureStyles.signatureActions}>
                     <button type="button" onClick={() => void advanceToStep(previousVisibleWizardStep(wizardStep))} disabled={signedContractEditLocked || wizardStepTransitioning || firmaSeguroSubmitting} title={signedContractEditLocked ? "El contrato firmado requiere una corrección autorizada para volver a editar." : undefined}><ArrowLeft aria-hidden="true" />Anterior</button>
                     <button type="button" onClick={() => void advanceToStep(5)}
                       disabled={wizardStepTransitioning || !stepIdentityContractReady || (legacyAllowed && processLiveStatus.connection !== "connected")}
+                      aria-describedby={aucoSignatureWorkspace && !stepIdentityContractReady ? "auco-entrega-pendiente" : undefined}
                       aria-busy={wizardStepTransitioning}>{wizardStepTransitioning ? "Guardando…" : "Continuar a entrega"}<ArrowRight aria-hidden="true" /></button>
+                    {aucoSignatureWorkspace && !stepIdentityContractReady && (
+                      <p className={aucoSignatureStyles.pending} id="auco-entrega-pendiente">
+                        Disponible al completar la validación facial y la firma.
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <>

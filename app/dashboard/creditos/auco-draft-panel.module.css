@@ -1,0 +1,230 @@
+.panel {
+  width: min(100%, 54rem);
+  margin-inline: auto;
+  color: var(--fp-graphite);
+}
+
+.card {
+  padding: clamp(16px, 3vw, 28px);
+  border: 1px solid var(--fp-border);
+  border-radius: var(--fp-radius-lg);
+  background: var(--fp-surface);
+}
+
+.send {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px 24px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--fp-border);
+}
+
+.send h3 {
+  margin: 0;
+  font-size: clamp(1.125rem, 2vw, 1.5rem);
+  font-weight: 750;
+  line-height: 1.25;
+}
+
+.send p:not(.error) {
+  margin-top: 4px;
+  color: var(--fp-muted);
+}
+
+.sendButton {
+  min-height: 48px;
+  padding-inline: 20px;
+}
+
+.sendStatus {
+  justify-self: end;
+  font-weight: 600;
+}
+
+.timeline {
+  --row-gap: 24px;
+  display: grid;
+  gap: var(--row-gap);
+  padding-block: 24px 16px;
+}
+
+.step {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+}
+
+.step strong {
+  font-size: clamp(1rem, 1.55vw, 1.25rem);
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.step p {
+  margin-top: 4px;
+  color: var(--fp-muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.step > span:last-child {
+  justify-self: end;
+  text-align: center;
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
+
+.stateIcon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--fp-bg);
+  color: var(--fp-graphite);
+}
+
+.step:first-child .stateIcon::after {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-start: 50%;
+  height: var(--row-gap);
+  border-inline-start: 1px solid var(--fp-border);
+  content: "";
+}
+
+.stateIcon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.feedback,
+.qr,
+.codeNote {
+  color: var(--fp-muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.feedback {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 12px 60px;
+}
+
+.error {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--fp-danger);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.qr {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding-block: 16px;
+  border-block: 1px solid var(--fp-border);
+}
+
+.qr img {
+  width: min(100%, 220px);
+  height: auto;
+}
+
+.qr strong {
+  color: var(--fp-graphite);
+}
+
+.qr p {
+  margin-top: 4px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+}
+
+.actions:empty {
+  display: none;
+}
+
+.statusAction {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+  margin-inline-start: auto;
+  text-align: end;
+}
+
+.refresh {
+  padding-inline: 8px;
+  text-decoration: underline;
+  text-decoration-color: var(--fp-border);
+  text-underline-offset: 4px;
+}
+
+.codeNote {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  margin: 16px 0 0;
+}
+
+.codeNote svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+@media (max-width: 560px) {
+  .send {
+    grid-template-columns: minmax(0, 1fr);
+    padding-bottom: 16px;
+  }
+
+  .sendButton {
+    width: 100%;
+  }
+
+  .sendStatus {
+    justify-self: start;
+  }
+
+  .timeline {
+    --row-gap: 20px;
+    padding-top: 20px;
+  }
+
+  .step {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  .stateIcon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .stateIcon svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .feedback {
+    margin-inline-start: 0;
+  }
+
+  .qr {
+    flex-direction: column;
+    gap: 12px;
+    text-align: center;
+  }
+}
