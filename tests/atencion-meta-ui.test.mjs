@@ -639,11 +639,11 @@ test("reproductores y descargas solo usan URLs locales del mensaje; estados no a
   const f = mount(); const url = `/api/atencion/${chat.id}/messages/${outbound.id}/media`;
   for (const kind of ["audio", "video", "image", "document", "sticker"]) {
     const result = f.ui.MessageContent({ text: "", dapta: false, media: { kind, url, fileName: "Archivo" } });
-    assert.ok(nodes(result).some(n => n.props.href === url || n.props.src === url));
+    assert.ok(nodes(result).some(n => n.props.href === url || n.props.src === url || n.props.url === url));
     if (["audio", "video"].includes(kind)) assert.ok(nodes(result).some(n => n.type === kind && n.props.controls && n.props.preload === "none"));
     for (const unsafe of ["https://example.com/private", "//example.com/file", "javascript:alert(1)", `${url}?token=secret`, "/api/other/file"]) {
       const blocked = f.ui.MessageContent({ text: "", dapta: false, media: { kind, url: unsafe, fileName: "Archivo" } });
-      assert.ok(!nodes(blocked).some(n => n.props.src || n.props.href));
+      assert.ok(!nodes(blocked).some(n => n.props.src || n.props.href || n.props.url));
     }
   }
   for (const [status, label] of [["queued", "En cola"], ["sending", "En proceso"], ["accepted", "Aceptado por WhatsApp"], ["uncertain", "Envío por confirmar"], ["delivered", "Entregado"], ["read", "Leído"]]) {
@@ -681,7 +681,7 @@ test("imagen fallida ofrece reintento accesible sobre la misma ruta privada y co
     assert.equal(f.all().some(n => n.type?.name === "./attention-image-viewer"), false);
     assert.equal(layouts, 2, "abrir y cerrar el visor no mueve el historial");
     const message = f.ui.MessageContent({ text: "", dapta: false, media: { kind: "image", url } });
-    const download = nodes(message).filter(n => n.type === "a" && text(n) === "Descargar imagen");
+    const download = nodes(message).filter(n => n.type === "a" && n.props["aria-label"] === "Descargar Imagen" && text(n) === "Descargar");
     assert.equal(download.length, 1);
     assert.equal(download[0].props.target, undefined);
     assert.equal(download[0].props.download, "Imagen");
@@ -1307,5 +1307,29 @@ test("la tarjeta de plantilla presenta botones históricos como texto y conserva
   const delivery = nodes(card).find(node => node.type?.name === "MessageDelivery");
   assert.match(text(f.ui.MessageDelivery(delivery.props)), /Leído/);
   assert.equal(f.requests.filter(request => request.init.method === "POST").length, 0);
+  f.unmount();
+});
+
+test("el recibo del sistema conserva el texto, la entrega real y una descarga con el nombre exacto", async () => {
+  const f = mount(); await f.ready();
+  const fileName = "recibo-de-pago-con-un-nombre-largo-de-prueba.pdf";
+  const url = `/api/atencion/${chat.id}/messages/${outbound.id}/media`;
+  const attachment = { kind: "document", url, fileName, mimeType: "application/pdf" };
+  const receipt = { ...outbound, system: true, author: "Sistema FINSER PAY", text: "*Gracias por tu pago*\nTu pago quedó registrado.", deliveryStatus: "read", attachment };
+  const ordinary = { ...outbound, id: "00000000-0000-4000-8000-000000000008", author: "Sistema FINSER PAY" };
+  await f.select({ ...detail, messages: [receipt, ordinary] });
+  const message = id => f.all().find(node => node.props.id === `attention-message-${id}`);
+  assert.equal(message(receipt.id).props["data-message-kind"], "system");
+  assert.equal(message(ordinary.id).props["data-message-kind"], "text");
+  const footer = nodes(message(receipt.id)).find(node => node.type === "footer");
+  const delivery = nodes(footer).find(node => node.type?.name === "MessageDelivery");
+  assert.match(text(f.ui.MessageDelivery(delivery.props)), /Leído/);
+  const body = f.ui.MessageContent({ text: receipt.text, media: attachment, dapta: false });
+  const file = nodes(body).find(node => node.props["data-attention"] === "attachment-row");
+  assert.match(text(file), new RegExp(fileName));
+  const link = nodes(file).find(node => node.type === "a");
+  assert.equal(link.props.href, url);
+  assert.equal(link.props.download, fileName);
+  assert.equal(text(link), "Descargar");
   f.unmount();
 });

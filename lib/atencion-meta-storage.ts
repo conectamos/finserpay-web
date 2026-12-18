@@ -89,14 +89,19 @@ function timestamp(value: unknown) {
   if (typeof value !== "string" || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) throw new AttentionError("Fecha de Meta inválida.");
   return new Date(value).toISOString();
 }
-export async function attentionMetaSchemaFeatures(db: AttentionDb) {
-  const [row] = await db.$queryRawUnsafe<{ready: boolean; automation: boolean}[]>(`SELECT to_regclass('public."AttentionMetaBinding"') IS NOT NULL
+export async function attentionMetaSchemaFeatures(db: AttentionDb, includeReceiptHistory = false) {
+  const [row] = await db.$queryRawUnsafe<{ready: boolean; automation: boolean; requestedReceipts?: boolean; appliedReceipts?: boolean}[]>(`SELECT to_regclass('public."AttentionMetaBinding"') IS NOT NULL
     AND to_regclass('public."AttentionMetaOutbox"') IS NOT NULL AND to_regclass('public."AttentionMetaDelivery"') IS NOT NULL
     AND to_regclass('public."AttentionTeamReadState"') IS NOT NULL
     AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='AttentionMetaOutbox' AND column_name='messageContext' AND data_type='jsonb')
     AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='AttentionMessage' AND column_name='teamReadReply' AND data_type='boolean') AS ready,
-    to_regclass('public."WhatsAppAutomationMetaOutbox"') IS NOT NULL AS automation`);
-  return { ready: row?.ready === true, automation: row?.automation === true };
+    to_regclass('public."WhatsAppAutomationMetaOutbox"') IS NOT NULL AS automation
+    ${includeReceiptHistory ? `,to_regclass('public."AttentionPaymentReceiptOutbox"') IS NOT NULL AS "requestedReceipts",
+      (SELECT count(*)=2 FROM pg_attribute
+        WHERE attrelid=to_regclass('public."PaymentAppliedReceipt"') AND attname IN ('conversationId','messageId')
+          AND atttypid='uuid'::regtype AND attnum>0 AND NOT attisdropped) AS "appliedReceipts"` : ""}`);
+  return { ready: row?.ready === true, automation: row?.automation === true,
+    requestedReceipts: row?.requestedReceipts === true, appliedReceipts: row?.appliedReceipts === true };
 }
 export async function attentionMetaSchemaReady(db: AttentionDb) {
   return (await attentionMetaSchemaFeatures(db)).ready;
@@ -197,10 +202,11 @@ export async function attentionMetaHistoryTemplates(db: AttentionDb, conversatio
 
 export function attentionMetaMessage(row: {id: string; conversationId: string; direction: "inbound" | "outbound"; text: string;
   sentAt: Date | string; author: string | null; attachment?: StoredAttachment | null; deliveryStatus?: AttentionMessage["deliveryStatus"] | null;
-  metaWamid?: string | null; metaPhoneNumberId?: string | null; replyToWamid?: string | null; quotedMessage?: MessageSource | null; forwarded?: boolean},
+  metaWamid?: string | null; metaPhoneNumberId?: string | null; replyToWamid?: string | null; quotedMessage?: MessageSource | null; forwarded?: boolean; system?: boolean},
   snapshot?: HistoryTemplateSnapshot): AttentionMessage {
   const template = row.direction === "outbound" && snapshot ? historyTemplate(row.text, snapshot) : null;
   return { id: row.id, direction: row.direction, text: row.text, sentAt: date(row.sentAt), author: row.author,
+    ...(row.direction === "outbound" && row.system === true ? { system: true } : {}),
     ...(template ? { template } : {}),
     canReplyTo: nativeSource({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,deliveryStatus:row.deliveryStatus??null}),
     canForward: forwardable({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,attachment:row.attachment??null,deliveryStatus:row.deliveryStatus??null}),
