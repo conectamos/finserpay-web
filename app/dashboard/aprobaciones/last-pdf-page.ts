@@ -15,12 +15,18 @@ export async function loadLastPdfPage({
   assetBase,
   signal,
   getDocument,
+  auco = false,
 }: {
   href: string;
   assetBase: string;
   signal: AbortSignal;
   getDocument: PdfLoader;
+  auco?: boolean;
 }) {
+  function ensureActive() {
+    if (signal.aborted) throw new DOMException("Carga cancelada", "AbortError");
+  }
+  ensureActive();
   const response = await fetch(href, { cache: "no-store", credentials: "same-origin", signal });
   if (!response.ok) throw new LastPdfPageError(response.status === 401 || response.status === 403
     ? "Tu sesión no permite abrir este documento. Vuelve a iniciar sesión."
@@ -33,7 +39,7 @@ export async function loadLastPdfPage({
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (!bytes.length || bytes.length > MAX_PDF_BYTES) throw new LastPdfPageError("El documento está vacío o supera el tamaño admitido.");
-  if (signal.aborted) throw new DOMException("Carga cancelada", "AbortError");
+  ensureActive();
 
   const loading = getDocument({
     data: bytes,
@@ -57,18 +63,26 @@ export async function loadLastPdfPage({
   signal.addEventListener("abort", abort, { once: true });
   try {
     const document = await loading.promise;
-    if (signal.aborted) throw new DOMException("Carga cancelada", "AbortError");
+    ensureActive();
     if (!Number.isSafeInteger(document.numPages) || document.numPages < 1 || document.isPureXfa) {
       throw new LastPdfPageError("No se pudo identificar la última página del documento.");
     }
-    const page = await document.getPage(document.numPages);
-    if (signal.aborted) throw new DOMException("Carga cancelada", "AbortError");
-    const content = await page.getTextContent();
-    const text = content.items.map((item) => "str" in item ? item.str : "").filter(Boolean).join(" ");
-    if (signal.aborted) throw new DOMException("Carga cancelada", "AbortError");
-    return { page, pageNumber: document.numPages, text, destroy };
+    async function readPage(pageNumber: number) {
+      ensureActive();
+      const page = await document.getPage(pageNumber);
+      ensureActive();
+      const content = await page.getTextContent();
+      ensureActive();
+      const text = content.items.map((item) => "str" in item ? item.str : "").filter(Boolean).join(" ");
+      return { page, pageNumber, text };
+    }
+    const previous = auco === true && document.numPages > 1 ? await readPage(document.numPages - 1) : null;
+    const last = await readPage(document.numPages);
+    ensureActive();
+    return { ...last, previous, destroy };
   } catch (error) {
     await destroy().catch(() => undefined);
+    ensureActive();
     throw error;
   }
 }

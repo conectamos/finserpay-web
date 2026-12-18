@@ -617,6 +617,49 @@ test("el PDF del visor ajusta la última página completa al alto y ancho y cons
   assert.equal(fixture.observers[0].disconnected, true);
 });
 
+test("el visor AUCO presenta firma y certificado en dos lienzos con el mismo zoom y una sola descarga", async () => {
+  const fixture = previewFixture(async (_request, page) => ({
+    previous: { page: { ...page, number: 6 }, pageNumber: 6, text: "Firma sintética" },
+    page: { ...page, number: 7 }, pageNumber: 7, text: "Certificado sintético", async destroy() {},
+  }));
+  const h = fixture.mountPreview({ href: "/api/aprobaciones/81/documento", folio: "TEST-81",
+    auco: true, viewer: true, version: "81:auco:test" });
+  const resize = async (width, height) => {
+    fixture.observers[0].callback([{ contentRect: { width, height } }]);
+    h.render();
+    await settlePreview(h);
+  };
+  function assertPair(width, zoom) {
+    const pair = fixture.renders.slice(-2);
+    assert.deepEqual(pair.map(render => render.selected.number), [6, 7]);
+    assert.notEqual(pair[0].canvas, pair[1].canvas);
+    for (const render of pair) {
+      assert.equal(render.width, width);
+      assert.equal(render.zoom, zoom);
+      assert.equal(render.canvas.style.width, `${width * zoom}px`);
+    }
+  }
+  try {
+    await settlePreview(h);
+    assert.equal(fixture.requests[0].auco, true);
+    assert.deepEqual(h.all(node => node.type === "canvas" && node.props.role === "img").map(node => node.props["aria-label"]),
+      ["Firma del cliente · Página 6 de 7", "Certificado de AUCO · Página 7 de 7"]);
+    await resize(760, 1000);
+    assertPair(372, 1);
+    button(h, "Ampliar firma y certificado").props.onClick(); h.render(); await settlePreview(h);
+    assertPair(372, 1.25);
+    button(h, "Ajustar").props.onClick(); h.render(); await settlePreview(h);
+    assertPair(372, 1);
+    await resize(1024, 400);
+    assertPair(216, 1);
+    await resize(350, 1000);
+    assertPair(350, 1);
+    assert.equal(fixture.requests.length, 1);
+  } finally { h.unmount(); }
+  assert.equal(fixture.requests[0].signal.aborted, true);
+  assert.equal(fixture.observers[0].disconnected, true);
+});
+
 test("el PDF permite reintentar un fallo y cancela una carga pendiente al cambiar el expediente", async () => {
   let attempts = 0;
   const retryFixture = previewFixture(async (_request, page) => {
