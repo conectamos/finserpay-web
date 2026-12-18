@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
+import { aucoPhase } from "@/lib/auco/evidence";
 import { ensureApprovalOperationalSchema } from "@/lib/approval-operations-schema";
 import { ensureFirmaSeguroSchema, lockSolicitudOperationMutation } from "@/lib/firmaseguro-storage";
 import { ensureSolicitudSchema } from "@/lib/solicitudes-storage";
@@ -62,6 +63,16 @@ async function readEligibility(db: Database, id: number, row: Draft, payload: Re
     correctionPending: payload.firmaSeguroCorrectionPending === true ||
       payload.firmaSeguroIdentityCorrectionPending === true || payload.firmaSeguroFinancialCorrectionPending === true ||
       payload.firmaSeguroContactCorrectionPending === true });
+  // The GET and the locked write both resolve the provider from the draft.
+  // Once AUCO starts, even a contact correction changes the sealed payload.
+  const phase = await aucoPhase(id, db);
+  if (phase !== null) {
+    const locked = phase !== "READY" || signatureStarted || state?.identityStarted || eligibility.canManageContract;
+    return { ...eligibility, provider: "AUCO" as const, expectedProcessUuid: null,
+      canManageContract: false, requiresNewSignature: false, signatureNotice: null,
+      editableFields: locked ? [] : eligibility.editableFields,
+      reason: locked ? "Los datos están vinculados a una validación o firma de AUCO y no se pueden modificar." : eligibility.reason };
+  }
   if (!eligibility.reason && signatureStarted && !state?.expectedProcessUuid)
     return { ...eligibility, editableFields: [], requiresNewSignature: false,
       reason: "No hay una firma vigente verificable. Revisa la corrección desde Gestionar firma.", expectedProcessUuid: null };
@@ -87,7 +98,12 @@ export async function correctAnalystRequestData(id: number, input: RequestDataCo
     throw new RequestDataCorrectionError("UNAUTHORIZED", "Inicia sesión con tu cuenta de analista.", 401);
   await ensureReadSchemas();
   await ensureApprovalOperationalSchema();
-  if (input.idempotencyKey || (await getAnalystRequestCorrection(id)).requiresNewSignature) {
+  const current = await getAnalystRequestCorrection(id);
+  if ("provider" in current && current.provider === "AUCO" &&
+      (input.idempotencyKey || input.expectedProcessUuid || input.confirmed)) {
+    throw new RequestDataCorrectionError("REQUEST_LOCKED", "Esta solicitud usa AUCO. No se puede reenviar por FirmaSeguro.");
+  }
+  if (input.idempotencyKey || current.requiresNewSignature) {
     const { correctAndReissueAnalystRequestData } = await import("@/lib/approval-request-client-signature-correction");
     return correctAndReissueAnalystRequestData(id, input, actor);
   }

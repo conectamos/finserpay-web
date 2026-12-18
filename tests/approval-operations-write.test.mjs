@@ -109,9 +109,9 @@ test("el reenvío valida el contacto y delega al mismo documento sin regenerar n
   class OperationalError extends Error { constructor(code, message, status = 409) { super(message); this.code = code; this.status = status; } }
   class DeliveryError extends OperationalError {}
   const calls = [];
-  const redirect = new Function("ApprovalOperationalError", "FirmaSeguroRecipientDeliveryError", "UUID",
+  const redirect = new Function("ApprovalOperationalError", "FirmaSeguroRecipientDeliveryError", "assertLegacyDraft", "UUID",
     "ensureFirmaSeguroSchema", "ensureApprovalOperationalSchema", "ensureDraftDispatchSchema", "deliverExistingFirmaSeguroSignature",
-    `${validators}\n${statement}\nreturn redirectPendingDraftSignature;`)(OperationalError, DeliveryError,
+    `${validators}\n${statement}\nreturn redirectPendingDraftSignature;`)(OperationalError, DeliveryError, async id => assert.equal(id, 22),
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     async () => {}, async () => {}, async () => {}, async input => {
       calls.push(input); return { id: input.id, status: "RESENT", processUuid: input.processUuid };

@@ -182,6 +182,7 @@ test("la conciliacion limita propietario, aliado, prioridad y evidencia", async 
   assert.match(reconciliation, /duplicate_draft\."dataCreditoAssessmentId" IS NOT NULL/);
   assert.match(reconciliation, /FROM "VeriffIdentityValidation"/);
   assert.match(reconciliation, /FROM "FirmaSeguroProcess"/);
+  assert.match(reconciliation, /FROM public\."AucoFactoryProcess" assigned\s+WHERE assigned\."draftId" = duplicate_draft\."id" AND assigned\."state" <> 'READY'/);
   assert.doesNotMatch(reconciliation, /process\."supersededAt" IS NULL/);
 });
 

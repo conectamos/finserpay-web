@@ -65,6 +65,7 @@ async function fixture(t, aucoState = null) {
   const firmaStorage = { ensureFirmaSeguroSchema: async () => {},
     lockSolicitudOperationMutation: async () => { calls.operationLocks++; }, SOLICITUD_OPERATION_LOCK_NAMESPACE: 9001 };
   const storage = load("lib/solicitudes-storage.ts", {
+    "@/lib/auco/solicitud-state": load("lib/auco/solicitud-state.ts", {}),
     "@/lib/auco/evidence": {
       aucoPhase: async (id, tx) => {
         assert.equal(id, state.draft.id);

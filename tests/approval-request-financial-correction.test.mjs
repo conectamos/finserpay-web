@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoEvidence, installAucoDraftStates, setAucoDraftState } from "./helpers/auco-correction-fixture.mjs";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
@@ -150,7 +151,9 @@ test("SQL real: cambios y auditoría atómicos, y bloqueos de firma/cierre/versi
   const settings = { ...config.financialSettings, cuotaInicialPorcentaje: 20, iphoneTopeFinanciado: 3_200_000,
     iphoneTopeCuota: 160_000, plazoCuotas: 40, plazoMaximoCuotas: 40 };
   class CreditValidationError extends Error {}
+  await installAucoDraftStates(pg);
   const service = load("lib/approval-request-financial-correction.ts", {
+    "@/lib/auco/evidence": aucoEvidence,
     "server-only": {}, "node:crypto": { createHash, randomUUID },
     "@/lib/prisma": { default: { $transaction: (callback) => pg.transaction((db) => callback({
       $queryRawUnsafe: async (sql, ...params) => (await db.query(sql, params)).rows,
@@ -207,6 +210,23 @@ test("SQL real: cambios y auditoría atómicos, y bloqueos de firma/cierre/versi
     assert.equal(audit.beforeContact.archivedRemission.source, payload.fotoRemisionSource);
     assert.equal(audit.beforeContact.archivedRemission.capturedAt, payload.fotoRemisionCapturedAt);
     assert.equal(JSON.stringify(audit.beforeContact).includes(remissionPng), false);
+  });
+  await t.test("AUCO permite corregir montos en READY y bloquea cambios desde la validación", async () => {
+    const ready = await seed();
+    await setAucoDraftState(pg, ready, "READY");
+    const change = await reviewed(ready, { cuotaInicial: "1300000" });
+    assert.equal((await service.correctAnalystRequestFinancialConditions(ready, change, actor)).revision, 1);
+    const id = await seed();
+    await setAucoDraftState(pg, id, "READY");
+    const stale = await reviewed(id, { cuotaInicial: "1300000" });
+    for (const phase of ["SHARED","FACE_PENDING","SIGN_PENDING","SIGNED","REVIEW","BLOCKED"]) {
+      await setAucoDraftState(pg, id, phase);
+      const detail = await service.getAnalystRequestFinancialCorrection(id);
+      assert.equal(detail.editableFields.length, 0);
+      assert.equal(detail.canManageContract, false);
+      assert.match(detail.reason, /AUCO/);
+      await unchangedFailure(id, stale, "REQUEST_LOCKED");
+    }
   });
   await t.test("firma histórica y reserva de envío bloquean incluso intentos fallidos", async () => {
     for (const table of ["FirmaSeguroProcess", "FirmaSeguroDraftDispatch"]) {

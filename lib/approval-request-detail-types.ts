@@ -10,6 +10,7 @@ export type AnalystRequestDocument = {
 export type AnalystRequestDetail = {
   id: string;
   source: "DRAFT" | "CREDIT";
+  aucoCorrectionsLocked?: boolean;
   entityId: number;
   number: string;
   clientName: string;

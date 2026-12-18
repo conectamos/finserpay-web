@@ -9419,9 +9419,9 @@ export default function CreditFactoryConsole({
     if (wizardStep === 4 && !stepIdentityContractReady) {
       setNotice({
         text:
-          !veriffApproved
-            ? "Completa y aprueba la identidad con Veriff antes de continuar."
-            : "Espera la firma exitosa de FirmaSeguro antes de pasar a enrolamiento y entrega.",
+          !identityStepReady
+            ? "Completa la validación de identidad antes de continuar."
+            : "Espera la confirmación de la firma antes de pasar a enrolamiento y entrega.",
         tone: "amber",
       });
       return;
@@ -9578,9 +9578,9 @@ export default function CreditFactoryConsole({
     if (wizardStep === 4 && !stepIdentityContractReady) {
       setNotice({
         text:
-          !veriffApproved
-            ? "Completa y aprueba la identidad con Veriff antes de continuar."
-            : "Espera la firma exitosa de FirmaSeguro antes de pasar a enrolamiento y entrega.",
+          !identityStepReady
+            ? "Completa la validación de identidad antes de continuar."
+            : "Espera la confirmación de la firma antes de pasar a enrolamiento y entrega.",
         tone: "amber",
       });
       return;
@@ -11770,6 +11770,11 @@ export default function CreditFactoryConsole({
     window.open(`/api/creditos/${creditLookup}/abonos/${payment.id}/recibo`, "_blank");
   };
 
+  const signedPdfDetail = (value: unknown, maxLength: number) => {
+    const text = sanitizeFirmaSeguroVisibleText(value, maxLength);
+    return /firma[\s-]*seguro|veriff/i.test(text) ? "" : text;
+  };
+
   const downloadExpedientePdf = async (creditId?: number | null) => {
     const credit =
       typeof creditId === "number"
@@ -11778,7 +11783,7 @@ export default function CreditFactoryConsole({
 
     if (!credit) {
       setNotice({
-        text: "Selecciona un credito antes de descargar el expediente.",
+        text: "Selecciona un crédito antes de descargar el expediente.",
         tone: "red",
       });
       return;
@@ -11814,17 +11819,17 @@ export default function CreditFactoryConsole({
 
       const process = result.data.process || null;
       const processStatus =
-        sanitizeFirmaSeguroVisibleText(process?.status, 80) || "pendiente";
-      const lastError = sanitizeFirmaSeguroVisibleText(process?.lastError, 420);
+        signedPdfDetail(process?.status, 80) || "pendiente";
+      const lastError = signedPdfDetail(process?.lastError, 420);
 
       setNotice({
         text: process
           ? isFirmaSeguroSuccessfulProcess(process)
-            ? `FirmaSeguro reporto firma exitosa, pero el expediente firmado aun no esta disponible para descargar. ${
+            ? `La firma se confirmó, pero el PDF firmado aún no está disponible. ${
                 lastError ? `Detalle: ${lastError}. ` : ""
               }Estado: ${processStatus}.`
-            : `El expediente PDF final solo queda disponible cuando FirmaSeguro reporte firma exitosa. Estado: ${processStatus}${lastError ? `. Ultimo error: ${lastError}` : ""}.`
-          : "Este credito aun no tiene expediente enviado a FirmaSeguro.",
+            : `El expediente estará disponible cuando se confirme la firma. Estado: ${processStatus}${lastError ? `. Último error: ${lastError}` : ""}.`
+          : "Este crédito aún no tiene un expediente firmado disponible.",
         tone: process
           ? isFirmaSeguroSuccessfulProcess(process)
             ? "amber"
@@ -11834,9 +11839,8 @@ export default function CreditFactoryConsole({
     } catch (error) {
       setNotice({
         text:
-          error instanceof Error
-            ? error.message
-            : "No se pudo consultar el expediente firmado",
+          (error instanceof Error && signedPdfDetail(error.message, 540)) ||
+          "No se pudo consultar el expediente firmado.",
         tone: "red",
       });
     } finally {
@@ -11852,7 +11856,7 @@ export default function CreditFactoryConsole({
 
     if (!credit) {
       setNotice({
-        text: "Selecciona un credito antes de consultar FirmaSeguro.",
+        text: "Selecciona un crédito antes de consultar el PDF firmado.",
         tone: "red",
       });
       return;
@@ -11871,7 +11875,7 @@ export default function CreditFactoryConsole({
         throw new Error(
           formatFirmaSeguroApiFailure(
             result.data,
-            "No se pudo consultar el estado de FirmaSeguro"
+            "No se pudo consultar el PDF firmado"
           )
         );
       }
@@ -11887,29 +11891,24 @@ export default function CreditFactoryConsole({
 
       const process = result.data.process || null;
       const processStatus =
-        sanitizeFirmaSeguroVisibleText(process?.status, 80) || "pendiente";
-      const lastError = sanitizeFirmaSeguroVisibleText(
-        result.data.process?.lastError,
-        420
-      );
+        signedPdfDetail(process?.status, 80) || "pendiente";
+      const lastError = signedPdfDetail(process?.lastError, 420);
       const signedWithoutPdf = isFirmaSeguroSuccessfulProcess(process);
       setNotice({
         text: process
           ? signedWithoutPdf
-            ? `FirmaSeguro reporto firma exitosa, pero el expediente firmado aun no esta disponible para descargar. ${
-                lastError ||
-                "FirmaSeguro no devolvio el PDF firmado en esta consulta."
-              } Estado: ${processStatus}.`
-            : `FirmaSeguro aun no reporta firma exitosa. Estado: ${processStatus}${lastError ? `. Ultimo error: ${lastError}` : ""}.`
-          : "Este credito aun no se ha enviado a FirmaSeguro.",
+            ? `La firma se confirmó, pero el PDF firmado aún no está disponible. ${
+                lastError ? `Detalle: ${lastError}. ` : ""
+              }Estado: ${processStatus}.`
+            : `La firma aún no se ha confirmado. Estado: ${processStatus}${lastError ? `. Último error: ${lastError}` : ""}.`
+          : "Este crédito aún no tiene un PDF firmado disponible.",
         tone: process ? "amber" : "slate",
       });
     } catch (error) {
       setNotice({
         text:
-          error instanceof Error
-            ? error.message
-            : "No se pudo consultar el estado de FirmaSeguro",
+          (error instanceof Error && signedPdfDetail(error.message, 540)) ||
+          "No se pudo consultar el PDF firmado.",
         tone: "red",
       });
     } finally {
@@ -14442,7 +14441,7 @@ export default function CreditFactoryConsole({
                             {dataCreditoInternalException ? "Autorización interna excepcional" : "Consulta DataCrédito aprobada"}
                           </p>
                           <p className="mt-1 text-sm leading-6 text-slate-600">
-                            {dataCreditoInternalException ? "DataCrédito conserva su resultado original. Veriff, firma y entrega son obligatorios." : "Completa y confirma la información del cliente."}
+                            {dataCreditoInternalException ? "DataCrédito conserva su resultado original. La validación de identidad, la firma y la entrega son obligatorias." : "Completa y confirma la información del cliente."}
                           </p>
                         </div>
                       </div>
@@ -19268,7 +19267,7 @@ export default function CreditFactoryConsole({
                     Completa la evidencia antes de crear el credito
                   </h3>
                   <p className="mt-2 text-sm leading-6 text-slate-600">
-                    El contrato se llena con los datos de este formulario. La firma se gestiona en FirmaSeguro.
+                    El contrato se genera con los datos de este formulario y se firma digitalmente.
                   </p>
                 </div>
 
@@ -19974,7 +19973,7 @@ export default function CreditFactoryConsole({
                             </button>
                             <button type="button" onClick={() => void openFirmaSeguroSignedDocument()} disabled={firmaSeguroRefreshing}>
                               <ShieldCheck className="h-4 w-4" strokeWidth={1.8} />
-                              {firmaSeguroRefreshing ? "Consultando FirmaSeguro" : "Ver FirmaSeguro"}
+                              {firmaSeguroRefreshing ? "Consultando PDF..." : "Ver PDF firmado"}
                               <ChevronRight className="ml-auto h-4 w-4" strokeWidth={1.8} />
                             </button>
                           </div>
@@ -20013,7 +20012,7 @@ export default function CreditFactoryConsole({
                         {[
                           ["Expediente PDF", () => downloadExpedientePdf()],
                           ["Plan de pagos", () => downloadPlanPagos()],
-                          ["Documento FirmaSeguro", () => void openFirmaSeguroSignedDocument()],
+                          ["Ver PDF firmado", () => void openFirmaSeguroSignedDocument()],
                           ["Paz y salvo", () => downloadPazYSalvo()],
                         ].map(([label, action], index) => (
                           <button
@@ -20979,7 +20978,7 @@ export default function CreditFactoryConsole({
                           disabled={firmaSeguroRefreshing}
                           className="rounded-2xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-70"
                         >
-                          {firmaSeguroRefreshing ? "Consultando..." : "Ver FirmaSeguro"}
+                          {firmaSeguroRefreshing ? "Consultando PDF..." : "Ver PDF firmado"}
                         </button>
                         <button
                           type="button"
@@ -21130,7 +21129,7 @@ export default function CreditFactoryConsole({
                                   : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50",
                               ].join(" ")}
                             >
-                              FirmaSeguro
+                              Ver PDF firmado
                             </button>
                             <button
                               type="button"
@@ -21917,8 +21916,8 @@ export default function CreditFactoryConsole({
                       >
                         <span>
                           {firmaSeguroRefreshing
-                            ? "Consultando FirmaSeguro"
-                            : "Ver PDF firmado en FirmaSeguro"}
+                            ? "Consultando PDF..."
+                            : "Ver PDF firmado"}
                         </span>
                         <span className="text-xs uppercase tracking-[0.14em] text-slate-400">
                           PDF

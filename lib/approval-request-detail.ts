@@ -1,4 +1,5 @@
 import "server-only";
+import { aucoRequestJoin, hasAucoRequests } from "@/lib/auco/solicitud-state";
 import prisma from "@/lib/prisma";
 import { getSolicitudDetail } from "@/lib/solicitudes-storage";
 import { normalizeSolicitudFilters } from "@/lib/solicitudes";
@@ -37,15 +38,15 @@ async function readRequestRow(source: "DRAFT" | "CREDIT", entityId: number) {
           'clienteTelefono',COALESCE(NULLIF(draft."clienteTelefono",''),draft."payload"->>'clienteTelefono')) AS "data",
         (SELECT jsonb_object_agg(entry.key,TRUE) FROM jsonb_each(draft."payload") entry
           WHERE entry.key=ANY($3::text[]) AND entry.value <> 'null'::jsonb AND entry.value <> '""'::jsonb) AS "media",
-        ${typeof process !== "undefined" && process.env?.AUCO_PRODUCTION_STORAGE_KEY
-          ? '(SELECT "state" FROM public."AucoFactoryProcess" WHERE "draftId"=draft."id")'
-          : "NULL::text"} AS "aucoPhase",
+        auco.phase AS "aucoPhase",
         signature."draftPayload"->'financialTermsSeal' AS "seal", signature."status" AS "signatureStatus",
         signature."lastError" AS "signatureError", signature."completedAt" AS "signedAt",
         LEFT(COALESCE(signature."signedDocumentBase64",''),7)='JVBERi0' AS "hasSignedDocument",
         draft."closedReason", draft."closedAt" AS "desistedAt",
         (SELECT "nombre" FROM "Usuario" WHERE "id"=draft."desistedByUserId") AS "desistedByName"
-      FROM "CreditoBorrador" draft LEFT JOIN LATERAL (
+      FROM "CreditoBorrador" draft
+      ${aucoRequestJoin(await hasAucoRequests(prisma), "draft")}
+      LEFT JOIN LATERAL (
         SELECT "draftPayload","status","lastError","completedAt","signedDocumentBase64"
         FROM "FirmaSeguroProcess" WHERE "draftId"=draft."id" AND "supersededAt" IS NULL
         ORDER BY "id" DESC LIMIT 1
@@ -158,13 +159,17 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
             at: event.at, detail: event.detail, actor: event.actor });
         }
       }
-      const query = new URLSearchParams({ caso: identity.id, buscar: item.documento || item.numero }).toString();
+      const query = auco ? `caso=${encodeURIComponent(identity.id)}`
+        : new URLSearchParams({ caso: identity.id, buscar: item.documento || item.numero }).toString();
       const capabilities = operation.capabilities;
       if (capabilities.canChangeImei || capabilities.canConfirmReplacement || capabilities.canFinalizeImei || capabilities.canDispatchSignatureWithImei) {
         actions.push({ kind: "imei", label: "Cambiar IMEI", href: `/dashboard/aprobaciones/cambio-imei?${query}` });
       }
-      if (!auco && (capabilities.canUpdateContact || capabilities.canSendSignature || capabilities.canResendSignature || capabilities.canRedirectPendingSignature)) {
-        actions.push({ kind: "signature", label: "Gestionar firma", href: `/dashboard/aprobaciones/firma-seguro?${query}` });
+      const manageAuco = auco && identity.source === "DRAFT" && operation.signature?.provider === "AUCO"
+        && ["READY", "FACE_PENDING"].includes(row.aucoPhase ?? "");
+      if (manageAuco || (!auco && (capabilities.canUpdateContact || capabilities.canSendSignature || capabilities.canResendSignature || capabilities.canRedirectPendingSignature))) {
+        actions.push({ kind: "signature", label: manageAuco ? "Gestionar WhatsApp de AUCO" : "Gestionar firma",
+          href: `/dashboard/aprobaciones/firma-seguro?${query}` });
       }
     } catch (error) {
       if (!(error instanceof OperationalCaseReadError) || error.code !== "CASE_NOT_FOUND") throw error;
@@ -194,6 +199,7 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
   return {
     ...identity, number: identity.source === "CREDIT" ? item.numeroCreditoVisible : item.numero,
     clientName: item.clienteNombre, document: item.documento, status: item.estado, statusLabel: item.estadoLabel,
+    aucoCorrectionsLocked: identity.source === "DRAFT" && auco && row.aucoPhase !== "READY",
     step: item.currentStep, createdAt: item.createdAt, updatedAt: item.updatedAt,
     expiresAt: item.expiresAt, closedAt: item.closedAt,
     client: projectRequestContact(data),

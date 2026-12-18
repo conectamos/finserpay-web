@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoEvidence, installAucoDraftStates, setAucoDraftState } from "./helpers/auco-correction-fixture.mjs";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
@@ -231,7 +232,9 @@ async function serviceFixture(options = {}) {
     try { const value = await fn(connection); await db.exec("COMMIT"); return value; }
     catch (error) { await db.exec("ROLLBACK"); throw error; }
   } };
+  await installAucoDraftStates(db);
   const service = load("lib/approval-request-correction.ts", {
+    "@/lib/auco/evidence": aucoEvidence,
     "server-only": {}, "node:crypto": { randomUUID }, "@/lib/prisma": { default: prisma },
     "@/lib/approval-operations-schema": { ensureApprovalOperationalSchema: async () => {} },
     "@/lib/firmaseguro-storage": { ensureFirmaSeguroSchema: async () => {},
@@ -247,6 +250,19 @@ async function serviceFixture(options = {}) {
   });
   return { db, calls, service };
 }
+
+test("si AUCO empieza durante la edición, el bloqueo y la segunda consulta impiden cambiar la huella", async t => {
+  const f = await serviceFixture({ beforeMutationLock: db => setAucoDraftState(db, 7, "FACE_RESERVED") });
+  t.after(() => f.db.close());
+  await setAucoDraftState(f.db, 7, "READY");
+  const current = await f.service.getAnalystRequestCorrection(7);
+  assert.ok(current.editableFields.includes("clienteTelefono"));
+  await assert.rejects(f.service.correctAnalystRequestData(7, input({ clienteTelefono: "3101234567" }),
+    { id: 17, nombre: "Analista" }), { code: "REQUEST_LOCKED" });
+  assert.ok(f.calls.includes("operation-lock"));
+  assert.equal(f.calls.includes("signature-correction"), false);
+  assert.equal(f.calls.includes("mutation"), false);
+});
 
 test("servicio guarda filas, payload y auditoría en una transacción después de ambos locks", async () => {
   const f = await serviceFixture();

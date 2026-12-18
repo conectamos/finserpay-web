@@ -62,7 +62,7 @@ function ActionIcon({ kind }: { kind: AnalystRequestDetail["actions"][number]["k
 }
 
 export default function AnalystRequestDetailView({ detail, returnHref = requestsHref }: { detail: AnalystRequestDetail; returnHref?: string }) {
-  const isDraft = detail.source === "DRAFT";
+  const showEditors = detail.source === "DRAFT" && !detail.aucoCorrectionsLocked;
   const completed = detail.source === "CREDIT" || /FINALIZ|ENTREG/i.test(detail.status);
   const workflow = /IPHONE|IOS/i.test(detail.equipment.platform || "") ? steps.filter(step => step.id !== 3) : steps;
   const current = detail.step === null ? -1 : workflow.findIndex(step => step.id >= (detail.step || 1));
@@ -70,7 +70,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
   const signedDocument = detail.documents.find(doc => doc.key === "documento-firmado" && doc.pdf);
   const summary = <>
     <Card className={styles.section}>
-      <header className={styles.sectionHeading}><div><h2><Calculator size={20} aria-hidden="true" />Condiciones del crédito</h2><p>Los valores del plan de esta solicitud.</p></div>{isDraft && <AnalystRequestFinancialEditor key={detail.id} requestId={detail.id} />}</header>
+      <header className={styles.sectionHeading}><div><h2><Calculator size={20} aria-hidden="true" />Condiciones del crédito</h2><p>Los valores del plan de esta solicitud.</p></div>{showEditors && <AnalystRequestFinancialEditor key={detail.id} requestId={detail.id} />}</header>
       <dl className={styles.financial}>
         {[{ label: "Valor de venta", value: formatMoney(detail.financial.saleValue) }, { label: "Inicial", value: formatMoney(detail.financial.downPayment) },
           { label: "Monto financiado", value: formatMoney(detail.financial.authorizedAmount) }, { label: "Valor de cuota", value: formatMoney(detail.financial.installment) }]
@@ -80,7 +80,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
     </Card>
     <div className={styles.twoColumns}>
       <Card className={styles.section}>
-        <header className={styles.sectionHeading}><div><h2><UserRound size={20} aria-hidden="true" />Datos del cliente</h2></div>{isDraft && <AnalystRequestDataEditor key={detail.id} requestId={detail.id} />}</header>
+        <header className={styles.sectionHeading}><div><h2><UserRound size={20} aria-hidden="true" />Datos del cliente</h2></div>{showEditors && <AnalystRequestDataEditor key={detail.id} requestId={detail.id} />}</header>
         <DetailFields items={[
           { label: "Celular", value: display(detail.client.phone) }, { label: "Correo", value: display(detail.client.email) },
           { label: "Departamento", value: display(detail.client.department) }, { label: "Ciudad o municipio", value: display(detail.client.city) },
@@ -102,7 +102,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
     </Card>}
   </>;
   const documents = <Card className={styles.section}>
-    <header className={styles.sectionHeading}><div><h2><FileText size={20} aria-hidden="true" />Documentos y evidencias</h2><p>{attachedCount} de {detail.documents.length} documentos disponibles.</p></div>{isDraft && <AnalystRequestEvidenceEditor key={detail.id} requestId={detail.id} provider={signedDocument?.provider} />}</header>
+    <header className={styles.sectionHeading}><div><h2><FileText size={20} aria-hidden="true" />Documentos y evidencias</h2><p>{attachedCount} de {detail.documents.length} documentos disponibles.</p></div>{showEditors && <AnalystRequestEvidenceEditor key={detail.id} requestId={detail.id} provider={signedDocument?.provider} />}</header>
     {detail.documents.length === 0 ? <EmptyState title="Sin documentos registrados" description="Los documentos disponibles aparecerán aquí." />
       : <ul className={styles.documents}>{detail.documents.map(doc => {
         const href = doc.available ? doc.href : null;
@@ -146,6 +146,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
         {detail.client.phone && <span><Phone size={16} aria-hidden="true" />{detail.client.phone}</span>}{detail.client.email && <span><Mail size={16} aria-hidden="true" />{detail.client.email}</span>}
       </div>
       {current >= 0 && <ol className={styles.steps} aria-label="Pasos de la solicitud" style={{ gridTemplateColumns: `repeat(${workflow.length}, minmax(0, 1fr))` }}>{workflow.map((step, index) => <li key={step.id} className={completed || index <= current ? styles.reachedStep : undefined} aria-current={!completed && index === current ? "step" : undefined}><span aria-hidden="true">{completed || index < current ? <Check size={16} /> : index + 1}</span>{step.label}</li>)}</ol>}
+      {detail.aucoCorrectionsLocked && <p className={styles.requestMeta}>AUCO ya inició la validación. Los datos, el plan y las evidencias de esta solicitud son de solo lectura.</p>}
       <div className={styles.requestMeta}><span>Creada {formatDate(detail.createdAt, true)}</span><span>Actualizada {formatDate(detail.updatedAt, true)}</span>{detail.closedAt ? <span>Cierre {formatDate(detail.closedAt, true)}</span> : detail.expiresAt && <span>Vigente hasta {formatDate(detail.expiresAt)}</span>}</div>
     </Card>
     {detail.actions.length > 0 && <nav className={styles.actions} aria-label="Gestión de la solicitud">{detail.actions.map(action => <Link href={action.href} prefetch={false} key={action.kind} className={`fp-ui-button ${action.kind === "approval" ? "is-primary" : "is-secondary"}`}><ActionIcon kind={action.kind} />{action.label}</Link>)}</nav>}

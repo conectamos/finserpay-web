@@ -151,6 +151,41 @@ test("el paso 5 con validación facial pendiente no se informa como paso 4", asy
   assert.doesNotMatch(storedApproved.pendingReason, /lista para enrolar/i);
 });
 
+test("el diagnóstico distingue el proceso AUCO sin conceder autorización ni mezclar evidencia de otro proveedor", async t => {
+  const f = await harness(t);
+  await f.draft(1, { currentStep: 5 });
+  await f.draft(2, { currentStep: 5 });
+  for (const script of ["setup-auco-webhook", "setup-auco-factory"]) {
+    await f.db.exec(readFileSync(new URL(`../scripts/${script}.sql`, import.meta.url), "utf8"));
+  }
+  await f.db.exec(`
+    INSERT INTO "AucoFactoryProcess" ("draftId","faceHash","docHash","sealed")
+      VALUES (1,repeat('a',64),repeat('b',64),'PRIVADO');
+    INSERT INTO "FirmaSeguroProcess" VALUES (1,1,'SIGNED',now(),'SECRETO',NULL,now());
+    INSERT INTO "VeriffIdentityValidation" VALUES (1,1,'APPROVED');
+  `);
+  for (const [state, reason] of [
+    ["READY", /validación facial está pendiente/],
+    ["FACE_PENDING", /validación facial está pendiente/],
+    ["FACE_APPROVED", /firma del folio está pendiente/],
+    ["SIGN_PENDING", /firma del folio está pendiente/],
+    ["BLOCKED", /requieren revisión/],
+    ["REVIEW", /requieren revisión/],
+    ["SIGNED", /folio firmado.*verificarse la autorización/],
+  ]) {
+    await f.db.query(`UPDATE "AucoFactoryProcess" SET "state" = $1,
+      "completedAt" = CASE WHEN $1 = 'SIGNED' THEN now() END WHERE "draftId" = 1`, [state]);
+    const { candidates } = await f.search();
+    const auco = candidates.find(item => item.solicitudId === 1);
+    assert.match(auco.pendingReason, /AUCO/);
+    assert.match(auco.pendingReason, reason);
+    assert.doesNotMatch(JSON.stringify(auco), /FirmaSeguro|Veriff|aucoState|faceHash|docHash|PRIVADO|SECRETO|lista para enrolar/i);
+    assert.match(candidates.find(item => item.solicitudId === 2).pendingReason, /FirmaSeguro/);
+  }
+  await f.db.exec(`UPDATE "CreditoBorrador" SET "dataCreditoStatus"='PENDIENTE' WHERE "id"=1`);
+  assert.match((await f.search()).candidates.find(item => item.solicitudId === 1).pendingReason, /consulta de crédito/);
+});
+
 test("la firma incompleta vigente se distingue de la etapa aunque exista una firma anterior", async t => {
   const f = await harness(t);
   await f.draft(1, { currentStep: 5 });

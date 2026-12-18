@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoEvidence, installAucoDraftStates, setAucoDraftState } from "./helpers/auco-correction-fixture.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -181,7 +182,9 @@ test("SQL real: reemplazo, historial y restricciones atómicos", async (t) => {
     $queryRawUnsafe: async (sql, ...values) => { trace.push(sql); return (await db.query(sql, values)).rows; },
     $executeRawUnsafe: async (sql, ...values) => { trace.push(sql); return (await db.query(sql, values)).affectedRows; },
   });
+  await installAucoDraftStates(pg);
   const service = load("lib/approval-request-evidence-correction.ts", {
+    "@/lib/auco/evidence": aucoEvidence,
     "server-only": {}, "node:crypto": { randomUUID },
     "@/lib/prisma": { default: { $transaction: (callback) => pg.transaction((db) => callback(adapter(db))) } },
     "@/lib/approval-operations-schema": { ensureApprovalOperationalSchema: async () => {} },
@@ -231,6 +234,22 @@ test("SQL real: reemplazo, historial y restricciones atómicos", async (t) => {
     assert.equal(audit.beforeContact.sha256, core.requestEvidenceHash(firstImage));
     assert.equal(audit.afterContact.sha256, core.requestEvidenceHash(secondImage));
     assert.ok(!JSON.stringify(result).includes("data:image"));
+  });
+  await t.test("AUCO protege las evidencias del analista y un estado SIGNED sin recibo no habilita el PDF", async () => {
+    const ready = await seed();
+    await setAucoDraftState(pg, ready, "READY");
+    assert.equal((await service.correctAnalystRequestEvidence(ready, correction("foto-remision", firstImage), actor)).revision, 1);
+    const id = await seed();
+    for (const phase of ["FACE_RESERVED","FACE_PENDING","SIGN_PENDING","SIGNED","REVIEW","BLOCKED"]) {
+      await setAucoDraftState(pg, id, phase);
+      const detail = await service.getAnalystRequestEvidence(id);
+      assert.ok(detail.documents.every(doc => doc.editable === false && /AUCO/.test(doc.reason)));
+      assert.equal(detail.canManageContract, false);
+      assert.equal(detail.signedDocument.available, false);
+      assert.match(detail.signedDocument.reason, /AUCO/);
+      await failure(id, correction("foto-remision", firstImage), "EVIDENCE_LOCKED");
+      await failure(id, correction("cedula-frente"), "EVIDENCE_LOCKED");
+    }
   });
   await t.test("resuelve aliases históricos y agrega foto sin firma ni aprobación artificial", async () => {
     const id = await seed({ cedulaFrenteDataUrl: firstImage });

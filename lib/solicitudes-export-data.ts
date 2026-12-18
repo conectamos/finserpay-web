@@ -1,4 +1,5 @@
 import { SOLICITUD_STATE_LABELS } from "./solicitudes";
+import { aucoRequestJoin, hasAucoRequests } from "./auco/solicitud-state";
 import { assertExportViewer, ExportError, exportDateBounds, normalizeExportFilters, type ExportFilters, type ExportViewer } from "./solicitudes-export-core";
 import type { SolicitudExportRow } from "./solicitudes-export-excel";
 
@@ -93,18 +94,23 @@ const DRAFT_STATE = `CASE
     OR (UPPER(d."estado") = 'CERRADO' AND UPPER(COALESCE(d."closedReason", '')) IN ('DESISTIDA','DESISTIDO','EXPIRADA_15_DIAS','EXPIRADA','DUPLICADA')) THEN 'CANCELADA'
   WHEN UPPER(${DRAFT_ASSESSMENT_STATUS}) = 'RECHAZADO' OR UPPER(COALESCE(d."closedReason", '')) = 'RECHAZADA' THEN 'RECHAZADA'
   WHEN (UPPER(${DRAFT_ASSESSMENT_STATUS}) = 'NO_EVALUADO' AND NULLIF(BTRIM(${DRAFT_ASSESSMENT_ERROR}), '') IS NOT NULL)
-    OR UPPER(veriff."status") = 'ERROR' OR NULLIF(BTRIM(firma."lastError"), '') IS NOT NULL THEN 'ERROR_TECNICO'
+    OR auco.phase IN ('REVIEW','BLOCKED')
+    OR (auco.phase IS NULL AND (UPPER(veriff."status") = 'ERROR' OR NULLIF(BTRIM(firma."lastError"), '') IS NOT NULL)) THEN 'ERROR_TECNICO'
   ELSE 'PROCESO' END`;
 const DRAFT_PROCESS_STAGE = `CASE
   WHEN (${DRAFT_STATE}) <> 'PROCESO' THEN NULL
   WHEN UPPER(COALESCE(${DRAFT_ASSESSMENT_STATUS}, '')) <> 'APROBADO' THEN 'CONSULTA_PENDIENTE'
+  WHEN auco.phase = 'SIGNED' THEN 'LISTA_PARA_ENTREGA'
+  WHEN auco.phase IN ('FACE_APPROVED','SIGN_RESERVED','SIGN_PENDING') THEN 'CONTRATOS'
+  WHEN auco.phase = 'READY' AND COALESCE(d."currentStep",0) < 3 THEN NULL
+  WHEN auco.phase IS NOT NULL THEN 'VALIDACION_FACIAL'
   WHEN UPPER(firma."status") IN ('SIGNED','COMPLETED','COMPLETADO','FIRMADO') OR d."currentStep" >= 5 THEN 'LISTA_PARA_ENTREGA'
   WHEN NULLIF(BTRIM(veriff."status"), '') IS NOT NULL AND UPPER(veriff."status") <> 'APPROVED' THEN 'VALIDACION_FACIAL'
   WHEN UPPER(veriff."status") = 'APPROVED' OR d."currentStep" >= 4 THEN 'CONTRATOS'
   WHEN d."currentStep" >= 3 THEN 'VALIDACION_FACIAL'
   ELSE NULL END`;
 
-const EXPORT_CTE = `WITH requests AS (
+const exportCte = (hasAuco: boolean) => `WITH requests AS (
   SELECT 'CREDIT'::text AS "source", c."id" AS "entityId", s."aliadoId", c."sedeId", c."vendedorId",
     COALESCE(('SOL-' || LPAD(origin."id"::text, GREATEST(6, LENGTH(origin."id"::text)), '0')), c."folio") AS "solicitudNumero",
     COALESCE(origin."createdAt", c."createdAt" AT TIME ZONE 'UTC') AS "createdAt",
@@ -151,6 +157,7 @@ const EXPORT_CTE = `WITH requests AS (
     ${draftText("frecuenciaPago")}, ${draftText("fechaPrimerPago")},
     COALESCE(NULLIF(d."plataforma", ''), ${draftText("plataformaDispositivo")}, dc."platform")
   FROM "CreditoBorrador" d
+  ${aucoRequestJoin(hasAuco, "d")}
   LEFT JOIN "Sede" s ON s."id" = d."sedeId"
   LEFT JOIN "Aliado" a ON a."id" = s."aliadoId"
   LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
@@ -179,7 +186,7 @@ const EXPORT_CTE = `WITH requests AS (
 )`;
 
 /** Shared predicate for preview count and every generated row; all values are bound. */
-export function buildExportQuery(viewer: ExportViewer, input: ExportFilters, options: { count?: boolean; after?: Cursor; limit?: number; hasSadmin?: boolean } = {}) {
+export function buildExportQuery(viewer: ExportViewer, input: ExportFilters, options: { count?: boolean; after?: Cursor; limit?: number; hasSadmin?: boolean; hasAuco?: boolean } = {}) {
   assertExportViewer(viewer);
   const filters = normalizeExportFilters(input);
   const values: unknown[] = [];
@@ -227,14 +234,14 @@ export function buildExportQuery(viewer: ExportViewer, input: ExportFilters, opt
   }
   if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 5000)) throw new ExportError(400, "Tamaño de lote inválido.");
   const tail = options.count ? "" : ` ORDER BY "source", "entityId"${options.limit ? ` LIMIT ${param(options.limit)}::integer` : ""}`;
-  return { sql: `${EXPORT_CTE}\nSELECT ${options.count ? 'COUNT(*)::text AS "count"' : '*'} FROM requests WHERE ${conditions.join(" AND ")}${tail}`, values };
+  return { sql: `${exportCte(options.hasAuco === true)}\nSELECT ${options.count ? 'COUNT(*)::text AS "count"' : '*'} FROM requests WHERE ${conditions.join(" AND ")}${tail}`, values };
 }
 
 export async function countExportRows(viewer: ExportViewer, input: ExportFilters, database?: ExportDatabase) {
   const db = await databaseOrDefault(database);
   const filters = await validateExportScope(viewer, input, db);
   const hasSadmin = filters.q ? await hasSadminRegistration(db) : false;
-  const query = buildExportQuery(viewer, filters, { count: true, hasSadmin });
+  const query = buildExportQuery(viewer, filters, { count: true, hasSadmin, hasAuco: await hasAucoRequests(db) });
   const result = await db.$queryRawUnsafe<Array<{ count: string | number }>>(query.sql, ...query.values);
   const count = Number(result[0]?.count ?? 0);
   if (!Number.isSafeInteger(count) || count < 0) throw new ExportError(500, "No se pudo calcular el total de registros.");
@@ -246,9 +253,10 @@ export async function* iterateExportRows(viewer: ExportViewer, input: ExportFilt
   const db = await databaseOrDefault(database);
   const filters = await validateExportScope(viewer, input, db);
   const hasSadmin = await hasSadminRegistration(db);
+  const hasAuco = await hasAucoRequests(db);
   let after: Cursor | undefined;
   while (true) {
-    const query = buildExportQuery(viewer, filters, { after, limit: batchSize, hasSadmin });
+    const query = buildExportQuery(viewer, filters, { after, limit: batchSize, hasSadmin, hasAuco });
     const rows = await db.$queryRawUnsafe<QueryRow[]>(query.sql, ...query.values);
     if (!rows.length) return;
     const creditIds = rows.filter(row => row.source === "CREDIT").map(row => row.entityId);

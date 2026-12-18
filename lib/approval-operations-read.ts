@@ -41,6 +41,7 @@ type CreditRow = {
 };
 type DraftRow = {
   id: number;
+  aucoPhase: string | null;
   estado: string;
   currentStep: number;
   clienteNombre: string | null;
@@ -452,6 +453,15 @@ function creditCapabilities(row: CreditRow, signature: OperationalSignature, rep
 function draftCapabilities(row: DraftRow, signature: OperationalSignature,
   signatures: SignatureRow[], unresolvedDispatch: boolean,
   pendingDelivery: OperationalCaseDetail["pendingRecipientDelivery"]) {
+  if (signature.provider === "AUCO") {
+    // The AUCO destination panel authorizes its own actions. None of these
+    // FirmaSeguro capabilities can change the recipient or the signed draft.
+    return { preSettlementApprovalCreditId: null, canChangeImei: false, canFinalizeImei: false,
+      canConfirmReplacement: false, canDispatchSignatureWithImei: false, canUpdateContact: false,
+      canSendSignature: false, canResendSignature: false, canRedirectPendingSignature: false,
+      pendingSignatureRedirectReason: null, signatureReason: null,
+      reason: "El cambio de IMEI no está disponible aquí para solicitudes de AUCO." };
+  }
   const platform = clean(row.plataforma) || clean(record(row.payload).plataformaDispositivo);
   const payload = record(row.payload);
   const open = row.estado === "ABIERTO" && [3, 4].includes(row.currentStep) &&
@@ -555,12 +565,18 @@ const CREDIT_DETAIL = `SELECT credit."id",credit."folio",
   FROM "Credito" credit
   LEFT JOIN "CreditSadminRegistration" sadmin ON sadmin."creditoId"=credit."id" AND sadmin."numeroCreditoConfirmado"
   WHERE credit."id"=$1 LIMIT 1`;
-const DRAFT_DETAIL = `SELECT draft."id",draft."estado",draft."currentStep",draft."clienteNombre",
+async function readOperationalDraft(db: Database, id: number) {
+  const { aucoRequestJoin, hasAucoRequests } = await import("@/lib/auco/solicitud-state");
+  return db.$queryRawUnsafe<DraftRow[]>(`SELECT draft."id",draft."estado",draft."currentStep",draft."clienteNombre",
   draft."clienteDocumento",draft."clienteTelefono",draft."payload"->>'clienteCorreo' AS "clienteCorreo",
-  draft."imei",draft."plataforma",draft."payload",draft."createdAt",draft."updatedAt",draft."expiresAt"
-  FROM "CreditoBorrador" draft WHERE draft."id"=$1 AND draft."estado"='ABIERTO'
+  draft."imei",draft."plataforma",draft."payload",draft."createdAt",draft."updatedAt",draft."expiresAt",
+  auco.phase AS "aucoPhase"
+  FROM "CreditoBorrador" draft
+  ${aucoRequestJoin(await hasAucoRequests(db), "draft")}
+  WHERE draft."id"=$1 AND draft."estado"='ABIERTO'
     AND draft."creditoId" IS NULL AND draft."currentStep" IN (3,4,5)
-    AND COALESCE(draft."expiresAt",draft."createdAt"+INTERVAL '15 days')>CURRENT_TIMESTAMP LIMIT 1`;
+    AND COALESCE(draft."expiresAt",draft."createdAt"+INTERVAL '15 days')>CURRENT_TIMESTAMP LIMIT 1`, id);
+}
 const SIGNATURES = `SELECT "id","processUuid","status","draftPayload","requestPayload","lastError",
   (LEFT(COALESCE("signedDocumentBase64",''),7)='JVBERi0') AS "hasSignedDocument",
   "createdAt","completedAt","supersededAt"
@@ -571,17 +587,36 @@ export async function getOperationalCase(kindValue: unknown, idValue: unknown, d
   const { kind, id } = operationalCaseIdentity(kindValue, idValue);
   const rows = kind === "CREDIT"
     ? await db.$queryRawUnsafe<CreditRow[]>(CREDIT_DETAIL, id)
-    : await db.$queryRawUnsafe<DraftRow[]>(DRAFT_DETAIL, id);
+    : await readOperationalDraft(db, id);
   if (!rows[0]) throw new OperationalCaseReadError("CASE_NOT_FOUND", "Expediente no encontrado.", 404);
   const summary = kind === "CREDIT" ? creditSummary(rows[0] as CreditRow) : draftSummary(rows[0] as DraftRow);
   const aucoCredit = kind === "CREDIT" &&
     record(record((rows[0] as CreditRow).contratoSnapshot).firma).proveedorDigital === "AUCO"
     ? rows[0] as CreditRow : null;
-  const signatures = aucoCredit ? [] : await db.$queryRawUnsafe<SignatureRow[]>(SIGNATURES
+  const draftPhase = kind === "DRAFT" ? (rows[0] as DraftRow).aucoPhase ?? null : null;
+  const signatures = aucoCredit || draftPhase !== null ? [] : await db.$queryRawUnsafe<SignatureRow[]>(SIGNATURES
     .replace("%KEY%", kind === "CREDIT" ? '"creditoId"' : '"draftId"')
     .replace("%CREDIT_FILTER%", kind === "CREDIT" ? "" : 'AND "creditoId" IS NULL'), id);
   const signature = signatureDetail(signatures, summary);
   const timeline = signatureTimeline(signatures);
+  if (draftPhase !== null) {
+    signature.provider = "AUCO";
+    signature.rawStatus = draftPhase;
+    signature.status = ["READY", "SHARED", "FACE_RESERVED", "FACE_PENDING", "FACE_APPROVED",
+      "SIGN_RESERVED", "SIGN_PENDING"].includes(draftPhase) ? "PENDING" : "TECHNICAL_ERROR";
+    if (draftPhase === "SIGNED") {
+      const { readRequestAucoSignature } = await import("@/lib/approval-request-auco-pdf");
+      const verified = await readRequestAucoSignature(db, { source: "DRAFT", entityId: id }).catch(() => null);
+      if (verified) {
+        signature.status = "SIGNED";
+        signature.signedAt = verified.signedAt.toISOString();
+        timeline.push({ id: `auco:${id}:firmada`, at: signature.signedAt,
+          label: "Folio firmado en AUCO", detail: null, actor: null, status: "SIGNED" });
+      } else {
+        signature.rawStatus = "REVIEW";
+      }
+    }
+  }
   if (aucoCredit) {
     signature.provider = "AUCO";
     const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
@@ -733,13 +768,13 @@ export async function getOperationalCase(kindValue: unknown, idValue: unknown, d
     if (createdAt) timeline.push({ id: `credit:${id}`, at: createdAt,
       label: "Crédito registrado", detail: null, actor: null });
   } else {
-    if (await relationExists(db, "FirmaSeguroDraftDispatch")) {
+    if (draftPhase === null && await relationExists(db, "FirmaSeguroDraftDispatch")) {
       const dispatch = await optionalQuery<Array<{ id: string }>[number]>(db,
         `SELECT "id"::text FROM "FirmaSeguroDraftDispatch" WHERE "draftId"=$1
          AND "status" IN ('PREPARING','DISPATCHING','UNCERTAIN') LIMIT 1`, id);
       unresolvedDraftDispatch = dispatch.length > 0;
     }
-    if (await relationExists(db, "FirmaSeguroRecipientDelivery")) {
+    if (draftPhase === null && await relationExists(db, "FirmaSeguroRecipientDelivery")) {
       const pendingDeliveries = await optionalQuery<PendingRecipientDeliveryRow>(db,
         `SELECT "id"::text,"status","processUuid","afterContact","reason","actorName","beforeContact"
          FROM "FirmaSeguroRecipientDelivery" WHERE "draftId"=$1 AND "processUuid"=$2

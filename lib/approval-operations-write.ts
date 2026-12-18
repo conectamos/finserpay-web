@@ -165,6 +165,13 @@ async function readCredit(db: Db, id: number, lock = false) {
   }
   return rows[0];
 }
+async function assertLegacyDraft(draftId: number) {
+  const { isAucoAssigned } = await import("@/lib/auco/evidence");
+  if (await isAucoAssigned(draftId, prisma)) {
+    throw new ApprovalOperationalError("AUCO_DRAFT", "Esta solicitud se gestiona en AUCO.", 409);
+  }
+}
+
 async function readDraft(db: Db, id: number, lock = false) {
   const rows = await db.$queryRawUnsafe<Draft[]>(`SELECT draft."id",draft."estado",draft."creditoId",
       draft."currentStep",draft."imei",draft."plataforma",draft."clienteTelefono",draft."payload",draft."expiresAt",draft."createdAt",
@@ -596,6 +603,7 @@ export async function mutateOperationalImei(kind: OperationalKind, targetId: num
   const action = input.action === "CONFIRM" ? "CONFIRM" : "REQUEST";
   if (input.action !== action) throw new ApprovalOperationalError("INVALID_ACTION", "Acción no válida.", 400);
   assertConfirmed(input.confirmed);
+  if (kind === "DRAFT") await assertLegacyDraft(targetId);
   await ensureFirmaSeguroSchema();
   await ensureApprovalOperationalSchema();
 
@@ -743,6 +751,7 @@ export async function updateOperationalContact(kind: OperationalKind, targetId: 
   if (!hasPhone && !hasEmail) throw new ApprovalOperationalError("CONTACT_REQUIRED", "Ingresa un celular o correo para actualizar.", 400);
   const nextPhone = hasPhone ? phone(input.phone) : null;
   const nextEmail = hasEmail ? email(input.email) : null;
+  if (kind === "DRAFT") await assertLegacyDraft(targetId);
   await ensureFirmaSeguroSchema();
   await ensureApprovalOperationalSchema();
   if (kind === "DRAFT") await ensureDraftDispatchSchema();
@@ -907,6 +916,7 @@ export async function redirectPendingDraftSignature(kind: OperationalKind, targe
     "Ingresa el celular o correo de envío.", 400);
   const providedPhone = hasPhone ? phone(input.phone) : null;
   const providedEmail = hasEmail ? email(input.email) : null;
+  await assertLegacyDraft(targetId);
   await ensureFirmaSeguroSchema();
   await ensureApprovalOperationalSchema();
   await ensureDraftDispatchSchema();
@@ -930,6 +940,7 @@ export async function requestOperationalSignature(kind: OperationalKind, targetI
   if (!Number.isSafeInteger(targetId) || targetId < 1)
     throw new ApprovalOperationalError("INVALID_CASE", "Selecciona un caso válido.", 400);
   if (kind === "DRAFT") {
+    await assertLegacyDraft(targetId);
     const draft = await readDraft(prisma, targetId);
     if (object(draft.payload).firmaSeguroClientCorrectionPending === true) {
       const { retryAnalystRequestClientSignature } = await import("@/lib/approval-request-client-signature-correction");

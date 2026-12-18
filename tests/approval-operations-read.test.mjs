@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoRequestJoin } from "../lib/auco/solicitud-state.ts";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -32,6 +33,16 @@ runInNewContext(compiled, {
   require(name) {
     if (name === "server-only") return {};
     if (name === "@/lib/prisma") return { default: {} };
+    if (name === "@/lib/auco/solicitud-state") return { aucoRequestJoin, hasAucoRequests: async () => true };
+    if (name === "@/lib/approval-request-auco-pdf") return {
+      readRequestAucoSignature: async (db, identity) => {
+        assert.deepEqual(plain(identity), { source: "DRAFT", entityId: 72 });
+        assert.equal(db.aucoPhase, "SIGNED");
+        db.checks++;
+        if (db.broken) throw Error("private-provider-error");
+        return db.verified ? { bytes: "private-document", signedAt: new Date(stamp) } : null;
+      },
+    };
     if (name === "@/lib/auco/credit-close") return {
       readAucoCreditDocument: async credit => credit.id === 9
         ? { processUuid: "auco-linked", completedAt: new Date(stamp), signedDocumentBase64: "never-expose" }
@@ -80,6 +91,67 @@ test("el expediente AUCO refleja la verificación sin exponer el PDF ni ofrecer 
     }
     assert.doesNotMatch(JSON.stringify(item), /never-expose/);
   }
+});
+
+test("los borradores AUCO leen su fase sin consultar ni habilitar envío, renovación o redirección de FirmaSeguro", async () => {
+  for (const [phase, expected, verified = false, broken = false] of [
+    ...["READY", "SHARED", "FACE_RESERVED", "FACE_PENDING", "FACE_APPROVED",
+      "SIGN_RESERVED", "SIGN_PENDING"].map(phase => [phase, "PENDING"]),
+    ["REVIEW", "TECHNICAL_ERROR"], ["BLOCKED", "TECHNICAL_ERROR"],
+    ["SIGNED", "SIGNED", true], ["SIGNED", "TECHNICAL_ERROR"], ["SIGNED", "TECHNICAL_ERROR", false, true],
+  ]) {
+    const db = { aucoPhase: phase, verified, broken, checks: 0, $queryRawUnsafe: async (sql, ...params) => {
+      assert.doesNotMatch(sql + params.join(" "), /FirmaSeguro/);
+      if (sql.includes('FROM "CreditoBorrador" draft')) return [{
+        id: 72, aucoPhase: phase, estado: "ABIERTO", currentStep: 4, clienteNombre: "Titular de prueba",
+        imei: "111111111111111", plataforma: "IPHONE", createdAt: stamp, updatedAt: stamp,
+        payload: { firmaSeguroCorrectionPending: true, firmaSeguroClientCorrectionPending: true },
+      }];
+      return [];
+    } };
+    const item = await read.getOperationalCase("DRAFT", 72, db);
+    assert.equal(item.signature.provider, "AUCO");
+    assert.equal(item.signature.status, expected, phase);
+    assert.equal(item.signature.rawStatus, phase === "SIGNED" && !verified ? "REVIEW" : phase);
+    assert.equal(item.signature.signedAt, verified ? stamp : null);
+    assert.equal(item.signature.processUuid, null);
+    assert.equal(item.pendingRecipientDelivery, null);
+    assert.equal(db.checks, phase === "SIGNED" ? 1 : 0);
+    assert.equal(item.timeline.some(event => event.label === "Folio firmado en AUCO"), verified);
+    for (const [key, value] of Object.entries(item.capabilities)) {
+      if (key.startsWith("can")) assert.equal(value, false, phase + " " + key);
+    }
+    assert.doesNotMatch(JSON.stringify(item), /private-provider-error|private-document|FirmaSeguro/);
+  }
+});
+
+test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta operativa", async () => {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const local = new PGlite();
+  try {
+    await local.exec(`
+      CREATE TABLE "CreditoBorrador" ("id" int, "creditoId" int, "estado" text, "currentStep" int,
+        "clienteNombre" text, "clienteDocumento" text, "clienteTelefono" text, "imei" text, "plataforma" text,
+        "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz, "expiresAt" timestamptz);
+      CREATE TABLE "AucoFactoryProcess" ("draftId" int, "state" text, "faceHash" text, "docHash" text,
+        "updatedAt" timestamptz, "completedAt" timestamptz);
+      CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text);
+      INSERT INTO "CreditoBorrador" ("id","estado","currentStep") VALUES (72,'ABIERTO',4);
+      INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash") VALUES (72,'FACE_PENDING','face-test');
+      INSERT INTO "AucoWebhookInbox" VALUES (true,'unrelated'), (false,'face-test');
+    `);
+    const db = { $queryRawUnsafe: async (sql, ...values) => {
+      assert.doesNotMatch(sql + values.join(" "), /FirmaSeguro/);
+      return sql.includes('FROM "CreditoBorrador" draft') ? (await local.query(sql, values)).rows : [];
+    } };
+    assert.equal((await read.getOperationalCase("DRAFT", 72, db)).signature.rawStatus, "FACE_PENDING");
+    await local.exec(`INSERT INTO "AucoWebhookInbox" VALUES (true,'face-test')`);
+    const item = await read.getOperationalCase("DRAFT", 72, db);
+    assert.equal(item.signature.provider, "AUCO");
+    assert.equal(item.signature.status, "TECHNICAL_ERROR");
+    assert.equal(item.signature.rawStatus, "REVIEW");
+    assert.equal(item.capabilities.canRedirectPendingSignature, false);
+  } finally { await local.close(); }
 });
 
 test("la búsqueda operativa parametriza cédula, número e IMEI sin leer condiciones financieras", async () => {

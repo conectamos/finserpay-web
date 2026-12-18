@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { aucoEvidence, installAucoDraftStates, setAucoDraftState } from "./helpers/auco-correction-fixture.mjs";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -76,7 +77,9 @@ test("SQL real de corrección: actualización atómica, auditoría y restriccion
       return (await db.query(sql, values)).affectedRows;
     },
   });
+  await installAucoDraftStates(pg);
   const service = load("lib/approval-request-correction.ts", {
+    "@/lib/auco/evidence": aucoEvidence,
     "server-only": {}, "node:crypto": { randomUUID },
     "@/lib/prisma": { default: {
       $transaction: (callback) => pg.transaction((db) => callback(adapter(db))),
@@ -121,6 +124,26 @@ test("SQL real de corrección: actualización atómica, auditoría y restriccion
     assert.deepEqual(plain(await row(id)), before);
     assert.deepEqual(plain(await audits(id)), beforeAudit);
   }
+
+  await t.test("AUCO admite corregir antes de comenzar y nunca autoriza una reemisión por FirmaSeguro", async () => {
+    const id = await seed();
+    const change = correction({ clienteTelefono: "3111234567" });
+    await setAucoDraftState(pg, id, "READY");
+    trace.length = 0;
+    await unchangedAfterFailure(id, { ...change, confirmed: true, idempotencyKey: randomUUID() }, { code: "REQUEST_LOCKED" });
+    assert.equal((await service.correctAnalystRequestData(id, change, actor)).revision, 1);
+    for (const phase of ["SHARED","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING","SIGNED","REVIEW","BLOCKED"]) {
+      await setAucoDraftState(pg, id, phase);
+      const item = await service.getAnalystRequestCorrection(id);
+      assert.equal(item.editableFields.length, 0);
+      assert.equal(item.requiresNewSignature, false);
+      assert.equal(item.canManageContract, false);
+      assert.match(item.reason, /AUCO/);
+      await unchangedAfterFailure(id, change, { code: "REQUEST_LOCKED" });
+      await unchangedAfterFailure(id, { ...change, confirmed: true, idempotencyKey: randomUUID() }, { code: "REQUEST_LOCKED" });
+    }
+    assert.equal(trace.some(event => event.kind === "signature-correction"), false);
+  });
 
   await t.test("guarda nombre, teléfono y payload juntos y conserva los términos reales", async () => {
     const id = await seed();

@@ -8,6 +8,7 @@ import type { OperationalCaseDetail, OperationalCaseSummary } from "@/lib/approv
 import styles from "./approval-operations.module.css";
 import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
 import AucoCreditReissue from "./auco-credit-reissue";
+import { AnalystAucoDestination } from "./centro/analyst-center";
 
 type Operation = "imei" | "contact" | "signature" | "signature-state" | "remission" | "identity";
 type ActivePanel = "imei" | "signature" | "identity" | null;
@@ -79,6 +80,21 @@ function signatureLabel(status: OperationalCaseDetail["signature"]["status"]) {
     case "PENDING": return "Pendiente de firma";
     case "TECHNICAL_ERROR": return "Error técnico: requiere revisión";
     default: return "Sin enviar";
+  }
+}
+
+function aucoDraftLabel(signature: OperationalCaseDetail["signature"]) {
+  if (signature.status === "SIGNED") return "Folio firmado";
+  if (signature.status === "TECHNICAL_ERROR") return signature.rawStatus === "BLOCKED" ? "Proceso bloqueado" : "Requiere revisión";
+  switch (signature.rawStatus) {
+    case "READY": return "Listo para validar";
+    case "SHARED": return "QR generado";
+    case "FACE_RESERVED": return "Preparando validación facial";
+    case "FACE_PENDING": return "Validación facial pendiente";
+    case "FACE_APPROVED": return "Identidad aprobada";
+    case "SIGN_RESERVED": return "Preparando firma";
+    case "SIGN_PENDING": return "Firma pendiente";
+    default: return "Requiere revisión";
   }
 }
 
@@ -230,6 +246,10 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const [operation, setBusy] = useState<Operation | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation>(null);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
+  const aucoDraft = detail?.kind === "DRAFT" && detail.signature.provider === "AUCO";
+  const showAucoDraft = aucoDraft && active && selected?.kind === "DRAFT" && selected.id === detail.id &&
+    (mode === "signature" || (mode === "all" && activePanel === "signature")) &&
+    !loadingDetail && !searching && !detailError && !searchError;
   const [newImei, setNewImei] = useState("");
   const [reasonPreset, setReasonPreset] = useState("");
   const [reason, setReason] = useState("");
@@ -285,6 +305,11 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     const controller = new AbortController();
     detailController.current?.abort();
     detailController.current = controller;
+    setSelected(null);
+    setDetail(null);
+    setDetailError("");
+    setActionError("");
+    setNotice("");
     setLoadingDetail(true);
     setSearchError("");
     void jsonRequest<DetailResult>(casePath(initialCase), { signal: controller.signal },
@@ -344,7 +369,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     setIdentityInfo(null);
     setIdentityReason("");
     setIdentityAttested(false);
-    if (!active || detail?.kind !== "DRAFT" || detail.signature.status !== "SIGNED") return;
+    if (!active || aucoDraft || detail?.kind !== "DRAFT" || detail.signature.status !== "SIGNED") return;
     const controller = new AbortController();
     void jsonRequest<IdentityCorrectionInfo>(`/api/creditos/borradores/${detail.id}/corregir-identidad`,
       { signal: controller.signal }, "No fue posible comprobar la corrección de identidad.")
@@ -357,10 +382,10 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
       })
       .catch(() => { /* La ruta solo expone la operación a un administrador autorizado. */ });
     return () => controller.abort();
-  }, [active, detail?.id, detail?.kind, detail?.signature.status, detail?.signature.processUuid]);
+  }, [active, aucoDraft, detail?.id, detail?.kind, detail?.signature.status, detail?.signature.processUuid]);
 
   useEffect(() => {
-    if (!active || activePanel !== "signature" || detail?.signature.status !== "PENDING" || !selected ||
+    if (!active || (activePanel !== "signature" && !showAucoDraft) || detail?.signature.status !== "PENDING" || !selected ||
         selected.id !== detail.id || selected.kind !== detail.kind) return;
     const target = selected;
     let closed = false;
@@ -394,7 +419,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
       document.removeEventListener("visibilitychange", onVisible);
       controller?.abort();
     };
-  }, [active, activePanel, detail?.id, detail?.kind, detail?.signature.status, selected]);
+  }, [active, activePanel, showAucoDraft, detail?.id, detail?.kind, detail?.signature.status, selected]);
 
   async function loadDetail(item: OperationalCaseSummary) {
     signatureStateController.current?.abort();
@@ -624,7 +649,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   }
 
   async function refreshSignatureState() {
-    if (!detail || busy || submitting.current || !detail.signature.processUuid ||
+    if (!detail || detail.signature.provider === "AUCO" || busy || submitting.current || !detail.signature.processUuid ||
         !["PENDING", "TECHNICAL_ERROR"].includes(detail.signature.status)) return;
     const target = detail;
     const expectedProcessUuid = target.signature.processUuid;
@@ -931,7 +956,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const canSendSignature = Boolean(detail?.capabilities.canSendSignature);
   const canResendSignature = Boolean(detail?.capabilities.canResendSignature);
   const canManageSignature = canSendSignature || canResendSignature;
-  const canRefreshSignature = Boolean(signature?.processUuid &&
+  const canRefreshSignature = Boolean(signature?.provider !== "AUCO" && signature?.processUuid &&
     (signature.status === "PENDING" || signature.status === "TECHNICAL_ERROR"));
   const canRedirectPendingSignature = Boolean(detail?.capabilities.canRedirectPendingSignature);
   const pendingRedirectBlockReason = detail?.kind === "DRAFT" &&
@@ -952,7 +977,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     (!pendingDelivery || pendingDelivery.retryable));
   const imeiRequestLabel = detail?.kind === "CREDIT" ? "Solicitar cambio y nueva remisión" :
     detail?.capabilities.canDispatchSignatureWithImei ? "Guardar cambio y enviar nueva firma" : "Guardar cambio de IMEI";
-  const canCorrectIdentity = Boolean(detail?.kind === "DRAFT" && detail.signature.status === "SIGNED" &&
+  const canCorrectIdentity = Boolean(!aucoDraft && detail?.kind === "DRAFT" && detail.signature.status === "SIGNED" &&
     identityInfo?.canCorrect && identityInfo.draftId === detail.id &&
     identityInfo.expectedProcessUuid === detail.signature.processUuid);
   const correctedName = identityInfo ? [identityFirstNames.trim(), identityInfo.clientePrimerApellido.trim(),
@@ -1000,7 +1025,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     </section> : null}
     {loadingDetail ? <LoadingState label="Cargando detalle del crédito..." /> : null}
     {detailError ? <div className={styles.error} role="alert">{detailError}{selected ? <Button variant="secondary" onClick={() => void loadDetail(selected)}>Reintentar</Button> : null}</div> : null}
-    {!searched && !searching ? <EmptyCreditWorkspace /> : null}
+    {!initialCase && !searched && !searching ? <EmptyCreditWorkspace /> : null}
     {detail ? <>
       {notice ? <p className={styles.notice} role="status"><CheckCircle2 size={19} aria-hidden="true" />{notice}</p> : null}
       {actionError ? <p className={styles.error} role="alert">{actionError}</p> : null}
@@ -1012,9 +1037,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               onClick={() => togglePanel("imei")} aria-expanded={activePanel === "imei"} aria-controls={activePanel === "imei" ? "approval-imei-panel" : undefined} disabled={Boolean(busy)}>
               <Smartphone size={20} aria-hidden="true" />Cambio de IMEI
             </Button> : null}
-            {mode !== "imei" && !aucoCredit ? <Button variant="secondary" className={`${styles.operationAction} ${activePanel === "signature" ? styles.operationActionActive : ""}`}
+            {mode !== "imei" && !aucoCredit && (!aucoDraft || mode === "all") ? <Button variant="secondary" className={`${styles.operationAction} ${activePanel === "signature" ? styles.operationActionActive : ""}`}
               onClick={() => togglePanel("signature")} aria-expanded={activePanel === "signature"} aria-controls={activePanel === "signature" ? "approval-signature-panel" : undefined} disabled={Boolean(busy)}>
-              <FilePenLine size={20} aria-hidden="true" />FirmaSeguro
+              <FilePenLine size={20} aria-hidden="true" />{aucoDraft ? "AUCO" : "FirmaSeguro"}
             </Button> : null}
             {mode === "all" && canCorrectIdentity ? <Button variant="secondary"
               className={`${styles.operationAction} ${styles.identityAction} ${activePanel === "identity" ? styles.operationActionActive : ""}`}
@@ -1164,7 +1189,28 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         <AucoCreditReissue key={detail.id} creditId={detail.id} clientName={detail.clientName}
           disabled={Boolean(operation || confirmation)} onBusyChange={setAucoBusy}
           onUpdated={async () => { await refreshDetail(selected); }} />}
-      {activePanel === "signature" && !aucoCredit ? <Card id="approval-signature-panel" className={styles.signature}>
+      {showAucoDraft && <div id="approval-signature-panel" className="space-y-4">
+        <Card className={styles.signature}>
+          <div className={styles.signatureHead}>
+            <span className={styles.sectionIcon}><FilePenLine size={23} aria-hidden="true" /></span>
+            <div><div className={styles.signatureTitle}><h2>AUCO</h2>
+              <StatusPill tone={signatureTone}>{aucoDraftLabel(detail.signature)}</StatusPill></div>
+              {detail.signature.status === "SIGNED" ? <>
+                <p>Validación facial aprobada. Folio firmado el {dateLabel(detail.signature.signedAt)}.</p>
+                <a className="fp-ui-button is-secondary mt-4" target="_blank" rel="noopener noreferrer"
+                  href={`/api/aprobaciones/solicitudes/D-${detail.id}/folio-auco`}>Ver folio firmado</a>
+              </> : <p>{detail.signature.status === "TECHNICAL_ERROR"
+                ? "Revisa el expediente antes de solicitar otro envío."
+                : ["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING"].includes(detail.signature.rawStatus || "")
+                  ? "Validación facial aprobada. Falta confirmar la firma del folio de seis páginas."
+                  : "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas."}</p>}
+            </div>
+          </div>
+        </Card>
+        {detail.signature.status === "PENDING" && ["READY", "FACE_PENDING"].includes(detail.signature.rawStatus || "") &&
+          <AnalystAucoDestination key={detail.id} draftId={detail.id} clientName={detail.clientName} />}
+      </div>}
+      {activePanel === "signature" && !aucoCredit && !aucoDraft ? <Card id="approval-signature-panel" className={styles.signature}>
         <div className={styles.signatureHead}>
           <span className={styles.sectionIcon}><FilePenLine size={23} aria-hidden="true" /></span>
           <div><div className={styles.signatureTitle}><h2>FirmaSeguro</h2><StatusPill tone={signatureTone}>{signatureLabel(signature!.status)}</StatusPill></div>

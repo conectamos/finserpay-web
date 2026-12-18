@@ -196,9 +196,20 @@ function getSnapshotIdentityValidation(snapshot: unknown) {
     return null;
   }
 
+  if (identidad.provider === "AUCO") {
+    return {
+      proveedor: "AUCO",
+      estado: typeof identidad.status === "string" ? identidad.status : "",
+      sessionId: typeof identidad.processUuid === "string" ? identidad.processUuid : "",
+      checkedAt: typeof identidad.approvedAt === "string" ? identidad.approvedAt : "",
+      reason: "",
+      code: "",
+    };
+  }
+
   return {
     proveedor:
-      typeof identidad.proveedor === "string" ? identidad.proveedor : "Veriff",
+      typeof identidad.proveedor === "string" ? identidad.proveedor : "Sin proveedor registrado",
     estado: typeof identidad.estado === "string" ? identidad.estado : "",
     sessionId:
       typeof identidad.sessionId === "string" ? identidad.sessionId : "",
@@ -619,11 +630,13 @@ export async function GET(
             value: `${identityValidation.proveedor} | ${identityValidation.estado || "-"}`,
           },
           {
-            label: "Sesion Veriff",
+            label: identityValidation.proveedor === "AUCO"
+              ? "Proceso AUCO"
+              : identityValidation.proveedor === "Veriff" ? "Sesion Veriff" : "Sesion",
             value: identityValidation.sessionId || "-",
           },
           {
-            label: "Fecha validacion",
+            label: identityValidation.proveedor === "AUCO" ? "Fecha aprobacion" : "Fecha validacion",
             value: formatDate(identityValidation.checkedAt),
           },
           {
