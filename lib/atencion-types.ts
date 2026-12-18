@@ -57,7 +57,7 @@ export type AttentionCustomer = {
 };
 export type AttentionIntegration = {
   configured: boolean; canSync: boolean; canSend: boolean; canHandoff: boolean;
-  status: "not_configured" | "read_only" | "meta_ready" | "meta_pending"; message: string;
+  status: "not_configured" | "read_only" | "meta_ready" | "meta_pending" | "meta_rate_limited"; message: string;
 };
 export type AttentionInbox = {
   schemaReady: boolean; conversations: AttentionConversation[]; total: number; page: number; pageSize: number;

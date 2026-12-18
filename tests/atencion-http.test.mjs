@@ -234,3 +234,32 @@ test("work lookup rechecks authorization and never falls through after access is
   assert.equal((await h.PATCH(request({ action: "close", version: 1, requestId: randomUUID() }, "PATCH"), context)).status, 404);
   assert.equal(h.calls.mutate.length, 0); assert.equal(h.calls.readDetail.length, 0);
 });
+
+
+test("una pausa confirmada de Meta comunica el plazo real sin filtrar datos privados", async () => {
+  const http = compile("lib/atencion-http.ts", { "./atencion-core": core, "./atencion-dapta": { AttentionDaptaError }, "./atencion-meta": { AttentionMetaError } });
+  const error = new AttentionMetaError("META_RATE_LIMITED", "Meta limitó temporalmente las solicitudes de esta cuenta.", 429);
+  error.retryAt = Date.now() + 60_000;
+  const response = http.attentionHttpError(error), body = await response.json();
+  assert.equal(response.status, 429);
+  assert.equal(body.retryAt, new Date(error.retryAt).toISOString());
+  assert.ok(body.retryAfterSeconds >= 59 && body.retryAfterSeconds <= 60);
+  assert.equal(response.headers.get("Retry-After"), String(body.retryAfterSeconds));
+  assert.equal(body.uncertain, false);
+  assert.match(response.headers.get("Cache-Control"), /private.*no-store/);
+});
+
+test("otros errores, incertidumbre y fechas inválidas no autorizan reintentos temporizados", async () => {
+  const http = compile("lib/atencion-http.ts", { "./atencion-core": core, "./atencion-dapta": { AttentionDaptaError }, "./atencion-meta": { AttentionMetaError } });
+  for (const [code, uncertain, retryAt] of [
+    ["META_RATE_LIMITED", false, NaN], ["META_RATE_LIMITED", false, Infinity],
+    ["META_RATE_LIMITED", false, Date.now() - 1000], ["META_RATE_LIMITED", false, "SECRET"],
+    ["META_RATE_LIMITED", true, Date.now() + 60_000], ["META_UNAVAILABLE", true, Date.now() + 60_000],
+  ]) {
+    const error = new AttentionMetaError(code, "No disponible.", 502, uncertain); error.retryAt = retryAt;
+    const response = http.attentionHttpError(error), body = await response.json();
+    assert.equal(response.headers.get("Retry-After"), null);
+    assert.equal(body.retryAt, undefined); assert.equal(body.retryAfterSeconds, undefined);
+    assert.equal(body.uncertain, uncertain);
+  }
+});

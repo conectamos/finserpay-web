@@ -10,17 +10,18 @@ export function attentionJson(body: unknown, status = 200) {
 }
 
 export function attentionHttpError(error: unknown) {
-  if (error instanceof AttentionMetaError && error.code === "META_RATE_LIMITED" && error.retryAt !== undefined) {
-    const retryAt = new Date(error.retryAt);
-    if (Number.isFinite(retryAt.getTime())) {
-      const response = attentionJson({ error: error.message, code: error.code, uncertain: error.uncertain, retryAt: retryAt.toISOString() }, error.status);
-      response.headers.set("Retry-After", retryAt.toUTCString());
-      return response;
-    }
+  if (error instanceof AttentionError || error instanceof AttentionDaptaError || error instanceof AttentionMetaError) {
+    const retryAt = error instanceof AttentionMetaError && error.code === "META_RATE_LIMITED" && !error.uncertain
+      && Number.isSafeInteger(error.retryAt) && Number(error.retryAt) > Date.now() && Number(error.retryAt) <= 8_640_000_000_000_000
+      ? Number(error.retryAt) : null;
+    const retryAfterSeconds = retryAt === null ? null : Math.max(1, Math.ceil((retryAt - Date.now()) / 1000));
+    const response = attentionJson({ error: error.message,
+      ...(error instanceof AttentionMetaError ? { code: error.code, uncertain: error.uncertain } : {}),
+      ...(retryAt !== null ? { retryAt: new Date(retryAt).toISOString(), retryAfterSeconds } : {}),
+      ...(error instanceof AttentionDaptaError && error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}) }, error.status);
+    if (retryAfterSeconds !== null) response.headers.set("Retry-After", String(retryAfterSeconds));
+    return response;
   }
-  if (error instanceof AttentionError || error instanceof AttentionDaptaError || error instanceof AttentionMetaError) return attentionJson({ error: error.message,
-    ...(error instanceof AttentionMetaError ? { code: error.code, uncertain: error.uncertain } : {}),
-    ...(error instanceof AttentionDaptaError && error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}) }, error.status);
   // Never send SQL, provider payloads, tokens or customer data to logs/the browser.
   return attentionJson({ error: "No fue posible completar la operación de atención. Intenta nuevamente." }, 500);
 }
