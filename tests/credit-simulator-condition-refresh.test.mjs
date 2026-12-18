@@ -40,7 +40,7 @@ function fixture(overrides = {}) {
     simulatorPlanResetGeneration: 0,
     valorTotalEquipoNumero: 2_200_000, valorEquipoTotal: "2200000",
     cuotaInicialMinimaNumero: 660_000,
-    draftResumeHydrating: false, firmaSeguroProcessExists: false,
+    draftResumeHydrating: false, firmaSeguroProcessExists: false, iphoneFactorySignaturePending: false,
     resolveInitialPaymentAfterMinimumRefresh,
     cuotaInicial: "", plazoMeses: "16", ...overrides,
   };
@@ -102,7 +102,7 @@ test("actualizar el mínimo o la disponibilidad respeta una inicial manual váli
 });
 
 test("los términos firmados o en restauración conservan la inicial de originación", () => {
-  for (const locked of [{ firmaSeguroProcessExists: true }, { draftResumeHydrating: true }]) {
+  for (const locked of [{ firmaSeguroProcessExists: true }, { draftResumeHydrating: true }, { iphoneFactorySignaturePending: true }]) {
     const { context, runInitialEffect } = fixture({ simulatorMode: false, cuotaInicial: "10000", ...locked });
     runInitialEffect();
     context.cuotaInicialMinimaNumero = 900_000;

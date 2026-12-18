@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { createJiti } from "jiti";
+import * as React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 
+const jiti = createJiti(import.meta.url);
+const { validateCreditClientForm } = await jiti.import("../lib/credit-client-validation.ts");
 const {
   COLOMBIA_DEPARTMENT_CITY_OPTIONS,
   COLOMBIA_DEPARTMENT_OPTIONS,
   getColombiaCityOptions,
   getColombiaDepartmentLabel,
-} = await createJiti(import.meta.url).import("../lib/colombia-locations.ts");
+} = await jiti.import("../lib/colombia-locations.ts");
 
 const expectedDepartmentCodes = [
   "AMAZONAS",
@@ -140,26 +147,76 @@ test("Bogota D. C. queda separada de Cundinamarca sin romper datos historicos", 
   assert.equal(getColombiaDepartmentLabel("VALLE_DEL_CAUCA"), "VALLE DEL CAUCA");
 });
 
-test("la fabrica usa el catalogo compartido y admite cualquier municipio", () => {
+function loadCustomerForm(controls) {
+  const source = readFileSync(new URL("../app/dashboard/creditos/customer-details-form.tsx", import.meta.url), "utf8");
+  const code = ts.transpileModule(source, {
+    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const control = tag => function Control(props) {
+    controls[props.id] = props;
+    return React.createElement(tag, props);
+  };
+  const dependencies = {
+    react: React, "react/jsx-runtime": jsxRuntime,
+    "next/image": { default: () => null },
+    "lucide-react": new Proxy({}, { get: () => () => null }),
+    "./customer-details-form.module.css": { default: {} },
+    "@/app/_components/finser-ui": { Input: control("input"), Select: control("select"), Badge: "span", Button: "button" },
+    "@/lib/credit-offer-financial-display": { getCreditOfferFinancialDisplay: () => null },
+    "@/lib/credit-factory": {}, "@/lib/credit-contact-phones": {},
+  };
+  const exports = {};
+  runInNewContext(code, { exports, require: name => dependencies[name] });
+  return exports.default;
+}
+
+test("la fábrica conserva la ciudad histórica, la limpia al cambiar de departamento y admite municipios libres", () => {
   const consoleSource = readFileSync(
     new URL("../app/dashboard/creditos/credit-factory-console.tsx", import.meta.url),
     "utf8"
   );
 
-  assert.match(consoleSource, /COLOMBIA_DEPARTMENT_OPTIONS\.map/);
+  assert.match(consoleSource, /departmentOptions=\{COLOMBIA_DEPARTMENT_OPTIONS\}/);
   assert.match(consoleSource, /getColombiaCityOptions\(clienteDepartamento, clienteCiudad\)/);
-  assert.match(
-    consoleSource,
-    /setClienteDepartamento\(event\.target\.value\);\s*setClienteCiudad\(""\);/
-  );
-  assert.match(consoleSource, /list="cliente-ciudad-options"/);
-  assert.match(consoleSource, /<datalist id="cliente-ciudad-options">/);
-  assert.match(consoleSource, /escribir cualquier municipio/);
-  assert.doesNotMatch(
-    consoleSource,
-    /clienteCiudad && !cityOptions\.includes\(clienteCiudad\)/
-  );
-  assert.doesNotMatch(consoleSource, /const DEPARTMENT_CITY_OPTIONS/);
+  assert.match(consoleSource, /cities=\{cityOptions\}/);
+  assert.doesNotMatch(consoleSource, /clienteCiudad && !cityOptions\.includes\(clienteCiudad\)/);
+
+  // Exercise the actual callback from the parent with isolated React setters.
+  const callback = consoleSource.match(/<CustomerDetailsForm\b[\s\S]*?onChange=\{(\(field, value\) => \{[\s\S]*?\n\s*\})\}/)?.[1];
+  assert.ok(callback);
+  const values = { clienteDocumento: "", clienteDepartamento: "CUNDINAMARCA", clienteCiudad: "Bogota" };
+  const setters = Object.fromEntries(callback.match(/\bset[A-Z]\w+/g).map(key => [key, () => {}]));
+  setters.setClienteDepartamento = value => { values.clienteDepartamento = value; };
+  setters.setClienteCiudad = value => { values.clienteCiudad = value; };
+  const controls = {};
+  const Form = loadCustomerForm(controls);
+  function render() {
+    return renderToStaticMarkup(React.createElement(Form, {
+      values, validation: { personalComplete: true, contactComplete: false, referencesComplete: false },
+      approval: null, fieldProps: id => ({ id }), fieldError: () => "",
+      documentOptions: [], departmentOptions: COLOMBIA_DEPARTMENT_OPTIONS, genderOptions: [], maritalOptions: [], strata: [],
+      cities: getColombiaCityOptions(values.clienteDepartamento, values.clienteCiudad),
+      onChange: runInNewContext(callback, { ...setters, clienteDepartamento: values.clienteDepartamento }),
+    }));
+  }
+  const historic = render();
+  assert.match(historic, /<option value="BOGOTA_DC">BOGOTÁ, D\. C\.<\/option>/);
+  assert.match(historic, /<datalist id="cliente-ciudad-options">(?:<option[^>]*><\/option>)*<option value="Bogota"/);
+  controls.clienteDepartamento.onChange({ target: { value: "CUNDINAMARCA" } });
+  assert.equal(values.clienteCiudad, "Bogota");
+  controls.clienteDepartamento.onChange({ target: { value: "VALLE_DEL_CAUCA" } });
+  assert.equal(values.clienteDepartamento, "VALLE_DEL_CAUCA");
+  assert.equal(values.clienteCiudad, "");
+  assert.ok(validateCreditClientForm(values).errors.clienteCiudad);
+  assert.match(render(), /<datalist id="cliente-ciudad-options">(?:<option[^>]*><\/option>)*<option value="Cali"/);
+  assert.equal(controls.clienteCiudad.list, "cliente-ciudad-options");
+  assert.equal(controls.clienteCiudad.disabled, false);
+  const municipality = "Municipio de prueba";
+  assert.ok(!getColombiaCityOptions(values.clienteDepartamento).includes(municipality));
+  controls.clienteCiudad.onChange({ target: { value: municipality } });
+  assert.equal(values.clienteCiudad, municipality);
+  assert.equal(validateCreditClientForm(values).errors.clienteCiudad, undefined);
+  assert.match(render(), /<input [^>]*id="clienteCiudad"[^>]*value="Municipio de prueba"/);
 });
 
 test("los documentos y resumenes convierten los codigos a nombres oficiales", () => {
@@ -178,8 +235,9 @@ test("los documentos y resumenes convierten los codigos a nombres oficiales", ()
 
   assert.match(
     creditRouteSource,
-    /departamento: getColombiaDepartmentLabel\(clienteDepartamento\)/
+    /const contratoSnapshot = \{[\s\S]*?\bcliente: \{[\s\S]*?departamento: getColombiaDepartmentLabel\(clienteDepartamento\)/
   );
+  assert.match(creditRouteSource, /clienteDepartamento: clienteDepartamento \|\| null,\s*clienteCiudad: clienteCiudad \|\| null/);
   assert.match(
     documentsRouteSource,
     /getColombiaDepartmentLabel\(credito\.clienteDepartamento\)/

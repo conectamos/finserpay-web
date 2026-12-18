@@ -54,7 +54,7 @@ function presentation(amortizationPlan) {
     "financialPlan", "valorCuota", "valorCuotaExacta", "comercialEsCuotaPactada",
     "valorCuotaPactada", "cuotaPactadaLabel", "cuotaInternaLabel", "iphoneInstallmentLimit",
   ].map(declaration).join("\n") + "\n({ financialPlan, valorCuota, valorCuotaExacta, comercialEsCuotaPactada, valorCuotaPactada, cuotaPactadaLabel, cuotaInternaLabel, iphoneInstallmentLimit })", {
-    amortizationPlan, saldoBaseFinanciado: amortizationPlan.valorFinanciado, tasaInteresEaNumero: 29.24,
+    amortizationPlan, signedIphoneRemission: null, saldoBaseFinanciado: amortizationPlan.valorFinanciado, tasaInteresEaNumero: 29.24,
     currentDevicePlatform: "IPHONE", iphoneFactoryRangeActive: true, iphoneMaxInstallmentValue: 160_000,
     validateIphoneInstallmentLimit,
   });

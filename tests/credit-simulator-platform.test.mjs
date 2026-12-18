@@ -194,7 +194,7 @@ test("la inicial espera la carga general y preserva importes manuales válidos o
   let amount = "", updates = 0;
   const context = {
     simulatorMode: true, simulationPolicyReady: false, valorTotalEquipoNumero: 1_000_000, valorEquipoTotal: "1000000",
-    cuotaInicialMinimaNumero: 300_000, draftResumeHydrating: false, firmaSeguroProcessExists: false,
+    cuotaInicialMinimaNumero: 300_000, draftResumeHydrating: false, firmaSeguroProcessExists: false, iphoneFactorySignaturePending: false,
     resolveInitialPaymentAfterMinimumRefresh,
     setCuotaInicial: change => { updates += 1; amount = typeof change === "function" ? change(amount) : change; },
   };
@@ -242,7 +242,7 @@ test("el cálculo real del simulador usa interés, fianza, seguro, frecuencia y 
       globalCreditSettings: { calculoVersion: "ARES_FRANCES_V2", tasaInteresEa: 25.18, fianzaTotalPorcentaje: 68,
         fianzaCuotaPorcentaje: 2, seguroCuotaPorcentaje: 0.04, frecuenciaPago: "MENSUAL" },
       plazoMesesNumero: numeroCuotas, resolveCreditPolicyFinancialSettings,
-      firmaSeguroDraftCorrectionPending: false, firmaSeguroSignedCorrectionFrequency: null,
+      firmaSeguroDraftCorrectionPending: false, firmaSeguroSignedCorrectionFrequency: null, signedIphoneRemission: null,
     };
     context.creditSettings = context.globalCreditSettings;
     const settings = executeProduction(productionVariable("resolvedPolicyFinancialSettings"), context);
@@ -296,6 +296,7 @@ test("una carga general tardía no sobrescribe plazo ni fecha elegidos en la sim
     const updatedTerms = [];
     const context = {
       nextInput, simulatorMode: true, iphoneFactory, normalizeCreditInstallmentLimit, normalizeCreditInstallments, normalizeMoneyLimit,
+      iphonePlanDefaultsLockedRef: { current: false },
       normalizePaymentFrequency: value => value, getDefaultFirstPaymentDate: () => "2026-11-17",
       IPHONE_MAX_CREDIT_INSTALLMENTS: 48, IPHONE_DEFAULT_CREDIT_INSTALLMENTS: 24, MAX_CREDIT_INSTALLMENTS: 60,
       DEFAULT_CREDIT_INSTALLMENTS: 12, IPHONE_INITIAL_PAYMENT_PERCENTAGE: 30, IPHONE_MAX_FINANCED_AMOUNT: 3_500_000,
@@ -306,6 +307,13 @@ test("una carga general tardía no sobrescribe plazo ni fecha elegidos en la sim
     };
     executeProduction(`(${productionVariable("applyCreditSettings")})(nextInput, null, "")`, context);
     assert.deepEqual(updatedTerms, [], `La respuesta general no altera la selección ${iphoneFactory ? "iPhone" : "Android"}`);
+    if (iphoneFactory) {
+      const applyLate = executeProduction(`(${productionVariable("applyCreditSettings")})`, { ...context, simulatorMode: false });
+      context.iphonePlanDefaultsLockedRef.current = true;
+      applyLate(nextInput, null, "");
+      assert.deepEqual(updatedTerms, [], "Una respuesta tardía no pisa el plazo ni la fecha de AUCO");
+      context.iphonePlanDefaultsLockedRef.current = false;
+    }
     const preservedTerms = { plazoMeses: "48", fechaPrimerPago: "2026-12-02", frecuenciaPago: "MENSUAL", fianzaPorcentaje: "68", policyControlled: true, restoringDraft: true };
     executeProduction(`(${productionVariable("applyCreditSettings")})(nextInput, null, "", preservedTerms)`, { ...context, simulatorMode: false, preservedTerms });
     assert.deepEqual(updatedTerms, [["plazo", "48"], ["fecha", "2026-12-02"]], "La restauración de una venta conserva sus términos pactados");

@@ -92,7 +92,7 @@ test("selector y avance usan el mismo rango y no cambian plazos enviados o firma
   assert.match(source, /!iphoneFactory \|\|\s*iphoneFactoryTermsLocked \|\|\s*creditInstallmentOptions.length === 0/);
   assert.match(source, /Sin plazos dentro del rango/);
   assert.match(source, /No hay plazos disponibles/);
-  assert.match(source, /const firmaSeguroProcessResolutionPending =\s*draftResumeHydrating \|\|\s*Boolean\(draftId && firmaSeguroPendingDraftId === draftId\)/);
+  assert.match(source, /const firmaSeguroProcessResolutionPending =\s*draftResumeHydrating \|\|\s*provider\.waiting \|\|\s*Boolean\(!auco && draftId && firmaSeguroPendingDraftId === draftId\)/);
   assert.match(source, /const iphoneFactorySignaturePending = dataCreditoCreditCreationMode && iphoneFactory && \(\s*firmaSeguroProcessResolutionPending/);
   assert.match(source, /setFirmaSeguroPendingDraftId\(draft.id\)/);
   const restoredSignature = source.slice(source.indexOf("} else if (!cancelled) {"), source.indexOf("} catch (firmaSeguroError)", source.indexOf("} else if (!cancelled) {")));
@@ -117,6 +117,9 @@ test("DataCredito rapido y FirmaSeguro lento o fallido nunca alteran un plazo pr
   assert.equal(preserve(false, "signed"), true);
   assert.equal(preserve(false, "waiting"), true);
   assert.equal(preserve(false, "pending"), false); // confirmed no process
+  assert.equal(preserve(false, "pending", { aucoStarted: true }), true);
+  assert.equal(preserve(false, "pending", { aucoStarted: true, platform: "ANDROID" }), false);
+  assert.equal(preserve(false, "pending", { aucoStarted: true, isFactoryMode: false }), false);
   assert.equal(preserve(false, "error"), false); // new agreement must meet range
   assert.equal(preserve(true, "signed", { platform: "ANDROID" }), false);
   assert.equal(preserve(true, "signed", { isFactoryMode: false }), false);

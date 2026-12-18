@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { createJiti } from "jiti";
 import ts from "typescript";
+
+const { hasStartedAucoProcess } = await createJiti(import.meta.url).import("../lib/auco/summary.ts");
 
 const source = readFileSync(
   new URL("../app/dashboard/creditos/credit-factory-console.tsx", import.meta.url),
@@ -134,6 +137,7 @@ test("AUCO solo permite avanzar a entrega con identidad, firma y remisión verif
     for (const central of [false, true]) {
       const saved = [];
       const state = runInNewContext(code, {
+        hasStartedAucoProcess,
         provider: { process, waiting }, wizardStep: 4, canSeeInternalPricing: central,
         canAdminMoveFreelyInFactory: central, FLEXIBLE_WIZARD_FOR_TESTING: false,
         dataCreditoVeriffDocumentRejected: false, dataCreditoRequiresVeriff: true,
@@ -152,7 +156,7 @@ test("AUCO solo permite avanzar a entrega con identidad, firma y remisión verif
 });
 
 test("al reabrir una solicitud AUCO solo se recupera entrega si continúa firmada y verificada", () => {
-  const restore = sourceBlock("const restoredWizardStep =", "const restoredInstallments =");
+  const restore = sourceBlock("const restoredWizardStep =", "const payloadPlatform =");
   const completed = { signed: true, identityApproved: true, remission: {} };
   for (const [assigned, savedStep, expected] of [
     [completed, 5, 5], [completed, 4, 4], [completed, 2, 2],

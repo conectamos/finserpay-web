@@ -8,6 +8,10 @@ export type AucoSummary = {
   identityApproved:boolean; signed:boolean; mobileActive:boolean; ticketActive?:boolean; verifying:boolean;
   folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
 };
+export function hasStartedAucoProcess(process: AucoSummary | null | undefined) {
+  return Boolean(process && (process.state !== "READY" || process.ticketActive));
+}
+
 export function isAucoSummary(value:unknown):value is AucoSummary {
   if (!value || typeof value!=="object") return false;
   const x=value as Partial<AucoSummary>;
