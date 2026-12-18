@@ -375,14 +375,24 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
         await requireSchema(tx); const row = await loadConversation(tx, actor, id);
         const access = scope(actor);
         const [operation] = await tx.$queryRawUnsafe<Pick<ConversationRow,"unreadCount"|"lastInboundAt"|"waitingSince">[]>(`SELECT ${operationSelect} FROM "AttentionConversation" c ${operationJoin} WHERE ${access.sql} AND c.id=$4::uuid`,...access.values,id);
-        const { ready: metaReady, automation } = await attentionMetaSchemaFeatures(tx);
+        const { ready: metaReady, automation, requestedReceipts, appliedReceipts } = await attentionMetaSchemaFeatures(tx, true);
+        // Identify system messages through the outbox for the same recorded send,
+        // not through the displayed author name or the contents of the message.
+        const receiptSources: string[] = [];
+        if (metaReady && requestedReceipts) receiptSources.push(`EXISTS(SELECT 1 FROM "AttentionPaymentReceiptOutbox" o
+          WHERE o.wamid=m."metaWamid" AND o."messageId"=m.id AND o."conversationId"=m."conversationId"
+            AND o."phoneNumberId"=m."metaPhoneNumberId")`);
+        if (metaReady && appliedReceipts) receiptSources.push(`(m."metaPhoneNumberId"=$2 AND EXISTS(SELECT 1 FROM "PaymentAppliedReceipt" o
+          WHERE o.wamid=m."metaWamid" AND o."messageId"=m.id AND o."conversationId"=m."conversationId"))`);
         const messages = await tx.$queryRawUnsafe<Parameters<typeof attentionMetaMessage>[0][]>(`
           SELECT m.id,m."conversationId",m.direction,m.text,m."sentAt",m.author${metaReady ? `,m.attachment,m."deliveryStatus",m."metaWamid",m."metaPhoneNumberId",m."replyToWamid",
             (SELECT row_to_json(q) FROM (SELECT original.id,original."conversationId",original.direction,original.text,original.author,original.attachment
               FROM "AttentionMessage" original WHERE original."conversationId"=m."conversationId" AND original."metaPhoneNumberId"=m."metaPhoneNumberId"
                 AND original."metaWamid"=m."replyToWamid" LIMIT 1) q) AS "quotedMessage",
             EXISTS(SELECT 1 FROM "AttentionMetaOutbox" forwarded WHERE forwarded."messageId"=m.id AND forwarded."messageContext"->'forward' IS NOT NULL) AS forwarded` : ''}
-          FROM "AttentionMessage" m WHERE m."conversationId"=$1::uuid ORDER BY m."sentAt" DESC,m.id DESC LIMIT 501`, id);
+          ${receiptSources.length ? `,CASE WHEN m.direction='outbound' THEN (${receiptSources.join(" OR ")}) ELSE false END AS system` : ""}
+          FROM (SELECT * FROM "AttentionMessage" WHERE "conversationId"=$1::uuid ORDER BY "sentAt" DESC,id DESC LIMIT 501) m
+          ORDER BY m."sentAt" DESC,m.id DESC`, id, ...(metaReady && appliedReceipts ? [META_ATTENTION_LINE.phoneNumberId] : []));
         const outboundIds = messages.filter(message => message.direction === "outbound" && message.metaPhoneNumberId).map(message => message.id);
         const templates = outboundIds.length ? await attentionMetaHistoryTemplates(tx,id,outboundIds,automation) : null;
         const pending = metaReady ? await attentionMetaPendingMessages(tx,id) : [];
