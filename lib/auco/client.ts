@@ -320,6 +320,12 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         data.identificationNumber !== documentNumber) throw Error("AUCO_MISMATCH");
     if (!matchesName(data.name, name)) throw Error("AUCO_MISMATCH");
     const status = faceStatus(data, documentNumber, name);
+    // The analyst may replace only an untouched invitation. Missing evidence is not consent to restart.
+    if (status === "INPROGRESS" && whatsapp) {
+      const unused = Array.isArray(data.attempts) && data.attempts.length === 0 &&
+        !data.emailValidated && (data.signals == null || (Array.isArray(data.signals) && !data.signals.length));
+      return { status, unused } as const;
+    }
     if (status !== "APPROVED") return { status } as const;
     // faceStatus has already required exactly one successful attempt with a valid timestamp.
     const successful = (data.attempts as Json[]).find(attempt => attempt.successful === true)!;

@@ -10,6 +10,14 @@ export type Receipt = {
   actorId: number;
   channel?: "web" | "whatsapp";
   contactAuthorizedAt?: number;
+  // Kept inside the encrypted receipt. phone and snapshot always describe the original sale.
+  destination?: {
+    phone: string; reference: string;
+    changes: Array<{
+      at: number; analystId: number; previousPhone: string; previousReference: string;
+      previousActorId?: number; previousContactAt?: number; previousFaceHash?: string;
+    }>;
+  };
   consentAt?: number;
   snapshot: Record<string,unknown>;
   documentNumber: string;

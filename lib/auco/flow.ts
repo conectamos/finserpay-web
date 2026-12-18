@@ -77,8 +77,10 @@ export async function transition(input:{
       receipt.fullName!==draft.signer.name || receipt.phone!==draft.signer.phone || receipt.email!==draft.signer.email ||
       await ports.alerted(row)) return move("REVIEW");
   if(Date.now()>=deadline) return move("BLOCKED");
-  const channel=whatsapp ? {channel:"whatsapp" as const,phone:receipt.phone} : {};
-  const person={reference:row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName,...channel};
+  if(receipt.destination && !whatsapp) return move("REVIEW");
+  const phone=receipt.destination?.phone??receipt.phone;
+  const channel=whatsapp ? {channel:"whatsapp" as const,phone} : {};
+  const person={reference:receipt.destination?.reference??row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName,...channel};
   if (action==="whatsapp") {
     if (!/^\+573\d{9}$/.test(receipt.phone)) throw Error("AUCO_INPUT");
     await ports.authorize();
@@ -177,7 +179,7 @@ export async function transition(input:{
     receipt.original={folio:folio.folio,name:folio.fileName,bytes:folio.bytes.toString("base64"),sha:folio.sha256};
     await move("SIGN_RESERVED");
     try {
-      receipt.signature=await ports.api.uploadDocument({...person,phone:receipt.phone,email:receipt.email,
+      receipt.signature=await ports.api.uploadDocument({...person,phone,email:receipt.email,
         pdf:folio.bytes,documentName:folio.fileName,position:folio.position});
     } catch {return move("REVIEW")}
     if(receipt.signature.signerId.length!==2 && !(whatsapp && receipt.signature.signerId===""))return move("REVIEW");
@@ -187,7 +189,7 @@ export async function transition(input:{
   if(row.state!=="SIGN_PENDING") return current();
   const {original,signature}=receipt;
   if(!original||!signature||!receipt.identityAt) return move("REVIEW");
-  const result=await readProvider(ports.api.getDocument({...person,...signature,phone:receipt.phone,email:receipt.email,originalSha256:original.sha}));
+  const result=await readProvider(ports.api.getDocument({...person,...signature,phone,email:receipt.email,originalSha256:original.sha}));
   if(!result)return current();
   if (whatsapp && result.signerId) {
     if (!/^[\w-]{2}$/.test(result.signerId) || (signature.signerId && signature.signerId!==result.signerId)) return move("REVIEW");

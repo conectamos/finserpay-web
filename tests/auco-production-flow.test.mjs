@@ -38,7 +38,7 @@ function fixture() {
 
 const { buildAucoFolio }=await jiti.import("../lib/auco/folio.ts");
 const { transition }=await jiti.import("../lib/auco/flow.ts");
-const { fingerprint }=await jiti.import("../lib/auco/record.ts");
+const { digest,fingerprint }=await jiti.import("../lib/auco/record.ts");
 const { isAucoSummary }=await jiti.import("../lib/auco/summary.ts");
 const { productionKeys }=await jiti.import("../lib/auco/config.ts");
 const created={code:"DOC1234567",signerId:"AA"};
@@ -219,6 +219,88 @@ test("WhatsApp continúa con la firma solo al confirmar identidad y vincula el I
   assert.equal((await run("refresh")).signed,true);
   for(const event of ["POST_ID","POST_SIGN","CHECK_PDF"])assert.equal(events.filter(e=>e===event).length,1);
 });
+async function redirectedTrial(){
+  const f=trial();
+  const {state,ports,run}=f;
+  ports.whatsapp=true;
+  delete ports.sdk;
+  ports.api.createFace=async()=>({code:"ABCDEF1234567890"});
+  assert.equal((await run("whatsapp")).state,"FACE_PENDING");
+  const {receipt,row}=state;
+  // Simula el recibo ya actualizado por el analista, antes de consultar el nuevo proceso.
+  receipt.destination={
+    phone:"+573110000005",reference:randomUUID(),
+    changes:[{at:Date.now(),analystId:73,previousPhone:receipt.phone,previousReference:row.processUuid,
+      previousFaceHash:digest("veriface:"+receipt.face)}],
+  };
+  receipt.face="UVWXYZ1234567890";
+  return f;
+}
+
+test("El nuevo destino de WhatsApp se usa para identidad, firma y trazabilidad sin alterar el folio ni el teléfono registrado",async()=>{
+  const {state,ports,run,events}=await redirectedTrial();
+  const {phone,face,snapshot,destination,fingerprint:originalFingerprint}=structuredClone(state.receipt);
+  const processUuid=state.row.processUuid;
+  assert.notEqual(destination.phone,phone);
+  assert.notEqual(destination.reference,processUuid);
+  const calls=[];
+  for(const method of ["getFace","uploadDocument","getDocument","getRoadmap"]){
+    const invoke=ports.api[method];
+    ports.api[method]=async input=>{
+      calls.push({method,...input});
+      return invoke(input);
+    };
+  }
+  const render=state.draft.render;
+  let folio;
+  state.draft.render=async()=>{
+    assert.equal(state.draft.signer.phone,phone);
+    assert.deepEqual(state.draft.snapshot,snapshot);
+    folio=await render();
+    return folio;
+  };
+  assert.equal((await run("refresh")).state,"SIGN_PENDING");
+  const sent=structuredClone(state.receipt.original);
+  assert.equal(sent.bytes,folio.bytes.toString("base64"));
+  assert.equal(sent.sha,digest(folio.bytes));
+  assert.equal(sent.folio,snapshot.aucoFolio);
+  assert.equal(state.receipt.phone,phone);
+  const result=await run("refresh");
+  assert.equal(result.signed,true);
+  assert.equal(result.processUuid,processUuid);
+  assert.deepEqual(calls.map(c=>c.method),["getFace","getFace","uploadDocument","getDocument","getRoadmap","getFace"]);
+  for(const input of calls){
+    assert.equal(input.phone,destination.phone,input.method);
+    assert.equal(input.channel,"whatsapp");
+    if(input.method!=="getRoadmap") {
+      assert.equal(input.reference,destination.reference,input.method);
+      assert.equal(input.documentNumber,snapshot.clienteDocumento);
+    }
+    if(input.method==="getFace")assert.equal(input.code,face);
+    if(input.method==="uploadDocument")assert.deepEqual(input.pdf,folio.bytes);
+    if(input.method==="getDocument")assert.equal(input.originalSha256,sent.sha);
+  }
+  assert.deepEqual(state.receipt.original,sent);
+  assert.deepEqual(state.receipt.snapshot,snapshot);
+  assert.deepEqual(state.receipt.destination,destination);
+  assert.equal(state.receipt.fingerprint,originalFingerprint);
+  assert.equal(state.receipt.phone,phone);
+  assert.equal(state.draft.signer.phone,phone);
+  assert.equal(events.filter(e=>e==="CHECK_PDF").length,1);
+});
+
+test("Cambiar el teléfono registrado al del nuevo destino exige revisión antes de consultar a AUCO",async()=>{
+  const {state,run,events}=await redirectedTrial();
+  const {phone,destination}=state.receipt;
+  state.draft.signer.phone=destination.phone;
+  assert.equal((await run("refresh")).state,"REVIEW");
+  assert.equal(state.receipt.phone,phone);
+  assert.equal(state.receipt.signature,undefined);
+  assert.equal(state.receipt.original,undefined);
+  assert.equal(events.includes("GET_ID"),false);
+  assert.equal(events.includes("POST_SIGN"),false);
+});
+
 test("La firma por WhatsApp no se inicia ante rechazo o si ya se entregó el QR",async()=>{
   const {run,ports,events,share}=trial();
   ports.whatsapp=true;
