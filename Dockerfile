@@ -6,6 +6,12 @@ FROM base AS deps
 COPY package.json package-lock.json ./
 RUN npm ci
 
+FROM base AS auco-pki
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates \
+  && python3 -m venv /opt/auco \
+  && /opt/auco/bin/python -m pip install --no-cache-dir --only-binary=:all: \
+    pyHanko==0.38.2 pyhanko-certvalidator==0.33.1 asn1crypto==1.5.1
+
 FROM base AS prisma-deps
 RUN npm init -y \
   && npm install prisma@7.7.0 dotenv@17.2.3 pg@8.20.0 --omit=dev --ignore-scripts --package-lock=false
@@ -24,7 +30,7 @@ WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=deps /app/node_modules/playwright ./node_modules/playwright
 COPY --from=deps /app/node_modules/playwright-core ./node_modules/playwright-core
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 \
   && node node_modules/playwright/cli.js install --with-deps --only-shell chromium \
   && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
@@ -40,6 +46,12 @@ COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./
 COPY --from=prisma-deps /app/node_modules/ ./node_modules/
 COPY --from=builder /app/.next/static ./.next/static
+COPY --from=auco-pki /opt/auco /opt/auco
+COPY --from=deps /app/node_modules/pdfjs-dist ./node_modules/pdfjs-dist
+COPY --from=deps /app/node_modules/@napi-rs ./node_modules/@napi-rs
+COPY --from=builder /app/scripts/auco-pki.py /app/scripts/auco-visible.mjs ./scripts/
+RUN /opt/auco/bin/python -I -B -c "import runpy; runpy.run_path('/app/scripts/auco-pki.py')" \
+  && node -e "require('@napi-rs/canvas').createCanvas(1, 1); import('./scripts/auco-visible.mjs')"
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/app/generated/prisma ./app/generated/prisma
 COPY --from=builder \
@@ -94,6 +106,9 @@ COPY --from=builder \
   /app/scripts/whatsapp-automation-meta-schema.mjs \
   /app/scripts/ensure-whatsapp-automation-meta-schema.mjs \
   /app/scripts/railway-predeploy.mjs \
+  /app/scripts/setup-auco-webhook.sql \
+  /app/scripts/setup-auco-factory.sql \
+  /app/scripts/ensure-auco-factory.mjs \
   /app/scripts/ensure-approval-operations-schema.mjs \
   /app/scripts/analyst-mora-schema.mjs \
   /app/scripts/ensure-analyst-mora-schema.mjs \

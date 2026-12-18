@@ -68,7 +68,7 @@ function fixture({ state = { activeCredits: 1, authorized: true }, veriff = null
     clienteDocumento: "1065845982", imei: "355190874496946", plataformaDispositivo: "IPHONE",
     solicitudReservation: { id: 7 }, creditOwner: { usuarioId: 3, vendedorId: 4, sedeId: 5 },
     creditCreateArgs: clone(originalArgs), contratoSnapshot: clone(snapshot),
-    veriffValidation: veriff, firmaSeguroProcess: null, dataCreditoAssessment: null,
+    veriffValidation: veriff, firmaSeguroProcess: null, aucoContract: null, dataCreditoAssessment: null,
     creditRiskExceptionClaim: null,
     amortizationPersistencePlan: { cuotaComercial: 99_800 }, amortizationParametersSnapshot: { financialTermsChecksum: "signed-financing-checksum" },
     assertDocumentNotBlacklisted: async (document, tx) => {

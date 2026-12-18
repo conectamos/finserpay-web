@@ -1,0 +1,170 @@
+import "server-only";
+import { timingSafeEqual } from "node:crypto";
+import prisma from "@/lib/prisma";
+import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
+import { createAucoCreditClient } from "./client";
+import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
+import { authorizeAdvisor, prepare } from "./draft";
+import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, writeReceipt } from "./evidence";
+import { transition, summary, type Action } from "./flow";
+import { digest, openReceipt, matchesGrant, type Row } from "./record";
+import { verifyAucoPdf } from "./verify";
+
+const sessionName="__Host-finser-auco";
+const headers={"Cache-Control":"private, no-store, max-age=0","Referrer-Policy":"no-referrer",
+  "X-Content-Type-Options":"nosniff","X-Robots-Tag":"noindex, nofollow, noarchive"};
+function failure(status:number) {
+  return Response.json({error:"No se pudo consultar la identidad y firma. Revisa la solicitud antes de continuar."},{status,headers});
+}
+function allowedOrigin(request:Request,mobile:boolean) {
+  return request.headers.get("origin")===origin && (!mobile || productionAucoEnabled()) &&
+    !["cross-site","same-site"].includes(request.headers.get("sec-fetch-site")??"");
+}
+async function readPost(request: Request, mobile: boolean) {
+  if (!allowedOrigin(request,mobile) || !/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") || "") ||
+      !request.body || Number(request.headers.get("content-length"))>256) throw Error("AUCO_FORBIDDEN");
+  const reader=request.body.getReader();
+  const chunks: Uint8Array[]=[];
+  let count=0;
+  try {
+    for (;;) {
+      const item=await reader.read();
+      if (item.done) break;
+      count+=item.value.byteLength;
+      if(count>256) throw Error("AUCO_INPUT");
+      chunks.push(item.value);
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (!body || Object.keys(body).length!==1) throw Error("AUCO_INPUT");
+  if (mobile && typeof body.token==="string" && /^[A-Za-z0-9_-]{43}$/.test(body.token)) return {action:"redeem" as const,token:body.token as string};
+  if (mobile && body.action==="continue") {
+    const cookies=(request.headers.get("cookie")||"").split(";").map(v=>v.trim())
+      .filter(v=>v.startsWith(sessionName+"="));
+    const token=cookies.length===1 ? cookies[0].slice(sessionName.length+1) : undefined;
+    return {action:"continue" as const,token};
+  }
+  if (!mobile && ["refresh","share"].includes(body.action)) return {action:body.action as Action};
+  throw Error("AUCO_INPUT");
+}
+
+
+async function confirmOrganization({puk,company}:ReturnType<typeof productionKeys>) {
+  const response=await fetch("https://api.auco.ai/v1.5/ext/company",{
+    method:"GET",headers:{Authorization:puk,Accept:"application/json"},
+    signal:AbortSignal.timeout(8000),cache:"no-store",credentials:"omit",redirect:"error",
+  });
+  if(!response.ok) throw Error("AUCO_ORGANIZATION");
+  const data=await response.json();
+  const hooks=data?.webhooks;
+  const value=hooks?.[0]?.header?.value;
+  const secret=process.env.AUCO_PRODUCTION_WEBHOOK_SECRET;
+  if(!secret || typeof value!=="string" ||
+    !timingSafeEqual(Buffer.from(digest(value)),Buffer.from(digest("Bearer "+secret)))) throw Error("AUCO_ORGANIZATION");
+  if(typeof data.id!=="string"||digest(data.id)!==company||data.name?.trim().toUpperCase()!=="FINSER PAY"||
+    data.webhook||!Array.isArray(hooks)||hooks.length!==1||hooks[0]?.url!==webhook||
+    hooks[0]?.id!=="default"||hooks[0]?.header?.key?.toLowerCase()!=="authorization") throw Error("AUCO_ORGANIZATION");
+}
+
+async function byDraft(id:number) {
+  const [row]=await prisma.$queryRaw<Row[]>`SELECT * FROM public."AucoFactoryProcess" WHERE "draftId"=${id}`;
+  if(!row||row.creditoId!==null) throw Error("AUCO_ACCESS");
+  return row;
+}
+
+async function resolveToken(token:string|undefined,action:Action) {
+  if(!token||!/^[A-Za-z0-9_-]{43}$/.test(token)) throw Error("AUCO_ACCESS");
+  const hash=digest(token);
+  const result=await prisma.$queryRaw<{draftId:number}[]>`
+    SELECT "draftId" FROM public."AucoFactoryProcess" WHERE
+      (CASE WHEN ${action}::text='redeem' THEN "ticketHash" ELSE "mobileHash" END)=${hash} AND "creditoId" IS NULL`;
+  if(result.length!==1)throw Error("AUCO_ACCESS");
+  return result[0].draftId;
+}
+
+async function mutate(id:number,action:Action,token?:string,system=false) {
+  const mobile=action==="redeem"||action==="continue";
+  const keys=productionKeys();
+  const lock=await tryAcquireSolicitudOperationLock(id);
+  if(!lock) throw Error("AUCO_CONFLICT");
+  try {
+    const row=await byDraft(id);
+    const receipt=row.sealed?openReceipt(row):undefined;
+    if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
+    const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
+    if(!actorId)throw Error("AUCO_FORBIDDEN");
+    if(row.state==="SIGNED") {
+      const signed=await getAucoEvidenceForDraft(id);
+      if(!signed?.signed)throw Error("AUCO_EVIDENCE");
+      return summary(row,receipt) as Awaited<ReturnType<typeof transition>>;
+    }
+    const draft=await prepare(id,receipt);
+    return await transition({row,receipt,draft,action,actorId,token},{
+      api:createAucoCreditClient(keys),sdk:keys.sdk,authorize:()=>confirmOrganization(keys),
+      save:(target,state,data)=>writeReceipt(prisma,target,state,data),
+      alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
+    });
+  } finally { await lock.release() }
+}
+
+// Webhooks only wake a read of a previously reserved operation. No payment,
+// customer lookup by name or POST to the provider occurs on this path.
+export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
+  if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
+  const rows=await prisma.$queryRaw<{draftId:number}[]>`
+    SELECT "draftId" FROM public."AucoFactoryProcess"
+    WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
+      OR ("docHash"=${hash} AND ${kind}::text='document'))
+      AND "state" IN ('FACE_PENDING','SIGN_PENDING')`;
+  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,true);
+}
+
+export async function handleAuco(request:Request,id?:number) {
+  const mobile=id===undefined;
+  try {
+    const query=new URL(request.url).search;
+    if(mobile&&!productionAucoEnabled())return failure(404);
+    if(id!==undefined && (!Number.isSafeInteger(id)||id<=0||id>2147483647))return failure(400);
+    if(query && (request.method!=="GET"||query!=="?pdf=1"))return failure(400);
+    if(request.method==="GET"&&id!==undefined){
+      await authorizeAdvisor(id);
+      const state=await aucoPhase(id);
+      if(!state)return Response.json({provider:"LEGACY"},{headers});
+      const row=await byDraft(id);
+      const receipt=row.sealed?openReceipt(row):undefined;
+      if(query||row.state==="SIGNED"){
+        const signed=await getAucoEvidenceForDraft(id);
+        if(!signed?.signed||!signed.signedDocumentBase64)return failure(409);
+        if(query)return new Response(new Uint8Array(Buffer.from(signed.signedDocumentBase64,"base64")),{headers:{
+          ...headers,"Content-Type":"application/pdf","Content-Disposition":'attachment; filename="folio-firmado.pdf"'}});
+      }
+      return Response.json(summary(row,receipt),{headers});
+    }
+    if(request.method!=="POST")return failure(405);
+    if(!productionAucoEnabled())return failure(409);
+    const {action,token}=await readPost(request,mobile);
+    if(id!==undefined)await authorizeAdvisor(id);
+    const result=await mutate(id??await resolveToken(token,action),action,token);
+    if(!mobile) {
+      const {provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
+        folio,financialTermsChecksum,remission,qr,mobileLink,mobilePhone,expiresAt}=result;
+      return Response.json({provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
+        folio,financialTermsChecksum,remission,qr,mobileLink,mobilePhone,expiresAt},{headers});
+    }
+    const response=Response.json({state:result.state,frame:result.frame,verifying:result.verifying,
+      integrity:result.signed?"VERIFIED":result.state==="REVIEW"?"REVIEW":undefined},{headers});
+    const grant=result.session;
+    const ttl=grant?Math.floor((grant.expires-Date.now())/1000):0;
+    if(grant&&ttl<=0)return failure(410);
+    if(grant||!result.mobileActive)response.headers.set("Set-Cookie",sessionName+"="+(grant?.token??"")+
+      "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age="+ttl);
+    return response;
+  } catch(error) {
+    const reason=error instanceof Error?error.message:"";
+    if(reason==="AUCO_ACCESS")return failure(410);
+    if(reason==="AUCO_FORBIDDEN")return failure(403);
+    if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
+    if(["AUCO_CONFLICT","AUCO_DRAFT","AUCO_EVIDENCE"].includes(reason))return failure(409);
+    return failure(503);
+  }
+}

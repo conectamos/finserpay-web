@@ -1326,6 +1326,10 @@ export async function prepareFirmaSeguroReissue(
 export async function createFirmaSeguroProcessForCredit(
   credito: StoredFirmaSeguroCredit
 ) {
+  const source = credito.contratoSnapshot as { firma?: { proveedorDigital?: string } } | null;
+  if (source?.firma?.proveedorDigital === "AUCO") {
+    throw new FirmaSeguroApiError("Este crédito ya tiene firma de AUCO.", 409, null);
+  }
   const approvalScope = await prisma.$queryRawUnsafe<Array<{ required: boolean }>>(
     "SELECT public.credit_approval_is_required($1::integer) AS required", credito.id);
   if (approvalScope[0]?.required !== false) {

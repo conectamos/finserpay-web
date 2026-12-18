@@ -11,7 +11,7 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function fixture(identityError) {
+function fixture(identityError, aucoAssigned = false) {
   const calls = { identity: 0, provider: 0, reserve: 0, release: 0, assessment: 0, reuse: 0 };
   const draft = {
     id: 2876, estado: "ABIERTO", usuarioId: 23, vendedorId: 45, sedeId: 1, aliadoId: null,
@@ -26,6 +26,13 @@ function fixture(identityError) {
   const loaded = { exports: {} };
   runInNewContext(compiled, {
     module: loaded, exports: loaded.exports, Error,
+    require(name) {
+      assert.equal(name, "@/lib/auco/evidence");
+      return { isAucoAssigned: async id => {
+        assert.equal(id, draft.id);
+        return aucoAssigned;
+      } };
+    },
     NextResponse: { json: (body, init) => Response.json(body, init) },
     VeriffApiError: class extends Error {},
     getSessionUser: async () => ({ id: 23, sedeId: 1 }),
@@ -78,4 +85,14 @@ test("un fallo ajeno a identidad conserva el manejo técnico y libera el lock", 
   assert.equal(response.status, 500);
   assert.deepEqual(await response.json(), { ok: false, error: "DEPENDENCY_UNAVAILABLE" });
   assert.equal(f.calls.release, 1);assert.equal(f.calls.provider, 0);assert.equal(f.calls.reserve, 0);
+});
+
+test("un borrador de AUCO no inicia Veriff ni consulta DataCrédito de nuevo", async () => {
+  const f = fixture(new Error("No debe consultar la identidad"), true);
+  const response = await f.post(request());
+  assert.equal(response.status, 409);
+  const body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.code, "AUCO_ASSIGNED");
+  assert.deepEqual(f.calls, { identity: 0, provider: 0, reserve: 0, release: 1, assessment: 0, reuse: 0 });
 });

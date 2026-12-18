@@ -483,6 +483,9 @@ export async function POST(req: Request) {
       sedeId: access.user.sedeId,
     };
     const signed = draftId ? await prisma.$queryRawUnsafe<Array<{ signed: boolean }>>('SELECT EXISTS (SELECT 1 FROM "FirmaSeguroProcess" WHERE "draftId" = $1 AND "completedAt" IS NOT NULL) AS "signed"', draftId) : [];
+    if (draftId && !signed[0]?.signed && await (await import("@/lib/auco/evidence")).aucoPhase(draftId,prisma) === "SIGNED") {
+      signed[0] = { signed:true };
+    }
     // The linked assessment belongs to the draft, including older browser
     // snapshots that omit its ID. A delivery scope is not a signing authority.
     if (!payload.dataCreditoAssessmentId && existingDraft?.dataCreditoAssessmentId) {

@@ -25,6 +25,22 @@ export async function GET(
       );
     }
 
+    const source = authorized.credito.contratoSnapshot as { firma?: { proveedorDigital?: string } } | null;
+    if (source?.firma?.proveedorDigital === "AUCO") {
+      const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
+      const document = await readAucoCreditDocument(authorized.credito);
+      if (!document) return NextResponse.json({ ok: false, error: "El folio de AUCO requiere verificación." },
+        { status: 409, headers: { "Cache-Control": "private, no-store" } });
+      return new NextResponse(new Uint8Array(Buffer.from(document.signedDocumentBase64, "base64")), {
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": `inline; filename="${document.signedDocumentFileName}"`,
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
     const current = await getLatestFirmaSeguroProcessForCredit(
       authorized.credito.id
     );

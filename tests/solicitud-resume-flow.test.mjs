@@ -701,7 +701,7 @@ test("Equality y el cierre quedan vinculados al mismo borrador, IMEI y evidencia
     "await tryAcquireSolicitudOperationLock(requestedSolicitudId)"
   );
   const closeRecheck = close.indexOf(
-    "await getActiveSolicitudCreditContext(requestedSolicitudId)",
+    "await getActiveSolicitudCreditContext(requestedSolicitudId, false, true)",
     closeLock
   );
   const dataCreditoClaim = close.indexOf(

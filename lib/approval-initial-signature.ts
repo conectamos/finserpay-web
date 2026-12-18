@@ -69,6 +69,9 @@ async function creditForSignature(db: Db, id: number) {
     JOIN "Sede" site ON site."id"=credit."sedeId"
     WHERE credit."id"=$1 FOR UPDATE OF credit`, id);
   if (!rows[0]) throw invalid("CREDIT_NOT_FOUND", "Crédito no encontrado.", 404);
+  if (record(record(rows[0].contratoSnapshot).firma).proveedorDigital === "AUCO") {
+    throw invalid("AUCO_SIGNED_CREDIT", "Este crédito ya tiene firma de AUCO. No se puede enviar a FirmaSeguro.");
+  }
   return rows[0];
 }
 

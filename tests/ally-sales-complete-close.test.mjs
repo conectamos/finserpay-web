@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { createJiti } from "jiti";
 import ts from "typescript";
+import { approvalDatabase, loadApprovalModule, loadApprovalService } from "./credit-approval-test-loader.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
@@ -20,6 +22,7 @@ for (const moduleName of ["credit-factory", "credit-client-validation", "credit-
   actual[`@/lib/${moduleName}`] = await jiti.import(`../lib/${moduleName}.ts`);
 
 const factory = actual["@/lib/credit-factory"];
+const aucoClose = await jiti.import("../lib/auco/credit-close.ts");
 const policy = actual["@/lib/datacredito/policy"];
 const amortization = actual["@/lib/credit-amortization"];
 const seals = actual["@/lib/credit-amortization-contract"];
@@ -52,7 +55,8 @@ const evidence = Object.fromEntries([
 ].map((key, index) => [key, `data:image/jpeg;base64,${Buffer.from(`distinct-test-image-${index}`).toString("base64")}`]));
 
 function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock = false,
-  enrollment = true, faceApproved = true, signed = true } = {}) {
+  enrollment = true, faceApproved = true, signed = true, auco = false,
+  changeReceiptAfterLock = false, wrongDigest = false, conflict = false } = {}) {
   const calls = [];
   let created = null, finalized = false, ownerReads = 0;
   const body = { ...bodyBase, ...evidence, plataformaDispositivo: platform,
@@ -60,6 +64,13 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
     equipoModelo: platform === "IPHONE" ? "IPHONE 13 128GB" : "GALAXY A55",
     solicitudId: 90, firmaSeguroPasoContratos: true, firmaSeguroProcessUuid: "test-signature-current" };
   body.referenciaEquipo = `${body.equipoMarca} ${body.equipoModelo}`;
+  if (auco) {
+    delete body.firmaSeguroProcessUuid;
+    delete body.firmaSeguroPasoContratos;
+    delete body.veriffValidationId;
+    body.clienteDocumento = "100000001";
+    body.aucoProcessUuid = "11111111-1111-4111-8111-111111111111";
+  }
   const settings = { ...policy.DEFAULT_ARES_POLICY_FINANCIAL_SETTINGS,
     fianzaCuotaPorcentaje: 75 / 24, cuotaInicialPorcentaje: 30, fianzaPorcentaje: 75,
     plazoCuotas: 24, plazoMaximoCuotas: 48, iphoneTopeFinanciado: 3_500_000, iphoneTopeCuota: 160_000 };
@@ -80,7 +91,14 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
     draftPayload: { ...body, financialTermsSeal: seal } };
   const owner = { id: 90, usuarioId: actor.id, vendedorId: null, sedeId: actor.sedeId, aliadoId: actor.aliadoId,
     estado: "ABIERTO", imei: body.imei, plataforma: platform, clienteDocumento: body.clienteDocumento,
-    dataCreditoAssessmentId: assessmentId, ...ownerOverride };
+    dataCreditoAssessmentId: assessmentId, aucoAssigned: auco, ...ownerOverride };
+  const pdf = Buffer.from("%PDF-1.7\nsynthetic\n%%EOF");
+  const receipt = {
+    ...signature, identityApproved: faceApproved, signed, signedDocumentBase64: pdf.toString("base64"),
+    identityApprovedAt: new Date(Date.now() - 30000), processUuid: body.aucoProcessUuid, revision: 7,
+    signedHash: wrongDigest ? "0".repeat(64) : createHash("sha256").update(pdf).digest("hex"),
+    documentNumber: body.clienteDocumento, fullName: body.clienteNombre,
+  };
   const assessment = { id: assessmentId, status: "APPROVED", policyVersion: 10, policyRevisionId: "revision-test",
     providerEnvironment: "production", offer: { initialPaymentPercentage: 30, suretyPercentage: 75,
       maxFinancedAmount: 3_500_000, installmentCount: 24,
@@ -131,9 +149,21 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
     },
     "@/lib/firmaseguro-storage": {
       getFirmaSeguroProcessByUuid: async () => signature,
-      getLatestFirmaSeguroProcessByDraft: async () => signature,
-      hasFirmaSeguroDraftWorkflowStarted: async () => true,
+      getLatestFirmaSeguroProcessByDraft: async () => auco ? null : signature,
+      hasFirmaSeguroDraftWorkflowStarted: async () => !auco,
       tryAcquireSolicitudOperationLock: async () => { calls.push("request-lock"); return { release: noSideEffect("release-request-lock") }; },
+    },
+    "@/lib/auco/credit-close": aucoClose,
+    "@/lib/auco/evidence": {
+      getAucoEvidenceForDraft: async id => {
+        assert.equal(id, 90); calls.push("auco-evidence");
+        return changeReceiptAfterLock && calls.includes("request-lock") ? { ...receipt, revision: 8 } : receipt;
+      },
+      linkAucoEvidence: async (tx, id, creditId, uuid, revision) => {
+        assert.equal(tx, database);
+        assert.deepEqual([id, creditId, uuid, revision], [90, 92, body.aucoProcessUuid, 7]);
+        calls.push("link-auco"); return !conflict;
+      },
     },
     "@/lib/firmaseguro-credit": {
       linkFirmaSeguroProcessForCredit: async (uuid, creditId, draftId) => {
@@ -221,12 +251,79 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
     __finalizedSolicitud: () => finalized ? { ...owner, creditoId: 92 } : null,
     require: name => name.startsWith("node:") ? nativeRequire(name) : dependencies[name] || unexpected,
   });
-  return { body, seal, calls, debug, get credit() { return created; }, async send(override = {}) {
+  return { body, seal, calls, debug, receipt, get credit() { return created; }, async send(override = {}) {
     const response = await testModule.exports.POST(new Request("https://test.invalid/api/creditos", {
       method: "POST", body: JSON.stringify({ ...body, ...override }) }));
     const data = await response.json(); return { status: response.status, data };
   } };
 }
+
+for (const platform of ["IPHONE", "ANDROID"]) test(`AUCO ${platform} usa solo el contrato de servidor y las cinco evidencias de entrega`, async () => {
+  const f = fixture({ platform, auco: true });
+  const result = await f.send({ cuotaInicial: 42, clienteNombre: "NO FIRMADO" });
+  assert.equal(result.status, 200, JSON.stringify({ result, debug: f.debug }));
+  assert.equal(f.credit.contratoSnapshot.firma.proveedorDigital, "AUCO");
+  assert.equal(f.credit.contratoSnapshot.firma.sha256, f.receipt.signedHash);
+  assert.equal(f.credit.contratoSnapshot.evidencia.identidad.provider, "AUCO");
+  assert.equal(f.credit.contratoSnapshot.financiero.selloFinanciero.checksum, f.seal.checksum);
+  assert.equal(f.credit.clienteNombre, f.body.clienteNombre);
+  assert.equal(f.credit.cuotaInicial, f.body.cuotaInicial);
+  for (const field of Object.keys(evidence)) assert.equal(f.credit[field], evidence[field]);
+  for (const op of ["approved-assessment", "request-lock", "device-lock", "eligibility", "link-auco",
+    "persist-plan", "consume-assessment", "finalize-own"]) assert.ok(f.calls.includes(op), op);
+  assert.equal(f.calls.filter(c => c === "auco-evidence").length, 2);
+  assert.ok(!f.calls.includes("link-identity") && !f.calls.includes("link-signature"));
+  assert.equal((await f.send()).data.recovered, true);
+  assert.equal(f.calls.filter(c => c === "create").length, 1);
+});
+
+test("Aprobaciones verifica el PDF del crédito AUCO y bloquea mezcla, alteración y reemisión", async () => {
+  const f = fixture({ auco: true });
+  assert.equal((await f.send()).status, 200);
+  const { db, state } = approvalDatabase();
+  state.credit = { ...state.credit, ...f.credit };
+  const linked = { ...f.receipt, creditoId: f.credit.id };
+  let receipt = linked;
+  const documents = loadApprovalModule("lib/auco/credit-close.ts", {
+    "@/lib/credit-amortization-contract": seals,
+    "@/lib/credit-contract-imei": await jiti.import("../lib/credit-contract-imei.ts"),
+    "@/lib/auco/evidence": { getAucoEvidenceForCredit: async (id, tx) => {
+      assert.equal(id, f.credit.id); assert.equal(tx, db); return receipt;
+    } },
+  });
+  const approval = loadApprovalService({ "@/lib/auco/credit-close": documents });
+  const result = await approval.getApprovalDocument(db, f.credit.id);
+  assert.equal(result.bytes.toString("base64"), linked.signedDocumentBase64);
+  const document = await documents.readAucoCreditDocument(f.credit, db);
+  const detail = approval.buildCreditApprovalDetail(state.credit, null, state.assessment, document);
+  assert.equal(detail.capabilities.canReissueSignature, false);
+  for (const change of [null, { creditoId: 93 }, { revision: 8 }, { processUuid: "otro" },
+    { draftId: 88 }, { identityApproved: false }, { signedDocumentBase64: "ZmFrZQ==" },
+    { fullName: "Otro titular" }, { documentNumber: "100000002" }]) {
+    receipt = change && { ...linked, ...change };
+    await assert.rejects(approval.getApprovalDocument(db, f.credit.id), { code: "DOCUMENT_NOT_READY" });
+  }
+  assert.ok(!state.queries.some(({ sql }) => sql.includes('FROM "FirmaSeguroProcess"')));
+});
+
+test("AUCO bloquea cierre sin aprobación, PDF íntegro, enrolamiento o solicitud vigente", async () => {
+  for (const options of [{ faceApproved: false }, { signed: false }, { wrongDigest: true },
+    { enrollment: false }, { changeOwnerAfterLock: true }, { changeReceiptAfterLock: true }]) {
+    const f = fixture({ auco: true, ...options });
+    const result = await f.send();
+    assert.equal(result.status, options.enrollment === false ? 400 : 409, JSON.stringify({ options, result, debug: f.debug }));
+    assert.equal(f.credit, null);
+  }
+  for (const fields of [{ aucoProcessUuid: undefined }, { aucoProcessUuid: "otro" }, { veriffValidationId: 22 },
+    { firmaSeguroPasoContratos: true }, { firmaSeguroProcessUuid: "legacy" }, { fotoEntregaDataUrl: "" }]) {
+    const f = fixture({ auco: true }); const result = await f.send(fields);
+    assert.ok([400, 409].includes(result.status)); assert.equal(f.credit, null);
+  }
+  const legacy = fixture(); assert.equal((await legacy.send({ aucoProcessUuid: "otro" })).status, 409);
+  const conflict = fixture({ auco: true, conflict: true });
+  assert.equal((await conflict.send()).data.code, "AUCO_LINK_CONFLICT");
+  assert.ok(!conflict.calls.includes("consume-assessment") && !conflict.calls.includes("finalize-own"));
+});
 
 for (const platform of ["IPHONE", "ANDROID"]) test(`POST completo ${platform}: administrador aliado cierra su venta firmada y conserva titular, sello y cinco evidencias`, async () => {
   const f = fixture({ platform }); const result = await f.send();

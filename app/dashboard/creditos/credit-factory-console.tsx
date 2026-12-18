@@ -1,4 +1,7 @@
 "use client";
+import AucoDraftPanel from "./auco-draft-panel";
+import { readProvider, useAucoProcess } from "./use-auco-process";
+import type { AucoSummary } from "@/lib/auco/summary";
 import {resolveSelectedPaymentAmount} from "@/lib/manual-payment-amount";
 import { creditReportSadmin, creditReportDocument } from "@/lib/credit-report-identifiers";
 import { creditDisplayNumber } from "@/lib/credit-display-number";
@@ -3255,6 +3258,11 @@ export default function CreditFactoryConsole({
   const registeringPaymentRef = useRef(false);
   const factoryClosingOperationInFlightRef = useRef(false);
   const [wizardStep, setWizardStep] = useState(simulatorMode ? 2 : 1);
+  const provider = useAucoProcess(createClientMode && !simulatorMode ? draftId : null, wizardStep === 4);
+  const auco = provider.process;
+  const legacyAllowed = !auco && !provider.waiting;
+  const aucoSigned = Boolean(!provider.waiting && auco?.signed && auco.identityApproved && auco.remission);
+  const aucoStarted = Boolean(auco && (auco.state !== "READY" || auco.ticketActive));
   const [enrollmentRequestBusy, setEnrollmentRequestBusy] = useState(false);
   const deliveryWorkspace = createClientMode && wizardStep === 5;
   const equipmentSignatureWorkspace = createClientMode && !simulatorMode && (wizardStep === 2 || wizardStep === 4);
@@ -3619,6 +3627,7 @@ export default function CreditFactoryConsole({
   } | null>(null);
   const restoredDraftSnapshotRef = useRef<{
     draftId: number;
+    auco: AucoSummary | null;
     assessmentId: string | null;
     veriffValidationId: number | null;
     wizardStep: number;
@@ -4178,7 +4187,7 @@ export default function CreditFactoryConsole({
   );
   const firmaSeguroProcessResolutionPending =
     draftResumeHydrating ||
-    Boolean(draftId && firmaSeguroPendingDraftId === draftId);
+    provider.waiting || Boolean(!auco && draftId && firmaSeguroPendingDraftId === draftId);
   const serverFirstPaymentDate =
     (firmaSeguroRequiresFirstPaymentDateReissue
       ? firmaSeguroDraftProcess?.canonicalFirstPaymentDate
@@ -5688,12 +5697,12 @@ export default function CreditFactoryConsole({
   const dataCreditoRequiresVeriff =
     dataCreditoCreditCreationMode && Boolean(dataCreditoApproval);
   const veriffUnavailableForDataCredito =
-    dataCreditoRequiresVeriff &&
+    legacyAllowed && dataCreditoRequiresVeriff &&
     veriffConfigLoaded &&
     (!veriffConfig.configured || veriffConfig.mode === "off");
-  const veriffRequired =
+  const veriffRequired = legacyAllowed && (
     dataCreditoRequiresVeriff ||
-    (veriffConfig.configured && veriffConfig.mode === "required");
+    (veriffConfig.configured && veriffConfig.mode === "required"));
   const veriffApproved = veriffApprovalCanUnlockClient(
     veriffValidation,
     veriffExpectedDraftId,
@@ -5814,13 +5823,13 @@ export default function CreditFactoryConsole({
   const veriffQrValidityLabel = veriffValidation?.createdAt
     ? `Generado ${dateTime(veriffValidation.createdAt)}. La vigencia se actualiza con el estado de Veriff.`
     : "La vigencia del codigo se controla con el estado real de Veriff.";
-  const veriffIdentityFlowEnabled =
+  const veriffIdentityFlowEnabled = legacyAllowed && (
     dataCreditoRequiresVeriff ||
-    (veriffConfig.configured && veriffConfig.mode !== "off");
-  const hideIdentityWizardStep = veriffIdentityFlowEnabled;
+    (veriffConfig.configured && veriffConfig.mode !== "off"));
+  const hideIdentityWizardStep = !legacyAllowed || veriffIdentityFlowEnabled;
   const clienteFormUnlocked = dataCreditoFlowReady;
   const showIdentityClientForm = clienteFormUnlocked;
-  const identityStepReady = identityEvidenceReady || veriffApproved;
+  const identityStepReady = auco ? auco.identityApproved && !provider.waiting : legacyAllowed && (identityEvidenceReady || veriffApproved);
   const contractEvidenceReady = identityStepReady;
   const stepContratoReady =
     identityStepReady && (!veriffRequired || veriffApproved);
@@ -5851,7 +5860,7 @@ export default function CreditFactoryConsole({
 
   useEffect(() => {
     if (!createClientMode) return;
-    if (wizardStep !== 4 || simulatorMode || deliveryMode) {
+    if (wizardStep !== 4 || simulatorMode || deliveryMode || !legacyAllowed) {
       identityValidationEntryRef.current = null;
       setIdentityValidationModalOpen(false);
       setIdentityValidationQrVisible(false);
@@ -5865,7 +5874,7 @@ export default function CreditFactoryConsole({
     setIdentityValidationQrVisible(false);
     setIdentityValidationHandoffRequired(veriffIdentityFlowEnabled && !veriffApproved);
     setIdentityValidationModalOpen(veriffIdentityFlowEnabled && !veriffApproved);
-  }, [createClientMode, deliveryMode, draftId, draftResumeHydrating, draftResumeLoadFailed,
+  }, [createClientMode, deliveryMode, draftId, draftResumeHydrating, draftResumeLoadFailed, legacyAllowed,
     equipmentImeiConfirmed, simulatorMode, veriffApproved, veriffConfigLoaded, veriffIdentityFlowEnabled, wizardStep]);
 
   const identitySignatureManagementReady = veriffApproved && (!createClientMode || (equipmentImeiConfirmed && !identityValidationHandoffRequired));
@@ -5925,13 +5934,13 @@ export default function CreditFactoryConsole({
   const firmaSeguroFinancialCorrectionReissue = Boolean(
     firmaSeguroDraftProcess?.financialCorrectionReissue,
   );
-  const signedContractEditLocked =
+  const signedContractEditLocked = aucoStarted ||
     !canSeeInternalPricing &&
     (firmaSeguroProcessUiState === "signed" ||
       firmaSeguroFinancialCorrectionPending ||
       firmaSeguroIdentityCorrectionPending ||
       firmaSeguroFinancialCorrectionReissue);
-  const advisorSignedContractStep =
+  const advisorSignedContractStep = aucoSigned ||
     firmaSeguroProcessUiState === "signed" &&
     !firmaSeguroRequiresFirstPaymentDateReissue &&
     !firmaSeguroIdentityCorrectionPending
@@ -6002,10 +6011,10 @@ export default function CreditFactoryConsole({
   const firmaSeguroDocumentsReady = firmaSeguroDocumentItems.every(
     (document) => document.available
   );
-  const firmaSeguroProcessExists = Boolean(
+  const firmaSeguroProcessExists = auco ? aucoStarted : Boolean(
     firmaSeguroDraftProcess?.processUuid
   );
-  const firmaSeguroProcessSigned =
+  const firmaSeguroProcessSigned = auco ? aucoSigned : legacyAllowed &&
     firmaSeguroProcessUiState === "signed" &&
     !firmaSeguroDraftCorrectionPending &&
     !firmaSeguroFinancialCorrectionPending &&
@@ -6017,7 +6026,7 @@ export default function CreditFactoryConsole({
       firmaSeguroIdentityCorrectionPending) &&
     !firmaSeguroProcessSigned;
   const signedCreditRemission = firmaSeguroProcessSigned
-    ? firmaSeguroDraftProcess?.remission || null
+    ? auco?.remission || firmaSeguroDraftProcess?.remission || null
     : null;
   const creditRemissionData: CreditRemissionClosureData =
     signedCreditRemission || {
@@ -6039,13 +6048,21 @@ export default function CreditFactoryConsole({
   const creditRemissionVersionKey = firmaSeguroProcessSigned
     ? [
         draftId,
-        firmaSeguroDraftProcess?.processUuid,
-        firmaSeguroDraftProcess?.financialTermsChecksum,
+        auco?.processUuid ?? firmaSeguroDraftProcess?.processUuid,
+        auco?.financialTermsChecksum ?? firmaSeguroDraftProcess?.financialTermsChecksum,
       ]
         .filter(Boolean)
         .join(":")
     : "";
   const verifyCurrentRemissionVersion = async () => {
+    if (draftId && auco && aucoSigned) {
+      const current = await readProvider(draftId);
+      if (!current?.signed || current.processUuid !== auco.processUuid ||
+        current.financialTermsChecksum !== auco.financialTermsChecksum || current.revision !== auco.revision) {
+        throw new Error("El contrato de AUCO cambió. Revisa la solicitud antes de imprimir.");
+      }
+      return;
+    }
     if (!draftId || !firmaSeguroDraftProcess?.processUuid) {
       throw new Error("No hay una firma vigente para esta remisión. Actualiza la solicitud.");
     }
@@ -6114,7 +6131,7 @@ export default function CreditFactoryConsole({
     Number(signedTermsCorrectionSale || 0) -
       Number(signedTermsCorrectionInitial || 0)
   );
-  const canCorrectStepTwoInstallments =
+  const canCorrectStepTwoInstallments = legacyAllowed &&
     createClientMode &&
     !simulatorMode &&
     canSeeInternalPricing &&
@@ -6124,14 +6141,14 @@ export default function CreditFactoryConsole({
   const firmaSeguroProcessFailed =
     firmaSeguroProcessUiState === "error" &&
     !firmaSeguroRequiresFirstPaymentDateReissue;
-  const firmaSeguroProcessSent =
+  const firmaSeguroProcessSent = auco ? aucoStarted :
     !firmaSeguroRequiresFirstPaymentDateReissue &&
     (firmaSeguroProcessUiState === "waiting" || firmaSeguroProcessSigned);
   const firmaSeguroRequiresIdentityReadiness = Boolean(dataCreditoApproval || dataCreditoAssessmentId);
   const firmaSeguroIdentityReadiness = useFirmaSeguroIdentityReadiness({
     draftId, validationId: veriffValidation?.id || null, assessmentId: dataCreditoAssessmentId,
     fullName: getDataCreditoClientDisplayName(dataCreditoApproval, clienteNombre), documentNumber: clienteDocumento,
-    enabled: firmaSeguroRequiresIdentityReadiness && identitySignatureManagementReady && wizardStep === 4 &&
+    enabled: legacyAllowed && firmaSeguroRequiresIdentityReadiness && identitySignatureManagementReady && wizardStep === 4 &&
       !firmaSeguroProcessSent && !draftResumeHydrating && !draftResumeLoadFailed,
   });
   const firmaSeguroSigningIdentityReady = !firmaSeguroRequiresIdentityReadiness || firmaSeguroProcessSent ||
@@ -6604,7 +6621,7 @@ export default function CreditFactoryConsole({
     {
       id: 4,
       label: "Identidad y firma",
-      detail: "Veriff y contrato",
+      detail: auco ? "Identidad y firma con AUCO" : provider.waiting ? "Consultando identidad y firma" : "Veriff y contrato",
       ready: stepIdentityContractReady,
       action: "Validar y firmar",
     },
@@ -6709,8 +6726,8 @@ export default function CreditFactoryConsole({
       { label: "Cedula respaldo", ready: Boolean(contratoCedulaRespaldoDataUrl) },
     ],
     4: [
-      { label: "Identidad Veriff", ready: veriffApproved },
-      { label: "FirmaSeguro", ready: firmaSeguroProcessSigned },
+      { label: auco ? "Identidad AUCO" : "Identidad Veriff", ready: auco ? identityStepReady : veriffApproved },
+      { label: auco ? "Firma AUCO" : "FirmaSeguro", ready: firmaSeguroProcessSigned },
     ],
     5: [
       { label: "Cliente", ready: stepClienteReady },
@@ -8786,7 +8803,7 @@ export default function CreditFactoryConsole({
       expectedValidationId?: number | null;
     } = {}
   ) => {
-    if (veriffRequestInFlightRef.current) {
+    if (!legacyAllowed || veriffRequestInFlightRef.current) {
       return null;
     }
 
@@ -9051,7 +9068,7 @@ export default function CreditFactoryConsole({
     draftId,
     validationId: veriffValidation?.id,
     processUuid: firmaSeguroDraftProcess?.processUuid,
-    enabled: createClientMode && !simulatorMode && wizardStep === 4 && Boolean(draftId) &&
+    enabled: legacyAllowed && createClientMode && !simulatorMode && wizardStep === 4 && Boolean(draftId) &&
       !draftResumeHydrating && !draftResumeLoadFailed && !veriffSubmitting && !firmaSeguroSubmitting &&
       !firmaSeguroImeiCorrecting && !signedTermsCorrectionBusy,
     pending: Boolean((veriffValidation?.id && !veriffHasFinalDecision) ||
@@ -10796,7 +10813,11 @@ export default function CreditFactoryConsole({
       firmaSeguroProcessUuid?: string;
     } = {}
   ) => {
-    const acceptsByFirmaSeguro = Boolean(options.firmaSeguroPasoContratos);
+    if (provider.waiting || (auco && !aucoSigned)) {
+      setNotice({ text: "Confirma la identidad y el folio firmado antes del cierre.", tone: "amber" });
+      return null;
+    }
+    const acceptsByFirmaSeguro = !auco && Boolean(options.firmaSeguroPasoContratos);
     if (factoryClosingOperationInFlightRef.current) return null;
     const documentsReadyForCreate = acceptsByFirmaSeguro
       ? firmaSeguroProcessSigned
@@ -10944,8 +10965,9 @@ export default function CreditFactoryConsole({
           frecuenciaPago: frecuenciaPagoCredito,
           tasaInteresEa: financialPlan.tasaInteresEa,
           fianzaPorcentaje: financialPlan.fianzaPorcentaje,
+          aucoProcessUuid: aucoSigned ? auco?.processUuid : undefined,
           firmaSeguroPasoContratos: acceptsByFirmaSeguro,
-          firmaSeguroProcessUuid:
+          firmaSeguroProcessUuid: auco ? null :
             options.firmaSeguroProcessUuid ||
             firmaSeguroDraftProcess?.processUuid ||
             null,
@@ -10967,7 +10989,7 @@ export default function CreditFactoryConsole({
           contratoOtpCanal: "",
           contratoOtpDestino: "",
           contratoOtpVerificadoAt: null,
-          veriffValidationId: veriffValidation?.id || null,
+          veriffValidationId: auco ? null : veriffValidation?.id || null,
           pagareAceptado: acceptsByFirmaSeguro || pagareAceptado,
           cartaAceptada: acceptsByFirmaSeguro || cartaAceptada,
           autorizacionDatosAceptada:
@@ -11274,6 +11296,14 @@ export default function CreditFactoryConsole({
   };
 
   const finalizeFirmaSeguroDelivery = async () => {
+    if (auco || provider.waiting) {
+      if (!aucoSigned || !deliveryRequirementReady) {
+        setNotice({text: !aucoSigned ? "Falta confirmar la firma de AUCO." : deliveryPendingMessage, tone:"amber"});
+        return;
+      }
+      await createCredit();
+      return;
+    }
     if (firmaSeguroProcessSent || firmaSeguroDraftProcess) {
       if (!firmaSeguroProcessSigned) {
         setNotice({
@@ -11970,7 +12000,7 @@ export default function CreditFactoryConsole({
     setWizardStep(1);
   };
 
-  const applyDraftPayload = (draft: CreditDraftItem) => {
+  const applyDraftPayload = (draft: CreditDraftItem, assigned: AucoSummary | null = null) => {
     setCustomerFormRevision(value => value + 1);
     setClientTouchedFields({});
     setClientValidationAttempted(false);
@@ -12033,12 +12063,12 @@ export default function CreditFactoryConsole({
       savedVeriffValidationId > 0
         ? savedVeriffValidationId
         : null;
-    const restoredWizardStep = clampWizardStep(
-      Math.max(
-        Number(payload.wizardStep || 1),
-        Number(draft.currentStep || 1)
-      )
+    const savedStep = clampWizardStep(
+      Math.max(Number(payload.wizardStep || 1), Number(draft.currentStep || 1))
     );
+    const restoredWizardStep = assigned && savedStep >= 4
+      ? assigned.signed && assigned.identityApproved && assigned.remission && savedStep >= 5 ? 5 : 4
+      : savedStep;
     const restoredInstallments = value("plazoMeses") || plazoMeses;
     const restoredFirstPaymentDate =
       value("fechaPrimerPago") || fechaPrimerPago;
@@ -12052,6 +12082,7 @@ export default function CreditFactoryConsole({
     applyingDraftRef.current = true;
     restoredDraftSnapshotRef.current = {
       draftId: draft.id,
+      auco: assigned,
       assessmentId: restoredAssessmentId,
       veriffValidationId: restoredVeriffValidationId,
       wizardStep: restoredWizardStep,
@@ -12340,8 +12371,16 @@ export default function CreditFactoryConsole({
           throw new Error(result.data?.error || "No se encontro el borrador");
         }
 
-        applyDraftPayload(result.data.item);
         const restoredDraftId = result.data.item.id;
+        const assigned = await readProvider(restoredDraftId);
+        if (cancelled) return;
+        applyDraftPayload(result.data.item, assigned);
+        if (assigned) {
+          setFirmaSeguroPendingDraftId(null);
+          setFirmaSeguroDraftProcess(null);
+          setNotice({ text: "Solicitud de AUCO recuperada.", tone: "emerald" });
+          return;
+        }
         let firmaSeguroLoadIssue = "";
 
         try {
@@ -12948,7 +12987,10 @@ export default function CreditFactoryConsole({
     } else if (restoringDraftAssessment && restoredDraftSnapshot) {
       setWizardStep(restoredDraftSnapshot.wizardStep);
       try {
-        if (restoredDraftSnapshot.veriffValidationId) {
+        if (restoredDraftSnapshot.auco) {
+          setVeriffRestoreFailure(null);
+          setVeriffInlineMessage("");
+        } else if (restoredDraftSnapshot.veriffValidationId) {
           const restoredValidation = await refreshVeriffValidation(
             restoredDraftSnapshot.veriffValidationId,
             {
@@ -16803,7 +16845,13 @@ export default function CreditFactoryConsole({
                 </div>
               )}
 
-              {wizardStep === 4 && (
+              {wizardStep === 4 && provider.waiting && (
+                <div role="status" className="fp-factory-stage">Comprobando el estado de identidad y firma…</div>
+              )}
+              {wizardStep === 4 && !provider.waiting && auco && draftId && (
+                <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} onChange={provider.update} />
+              )}
+              {wizardStep === 4 && legacyAllowed && (
                 <div className={`fp-factory-stage fp-firma-stage ${equipmentSignatureStyles.signature}`}>
                   <NextImage className={equipmentSignatureStyles.mascot} src={stepIdentityContractReady ? "/assets/creditos/identity-signature-confirmed-mascot.png" : "/assets/creditos/client-validation-peek-mascot.png"} width={260} height={190} alt="" />
                   <div className="fp-stage-heading flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -17977,7 +18025,7 @@ export default function CreditFactoryConsole({
                         </div>
                       </section>
                     ) : null}
-                  {canSeeInternalPricing && draftId && firmaSeguroProcessSigned ? (
+                  {legacyAllowed && canSeeInternalPricing && draftId && firmaSeguroProcessSigned ? (
                     <details className={stepFourStyles.adminTools} open>
                       <summary>
                         <Settings aria-hidden="true" />
@@ -18806,7 +18854,7 @@ export default function CreditFactoryConsole({
                   <div className={equipmentSignatureStyles.signatureActions}>
                     <button type="button" onClick={() => void advanceToStep(previousVisibleWizardStep(wizardStep))} disabled={signedContractEditLocked || wizardStepTransitioning || firmaSeguroSubmitting} title={signedContractEditLocked ? "El contrato firmado requiere una corrección autorizada para volver a editar." : undefined}><ArrowLeft aria-hidden="true" />Anterior</button>
                     <button type="button" onClick={() => void advanceToStep(5)}
-                      disabled={wizardStepTransitioning || !stepIdentityContractReady || processLiveStatus.connection !== "connected"}
+                      disabled={wizardStepTransitioning || !stepIdentityContractReady || (legacyAllowed && processLiveStatus.connection !== "connected")}
                       aria-busy={wizardStepTransitioning}>{wizardStepTransitioning ? "Guardando…" : "Continuar a entrega"}<ArrowRight aria-hidden="true" /></button>
                   </div>
                 ) : (

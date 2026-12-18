@@ -45,13 +45,25 @@ test("el modal QR mantiene una sola ventana accesible y sólo muestra progreso c
   assert.match(source, /currentValidationId: options\.expectedValidationId \|\| null/);
   assert.match(source, /regenerate: options\.regenerate === true/);
 });
+test("el paso de AUCO excluye los dos proveedores anteriores y usa la asignación del servidor", async () => {
+  const source = await readProjectFile("app/dashboard/creditos/credit-factory-console.tsx");
+  const step = sourceBetween(source, "{wizardStep === 4 && provider.waiting && (", "{wizardStep === 4 && legacyAllowed && (");
+  assert.match(step, /wizardStep === 4 && !provider.waiting && auco && draftId/);
+  assert.match(step, /<AucoDraftPanel key=\{draftId\} draftId=\{draftId\} summary=\{auco\} onChange=\{provider.update\}/);
+  assert.doesNotMatch(step, /VeriffIdentityDialog|handleFirmaSeguroStepReady/);
+  const post = sourceBetween(source, "const createCredit = async", "const finalizeFirmaSeguroDelivery =");
+  assert.match(post, /aucoProcessUuid: aucoSigned \? auco\?\.processUuid : undefined/);
+  assert.match(post, /firmaSeguroProcessUuid: auco \? null/);
+  assert.match(post, /veriffValidationId: auco \? null/);
+});
+
 test("la aprobacion real muestra el resumen y habilita el envio compacto a FirmaSeguro", async () => {
   const source = await readProjectFile(
     "app/dashboard/creditos/credit-factory-console.tsx"
   );
   const step = sourceBetween(
     source,
-    "{wizardStep === 4 && (",
+    "{wizardStep === 4 && legacyAllowed && (",
     "{wizardStep === 5 && ("
   );
   const firma = sourceBetween(

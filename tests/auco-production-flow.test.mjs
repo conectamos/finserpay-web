@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { createJiti } from "jiti";
+import { aucoFolioFixture } from "./helpers/auco-production-folio.mjs";
+
+const jiti = createJiti(import.meta.url, {
+  alias: { "@": fileURLToPath(new URL("../", import.meta.url)) }, fsCache: false,
+});
+const { calculateFrenchAmortization } = await jiti.import("../lib/credit-amortization.ts");
+const { createFinancingTermsSeal } = await jiti.import("../lib/credit-amortization-contract.ts");
+function fixture() {
+  const { row, credit } = aucoFolioFixture();
+  const draft = { ...row, imei: row.payload.imei };
+  const financialTermsSeal = createFinancingTermsSeal({
+    folio: credit.folio, documento: row.clienteDocumento,
+    contrato: { ...row.payload, tipoDocumento: row.payload.clienteTipoDocumento },
+    amortizacion: calculateFrenchAmortization({
+      calculoVersion: credit.calculoVersion, valorVenta: credit.valorEquipoTotal, cuotaInicial: credit.cuotaInicial,
+      numeroCuotas: credit.plazoMeses, frecuenciaPago: credit.frecuenciaPago, fechaPrimerPago: credit.fechaPrimerPago,
+      tasaInteresEa: credit.tasaInteresEa, fianzaCuotaPorcentaje: credit.fianzaCuotaPorcentaje,
+      seguroCuotaPorcentaje: credit.seguroCuotaPorcentaje,
+    }),
+    parametros: { fianzaTotalPorcentaje: 75, fianzaModalidad: "TOTAL_CREDITO", fianzaFuente: "TEST",
+      tasaPeriodoDecimales: 12, redondeoComercial: { modo: "PISO", multiplo: 50 } },
+  });
+  const startedAt = Date.now() - 10000;
+  const initial = {
+    startedAt, actorId: row.usuarioId, consentAt: startedAt, fingerprint: fingerprint(draft),
+    documentNumber: draft.clienteDocumento, fullName: credit.clienteNombre,
+    email: credit.clienteCorreo, phone: "+57" + credit.clienteTelefono,
+    snapshot: { ...draft.payload, financialTermsSeal, aucoFolio: credit.folio },
+  };
+  return { draft, credit, initial };
+}
+
+
+const { buildAucoFolio }=await jiti.import("../lib/auco/folio.ts");
+const { transition }=await jiti.import("../lib/auco/flow.ts");
+const { fingerprint }=await jiti.import("../lib/auco/record.ts");
+const { isAucoSummary }=await jiti.import("../lib/auco/summary.ts");
+const { productionKeys }=await jiti.import("../lib/auco/config.ts");
+const created={code:"DOC1234567",signerId:"AA"};
+function trial() {
+  const {initial,credit,draft}=fixture();
+  const state={row:{state:"READY",revision:0,draftId:draft.id,processUuid:randomUUID(),creditoId:null},actorId:42,
+    draft:{signer:{name:initial.fullName,email:initial.email,phone:initial.phone,identification:initial.documentNumber},
+      fingerprint:initial.fingerprint,snapshot:initial.snapshot,render:()=>buildAucoFolio(draft,credit)}};
+  const events=[];
+  let attempted;
+  const ports={
+    sdk:"puk_"+"z".repeat(32),
+    authorize:async()=>{},alerted:async()=>false,
+    save:async (row,phase,data)=>{
+      assert.equal(row.revision,state.row.revision);
+      state.row={...row,state:phase,revision:row.revision+1};
+      state.receipt=structuredClone(data);
+      events.push(phase);
+      return state.row;
+    },
+    api:{
+      createFace:async p=>{
+        assert.equal(state.row.state,"FACE_RESERVED");
+        assert.equal(state.receipt.consentAt>0,true);
+        assert.equal(p.reference,state.row.processUuid);
+        events.push("POST_ID");return {code:"ABCDEF1234567890"};
+      },
+      getFace:async()=>{events.push("GET_ID");attempted??=Date.now();return {status:"APPROVED",approvedAt:attempted}},
+      uploadDocument:async data=>{
+        assert.equal(state.row.state,"SIGN_RESERVED");
+        assert.equal(data.position.length,6);
+        assert.equal(data.pdf.toString("base64"),state.receipt.original.bytes);
+        assert.equal(data.documentNumber,initial.documentNumber);
+        events.push("POST_SIGN");return created;
+      },
+      getDocument:async()=>({status:"FINISH",signerStatus:"FINISH",url:"https://documents.auco.ai/synthetic"}),
+      getRoadmap:async()=>({signed:true,review:false}),
+    },
+    verify:async(url,bytes,code,version,signer)=>{
+      assert.equal(version,"six-photo-v2");assert.equal(code,created.code);assert.deepEqual(signer,state.draft.signer);
+      assert.equal(bytes.toString("base64"),state.receipt.original.bytes);
+      events.push("CHECK_PDF");return Buffer.from("%PDF-verified-test");
+    },
+  };
+  const run=(action,token)=>transition({...state,action,token},ports);
+  const share=async()=>{const qr=await run("share");assert.match(qr.qr,/^data:image\/png;base64,/);return new URL(qr.mobileLink).hash.slice(1)};
+  const start=async()=>{const response=await run("redeem",await share());return response.session.token};
+  return {ports,events,run,share,start,state};
+}
+test("Un QR con consentimiento y dos altas. La consulta del asesor no crea la firma. Un webhook puede confirmar antes de que vuelva el celular",async()=>{
+  const {ports,events,run,share,state}=trial();
+  const stale=await share();
+  const ticket=await share();
+  assert.equal(events.includes("POST_ID"),false);
+  await assert.rejects(run("redeem",stale), /AUCO_ACCESS/);
+  const phone=await run("redeem",ticket);
+  assert.equal(phone.frame.kind,"face");assert.equal(phone.frame.publicKey,ports.sdk);
+  await assert.rejects(run("redeem",ticket),/AUCO_ACCESS/);
+  assert.equal((await run("refresh")).state,"FACE_APPROVED");
+  assert.equal(events.includes("POST_SIGN"),false);
+  const sign=await run("continue",phone.session.token);
+  assert.equal(sign.frame.kind,"sign");assert.equal(sign.frame.code,"DOC1234567AA");
+  const finished=ports.api.getDocument;
+  ports.api.getDocument=async()=>({status:"FINISH",signerStatus:"PENDING"});
+  assert.equal((await run("refresh")).verifying,true);
+  assert.equal(state.row.state,"SIGN_PENDING");
+  ports.api.getDocument=finished;
+  const final=await run("refresh");
+  assert.equal(final.signed,true);assert.equal(isAucoSummary(final),true);
+  assert.equal((await run("continue",phone.session.token)).state,"SIGNED");
+  assert.equal(events.filter(x=>x==="POST_SIGN").length,1);
+  assert.equal(events.filter(x=>x==="POST_ID").length,1);
+  assert.equal(events.filter(x=>x==="CHECK_PDF").length,1);
+  assert.doesNotMatch(JSON.stringify(final),/ABCDEF1234567890|DOC1234567|puk_|base64/);
+});
+test("Una respuesta de creación ambigua no permite repetir el cobro",async()=>{
+  for(const which of ["createFace","uploadDocument"]){
+    const {ports,run,share,state}=trial();
+    let count=0;
+    ports.api[which]=async()=>{count++;throw Error("timeout")};
+    const phone=await run("redeem",await share());
+    if(phone.session) await run("continue",phone.session.token);
+    assert.equal(state.row.state,"REVIEW");
+    assert.equal((await run("refresh")).signed,false);
+    assert.equal((await run("share")).mobileLink,undefined);
+    assert.equal(count,1);
+  }
+});
+test("Ninguna señal parcial, alteración del titular o decisión dudosa genera una firma",async()=>{
+  for(const change of ["BLOCKED","REVIEW","INVALIDATED","EXPIRED","altered","alert","failed-reread"]) {
+    const {ports,run,events,start,state}=trial();
+    const secret=await start();
+    let n=0;
+    if(change==="alert")ports.alerted=async()=>true;
+    else if(change==="altered")state.draft.fingerprint="different";
+    else ports.api.getFace=async()=>change==="failed-reread"&&++n===1?{status:"APPROVED",approvedAt:Date.now()}:{status:change};
+    const resp=await run("continue",secret);
+    assert.ok(["REVIEW","BLOCKED"].includes(resp.state));
+    assert.equal(events.includes("POST_SIGN"),false);
+  }
+});
+test("Fallar la integridad final impide avanzar y un QR nuevo revoca la sesión anterior",async()=>{
+  const {ports,run,start,share}=trial();
+  const old=await start();
+  const replacement=await share();
+  await assert.rejects(run("continue",old),/AUCO_ACCESS/);
+  const {session}=await run("redeem",replacement);
+  await run("continue",session.token);
+  ports.verify=async()=>null;
+  assert.equal((await run("continue",session.token)).state,"REVIEW");
+  assert.equal((await run("refresh")).signed,false);
+});
+test("Un fallo temporal permite consultar de nuevo. La identidad contradictoria exige revisión y revoca el enlace",async()=>{
+  const {ports,run,share,state,events}=trial();
+  const ticket=await share();
+  assert.equal(state.row.state,"SHARED");
+  const phone=await run("redeem",ticket);
+  ports.api.getFace=async()=>{throw Error("AUCO_UNAVAILABLE")};
+  await assert.rejects(run("refresh"),/AUCO_UNAVAILABLE/);
+  assert.equal(state.row.state,"FACE_PENDING");
+  ports.api.getFace=async()=>{throw Error("AUCO_MISMATCH")};
+  const result=await run("continue",phone.session.token);
+  assert.equal(result.state,"REVIEW");
+  assert.equal(result.mobileActive,false);
+  await assert.rejects(run("continue",phone.session.token),/AUCO_ACCESS/);
+  assert.equal(events.includes("POST_SIGN"),false);
+});
+test("Nunca entrega al móvil la llave que consulta la compañía",()=>{
+  const puk="puk_"+"e".repeat(32);
+  const settings={NODE_ENV:"production",RAILWAY_ENVIRONMENT_NAME:"production",RAILWAY_SERVICE_NAME:"finserpay-web",
+    AUCO_PRODUCTION_ENABLED:"true",AUCO_PRODUCTION_WEBHOOKS_ENABLED:"true",
+    AUCO_PRODUCTION_WEBHOOK_URL:"https://finserpay.com/api/auco/webhook",
+    AUCO_PRODUCTION_PUBLIC_KEY:puk, AUCO_PRODUCTION_CREATOR:"admin@example.com",
+    AUCO_PRODUCTION_PRIVATE_KEY:"prk_"+"e".repeat(32),AUCO_PRODUCTION_COMPANY_SHA256:"a".repeat(64),
+    AUCO_PRODUCTION_WEBHOOK_SECRET:"a".repeat(43),AUCO_PRODUCTION_STORAGE_KEY:Buffer.alloc(32,2).toString("base64url")};
+  assert.throws(()=>productionKeys(settings),/AUCO_SDK_SCOPE/);
+  assert.throws(()=>productionKeys({...settings,AUCO_PRODUCTION_SDK_PUBLIC_KEY:puk}),/AUCO_SDK_SCOPE/);
+});

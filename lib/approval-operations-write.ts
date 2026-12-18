@@ -159,6 +159,10 @@ async function readCredit(db: Db, id: number, lock = false) {
             AND COALESCE(credit."contratoSnapshot" #>> '{origen,tipo}','')='IMPORTACION_MASIVA')) AS "hasApprovalReview"
     FROM "Credito" credit WHERE credit."id"=$1 ${lock ? "FOR UPDATE OF credit" : ""}`, id);
   if (!rows[0]) throw new ApprovalOperationalError("CREDIT_NOT_FOUND", "Crédito no encontrado.", 404);
+  const snapshot = rows[0].contratoSnapshot as { firma?: { proveedorDigital?: string } } | null;
+  if (snapshot?.firma?.proveedorDigital === "AUCO") {
+    throw new ApprovalOperationalError("AUCO_SIGNED_CREDIT", "Este folio de AUCO no permite modificaciones por FirmaSeguro.", 409);
+  }
   return rows[0];
 }
 async function readDraft(db: Db, id: number, lock = false) {

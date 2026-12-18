@@ -45,7 +45,7 @@ const fullName = "María del Mar  De la Peña Muñoz";
 const scope = { userId: 4, sellerId: 8, sedeId: 3, aliadoId: 7 };
 const imei = "012345678901234";
 
-async function fixture(t) {
+async function fixture(t, aucoState = null) {
   const db = new PGlite();
   t.after(() => db.close());
   await db.exec(`
@@ -123,6 +123,11 @@ async function fixture(t) {
     ensureSolicitudSchema: async () => {}, ensureFirmaSeguroSchema: async () => {},
     expireStaleWith: async () => {}, assertDocumentNotBlacklisted: async () => {},
     lockSolicitudOperationMutation: async () => {}, lockIdentity: async () => {},
+    aucoPhase: async (id, tx) => {
+      assert.equal(id, 11);
+      assert.ok(tx?.$queryRawUnsafe);
+      return aucoState;
+    },
     getUnresolvedDraftDispatch: async () => null,
     supersedeLowerPrioritySameOwnerDrafts: async () => 0,
     findActiveByIdentity: async () => null,
@@ -141,7 +146,7 @@ async function fixture(t) {
     clienteTelefono: payload.clienteTelefono, imei, plataforma: "IPHONE",
     dataCreditoAssessmentId: assessmentId, payload, verifiedDataCreditoFirstSurname,
   });
-  return { db, customer, save, row, input, storedPayload };
+  return { db, customer, save, row, input, storedPayload, setAucoPhase: phase => { aucoState = phase; } };
 }
 
 test("full-name-only autosave removes the query surname and remains valid after reload and before Veriff", async (t) => {
@@ -219,4 +224,36 @@ test("explicit empty component cannot change the identity already retained by a 
   await f.save(f.input({ ...f.storedPayload, clientePrimerApellido: "" }, ""));
   assert.equal((await f.row()).payload.clientePrimerApellido, "PATINO");
   assert.equal((await f.row()).payload.clienteNombre, "PATINO");
+});
+
+test("antes de la firma de AUCO no se aceptan evidencias de entrega ni se permite avanzar al paso 5", async t => {
+  const f = await fixture(t, "FACE_PENDING");
+  const baseline = await f.row();
+  const input = f.input({ ...baseline.payload, aucoState: "SIGNED",
+    fotoEntregaDataUrl: "synthetic", clienteNombre: "Cambio no permitido" });
+  for (const phase of ["READY", "FACE_RESERVED", "FACE_PENDING", "FACE_APPROVED", "SIGN_RESERVED",
+    "SIGN_PENDING", "REVIEW", "BLOCKED"]) {
+    f.setAucoPhase(phase);
+    for (const attack of [{ currentStep: 5 }, { currentStep: 4, payloadScope: "DELIVERY_EVIDENCE" }]) {
+      await assert.rejects(f.save({ ...input, ...attack }),
+        error => error.code === "SOLICITUD_ENVIO_FIRMA_PENDIENTE");
+      assert.deepEqual(await f.row(), baseline, phase);
+    }
+  }
+});
+
+test("AUCO conserva la identidad y los términos al recibir un autoguardado tardío", async t => {
+  const f = await fixture(t, "SIGN_PENDING");
+  const baseline = await f.row();
+  await f.save(f.input({ ...baseline.payload, clienteNombre: "Otro nombre",
+    clienteTelefono: "3000000099", cuotaInicial: 9, montoCreditoTotal: 10, aucoState: "SIGNED" }));
+  const saved = await f.row();
+  for (const field of ["clienteNombre", "clienteTelefono", "clienteDocumento", "imei"]) {
+    // The legacy fixture stores the phone only in its payload. The column is populated from that trusted value.
+    assert.equal(saved[field], baseline.payload[field], field);
+    assert.equal(saved.payload[field], baseline.payload[field], "payload." + field);
+  }
+  for (const field of ["cuotaInicial", "montoCreditoTotal", "aucoState"]) {
+    assert.equal(saved.payload[field], baseline.payload[field], field);
+  }
 });

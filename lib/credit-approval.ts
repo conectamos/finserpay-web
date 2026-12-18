@@ -49,6 +49,7 @@ export type ApprovalAssessment = {
   id: string; score: number | null; offer: unknown; status: string;
 };
 export type ApprovalDocument = {
+  provider?: "AUCO";
   id: number; processUuid: string; status: string; signedDocumentBase64: string | null;
   signedDocumentFileName: string | null; completedAt: Date | null;
 };
@@ -196,7 +197,12 @@ async function readAssessment(db: ApprovalDatabase, credit: ApprovalCredit) {
     ORDER BY "consumedAt" DESC, "id" DESC LIMIT 1`, credit.id, typeof assessmentId === "string" ? assessmentId : null);
   return rows[0] || null;
 }
-async function readDocument(db: ApprovalDatabase, id: number) {
+async function readDocument(db: ApprovalDatabase, credit: ApprovalCredit): Promise<ApprovalDocument | null> {
+  const id = credit.id;
+  if (record(record(credit.contratoSnapshot).firma).proveedorDigital === "AUCO") {
+    const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
+    return readAucoCreditDocument(credit, db);
+  }
   const rows = await db.$queryRawUnsafe<ApprovalDocument[]>(`SELECT "id", "processUuid", "status",
       "signedDocumentBase64", "signedDocumentFileName", "completedAt"
     FROM "FirmaSeguroProcess" WHERE "creditoId" = $1 AND "supersededAt" IS NULL
@@ -217,7 +223,9 @@ function creditApprovalReviewHash(
     financial: record(credit.contratoSnapshot).financiero,
     evidence: APPROVAL_EVIDENCE.map(({ field }) => digest(credit[field])),
     assessment: assessment ? [assessment.id, assessment.score, assessment.offer, assessment.status] : null,
-    firmaSeguro: document ? [document.id, document.processUuid, document.status, iso(document.completedAt), digest(document.signedDocumentBase64)] : null,
+    ...(document?.provider === "AUCO"
+      ? { auco: [document.id, document.processUuid, document.status, iso(document.completedAt), digest(document.signedDocumentBase64)] }
+      : { firmaSeguro: document ? [document.id, document.processUuid, document.status, iso(document.completedAt), digest(document.signedDocumentBase64)] : null }),
   };
   return digest(version === 1 ? stable : {
     ...stable,
@@ -286,7 +294,8 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
   if (!(credit.valorEquipoTotal > credit.cuotaInicial && credit.cuotaInicial >= 0)) blockingReasons.push("Los valores del crédito no permiten liquidación.");
   if (!assessment || !validScore || assessment.status !== "APROBADO") blockingReasons.push("La evaluación de DataCrédito vinculada al crédito no está disponible para revisión.");
   for (const item of evidence) if (!item.available) blockingReasons.push(`Falta evidencia válida: ${item.label}.`);
-  if (!documentAvailable) blockingReasons.push("El documento firmado de FirmaSeguro aún no está disponible.");
+  if (!documentAvailable) blockingReasons.push(record(record(credit.contratoSnapshot).firma).proveedorDigital === "AUCO"
+    ? "El folio de AUCO requiere verificación." : "El documento firmado de FirmaSeguro aún no está disponible.");
   if (recordingBlockedReason) blockingReasons.push(recordingBlockedReason);
   return {
     id: credit.id, folio: credit.folio, numeroCreditoVisible: credit.numeroCreditoVisible || credit.folio, clienteDocumento: credit.clienteDocumento,
@@ -313,7 +322,7 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
       canUpload: canUploadRecording,
       blockedReason: recordingBlockedReason || (recordingRequired ? correctionBlockedReason : null) },
     canApprove: blockingReasons.length === 0 && !approved, blockingReasons, evidence: evidence.map((item) => ({ ...item, href: `${item.href}&revision=${reviewHash}` })), reissue, novelties,
-    capabilities: { canCreateNovelty: correctionBlockedReason === null && novelties.available, canCorrectEvidence: correctionBlockedReason === null, canReissueSignature: correctionBlockedReason === null && documentAvailable && Boolean(document?.processUuid?.trim()),
+    capabilities: { canCreateNovelty: correctionBlockedReason === null && novelties.available, canCorrectEvidence: correctionBlockedReason === null, canReissueSignature: document?.provider !== "AUCO" && correctionBlockedReason === null && documentAvailable && Boolean(document?.processUuid?.trim()),
       canEditData: dataCorrectionBlockedReason === null, correctionBlockedReason, dataCorrectionBlockedReason },
     document: { processUuid: document?.processUuid || null, available: documentAvailable, href: `/api/aprobaciones/${credit.id}/documento`, fileName: document?.signedDocumentFileName || null },
   };
@@ -327,7 +336,7 @@ export async function getCreditApprovalDetail(db: ApprovalDatabase, id: number, 
   const credit = await readCredit(db, id, true);
   const review = await readReview(db, id);
   const assessment = await readAssessment(db, credit);
-  const document = await readDocument(db, id);
+  const document = await readDocument(db, credit);
   const reissue = await getCreditApprovalReissueState(db, id);
   const novelties = await getCreditApprovalNoveltyState(db, id);
   const reviewHashVersion = review?.reviewHashVersion === 1 ? 1 : 2;
@@ -335,7 +344,7 @@ export async function getCreditApprovalDetail(db: ApprovalDatabase, id: number, 
   const approved = isApprovedReview(review);
   const callState = await readCreditApprovalCallState(db, id, review?.revision || 1, reviewHash,
     approved ? review.callRecordingId ?? null : undefined,
-    !approved && document && approvalPdf(document.signedDocumentBase64) &&
+    !approved && document && document.provider !== "AUCO" && approvalPdf(document.signedDocumentBase64) &&
       (document.completedAt || isFirmaSeguroCompletedStatus(document.status))
       ? () => ({ processUuid: document.processUuid,
         missingPdfReviewHash: creditApprovalReviewHash(credit, assessment, { ...document, signedDocumentBase64: null }, reviewHashVersion),
@@ -357,7 +366,7 @@ export async function approveCredit(db: ApprovalDatabase, id: number, input: Ret
   const review = await readReview(db, id, true);
   const canSkipCallRecording = await canApprovalActorSkipCall(db, actor);
   const assessment = await readAssessment(db, credit);
-  const document = await readDocument(db, id);
+  const document = await readDocument(db, credit);
   const reissue = await getCreditApprovalReissueState(db, id);
   const novelties = await getCreditApprovalNoveltyState(db, id);
   const reviewHashVersion = review?.reviewHashVersion === 1 ? 1 : 2;
@@ -365,7 +374,7 @@ export async function approveCredit(db: ApprovalDatabase, id: number, input: Ret
   const approved = isApprovedReview(review);
   const callState = await readCreditApprovalCallState(db, id, review?.revision || 1, reviewHash,
     approved ? review.callRecordingId ?? null : undefined,
-    !approved && document && approvalPdf(document.signedDocumentBase64) &&
+    !approved && document && document.provider !== "AUCO" && approvalPdf(document.signedDocumentBase64) &&
       (document.completedAt || isFirmaSeguroCompletedStatus(document.status))
       ? () => ({ processUuid: document.processUuid,
         missingPdfReviewHash: creditApprovalReviewHash(credit, assessment, { ...document, signedDocumentBase64: null }, reviewHashVersion),
@@ -433,8 +442,8 @@ export async function getApprovalEvidence(db: ApprovalDatabase, id: number, key:
   return image;
 }
 export async function getApprovalDocument(db: ApprovalDatabase, id: number) {
-  await readCredit(db, id);
-  const document = await readDocument(db, id);
+  const credit = await readCredit(db, id);
+  const document = await readDocument(db, credit);
   const bytes = approvalPdf(document?.signedDocumentBase64 || null);
   if (!bytes || !document || !(document.completedAt || isFirmaSeguroCompletedStatus(document.status))) {
     throw new CreditApprovalError("DOCUMENT_NOT_READY", "El documento firmado aún no está disponible.", 409);

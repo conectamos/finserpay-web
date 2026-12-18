@@ -18,7 +18,7 @@ const financial = await jiti.import("../lib/approval-request-financial-correctio
 const evidence = await jiti.import("../lib/approval-request-evidence-correction-core.ts");
 const imeiConfirmation = await jiti.import("../lib/credit-imei-confirmation.ts");
 
-async function fixture(t) {
+async function fixture(t, aucoState = null) {
   const database = new PGlite(); t.after(() => database.close());
   await database.exec(`CREATE TABLE "CreditoBorrador" (
     "id" INTEGER PRIMARY KEY,"estado" TEXT DEFAULT 'ABIERTO',"usuarioId" INTEGER,"vendedorId" INTEGER,"sedeId" INTEGER,
@@ -65,6 +65,14 @@ async function fixture(t) {
   const firmaStorage = { ensureFirmaSeguroSchema: async () => {},
     lockSolicitudOperationMutation: async () => { calls.operationLocks++; }, SOLICITUD_OPERATION_LOCK_NAMESPACE: 9001 };
   const storage = load("lib/solicitudes-storage.ts", {
+    "@/lib/auco/evidence": {
+      aucoPhase: async (id, tx) => {
+        assert.equal(id, state.draft.id);
+        assert.ok(tx?.$queryRawUnsafe);
+        return aucoState;
+      },
+      assignNewDraft: async () => assert.fail("No se debe reasignar un borrador existente"),
+    },
     "@/lib/datacredito/percentage-control-storage": {},
     "@/lib/datacredito/risk-exception-display-sql": { activeRiskExceptionSql: () => "false" },
     "@/lib/datacredito/paid-credit-case-display-sql": { activePaidCreditCaseSql: () => "false" },
@@ -177,4 +185,14 @@ test("retomar sin id una solicitud corregida exige su id y no altera paso ni dat
     assert.deepEqual(await f.read(), before);
     assert.equal(f.calls.mutations, 0);
   }
+});
+
+test("una asignación AUCO en conflicto con FirmaSeguro impide sobrescribir la corrección", async t => {
+  const f = await fixture(t, "SIGN_PENDING");
+  const baseline = await f.read();
+  const update = { ...f.incoming(), currentStep: 4 };
+  await assert.rejects(f.storage.saveSolicitudDraft(update),
+    error => error.code === "SOLICITUD_ENVIO_FIRMA_PENDIENTE");
+  assert.equal(f.calls.mutations, 0);
+  assert.deepEqual(await f.read(), baseline);
 });

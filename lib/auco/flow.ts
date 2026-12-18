@@ -1,0 +1,192 @@
+import type { AucoCreditClient } from "./client";
+import type { AucoSummary } from "./summary";
+import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
+import { digest, matchesGrant, newGrant, type Receipt, type Row, type Phase } from "./record";
+import { origin } from "./config";
+import QRCode from "qrcode";
+
+type Signer={name:string;identification:string;email:string;phone:string};
+type Upload=Parameters<AucoCreditClient["uploadDocument"]>[0];
+export type Action="share"|"refresh"|"redeem"|"continue";
+export type Prepared={
+  snapshot:Record<string,unknown>; signer:Signer; fingerprint:string;
+  render:()=>Promise<{bytes:Buffer;sha256:string;folio:string;fileName:string;position:Upload["position"]}>;
+};
+type Port={
+  api:AucoCreditClient; sdk:string;
+  save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
+  authorize:()=>Promise<void>;
+  alerted:(row:Row)=>Promise<boolean>;
+  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer)=>Promise<Buffer|null>;
+};
+
+export function summary(row:Row,receipt?:Receipt):AucoSummary {
+  const seal=readFinancingTermsSeal(receipt?.snapshot.financialTermsSeal);
+  const signed=row.state==="SIGNED" && !!receipt?.signed && !!receipt.identityAt && !!seal;
+  const state=row.state==="SIGNED" && !signed?"REVIEW":row.state;
+  return {
+    provider:"AUCO",state,processUuid:row.processUuid,revision:row.revision,
+    signed,identityApproved:!!receipt?.identityAt && state!=="BLOCKED" && state!=="REVIEW",
+    mobileActive:!!receipt?.mobile && receipt.mobile.expires>Date.now() && !signed,
+    ticketActive:!!receipt?.ticket && receipt.ticket.expires>Date.now(),
+    verifying:state==="SIGN_PENDING" && !!receipt?.verifyingSince,
+    folio:receipt?.original?.folio,
+    ...(signed && seal?{financialTermsChecksum:seal.checksum,remission:creditRemissionFromSignedSnapshot(seal.snapshot)}:{}),
+  };
+}
+
+type Result=AucoSummary & {
+  qr?:string; mobileLink?:string; mobilePhone?:string; expiresAt?:number;
+  frame?:{kind:"face";code:string;publicKey:string}|{kind:"sign";code:string};
+  session?:{token:string;expires:number};
+};
+export async function transition(input:{
+  row:Row; receipt?:Receipt; action:Action; actorId:number; draft:Prepared; token?:string;
+},ports:Port):Promise<Result> {
+  const {draft,action,token}=input;
+  let row=input.row;
+  const receipt:Receipt=input.receipt?structuredClone(input.receipt):{
+    actorId:input.actorId,startedAt:Date.now(),fingerprint:draft.fingerprint,snapshot:draft.snapshot,
+    documentNumber:draft.signer.identification,fullName:draft.signer.name,
+    email:draft.signer.email,phone:draft.signer.phone,
+  };
+  const current=()=>summary(row,receipt);
+  const move=async(state:Phase)=>{
+    if(state==="REVIEW"||state==="BLOCKED") {
+      delete receipt.ticket;
+      delete receipt.mobile;
+    }
+    row=await ports.save(row,state,receipt);
+    return current();
+  };
+  const deadline=receipt.startedAt+86400000;
+  const mobile=action==="redeem"||action==="continue";
+  if(mobile&&!matchesGrant(token,action==="redeem"?receipt.ticket:receipt.mobile)) throw Error("AUCO_ACCESS");
+  if(row.creditoId!==null || ["SIGNED","BLOCKED","REVIEW","SIGN_RESERVED","FACE_RESERVED"].includes(row.state)) return current();
+  if(receipt.fingerprint!==draft.fingerprint || receipt.documentNumber!==draft.signer.identification ||
+      receipt.fullName!==draft.signer.name || receipt.phone!==draft.signer.phone || receipt.email!==draft.signer.email ||
+      await ports.alerted(row)) return move("REVIEW");
+  if(Date.now()>=deadline) return move("BLOCKED");
+  const person={reference:row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName};
+  const frame=():Result=>{
+    if(row.state==="FACE_PENDING"&&receipt.face) return {...current(),frame:{kind:"face",code:receipt.face,publicKey:ports.sdk}};
+    if(row.state==="SIGN_PENDING"&&receipt.signature && !receipt.verifyingSince) {
+      return {...current(),frame:{kind:"sign",code:receipt.signature.code+receipt.signature.signerId}};
+    }
+    return current();
+  };
+  if(action==="share") {
+    if(receipt.verifyingSince) return current();
+    await ports.authorize();
+    const {token:raw,grant}=newGrant(300000,deadline);
+    const mobileLink=origin+"/auco/movil#"+raw;
+    const qr=await QRCode.toDataURL(mobileLink,{width:360,margin:4,errorCorrectionLevel:"M"});
+    delete receipt.mobile;
+    receipt.ticket=grant;
+    await move(row.state === "READY" ? "SHARED" : row.state);
+    return {...current(),qr,mobileLink,mobilePhone:receipt.phone,expiresAt:grant.expires};
+  }
+
+  // A signed URL, an iframe message or a webhook never substitutes the provider reads.
+  async function readProvider<T>(pending:Promise<T>) {
+    try { return await pending; }
+    catch (error) {
+      if (!(error instanceof Error) || !/^AUCO_(?:MISMATCH|SIGNER_CONFIG|SCHEMA|URL|INPUT)$/.test(error.message)) throw error;
+      await move("REVIEW");
+      return null;
+    }
+  }
+  const checkFace=async()=>{
+    if(!receipt.face) throw Error("AUCO_ORDER");
+    const face=await readProvider(ports.api.getFace({...person,code:receipt.face}));
+    if(!face) return false;
+    if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;
+    if(face.status!=="APPROVED") {
+      await move(["INVALIDATED","BLOCKED","EXPIRED"].includes(face.status)?"BLOCKED":"REVIEW");
+      return false;
+    }
+    const at="approvedAt" in face ? face.approvedAt : undefined;
+    if(typeof at!=="number"||!Number.isSafeInteger(at)||at<receipt.startedAt||at>Date.now()+60000||
+        (receipt.identityAt && at!==receipt.identityAt)) {
+      await move("REVIEW");
+      return false;
+    }
+    if(!receipt.identityAt) {
+      receipt.identityAt=at;
+      await move("FACE_APPROVED");
+    }
+    return true;
+  };
+
+  if(action==="redeem") {
+    const session=newGrant(1800000,deadline);
+    delete receipt.ticket;
+    receipt.mobile=session.grant;
+    receipt.consentAt=Date.now();
+    if(row.state==="SHARED") {
+      await ports.authorize();
+      // Reservation commits before the remote POST. Ambiguous replies are never replayed.
+      await move("FACE_RESERVED");
+      try {
+        receipt.face=(await ports.api.createFace(person)).code;
+      } catch {return move("REVIEW")}
+      await move("FACE_PENDING");
+    } else await move(row.state);
+    return {...frame(),session:{token:session.token,expires:session.grant.expires}};
+  }
+
+  if(!receipt.face) return current();
+  if(row.state==="FACE_PENDING") {
+    if(!await checkFace()) return mobile?frame():current();
+  }
+  // Only a current mobile session may advance a verified identity to a paid signature.
+  if(row.state==="FACE_APPROVED" && action==="continue") {
+    if(!await checkFace())return current();
+    await ports.authorize();
+    const folio=await draft.render();
+    const expected=readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
+    const now=readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
+    if(!expected||!now||expected.checksum!==now.checksum||folio.folio!==expected.snapshot.folio||
+        digest(folio.bytes)!==folio.sha256||!matchesGrant(token,receipt.mobile)||await ports.alerted(row)) return move("REVIEW");
+    receipt.original={folio:folio.folio,name:folio.fileName,bytes:folio.bytes.toString("base64"),sha:folio.sha256};
+    await move("SIGN_RESERVED");
+    try {
+      receipt.signature=await ports.api.uploadDocument({...person,phone:receipt.phone,email:receipt.email,
+        pdf:folio.bytes,documentName:folio.fileName,position:folio.position});
+    } catch {return move("REVIEW")}
+    if(receipt.signature.signerId.length!==2)return move("REVIEW");
+    await move("SIGN_PENDING");
+    return frame();
+  }
+  if(row.state!=="SIGN_PENDING") return current();
+  const {original,signature}=receipt;
+  if(!original||!signature||!receipt.identityAt) return move("REVIEW");
+  const result=await readProvider(ports.api.getDocument({...person,...signature,phone:receipt.phone,email:receipt.email,originalSha256:original.sha}));
+  if(!result)return current();
+  if(["BLOCK","REJECT"].includes(result.signerStatus)||["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED");
+  if(result.status==="REVIEW"||result.signerStatus==="REVIEW") return move("REVIEW");
+  const wait=async()=>{
+    if(!receipt.verifyingSince) {
+      receipt.verifyingSince=Date.now();
+      await move("SIGN_PENDING");
+    }
+    return Date.now()-receipt.verifyingSince>10*60000?move("REVIEW"):current();
+  };
+  if(result.status==="CREATED"&&result.signerStatus!=="FINISH"&&!receipt.verifyingSince) return mobile?frame():current();
+  if(result.status!=="FINISH"||result.signerStatus!=="FINISH"||!result.url)return wait();
+  const trail=await readProvider(ports.api.getRoadmap(signature));
+  if(!trail)return current();
+  if(trail.review)return move("REVIEW");
+  if(!trail.signed)return wait();
+  if(!await checkFace())return current();
+  const source=Buffer.from(original.bytes,"base64");
+  if(digest(source)!==original.sha)return move("REVIEW");
+  const pdf=await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer);
+  if(!pdf || await ports.alerted(row))return move("REVIEW");
+  receipt.signed={bytes:pdf.toString("base64"),sha:digest(pdf),at:Date.now()};
+  delete receipt.ticket;
+  delete receipt.verifyingSince;
+  // Keep the short-lived cookie lookup for a phone that returns after the webhook.
+  return move("SIGNED");
+}

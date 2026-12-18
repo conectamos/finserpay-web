@@ -49,6 +49,7 @@ import {
 type Database = typeof prisma | Prisma.TransactionClient;
 
 type EnrollmentCaseRow = {
+  aucoAssigned: boolean;
   solicitudId: number;
   currentStep: number;
   usuarioId: number;
@@ -96,6 +97,7 @@ type ReviewRow = {
 };
 
 type ReviewWithDraftScopeRow = ReviewRow & {
+  aucoAssigned: boolean;
   draftUsuarioId: number;
   draftVendedorId: number | null;
   draftSedeId: number;
@@ -772,6 +774,19 @@ async function hasAuthorizedVeriffApprovalForEnrollment(
   );
 }
 
+async function hasAuthorizedIdentityForEnrollment(
+  input: Parameters<typeof hasAuthorizedVeriffApprovalForEnrollment>[0] & {
+    imei: string; aucoAssigned: boolean;
+  }, database: Database, lock = false,
+) {
+  if (!input.aucoAssigned) return hasAuthorizedVeriffApprovalForEnrollment(input, database, lock);
+  const { getAucoEvidenceForDraft } = await import("@/lib/auco/evidence");
+  const { verifiedAucoContract } = await import("@/lib/auco/credit-close");
+  return Boolean(verifiedAucoContract(await getAucoEvidenceForDraft(input.solicitudId, database), {
+    draftId: input.solicitudId, creditId: null, document: input.document, imei: input.imei,
+  }));
+}
+
 function authoritativeFirmaSeguroWhere(draftAlias: "d" | "draft") {
   return `
     EXISTS (
@@ -854,16 +869,25 @@ const APPROVED_IPHONE_CASE_WHERE = `
   AND dc."aliadoId" IS NOT DISTINCT FROM aliado."id"
 `;
 
+// The join chooses a single workflow even if AUCO is later disabled. A signed
+// row is only a candidate. The server validates its sealed receipt afterwards.
+function enrollmentSignatureWhere(alias: "d" | "draft") {
+  return `(CASE WHEN auco."draftId" IS NOT NULL
+    THEN auco."state"='SIGNED' AND auco."completedAt" IS NOT NULL AND auco."creditoId" IS NULL
+    ELSE ${authoritativeFirmaSeguroWhere(alias)} END)`;
+}
+
 const ACTIVE_IPHONE_CASE_WHERE = `
   d."estado" = 'ABIERTO'
   AND d."creditoId" IS NULL
   AND d."currentStep" >= 5
   AND COALESCE(d."expiresAt", d."createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
-  AND ${authoritativeFirmaSeguroWhere("d")}
+  AND ${enrollmentSignatureWhere("d")}
   AND ${APPROVED_IPHONE_CASE_WHERE}
 `;
 
 const ACTIVE_IPHONE_CASE_JOINS = `
+  LEFT JOIN public."AucoFactoryProcess" auco ON auco."draftId" = d."id"
   INNER JOIN "DataCreditoAssessment" dc
     ON dc."id" = d."dataCreditoAssessmentId"
   LEFT JOIN "Sede" sede ON sede."id" = d."sedeId"
@@ -1241,6 +1265,7 @@ async function findIphoneEnrollmentCaseInDatabase(input:{document:string;imei:st
   const rows = await database.$queryRawUnsafe<EnrollmentCaseRow[]>(
     `
       SELECT d."id" AS "solicitudId", d."currentStep", d."usuarioId",
+        auco."draftId" IS NOT NULL AS "aucoAssigned",
         d."vendedorId", d."sedeId", aliado."id" AS "aliadoId", d."clienteNombre",
         d."clienteDocumento", d."imei",
         NULLIF(d."payload"->>'equipoMarca', '') AS "equipoMarca",
@@ -1269,7 +1294,8 @@ async function findIphoneEnrollmentCaseInDatabase(input:{document:string;imei:st
   if (rows.length > 1) return { kind: "AMBIGUOUS" };
   const eligibleRows: EnrollmentCaseRow[] = [];
   for (const candidate of rows) {
-    const veriffApproved = await hasAuthorizedVeriffApprovalForEnrollment({
+    const identityApproved = await hasAuthorizedIdentityForEnrollment({
+      aucoAssigned: candidate.aucoAssigned, imei: input.imei,
       solicitudId: candidate.solicitudId,
       usuarioId: candidate.usuarioId,
       vendedorId: candidate.vendedorId,
@@ -1277,7 +1303,7 @@ async function findIphoneEnrollmentCaseInDatabase(input:{document:string;imei:st
       aliadoId: candidate.aliadoId,
       document: input.document,
     },database);
-    if (veriffApproved) eligibleRows.push(candidate);
+    if (identityApproved) eligibleRows.push(candidate);
   }
   if (rows.length > 0 && eligibleRows.length === 0) {
     return { kind: "NOT_READY" };
@@ -1366,6 +1392,7 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
   const rows = await database.$queryRawUnsafe<ReviewWithDraftScopeRow[]>(
     `
       SELECT review."id"::text, review."solicitudId", review."decision",
+        auco."draftId" IS NOT NULL AS "aucoAssigned",
         review."checklistVersion", review."checklist", review."documentHash",
         review."imeiHash", review."checklistHash", review."analystName",
         review."analystExternalId", review."identityKeyVersion",
@@ -1378,6 +1405,7 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
         aliado."id" AS "draftAliadoId"
       FROM "IphoneEnrollmentReview" review
       INNER JOIN "CreditoBorrador" draft ON draft."id" = review."solicitudId"
+      LEFT JOIN public."AucoFactoryProcess" auco ON auco."draftId" = draft."id"
       LEFT JOIN "Sede" sede ON sede."id" = draft."sedeId"
       LEFT JOIN "Aliado" aliado ON aliado."id" = sede."aliadoId"
       WHERE review."solicitudId" = $1
@@ -1387,7 +1415,7 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
         AND regexp_replace(COALESCE(draft."clienteDocumento", ''), '[^0-9]', '', 'g') = $2
         AND regexp_replace(COALESCE(draft."imei", ''), '[^0-9]', '', 'g') = $3
         AND UPPER(COALESCE(draft."plataforma", '')) = 'IPHONE'
-        AND ${authoritativeFirmaSeguroWhere("draft")}
+        AND ${enrollmentSignatureWhere("draft")}
       LIMIT 1
     `,
     input.solicitudId,
@@ -1397,8 +1425,9 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
   );
   const row = rows[0];
   if (!row) return null;
-  const veriffApproved = await hasAuthorizedVeriffApprovalForEnrollment(
+  const identityApproved = await hasAuthorizedIdentityForEnrollment(
     {
+      aucoAssigned: row.aucoAssigned, imei: input.imei,
       solicitudId: row.solicitudId,
       usuarioId: row.draftUsuarioId,
       vendedorId: row.draftVendedorId,
@@ -1409,7 +1438,7 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
     database
   );
   if (
-    !veriffApproved ||
+    !identityApproved ||
     !hasValidReviewAccessProvenance(row) ||
     !hasValidReviewChecklistIntegrity(row) ||
     row.documentHash.trim() !== hashIphoneEnrollmentDocument(input.document) ||
@@ -1541,6 +1570,7 @@ export async function approveIphoneEnrollmentCaseInTransaction(input:IphoneEnrol
     const rows = await transaction.$queryRawUnsafe<EnrollmentCaseRow[]>(
       `
         SELECT d."id" AS "solicitudId", d."currentStep", d."usuarioId",
+          auco."draftId" IS NOT NULL AS "aucoAssigned",
           d."vendedorId", d."sedeId", aliado."id" AS "aliadoId", d."clienteNombre",
           d."clienteDocumento", d."imei",
           NULLIF(d."payload"->>'equipoMarca', '') AS "equipoMarca",
@@ -1570,8 +1600,9 @@ export async function approveIphoneEnrollmentCaseInTransaction(input:IphoneEnrol
     }
     const document = String(row.clienteDocumento || "").replace(/\D/g, "");
     const imei = String(row.imei || "").replace(/\D/g, "");
-    const veriffApproved = await hasAuthorizedVeriffApprovalForEnrollment(
+    const identityApproved = await hasAuthorizedIdentityForEnrollment(
       {
+        aucoAssigned: row.aucoAssigned, imei,
         solicitudId: row.solicitudId,
         usuarioId: row.usuarioId,
         vendedorId: row.vendedorId,
@@ -1582,7 +1613,7 @@ export async function approveIphoneEnrollmentCaseInTransaction(input:IphoneEnrol
       transaction,
       true
     );
-    if (!veriffApproved) {
+    if (!identityApproved) {
       throw new IphoneEnrollmentApprovalError(
         "CASE_NOT_AVAILABLE",
         "La validacion facial ya no autoriza esta solicitud para enrolamiento."

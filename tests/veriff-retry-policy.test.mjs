@@ -88,14 +88,18 @@ test("la fabrica usa modal real en el paso 3 y muestra los datos tras DataCrédi
   assert.match(source, /function IdentityValidationDialog/);
   assert.match(source, /aria-modal="true"/);
   assert.match(source, /alt="QR para validar la identidad del cliente"/);
-  assert.match(source, /Continuar con la firma/);
+  const dialog = await readProjectFile("app/dashboard/creditos/veriff-identity-dialog.tsx");
+  assert.match(source, /<VeriffIdentityDialog[\s\S]*?onContinue=\{continueIdentityToSignature\}/);
+  assert.match(dialog, /Continuar a firma/);
   assert.match(
     source,
     /const clienteFormUnlocked\s*=\s*dataCreditoFlowReady/
   );
   assert.match(source, /const showIdentityClientForm\s*=\s*clienteFormUnlocked/);
-  assert.match(source, />\s*Información del cliente\s*</);
-  assert.match(source, /id="fp-identity-client-details"/);
+  const customer = await readProjectFile("app/dashboard/creditos/customer-details-form.tsx");
+  assert.match(source, /showIdentityClientForm \? \(\s*<CustomerDetailsForm/);
+  assert.match(customer, />\s*Datos del cliente\s*</);
+  assert.match(customer, /id="fp-identity-client-details"/);
   assert.match(source, /Telefono aprobado/);
 });
 
@@ -106,6 +110,9 @@ test("estado civil y estrato se conservan en el borrador", async () => {
 
   assert.match(source, /clienteEstadoCivil,/);
   assert.match(source, /clienteEstrato,/);
-  assert.match(source, />\s*Estado civil\s*</);
-  assert.match(source, />\s*Estrato\s*</);
+  const customer = await readProjectFile("app/dashboard/creditos/customer-details-form.tsx");
+  assert.match(source, /setClienteEstadoCivil\(value\("clienteEstadoCivil"\)\)/);
+  assert.match(source, /setClienteEstrato\(value\("clienteEstrato"\)\)/);
+  assert.match(customer, /field\("clienteEstadoCivil", "Estado civil", props.maritalOptions\)/);
+  assert.match(customer, /field\("clienteEstrato", "Estrato", props.strata.map\(/);
 });
