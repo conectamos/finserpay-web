@@ -23,7 +23,7 @@ function resolveAllowedDevOrigins() {
 const nextConfig: NextConfig = {
   output: "standalone",
   allowedDevOrigins: resolveAllowedDevOrigins(),
-  serverExternalPackages: ["ssh2-sftp-client", "ssh2", "pdfkit", "playwright", "playwright-core"],
+  serverExternalPackages: ["ssh2-sftp-client", "ssh2", "pdfkit", "pdfjs-dist", "playwright", "playwright-core"],
   async headers() {
     const noStoreHeaders = [
       {
@@ -57,6 +57,17 @@ const nextConfig: NextConfig = {
           { key: "X-Frame-Options", value: "DENY" },
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+        ],
+      },
+      {
+        source: "/auco/movil",
+        headers: [
+          { key: "Cache-Control", value: "private, no-store" },
+          { key: "Referrer-Policy", value: "same-origin" },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
+          { key: "Permissions-Policy", value: 'camera=(self "https://veriface.auco.ai" "https://sign.auco.ai"), microphone=(), geolocation=()' },
+          { key: "Content-Security-Policy", value: "default-src 'self'; frame-src https://veriface.auco.ai https://sign.auco.ai; frame-ancestors 'none'; base-uri 'none'; connect-src 'self'; form-action 'self'; img-src 'self' data: blob:; object-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:" },
         ],
       },
       {

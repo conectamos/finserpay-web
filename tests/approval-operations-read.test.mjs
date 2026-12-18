@@ -32,6 +32,11 @@ runInNewContext(compiled, {
   require(name) {
     if (name === "server-only") return {};
     if (name === "@/lib/prisma") return { default: {} };
+    if (name === "@/lib/auco/credit-close") return {
+      readAucoCreditDocument: async credit => credit.id === 9
+        ? { processUuid: "auco-linked", completedAt: new Date(stamp), signedDocumentBase64: "never-expose" }
+        : null,
+    };
     if (name === "@/lib/firmaseguro-portal-rollout") return rollout.exports;
     if (name === "@/lib/credit-amortization-contract") return {
       readFinancingTermsSeal: value => value ? { checksum: "a".repeat(64) } : null,
@@ -54,6 +59,28 @@ runInNewContext(compiled, {
 const read = loaded.exports;
 const plain = value => JSON.parse(JSON.stringify(value));
 const stamp = "2026-10-03T14:00:00.000Z";
+
+test("el expediente AUCO refleja la verificación sin exponer el PDF ni ofrecer acciones de FirmaSeguro", async () => {
+  for (const id of [9, 10]) {
+    const db = { $queryRawUnsafe: async sql => {
+      assert.doesNotMatch(sql, /FirmaSeguroProcess/);
+      if (sql.includes('FROM "Credito" credit')) return [{
+        id, folio: "FC-9", clienteNombre: "Prueba", estado: "GENERADO", equipoMarca: "APPLE",
+        contratoSnapshot: { firma: { proveedorDigital: "AUCO" } }, hasFinishedDraft: true,
+        hasAllySettlement: false, hasApprovalReview: true, createdAt: stamp, updatedAt: stamp,
+      }];
+      return [];
+    } };
+    const item = await read.getOperationalCase("CREDIT", id, db);
+    assert.equal(item.signature.status, id === 9 ? "SIGNED" : "TECHNICAL_ERROR");
+    assert.equal(item.signature.signedAt, id === 9 ? stamp : null);
+    assert.equal(item.capabilities.preSettlementApprovalCreditId, id === 9 ? 9 : null);
+    for (const [key, value] of Object.entries(item.capabilities)) {
+      if (key.startsWith("can")) assert.equal(value, false, key);
+    }
+    assert.doesNotMatch(JSON.stringify(item), /never-expose/);
+  }
+});
 
 test("la búsqueda operativa parametriza cédula, número e IMEI sin leer condiciones financieras", async () => {
   const calls = [];

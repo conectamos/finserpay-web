@@ -46,7 +46,7 @@ const noveltyCore = loadApprovalModule("lib/credit-approval-novelty-core.ts", {
 export const noveltyState = loadApprovalModule("lib/credit-approval-novelty-state.ts", {
   "@/lib/credit-approval-errors": approvalErrors, "@/lib/credit-approval-novelty-core": noveltyCore,
 });
-export const service = loadApprovalModule("lib/credit-approval.ts", {
+export const loadApprovalService = (extra = {}) => loadApprovalModule("lib/credit-approval.ts", {
   "@/lib/credit-factory": creditFactory,
   "@/lib/colombia-locations": colombiaLocations,
   "@/lib/credit-approval-call-state": callState,
@@ -59,7 +59,9 @@ export const service = loadApprovalModule("lib/credit-approval.ts", {
   "@/lib/ally-payments-core": paymentsCore,
   "@/lib/credit-contract-imei": contractImei,
   "@/lib/firmaseguro": { isFirmaSeguroCompletedStatus: (status) => status === "COMPLETED" },
+  ...extra,
 });
+export const service = loadApprovalService();
 export const roles = loadApprovalModule("lib/roles.ts");
 export const plain = (value) => JSON.parse(JSON.stringify(value));
 export const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yFusAAAAASUVORK5CYII=";

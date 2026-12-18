@@ -328,6 +328,9 @@ export async function POST(request: Request) {
       );
     }
     const lockedPlatform = String(draft.plataforma || "").trim().toUpperCase();
+    if (await (await import("@/lib/auco/evidence")).isAucoAssigned(draftId)) {
+      return NextResponse.json({ ok:false, code:"AUCO_ASSIGNED", error:"Esta solicitud usa AUCO. Actualiza la página para continuar." }, {status:409});
+    }
     await requireDraftImeiConfirmation(draftId);
     await assertDocumentNotBlacklisted(clienteDocumento);
     if (!["ANDROID", "IPHONE"].includes(lockedPlatform)) {

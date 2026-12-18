@@ -1,4 +1,5 @@
 import type { DataCreditoIdentity } from "@/lib/datacredito/identity";
+import type { VerifiedAucoContract } from "@/lib/auco/credit-close";
 import { CREDIT_CLIENT_REDACTED_FIELDS, type CreditClientRedactedField } from "@/lib/credit-client-data-visibility";
 import type { CreditRiskAuthorization } from "@/lib/datacredito/risk-exception";
 import { FirmaSeguroFullNameIdentityError, readFirmaSeguroFullNameIdentity } from "@/lib/datacredito/firmaseguro-identity";
@@ -203,6 +204,13 @@ class VeriffValidationFinalizationError extends Error {
   ) {
     super(message);
     this.name = "VeriffValidationFinalizationError";
+  }
+}
+
+class AucoFinalizationError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "AucoFinalizationError";
   }
 }
 
@@ -418,6 +426,7 @@ type CreditCreateBody = {
   frecuenciaPago?: string;
   firmaSeguroPasoContratos?: boolean;
   firmaSeguroProcessUuid?: string;
+  aucoProcessUuid?: string;
   imei?: string;
   montoCredito?: number | string;
   pagareAceptado?: boolean;
@@ -1227,6 +1236,41 @@ export async function POST(req: Request) {
     const preloadedFirmaSeguroProcessUuid = sanitizeText(
       body.firmaSeguroProcessUuid
     );
+    const requestedAucoProcess = sanitizeText(body.aucoProcessUuid);
+    let aucoContract: VerifiedAucoContract | null = null;
+    const activeDraft = preloadedSolicitudId
+      ? await getActiveSolicitudCreditContext(preloadedSolicitudId, false, true)
+      : null;
+    if (activeDraft?.aucoAssigned) {
+      if (!canOperateSolicitudContext({ central: adminCentral, admin: allySalesAdmin, userId: user.id,
+        viewerAllyId: user.aliadoId, seller: sellerSession, owner: activeDraft })) {
+        return NextResponse.json({ code: "SOLICITUD_NO_AUTORIZADA", error: "Solicitud no autorizada" }, { status: 403 });
+      }
+      if (!requestedAucoProcess || body.firmaSeguroPasoContratos || preloadedFirmaSeguroProcessUuid ||
+          body.veriffValidationId || (body.clienteDocumento && !documentValuesMatch(activeDraft.clienteDocumento, sanitizeText(body.clienteDocumento)))) {
+        throw new AucoFinalizationError("AUCO_CURRENT_PROCESS_REQUIRED", "Usa el proceso de AUCO vigente de esta solicitud.");
+      }
+      const { getAucoEvidenceForDraft } = await import("@/lib/auco/evidence");
+      const { verifiedAucoContract } = await import("@/lib/auco/credit-close");
+      const evidence = await getAucoEvidenceForDraft(activeDraft.id);
+      aucoContract = verifiedAucoContract(evidence, { draftId: activeDraft.id, creditId: null,
+        processUuid: requestedAucoProcess, document: activeDraft.clienteDocumento || "", imei: activeDraft.imei || "" });
+      if (!evidence || !aucoContract) {
+        throw new AucoFinalizationError("AUCO_VERIFIED_CONTRACT_REQUIRED",
+          "La identidad y el folio firmado de esta solicitud deben quedar verificados en AUCO antes del cierre.");
+      }
+      authoritativeSignedTerms = aucoContract.seal;
+      hasAuthoritativeSignedIdentity = true;
+      body = buildSignedCreditClosePayload(evidence.draftPayload, body as unknown as Record<string, unknown>,
+        aucoContract.seal.snapshot as unknown as Record<string, unknown>) as CreditCreateBody;
+      // Never interpret a legacy key from the historical snapshot as proof.
+      delete body.veriffValidationId;
+      delete body.firmaSeguroPasoContratos;
+      delete body.firmaSeguroProcessUuid;
+      delete body.contratoFirmaDataUrl;
+    } else if (requestedAucoProcess && (!preloadedSolicitudId || activeDraft)) {
+      throw new AucoFinalizationError("AUCO_ASSIGNMENT_MISMATCH", "Esta solicitud no está vinculada a ese proceso de AUCO.");
+    }
     if (
       Boolean(body.firmaSeguroPasoContratos) &&
       preloadedSolicitudId &&
@@ -1315,9 +1359,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const solicitudContext = requestedSolicitudId
-      ? await getActiveSolicitudCreditContext(requestedSolicitudId)
-      : null;
+    const solicitudContext = activeDraft;
     if (requestedSolicitudId && !solicitudContext) {
       const finalizedSolicitud =
         await getFinalizedSolicitudCreditContext(requestedSolicitudId);
@@ -1555,7 +1597,7 @@ export async function POST(req: Request) {
       }
 
       const lockedSolicitud =
-        await getActiveSolicitudCreditContext(requestedSolicitudId);
+        await getActiveSolicitudCreditContext(requestedSolicitudId, false, true);
       if (
         !lockedSolicitud ||
         !canOperateSolicitudContext({
@@ -1639,6 +1681,19 @@ export async function POST(req: Request) {
       }
 
       await requireDraftImeiConfirmation(requestedSolicitudId);
+      if (Boolean(lockedSolicitud.aucoAssigned) !== Boolean(aucoContract)) {
+        throw new AucoFinalizationError("AUCO_ASSIGNMENT_CHANGED", "Actualiza la solicitud para comprobar su proveedor vigente.");
+      }
+      if (aucoContract) {
+        const { getAucoEvidenceForDraft } = await import("@/lib/auco/evidence");
+        const { verifiedAucoContract } = await import("@/lib/auco/credit-close");
+        const locked = verifiedAucoContract(await getAucoEvidenceForDraft(requestedSolicitudId),
+          { draftId: requestedSolicitudId, creditId: null, processUuid: aucoContract.processUuid,
+            document: clienteDocumento, imei, signedHash: aucoContract.signedHash });
+        if (!locked || locked.revision !== aucoContract.revision || locked.seal.checksum !== aucoContract.seal.checksum) {
+          throw new AucoFinalizationError("AUCO_EVIDENCE_CHANGED", "La evidencia de AUCO cambió durante el cierre. Actualiza la solicitud.");
+        }
+      }
       const currentFirmaSeguroProcess =
         await getLatestFirmaSeguroProcessByDraft(requestedSolicitudId);
       const firmaSeguroWorkflowStarted = Boolean(
@@ -2067,8 +2122,10 @@ export async function POST(req: Request) {
     if (signedTermsSnapshot && !firstPaymentResolution.signedDateMatches) {
       return NextResponse.json(
         {
-          code: "FIRMASEGURO_FIRST_PAYMENT_DATE_STALE",
-          error:
+          code: aucoContract ? "AUCO_FIRST_PAYMENT_DATE_STALE" : "FIRMASEGURO_FIRST_PAYMENT_DATE_STALE",
+          error: aucoContract
+            ? "La fecha del primer pago cambió. Se requiere un nuevo folio firmado en AUCO."
+            :
             "La fecha del primer pago cambio antes de activar el credito. Conservamos el documento anterior y debes enviar uno nuevo a FirmaSeguro.",
           expectedFirstPaymentDate: firstPaymentResolution.dateKey,
           signedFirstPaymentDate: firstPaymentResolution.signedDateKey,
@@ -2078,9 +2135,12 @@ export async function POST(req: Request) {
     }
     const fechaPrimerPago = firstPaymentResolution.date;
     const firmaSeguroPasoContratos = Boolean(body.firmaSeguroPasoContratos);
-    if (creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" && !firmaSeguroPasoContratos) {
-      return NextResponse.json({ code: "CREDIT_RISK_EXCEPTION_SIGNATURE_REQUIRED",
-        error: "La autorización interna exige completar FirmaSeguro antes de cerrar este crédito." }, { status: 409 });
+    const hasSignedContract = Boolean(aucoContract) || firmaSeguroPasoContratos;
+    if (!aucoContract) {
+      if (creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" && !firmaSeguroPasoContratos) {
+        return NextResponse.json({ code: "CREDIT_RISK_EXCEPTION_SIGNATURE_REQUIRED",
+          error: "La autorización interna exige completar FirmaSeguro antes de cerrar este crédito." }, { status: 409 });
+      }
     }
     const firmaSeguroProcessUuid = sanitizeText(body.firmaSeguroProcessUuid);
     let firmaSeguroProcess:
@@ -2156,7 +2216,7 @@ export async function POST(req: Request) {
     }
 
     const contratoAceptado =
-      Boolean(body.contratoAceptado) || firmaSeguroPasoContratos;
+      Boolean(body.contratoAceptado) || hasSignedContract;
     const contratoFirmaDataUrl = sanitizeImageDataUrl(body.contratoFirmaDataUrl);
     const contratoFotoDataUrl = isIphoneCredit
       ? await sanitizeIphoneDeliveryEvidenceDataUrl(
@@ -2203,11 +2263,11 @@ export async function POST(req: Request) {
       Math.round(toNumber(body.contratoVideoAprobacionDurationSeconds))
     );
     const pagareAceptado =
-      Boolean(body.pagareAceptado) || firmaSeguroPasoContratos;
+      Boolean(body.pagareAceptado) || hasSignedContract;
     const cartaAceptada =
-      Boolean(body.cartaAceptada) || firmaSeguroPasoContratos;
+      Boolean(body.cartaAceptada) || hasSignedContract;
     const autorizacionDatosAceptada =
-      Boolean(body.autorizacionDatosAceptada) || firmaSeguroPasoContratos;
+      Boolean(body.autorizacionDatosAceptada) || hasSignedContract;
     const montoCreditoInput = toNumber(body.montoCredito);
     const saldoBaseFinanciado = calculateFinancedBalance(valorEquipoTotalInput, cuotaInicial);
     const valorVentaCalculo =
@@ -2296,6 +2356,9 @@ export async function POST(req: Request) {
       },
     });
 
+    if (aucoContract && aucoContract.seal.checksum !== financingTermsSeal.checksum) {
+      throw new AucoFinalizationError("AUCO_TERMS_MISMATCH", "Las condiciones del crédito no coinciden con el folio firmado en AUCO.");
+    }
     if (firmaSeguroProcess) {
       const draftPayload =
         firmaSeguroProcess.draftPayload &&
@@ -2347,7 +2410,7 @@ export async function POST(req: Request) {
 
     const pagareNumero = generatePagareNumber(folio);
     const referenciaPago = generatePaymentReference(folio, clienteDocumento);
-    const contratoAceptadoAt = new Date();
+    const contratoAceptadoAt = aucoContract?.completedAt ?? new Date();
     const contratoIp = extractRequestIp(req);
     const iphoneSelfieCedulaCapturedAt = iphoneSelfieCedulaDataUrl
       ? toNullableDate(body.iphoneSelfieCedulaCapturedAt)?.toISOString() ||
@@ -2603,8 +2666,11 @@ export async function POST(req: Request) {
       }
 
       const lockedReservation = await getActiveSolicitudCreditContext(
-        solicitudReservation.id
+        solicitudReservation.id, false, true
       );
+      if (lockedReservation?.aucoAssigned) {
+        throw new AucoFinalizationError("AUCO_CURRENT_PROCESS_REQUIRED", "Continúa la solicitud desde el proceso de AUCO asignado.");
+      }
       const lockedReservationImei = String(lockedReservation?.imei || "").replace(
         /\D/g,
         ""
@@ -2749,7 +2815,7 @@ export async function POST(req: Request) {
     // existing identity validation before a credit can be created. Keeping
     // this conditional preserves the previous Veriff mode when the feature is
     // disabled.
-    const veriffRequired = dataCreditoRequired || isVeriffRequired();
+    const veriffRequired = !aucoContract && (dataCreditoRequired || isVeriffRequired());
     const veriffSummary = getVeriffPublicSummary();
     let veriffValidation =
       veriffValidationId > 0
@@ -2987,6 +3053,7 @@ export async function POST(req: Request) {
     const veriffApprovedForEvidence = Boolean(
       veriffValidation && isVeriffApproved(veriffValidation)
     );
+    const identityProvider = aucoContract ? "AUCO" : veriffApprovedForEvidence ? "Veriff" : null;
 
     if (!contratoAceptado) {
       return NextResponse.json(
@@ -3054,7 +3121,7 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!contratoFotoDataUrl && !veriffApprovedForEvidence) {
+    if (!contratoFotoDataUrl && !identityProvider) {
       return NextResponse.json(
         { error: "Debes tomar la selfie del cliente para el contrato" },
         { status: 400 }
@@ -3063,7 +3130,7 @@ export async function POST(req: Request) {
 
     if (
       (!contratoCedulaFrenteDataUrl || !contratoCedulaRespaldoDataUrl) &&
-      !veriffApprovedForEvidence
+      !identityProvider
     ) {
       return NextResponse.json(
         { error: "Debes capturar la cedula por ambos lados" },
@@ -3071,7 +3138,7 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!contratoFirmaDataUrl && !firmaSeguroPasoContratos) {
+    if (!contratoFirmaDataUrl && !hasSignedContract) {
       return NextResponse.json(
         { error: "Debes capturar la firma digital del cliente" },
         { status: 400 }
@@ -3479,30 +3546,32 @@ export async function POST(req: Request) {
       },
       firma: {
         fechaHora: contratoAceptadoAt.toISOString(),
-        ip: contratoIp,
-        proveedorDigital: firmaSeguroPasoContratos ? "FirmaSeguro" : null,
-        canalProveedorDigital: firmaSeguroPasoContratos ? "WHATSAPP" : null,
-        procesoUuid: firmaSeguroProcess?.processUuid || null,
-        firmadoAtProveedor:
+        ...(aucoContract ? { ip: null, ipCierre: contratoIp } : { ip: contratoIp }),
+        proveedorDigital: aucoContract ? "AUCO" : firmaSeguroPasoContratos ? "FirmaSeguro" : null,
+        canalProveedorDigital: aucoContract ? (aucoContract.channel === "whatsapp" ? "WHATSAPP" : "WEB") :
+          firmaSeguroPasoContratos ? "WHATSAPP" : null,
+        procesoUuid: aucoContract?.processUuid || firmaSeguroProcess?.processUuid || null,
+        ...(aucoContract ? { sha256: aucoContract.signedHash, borradorId: solicitudReservation.id,
+          revision: aucoContract.revision } : {}),
+        firmadoAtProveedor: aucoContract ? aucoContract.completedAt.toISOString() :
           firmaSeguroProcess?.completedAt instanceof Date
             ? firmaSeguroProcess.completedAt.toISOString()
             : firmaSeguroProcess?.completedAt || null,
-        documentoFirmado: firmaSeguroProcess?.signedDocumentFileName || null,
+        documentoFirmado: aucoContract?.fileName || firmaSeguroProcess?.signedDocumentFileName || null,
       },
       evidencia: {
         selfieRegistrada: Boolean(
-          contratoSelfieDataUrl || veriffApprovedForEvidence
+          contratoSelfieDataUrl || identityProvider
         ),
         cedulaFrenteRegistrada: Boolean(
-          contratoCedulaFrenteDataUrl || veriffApprovedForEvidence
+          contratoCedulaFrenteDataUrl || identityProvider
         ),
         cedulaRespaldoRegistrada: Boolean(
-          contratoCedulaRespaldoDataUrl || veriffApprovedForEvidence
+          contratoCedulaRespaldoDataUrl || identityProvider
         ),
         autenticidad: {
           autenticadoCon: [
-            "Correo electronico",
-            "Direccion IP",
+            ...(aucoContract ? ["AUCO Face"] : ["Correo electronico", "Direccion IP"]),
             "Fotografia",
             "Cedula frente",
             "Cedula respaldo",
@@ -3513,11 +3582,13 @@ export async function POST(req: Request) {
             ...(veriffValidation ? ["Veriff"] : []),
           ],
           email: clienteCorreo,
-          ip: contratoIp,
+          ...(aucoContract ? { ip: null, ipCierre: contratoIp } : { ip: contratoIp }),
           firmadoAt: contratoAceptadoAt.toISOString(),
           documento: clienteDocumento,
         },
-        identidad: buildVeriffSnapshot(veriffValidation),
+        identidad: aucoContract ? { provider: "AUCO", status: "APPROVED", approved: true,
+          approvedAt: aucoContract.identityApprovedAt.toISOString(), processUuid: aucoContract.processUuid }
+          : buildVeriffSnapshot(veriffValidation),
         selfieConCedula: iphoneSelfieCedulaDataUrl
           ? {
               registrada: true,
@@ -3529,32 +3600,32 @@ export async function POST(req: Request) {
             }
           : null,
         selfie: {
-          registrada: Boolean(contratoSelfieDataUrl || veriffApprovedForEvidence),
+          registrada: Boolean(contratoSelfieDataUrl || identityProvider),
           capturedAt: contratoSelfieCapturedAt,
           source:
-            contratoSelfieSource || (veriffApprovedForEvidence ? "Veriff" : null),
+            contratoSelfieSource || identityProvider,
           ip: contratoIp,
           email: clienteCorreo,
         },
         cedulaFrente: {
           registrada: Boolean(
-            contratoCedulaFrenteDataUrl || veriffApprovedForEvidence
+            contratoCedulaFrenteDataUrl || identityProvider
           ),
           capturedAt: contratoCedulaFrenteCapturedAt,
           source:
             contratoCedulaFrenteSource ||
-            (veriffApprovedForEvidence ? "Veriff" : null),
+            identityProvider,
           ip: contratoIp,
           email: clienteCorreo,
         },
         cedulaRespaldo: {
           registrada: Boolean(
-            contratoCedulaRespaldoDataUrl || veriffApprovedForEvidence
+            contratoCedulaRespaldoDataUrl || identityProvider
           ),
           capturedAt: contratoCedulaRespaldoCapturedAt,
           source:
             contratoCedulaRespaldoSource ||
-            (veriffApprovedForEvidence ? "Veriff" : null),
+            identityProvider,
           ip: contratoIp,
           email: clienteCorreo,
         },
@@ -3922,6 +3993,15 @@ export async function POST(req: Request) {
       );
       let persistedCredit = credit;
 
+      if (aucoContract) {
+        const { linkAucoEvidence } = await import("@/lib/auco/evidence");
+        if (!await linkAucoEvidence(transaction, solicitudReservation.id, credit.id,
+          aucoContract.processUuid, aucoContract.revision)) {
+          throw new AucoFinalizationError("AUCO_LINK_CONFLICT",
+            "La evidencia de AUCO cambió o ya tiene un crédito. Se canceló el cierre.");
+        }
+      }
+
       if (firmaSeguroProcess) {
         const linkedFirmaSeguroProcess =
           await linkFirmaSeguroProcessForCredit(
@@ -4106,7 +4186,7 @@ export async function POST(req: Request) {
         creditoId: created.id,
       },
       identityValidation: canViewSensitiveCredit
-        ? buildVeriffSnapshot(veriffValidation)
+        ? aucoContract ? contratoSnapshot.evidencia.identidad : buildVeriffSnapshot(veriffValidation)
         : null,
       equality: canViewSensitiveCredit && equalitySummary
         ? {
@@ -4172,6 +4252,9 @@ export async function POST(req: Request) {
       );
     }
 
+    if (error instanceof AucoFinalizationError) {
+      return NextResponse.json({ code: error.code, error: error.message }, { status: 409 });
+    }
     if (error instanceof FirmaSeguroFinalizationError) {
       return NextResponse.json(
         {

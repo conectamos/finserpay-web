@@ -365,6 +365,15 @@ function creditCapabilities(row: CreditRow, signature: OperationalSignature, rep
   const eligibleBeforeSettlement = !settledToAlly && row.hasFinishedDraft === true && row.hasApprovalReview === true;
   const preSettlementApprovalCreditId = !settledToAlly && !cancelled &&
     row.hasApprovalReview === true && ["SIGNED", "NOT_SENT"].includes(signature.status) ? row.id : null;
+  if (record(record(row.contratoSnapshot).firma).proveedorDigital === "AUCO") {
+    const reason = signature.status === "SIGNED"
+      ? "El folio firmado en AUCO no admite reemisión ni cambios por FirmaSeguro."
+      : "El folio de AUCO requiere verificación.";
+    return { preSettlementApprovalCreditId, canChangeImei: false, canFinalizeImei: false,
+      canConfirmReplacement: false, canDispatchSignatureWithImei: false, canUpdateContact: false,
+      canSendSignature: false, canResendSignature: false, canRedirectPendingSignature: false,
+      pendingSignatureRedirectReason: reason, reason, signatureReason: reason };
+  }
   const eligibleImei = eligible && (settledToAlly || eligibleBeforeSettlement);
   const remissionVerified = remission === null || remission.status === "VERIFIED";
   const pendingReplacement = replacement && ["PENDING_ENROLLMENT", "ENROLLMENT_APPROVED"].includes(replacement.status);
@@ -565,11 +574,26 @@ export async function getOperationalCase(kindValue: unknown, idValue: unknown, d
     : await db.$queryRawUnsafe<DraftRow[]>(DRAFT_DETAIL, id);
   if (!rows[0]) throw new OperationalCaseReadError("CASE_NOT_FOUND", "Expediente no encontrado.", 404);
   const summary = kind === "CREDIT" ? creditSummary(rows[0] as CreditRow) : draftSummary(rows[0] as DraftRow);
-  const signatures = await db.$queryRawUnsafe<SignatureRow[]>(SIGNATURES
+  const aucoCredit = kind === "CREDIT" &&
+    record(record((rows[0] as CreditRow).contratoSnapshot).firma).proveedorDigital === "AUCO"
+    ? rows[0] as CreditRow : null;
+  const signatures = aucoCredit ? [] : await db.$queryRawUnsafe<SignatureRow[]>(SIGNATURES
     .replace("%KEY%", kind === "CREDIT" ? '"creditoId"' : '"draftId"')
     .replace("%CREDIT_FILTER%", kind === "CREDIT" ? "" : 'AND "creditoId" IS NULL'), id);
   const signature = signatureDetail(signatures, summary);
   const timeline = signatureTimeline(signatures);
+  if (aucoCredit) {
+    const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
+    const document = await readAucoCreditDocument(aucoCredit, db);
+    signature.status = document ? "SIGNED" : "TECHNICAL_ERROR";
+    if (document) {
+      signature.rawStatus = "SIGNED";
+      signature.processUuid = document.processUuid;
+      signature.signedAt = document.completedAt.toISOString();
+      timeline.push({ id: `auco:${id}:firmada`, at: signature.signedAt,
+        label: "Folio firmado en AUCO", detail: null, actor: null, status: "SIGNED" });
+    }
+  }
   let replacement: ReplacementRow | null = null;
   let enrollmentReviewId: string | null = null;
   let versions: ContractVersionRow[] = [];

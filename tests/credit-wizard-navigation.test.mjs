@@ -32,11 +32,11 @@ test("solo el administrador central FINSERPAY puede inspeccionar libremente la f
 test("después de la firma el asesor no puede volver a pasos editables", () => {
   assert.match(
     source,
-    /const signedContractEditLocked =\s*!canSeeInternalPricing &&\s*\(firmaSeguroProcessUiState === "signed" \|\|\s*firmaSeguroFinancialCorrectionPending \|\|\s*firmaSeguroIdentityCorrectionPending \|\|\s*firmaSeguroFinancialCorrectionReissue\)/,
+    /const signedContractEditLocked =\s*aucoStarted \|\|\s*!canSeeInternalPricing &&\s*\(firmaSeguroProcessUiState === "signed" \|\|\s*firmaSeguroFinancialCorrectionPending \|\|\s*firmaSeguroIdentityCorrectionPending \|\|\s*firmaSeguroFinancialCorrectionReissue\)/,
   );
   assert.match(
     source,
-    /const advisorSignedContractStep =\s*firmaSeguroProcessUiState === "signed" &&\s*!firmaSeguroRequiresFirstPaymentDateReissue &&\s*!firmaSeguroIdentityCorrectionPending\s*\? 5\s*: 4;/,
+    /const advisorSignedContractStep =\s*aucoSigned \|\|\s*firmaSeguroProcessUiState === "signed" &&\s*!firmaSeguroRequiresFirstPaymentDateReissue &&\s*!firmaSeguroIdentityCorrectionPending\s*\? 5\s*: 4;/,
   );
   for (const start of ["const goToStep", "const advanceToStep"]) {
     const block = sourceBlock(start, start === "const goToStep" ? "const advanceToStep" : "const createWhatsAppOtp");
@@ -106,6 +106,99 @@ test("el flujo Veriff visible conserva los pasos internos 1, 2, 4 y 5", () => {
     factorySteps,
     /const visibleFactorySteps = hideIdentityWizardStep[\s\S]*factorySteps\.filter\(\(step\) => step\.id !== 3\)/
   );
+});
+
+test("AUCO solo permite avanzar a entrega con identidad, firma y remisión verificadas", async () => {
+  const bindings = ["auco", "legacyAllowed", "aucoSigned", "aucoStarted", "veriffRequired",
+    "identityStepReady", "stepContratoReady", "signedContractEditLocked", "advisorSignedContractStep",
+    "firmaSeguroProcessSigned", "stepSignatureReady", "stepIdentityContractReady"];
+  const declarations = bindings.map(name => {
+    const declaration = source.match(new RegExp("const " + name + " =[^;]+;"));
+    assert.ok(declaration, name);
+    return declaration[0];
+  }).join("\n");
+  const advance = sourceBlock("const advanceToStep =", "const requestEquipmentImeiConfirmation =");
+  const code = ts.transpileModule(declarations + "\n" + advance +
+    "\n({ legacyAllowed, signedContractEditLocked, stepIdentityContractReady, advanceToStep });",
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const completed = { state: "SIGNED", identityApproved: true, signed: true, remission: { folio: "TEST" } };
+  const cases = [
+    { process: { state: "FACE_PENDING", identityApproved: false, signed: false } },
+    { process: { state: "SIGN_PENDING", identityApproved: true, signed: false } },
+    { process: { ...completed, identityApproved: false } },
+    { process: { ...completed, remission: null } },
+    { process: completed, waiting: true },
+    { process: completed, ready: true },
+  ];
+  for (const { process, waiting = false, ready = false } of cases) {
+    for (const central of [false, true]) {
+      const saved = [];
+      const state = runInNewContext(code, {
+        provider: { process, waiting }, wizardStep: 4, canSeeInternalPricing: central,
+        canAdminMoveFreelyInFactory: central, FLEXIBLE_WIZARD_FOR_TESTING: false,
+        dataCreditoVeriffDocumentRejected: false, dataCreditoRequiresVeriff: true,
+        createClientMode: true, simulatorMode: false, veriffApproved: false,
+        firmaSeguroProcessUiState: "idle", nextVisibleWizardStep: () => 5,
+        setNotice() {}, persistWizardStep: async step => saved.push(step),
+      });
+      assert.equal(state.legacyAllowed, false);
+      assert.equal(state.signedContractEditLocked, true);
+      assert.equal(state.stepIdentityContractReady, ready);
+      await state.advanceToStep(2);
+      await state.advanceToStep(5);
+      assert.deepEqual(saved, ready ? [5] : []);
+    }
+  }
+});
+
+test("al reabrir una solicitud AUCO solo se recupera entrega si continúa firmada y verificada", () => {
+  const restore = sourceBlock("const restoredWizardStep =", "const restoredInstallments =");
+  const completed = { signed: true, identityApproved: true, remission: {} };
+  for (const [assigned, savedStep, expected] of [
+    [completed, 5, 5], [completed, 4, 4], [completed, 2, 2],
+    [{ ...completed, signed: false }, 5, 4], [{ ...completed, identityApproved: false }, 5, 4],
+    [{ ...completed, remission: null }, 5, 4], [null, 5, 5],
+  ]) {
+    assert.equal(runInNewContext(restore + "\nrestoredWizardStep", { assigned, savedStep }), expected);
+  }
+  const hydration = sourceBlock("const restoredDraftId = result.data.item.id", "let firmaSeguroLoadIssue");
+  assert.match(hydration, /await readProvider\(restoredDraftId\)[\s\S]*applyDraftPayload\(result.data.item, assigned\)[\s\S]*if \(assigned\)[\s\S]*return;/);
+  const approved = sourceBlock("else if (restoringDraftAssessment && restoredDraftSnapshot)", "const restoredValidation = await refreshVeriffValidation");
+  assert.match(approved, /if \(restoredDraftSnapshot.auco\)[\s\S]*else if \(restoredDraftSnapshot.veriffValidationId\)/);
+});
+
+test("el estado de AUCO se recupera tras una lectura fallida sin reemplazar otra firma ni el proveedor legado", () => {
+  const hook = readFileSync(new URL("../app/dashboard/creditos/use-auco-process.ts", import.meta.url), "utf8");
+  const summary = readFileSync(new URL("../lib/auco/summary.ts", import.meta.url), "utf8");
+  const compile = text => ts.transpileModule(text, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+  } }).outputText;
+  const model = {};
+  runInNewContext(compile(summary), { exports: model });
+  let cache = { id: 7, process: null, unavailable: true };
+  const hooks = { useState: () => [cache, updater => { cache = updater(cache); }],
+    useEffect: () => {}, useCallback: fn => fn };
+  const api = {};
+  runInNewContext(compile(hook), { exports: api, require(name) {
+    if (name === "react") return hooks;
+    assert.equal(name, "@/lib/auco/summary");
+    return model;
+  } });
+  const verified = { provider: "AUCO", state: "SIGNED", revision: 4,
+    processUuid: "11111111-1111-4111-8111-111111111111", identityApproved: true,
+    signed: true, remission: {}, financialTermsChecksum: "a".repeat(64), mobileActive: false, verifying: false };
+  const view = () => api.useAucoProcess(7, true);
+  assert.equal(view().waiting, true);
+  view().update(verified);
+  assert.equal(view().waiting, false);
+  assert.equal(view().process, verified);
+  view().update({ ...verified, revision: 3, state: "SIGN_PENDING", signed: false });
+  view().update({ ...verified, processUuid: "22222222-2222-4222-8222-222222222222" });
+  assert.equal(view().process, verified);
+  cache = { id: 7, process: null, unavailable: false };
+  view().update(verified);
+  assert.equal(view().process, null);
+  assert.equal(view().waiting, false);
 });
 
 test("la precalificacion bloquea el flujo normal pero no la inspeccion central", () => {

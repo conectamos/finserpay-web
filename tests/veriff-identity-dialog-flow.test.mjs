@@ -18,6 +18,7 @@ assert.ok(entryEffect);
 function fixture(overrides = {}) {
   const state = {
     createClientMode: true, wizardStep: 4, simulatorMode: false, deliveryMode: false,
+    legacyAllowed: true,
     draftResumeHydrating: false, draftResumeLoadFailed: false, veriffConfigLoaded: true,
     draftId: 7, equipmentImeiConfirmed: true, veriffApproved: false, veriffIdentityFlowEnabled: true,
     identityValidationEntryRef: { current: null }, identityValidationModalOpen: false,
@@ -51,6 +52,19 @@ test("entrar pendiente abre una vez; cerrar y recibir estados no abre ni genera 
   assert.equal(f.state.generated, 0);
   f.call("resumeIdentityValidation");
   assert.equal(f.state.identityValidationModalOpen, true);
+});
+
+test("sin proveedor resuelto o con AUCO la entrada no abre Veriff ni genera una sesión", () => {
+  const f = fixture({ legacyAllowed: false, veriffValidation: null });
+  f.enter();
+  assert.equal(f.state.identityValidationModalOpen, false);
+  assert.equal(f.state.identityValidationQrVisible, false);
+  assert.equal(f.state.generated, 0);
+  assert.equal(f.state.identityValidationEntryRef.current, null);
+  f.state.legacyAllowed = true;
+  f.enter();
+  assert.equal(f.state.identityValidationModalOpen, true);
+  assert.equal(f.state.generated, 0);
 });
 
 test("la aprobación conserva el modal hasta continuar; entrar ya aprobado lo omite", () => {

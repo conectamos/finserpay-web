@@ -220,13 +220,18 @@ function drawBrandHeader(
   credito: CreditForFirmaSeguroPdf,
   pageNumber: number,
   title: string,
-  fonts: PdfFonts
+  fonts: PdfFonts,
+  auco: boolean
 ) {
   const x = left(doc);
   const top = PAGE_MARGIN;
   const contentWidth = width(doc);
 
-  if (existsSync(brandLogo)) {
+  if (auco) {
+    // The AUCO variant of the wordmark retains its 160:48 ratio within the existing 70 pt slot.
+    const logo = path.join(process.cwd(), "public", "branding", "finserpay-auco.png");
+    doc.image(logo, x, top + 17, { width: 64 });
+  } else if (existsSync(brandLogo)) {
     try {
       doc.image(brandLogo, x, top, {
         fit: [58, 58],
@@ -303,13 +308,14 @@ function startPage(
   credito: CreditForFirmaSeguroPdf,
   pageNumber: number,
   title: string,
-  fonts: PdfFonts
+  fonts: PdfFonts,
+  auco: boolean
 ) {
   if (pageNumber > 1) {
     doc.addPage();
   }
 
-  drawBrandHeader(doc, credito, pageNumber, title, fonts);
+  drawBrandHeader(doc, credito, pageNumber, title, fonts, auco);
 }
 
 function writeParagraph(
@@ -533,8 +539,11 @@ function drawFooters(
 }
 
 export async function buildFirmaSeguroCreditPdf(
-  credito: CreditForFirmaSeguroPdf
+  credito: CreditForFirmaSeguroPdf,
+  options: { provider?: "AUCO" } = {}
 ) {
+  const auco = options.provider === "AUCO";
+  const provider = auco ? "AUCO" : "FirmaSeguro";
   credito = projectFirmaSeguroContractIdentity(credito);
   const fonts = getPdfFonts();
   const doc = new PDFDocument({
@@ -551,7 +560,7 @@ export async function buildFirmaSeguroCreditPdf(
     info: {
       Title: `Talonario FINSER PAY ${credito.folio}`,
       Author: COMPANY_NAME,
-      Subject: "Documentos para firma electronica certificada por FirmaSeguro",
+      Subject: `Documentos para firma electronica certificada por ${provider}`,
     },
   });
   const bufferPromise = toBuffer(doc);
@@ -572,7 +581,8 @@ export async function buildFirmaSeguroCreditPdf(
     credito,
     1,
     "Autorizacion para el tratamiento de datos personales",
-    fonts
+    fonts,
+    auco
   );
   drawIdentityTable(doc, credito, date, fonts);
   writeParagraph(
@@ -611,7 +621,7 @@ export async function buildFirmaSeguroCreditPdf(
   );
   drawSignature(doc, credito, fonts);
 
-  startPage(doc, credito, 2, "Pagare", fonts);
+  startPage(doc, credito, 2, "Pagare", fonts, auco);
   writeOpenLine(doc, "FECHA", date, fonts);
   writeOpenLine(
     doc,
@@ -665,7 +675,8 @@ export async function buildFirmaSeguroCreditPdf(
     credito,
     3,
     "Carta de instrucciones abierta anexa a pagare",
-    fonts
+    fonts,
+    auco
   );
   writeOpenLine(doc, "FECHA", date, fonts);
   writeOpenLine(
@@ -708,7 +719,8 @@ export async function buildFirmaSeguroCreditPdf(
     credito,
     4,
     "Autorizacion de bloqueo equipo electronico o bien mueble",
-    fonts
+    fonts,
+    auco
   );
   writeParagraph(doc, `SENORES: ${COMPANY_NAME}`, fonts, {
     size: 7,
@@ -754,7 +766,8 @@ export async function buildFirmaSeguroCreditPdf(
     credito,
     5,
     "Aceptacion de la garantia y autorizaciones Fondo de Garantias - Afianzamos Fintech S.A.S.",
-    fonts
+    fonts,
+    auco
   );
   writeParagraph(
     doc,
@@ -793,7 +806,8 @@ export async function buildFirmaSeguroCreditPdf(
     credito,
     6,
     "Endoso / Contrato de arrendamiento de equipo celular con opcion de compra",
-    fonts
+    fonts,
+    auco
   );
   writeParagraph(
     doc,
@@ -865,7 +879,7 @@ export async function buildFirmaSeguroCreditPdf(
   );
   writeParagraph(
     doc,
-    "Declaro que lei, comprendi y acepto integralmente este talonario; que recibi informacion clara sobre plazo, cuotas, intereses, costos y consecuencias del incumplimiento; y que con una sola firma electronica ratifico el pagare y su carta de instrucciones, la autorizacion de tratamiento de datos, la autorizacion de bloqueo, la aceptacion de la garantia de AFIANZAMOS y este contrato. Reconozco la validez juridica y probatoria de la firma electronica y del certificado de FirmaSeguro conforme a la Ley 527 de 1999 y las normas concordantes.",
+    `Declaro que lei, comprendi y acepto integralmente este talonario; que recibi informacion clara sobre plazo, cuotas, intereses, costos y consecuencias del incumplimiento; y que con una sola firma electronica ratifico el pagare y su carta de instrucciones, la autorizacion de tratamiento de datos, la autorizacion de bloqueo, la aceptacion de la garantia de AFIANZAMOS y este contrato. Reconozco la validez juridica y probatoria de la firma electronica y del certificado de ${provider} conforme a la Ley 527 de 1999 y las normas concordantes.`,
     fonts,
     { size: 6.05, gap: 2.5 }
   );

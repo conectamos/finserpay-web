@@ -691,6 +691,9 @@ async function requestDraftSignatureCore(
           "Existe un envío de firma sin resultado confirmado. Requiere conciliación antes de reenviar.");
       }
 
+      if (await (await import("@/lib/auco/evidence")).isAucoAssigned(draftId)) {
+        return NextResponse.json({ok:false, code:"AUCO_ASSIGNED", error:"Esta solicitud usa AUCO."},{status:409});
+      }
       const lockedCurrent = await getLatestFirmaSeguroProcessForDraft(draftId);
       if (explicitExpected && (lockedCurrent?.processUuid || null) !== expectedProcessUuid) {
         throw new DraftDispatchError("DRAFT_DISPATCH_PROCESS_CHANGED",

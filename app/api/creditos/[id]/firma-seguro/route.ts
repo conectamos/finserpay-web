@@ -46,6 +46,19 @@ export async function GET(
       );
     }
 
+    const source = authorized.credito.contratoSnapshot as { firma?: { proveedorDigital?: string } } | null;
+    if (source?.firma?.proveedorDigital === "AUCO") {
+      const { readAucoCreditDocument } = await import("@/lib/auco/credit-close");
+      const document = await readAucoCreditDocument(authorized.credito);
+      if (!document) return NextResponse.json({ ok: false, error: "El folio de AUCO requiere verificación." },
+        { status: 409, headers: { "Cache-Control": "private, no-store" } });
+      return NextResponse.json({ ok: true, provider: "AUCO", process: {
+        provider: "AUCO", status: document.status, completedAt: document.completedAt,
+        hasSignedDocument: true, signedDocumentFileName: document.signedDocumentFileName,
+      }, documentUrl: `/api/creditos/${authorized.credito.id}/firma-seguro/documento` },
+      { headers: { "Cache-Control": "private, no-store" } });
+    }
+
     const current = await getLatestFirmaSeguroProcessForCredit(
       authorized.credito.id
     );

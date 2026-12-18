@@ -1,0 +1,23 @@
+import type { CreditRemissionClosureData } from "@/lib/credit-remission";
+import type { Phase } from "./record";
+
+export type AucoSummary = {
+  provider:"AUCO"; state:Phase; processUuid:string; revision:number;
+  channel?:"web"|"whatsapp"; whatsappAvailable?:boolean; qrAvailable?:boolean; phoneSuffix?:string;
+  destinationProof?:string;
+  identityApproved:boolean; signed:boolean; mobileActive:boolean; ticketActive?:boolean; verifying:boolean;
+  folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
+};
+export function isAucoSummary(value:unknown):value is AucoSummary {
+  if (!value || typeof value!=="object") return false;
+  const x=value as Partial<AucoSummary>;
+  return x.provider==="AUCO" && typeof x.processUuid==="string" &&
+    (x.channel===undefined || x.channel==="web" || x.channel==="whatsapp") &&
+    (x.phoneSuffix===undefined || typeof x.phoneSuffix==="string" && /^\d{4}$/.test(x.phoneSuffix)) &&
+    (x.channel!=="whatsapp" || (!x.mobileActive && !x.ticketActive && !x.qrAvailable)) &&
+    /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(x.processUuid) &&
+    Number.isSafeInteger(x.revision) && typeof x.identityApproved==="boolean" &&
+    typeof x.state==="string" && ["READY","SHARED","FACE_RESERVED","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED",
+      "SIGN_PENDING","SIGNED","REVIEW","BLOCKED"].includes(x.state) &&
+    x.signed===(x.state==="SIGNED") && (!x.signed || Boolean(x.identityApproved && x.financialTermsChecksum && x.remission));
+}

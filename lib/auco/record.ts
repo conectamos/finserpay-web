@@ -1,0 +1,89 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { DELIVERY_EVIDENCE_DRAFT_FIELDS } from "../delivery-evidence-draft";
+
+export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FACE_APPROVED" |
+  "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
+type Grant = { hash: string; expires: number };
+export type Receipt = {
+  fingerprint: string;
+  startedAt: number;
+  actorId: number;
+  channel?: "web" | "whatsapp";
+  contactAuthorizedAt?: number;
+  consentAt?: number;
+  snapshot: Record<string,unknown>;
+  documentNumber: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  ticket?: Grant;
+  mobile?: Grant;
+  face?: string;
+  identityAt?: number;
+  original?: { folio: string; name: string; bytes: string; sha: string };
+  signature?: { code: string; signerId: string };
+  signed?: { bytes: string; sha: string; at: number };
+  verifyingSince?: number;
+  polledAt?: number;
+};
+export type Row = {
+  draftId: number; processUuid: string; creditoId: number | null; state: Phase;
+  revision: number; sealed: string | null; completedAt: Date | null;
+  ticketHash: string | null; mobileHash: string | null; faceHash: string | null; docHash: string | null;
+};
+
+export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export function newGrant(ms: number, deadline: number) {
+  const token = randomBytes(32).toString("base64url");
+  return { token, grant: { hash:digest(token), expires:Math.min(Date.now()+ms, deadline) } };
+}
+export function matchesGrant(token?: string, grant?: Grant) {
+  return Boolean(grant && token && /^[A-Za-z0-9_-]{43}$/.test(token) && grant.expires>Date.now() &&
+    /^[a-f0-9]{64}$/.test(grant.hash) && timingSafeEqual(Buffer.from(digest(token)),Buffer.from(grant.hash)));
+}
+
+type Snapshot = {id:number;usuarioId:number;vendedorId:number|null;sedeId:number;clienteDocumento:string|null;
+  imei:string|null;payload:unknown};
+function canonical(x:unknown):unknown {
+  if (Array.isArray(x)) return x.map(canonical);
+  if (x && typeof x==="object") {
+    const value=x as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])]));
+  }
+  return x;
+}
+export function fingerprint(row:Snapshot) {
+  const payload={...(row.payload as Record<string,unknown>)};
+  for(const key of [...DELIVERY_EVIDENCE_DRAFT_FIELDS,"wizardStep"]) delete payload[key];
+  return digest(JSON.stringify(canonical([row.id,row.usuarioId,row.vendedorId,row.sedeId,row.clienteDocumento,row.imei,payload])));
+}
+
+type Context = Pick<Row,"draftId"|"processUuid"|"revision"|"state">;
+function aad(row:Context) {
+  return Buffer.from(JSON.stringify(["finser.auco.1",row.draftId,row.processUuid,row.revision,row.state]));
+}
+function encryptionKey() {
+  const raw=process.env.AUCO_PRODUCTION_STORAGE_KEY;
+  if (!raw || !/^[A-Za-z0-9_-]{43}$/.test(raw) || Buffer.from(raw,"base64url").toString("base64url")!==raw ||
+      raw===process.env.AUCO_PRODUCTION_WEBHOOK_SECRET) throw Error("AUCO_KEY");
+  return Buffer.from(raw,"base64url");
+}
+export function sealReceipt(row:Context, value:Receipt) {
+  const iv=randomBytes(12);
+  const cipher=createCipheriv("aes-256-gcm",encryptionKey(),iv);
+  cipher.setAAD(aad(row));
+  const encrypted=Buffer.concat([cipher.update(JSON.stringify(value),"utf8"),cipher.final()]);
+  return Buffer.concat([iv,cipher.getAuthTag(),encrypted]).toString("base64");
+}
+export function openReceipt(row:Row):Receipt {
+  if (!row.sealed) throw Error("AUCO_RECEIPT");
+  const box=Buffer.from(row.sealed,"base64");
+  const cipher=createDecipheriv("aes-256-gcm",encryptionKey(),box.subarray(0,12));
+  cipher.setAAD(aad(row));
+  cipher.setAuthTag(box.subarray(12,28));
+  const data=JSON.parse(Buffer.concat([cipher.update(box.subarray(28)),cipher.final()]).toString("utf8")) as Receipt;
+  if (row.ticketHash!==(data.ticket?.hash??null) || row.mobileHash!==(data.mobile?.hash??null) ||
+      row.faceHash!==(data.face?digest("veriface:"+data.face):null) ||
+      row.docHash!==(data.signature?digest("document:"+data.signature.code):null)) throw Error("AUCO_INTEGRITY");
+  return data;
+}

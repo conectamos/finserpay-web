@@ -105,7 +105,7 @@ test("la corrección de cuotas del paso 2 solo se habilita al administrador cent
     for (const canSeeInternalPricing of [false, true]) for (const draftId of [null, 23]) {
       for (const firmaSeguroProcessSigned of [false, true]) for (const signedCreditRemission of [null, { numeroCuotas: 30 }]) {
         const allowed = execute(`${declaration("canCorrectStepTwoInstallments")}\ncanCorrectStepTwoInstallments`, {
-          createClientMode, simulatorMode, canSeeInternalPricing, draftId, firmaSeguroProcessSigned, signedCreditRemission,
+          legacyAllowed: true, createClientMode, simulatorMode, canSeeInternalPricing, draftId, firmaSeguroProcessSigned, signedCreditRemission,
         });
         assert.equal(allowed, Boolean(createClientMode && !simulatorMode && canSeeInternalPricing && draftId && firmaSeguroProcessSigned && signedCreditRemission));
       }

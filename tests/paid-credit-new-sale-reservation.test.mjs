@@ -48,6 +48,7 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
     );
   `);
   const locks = [];
+  const assigned = [];
   const adapter = db => ({
     $queryRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).rows,
     $executeRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).affectedRows,
@@ -60,6 +61,12 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
   } }).outputText, {
     module: loaded, exports: loaded.exports,
     prisma, ...secondCredit,
+    async assignNewDraft(tx, id) {
+      const [draft] = await tx.$queryRawUnsafe('SELECT "estado","creditoId" FROM "CreditoBorrador" WHERE "id"=$1', id);
+      assert.equal(draft.estado, "ABIERTO");
+      assert.equal(draft.creditoId, null);
+      assigned.push(id);
+    },
     ensureSolicitudSchema: async () => {},
     assertDocumentNotBlacklisted: async () => {},
     lockIdentity: async (_db, kind, value) => locks.push([kind, value]),
@@ -102,6 +109,7 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
     assert.equal(original.closedReason, "FINALIZADA"); assert.deepEqual(original.payload, { signed: "immutable" });
     assert.equal((await reserve("1082873090", { solicitudId: created.id })).reused, true);
     await blocked(() => reserve("1082873090", { usuarioId: 91, vendedorId: 92, sedeId: 93 }));
+    assert.deepEqual(assigned, [created.id], "Solo se asigna el proveedor al crear el borrador de la nueva venta");
     assert.ok(locks.some(([kind, value]) => kind === "document" && value === "1082873090"));
   });
 
@@ -133,7 +141,9 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
     for (const document of ["400000001", "400000002"]) {
       const created = await reserve(document, { usuarioId: 91, vendedorId: null, sedeId: 93, plataforma: "ANDROID" });
       assert.equal(created.reused, false);
+      assert.equal(assigned.at(-1), created.id);
     }
+    assert.equal(assigned.length, 3);
   });
 
   await t.test("un expediente realmente activo o rechazado no se libera por tener un crédito anterior pagado", async () => {

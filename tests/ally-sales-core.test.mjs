@@ -167,8 +167,15 @@ test("el cierre no confiere permiso a un administrador inactivo ni eleva los dat
   }
   const source = read("app/api/creditos/route.ts");
   assert.match(source, /canViewSensitiveCredit = adminCentral/);
-  assert.equal((source.match(/admin: allySalesAdmin, userId: user\.id/g) || []).length, 5,
-    "initial authorization and every recovery/locked check bind the same actor");
+  assert.equal((source.match(/admin: allySalesAdmin, userId: user\.id/g) || []).length, 6,
+    "initial authorization, AUCO evidence lookup and every recovery/locked check bind the same actor");
+  for (const override of [{ usuarioId: 8 }, { aliadoId: 99 }, { vendedorId: 7 }]) {
+    const f = closingFixture({ owner: { ...ownDraft, aucoAssigned: true, ...override } });
+    const denied = await f.send({ aucoProcessUuid: "12345678-aaaa-42cd-b001-123456789abc" });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).code, "SOLICITUD_NO_AUTORIZADA");
+    assert.equal(f.blacklists, 0, "Debe negar solicitudes ajenas antes de consultar la evidencia de AUCO");
+  }
 });
 
 test("el muro ofrece continuar y desistir solo al administrador creador de la solicitud", () => {

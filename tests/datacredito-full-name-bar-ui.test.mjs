@@ -17,12 +17,12 @@ const fullName = "María del Mar José De la Peña Muñoz del Río";
 const identity = { nameMode: "FULL_NAME_ONLY", names: "", firstSurname: "", secondSurname: "", fullName, documentNumber: "123456789", documentType: "CEDULA_DE_CIUDADANIA", missing: [] };
 const approval = { documentNumber: "123456789", firstSurname: "NO VERIFICADO", identity: { original: identity, effective: identity } };
 function load(extra = "", context = {}) {
-  const module = { exports: {} };
+  const loadedModule = { exports: {} };
   const { outputText } = ts.transpileModule(declarations + "\n" + extra + "\nmodule.exports = { " + names.join(", ") + ", ...module.exports };", {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
-  runInNewContext(outputText, { module, exports: module.exports, ...context, require: name => { assert.equal(name, "react/jsx-runtime"); return jsxRuntime; } });
-  return module.exports;
+  runInNewContext(outputText, { module: loadedModule, exports: loadedModule.exports, ...context, require: name => { assert.equal(name, "react/jsx-runtime"); return jsxRuntime; } });
+  return loadedModule.exports;
 }
 const props = { fullName, canEditComponents: false, editing: false, givenNames: "", secondSurname: "", onGivenNamesChange() {}, onSecondSurnameChange() {}, givenNamesInputProps: { id: "clientePrimerNombre" }, givenNamesError: null };
 
@@ -170,7 +170,7 @@ test("creating Veriff from a full-name-only form saves the canonical draft and d
   const submit = load("module.exports.callback = (" + callback + ");", {
     ...callbackSetters(callback, seen), veriffRequestInFlightRef: requestInFlight, veriffRefreshGenerationRef: { current: 0 },
     veriffRefreshFlightRef: { current: null }, veriffConfig: { configured: true }, dataCreditoApproval: approval,
-    draftId: 2883, factoryDraftPayload: payload, createClientMode: true, simulatorMode: false, deliveryMode: false,
+    legacyAllowed: true, draftId: 2883, factoryDraftPayload: payload, createClientMode: true, simulatorMode: false, deliveryMode: false,
     wizardStep: 3, mobileCaptureSession: null,
     saveDraftPayloadForVeriff: async (value, step, id) => { saved.push({ value, step, id }); return { id, payload: value }; },
     requestJson: async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); return { ok: false, data: { error: "Respuesta simulada" } }; },

@@ -1,0 +1,124 @@
+import type { Prisma } from "@/app/generated/prisma/client";
+import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { digest, fingerprint, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { productionAucoEnabled, productionKeys } from "./config";
+
+type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
+async function database(db?:Db):Promise<Db> {
+  return db ?? (await import("@/lib/prisma")).default;
+}
+
+async function installed(db:Db) {
+  if (process.env.AUCO_PRODUCTION_STORAGE_KEY || process.env.AUCO_PRODUCTION_ENABLED==="true" ||
+    process.env.AUCO_PRODUCTION_WEBHOOKS_ENABLED==="true") return true;
+  const result=await db.$queryRawUnsafe<{present:boolean}[]>('SELECT to_regclass(\'public."AucoFactoryProcess"\') IS NOT NULL AS "present"');
+  return result[0]?.present===true;
+}
+
+export async function aucoPhase(draftId:number, tx?:Db) {
+  const db=await database(tx);
+  if(!await installed(db)) return null;
+  const [row]=await db.$queryRawUnsafe<{state:Phase}[]>('SELECT "state" FROM public."AucoFactoryProcess" WHERE "draftId"=$1',draftId);
+  return row?.state??null;
+}
+
+export async function isAucoAssigned(draftId:number,tx?:Db) {
+  return (await aucoPhase(draftId,tx))!==null;
+}
+
+// Invoked only for a newly inserted draft, in the reservation transaction.
+// A live configuration error must abort that reservation, never silently switch vendors.
+export async function assignNewDraft(tx:Db,draftId:number) {
+  if(process.env.AUCO_PRODUCTION_ENABLED!=="true") return;
+  if(!productionAucoEnabled()) throw Error("AUCO_DISABLED");
+  productionKeys();
+  const rows=await tx.$queryRawUnsafe<{draftId:number}[]>('INSERT INTO public."AucoFactoryProcess" ("draftId") VALUES ($1) RETURNING "draftId"',draftId);
+  if(rows[0]?.draftId!==draftId) throw Error("AUCO_RESERVATION");
+}
+
+export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
+  const revision=row.revision+1;
+  const sealed=sealReceipt({...row,state,revision},value);
+  const [saved]=await db.$queryRawUnsafe<Row[]>(`
+    WITH changed AS (
+      UPDATE public."AucoFactoryProcess"
+      SET "state"=$3, "revision"="revision"+1, "sealed"=$4,
+        "faceHash"=$5, "docHash"=$6, "ticketHash"=$7, "mobileHash"=$8, "updatedAt"=now(),
+        "completedAt"=$9::timestamptz
+      WHERE "draftId"=$1 AND "revision"=$2 AND "creditoId" IS NULL AND "processUuid"=$10::uuid
+        AND "state" NOT IN ('SIGNED','BLOCKED','REVIEW')
+      RETURNING *
+    ), audited AS (
+      INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
+      SELECT "draftId","revision","state" FROM changed
+    ) SELECT * FROM changed`,row.draftId,row.revision,state,sealed,
+    value.face?digest("veriface:"+value.face):null, value.signature?digest("document:"+value.signature.code):null,
+    value.ticket?.hash??null,value.mobile?.hash??null,value.signed?new Date(value.signed.at):null,row.processUuid);
+  if(!saved || saved.revision!==revision) throw Error("AUCO_CONFLICT");
+  return saved;
+}
+
+export type AucoEvidence = {
+  draftId:number;creditoId:number|null;signed:boolean;processUuid:string;revision:number;
+  channel?:"web"|"whatsapp";
+  draftPayload:Record<string,unknown>;draftFolio:string|null;signedDocumentBase64:string|null;
+  signedDocumentFileName:string|null;completedAt:Date|null;identityApproved:boolean;
+  identityApprovedAt:Date|null;documentNumber:string;fullName:string;signedHash:string|null;
+};
+
+export async function hasAlerts(db:Db,row:Row) {
+  const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
+      AND "processHash" IN ($1::text,$2::text)) AS alert`,row.faceHash,row.docHash);
+  return item?.alert!==false;
+}
+
+type DraftSnapshot=Parameters<typeof fingerprint>[0];
+async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): Promise<AucoEvidence|null> {
+  const db=await database(tx);
+  if (!await installed(db)) return null;
+  const [row]=await db.$queryRawUnsafe<Row[]>(`SELECT * FROM public."AucoFactoryProcess"
+    WHERE "${key}"=$1 ${lock?"FOR UPDATE":""}`,id);
+  if(!row) return null;
+  const {draftId,creditoId,processUuid,revision}=row;
+  const empty:AucoEvidence={draftId,creditoId,processUuid,revision,signed:false,identityApproved:false,
+    draftPayload:{},draftFolio:null,signedDocumentBase64:null,signedDocumentFileName:null,completedAt:null,
+    identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
+  if(row.state!=="SIGNED"||!row.completedAt) return empty;
+  const receipt=openReceipt(row);
+  const {signed,identityAt,original,documentNumber,fullName,snapshot}=receipt;
+  const terms=readFinancingTermsSeal(snapshot.financialTermsSeal);
+  if(!receipt.face||!identityAt||!receipt.signature||!original||!signed||!terms||
+    identityAt<receipt.startedAt||identityAt>signed.at||row.completedAt.getTime()!==signed.at||
+    terms.snapshot.folio!==original.folio||terms.snapshot.documento!==documentNumber||
+    snapshot.clienteDocumento!==documentNumber||snapshot.clienteNombre!==fullName||
+    digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
+    digest(Buffer.from(original.bytes,"base64"))!==original.sha||await hasAlerts(db,row)) return empty;
+  if(creditoId===null) {
+    const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
+      SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"
+      FROM public."CreditoBorrador" WHERE "id"=$1 AND "estado"='ABIERTO' AND "creditoId" IS NULL
+        AND COALESCE("expiresAt","createdAt"+interval '15 days')>now()
+        AND NOT EXISTS(SELECT 1 FROM "VeriffIdentityValidation" WHERE "draftId"=$1)
+        AND NOT EXISTS(SELECT 1 FROM "FirmaSeguroProcess" WHERE "draftId"=$1)
+        AND NOT EXISTS(SELECT 1 FROM "FirmaSeguroDraftDispatch" WHERE "draftId"=$1)
+      ${lock?"FOR UPDATE":""}`,draftId);
+    if(!draft || fingerprint(draft)!==receipt.fingerprint) return empty;
+  }
+  return {...empty,channel:receipt.channel,signed:true,identityApproved:true,identityApprovedAt:new Date(identityAt),
+    draftPayload:snapshot,draftFolio:original.folio,completedAt:row.completedAt,documentNumber,fullName,
+    signedDocumentBase64:signed.bytes,signedHash:signed.sha,signedDocumentFileName:original.name};
+}
+export function getAucoEvidenceForDraft(draftId:number,db?:Db) {return evidence("draftId",draftId,db)}
+export function getAucoEvidenceForCredit(creditId:number,db?:Db) {return evidence("creditoId",creditId,db)}
+
+export async function linkAucoEvidence(db:Db,draftId:number,creditId:number,processUuid:string,revision:number) {
+  const verified=await evidence("draftId",draftId,db,true);
+  if(!verified?.signed || verified.creditoId!==null || verified.revision!==revision ||
+    verified.processUuid!==processUuid) return false;
+  const linked=await db.$queryRawUnsafe<{creditoId:number}[]>(`
+    UPDATE public."AucoFactoryProcess" SET "creditoId"=$2, "updatedAt"=now()
+    WHERE "draftId"=$1 AND "processUuid"=$3::uuid AND "revision"=$4
+      AND "state"='SIGNED' AND "creditoId" IS NULL RETURNING "creditoId"`,draftId,creditId,processUuid,revision);
+  return linked[0]?.creditoId===creditId;
+}

@@ -55,6 +55,10 @@ async function readCredit(db: ReissueDatabase, id: number, lock = false) {
     FROM "Credito" credit JOIN "Sede" site ON site."id"=credit."sedeId" JOIN "Aliado" ally ON ally."id"=site."aliadoId"
     WHERE credit."id"=$1 AND UPPER(BTRIM(ally."codigo"))<>'FINSERPAY'${lock ? " FOR UPDATE OF credit" : ""}`, id);
   if (!rows[0]) throw new CreditApprovalError("CREDIT_NOT_FOUND", "Crédito no encontrado.", 404);
+  const source = rows[0].contratoSnapshot as { firma?: { proveedorDigital?: string } } | null;
+  if (source?.firma?.proveedorDigital === "AUCO") {
+    throw new CreditApprovalError("AUCO_SIGNED_CREDIT", "Este crédito tiene firma de AUCO y no puede reenviarse a FirmaSeguro.", 409);
+  }
   if (!rows[0].eligible || rows[0].paid) throw new CreditApprovalError("REISSUE_NOT_ALLOWED", "Este crédito no admite una nueva solicitud de firma.", 409);
   return rows[0];
 }

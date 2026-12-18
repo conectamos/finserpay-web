@@ -62,10 +62,15 @@ test("Nueva venta exige readiness en ambos modos DataCrédito y mantiene revisi�
   const enabled = declarations.get("firmaSeguroIdentityReadiness").arguments[0].properties.find(property => property.name?.getText(ast) === "enabled").initializer;
   for (const fullNameOnly of [false, true]) {
     const context = { Boolean, dataCreditoFullNameOnly: fullNameOnly, dataCreditoApproval: { identity: { effective: { nameMode: fullNameOnly ? "FULL_NAME_ONLY" : "STRUCTURED" } } }, dataCreditoAssessmentId: "approved-assessment",
+      legacyAllowed: evaluate(declarations.get("legacyAllowed"), { auco: null, provider: { waiting: false } }),
       identitySignatureManagementReady: true, wizardStep: 4, firmaSeguroProcessSent: false, draftResumeHydrating: false, draftResumeLoadFailed: false };
     context.firmaSeguroRequiresIdentityReadiness = evaluate(declarations.get("firmaSeguroRequiresIdentityReadiness"), context);
     assert.equal(context.firmaSeguroRequiresIdentityReadiness, true);
     assert.equal(evaluate(enabled, context), true, "Ambos modos consultan la misma evidencia autorizada");
+    for (const selection of [{ auco: { state: "READY" }, provider: { waiting: false } }, { auco: null, provider: { waiting: true } }]) {
+      const legacyAllowed = evaluate(declarations.get("legacyAllowed"), selection);
+      assert.equal(evaluate(enabled, { ...context, legacyAllowed }), false, "AUCO y la selección pendiente no consultan Firma Seguro");
+    }
     for (const status of ["idle", "loading", "review", "blocked", "error", "ready"]) {
       context.firmaSeguroIdentityReadiness = { status };
       assert.equal(evaluate(declarations.get("firmaSeguroSigningIdentityReady"), context), status === "ready", `${fullNameOnly ? "FULL_NAME_ONLY" : "STRUCTURED"}: ${status}`);

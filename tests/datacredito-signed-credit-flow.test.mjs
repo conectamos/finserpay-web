@@ -154,6 +154,10 @@ async function fixture(t, providerType) {
     section(storageSource, "export async function completeSolicitudForCredit(", "function addWhere(");
   const requestsStorage = evaluate(selectedStorage, {
     prisma, ...canonical, ...dataCorrections, ...blacklistLocks, ...evidence, ...imeiConfirmation,
+    aucoPhase: async id => {
+      assert.equal(id, draftId);
+      return null; // The fixture follows the original Veriff and FirmaSeguro flow.
+    },
     normalizeDigits: value => String(value || "").replace(/\D/g, ""),
     normalizePlatform: value => value || null,
     normalizeDraftStep: (value, fallback = 1) => value == null ? fallback : Math.max(1, Math.min(5, Number(value))),

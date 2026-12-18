@@ -18,7 +18,7 @@ const fullName = "María del Mar  De la Peña Muñoz del Río";
 
 function fixture({ storedDocument = "123456789", requestedDocument = "123456789", storedName = fullName,
   providerDocumentNumber = "123.456.789", providerDocumentType = "CC", storedType = "CEDULA_DE_CIUDADANIA", providerFullName = fullName,
-  newSession = false, assessmentAvailable = true, assessmentStatus = "APROBADO", assessmentSedeId = 1 } = {}) {
+  aucoAssigned = false, newSession = false, assessmentAvailable = true, assessmentStatus = "APROBADO", assessmentSedeId = 1 } = {}) {
   const calls = { provider: 0, reservation: 0, assessment: [], release: 0, source: 0, audit: 0, identityTransactions: 0, identities: [], sessionInputs: [], reservationInputs: [] };
   const row = { id: assessmentId, status: assessmentStatus, userId: 23, sellerId: 45, sedeId: assessmentSedeId, aliadoId: null };
   let identityTransactionActive = false;
@@ -86,6 +86,13 @@ function fixture({ storedDocument = "123456789", requestedDocument = "123456789"
   const loaded = { exports: {} };
   runInNewContext(routeSource, {
     module: loaded, exports: loaded.exports, Error,
+    require(name) {
+      assert.equal(name, "@/lib/auco/evidence");
+      return { isAucoAssigned: async id => {
+        assert.equal(id, draft.id);
+        return aucoAssigned;
+      } };
+    },
     NextResponse: { json: (body, init) => Response.json(body, init) },
     VeriffApiError: class extends Error {},
     getSessionUser: async () => ({ id: 23, sedeId: 1 }),
@@ -220,5 +227,26 @@ test("identidad parcial conserva guardas de CC, tipo, aprobación, vigencia y pe
       assert.equal(f.calls.identityTransactions, 1);
       assert.equal((await response.json()).code, "DATACREDITO_IDENTITY_LOCKED_FIELDS");
     }
+  }
+});
+
+test("el navegador no puede forzar una sesión nueva ni recuperar una de Veriff en un borrador AUCO", async () => {
+  for (const newSession of [false, true]) {
+    const f = fixture({ newSession, aucoAssigned: true });
+    const original = f.request();
+    const response = await f.route.POST(new Request(original.url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...await original.json(), aucoAssigned: false, solicitudId: 999999 }),
+    }));
+    assert.equal(response.status, 409);
+    const body = await response.json();
+    assert.equal(body.code, "AUCO_ASSIGNED");
+    assert.equal(body.validation, undefined);
+    assert.equal(f.calls.reservation, 0);
+    assert.equal(f.calls.provider, 0);
+    assert.equal(f.calls.source, 0);
+    assert.equal(f.calls.assessment.length, 0);
+    assert.equal(f.calls.identityTransactions, 0);
+    assert.equal(f.calls.release, 1);
   }
 });

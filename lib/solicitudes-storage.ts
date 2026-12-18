@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { assignNewDraft, aucoPhase } from "@/lib/auco/evidence";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
@@ -393,6 +394,7 @@ export async function expireStaleSolicitudes() {
 }
 
 export type ActiveSolicitudCreditContext = {
+  aucoAssigned?: boolean;
   percentageRejected?: boolean;
   percentageControlled?: boolean;
   id: number;
@@ -413,7 +415,8 @@ export type ActiveSolicitudCreditContext = {
 
 export async function getActiveSolicitudCreditContext(
   solicitudId: number,
-  includeAdministrativeRejection = false
+  includeAdministrativeRejection = false,
+  includeProvider = false
 ) {
   await ensureSolicitudSchema();
   if (includeAdministrativeRejection) await ensureDataCreditoSchema();
@@ -457,6 +460,10 @@ export async function getActiveSolicitudCreditContext(
     `,
     solicitudId
   );
+  if (rows[0] && includeProvider) {
+    const { isAucoAssigned } = await import("@/lib/auco/evidence");
+    rows[0].aucoAssigned = await isAucoAssigned(solicitudId, prisma);
+  }
   return rows[0] || null;
 }
 
@@ -1165,6 +1172,7 @@ export async function reserveSolicitudForIdentity(input: {
       intake ? JSON.stringify(intake) : null
     );
     if (!rows[0]) throw new Error("SOLICITUD_RESERVATION_FAILED");
+    await assignNewDraft(transaction, rows[0].id);
     if (input.percentageIdentity && intake?.active) {
       await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity, intake);
     }
@@ -1518,6 +1526,18 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
         )
       : [];
     const firmaSeguroTerms = firmaSeguroRows[0] || null;
+    const aucoState = targetId ? await aucoPhase(targetId, transaction) : null;
+    if (aucoState && (firmaSeguroTerms || (aucoState !== "SIGNED" &&
+        (normalizeDraftStep(input.currentStep) >= 5 || input.payloadScope === "DELIVERY_EVIDENCE")))) {
+      throw new SolicitudCanonicalMutationError("SOLICITUD_ENVIO_FIRMA_PENDIENTE");
+    }
+    if (aucoState && aucoState !== "READY" && targetRow) {
+      if ((imei && imei !== targetRow.imei) || (document && document !== targetRow.clienteDocumento)) {
+        throw new SolicitudCanonicalMutationError("SOLICITUD_TERMINOS_FIRMADOS_INMUTABLE");
+      }
+      // Late autosaves must not modify any fields submitted for identity or signature.
+      canonicalPayload = { ...targetRow.payload };
+    }
     const firmaSeguroTermsLocked = firmaSeguroTermsAreLocked(firmaSeguroTerms);
     const reissuedSignatureAt = imeiReissueSignedAt(
       storedReissueProcessUuid,
@@ -1545,7 +1565,7 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
         !clientCorrectionPending &&
         !identityCorrectionPending &&
         !imeiReissueAwaitingSignature &&
-        firmaSeguroTermsLocked &&
+        (firmaSeguroTermsLocked || aucoState === "SIGNED") &&
         (input.payloadScope === "DELIVERY_EVIDENCE" ||
           normalizeDraftStep(input.currentStep) >= 5)
     );

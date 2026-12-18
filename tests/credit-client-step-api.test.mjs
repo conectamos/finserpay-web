@@ -5,6 +5,7 @@ import test from "node:test";
 import ts from "typescript";
 import * as validation from "../lib/credit-client-validation.ts";
 import * as operationAccess from "../lib/solicitud-operation-access.ts";
+import { SecondCreditAuthorizationError } from "../lib/second-credit-authorization-core.ts";
 import { imeiConfirmation } from "./credit-imei-confirmation-fixture.mjs";
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -32,7 +33,7 @@ const complete = {
 };
 function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAvailable = true, manualAuthorizationId = null } = {}) {
   const saves = []; const recoveries = [];
-  const globals = { ...step, ...imeiConfirmation, ...operationAccess, Buffer, console,
+  const globals = { ...step, ...imeiConfirmation, ...operationAccess, SecondCreditAuthorizationError, Buffer, console,
     NextResponse: { json: (body, init) => Response.json(body, init) },
     getAccess: async () => ({ central: true, user: { id: 7, sedeId: 3, aliadoId: 9 }, seller: null }),
     expireStaleSolicitudes: async () => {}, ensureVeriffSchema: async () => {}, ensureFirmaSeguroSchema: async () => {},
@@ -58,7 +59,15 @@ function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAva
     ActiveSolicitudConflictError: class extends Error {}, SolicitudCanonicalMutationError: class extends Error {},
     DRAFT_REQUIRES_DATACREDITO_CODE: "SOLICITUD_REQUIERE_CONSULTA_DATACREDITO",
   };
-  const { POST } = load(post, {}, globals);
+  const { POST } = load(post, {
+    "@/lib/auco/evidence": {
+      aucoPhase: async (draftId, db) => {
+        assert.equal(draftId, 11);
+        assert.equal(db, globals.prisma);
+        return null; // These fixtures exercise legacy drafts without an AUCO assignment.
+      },
+    },
+  }, globals);
   return { saves, recoveries, async request(payload, body = {}) {
     const response = await POST(new Request("http://localhost/api/creditos/borradores", {
       method: "POST", headers: { "Content-Type": "application/json" },

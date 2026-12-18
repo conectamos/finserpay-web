@@ -57,6 +57,7 @@ function fixture() {
     factoryDraftPayload: payload, clienteNombre: fullName, clientePrimerNombre: "", clientePrimerApellido: "", clienteSegundoApellido: "",
     dataCreditoApproval: approval, dataCreditoAssessmentId: "saved-assessment", dataCreditoRequiresVeriff: true,
     draftId: 2883, wizardStep: 4, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
+    auco: null, aucoSigned: false, aucoStarted: false, legacyAllowed: true, provider: { process: null, waiting: false },
     imeiDigits: "035809100123456", equipmentImeiConfirmed: true,
     equipmentImeiConfirmation: { draftId: 2883, imei: "035809100123456" },
     equipmentImeiConfirmationRef: { current: { draftId: 2883, imei: "035809100123456" } },
@@ -123,6 +124,16 @@ test("una corrección mantiene bloqueada la firma anterior y el estado vigente c
   assert.equal(f.evaluate("firmaSeguroProcessSigned"), false);
   f.functions.applyProcessSnapshot({ draftId: 2883, validation: null, process: { processUuid: "current-version" }, imeiCorrectionPending: false, identityCorrectionPending: false, financialCorrectionPending: false });
   assert.equal(f.evaluate("firmaSeguroProcessSigned"), true);
+});
+
+test("sin autorización del proveedor legado no se puede generar ni regenerar un QR de Veriff", async () => {
+  for (const process of [null, { state: "READY" }, { state: "SIGNED" }]) {
+    const f = fixture();
+    Object.assign(f.context, { provider: { process, waiting: !process }, auco: process, legacyAllowed: false });
+    assert.equal(await f.functions.validateIdentityWithVeriff(), null);
+    assert.equal(await f.functions.validateIdentityWithVeriff({ regenerate: true }), null);
+    assert.equal(f.requests.length, 0);
+  }
 });
 
 test("actualizar estados locales no vuelve a consultar la evidencia biométrica al proveedor", () => {
