@@ -604,7 +604,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
           <div className={`grid items-start gap-6 ${detail.review.required ? "xl:grid-cols-[minmax(0,2fr)_minmax(20rem,1fr)]" : ""}`}>
             <Card role="region" aria-label="Documento firmado" className="min-w-0 p-4 sm:p-6">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 className="flex items-center gap-2 text-lg font-semibold"><FileText className="h-5 w-5" aria-hidden="true" />Documento firmado</h2></div>
-              {detail.document.available ? <><p className="mb-3 break-words text-sm text-[var(--fp-muted)]">{detail.document.fileName || (detail.document.provider === "AUCO" ? "Folio de AUCO" : "Documento de FirmaSeguro")}</p><LastPdfPagePreview key={`${detail.id}:${detail.review.reviewHash}`} href={detail.document.href} folio={creditDisplayNumber(detail)} /></>
+              {detail.document.available ? <><p className="mb-3 break-words text-sm text-[var(--fp-muted)]">{detail.document.fileName || (detail.document.provider === "AUCO" ? "Folio de AUCO" : "Documento de FirmaSeguro")}</p><LastPdfPagePreview auco={detail.document.provider === "AUCO"} key={`${detail.id}:${detail.review.reviewHash}`} href={detail.document.href} folio={creditDisplayNumber(detail)} /></>
                 : detail.document.provider === "AUCO" ? <p>El folio de AUCO requiere verificación.</p>
                 : <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail} disabled={busy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setDocumentBusy} />}
             </Card>

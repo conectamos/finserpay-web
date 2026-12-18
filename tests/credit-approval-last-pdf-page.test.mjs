@@ -12,7 +12,7 @@ const href = "/api/aprobaciones/81/documento";
 const packageRoot = new URL("../node_modules/pdfjs-dist/", import.meta.url);
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("legacy/build/pdf.worker.mjs", packageRoot).href;
 
-function makePdf(pageCount, options = {}) {
+function makePdf(pageCount, options = {}, auco = false) {
   return new Promise((resolve, reject) => {
     const document = new PDFDocument({ size: [300, 420], margin: 20, ...options });
     const chunks = [];
@@ -22,7 +22,10 @@ function makePdf(pageCount, options = {}) {
     for (let page = 1; page <= pageCount; page += 1) {
       if (page > 1) document.addPage();
       document.rect(0, 0, 300, 420).fill(page === pageCount ? "#008000" : "#ff0000");
-      document.fillColor("#ffffff").text(page === pageCount ? "ULTIMA HOJA FIRMADA" : "HOJA PREVIA", 20, 20);
+      const label = auco && page === pageCount && pageCount > 1
+        ? "CERTIFICADO AUCO"
+        : page === (auco && pageCount > 1 ? pageCount - 1 : pageCount) ? "ULTIMA HOJA FIRMADA" : "HOJA PREVIA";
+      document.fillColor("#ffffff").text(label, 20, 20);
     }
     document.end();
   });
@@ -62,6 +65,7 @@ for (const pageCount of [1, 3]) {
     const loaded = await loadLastPdfPage({ href, assetBase, signal: new AbortController().signal, getDocument: realLoader(requestedPages) });
     try {
       assert.deepEqual(requestedPages, [pageCount]);
+      assert.equal(loaded.previous, null);
       assert.equal(loaded.pageNumber, pageCount);
       assert.match(loaded.text, /ULTIMA HOJA FIRMADA/);
       assert.doesNotMatch(loaded.text, /HOJA PREVIA/);
@@ -75,6 +79,63 @@ for (const pageCount of [1, 3]) {
       assert.equal(request.mock.calls[0].arguments[1].credentials, "same-origin");
       assert.equal(request.mock.calls[0].arguments[1].cache, "no-store");
     } finally { await loaded.destroy(); }
+  });
+}
+
+for (const pageCount of [1, 2, 7]) {
+  test(`AUCO de ${pageCount} páginas carga firma y certificado en orden con una sola descarga`, async (t) => {
+    const bytes = await makePdf(pageCount, {}, true);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const request = mockPdfResponse(t, bytes);
+    const requestedPages = [];
+    const loaded = await loadLastPdfPage({
+      href, assetBase, signal: new AbortController().signal, getDocument: realLoader(requestedPages), auco: true,
+    });
+    try {
+      assert.equal(request.mock.callCount(), 1);
+      assert.deepEqual(requestedPages, pageCount === 1 ? [1] : [pageCount - 1, pageCount]);
+      assert.equal(loaded.pageNumber, pageCount);
+      if (pageCount === 1) {
+        assert.equal(loaded.previous, null);
+        assert.match(loaded.text, /ULTIMA HOJA FIRMADA/);
+      } else {
+        assert.equal(loaded.previous.pageNumber, pageCount - 1);
+        assert.match(loaded.previous.text, /ULTIMA HOJA FIRMADA/);
+        assert.match(loaded.text, /CERTIFICADO AUCO/);
+        const canvas = createCanvas(1, 1);
+        for (const [entry, expected] of [[loaded.previous, [255, 0, 0, 255]], [loaded, [0, 128, 0, 255]]]) {
+          await renderLastPdfPage(entry.page, canvas, 280, 1, 2).task.promise;
+          assert.deepEqual([...canvas.getContext("2d").getImageData(20, 200, 1, 1).data], expected);
+        }
+      }
+      assert.equal(createHash("sha256").update(bytes).digest("hex"), hash);
+    } finally { await loaded.destroy(); }
+  });
+}
+
+for (const cancelAt of [6, 7]) {
+  test(`cancelar AUCO al leer la página ${cancelAt} descarta ambas páginas y libera el motor una sola vez`, async (t) => {
+    const request = mockPdfResponse(t, Buffer.from("%PDF-test"));
+    const controller = new AbortController();
+    const requested = [];
+    let destroyed = 0;
+    const document = {
+      numPages: 7,
+      async getPage(number) {
+        requested.push(number);
+        return { async getTextContent() {
+          if (number === cancelAt) controller.abort();
+          return { items: [{ str: "Lectura tardía" }] };
+        } };
+      },
+    };
+    await assert.rejects(loadLastPdfPage({
+      href, assetBase, auco: true, signal: controller.signal,
+      getDocument: () => ({ promise: Promise.resolve(document), destroy: async () => { destroyed += 1; } }),
+    }), { name: "AbortError" });
+    assert.equal(request.mock.callCount(), 1);
+    assert.deepEqual(requested, cancelAt === 6 ? [6] : [6, 7]);
+    assert.equal(destroyed, 1);
   });
 }
 
