@@ -127,7 +127,7 @@ test("la consulta conserva identificadores, muestra carga y distingue un vacío 
 });
 
 test("el expediente conserva las acciones permitidas por el servidor y por el estado del crédito", async () => {
-  const ui = createHarness();
+  let ui = createHarness();
   const item = {
     kind: "CREDIT", id: 42, clientName: "Cliente sintético", status: "INSCRITO", numeroSadmin: "00003001",
     folio: "000000-F-01", document: "001000001", phone: "0000000000", imei: "000123456789012", equipment: "Equipo sintético",
@@ -154,7 +154,15 @@ test("el expediente conserva las acciones permitidas por el servidor y por el es
     signature: { provider: "AUCO", status: "PENDING", rawStatus: "FACE_PENDING" }, capabilities: {} });
   assert.ok(auco.includes("/dashboard/aprobaciones/firma-seguro?caso=D-65"));
   assert.equal(auco.length, 2);
+  // Este simulador comparte los índices de hooks. React monta de nuevo el panel al cambiar la acción.
+  ui = createHarness();
   assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
     signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" }, capabilities: {} }),
+    ["/dashboard/aprobaciones/firma-seguro?caso=D-65", "/dashboard/aprobaciones/solicitudes/D-65"]);
+  assert.ok(ui.find(node => node.type === "Button" && node.children === "Revisar apellido"));
+  assert.equal(ui.find(node => node.type === "Button" && node.children === "Gestionar envío"), undefined);
+  assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
+    signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "BLOCKED" }, capabilities: {} }),
     ["/dashboard/aprobaciones/solicitudes/D-65"]);
+  assert.equal(ui.find(node => node.type === "Button" && node.children === "Revisar apellido"), undefined);
 });

@@ -52,6 +52,9 @@
 .aucoHeader button { margin-inline-start: auto; }
 .auco button { min-height: 44px; }
 .auco p { margin: 0; }
+.surnames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0; }
+.surnames dt { color: var(--fp-muted); }
+.surnames dd { font-size: 16px; font-weight: 600; margin: 4px 0 0; }
 .auco form { display: grid; gap: 16px; max-width: 76ch; min-width: 0; }
 .aucoWarning { padding: 12px; border-radius: var(--fp-radius-sm); background: var(--fp-amber-soft); }
 .aucoError { color: var(--fp-danger); }
@@ -90,6 +93,7 @@
   .fields dd { font-size: 14px; }
 }
 @media (max-width: 470px) {
+  .surnames { grid-template-columns: 1fr; }
   .auco button, .aucoPhone input { width: 100%; }
   .search { grid-template-columns: 1fr; }
   .search button { width: 100%; }

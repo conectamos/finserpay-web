@@ -8,7 +8,7 @@ import type { OperationalCaseDetail, OperationalCaseSummary } from "@/lib/approv
 import styles from "./approval-operations.module.css";
 import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
 import AucoCreditReissue from "./auco-credit-reissue";
-import { AnalystAucoDestination } from "./centro/analyst-center";
+import { AnalystAucoDestination, AnalystAucoSurnameReview } from "./centro/analyst-center";
 
 type Operation = "imei" | "contact" | "signature" | "signature-state" | "remission" | "identity";
 type ActivePanel = "imei" | "signature" | "identity" | null;
@@ -463,9 +463,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     }
   }
 
-  async function refreshDetail(item: OperationalCaseSummary) {
-    const result = await jsonRequest<DetailResult>(casePath(item), {}, "No fue posible actualizar el crédito.");
-    setDetail(current => current?.id === item.id && current.kind === item.kind ? result.item : current);
+  async function refreshDetail(item: OperationalCaseSummary, signal?: AbortSignal) {
+    const result = await jsonRequest<DetailResult>(casePath(item), { signal }, "No fue posible actualizar el crédito.");
+    setDetail(current => !signal?.aborted && current?.id === item.id && current.kind === item.kind ? result.item : current);
     return result.item;
   }
 
@@ -1211,6 +1211,16 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         </Card>
         {detail.signature.status === "PENDING" && ["READY", "FACE_PENDING"].includes(detail.signature.rawStatus || "") &&
           <AnalystAucoDestination key={detail.id} draftId={detail.id} clientName={detail.clientName} />}
+        {detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW" &&
+          <AnalystAucoSurnameReview key={detail.id} draftId={detail.id} onBusyChange={setAucoBusy}
+            onSent={() => {
+              const signal = detailController.current?.signal;
+              setNotice("AUCO aceptó el envío del folio. Falta que el cliente firme en WhatsApp.");
+              void refreshDetail(selected, signal).catch(() => {
+                if (signal?.aborted) return;
+                setActionError("Vuelve a consultar la solicitud para actualizar el estado de la firma.");
+              });
+            }} />}
       </div>}
       {activePanel === "signature" && !aucoCredit && !aucoDraft ? <Card id="approval-signature-panel" className={styles.signature}>
         <div className={styles.signatureHead}>

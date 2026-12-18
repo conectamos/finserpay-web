@@ -20,8 +20,8 @@ function nodes(tree) {
 }
 
 // Render the production handlers with deferred, in-memory responses. No browser, network or AUCO credentials.
-function harness(center = false) {
-  const requests = [], state = [], cleanup = [];
+function harness(center = false, review = false) {
+  const requests = [], state = [], cleanup = [], timers = new Map(), approvals = [];
   let index, tree;
   const react = {
     useState(initial) {
@@ -30,9 +30,12 @@ function harness(center = false) {
       return [state[slot], value => { state[slot] = value; }];
     },
     useRef(initial) { return state[index++] ??= { current: initial }; },
-    useEffect(effect) {
+    useEffect(effect, deps) {
       const slot = index++;
-      if (!(slot in state)) { state[slot] = true; cleanup.push(effect()); }
+      if (state[slot] && deps?.every((value, i) => state[slot][i] === value)) return;
+      cleanup[slot]?.();
+      state[slot] = deps;
+      cleanup[slot] = effect();
     },
   };
   const dependencies = {
@@ -44,6 +47,10 @@ function harness(center = false) {
   };
   const exports = {};
   runInNewContext(compiled, {
+    window: {
+      setTimeout(callback, delay) { timers.set(callback, delay); return callback; },
+      clearTimeout(callback) { timers.delete(callback); },
+    },
     exports, AbortController, AbortSignal, requestAnimationFrame: callback => callback(),
     require(name) { assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name]; },
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({
@@ -52,7 +59,9 @@ function harness(center = false) {
   });
   const render = () => {
     index = 0;
-    tree = center ? exports.default() : exports.AnalystAucoDestination({ draftId: 41, clientName });
+    tree = center ? exports.default() : review
+      ? exports.AnalystAucoSurnameReview({ draftId: 41, onSent: () => approvals.push(41) })
+      : exports.AnalystAucoDestination({ draftId: 41, clientName });
   };
   const find = type => nodes(tree).find(node => node.type === type);
   const button = label => nodes(tree).find(node => node.type === "Button" && node.children === label);
@@ -64,6 +73,8 @@ function harness(center = false) {
   return {
     requests, find, button, change, click, render, reply, settle, snapshot: () => JSON.stringify(tree),
     action: () => find(exports.AnalystAucoDestination),
+    reviewAction: () => find(exports.AnalystAucoSurnameReview),
+    approvals, timers,
     unmount: () => cleanup.forEach(stop => stop?.()),
     submit: () => find("form").onSubmit({ preventDefault() {} }),
   };
@@ -84,9 +95,19 @@ test("solo el borrador elegido por cédula monta la acción con su propia clave"
   }
   const action = await select(draft);
   assert.deepEqual([action.key, action.draftId, action.clientName], [41, 41, clientName]);
+  assert.equal(ui.reviewAction(), undefined);
   assert.equal(await select({ ...draft, signature: { status: "PENDING" } }), undefined);
-  assert.equal(await select({ ...draft, signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" } }), undefined);
+  const review = { ...draft, signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" } };
+  assert.equal(await select(review), undefined);
+  assert.deepEqual([ui.reviewAction().key, ui.reviewAction().draftId], [41, 41]);
+  await select(review, { ...review, id: 42 });
+  assert.equal(ui.reviewAction(), undefined);
+  await select({ ...review, kind: "CREDIT" });
+  assert.equal(ui.reviewAction(), undefined);
+  await select({ ...review, signature: { ...review.signature, provider: "FIRMA_SEGURO" } });
+  assert.equal(ui.reviewAction(), undefined);
   assert.equal(await select({ ...draft, signature: { provider: "AUCO", status: "PENDING", rawStatus: "SIGN_PENDING" } }), undefined);
+  assert.equal(ui.reviewAction(), undefined);
   assert.equal(await select(draft, { ...draft, id: 42 }), undefined);
   assert.equal(await select({ ...draft, kind: "CREDIT" }), undefined);
   const credit = { ...draft, kind: "CREDIT", signature: { provider: "AUCO" } };
@@ -193,4 +214,144 @@ test("un error, respuesta cruzada o desconexión nunca provoca reenvíos ni conf
   assert.ok(stale.requests[0].options.signal.aborted);
   await stale.reply(ready);
   assert.equal(stale.find("Button"), undefined);
+});
+
+function comparison() {
+  const expiresAt = Date.now() + 60_000;
+  return { available: true, expiresAt, proof: String(expiresAt) + "." + proof, suffix: "0042",
+    registeredSurname: "MUÑOZ ROJAS", readSurname: "MUÑOZ ROJES" };
+}
+
+async function openReview() {
+  const ui = harness(false, true);
+  assert.equal(ui.requests.length, 0);
+  ui.click("Revisar apellido");
+  assert.equal(ui.requests[0].url, "/api/aprobaciones/centro/auco/41/apellido");
+  assert.equal(ui.requests[0].options.cache, "no-store");
+  assert.equal(ui.requests[0].options.method || "GET", "GET");
+  const data = comparison();
+  await ui.reply(data);
+  return { ui, data };
+}
+
+test("el analista debe cotejar y transcribir ambos apellidos para aprobar un único envío", async () => {
+  const { ui, data } = await openReview();
+  const label = "Aprobar y enviar folio";
+  const snapshot = ui.snapshot();
+  for (const part of ["SOL-000041", data.readSurname, data.registeredSurname, data.suffix,
+    "cédula original", "WhatsApp", "OTP", "sin repetir la validación facial"]) assert.ok(snapshot.includes(part), part);
+  assert.ok(!snapshot.includes(proof));
+  assert.equal(ui.find("Input").value, "");
+  for (const event of ["onPaste", "onDrop"]) {
+    let blocked = false;
+    ui.find("Input")[event]({ preventDefault() { blocked = true; } });
+    assert.ok(blocked);
+  }
+  for (const value of ["", "MUÑOZ", "MUNOZ ROJAS", data.readSurname]) {
+    ui.change("Input", { value });
+    assert.equal(ui.find("input").disabled, true);
+    assert.equal(ui.button(label).disabled, true);
+    ui.submit();
+    assert.equal(ui.requests.length, 1);
+  }
+  ui.change("Input", { value: data.registeredSurname });
+  ui.submit();
+  assert.equal(ui.requests.length, 1);
+  ui.change("input", { checked: true });
+  ui.change("Input", { value: "  mun\u0303oz   Rojas " });
+  assert.equal(ui.find("input").checked, false);
+  assert.equal(ui.button(label).disabled, true);
+  ui.change("input", { checked: true });
+  assert.equal(ui.button(label).disabled, false);
+  ui.submit();
+  ui.submit();
+  ui.render();
+  assert.equal(ui.requests.length, 2);
+  const post = ui.requests[1];
+  assert.equal(post.url, ui.requests[0].url);
+  assert.equal(post.options.method, "POST");
+  assert.equal(post.options.cache, "no-store");
+  assert.deepEqual(JSON.parse(post.options.body), { proof: data.proof, confirmed: true, surname: data.registeredSurname });
+  assert.equal(ui.find("form"), undefined);
+  assert.ok(!ui.snapshot().includes(data.readSurname));
+  await ui.reply({ sent: true, message: "Folio enviado." });
+  assert.match(ui.snapshot(), /aceptó el envío del folio/);
+  assert.deepEqual(ui.approvals, [41]);
+  assert.equal(ui.find("Button"), undefined);
+});
+
+test("la comparación se borra al cancelar, al vencer o al perder la solicitud seleccionada", async () => {
+  const { ui, data } = await openReview();
+  ui.change("Input", { value: data.registeredSurname });
+  ui.change("input", { checked: true });
+  ui.click("Cancelar");
+  assert.equal(ui.timers.size, 0);
+  assert.ok(!ui.snapshot().includes(data.registeredSurname));
+  ui.click("Revisar apellido");
+  const late = ui.requests.at(-1);
+  ui.click("Cancelar");
+  assert.ok(late.options.signal.aborted);
+  ui.click("Revisar apellido");
+  await ui.reply(comparison());
+  late.respond({ available: false });
+  await ui.settle();
+  assert.equal(ui.find("Input").value, "");
+  assert.equal(ui.find("input").checked, false);
+  assert.equal(ui.timers.size, 1);
+  ui.timers.keys().next().value();
+  ui.render();
+  assert.match(ui.snapshot(), /Venció/);
+  assert.equal(ui.find("form"), undefined);
+  assert.ok(!ui.snapshot().includes(data.registeredSurname));
+  assert.equal(ui.requests.length, 3);
+  const closed = harness(false, true);
+  closed.click("Revisar apellido");
+  closed.unmount();
+  assert.ok(closed.requests.at(-1).options.signal.aborted);
+  await closed.reply(comparison());
+  assert.equal(closed.find("form"), undefined);
+});
+
+test("el panel rechaza permisos vencidos, pruebas incompletas y comparaciones inválidas", async () => {
+  for (const overrides of [{ available: false }, { available: "true" }, { expiresAt: Date.now() - 1000 },
+    { proof }, { proof: "" }, { readSurname: null }, { readSurname: "MUÑOZ ROJAS" },
+    { registeredSurname: "" }, { suffix: "3000001234" }]) {
+    const ui = harness(false, true);
+    ui.click("Revisar apellido");
+    await ui.reply({ ...comparison(), ...overrides });
+    assert.equal(ui.find("form"), undefined);
+    assert.ok(!ui.snapshot().includes(proof));
+    assert.ok(!ui.snapshot().includes("3000001234"));
+    assert.equal(ui.requests.length, 1);
+  }
+});
+
+test("una respuesta incierta o tardía tras aprobar nunca habilita reenvío ni confirma la firma", async () => {
+  for (const outcome of ["pending", "review", "ambiguous", "rejected", "disconnected", "closed"]) {
+    const { ui, data } = await openReview();
+    ui.change("Input", { value: data.registeredSurname });
+    ui.change("input", { checked: true });
+    ui.submit();
+    ui.render();
+    if (outcome === "pending") await ui.reply({ sent: false, pending: true, message: "Pendiente de verificar." });
+    if (outcome === "review") await ui.reply({ sent: false, message: "Se requiere verificación. No entregues el equipo." });
+    if (outcome === "ambiguous") await ui.reply({ sent: true, pending: true });
+    if (outcome === "rejected") await ui.reply({ error: "La solicitud cambió." }, false);
+    if (outcome === "disconnected") ui.requests.at(-1).reject(Error("sin red"));
+    if (outcome === "closed") {
+      ui.unmount();
+      assert.ok(ui.requests.at(-1).options.signal.aborted);
+      await ui.reply({ sent: true });
+    }
+    await ui.settle();
+    assert.deepEqual(ui.approvals, []);
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.find("Button"), undefined);
+    assert.equal(ui.find("form"), undefined);
+    assert.doesNotMatch(ui.snapshot(), /aceptó el envío/);
+    if (outcome === "pending") assert.match(ui.snapshot(), /Pendiente de verificar/);
+    if (outcome === "review") assert.match(ui.snapshot(), /No entregues el equipo/);
+    if (outcome === "rejected") assert.match(ui.snapshot(), /solicitud cambió/);
+    if (["disconnected", "ambiguous"].includes(outcome)) assert.match(ui.snapshot(), /No lo repitas/);
+  }
 });

@@ -218,6 +218,126 @@ test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR
   assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
 });
 
+function surnameFixture() {
+  const f = mock();
+  const query = { ...whatsappFace, name: "ANA MARÍA RIVAS LUNA" };
+  const reading = { givenNames: "ANA MARÍA", surname: "RIBAS LUNA", name: "ANA MARÍA RIBAS LUNA",
+    fullName: "RIBAS LUNA ANA MARÍA", documentNumber: person.documentNumber };
+  const attempt = { ...whatsappAttempt, identificationCardData: { ...reading } };
+  Object.assign(f.data, { name: query.name, platform: "whatsapp", phone: query.phone,
+    code: query.code, validationTypes: undefined, attempts: [attempt], ocrData: { ...reading } });
+  return { ...f, query, reading, attempt };
+}
+
+test("la discrepancia de apellido solo permite revisión explícita y vinculada al mismo intento", async () => {
+  const { client, query, calls, data, attempt } = surnameFixture();
+  const review = await client.inspectSurname(query);
+  assert.deepEqual(Object.keys(review).sort(), ["approvedAt", "digest", "readSurname", "registeredSurname"]);
+  assert.equal(review.registeredSurname, "RIVAS LUNA");
+  assert.equal(review.readSurname, "RIBAS LUNA");
+  assert.equal(review.approvedAt, Date.parse(ok.date));
+  assert.match(review.digest, /^[a-f0-9]{64}$/);
+  assert.equal((await client.getFace(query)).status, "REVIEW");
+  const reviewed = { ...query, surnameReviewDigest: review.digest };
+  attempt.photo = "https://evidence.invalid/photo?renewed";
+  assert.equal((await client.inspectSurname(query)).digest, review.digest);
+  const approval = await client.getFace(reviewed);
+  assert.deepEqual({ ...approval }, { status: "APPROVED", approvedAt: review.approvedAt });
+  for (const invalid of ["", "0".repeat(64), true, null]) {
+    assert.equal((await client.getFace({ ...query, surnameReviewDigest: invalid })).status, "REVIEW");
+  }
+  data.hash = "another-hash";
+  assert.equal((await client.getFace(reviewed)).status, "REVIEW");
+  assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code));
+  for (const fullName of ["ANA MARÍA RIVAS LONA", "RIVAS LONA ANA MARÍA"]) {
+    const f = surnameFixture();
+    const other = { ...f.reading, name: "ANA MARÍA RIVAS LONA", surname: "RIVAS LONA", fullName };
+    f.data.ocrData = f.attempt.identificationCardData = other;
+    assert.equal((await f.client.inspectSurname(query)).readSurname, "RIVAS LONA");
+    assert.equal((await f.client.getFace(reviewed)).status, "REVIEW");
+  }
+});
+
+test("revisar un apellido nunca oculta otra discrepancia, una alerta o evidencia incompleta", async () => {
+  const { client, data, replies, query, reading, attempt } = surnameFixture();
+  const decision = { ...query, surnameReviewDigest: (await client.inspectSurname(query)).digest };
+  assert.equal(await client.inspectSurname(face), null);
+  const at = patch => ({ attempts: [{ ...attempt, ...patch }] });
+  const read = patch => ({ ocrData: { ...reading, ...patch }, ...at({ identificationCardData: { ...reading, ...patch } }) });
+  const changeName = (givenNames, surname) => read({ givenNames, surname,
+    name: givenNames + " " + surname, fullName: surname + " " + givenNames });
+  for (const patch of [
+    ...["INPROGRESS", "BLOCKED", "EXPIRED", "INVALIDATED", "VALIDATED", "UNKNOWN"].map(status => ({ status })),
+    { hash: "" }, { emailValidated: keys.creator }, { signals: [{ severity: "WARN" }] },
+    { attempts: [] }, { attempts: [attempt, attempt] },
+    { attempts: [{ successful: false, date: "2026-01-01T10:20:00Z" }, attempt] },
+    at({ signals: [{ severity: "ALERT" }] }), at({ errorMessages: ["ERR"] }), at({ successful: false }),
+    at({ photo: null }), at({ identificationCardFront: null }), at({ identificationCardBack: "http://evidence.invalid/test" }),
+    at({ date: "NOT_A_DATE" }), at({ identificationCardData: null }), { ocrData: null },
+    read({ surname: null }), read({ name: "" }), read({ fullName: "" }), read({ givenNames: "" }),
+    read({ documentNumber: "123456780" }), read({ name: query.name }), read({ fullName: query.name }),
+    { ocrData: { ...reading, surname: "RIVAS LUNA" } },
+    at({ identificationCardData: { ...reading, documentNumber: "123456780" } }),
+    changeName("ANA MARÍA", "RIVAS LUNA"), changeName("ANA MARÍA", "RIBA LUNA"),
+    changeName("ANA MARÍA", "RIVASS LUNA"), changeName("ANA MARÍA", "RIBAS LONA"),
+    changeName("ANA MARÍA", "R1VAS LUNA"), changeName("ANA MARÍA", "R-VAS LUNA"),
+    changeName("ANA MARÍA", "RІVAS LUNA"), // Cyrillic І
+    changeName("ANA MARÍA", "LUNA RIVAS"), changeName("ANA MARIA", "RIVAS LUNA"),
+    changeName("ANA MERÍA", "RIVAS LUNA"), changeName("MARÍA ANA", "RIBAS LUNA"),
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    assert.equal(await client.inspectSurname(query), null, JSON.stringify(patch));
+    assert.equal((await client.getFace(decision)).status, "REVIEW", JSON.stringify(patch));
+  }
+  for (const patch of [{ email: "other@demo.local" }, { custom: {} }, { code: "WRONG" },
+    { platform: "web" }, { phone: "+573000000009" }, { country: "ES" }, { identificationType: "CE" },
+    { identificationNumber: "123456780" }, { name: reading.name }]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    await assert.rejects(client.inspectSurname(query), /AUCO_MISMATCH/);
+    await assert.rejects(client.getFace(decision), /AUCO_MISMATCH/);
+  }
+});
+
+test("una revisión de apellido no se puede reutilizar en otra referencia, teléfono, documento o intento", async () => {
+  const { client, query } = surnameFixture();
+  const { digest } = await client.inspectSurname(query);
+  for (const change of ["reference", "code", "phone", "document", "time"]) {
+    const f = surnameFixture();
+    if (change === "reference") f.data.custom.reference = f.query.reference = crypto.randomUUID();
+    if (change === "code") f.data.code = f.query.code = "T".repeat(16);
+    if (change === "phone") f.data.phone = f.query.phone = "+573000000008";
+    if (change === "document") {
+      f.data.identificationNumber = f.query.documentNumber = "987654321";
+      f.data.ocrData.documentNumber = f.attempt.identificationCardData.documentNumber = f.query.documentNumber;
+    }
+    if (change === "time") f.attempt.date = "2026-01-01T10:31:00Z";
+    assert.notEqual((await f.client.inspectSurname(f.query)).digest, digest, change);
+    assert.equal((await f.client.getFace({ ...f.query, surnameReviewDigest: digest })).status, "REVIEW", change);
+  }
+});
+
+test("solo el correo devuelto por WhatsApp admite cambio de caja ASCII y el vínculo conserva el original", async () => {
+  const { client, document, calls } = mock();
+  const email = "Synthetic@Demo.Local";
+  await client.uploadDocument({ ...whatsappUpload, email });
+  assert.equal(calls[0].body.signProfile[0].email, email);
+  const query = { ...whatsappDoc, email };
+  document.data = { signProfile: [{ ...participant, email: email.toUpperCase(), status: "FINISH" }] };
+  assert.equal((await client.getDocument(query)).status, "FINISH");
+  await assert.rejects(client.getDocument(whatsappDoc), /AUCO_MISMATCH/); // HMAC exige el original.
+  for (const wrong of [null, "", " " + email, email + " ", "synthetic+tag@demo.local", "synthetíc@demo.local",
+    "synthetic@other.local", "syn.thetic@demo.local", "someone@demo.local"]) {
+    document.data.signProfile[0].email = wrong;
+    await assert.rejects(client.getDocument(query), /AUCO_MISMATCH/);
+    await assert.rejects(client.getDocument({ ...query, email: wrong }), /AUCO_(INPUT|MISMATCH)/);
+  }
+  document.data = undefined;
+  document.signProfile[0].email = undefined;
+  await assert.rejects(client.getDocument(query), /AUCO_MISMATCH/);
+  await assert.rejects(client.uploadDocument({ ...upload, email }), /AUCO_MISMATCH/);
+  await assert.rejects(client.uploadDocument({ ...whatsappUpload, email: "synthetİc@demo.local" }), /AUCO_MISMATCH/);
+});
+
 test("AUCO gestiona WhatsApp y OTP telefónico, con foto y seis marcas sin segundo POST", async () => {
   const { client, calls, replies, document } = mock();
   replies["POST /document/upload"] = { document: doc.code };
