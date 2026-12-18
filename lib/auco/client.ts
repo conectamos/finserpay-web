@@ -1,6 +1,7 @@
 // Node-only adapter. The caller owns authorization, durable reservations and reconciliation.
 import "server-only";
 import { productionAucoEnabled } from "./config";
+import { approvedSelfieRetry } from "./face-retry";
 import { Buffer } from "node:buffer";
 import { createHash, createHmac } from "node:crypto";
 
@@ -11,6 +12,7 @@ type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
 type FaceQuery = Person & WithPhone & { code: string };
 export type AucoSurnameReview = {
+  reason?: "SELFIE_RETRY";
   registeredSurname: string;
   readSurname: string;
   digest: string;
@@ -384,18 +386,22 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return data;
   }
 
-  async function inspectSurname(input: FaceQuery): Promise<AucoSurnameReview | null> {
+  async function inspectSurname(input: FaceQuery, automatic = false): Promise<AucoSurnameReview | null> {
     if (input.channel !== "whatsapp") return null;
-    return surnameCandidate(await readFace(input), input);
+    const data = await readFace(input);
+    const surname = surnameCandidate(data, input);
+    if (surname || !automatic) return surname;
+    const retry = approvedSelfieRetry(data, input);
+    return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
   }
 
-  async function getFace(input: FaceQuery & { surnameReviewDigest?: string }) {
+  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean }) {
     const { documentNumber, name, surnameReviewDigest } = input;
     const data = await readFace(input);
     if (surnameReviewDigest !== undefined) {
       // Only the backend may supply the analyst decision from the sealed receipt.
       // If evidence has changed, never fall through to automatic acceptance.
-      const candidate = surnameCandidate(data, input);
+      const candidate = input.selfieRetry ? approvedSelfieRetry(data, input) : surnameCandidate(data, input);
       if (!candidate || candidate.digest !== surnameReviewDigest) return { status: "REVIEW" } as const;
       return { status: "APPROVED", approvedAt: candidate.approvedAt } as const;
     }
@@ -482,7 +488,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return result;
   }
 
-  async function getRoadmap({ code, signerId, channel, phone }: DocumentRef & WithPhone) {
+  async function getRoadmap({ code, signerId, channel, phone, identityAt }: DocumentRef & WithPhone & {identityAt?:number}) {
     requireDocument(code, signerId);
     const whatsapp = isWhatsApp(channel, phone);
     const data = await request("/document/roadmap", code);
@@ -495,6 +501,22 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (signer.id === undefined && !events.length && signerRole(signer.role)) return { signed: false, review: false };
     if (signer.id !== signerId || !signerRole(signer.role)) throw Error("AUCO_MISMATCH");
     const signatures = events.filter(e => e.action === "PARTICIPANT_SIGN");
+    // A rejection alone is final for this check. A later, affirmative signature
+    // must follow a fresh read by this same signer on this exact document.
+    if (events.some(e => e.action === "PARTICIPANT_REJECT")) {
+      const sequence = ["NOTIFICATION_SIGN", "PARTICIPANT_REJECT", "PARTICIPANT_READ", "PARTICIPANT_SIGN"];
+      const times = events.map(e => attemptTime(e.timestamp));
+      if (!identityAt || !Number.isSafeInteger(identityAt) || identityAt <= 0 || !whatsapp || !phone ||
+          !matchesPhone(signer.phone, phone) || (signer.status != null && signer.status !== "FINISH") ||
+          data.status != null && data.status !== "FINISH" ||
+          events.length !== sequence.length || events.some((e,i) =>
+            e.action !== sequence[i] || e.platform !== "WHATSAPP" || e.participant !== signerId ||
+            !matchesPhone(e.by, phone) || !Number.isSafeInteger(times[i]) ||
+            times[i] <= (i ? times[i-1] : identityAt) || times[i] > Date.now()+60000)) {
+        return { signed: false, review: true };
+      }
+      return { signed:true, review:false, priorRejection:true, rejectedAt:times[1], readAt:times[2], signedAt:times[3] };
+    }
     const allowed = ["PARTICIPANT_SIGN", "PARTICIPANT_READ", "READ_PARTICIPANT", "NOTIFICATION_FINISH"];
     if (whatsapp && phone) {
       allowed.push("NOTIFICATION_SIGN", "REMINDER_SIGN");

@@ -52,12 +52,13 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     },
   };
   runInNewContext(compiled, {
-    module: loaded, exports: loaded.exports, AbortController, Intl, Date,
+    module: loaded, exports: loaded.exports, AbortController, AbortSignal, Intl, Date,
     window: { setInterval: () => 1, clearInterval() {} },
     document: { hidden: true, addEventListener() {}, removeEventListener() {} },
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method || "GET", ...options });
       if (url.endsWith("/firma/actualizar")) return sync({ url, options });
+      if (url.endsWith("/revalidar")) return sync({ url, options, items });
       if (/^\/api\/creditos\/borradores\/\d+\/corregir-identidad$/.test(url)) return response({ ok: true, canCorrect: false });
       const match = /^\/api\/aprobaciones\/operativo\/(?:draft|credit)\/(\d+)$/.exec(url);
       if (match) return response({ ok: true, item: items.get(Number(match[1])) });
@@ -68,7 +69,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
       if (name === "react/jsx-runtime") return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: "fragment" };
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
-      if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
+      if (name === "@/app/_components/finser-confirm-dialog") return { default: "ConfirmDialog" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview" };
@@ -188,6 +189,137 @@ test("el borrador AUCO muestra la fase y su panel autorizado sin abrir las accio
     assert.ok(button(ui.tree(), "FirmaSeguro"));
     assert.equal(pdf(), undefined);
     assert.equal(panel().length, 0);
+  } finally { ui.dispose(); }
+});
+
+const aucoDraft = (id = 18, rawStatus = "REVIEW") => ({
+  ...fixture("TECHNICAL_ERROR", id),
+  signature: { provider: "AUCO", processUuid: null, rawStatus,
+    status: rawStatus === "SIGNED" ? "SIGNED" : rawStatus === "SIGN_PENDING" ? "PENDING" : "TECHNICAL_ERROR" },
+});
+const recheck = ui => button(ui.tree(), "Revalidar con AUCO");
+const dialog = ui => nodes(ui.tree()).find(n => n.type === "ConfirmDialog" && n.props.open)?.props;
+const posts = ui => ui.requests.filter(r => r.method === "POST");
+
+test("AUCO solo ofrece revalidar borradores en revisión y descarta la confirmación al cambiar de solicitud", async () => {
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    assert.match(dialog(ui).description, /SOL-18.*validación facial.*aún no se ha enviado.*WhatsApp.*firmado.*sin reenviarlo/);
+    dialog(ui).onCancel();
+    await ui.flush();
+    assert.equal(dialog(ui), undefined);
+    recheck(ui).props.onClick();
+    await ui.flush();
+    const previous = dialog(ui);
+    await ui.select(aucoDraft(19));
+    assert.equal(dialog(ui), undefined);
+    previous.onConfirm();
+    await ui.flush();
+    for (const item of [aucoDraft(20, "BLOCKED"), aucoDraft(21, "SIGN_PENDING"), aucoDraft(22, "SIGNED"),
+      { ...aucoDraft(23), kind: "CREDIT" }, fixture()]) {
+      await ui.select(item);
+      assert.equal(recheck(ui), undefined);
+    }
+    assert.equal(posts(ui).length, 0);
+  } finally { ui.dispose(); }
+});
+
+for (const state of ["SIGN_PENDING", "SIGNED", "REVIEW"]) test("AUCO revalida una sola vez y vuelve a leer " + state, async () => {
+  let release;
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: ({ items }) => {
+    items.set(18, aucoDraft(18, state));
+    return new Promise(resolve => { release = resolve; });
+  } });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    assert.equal(posts(ui).length, 0);
+    dialog(ui).onConfirm();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.equal(dialog(ui).busy, true);
+    assert.equal(recheck(ui).props.disabled, true);
+    assert.equal(posts(ui).length, 1);
+    assert.equal(posts(ui)[0].url, "/api/aprobaciones/centro/auco/18/revalidar");
+    assert.deepEqual(JSON.parse(posts(ui)[0].body), { confirm: true });
+    release(response({ state, message: "Resultado de AUCO" }));
+    await ui.flush();
+    assert.equal(dialog(ui), undefined);
+    assert.equal(ui.requests.at(-1).url, "/api/aprobaciones/operativo/draft/18");
+    assert.equal(ui.requests.at(-1).method, "GET");
+    assert.equal(posts(ui).length, 1);
+    assert.match(text(ui.tree()), state === "SIGNED" ? /Folio firmado/ : state === "REVIEW" ? /Requiere revisión/ : /Firma pendiente/);
+    assert.equal(nodes(ui.tree()).some(n => n.type === "AnalystAucoSurnameReview"), state === "REVIEW");
+    assert.match(text(ui.tree()), /Resultado de AUCO/);
+  } finally { ui.dispose(); }
+});
+
+test("AUCO ignora una revalidación tardía y no consulta ni modifica el siguiente expediente", async () => {
+  let release;
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: () => new Promise(resolve => { release = resolve; }) });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    await ui.select(aucoDraft(19));
+    assert.equal(posts(ui)[0].signal.aborted, true);
+    release(response({ state: "SIGNED", message: "Respuesta tardía" }));
+    await ui.flush();
+    assert.equal(ui.requests.at(-1).url, "/api/aprobaciones/operativo/draft/19");
+    assert.doesNotMatch(text(ui.tree()), /Respuesta tardía|Folio firmado/);
+    assert.equal(dialog(ui), undefined);
+    assert.equal(recheck(ui).props.disabled, false);
+  } finally { ui.dispose(); }
+});
+
+test("AUCO no muestra una firma confirmada si el detalle devuelto corresponde a otra solicitud", async () => {
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: ({ items }) => {
+    items.set(18, aucoDraft(19, "SIGNED"));
+    return response({ state: "SIGNED", message: "Firma confirmada" });
+  } });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.doesNotMatch(text(ui.tree()), /Firma confirmada|Folio firmado/);
+    assert.match(text(ui.tree()), /No repitas el envío/);
+    assert.equal(posts(ui).length, 1);
+    assert.ok(!nodes(ui.tree()).some(n => n.props.href?.endsWith("/folio-auco")));
+  } finally { ui.dispose(); }
+});
+
+test("un resultado incierto de AUCO permite consultar la ficha sin repetir el envío", async () => {
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: () => { throw Error("network"); } });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.match(text(ui.tree()), /No repitas el envío/);
+    assert.equal(recheck(ui), undefined);
+    button(ui.tree(), "Consultar solicitud").props.onClick();
+    await ui.flush();
+    assert.equal(posts(ui).length, 1);
+    assert.equal(ui.requests.at(-1).method, "GET");
+    assert.equal(ui.requests.at(-1).url, "/api/aprobaciones/operativo/draft/18");
+  } finally { ui.dispose(); }
+});
+
+test("AUCO conserva la revisión manual si el servidor rechaza la revalidación", async () => {
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false,
+    sync: () => ({ ...response({ error: "La solicitud cambió" }, false), status: 409 }) });
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.match(text(ui.tree()), /La solicitud cambió/);
+    assert.ok(nodes(ui.tree()).some(n => n.type === "AnalystAucoSurnameReview"));
+    assert.equal(posts(ui).length, 1);
   } finally { ui.dispose(); }
 });
 

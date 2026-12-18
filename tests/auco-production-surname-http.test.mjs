@@ -35,7 +35,7 @@ class SurnameReviewError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 
-function fixture({ nominal = analyst, shared, failure } = {}) {
+function fixture({ nominal = analyst, shared, failure, recheck = false } = {}) {
   const calls = [];
   const http = loadHttp({
     "server-only": {},
@@ -50,7 +50,8 @@ function fixture({ nominal = analyst, shared, failure } = {}) {
     if (failure) throw failure;
     return result;
   };
-  const route = loadRoute({
+  const route = (recheck ? compile("app/api/aprobaciones/centro/auco/[id]/revalidar/route.ts") : loadRoute)({
+    "@/lib/auco/server": { recheckAucoReview: service("recheck",{state:"SIGNED",message:"Verificado"}) },
     "@/lib/analyst-center-http": http,
     "@/lib/auco/config": { origin },
     "@/lib/auco/analyst-surname": {
@@ -65,7 +66,7 @@ function fixture({ nominal = analyst, shared, failure } = {}) {
       if (value === null) base.delete(key);
       else base.set(key, value);
     }
-    const url = origin + "/api/aprobaciones/centro/auco/" + id + "/apellido" + query;
+    const url = origin + "/api/aprobaciones/centro/auco/" + id + (recheck ? "/revalidar" : "/apellido") + query;
     const input = new Request(url, { method, headers: base, body: method === "POST" ? body : undefined });
     const response = await route[method](input, { params: Promise.resolve({ id }) });
     assert.match(response.headers.get("cache-control"), /private, no-store, max-age=0/);
@@ -75,6 +76,26 @@ function fixture({ nominal = analyst, shared, failure } = {}) {
   }
   return { request, calls };
 }
+
+test("revalidación nominal y confirmada, sin admitir destino, actor o evidencia externos", async () => {
+  const body = JSON.stringify({ confirm:true });
+  for(const [settings, options, code] of [
+    [{ nominal:null },{},401], [{shared:null},{},403], [{shared:{id:22}},{},403],
+    [{},{headers:{origin:"https://otro.invalid"}},403], [{},{headers:{"sec-fetch-site":"cross-site"}},403],
+    [{},{id:"0001"},400], [{},{query:"?actor=8"},400], [{},{body:"{}"},400],
+    [{},{body:JSON.stringify({confirm:true,phone:"otra línea"})},400],
+    [{},{body:JSON.stringify({confirm:false})},400], [{},{body:" ".repeat(150)+body},400],
+    [{},{headers:{"content-type":"text/plain"}},400],
+  ]) {
+    const f=fixture({recheck:true,...settings});
+    assert.equal((await f.request("POST",{body,...options})).status,code);
+    assert.deepEqual(f.calls,[]);
+  }
+  const f=fixture({recheck:true});
+  const response=await f.request("POST",{body,headers:{"x-actor-id":"42"}});
+  assert.equal(response.status,200);
+  assert.deepEqual(f.calls,[["recheck",23,analyst.id]]);
+});
 
 test("la lectura privada solo inspecciona y la decisión identifica al actor de la sesión nominal", async () => {
   const { request, calls } = fixture();

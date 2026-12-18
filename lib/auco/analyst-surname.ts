@@ -51,7 +51,7 @@ async function inspect(id: number, actor: number) {
   return inspectEvidence(id);
 }
 
-async function inspectEvidence(id: number) {
+async function inspectEvidence(id: number, automatic = false) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -72,7 +72,7 @@ async function inspectEvidence(id: number) {
   const candidate = await api.inspectSurname({
     reference: receipt.destination?.reference ?? row.processUuid, code: receipt.face,
     name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp", phone,
-  });
+  }, automatic);
   if (!candidate || !Number.isSafeInteger(candidate.approvedAt) || candidate.approvedAt < receipt.startedAt ||
       candidate.approvedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(candidate.digest)) return null;
   // Some DataCrédito approvals provide only the canonical full name. Both
@@ -145,8 +145,9 @@ export async function resumeAutomaticSurname(
   expected: Pick<Row, "draftId" | "processUuid" | "revision">,
   draft: Prepared,
   originalIdentity: typeof originalIdentityProof,
+  recheckedBy?: number,
 ) {
-  const result = await inspectEvidence(expected.draftId);
+  const result = await inspectEvidence(expected.draftId, true);
   if (!result || !matchesDraft(result, draft)) return null;
   const { row, receipt, candidate, keys } = result;
   const assessmentId = receipt.snapshot.dataCreditoAssessmentId;
@@ -162,6 +163,7 @@ export async function resumeAutomaticSurname(
   const reviewedAt = Date.now();
   const expiresAt = receipt.startedAt + windowMs;
   if (reviewedAt >= expiresAt || candidate.approvedAt > reviewedAt + 60000) return null;
+  if (recheckedBy) receipt.recheckedBy = recheckedBy;
   receipt.surnameReview = {
     ...candidate, method: "DATACREDITO", originalProof, reviewedAt, sourceRevision: row.revision,
   };

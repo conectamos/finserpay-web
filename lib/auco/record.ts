@@ -31,6 +31,7 @@ export type Receipt = {
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.
   surnameReview?: {
+    reason?: "SELFIE_RETRY";
     reviewedAt: number;
     sourceRevision: number;
     approvedAt: number;
@@ -41,6 +42,9 @@ export type Receipt = {
        { method: "DATACREDITO"; originalProof: string });
   original?: { folio: string; name: string; bytes: string; sha: string };
   signature?: { code: string; signerId: string };
+  recheckedBy?: number;
+  priorRejection?: boolean;
+  signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };
   signed?: { bytes: string; sha: string; at: number };
   verifyingSince?: number;
   polledAt?: number;

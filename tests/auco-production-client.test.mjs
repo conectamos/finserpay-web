@@ -14,6 +14,11 @@ function compile(name) {
 }
 const clientSource = compile("client");
 const configSource = compile("config");
+const retries = {};
+runInNewContext(compile("face-retry"), {exports:retries, URL, require(name) {
+  assert.equal(name,"node:crypto");
+  return crypto;
+}});
 const api = "https://api.auco.ai/v1.5/ext";
 const keys = { puk: "puk_" + "q".repeat(32), prk: "prk_" + "p".repeat(32), creator: "owner@demo.local" };
 const person = { reference: "12345678-aaaa-42cd-b001-123456789abc", documentNumber: "123456789", name: "ANA PEÑA" };
@@ -68,6 +73,7 @@ function mock() {
       if (name === "node:buffer") return { Buffer };
       if (name === "server-only") return {};
       if (name === "./config") return config;
+      if (name === "./face-retry") return retries;
       throw Error("Unexpected dependency");
     },
     async fetch(address, init) {
@@ -83,6 +89,38 @@ function mock() {
   const make = exports.createAucoCreditClient;
   return { make, client: make(keys), env, calls, data, replies, document, roadmap };
 }
+
+test("un rechazo previo solo admite lectura y firma inequívocas posteriores del mismo WhatsApp", async()=>{
+  const { client, roadmap }=mock();
+  const identityAt=Date.parse("2026-01-01T10:30:00Z");
+  const args={...whatsappDoc,identityAt};
+  const log=["NOTIFICATION_SIGN","PARTICIPANT_REJECT","PARTICIPANT_READ","PARTICIPANT_SIGN"]
+    .map((action,i)=>({action,participant:doc.signerId,platform:"WHATSAPP",by:contact.phone.slice(1),
+      timestamp:new Date(identityAt+(i+1)*1000).toISOString()}));
+  roadmap.participants[0].phone=contact.phone;
+  roadmap.activityLog=log;
+  const result=await client.getRoadmap(args);
+  assert.equal(result.signed,true);
+  assert.equal(result.priorRejection,true);
+  assert.equal(result.rejectedAt,identityAt+2000);
+  assert.equal((await client.getRoadmap(whatsappDoc)).review,true);
+  assert.equal((await client.getRoadmap({...args,identityAt:identityAt+5000})).review,true);
+  for(const change of [
+    log.slice(0,2),[...log,log[1]],log.filter((_,i)=>i!==2),
+    [log[0],log[2],log[1],log[3]], [log[0],log[1],log[3],log[2]],
+    ...[{timestamp:log[2].timestamp},{by:undefined},{by:"+573000000003"},{participant:"BB"},
+      {timestamp:"invalida"},{platform:"EMAIL"},{action:"UPDATE_SIGNER"}]
+      .map(item=>log.map((e,i)=>i===1?{...e,...item}:e))
+  ]){
+    roadmap.activityLog=change;
+    const denied=await client.getRoadmap(args);
+    assert.equal(denied.review,true);
+    assert.equal(denied.signed,false);
+  }
+  roadmap.activityLog=log;
+  roadmap.participants[0].status="REJECT";
+  assert.equal((await client.getRoadmap(args)).review,true);
+});
 
 test("solo producción habilitada en el servicio web, incluso al reutilizar el cliente", async () => {
   for (const override of [
