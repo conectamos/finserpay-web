@@ -476,6 +476,7 @@ function drawSignature(
   doc: PDFKit.PDFDocument,
   credito: CreditForFirmaSeguroPdf,
   fonts: PdfFonts,
+  auco: boolean,
   role = "Firma del cliente"
 ) {
   const signatureY = bottom(doc) - 60;
@@ -497,7 +498,8 @@ function drawSignature(
     .fontSize(7.2)
     .fillColor(INK)
     .text(credito.clienteNombre, left(doc), signatureY + 20, {
-      width: 235,
+      // The name has its own row. Keep the 235 pt line and AUCO stamp unchanged.
+      width: auco ? width(doc) : 235,
     });
   doc
     .font(fonts.regular)
@@ -619,7 +621,7 @@ export async function buildFirmaSeguroCreditPdf(
     fonts,
     compact
   );
-  drawSignature(doc, credito, fonts);
+  drawSignature(doc, credito, fonts, auco);
 
   startPage(doc, credito, 2, "Pagare", fonts, auco);
   writeOpenLine(doc, "FECHA", date, fonts);
@@ -668,7 +670,7 @@ export async function buildFirmaSeguroCreditPdf(
     fonts,
     { size: 7.05, gap: 5 }
   );
-  drawSignature(doc, credito, fonts, "Firma del deudor");
+  drawSignature(doc, credito, fonts, auco, "Firma del deudor");
 
   startPage(
     doc,
@@ -712,7 +714,7 @@ export async function buildFirmaSeguroCreditPdf(
     fonts,
     { size: 7.05, gap: 6 }
   );
-  drawSignature(doc, credito, fonts, "Firma del deudor");
+  drawSignature(doc, credito, fonts, auco, "Firma del deudor");
 
   startPage(
     doc,
@@ -759,7 +761,7 @@ export async function buildFirmaSeguroCreditPdf(
   writeOpenLine(doc, "E-MAIL", valueOrDash(credito.clienteCorreo), fonts, 6.8);
   writeOpenLine(doc, "EQUIPO", `${equipment} - IMEI ${imei}`, fonts, 6.8);
   writeOpenLine(doc, "ESTUDIO DE FINANCIACION", credito.folio, fonts, 6.8);
-  drawSignature(doc, credito, fonts);
+  drawSignature(doc, credito, fonts, auco);
 
   startPage(
     doc,
@@ -799,7 +801,7 @@ export async function buildFirmaSeguroCreditPdf(
     fonts,
     { size: 6.45, gap: 3 }
   );
-  drawSignature(doc, credito, fonts, "Firma del deudor");
+  drawSignature(doc, credito, fonts, auco, "Firma del deudor");
 
   startPage(
     doc,
@@ -883,7 +885,7 @@ export async function buildFirmaSeguroCreditPdf(
     fonts,
     { size: 6.05, gap: 2.5 }
   );
-  drawSignature(doc, credito, fonts, "Firma digital del cliente");
+  drawSignature(doc, credito, fonts, auco, "Firma digital del cliente");
 
   drawFooters(doc, credito, fonts);
   const pageCount = doc.bufferedPageRange().count;

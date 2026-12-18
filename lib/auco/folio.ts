@@ -63,7 +63,7 @@ const signatureLabels = [
   "FIRMA DEL CLIENTE", "FIRMA DEL DEUDOR", "FIRMA DIGITAL DEL CLIENTE",
 ];
 
-export async function signatureLayout(bytes: Buffer) {
+export async function signatureLayout(bytes: Buffer, expectedSigner?: string) {
   const { getDocument, OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const task = getDocument({ data: new Uint8Array(bytes), stopAtErrors: true });
   try {
@@ -82,6 +82,16 @@ export async function signatureLayout(bytes: Buffer) {
           !text.items.some(item => "str" in item && item.str === signatureLabels[n - 1] &&
             item.transform[4] === 36 && Math.abs(item.transform[5] - 56) < 3)) {
         throw Error("AUCO_FOLIO_LAYOUT");
+      }
+      // Check new folios against the same name band as scripts/auco-visible.mjs
+      // before uploading. Reissues use the original, already verified bytes.
+      if (expectedSigner !== undefined) {
+        const printed = text.items.flatMap(item =>
+          "str" in item && item.transform[5] >= 61 && item.transform[5] <= 74 ? [item.str] : []
+        ).join(" ");
+        if (!canonical(expectedSigner) || canonical(printed) !== canonical(expectedSigner)) {
+          throw Error("AUCO_FOLIO_SIGNER");
+        }
       }
       const overlap = text.items.some(item => {
         if (!("str" in item) || !item.str.trim()) return false;
@@ -133,6 +143,6 @@ export async function buildAucoFolio(row: AucoDraft, credit: CreditForFirmaSegur
   return {
     bytes, sha256: createHash("sha256").update(bytes).digest("hex"),
     draftId: row.id, folio, fileName: buildFirmaSeguroFolioFileName(folio), signer,
-    ...await signatureLayout(bytes),
+    ...await signatureLayout(bytes, signer.name),
   };
 }
