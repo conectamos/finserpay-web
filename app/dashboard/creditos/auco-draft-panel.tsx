@@ -110,7 +110,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     ? chatProgress[state as keyof typeof chatProgress] : progress[state];
   const whatsappFlow = whatsapp || attempted || (state === "READY" && summary.whatsappAvailable === true);
   const statusNote = verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
-    : canConsult ? "Pide al analista que revise la solicitud en «Gestionar firma». Luego consulta el estado aquí. No repitas la validación ni la firma."
+    : canConsult ? "Pide al analista que revise la solicitud en «Gestionar firma». El estado se actualizará automáticamente. No repitas la validación ni la firma."
     : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
     : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
     : state === "READY" && canSend ? null : statusText;
