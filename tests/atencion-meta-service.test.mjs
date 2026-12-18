@@ -248,7 +248,8 @@ test("a definitively unavailable attachment avoids duplicate provider calls whil
   assert.equal(h.calls.network.length, 1);
 });
 
-test("during a Meta cooldown the screenshot's send flow fails without a provider POST and media exposes the wait", async () => {
+test("during a Meta cooldown the screenshot's send flow fails without a provider POST and media exposes the wait", async t => {
+  t.mock.method(Date, "now", () => now);
   const retryAt = now + 180_000;
   const rateLimitGuard = { ...unrestrictedMetaRateLimitFixture, async assertAllowed() { throw new MetaRateLimitError(retryAt); } };
   const h = harness({ rateLimitGuard });
@@ -258,8 +259,10 @@ test("during a Meta cooldown the screenshot's send flow fails without a provider
   assert.match(result.message.deliveryError, /limitó temporalmente.*mensaje no se envió/i);
   const response = await route(mediaPath, h).GET(new Request(origin), context);
   assert.equal(response.status, 429);
-  assert.equal(response.headers.get("Retry-After"), new Date(retryAt).toUTCString());
-  assert.equal((await response.json()).retryAt, new Date(retryAt).toISOString());
+  assert.equal(response.headers.get("Retry-After"), "180");
+  const body = await response.json();
+  assert.equal(body.retryAt, new Date(retryAt).toISOString());
+  assert.equal(body.retryAfterSeconds, 180);
   assert.equal(h.calls.network.length, 0);
 });
 test("multipart rejects duplicates, extra fields, false file fields and audio captions", async () => {
