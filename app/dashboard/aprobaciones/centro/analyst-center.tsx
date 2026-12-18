@@ -67,6 +67,126 @@ async function read<T>(url: string, signal: AbortSignal): Promise<T> {
   return payload as T;
 }
 
+type AucoDestination =
+  | { status: "loading" | "hidden" | "sending" }
+  | { status: "error"; message: string }
+  | { status: "sent"; suffix: string }
+  | { status: "ready"; suffix: string; proof: string; reason: string };
+
+function aucoMessage(value: unknown, fallback: string) {
+  return typeof value === "string" && value.trim() && value.length <= 350 &&
+    !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value : fallback;
+}
+
+function AnalystAucoDestination({ draftId, clientName }: { draftId: number; clientName: string }) {
+  const endpoint = `/api/aprobaciones/centro/auco/${draftId}`;
+  const [destination, setDestination] = useState<AucoDestination>({ status: "loading" });
+  const [editing, setEditing] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const submitted = useRef(false);
+  const active = useRef<AbortController | null>(null);
+  const validPhone = /^3[0-9]{9}$/.test(phone);
+
+  useEffect(() => {
+    const request = new AbortController();
+    active.current = request;
+    const failure = "No se pudo consultar el WhatsApp de AUCO. Vuelve a abrir la solicitud.";
+    async function load() {
+      try {
+        const response = await fetch(endpoint, {
+          cache: "no-store", redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+        });
+        const data = await response.json();
+        if (request.signal.aborted) return;
+        if (!response.ok) return setDestination({ status: "error", message: aucoMessage(data?.error, failure) });
+        if (data?.available === false) return setDestination({ status: "hidden" });
+        if (data?.available !== true || typeof data.state !== "string" || typeof data.canSend !== "boolean" ||
+            (data.canSend && (typeof data.proof !== "string" || !data.proof.trim()))) {
+          return setDestination({ status: "error", message: failure });
+        }
+        setDestination({
+          status: "ready",
+          suffix: typeof data.suffix === "string" && /^\d{4}$/.test(data.suffix) ? data.suffix : "",
+          proof: data.canSend ? data.proof : "",
+          reason: data.canSend ? "" : aucoMessage(data.reason, "El envío no está disponible para esta solicitud."),
+        });
+      } catch {
+        if (!request.signal.aborted) setDestination({ status: "error", message: failure });
+      }
+    }
+    void load();
+    return () => request.abort();
+  }, [endpoint]);
+
+  function clearForm() {
+    setEditing(false);
+    setPhone("");
+    setConfirmed(false);
+  }
+
+  async function send() {
+    const request = active.current;
+    if (!request || request.signal.aborted || submitted.current || !editing || !confirmed || !validPhone ||
+        destination.status !== "ready" || !destination.proof) return;
+    submitted.current = true;
+    clearForm();
+    setDestination({ status: "sending" });
+    const failure = "No se pudo confirmar el envío. Consulta el estado de la solicitud antes de hacer otro intento.";
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proof: destination.proof, phone, confirmed: true }),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(90000)]),
+      });
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      if (response.ok && data?.sent === true && data.suffix === phone.slice(-4)) {
+        setDestination({ status: "sent", suffix: data.suffix });
+      } else {
+        setDestination({ status: "error", message: response.ok ? failure : aucoMessage(data?.error, failure) });
+      }
+    } catch {
+      if (!request.signal.aborted) setDestination({ status: "error", message: failure });
+    }
+  }
+
+  if (destination.status === "hidden") return null;
+  return <section className={styles.auco} aria-label="WhatsApp de AUCO">
+    <div className={styles.aucoHeader}>
+      <h3><MessageCircle aria-hidden="true" />WhatsApp de AUCO</h3>
+      {destination.status === "ready" && <>
+        <span>{destination.suffix ? `Destino actual terminado en ${destination.suffix}` : "Destino protegido"}</span>
+        {destination.proof && !editing && <Button variant="secondary" onClick={() => setEditing(true)}>Gestionar envío</Button>}
+      </>}
+    </div>
+    {destination.status === "loading" && <p role="status">Consultando disponibilidad…</p>}
+    {destination.status === "sending" && <p role="status">Solicitando el envío a AUCO…</p>}
+    {destination.status === "error" && <p className={styles.aucoError} role="alert">{destination.message}</p>}
+    {destination.status === "sent" && <p role="status">AUCO aceptó el envío al WhatsApp terminado en <strong>{destination.suffix}</strong>. Cuando apruebe la validación facial, enviará el folio para firmar al mismo chat.</p>}
+    {destination.status === "ready" && (destination.reason ? <p role="status">{destination.reason}</p> : editing &&
+      <form aria-label="Enviar validación por WhatsApp" onSubmit={event => { event.preventDefault(); void send(); }}>
+        <p>AUCO iniciará una nueva validación facial. Si la aprueba, enviará el folio de seis páginas para firmar al mismo chat. El número de la venta no cambia.</p>
+        <p className={styles.aucoWarning}>El envío puede consumir nuevos procesos. FINSER PAY desvinculará la validación anterior si existe. Esto no garantiza la anulación del enlace en AUCO. Usa solo el mensaje nuevo. Si la firma ya se envió, no se puede cambiar el destino aquí.</p>
+        <label className={styles.aucoPhone}>Celular de WhatsApp
+          <Input type="tel" inputMode="numeric" pattern="3[0-9]{9}" required autoComplete="off" value={phone}
+            aria-describedby="auco-phone-help" aria-invalid={!!phone && !validPhone}
+            onChange={event => { setPhone(event.currentTarget.value); setConfirmed(false); }} />
+          <span id="auco-phone-help">Escribe 10 dígitos que empiecen por 3, sin +57.</span>
+        </label>
+        <label className={styles.aucoConsent}>
+          <input type="checkbox" required disabled={!validPhone} checked={confirmed} onChange={event => setConfirmed(event.currentTarget.checked)} />
+          <span>Confirmo que el número{validPhone && <strong> terminado en {phone.slice(-4)}</strong>} pertenece a <strong>{clientName}</strong> y que el cliente autorizó el contacto por WhatsApp y la validación facial.</span>
+        </label>
+        <div className={styles.actions}>
+          <Button type="submit" disabled={!validPhone || !confirmed}>Enviar por WhatsApp</Button>
+          <Button variant="secondary" onClick={clearForm}>Cancelar</Button>
+        </div>
+      </form>)}
+  </section>;
+}
+
 export default function AnalystCenter() {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<AnalystCenterCase[]>([]);
@@ -180,6 +300,8 @@ export default function AnalystCenter() {
       </div>
       {(!canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
       {(!canSignature && credit.capabilities.signatureReason) && <p className={styles.availability}>{credit.capabilities.signatureReason}</p>}
+      {credit.kind === "DRAFT" && selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
+        <AnalystAucoDestination key={credit.id} draftId={credit.id} clientName={credit.clientName} />}
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}
     </section>}
 

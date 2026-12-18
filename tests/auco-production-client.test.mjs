@@ -149,6 +149,38 @@ test("WhatsApp exige teléfono y canal válidos antes de cada solicitud", async 
   assert.equal(calls.length, 0);
 });
 
+test("Solo una validación de WhatsApp en curso con cero intentos confirmados permite cambiar el destino", async () => {
+  const { client, calls, replies, data } = mock();
+  const pending = { ...data, platform: "whatsapp", phone: contact.phone, status: "INPROGRESS",
+    attempts: [], validationTypes: undefined, hash: undefined, ocrData: undefined };
+  for (const [patch, expected] of [
+    [{}, true],
+    [{ signals: [] }, true],
+    [{ attempts: undefined }, false],
+    [{ attempts: null }, false],
+    [{ attempts: { length: 0 } }, false],
+    [{ attempts: [{ successful: false }] }, false],
+    [{ attempts: [whatsappAttempt] }, false],
+    [{ signals: [{ severity: "INFO" }] }, false],
+    [{ signals: [{ severity: "ALERT" }] }, false],
+    [{ signals: {} }, false],
+    [{ emailValidated: keys.creator }, false],
+  ]) {
+    replies["GET /veriface"] = { ...pending, ...patch };
+    const result = await client.getFace(whatsappFace);
+    assert.equal(result.status, "INPROGRESS");
+    assert.equal(result.unused, expected);
+    assert.deepEqual(Object.keys(result).sort(), ["status", "unused"]);
+  }
+  for (const status of ["BLOCKED", "EXPIRED", "INVALIDATED", "VALIDATED", "APPROVED", "UNKNOWN"]) {
+    replies["GET /veriface"] = { ...pending, status };
+    assert.notEqual((await client.getFace(whatsappFace)).unused, true, status);
+  }
+  replies["GET /veriface"] = { ...data, status: "INPROGRESS", attempts: [] };
+  assert.notEqual((await client.getFace(face)).unused, true);
+  assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
+});
+
 test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR concordante", async () => {
   const { client, calls, replies, data } = mock();
   const approved = { ...data, platform: "whatsapp", phone: contact.phone, validationTypes: undefined,

@@ -44,6 +44,22 @@
 .actions a { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--fp-border); border-radius: var(--fp-radius-md); font-size: 14px; font-weight: 500; }
 .actions a:hover { border-color: var(--fp-lime-strong); background: var(--fp-lime-soft); }
 .actions svg { width: 18px; height: 18px; }
+.auco { display: grid; gap: 12px; margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--fp-border); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.aucoHeader, .aucoHeader h3 { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.aucoHeader h3 { margin: 0; font-size: 16px; gap: 8px; }
+.aucoHeader svg { width: 20px; height: 20px; }
+.aucoHeader > span, .aucoPhone > span { color: var(--fp-muted); font-weight: 400; }
+.aucoHeader button { margin-inline-start: auto; }
+.auco button { min-height: 44px; }
+.auco p { margin: 0; }
+.auco form { display: grid; gap: 16px; max-width: 76ch; min-width: 0; }
+.aucoWarning { padding: 12px; border-radius: var(--fp-radius-sm); background: var(--fp-amber-soft); }
+.aucoError { color: var(--fp-danger); }
+.aucoPhone { display: grid; gap: 6px; font-weight: 600; }
+.aucoPhone input { width: min(100%, 320px); min-width: 0; min-height: 44px; font-size: 16px; }
+.aucoConsent { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; }
+.aucoConsent input { flex-shrink: 0; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--fp-graphite); }
+.aucoConsent input:focus-visible { outline: 2px solid var(--fp-lime-strong); outline-offset: 3px; }
 .welcome { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin-top: 20px; color: var(--fp-muted); font-size: 14px; }
 .welcome strong { color: var(--fp-graphite); }
 .welcome a { display: inline-flex; align-items: center; gap: 8px; color: var(--fp-client-green); }
@@ -74,6 +90,7 @@
   .fields dd { font-size: 14px; }
 }
 @media (max-width: 470px) {
+  .auco button, .aucoPhone input { width: 100%; }
   .search { grid-template-columns: 1fr; }
   .search button { width: 100%; }
 }

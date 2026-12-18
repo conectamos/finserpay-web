@@ -53,7 +53,7 @@ async function readPost(request: Request, mobile: boolean) {
 }
 
 
-async function confirmOrganization({puk,company}:ReturnType<typeof productionKeys>) {
+export async function confirmOrganization({puk,company}:ReturnType<typeof productionKeys>) {
   const response=await fetch("https://api.auco.ai/v1.5/ext/company",{
     method:"GET",headers:{Authorization:puk,Accept:"application/json"},
     signal:AbortSignal.timeout(8000),cache:"no-store",credentials:"omit",redirect:"error",
@@ -98,7 +98,7 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   const keys=productionKeys();
   const qrAvailable=Boolean(keys.sdk) && receipt?.channel!=="whatsapp";
   if(receipt||row.state!=="READY"||!keys.whatsapp) {
-    return {qrAvailable,whatsappAvailable:false,phoneSuffix:receipt?.channel==="whatsapp"?receipt.phone.slice(-4):undefined};
+    return {qrAvailable,whatsappAvailable:false,phoneSuffix:receipt?.channel==="whatsapp"?(receipt.destination?.phone??receipt.phone).slice(-4):undefined};
   }
   const [draft]=await prisma.$queryRaw<{phone:string|null}[]>`
     SELECT "payload"->>'clienteTelefono' AS phone FROM "CreditoBorrador"
