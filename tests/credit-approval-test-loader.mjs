@@ -47,6 +47,7 @@ export const noveltyState = loadApprovalModule("lib/credit-approval-novelty-stat
   "@/lib/credit-approval-errors": approvalErrors, "@/lib/credit-approval-novelty-core": noveltyCore,
 });
 export const loadApprovalService = (extra = {}) => loadApprovalModule("lib/credit-approval.ts", {
+  "@/lib/credit-approval-manual-sale": loadApprovalModule("lib/credit-approval-manual-sale.ts"),
   "@/lib/credit-factory": creditFactory,
   "@/lib/colombia-locations": colombiaLocations,
   "@/lib/credit-approval-call-state": callState,
