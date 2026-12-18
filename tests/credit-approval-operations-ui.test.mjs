@@ -128,7 +128,7 @@ for (const panel of ["imei", "signature"]) test(`el enlace contextual de ${panel
   await flush();
   assert.ok(requests.some(request => request.url === "/api/aprobaciones/operativo/credit/18"));
   assert.equal(nodes(tree).filter(node => node.props?.id === `approval-${panel === "imei" ? "imei" : "signature"}-panel`).length, 0);
-  const button = nodes(tree).find(node => node.type === components.Button && text(node.props.children).trim() === (panel === "imei" ? "Cambio de IMEI" : "FirmaSeguro"));
+  const button = nodes(tree).find(node => node.type === components.Button && text(node.props.children).trim() === (panel === "imei" ? "Cambio de IMEI" : "Firma histórica"));
   assert.ok(button);
   button.props.onClick();
   await flush();
@@ -339,7 +339,7 @@ test("las gestiones se abren bajo demanda y la remisión firmada requiere revisi
   await setImmediate();
   tree = render();
   assert.ok(button(tree, "Cambio de IMEI"));
-  assert.ok(button(tree, "FirmaSeguro"));
+  assert.ok(button(tree, "Firma histórica"));
   assert.equal(card(tree, "approval-imei-panel"), undefined, "el formulario no aparece automáticamente");
   button(tree, "Cambio de IMEI").props.onClick();
   tree = render();
@@ -347,7 +347,7 @@ test("las gestiones se abren bajo demanda y la remisión firmada requiere revisi
   assert.equal(find(tree, item => item.type === components.Select && item.props.id === "approval-imei-reason")?.props.value, "Garantía");
   assert.equal(find(tree, item => item.type === components.Input && item.props.id === "approval-new-imei")?.props.disabled, false);
 
-  button(tree, "FirmaSeguro").props.onClick();
+  button(tree, "Firma histórica").props.onClick();
   tree = render();
   assert.equal(card(tree, "approval-imei-panel"), undefined);
   assert.ok(card(tree, "approval-signature-panel"));

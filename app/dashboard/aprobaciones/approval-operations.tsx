@@ -187,7 +187,7 @@ function CaseSummary({ detail }: { detail: OperationalCaseDetail }) {
     <header className={styles.cardHeader}>
       <div>
         <h2>{visible(detail.clientName)}</h2>
-        <p className={styles.creditNumber}>Crédito {visible(detail.number)}</p>
+        <p className={styles.creditNumber}>{detail.kind === "DRAFT" ? "Solicitud" : "Crédito"} {visible(detail.number)}</p>
       </div>
       <Badge tone={creditTone(detail.status)}>{creditStatusLabel(visible(detail.status))}</Badge>
     </header>
@@ -952,6 +952,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
 
   const signature = detail?.signature;
   const aucoCredit = detail?.kind === "CREDIT" && signature?.provider === "AUCO";
+  const signatureHeading = signature?.provider === "AUCO" ? "AUCO"
+    : signature?.status === "SIGNED" ? "Firma histórica" : "FirmaSeguro";
   const signatureTone = signature?.status === "SIGNED" ? "positive" : signature?.status === "TECHNICAL_ERROR" ? "danger" : "warning";
   const canSendSignature = Boolean(detail?.capabilities.canSendSignature);
   const canResendSignature = Boolean(detail?.capabilities.canResendSignature);
@@ -996,7 +998,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     : mode === "signature"
       ? {
           title: "Gestionar firma",
-          description: "Busca el crédito para revisar el contacto y gestionar el envío o reenvío disponible.",
+          description: "Las ventas nuevas usan AUCO para validar la identidad y firmar por WhatsApp. Confirma el número de la solicitud o del crédito.",
         }
       : null;
 
@@ -1014,12 +1016,12 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     {searching ? <LoadingState label="Buscando créditos..." /> : null}
     {searched && !searching && !searchError && !results.length ? <EmptyCreditWorkspace notFound /> : null}
     {results.length > 1 ? <section className={styles.results} aria-label="Resultados de búsqueda">
-      <h2>Selecciona un crédito</h2>
+      <h2>Selecciona una solicitud o un crédito</h2>
       <ul>{results.map(item => <li key={item.kind + ":" + item.id}>
         <button type="button" className={styles.result} onClick={() => void loadDetail(item)} disabled={Boolean(busy)}
           aria-current={selected?.id === item.id && selected.kind === item.kind ? "true" : undefined}>
           <span><strong>{visible(item.clientName)}</strong><small>{visible(item.document)} · {visible(item.equipment)}</small></span>
-          <span>Crédito {visible(item.number)} <Badge tone={creditTone(item.status)}>{creditStatusLabel(visible(item.status))}</Badge></span>
+          <span>{item.kind === "DRAFT" ? "Solicitud" : "Crédito"} {visible(item.number)} <Badge tone={creditTone(item.status)}>{creditStatusLabel(visible(item.status))}</Badge></span>
         </button>
       </li>)}</ul>
     </section> : null}
@@ -1039,7 +1041,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
             </Button> : null}
             {mode !== "imei" && !aucoCredit && (!aucoDraft || mode === "all") ? <Button variant="secondary" className={`${styles.operationAction} ${activePanel === "signature" ? styles.operationActionActive : ""}`}
               onClick={() => togglePanel("signature")} aria-expanded={activePanel === "signature"} aria-controls={activePanel === "signature" ? "approval-signature-panel" : undefined} disabled={Boolean(busy)}>
-              <FilePenLine size={20} aria-hidden="true" />{aucoDraft ? "AUCO" : "FirmaSeguro"}
+              <FilePenLine size={20} aria-hidden="true" />{signatureHeading}
             </Button> : null}
             {mode === "all" && canCorrectIdentity ? <Button variant="secondary"
               className={`${styles.operationAction} ${styles.identityAction} ${activePanel === "identity" ? styles.operationActionActive : ""}`}
@@ -1213,11 +1215,11 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
       {activePanel === "signature" && !aucoCredit && !aucoDraft ? <Card id="approval-signature-panel" className={styles.signature}>
         <div className={styles.signatureHead}>
           <span className={styles.sectionIcon}><FilePenLine size={23} aria-hidden="true" /></span>
-          <div><div className={styles.signatureTitle}><h2>FirmaSeguro</h2><StatusPill tone={signatureTone}>{signatureLabel(signature!.status)}</StatusPill></div>
+          <div><div className={styles.signatureTitle}><h2>{signatureHeading}</h2><StatusPill tone={signatureTone}>{signatureLabel(signature!.status)}</StatusPill></div>
             <p>{signature?.status === "TECHNICAL_ERROR" ? (canRefreshSignature
               ? "Consulta el estado en FirmaSeguro para verificar si el documento ya fue firmado."
               : "El envío necesita revisión técnica antes de continuar.") :
-              signature?.status === "SIGNED" ? "Contrato firmado. El reenvío del mismo documento para firma solo está disponible mientras esté pendiente." :
+              signature?.status === "SIGNED" ? "El cliente firmó este contrato con el proveedor anterior. El expediente conserva el documento original." :
               signature?.status === "PENDING" && canRedirectPendingSignature
                 ? "Solicitud enviada y aún sin firma. Puedes actualizar el celular en FirmaSeguro y reenviar el mismo documento."
                 : signature?.status === "PENDING" ? "Solicitud enviada. Espera la confirmación real de FirmaSeguro." :

@@ -85,7 +85,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     assert.fail("The signature component did not settle");
   }
   await flush();
-  if (openLegacy) button(tree, "FirmaSeguro").props.onClick();
+  if (openLegacy) button(tree, item.signature.status === "SIGNED" ? "Firma histórica" : "FirmaSeguro").props.onClick();
   await flush();
   return {
     requests, flush, tree: () => tree,
@@ -182,7 +182,24 @@ test("Gestionar firma aísla el crédito AUCO y retira la acción al seleccionar
     assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue").props.creditId, item.id);
     await ui.select(fixture("SIGNED", 78));
     assert.equal(nodes(ui.tree()).find(node => node.type === "AucoCreditReissue"), undefined);
-    assert.ok(button(ui.tree(), "FirmaSeguro"));
+    assert.ok(button(ui.tree(), "Firma histórica"));
+    assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
+    assert.ok(ui.requests.every(request => request.method === "GET"));
+  } finally { ui.dispose(); }
+});
+
+for (const kind of ["DRAFT", "CREDIT"]) test(`firma histórica en ${kind} conserva el contrato sin activar envíos de AUCO`, async () => {
+  const item = { ...fixture("SIGNED"), kind };
+  item.signature.provider = "FIRMA_SEGURO";
+  const ui = await workspace({ item, openLegacy: false });
+  try {
+    button(ui.tree(), "Firma histórica").props.onClick();
+    await ui.flush();
+    const panel = nodes(ui.tree()).find(node => node.props?.id === "approval-signature-panel");
+    assert.match(text(panel), /Firma histórica\s+Firmada/);
+    assert.match(text(panel), /proveedor anterior/);
+    assert.doesNotMatch(text(panel), /AUCO|FirmaSeguro|Veriff|Enviar firma|Reenviar firma/i);
+    assert.ok(!nodes(ui.tree()).some(node => ["AnalystAucoDestination", "AucoCreditReissue"].includes(node.type)));
     assert.ok(ui.requests.every(request => request.method === "GET"));
   } finally { ui.dispose(); }
 });

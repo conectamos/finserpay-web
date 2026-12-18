@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: "Gestionar firma | Aprobaciones | FINSER PAY",
-  description: "Gestión autorizada de firmas en AUCO y FirmaSeguro.",
+  description: "Validación de identidad y firma con AUCO. Consulta de firmas históricas.",
 };
 
 export default async function ApprovalSignaturePage({
