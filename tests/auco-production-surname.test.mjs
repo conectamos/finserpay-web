@@ -23,6 +23,7 @@ const compiled = ts.transpileModule(source, { compilerOptions: {
 
 function fixture() {
   const { row, credit } = aucoFolioFixture();
+  row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei, currentStep: 4 };
   const financialTermsSeal = contract.createFinancingTermsSeal({
     folio: credit.folio, documento: row.clienteDocumento,
@@ -74,7 +75,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   const candidate = { registeredSurname: "DE PRUEBA", readSurname: "DE PRUEBO", approvedAt: initial.startedAt + 1000,
     digest: record.digest("VINCULO-SINTETICO") };
   let locked = false, pushes, reads, invalid, lost, stale, conflict;
-  async function setup(change = {}) {
+  async function setup(change = {}, pending = false) {
     pushes = reads = 0;
     invalid = lost = stale = conflict = false;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
@@ -82,7 +83,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
-    for (const phase of ["FACE_RESERVED","FACE_PENDING","REVIEW"]) {
+    for (const phase of pending ? ["FACE_RESERVED","FACE_PENDING"] : ["FACE_RESERVED","FACE_PENDING","REVIEW"]) {
       row = await evidence.writeReceipt(prisma, row, phase, { ...initial, ...change });
     }
     await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
@@ -102,6 +103,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       return invalid ? null : candidate;
     },
     async getFace(input) {
+      if (!input.surnameReviewDigest) return { status: "REVIEW" };
       reads++;
       assert.equal(input.surnameReviewDigest, candidate.digest);
       return stale ? { status: "REVIEW" } : { status: "APPROVED", approvedAt: candidate.approvedAt };
@@ -226,5 +228,119 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       await assert.rejects(approve(body));
       assert.equal(pushes, interrupted ? 1 : 0);
     }
+  });
+
+  await t.test("cruce automático bajo el bloqueo de la fábrica, sin suplir al analista ni crear otra biometría", async t => {
+    const webhookSecret = randomBytes(32).toString("base64url");
+    const original = record.digest("fuente-cifrada");
+    const faceHash = record.digest("veriface:" + initial.face);
+    const docHash = record.digest("document:" + "D".repeat(10));
+    const origin = "https://finserpay.com";
+    const webhook = origin + "/api/auco/webhook";
+    const company = "organizacion-sintetica";
+    const config = { origin, webhook, productionAucoEnabled: () => true,
+      productionKeys: () => ({ whatsapp:true, company:record.digest(company) }) };
+    let answers, checked;
+    const start = async (pending = true, change = {}) => {
+      await setup(change, pending);
+      answers = [];
+      checked = 0;
+    };
+    const modules = {
+      ...dependencies,
+      "@/lib/prisma": { default: { ...prisma, $queryRaw: (parts,...params) => prisma.$queryRawUnsafe(
+        parts.map((s,i)=>i ? "$"+i+s : s).join(""), ...params) } },
+      "./config": config, "./analyst-surname": service, "./reissue": { reconcileReissue: async()=>{} },
+      "./draft": { prepare: async()=>prepared, authorizeAdvisor: async()=>initial.actorId },
+      "./verify": { verifyAucoPdf: async()=>Buffer.from("%PDF-checked-test") },
+      "./original-identity": { originalIdentityProof: async (draftId, expected) => {
+        assert.equal(locked,true);
+        assert.equal(draftId,id);
+        assert.deepEqual({...expected},{ documentNumber:initial.documentNumber, fullName:initial.fullName,
+          registeredSurname:candidate.registeredSurname, assessmentId:initial.snapshot.dataCreditoAssessmentId });
+        checked++;
+        return answers.length ? answers.shift() : original;
+      } },
+    };
+    const server = {};
+    const js = ts.transpileModule(readFileSync(new URL("../lib/auco/server.ts",import.meta.url),"utf8"),{
+      compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},
+    }).outputText;
+    runInNewContext(js,{exports:server,require(name){assert.ok(name in modules,name);return modules[name];},
+      process:{env:{AUCO_PRODUCTION_WEBHOOK_SECRET:webhookSecret}},Buffer,Response,URL,Request,AbortSignal,Error,setTimeout,
+      fetch:async(url,options)=>{
+        assert.equal(url,"https://api.auco.ai/v1.5/ext/company");
+        assert.equal(options.method,"GET");
+        return Response.json({name:"FINSER PAY",id:company,webhooks:[{url:webhook,id:"default",
+          header:{key:"Authorization",value:"Bearer "+webhookSecret}}]});
+      }});
+    const notify = () => server.reconcileAuco(faceHash,"veriface");
+    const refresh = () => server.handleAuco(new Request(origin+"/api/creditos/borradores/"+id+"/auco",{
+      method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify({action:"refresh"}),
+    }),id);
+    await t.test("AUCO aprobado y DataCrédito original coincidente dan un solo envío y cierre verificado", async()=>{
+      await start();
+      await notify();
+      assert.equal((await processRow()).state,"SIGN_PENDING");
+      assert.equal(checked,2);
+      assert.equal(pushes,1);
+      const decision = record.openReceipt(await processRow()).surnameReview;
+      assert.equal(decision.method,"DATACREDITO");
+      assert.equal(decision.actorId,undefined);
+      assert.equal(decision.originalProof,original);
+      assert.equal(decision.sourceRevision,3);
+      await server.reconcileAuco(docHash,"document");
+      assert.equal(checked,3);
+      assert.equal((await processRow()).state,"SIGNED");
+      await notify();
+      assert.equal(pushes,1);
+    });
+    await t.test("carrera con el asesor y llegada posterior del aviso firmado", async()=>{
+      await start();
+      await db.exec('DELETE FROM "AucoWebhookInbox"');
+      assert.equal((await (await refresh()).json()).state,"REVIEW");
+      assert.equal(checked,0);
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'veriface',$2,'APPROVED',true,false)`,[record.digest("segundo"),faceHash]);
+      assert.equal((await (await refresh()).json()).state,"REVIEW");
+      assert.equal(pushes,0);
+      await notify();
+      assert.equal((await processRow()).state,"SIGN_PENDING");
+      assert.equal(pushes,1);
+    });
+    await t.test("sin respaldo independiente queda disponible la revisión manual", async()=>{
+      await start();
+      answers=[null];
+      await notify();
+      assert.equal((await processRow()).state,"REVIEW");
+      assert.equal((await inspect()).available,true);
+      assert.equal(pushes,0);
+      assert.equal(checked,1);
+    });
+    await t.test("un cambio previo al envío o al cierre invalida la decisión", async()=>{
+      for (const duringSign of [false,true]) {
+        await start();
+        answers=[original,...(duringSign?[original]:[]),record.digest("otra-fuente")];
+        await notify();
+        if (duringSign) await server.reconcileAuco(docHash,"document");
+        assert.equal((await processRow()).state,"REVIEW");
+        assert.equal(pushes,duringSign?1:0);
+        await notify();
+        assert.equal(pushes,duringSign?1:0);
+      }
+    });
+    await t.test("no hay reenvío tras un timeout ni automatización con aviso adverso",async()=>{
+      await start();
+      lost=true;
+      await notify();
+      await notify();
+      assert.equal((await processRow()).state,"REVIEW");
+      assert.equal(pushes,1);
+      await start();
+      await db.exec('UPDATE "AucoWebhookInbox" SET "needsReview"=true');
+      await notify();
+      assert.equal(checked,0);
+      assert.equal(pushes,0);
+    });
   });
 });

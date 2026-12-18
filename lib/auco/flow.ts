@@ -1,4 +1,5 @@
 import type { AucoCreditClient } from "./client";
+import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
@@ -15,6 +16,7 @@ export type Prepared={
 };
 type Port={
   api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
+  originalIdentity?:typeof originalIdentityProof;
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
@@ -123,12 +125,28 @@ export async function transition(input:{
       return null;
     }
   }
+  // The server rechecks the original source immediately before reservation
+  // and before accepting the signed PDF. Never turn missing evidence into a match.
+  const originalMatches=async()=>{
+    const decision=receipt.surnameReview;
+    if (decision?.method!=="DATACREDITO") return true;
+    const assessmentId=receipt.snapshot.dataCreditoAssessmentId;
+    if (!ports.originalIdentity || typeof assessmentId!=="string" ||
+        draft.snapshot.dataCreditoAssessmentId!==assessmentId) return false;
+    return decision.originalProof===await ports.originalIdentity(row.draftId, {
+      assessmentId, documentNumber:receipt.documentNumber, fullName:receipt.fullName,
+      registeredSurname:decision.registeredSurname,
+    });
+  };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
     const decision = receipt.surnameReview;
     if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
-        !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0 ||
-        !Number.isSafeInteger(decision.sourceRevision) || decision.sourceRevision >= row.revision ||
+        (decision.method==="DATACREDITO"
+          ? (!ports.originalIdentity || !/^[a-f0-9]{64}$/.test(decision.originalProof) || "actorId" in decision)
+          : ((decision.method!==undefined && decision.method!=="ANALYST") ||
+             !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0)) ||
+        !Number.isSafeInteger(decision.sourceRevision) || decision.sourceRevision < 1 || decision.sourceRevision >= row.revision ||
         !Number.isSafeInteger(decision.reviewedAt) || decision.reviewedAt < receipt.startedAt ||
         decision.reviewedAt >= deadline)) {
       await move("REVIEW");
@@ -186,7 +204,7 @@ export async function transition(input:{
     const now=readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
     if(!expected||!now||expected.checksum!==now.checksum||folio.folio!==expected.snapshot.folio||
         digest(folio.bytes)!==folio.sha256||(!whatsapp&&!matchesGrant(token,receipt.mobile))||
-        Date.now()>=deadline||await ports.alerted(row)) return move("REVIEW");
+        !await originalMatches()||Date.now()>=deadline||await ports.alerted(row)) return move("REVIEW");
     receipt.original={folio:folio.folio,name:folio.fileName,bytes:folio.bytes.toString("base64"),sha:folio.sha256};
     await move("SIGN_RESERVED");
     try {
@@ -229,7 +247,7 @@ export async function transition(input:{
   const source=Buffer.from(original.bytes,"base64");
   if(digest(source)!==original.sha)return move("REVIEW");
   const pdf=await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer);
-  if(!pdf || await ports.alerted(row))return move("REVIEW");
+  if(!pdf || !await originalMatches() || await ports.alerted(row))return move("REVIEW");
   receipt.signed={bytes:pdf.toString("base64"),sha:digest(pdf),at:Date.now()};
   delete receipt.ticket;
   delete receipt.verifyingSince;
