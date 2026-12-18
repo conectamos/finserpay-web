@@ -571,6 +571,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
                 <h2 className="mt-1 break-words text-xl font-bold">{detail.clienteNombre?.trim() || "No disponible"}</h2>
                 <p className="mt-2 text-sm text-[var(--fp-muted)]">{detail.aliadoNombre}</p>
                 <p className="mt-1 text-sm text-[var(--fp-muted)]">{dateLabel(detail.fechaCredito)}</p>
+                {detail.manualSaleAuthorized === true ? <Badge className="mt-2">Venta manual autorizada por Central</Badge> : null}
               </div>
               <ReviewStatus status={detail.review.status} required={detail.review.required} />
             </div>

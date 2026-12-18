@@ -151,6 +151,42 @@ test('consumo único, arrendamiento de cinco minutos y aplicación de inicial/cu
   assert.deepEqual((await f.pg.query('SELECT "action" FROM "ManualSaleAuthorizationAudit" ORDER BY "id"')).rows.map(r=>r.action),['AUTHORIZED','CLAIMED','RELEASED','CLAIMED','CONSUMED']);
  }finally{await f.pg.close();}
 });
+test("Aprobaciones reconoce el consumo real de Central únicamente después de finalizar la misma solicitud", async () => {
+  const f = await fixture();
+  try {
+    const { loadApprovalModule } = await import("./credit-approval-test-loader.mjs");
+    const { readConsumedManualSale } = loadApprovalModule("lib/credit-approval-manual-sale.ts");
+    const { authorization: grant } = await f.operations.createManualSaleAuthorization(f.input);
+    const match = { ...f.match, exceptionId: grant.id };
+    const { claimToken } = await f.operations.claimManualSaleAuthorization(match);
+    const reference = { assessmentId: grant.assessmentId, authorizationKind: grant.authorizationKind,
+      providerStatus: grant.sourceStatus, policyVersion: grant.policyVersion, policyRevisionId: grant.policyRevisionId };
+    const snapshot = {
+      cliente: { cedula: f.match.documentNumber },
+      comisiones: { solicitudId: grant.solicitudId, dataCreditoAssessmentId: grant.assessmentId },
+      creditAuthorization: { ...reference, source: "INTERNAL_EXCEPTION", exceptionId: grant.id, offer: grant.offer },
+      financiero: { selloFinanciero: { snapshot: { documento: f.match.documentNumber } },
+        dataCredito: { ...reference, authorizationSource: "INTERNAL_EXCEPTION", creditRiskExceptionId: grant.id,
+          maxFinancedAmount: grant.maxFinancedAmount, resolvedMaxFinancedAmount: grant.maxFinancedAmount } },
+    };
+    await f.pg.exec('ALTER TABLE "Credito" ADD COLUMN "contratoSnapshot" jsonb');
+    await f.pg.query(`INSERT INTO "Credito"(id,estado,"contratoSnapshot") VALUES(101,'GENERADO',$1)`, [JSON.stringify(snapshot)]);
+    const read = () => readConsumedManualSale(f.db, 101, "ANDROID");
+    assert.equal(await read(), null);
+    await f.db.$transaction(async tx => {
+      assert.equal(await f.operations.consumeManualSaleAuthorization({ ...match, claimToken, creditId: 101 }, tx), true);
+      assert.equal(await read(), null);
+      await tx.$executeRawUnsafe(`UPDATE "CreditoBorrador" SET estado='CERRADO',"closedReason"='FINALIZADA',
+        "creditoId"=101 WHERE id=$1`, grant.solicitudId);
+    });
+    const result = await read();
+    assert.equal(result.manualSaleAuthorizationId, grant.id);
+    assert.equal(result.status, "RECHAZADO");
+    assert.equal(result.offer.initialPaymentPercentage, 20);
+    assert.equal(result.offer.maxFinancedAmount, 2500000);
+    assert.equal(await readConsumedManualSale(f.db, 101, "IPHONE"), null);
+  } finally { await f.pg.close(); }
+});
 test('revocación central auditada e idempotente permite reemplazar sin editar términos',async()=>{
  const f=await fixture();try{
   const {authorization}=await f.operations.createManualSaleAuthorization(f.input);

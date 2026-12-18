@@ -63,6 +63,7 @@ export type ApprovalDetail = Omit<ApprovalListItem, "status" | "required"> & {
   fechaPrimerPago: string | null;
   score: number | null;
   scoreLabel?: string | null;
+  manualSaleAuthorized?: boolean;
   initialPaymentPercentage: number | null;
   cuotaInicial: number;
   creditoAutorizado: number;

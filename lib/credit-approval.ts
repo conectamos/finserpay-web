@@ -1,4 +1,5 @@
 import "server-only";
+import { readConsumedManualSale } from "@/lib/credit-approval-manual-sale";
 import { readCreditApprovalCallState, type ApprovalCallState } from "@/lib/credit-approval-call-state";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { approvalActorAudit, assertApprovalActorActive, assertApprovalActorCreditAccess, canApprovalActorSkipCall, type ApprovalActor } from "@/lib/credit-approval-actor";
@@ -47,6 +48,7 @@ export type ApprovalReview = {
 };
 export type ApprovalAssessment = {
   id: string; score: number | null; offer: unknown; status: string;
+  manualSaleAuthorizationId?: string;
 };
 export type ApprovalDocument = {
   provider?: "AUCO";
@@ -189,7 +191,17 @@ async function readReview(db: ApprovalDatabase, id: number, lock = false) {
     WHERE "creditoId" = $1${lock ? " FOR UPDATE" : ""}`, id);
   return rows[0] || null;
 }
+function isManualSale(credit: ApprovalCredit) {
+  const snapshot = record(credit.contratoSnapshot);
+  return record(snapshot.creditAuthorization).authorizationKind === "MANUAL_SALE" ||
+    record(record(snapshot.financiero).dataCredito).authorizationKind === "MANUAL_SALE";
+}
+
 async function readAssessment(db: ApprovalDatabase, credit: ApprovalCredit) {
+  if (isManualSale(credit)) {
+    // Never fall back to another assessment if Central's authorization cannot be verified.
+    return readConsumedManualSale(db, credit.id, resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca));
+  }
   const assessmentId = record(record(record(credit.contratoSnapshot).financiero).dataCredito).assessmentId;
   const rows = await db.$queryRawUnsafe<ApprovalAssessment[]>(`SELECT "id", "score", "offer", "status"
     FROM "DataCreditoAssessment" WHERE "creditId" = $1 AND "consumedAt" IS NOT NULL
@@ -223,6 +235,7 @@ function creditApprovalReviewHash(
     financial: record(credit.contratoSnapshot).financiero,
     evidence: APPROVAL_EVIDENCE.map(({ field }) => digest(credit[field])),
     assessment: assessment ? [assessment.id, assessment.score, assessment.offer, assessment.status] : null,
+    ...(assessment?.manualSaleAuthorizationId ? { manualSaleAuthorizationId: assessment.manualSaleAuthorizationId } : {}),
     ...(document?.provider === "AUCO"
       ? { auco: [document.id, document.processUuid, document.status, iso(document.completedAt), digest(document.signedDocumentBase64)] }
       : { firmaSeguro: document ? [document.id, document.processUuid, document.status, iso(document.completedAt), digest(document.signedDocumentBase64)] : null }),
@@ -292,7 +305,13 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
   if (cancelled) blockingReasons.push("El crédito está anulado o cancelado.");
   if (!resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca)) blockingReasons.push("La plataforma del crédito no está identificada.");
   if (!(credit.valorEquipoTotal > credit.cuotaInicial && credit.cuotaInicial >= 0)) blockingReasons.push("Los valores del crédito no permiten liquidación.");
-  if (!assessment || !validScore || assessment.status !== "APROBADO") blockingReasons.push("La evaluación de DataCrédito vinculada al crédito no está disponible para revisión.");
+  const manualSale = isManualSale(credit);
+  const manualSaleAuthorized = manualSale && Boolean(assessment?.manualSaleAuthorizationId);
+  if (manualSale && !manualSaleAuthorized) {
+    blockingReasons.push("No se pudo verificar la autorización de venta manual de Central para este crédito.");
+  } else if (!manualSale && (!assessment || !validScore || assessment.status !== "APROBADO")) {
+    blockingReasons.push("La evaluación de DataCrédito vinculada al crédito no está disponible para revisión.");
+  }
   for (const item of evidence) if (!item.available) blockingReasons.push(`Falta evidencia válida: ${item.label}.`);
   if (!documentAvailable) blockingReasons.push(record(record(credit.contratoSnapshot).firma).proveedorDigital === "AUCO"
     ? "El folio de AUCO requiere verificación." : "El documento firmado de FirmaSeguro aún no está disponible.");
@@ -309,6 +328,7 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
     numeroCuotas: installments !== null && Number.isSafeInteger(installments) ? installments : null,
     frecuenciaPago: frequency && PAYMENT_FREQUENCY_OPTIONS.some((option) => option.value === frequency) ? frequency : null,
     valorCuota, fechaPrimerPago: storedCalendarDate(credit.fechaPrimerPago),
+    ...(manualSaleAuthorized ? { manualSaleAuthorized: true } : {}),
     score: validScore && score !== -1 ? score : null,
     scoreLabel: validScore ? score === -1 ? "Sin información" : String(score) : "No disponible",
     initialPaymentPercentage: numeric(offer.initialPaymentPercentage), cuotaInicial: Number(credit.cuotaInicial),

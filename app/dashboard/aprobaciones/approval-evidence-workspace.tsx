@@ -61,6 +61,7 @@ function CaseReview({ detail, props }: { detail: ApprovalDetail; props: Props })
       <ApprovalEvidenceViewer key={detail.id} detail={detail} readOnly={props.view === "approved"} disabled={props.correctionDisabled} onUpdated={props.onUpdated} onBusyChange={props.onCorrectionBusy} />
       <aside className={styles.creditSummary} aria-label="Resumen del crédito seleccionado">
         <h2>Crédito</h2><span className={styles.summaryLabel}>Crédito autorizado</span><strong className={styles.creditAmount}>{amount(detail.creditoAutorizado)}</strong>
+        {detail.manualSaleAuthorized === true ? <Badge className="mb-4 self-start">Venta manual autorizada por Central</Badge> : null}
         <dl><div><dt>Valor de la cuota</dt><dd>{amount(detail.valorCuota)}</dd></div><div><dt>Frecuencia</dt><dd>{frequency}</dd></div><div><dt>Plazo</dt><dd>{detail.numeroCuotas != null && Number.isSafeInteger(detail.numeroCuotas) && detail.numeroCuotas > 0 ? `${detail.numeroCuotas} cuotas` : "No disponible"}</dd></div><div><dt>Primer pago</dt><dd>{firstPayment(detail.fechaPrimerPago)}</dd></div></dl>
         <section className={styles.customerFile} aria-label="Expediente del cliente">
           <h3>Expediente del cliente</h3>

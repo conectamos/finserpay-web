@@ -99,6 +99,7 @@ export default function SharedApprovalWorkspace(props: Props) {
         {props.loadingDetail && !detail ? <Card className={styles.placeholder}><LoadingState label="Cargando el expediente seleccionado..." /></Card> : props.detailError ? <Card className={styles.placeholder}><p role="alert">{props.detailError}</p><Button variant="secondary" disabled={busy} onClick={props.onRetryDetail}>Reintentar expediente</Button></Card> : detail ? <Card className={styles.dossier} aria-busy={props.loadingDetail} aria-label={`Expediente del crédito ${creditDisplayNumber(detail)}`}>
           {props.loadingDetail ? <p role="status" className="px-5 pt-3 text-sm text-[var(--fp-muted)]">Actualizando expediente...</p> : null}
           <div className={styles.dossierHeading}><h2>{detail.clienteNombre?.trim() || "No disponible"}</h2><Badge tone={detail.review.status === "APPROVED" ? "positive" : "warning"}>{detail.review.status === "APPROVED" ? "Aprobado" : detail.review.status === "NOT_REQUIRED" ? "No requerida" : "Pendiente"}</Badge></div>
+          {detail.manualSaleAuthorized === true ? <div className="mb-3 px-4 sm:px-5"><Badge>Venta manual autorizada por Central</Badge></div> : null}
           <dl className={styles.identityFacts}>{[
             ["Sadmin", detail.numeroCreditoSadmin || "PENDIENTE SADMIN"],
             ["Cédula", detail.clienteDocumento?.replace(/\D/g, "")],
