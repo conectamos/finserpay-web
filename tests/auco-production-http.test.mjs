@@ -275,6 +275,12 @@ for (const redirected of [false,true]) test(redirected
       assert.equal((await (await manage()).json()).available,false);
       assert.equal((await manage(edit)).status,409);
 
+      modulesAU["@/lib/auco/evidence"]=evidence;
+      modulesAU["@/lib/auco/credit-close"]={readAucoCreditDocument:(...args)=>modulesAU["./credit-close"].readAucoCreditDocument(...args)};
+      modulesAU["@/lib/approval-request-document"]=evaluateFile("lib/approval-request-document.ts");
+      const requestReader=evaluateFile("lib/approval-request-auco-pdf.ts");
+      const preview=(source,entityId)=>requestReader.readRequestAucoPdf(adapter,{source,entityId});
+      assert.equal((await preview("DRAFT",draft.id)).toString(),"%PDF-synthetic-checked");
       // Exercise the same archived PDF and verified WhatsApp after the credit is finalized.
       await db.exec(`
         CREATE TABLE "Usuario" ("id" integer PRIMARY KEY);
@@ -285,7 +291,7 @@ for (const redirected of [false,true]) test(redirected
         INSERT INTO "Sede" VALUES (1,1);
         ALTER TABLE "Credito" ADD COLUMN "createdAt" timestamp, ADD COLUMN "estado" text,
           ADD COLUMN "sedeId" int, ADD COLUMN "equalityService" text, ADD COLUMN "contratoSnapshot" jsonb,
-          ADD COLUMN "folio" text, ADD COLUMN "clienteDocumento" text, ADD COLUMN "imei" text;
+          ADD COLUMN "folio" text, ADD COLUMN "clienteDocumento" text, ADD COLUMN "imei" text, ADD COLUMN "deviceUid" text;
         CREATE TABLE "CreditApprovalPolicy" ("id" int, "activatedAt" timestamp);
         INSERT INTO "CreditApprovalPolicy" VALUES (1,'2021-01-01');
         CREATE TABLE "CreditApprovalReview" ("creditoId" int, "status" text, "revision" int);
@@ -354,6 +360,9 @@ for (const redirected of [false,true]) test(redirected
       modules["./reissue"]=reissue;
       modulesAU["@/lib/auco/reissue"]=reissue;
       const route=evaluateFile("app/api/aprobaciones/centro/auco/credito/[id]/route.ts");
+      assert.equal(await preview("DRAFT",draft.id),null);
+      assert.equal((await preview("CREDIT",700)).toString(),"%PDF-synthetic-checked");
+      assert.equal(await preview("CREDIT",701),null);
       const again=(body,query="")=>{
         const method=body?"POST":"GET";
         return route[method](new Request(base+"/api/aprobaciones/centro/auco/credito/700"+query,
@@ -419,6 +428,12 @@ for (const redirected of [false,true]) test(redirected
       assert.deepEqual(sameCredit.contratoSnapshot,JSON.parse(JSON.stringify(contract)));
       const updated=await modulesAU["./credit-close"].readAucoCreditDocument(sameCredit,adapter);
       assert.equal(Buffer.from(updated.signedDocumentBase64,"base64").toString(),"%PDF-second-checked");
+      await db.exec(`UPDATE "Credito" SET "estado"='ANULADO' WHERE "id"=700;
+        UPDATE "Aliado" SET "codigo"='FINSERPAY' WHERE "id"=1;`);
+      assert.equal((await preview("CREDIT",700)).toString(),"%PDF-second-checked");
+      assert.equal((await adapter.$queryRawUnsafe('SELECT "estado" FROM "Credito"'))[0].estado,"ANULADO");
+      await db.exec(`UPDATE "Credito" SET "contratoSnapshot"=jsonb_set("contratoSnapshot",'{firma,sha256}',to_jsonb(repeat('0',64))) WHERE "id"=700`);
+      assert.equal(await preview("CREDIT",700),null);
       assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "CreditApprovalReview"'))[0].status,"PENDING");
       return;
     }

@@ -4,6 +4,7 @@ export type AnalystRequestDocument = {
   href: string | null;
   available: boolean;
   pdf: boolean;
+  provider?: "AUCO";
 };
 
 export type AnalystRequestDetail = {

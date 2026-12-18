@@ -15,7 +15,8 @@ export default function AnalystRequestTabs({ summary, documents, history }: {
 }) {
   const [selected, setSelected] = useState<(typeof tabs)[number]["key"]>("summary");
   const id = useId();
-  const contents = { summary, documents, history };
+  // A hidden panel still runs effects. Unmount the PDF viewer when leaving Documents.
+  const contents = { summary, documents: selected === "documents" ? documents : null, history };
   return <>
     <div className={styles.tabs} role="tablist" aria-label="Detalle de la solicitud">
       {tabs.map(({ key, label, icon: Icon }, index) => <button key={key} type="button"
