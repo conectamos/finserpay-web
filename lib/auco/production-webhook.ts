@@ -1,0 +1,122 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+
+export const AUCO_WEBHOOK_URL = "https://finserpay.com/api/auco/webhook";
+const LIMIT = 1024 * 1024;
+const FACE = new Set(["APPROVED", "BLOCKED", "VALIDATED", "INVALIDATED"]);
+const DOCUMENT = new Set(["CREATE", "NOTIFICATION", "FINISH", "REJECT", "REJECTED", "BLOCKED", "EXPIRED"]);
+const NO_CODE = new Set(["BLOCKED", "REJECTED", "REJECT"]);
+const RECEIVED = new Set(["CREATE", "NOTIFICATION", "FINISH", "APPROVED"]);
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+type Json = Record<string, unknown>;
+type Settings = Record<string, string | undefined>;
+
+export type AucoNotice = {
+  eventKey: string;
+  kind: "veriface" | "document";
+  processHash: string | null;
+  status: string;
+  finished: boolean | null;
+  needsReview: boolean;
+};
+
+function isMap(item: unknown): item is Json {
+  return !!item && typeof item === "object" && !Array.isArray(item);
+}
+
+function active(env: Settings) {
+  return env.NODE_ENV === "production" && env.RAILWAY_ENVIRONMENT_NAME === "production" &&
+    env.RAILWAY_SERVICE_NAME === "finserpay-web" && env.AUCO_STAGE_ENABLED !== "true" &&
+    env.AUCO_PRODUCTION_ENABLED === "true" && env.AUCO_PRODUCTION_WEBHOOKS_ENABLED === "true" &&
+    env.AUCO_PRODUCTION_WEBHOOK_URL === AUCO_WEBHOOK_URL;
+}
+
+function auth(header: string | null, secret: string) {
+  if (!header || !/^Bearer [A-Za-z0-9_-]{43}$/.test(header)) return false;
+  return timingSafeEqual(Buffer.from(header.slice(7)), Buffer.from(secret));
+}
+
+async function boundedBody(body: ReadableStream<Uint8Array> | null): Promise<string | null> {
+  if (!body) throw Error("BODY");
+  const reader = body.getReader();
+  const parts: Buffer[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > LIMIT) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(Buffer.from(next.value));
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts));
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// Only retain enough to request an authoritative API read later. Neither a
+// Bearer token nor a claimed APPROVED/FINISH status is a credit decision.
+function notice(raw: string): AucoNotice | null {
+  const body: unknown = JSON.parse(raw);
+  if (!isMap(body) || typeof body.status !== "string") return null;
+  const { status, code, signals } = body;
+  const face = body.type === "veriface";
+  if (!face && body.type !== undefined && body.type !== "document") return null;
+  const kind = face ? "veriface" : "document";
+  if (!(face ? FACE : DOCUMENT).has(status)) return null;
+  if (face && typeof body.finish !== "boolean") return null;
+  const finished = face ? body.finish as boolean : null;
+  // Some blocked/rejected document notifications omit the code. Quarantine
+  // these without linking them to a customer by name, email or phone.
+  if (code === undefined && (face || !NO_CODE.has(status))) return null;
+  if (code !== undefined && (typeof code !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(code))) return null;
+  const processHash = typeof code === "string" ? sha(kind + ":" + code) : null;
+  const flagged = signals != null && (!Array.isArray(signals) ||
+    signals.some(s => !isMap(s) || s.severity !== "INFO"));
+  const needsReview = !processHash || flagged || !RECEIVED.has(status) || finished === false;
+  const participant = isMap(body.signer) && typeof body.signer.id === "string" ? body.signer.id : "";
+  const eventKey = sha(JSON.stringify([
+    "auco-v1", kind, processHash ?? sha(raw), status, finished, participant, needsReview,
+  ]));
+  return { eventKey, kind, processHash, status, finished, needsReview };
+}
+
+function reply(status: number) {
+  return Response.json({ ok: status === 200 }, {
+    status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
+export async function receiveAucoWebhook(
+  request: Request, env: Settings, enqueue: (event: AucoNotice) => Promise<void>
+) {
+  if (!active(env)) return reply(404);
+  if (request.method !== "POST") return reply(405);
+  const secret = env.AUCO_PRODUCTION_WEBHOOK_SECRET;
+  if (!secret || !/^[A-Za-z0-9_-]{43}$/.test(secret) || secret === env.AUCO_PRODUCTION_PRIVATE_KEY ||
+    secret === env.AUCO_PRODUCTION_PUBLIC_KEY) return reply(503);
+  if (!auth(request.headers.get("authorization"), secret)) return reply(401);
+  if (new URL(request.url).search) return reply(400);
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "") ||
+      !["identity", ""].includes(request.headers.get("content-encoding") ?? "")) return reply(415);
+  if (Number(request.headers.get("content-length")) > LIMIT) return reply(413);
+
+  let event: AucoNotice | null;
+  try {
+    const raw = await boundedBody(request.body);
+    if (raw === null) return reply(413);
+    event = notice(raw);
+  } catch { return reply(400); }
+  if (!event) return reply(400);
+
+  try {
+    await enqueue(event);
+    return reply(200);
+  } catch {
+    // No payload, token, database error or signed URL in logs or responses.
+    return reply(503);
+  }
+}
