@@ -15,6 +15,7 @@ const core = await jiti.import("../lib/atencion-core.ts");
 const http = await jiti.import("../lib/atencion-http.ts");
 const mediaHttp = await jiti.import("../lib/atencion-meta-http.ts");
 const { createAttentionMetaService } = await jiti.import("../lib/atencion-meta-service.ts");
+const { MetaRateLimitError } = await jiti.import("../lib/whatsapp-meta-rate-limit.ts");
 const origin = "https://finser.example";
 const now = Date.parse("2026-10-30T18:00:00Z");
 const id = "00000000-0000-4000-8000-000000000001";
@@ -69,10 +70,10 @@ function harness(options = {}) {
     async setUploadedMedia(who, rowId, lease, providerId) { calls.uploaded++; assert.equal(rowId, outboxId); assert.equal(lease, leaseToken); row = { ...row, uploadedMediaId: providerId }; return { ...row }; },
     async beforeSend(who, rowId, lease) { calls.before++; assert.equal(rowId, outboxId); assert.equal(lease, leaseToken); if (options.beforeError) throw options.beforeError; row = { ...row, status: "sending", sendStartedAt: new Date(now).toISOString() }; },
     async acceptReply(rowId, lease, providerId) { calls.accepted++; assert.equal(rowId, outboxId); assert.equal(lease, leaseToken); assert.equal(providerId, wamid); if (options.ackError) throw options.ackError; row = { ...row, status: "accepted", messageId, wamid, acceptedAt: new Date(now).toISOString(), leaseToken: null }; return { ...row }; },
-    async failReply(rowId, lease, failure) { calls.failed.push(failure); if (options.callbackAccepted) row = { ...row, status: "delivered", messageId, wamid, acceptedAt: new Date(now).toISOString() }; else row = { ...row, status: failure.uncertain ? "uncertain" : "failed", leaseToken: null }; return { ...row }; },
+    async failReply(rowId, lease, failure) { calls.failed.push(failure); if (options.callbackAccepted) row = { ...row, status: "delivered", messageId, wamid, acceptedAt: new Date(now).toISOString() }; else row = { ...row, status: failure.uncertain ? "uncertain" : "failed", errorCode: failure.code, leaseToken: null }; return { ...row }; },
     async findReply(who, conversationId, key) { calls.find++; assert.equal(who,actor); assert.equal(conversationId,id); assert.equal(key,requestId); return options.missing ? null : { ...row }; },
     async cancelReply(who, conversationId, key) { calls.cancel.push({ actor: who, conversationId, requestId: key }); if (options.cancelError) throw options.cancelError; cancelled = true; return { cancelled: true }; },
-    async getMedia(who, conversationId, requestedMessageId) { calls.media++; assert.equal(conversationId, id); assert.equal(requestedMessageId, messageId); if (options.mediaError && calls.media === (options.mediaErrorAt ?? 1)) throw options.mediaError; return calls.media === 2 && options.changedMedia ? { ...descriptor, mediaId: "9999999999" } : descriptor; },
+    async getMedia(who, conversationId, requestedMessageId) { calls.media++; assert.equal(conversationId, id); assert.equal(requestedMessageId, options.messageId ?? messageId); if (options.mediaError && calls.media === (options.mediaErrorAt ?? 1)) throw options.mediaError; return calls.media === 2 && options.changedMedia ? { ...descriptor, mediaId: "9999999999" } : descriptor; },
     async getMessaging() { calls.messaging++; if (options.messagingError) throw options.messagingError; return { canReply: true }; },
     async ingest(events) { calls.ingest.push(events); if (options.ingestError) throw options.ingestError; },
   };
@@ -85,8 +86,11 @@ function harness(options = {}) {
     if (url.pathname === `/v25.0/${env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID}`) return json({ id: env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID, display_phone_number: meta.META_ATTENTION_LINE.displayPhone });
     if (url.pathname.endsWith("/phone_numbers")) return json({ data: [{ id: env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID, display_phone_number: meta.META_ATTENTION_LINE.displayPhone }] });
     if (url.pathname.endsWith("/media")) return json({ id: mediaId });
-    if (url.pathname === `/v25.0/${mediaId}`) return json({ id: mediaId, mime_type: format.mimeType, file_size: format.bytes.length,
-      url: "https://lookaside.fbsbx.com/whatsapp_business/attachments/?signed=private", sha256: createHash("sha256").update(format.bytes).digest("hex") });
+    if (url.pathname === `/v25.0/${mediaId}`) {
+      if (options.mediaUnavailable) return json({ error: { code: 100, error_subcode: 33 } }, 400);
+      return json({ id: mediaId, mime_type: format.mimeType, file_size: format.bytes.length,
+        url: "https://lookaside.fbsbx.com/whatsapp_business/attachments/?signed=private", sha256: createHash("sha256").update(format.bytes).digest("hex") });
+    }
     if (url.pathname.endsWith("/messages")) {
       assert.equal(calls.before, 1, "outbox claim must precede POST");
       if (options.sendError) throw options.sendError;
@@ -95,7 +99,7 @@ function harness(options = {}) {
     }
     assert.fail(`Unexpected mock URL path: ${url.pathname}`);
   };
-  const adapter = meta.createMetaAttentionAdapter({ rateLimitGuard: unrestrictedMetaRateLimitFixture, env, fetch: transport, now: () => now });
+  const adapter = meta.createMetaAttentionAdapter({ rateLimitGuard: options.rateLimitGuard ?? unrestrictedMetaRateLimitFixture, env, fetch: transport, now: () => now });
   const service = createAttentionMetaService(store, adapter);
   return { calls, store, adapter, service, row: () => ({ ...row }) };
 }
@@ -219,6 +223,44 @@ test("download requires authorization first and rechecks it after network I/O", 
   await assert.rejects(revoked.service.media(actor, id, messageId), { status: 404 }); assert.equal(revoked.calls.media, 2); assert.equal(revoked.calls.network.length, 2);
   const changed = harness({ changedMedia: true });
   await assert.rejects(changed.service.media(actor, id, messageId), { status: 409 });
+});
+test("simultaneous previews of the same attachment share the Meta download and recheck both reads", async () => {
+  const h = harness();
+  const results = await Promise.all([h.service.media(actor, id, messageId), h.service.media(actor, id, messageId)]);
+  assert.deepEqual(results[0], results[1]);
+  assert.equal(h.calls.network.length, 2);
+  assert.equal(h.calls.media, 4);
+  await h.service.media(actor, id, messageId);
+  assert.equal(h.calls.network.length, 4, "successful bytes must not be retained after a request");
+});
+
+test("a definitively unavailable attachment avoids duplicate provider calls while still authorizing each read", async () => {
+  const unavailableId = "00000000-0000-4000-8000-000000000006";
+  const h = harness({ mediaUnavailable: true, messageId: unavailableId });
+  const unavailableContext = { params: Promise.resolve({ id, messageId: unavailableId }) };
+  const mediaRoute = route(mediaPath, h);
+  for (let index = 0; index < 2; index++) {
+    const response = await mediaRoute.GET(new Request(origin), unavailableContext);
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).code, "META_MEDIA_UNAVAILABLE");
+  }
+  assert.equal(h.calls.media, 2);
+  assert.equal(h.calls.network.length, 1);
+});
+
+test("during a Meta cooldown the screenshot's send flow fails without a provider POST and media exposes the wait", async () => {
+  const retryAt = now + 180_000;
+  const rateLimitGuard = { ...unrestrictedMetaRateLimitFixture, async assertAllowed() { throw new MetaRateLimitError(retryAt); } };
+  const h = harness({ rateLimitGuard });
+  const result = await h.service.send(actor, id, textInput);
+  assert.equal(result.uncertain, false);
+  assert.equal(result.message.deliveryStatus, "failed");
+  assert.match(result.message.deliveryError, /limitó temporalmente.*mensaje no se envió/i);
+  const response = await route(mediaPath, h).GET(new Request(origin), context);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), new Date(retryAt).toUTCString());
+  assert.equal((await response.json()).retryAt, new Date(retryAt).toISOString());
+  assert.equal(h.calls.network.length, 0);
 });
 test("multipart rejects duplicates, extra fields, false file fields and audio captions", async () => {
   for (const extra of [form => form.append("requestId", requestId), form => form.append("text", "duplicate"), form => form.append("actorKey", "admin:999"), form => form.set("file", "not a file")]) {

@@ -105,9 +105,9 @@ test("private download failure identifies only the stage without its signed URL 
   const logs = captured(t), wire = network(url => url.hostname === "lookaside.fbsbx.com"
     ? json({ error: { ...contamination, code: 100 } }, 404)
     : url.pathname.endsWith(`/${mediaId}`) ? json({ id: mediaId, mime_type: "application/pdf", file_size: 4096, url: privateUrl }) : null);
-  await assert.rejects(wire.adapter.downloadMedia({ mediaId }), { code: "META_HTTP_ERROR", uncertain: false, retryable: false });
-  assert.equal(wire.calls.length, 2); assert.ok(wire.calls.every(call => call.method === "GET"));
-  assert.deepEqual(httpLogs(logs), [{ operation: "private_media", httpStatus: 404, graphCode: 100 }]);
+  await assert.rejects(wire.adapter.downloadMedia({ mediaId }), { code: "META_MEDIA_UNAVAILABLE", status: 404, uncertain: false, retryable: false });
+  assert.equal(wire.calls.length, 4); assert.ok(wire.calls.every(call => call.method === "GET"));
+  assert.deepEqual(httpLogs(logs), Array.from({ length: 2 }, () => ({ operation: "private_media", httpStatus: 404, graphCode: 100 })));
   assertPrivate(logs);
 });
 

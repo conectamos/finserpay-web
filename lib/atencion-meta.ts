@@ -54,6 +54,8 @@ export function getMetaAttentionScope(env: Env = process.env): MetaScope | null 
     ? { phoneNumberId: META_ATTENTION_LINE.phoneNumberId, wabaId: META_ATTENTION_LINE.wabaId } : null;
 }
 const GRAPH = "https://graph.facebook.com";
+const PRIVATE_MEDIA_HOST = "lookaside.fbsbx.com";
+const MAX_PRIVATE_MEDIA_ERROR_BYTES = 16 * 1024;
 const ID = /^\d{5,30}$/;
 const PHONE = /^[1-9]\d{6,14}$/;
 const WAMID = /^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/;
@@ -84,7 +86,16 @@ export class AttentionMetaError extends Error {
     super(message); this.name = "AttentionMetaError";
   }
 }
+class MetaHttpRejection extends AttentionMetaError {
+  constructor(readonly httpStatus: number, readonly graphCode: number | null, readonly graphSubcode: number | null, sending: boolean) {
+    super("META_HTTP_ERROR", "Meta no pudo completar la solicitud.", httpStatus === 401 || httpStatus === 403 ? 503 : 502,
+      sending && !(httpStatus >= 400 && httpStatus < 500 && graphCode !== null), !sending && (httpStatus === 429 || httpStatus >= 500));
+  }
+}
 function fail(code: string, message: string, status = 400): never { throw new AttentionMetaError(code, message, status); }
+function mediaUnavailable(): never {
+  fail("META_MEDIA_UNAVAILABLE", "WhatsApp no tiene disponible este archivo.", 404);
+}
 function dict(value: unknown): Dict { return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Dict : {}; }
 function list(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
 function str(value: unknown): string { return typeof value === "string" ? value : ""; }
@@ -452,7 +463,17 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         beforePost?.(); attempted = true;
         const response = await transport(url, { ...init, redirect: "error", cache: "no-store", signal: controller.signal });
         if (controller.signal.aborted) { void response.body?.cancel().catch(() => undefined); throw Object.assign(new Error("Request aborted"), { name: "AbortError" }); }
-        const bytes = await readBytes(response, max, controller.signal);
+        const privateMediaFailure = !response.ok && url.hostname === PRIVATE_MEDIA_HOST;
+        let bytes: Uint8Array;
+        try {
+          bytes = await readBytes(response, privateMediaFailure ? MAX_PRIVATE_MEDIA_ERROR_BYTES : max, controller.signal);
+        } catch (error) {
+          if (!privateMediaFailure || !(error instanceof AttentionMetaError)
+            || !["RESPONSE_TOO_LARGE", "INVALID_RESPONSE"].includes(error.code)) throw error;
+          // A private CDN rejection can have a larger body than the media and
+          // does not need a readable payload to preserve the HTTP status.
+          bytes = new Uint8Array();
+        }
         return { response, bytes };
       };
       const work = (async () => {
@@ -481,8 +502,8 @@ export function createMetaAttentionAdapter(options: Options = {}) {
           ...(numeric(providerError.code) ? { graphCode: providerError.code } : {}),
           ...(numeric(providerError.error_subcode) ? { graphSubcode: providerError.error_subcode } : {}),
           ...(typeof providerError.is_transient === "boolean" ? { isTransient: providerError.is_transient } : {}) }));
-        throw new AttentionMetaError("META_HTTP_ERROR", "Meta no pudo completar la solicitud.", response.status === 401 || response.status === 403 ? 503 : 502,
-          sending && !(response.status >= 400 && response.status < 500 && graphError), !sending && (response.status === 429 || response.status >= 500));
+        throw new MetaHttpRejection(response.status, graphError ? providerError.code as number : null,
+          numeric(providerError.error_subcode) ? providerError.error_subcode as number : null, sending);
       }
       return { response, bytes };
     } catch (error) {
@@ -657,13 +678,22 @@ export function createMetaAttentionAdapter(options: Options = {}) {
   }
   async function mediaMetadata(mediaId: string, received = false) {
     if (!ID.test(mediaId)) fail("INVALID_MEDIA_ID", "El identificador del archivo no es válido.");
-    const result = await graph(mediaId, { phone_number_id: scope().phoneNumberId });
-    const type = mime(result.mime_type); const rule = received ? receivedMediaRule(type) : mediaRule(type); const size = result.file_size;
+    let result: Dict;
+    try {
+      result = await graph(mediaId, { phone_number_id: scope().phoneNumberId });
+    } catch (error) {
+      if (received && error instanceof MetaHttpRejection && error.httpStatus === 400
+        && error.graphCode === 100 && error.graphSubcode === 33) mediaUnavailable();
+      throw error;
+    }
+    const type = mime(result.mime_type); const rule = received ? receivedMediaRule(type) : mediaRule(type);
+    const declaredSize = result.file_size;
+    const size = received && typeof declaredSize === "string" && /^[1-9]\d{0,15}$/.test(declaredSize) ? Number(declaredSize) : declaredSize;
     if (result.id !== mediaId || !rule || typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > rule.max) fail("UNSUPPORTED_MEDIA", "El archivo de Meta excede los límites o no tiene un formato habilitado.", 415);
     let url: URL;
     try { url = new URL(str(result.url)); } catch { fail("INVALID_MEDIA_URL", "Meta no devolvió una ubicación válida para el archivo.", 502); }
     // Exact host and path; neither user URLs nor redirects can receive the token.
-    if (url.protocol !== "https:" || url.hostname !== "lookaside.fbsbx.com" || url.port || url.username || url.password || url.hash || !url.pathname.startsWith("/whatsapp_business/attachments/")) fail("INVALID_MEDIA_URL", "La ubicación del archivo no pertenece al servicio autorizado de Meta.", 502);
+    if (url.protocol !== "https:" || url.hostname !== PRIVATE_MEDIA_HOST || url.port || url.username || url.password || url.hash || !url.pathname.startsWith("/whatsapp_business/attachments/")) fail("INVALID_MEDIA_URL", "La ubicación del archivo no pertenece al servicio autorizado de Meta.", 502);
     return { url, mimeType: type, size, kind: rule.kind, sha256: mediaHash(result.sha256) };
   }
   async function sendMedia(input: MetaSendInput & { mediaId: string; kind: MetaMediaKind; caption?: string; fileName?: string }, beforeSend: BeforeSend) {
@@ -686,9 +716,26 @@ export function createMetaAttentionAdapter(options: Options = {}) {
   async function downloadMedia(input: { mediaId: string; range?: string | null }): Promise<MetaMediaDownload> {
     const cfg = config();
     if (input.range != null && (input.range.length > 100 || !/^bytes=(?:\d+-\d*|-\d+)$/.test(input.range))) fail("INVALID_RANGE", "El rango solicitado no es válido.", 416);
-    const metadata = await mediaMetadata(input.mediaId, true);
-    const { bytes, response } = await request(metadata.url, { method: "GET", headers: { Authorization: `Bearer ${cfg.token}` } }, Math.min(metadata.size, receivedMediaRule(metadata.mimeType)!.max));
-    if (response.status !== 200 || bytes.length !== metadata.size || mime(response.headers.get("content-type")) !== metadata.mimeType) fail("INVALID_MEDIA_CONTENT", "El archivo recibido no coincide con los metadatos de Meta.", 502);
+    let metadata = await mediaMetadata(input.mediaId, true);
+    const fetchBinary = () => request(metadata.url, { method: "GET", headers: { Authorization: `Bearer ${cfg.token}` } }, metadata.size);
+    let download: Awaited<ReturnType<typeof fetchBinary>>;
+    try {
+      download = await fetchBinary();
+    } catch (error) {
+      if (!(error instanceof MetaHttpRejection) || error.httpStatus !== 404) throw error;
+      // Meta recommends retrieving a fresh URL once after a CDN 404.
+      metadata = await mediaMetadata(input.mediaId, true);
+      try {
+        download = await fetchBinary();
+      } catch (retryError) {
+        if (retryError instanceof MetaHttpRejection && retryError.httpStatus === 404) mediaUnavailable();
+        throw retryError;
+      }
+    }
+    const { bytes, response } = download;
+    const contentType = mime(response.headers.get("content-type"));
+    const hasExpectedType = contentType === metadata.mimeType || (contentType === "application/octet-stream" && Boolean(metadata.sha256));
+    if (response.status !== 200 || bytes.length !== metadata.size || !hasExpectedType) fail("INVALID_MEDIA_CONTENT", "El archivo recibido no coincide con los metadatos de Meta.", 502);
     validateMedia({ bytes, mimeType: metadata.mimeType }, true);
     if (metadata.sha256) {
       const expected = Buffer.from(metadata.sha256, /^[a-f0-9]{64}$/i.test(metadata.sha256) ? "hex" : "base64");

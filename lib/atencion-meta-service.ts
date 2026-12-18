@@ -7,7 +7,7 @@ import { isCreditReminderOptOutText, recordCreditReminderOptOut } from "./credit
 import { metaRecipientPhone } from "./atencion-meta-identity";
 import type { AttentionActor } from "./atencion-types";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
-import type { MetaInboundMessage, MetaScope } from "./atencion-meta";
+import type { MetaInboundMessage, MetaMediaDownload, MetaScope } from "./atencion-meta";
 import type { readAttentionMetaReply } from "./atencion-meta-http";
 import { compileMetaTemplate, isAttentionCollectionTemplate, parseAttentionTemplateIntent, publicMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import type { AttentionTemplateCatalogue, AttentionTemplateIntent } from "./atencion-template-types";
@@ -17,6 +17,37 @@ type Adapter = ReturnType<typeof createMetaAttentionAdapter>;
 type Store = ReturnType<typeof createAttentionMetaStore>;
 type ReplyInput = Awaited<ReturnType<typeof readAttentionMetaReply>>;
 type CollectionStore = ReturnType<typeof createAttentionCollectionTemplateStore>;
+
+const mediaInProgress = new Map<string, Promise<MetaMediaDownload>>();
+const unavailableMedia = new Map<string, number>();
+const unavailableMediaTtl = 60_000;
+
+/** Collapse overlapping authenticated reads. Bytes and signed URLs are never cached. */
+async function fetchAttentionMedia(adapter: Adapter, key: string, mediaId: string, range?: string | null) {
+  // Preserve range validation and partial responses for the audio/video player.
+  if (range != null) return adapter.downloadMedia({ mediaId, range });
+  const unavailableUntil = unavailableMedia.get(key);
+  if (unavailableUntil !== undefined && unavailableUntil > Date.now()) {
+    throw new AttentionMetaError("META_MEDIA_UNAVAILABLE", "WhatsApp no pudo entregar este archivo.", 404);
+  }
+  unavailableMedia.delete(key);
+  const pending = mediaInProgress.get(key);
+  if (pending) return pending;
+
+  const download = adapter.downloadMedia({ mediaId }).catch((error: unknown) => {
+    if (error instanceof AttentionMetaError && error.code === "META_MEDIA_UNAVAILABLE") {
+      if (unavailableMedia.size >= 256) {
+        const oldest = unavailableMedia.keys().next().value;
+        if (oldest !== undefined) unavailableMedia.delete(oldest);
+      }
+      unavailableMedia.set(key, Date.now() + unavailableMediaTtl);
+    }
+    throw error;
+  });
+  mediaInProgress.set(key, download);
+  try { return await download; }
+  finally { mediaInProgress.delete(key); }
+}
 
 /** Only a signed, persisted customer message can change reminder preference. */
 export async function persistAttentionReminderOptOut(db: AttentionDb,
@@ -183,7 +214,8 @@ export function createAttentionMetaService(store: Store, adapter: Adapter, colle
     },
     async media(actor: AttentionActor, conversationId: string, messageId: string, range?: string | null) {
       const descriptor = await store.getMedia(actor, conversationId, messageId);
-      const result = await adapter.downloadMedia({ mediaId: descriptor.mediaId, range });
+      const key = JSON.stringify([descriptor.phoneNumberId, conversationId, messageId, descriptor.mediaId, descriptor.mimeType]);
+      const result = await fetchAttentionMedia(adapter, key, descriptor.mediaId, range);
       // Re-check assignment after network I/O before returning private bytes.
       const current = await store.getMedia(actor, conversationId, messageId);
       if (current.mediaId !== descriptor.mediaId || current.mimeType !== result.mimeType) throw new AttentionError("El archivo cambió. Actualiza la conversación.", 409);

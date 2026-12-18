@@ -2,6 +2,8 @@
 const failureMessages: Readonly<Record<string, string>> = {
   META_UNAVAILABLE: "No se pudo conectar con Meta. El mensaje no se envió. Puedes preparar un nuevo intento.",
   META_HTTP_ERROR: "Meta no pudo completar la solicitud. Revisa el estado del canal antes de preparar otro intento.",
+  META_RATE_LIMITED: "WhatsApp limitó temporalmente la conexión. El mensaje no se envió. Espera antes de preparar otro intento.",
+  META_RATE_LIMIT_STORAGE_FAILED: "No se pudo verificar la disponibilidad del canal. El mensaje no se envió. Actualiza el chat antes de intentar de nuevo.",
   META_NOT_CONFIGURED: "La conexión de Atención con Meta requiere configuración. Comunícalo a administración.",
   META_SCOPE_CONFIG: "La configuración de la línea de Atención cambió. Comunícalo a administración antes de volver a enviar.",
   META_SCOPE_MISMATCH: "No se pudo verificar la línea autorizada de Atención en Meta. Comunícalo a administración.",

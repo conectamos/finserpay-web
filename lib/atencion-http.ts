@@ -10,6 +10,14 @@ export function attentionJson(body: unknown, status = 200) {
 }
 
 export function attentionHttpError(error: unknown) {
+  if (error instanceof AttentionMetaError && error.code === "META_RATE_LIMITED" && error.retryAt !== undefined) {
+    const retryAt = new Date(error.retryAt);
+    if (Number.isFinite(retryAt.getTime())) {
+      const response = attentionJson({ error: error.message, code: error.code, uncertain: error.uncertain, retryAt: retryAt.toISOString() }, error.status);
+      response.headers.set("Retry-After", retryAt.toUTCString());
+      return response;
+    }
+  }
   if (error instanceof AttentionError || error instanceof AttentionDaptaError || error instanceof AttentionMetaError) return attentionJson({ error: error.message,
     ...(error instanceof AttentionMetaError ? { code: error.code, uncertain: error.uncertain } : {}),
     ...(error instanceof AttentionDaptaError && error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}) }, error.status);

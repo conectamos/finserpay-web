@@ -6,7 +6,7 @@ import { Download, Image as ImageIcon, RefreshCw, X, ZoomIn, ZoomOut } from "luc
 import { Button } from "@/app/_components/finser-ui";
 import styles from "./attention-image-viewer.module.css";
 
-export default function AttentionImageViewer({ url, name, onClose }: { url: string; name: string; onClose: () => void }) {
+export default function AttentionImageViewer({ url, downloadUrl = url, name, onClose }: { url: string; downloadUrl?: string; name: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const image = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
@@ -41,7 +41,7 @@ export default function AttentionImageViewer({ url, name, onClose }: { url: stri
         <h2 title={name}>{name}</h2>
         <div className={styles.actions}>
           <Button type="button" variant="ghost" disabled={!loaded || failed} aria-label={zoom ? "Ajustar imagen" : "Ampliar imagen"} title={zoom ? "Ajustar a la pantalla" : "Ampliar 2 veces"} onClick={toggleZoom}>{zoom ? <ZoomOut aria-hidden="true" size={22} /> : <ZoomIn aria-hidden="true" size={22} />}</Button>
-          <a href={url} download={name} aria-label="Descargar imagen" title="Descargar imagen"><Download aria-hidden="true" size={22} /></a>
+          <a href={downloadUrl} download={name} aria-label="Descargar imagen" title="Descargar imagen"><Download aria-hidden="true" size={22} /></a>
           <Button type="button" variant="ghost" aria-label="Cerrar visor de imagen" onClick={onClose}><X aria-hidden="true" size={24} /></Button>
         </div>
       </header>

@@ -166,19 +166,19 @@ function MessageContent({ text, dapta, media, mediaReady, phoneActions, delivery
     const pdf = kind === "document" && (media.mimeType === "application/pdf" || /\.pdf$/i.test(name));
     const FileIcon = kind === "audio" ? Mic : kind === "video" ? Video : image ? ImageIcon : FileText;
     const showAttachment = kind !== "sticker" && !(compactTemplate && kind === "image");
+    const download = url && showAttachment ? <div data-attention="attachment-row" className={chatSkin.attachmentRow}>
+      <span className={chatSkin.attachmentIcon} data-pdf={pdf}><FileIcon aria-hidden="true" size={20} /></span>
+      <span className={chatSkin.attachmentName} title={name}>{name}</span>
+      <a className={chatSkin.attachmentDownload} href={url} download={name} aria-label={`Descargar ${name}`}><Download aria-hidden="true" size={16} /><span>Descargar</span></a>
+    </div> : null;
 
     return <div className={`${styles.nativeMedia} ${chatSkin.mediaContent}`} data-media-kind={kind}>
       {kind === "document" && body}
-      {url ? <>
-        {image && <MediaImage key={url} url={url} name={name} onLoad={mediaReady} sticker={kind === "sticker"} />}
+      {url ? image ? <MediaImage key={url} url={url} name={name} onLoad={mediaReady} sticker={kind === "sticker"} caption={body} download={download} /> : <>
         {kind === "audio" && <audio controls preload="none" src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este audio.</audio>}
         {kind === "video" && <video controls preload="none" playsInline src={url} onLoadedMetadata={mediaReady} aria-label={name}>Tu navegador no puede reproducir este video.</video>}
         {kind !== "document" && body}
-        {showAttachment && <div data-attention="attachment-row" className={chatSkin.attachmentRow}>
-          <span className={chatSkin.attachmentIcon} data-pdf={pdf}><FileIcon aria-hidden="true" size={20} /></span>
-          <span className={chatSkin.attachmentName} title={name}>{name}</span>
-          <a className={chatSkin.attachmentDownload} href={url} download={name} aria-label={`Descargar ${name}`}><Download aria-hidden="true" size={16} /><span>Descargar</span></a>
-        </div>}
+        {download}
       </> : <>
         <div className={styles.mediaUnavailable}><FileIcon aria-hidden="true" size={20} /><span>{name}<small>{deliveryStatus === "failed" ? "El archivo no se envió." : "El archivo todavía no está disponible."}</small></span></div>
         {kind !== "document" && body}
@@ -201,12 +201,119 @@ function AttentionMessageQuote({ message, messages, log }: { message: AttentionM
     if (target && log.current?.contains(target)) { target.scrollIntoView({ block: "center", behavior: "auto" }); target.focus({ preventScroll: true }); }
   } : undefined} />;
 }
-function MediaImage({ url, name, onLoad, sticker = false }: { url: string; name: string; onLoad?: () => void; sticker?: boolean }) {
-  const [failed, setFailed] = useState(false);
+type ImagePreview =
+  | { kind: "loading" | "failed" | "unavailable" | "denied" }
+  | { kind: "ready"; src: string }
+  | { kind: "limited"; retryAt: number };
+
+async function imagePreviewError(response: Response): Promise<ImagePreview> {
+  const body = await response.json().catch(() => null);
+  if (response.status === 404 && body?.code === "META_MEDIA_UNAVAILABLE") return { kind: "unavailable" };
+  if (response.status === 401 || response.status === 403) return { kind: "denied" };
+  if (response.status === 429 || body?.code === "META_RATE_LIMITED") {
+    const now = Date.now();
+    const isoTime = typeof body?.retryAt === "string" ? Date.parse(body.retryAt) : NaN;
+    const retrySeconds = headerRetrySeconds(response.headers.get("Retry-After"));
+    const retryAt = Math.max(Number.isFinite(isoTime) ? isoTime : 0, retrySeconds ? now + retrySeconds * 1000 : 0);
+    return { kind: "limited", retryAt: retryAt > now && Number.isFinite(new Date(retryAt).getTime()) ? retryAt : now + 15_000 };
+  }
+  return { kind: "failed" };
+}
+
+function MediaImage({ url, name, onLoad, sticker = false, caption, download }: {
+  url: string; name: string; onLoad?: () => void; sticker?: boolean; caption?: ReactNode; download?: ReactNode;
+}) {
+  const anchor = useRef<HTMLDivElement>(null);
+  const [requested, setRequested] = useState(false);
+  const [preview, setPreview] = useState<ImagePreview>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
   const [viewing, setViewing] = useState(false);
-  if (failed) return <div className={styles.mediaUnavailable}><ImageIcon aria-hidden="true" size={20} /><div><span role="status">{name}<small>No se pudo cargar la imagen. Puedes reintentar o abrir el archivo.</small></span><Button type="button" variant="secondary" onClick={() => { setAttempt(value => value + 1); setFailed(false); }}><RefreshCw aria-hidden="true" size={16} />Reintentar imagen</Button></div></div>;
-  return <><button type="button" className={styles.imageTrigger} aria-label={`Abrir ${name}`} aria-haspopup="dialog" aria-expanded={viewing} onClick={() => setViewing(true)}><Image key={attempt} src={url} unoptimized width={640} height={480} alt={name} onLoad={onLoad} onError={() => { setFailed(true); onLoad?.(); }} className={sticker ? chatSkin.stickerImage : styles.messageImage} /></button>{viewing && <AttentionImageViewer url={url} name={name} onClose={() => setViewing(false)} />}</>;
+  const canObserve = typeof IntersectionObserver !== "undefined";
+
+  useEffect(() => {
+    const element = anchor.current;
+    if (!element || requested || !canObserve) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting && entry.intersectionRatio > 0)) {
+        observer.disconnect();
+        setRequested(true);
+      }
+    }, { root: element.closest('[data-attention="messages"]'), threshold: 0.01 });
+    // Let the chat position the new history before considering any preview visible.
+    const frame = requestAnimationFrame(() => observer.observe(element));
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); };
+  }, [canObserve, requested]);
+
+  useEffect(() => {
+    if (!requested) return;
+    const controller = new AbortController();
+    let src: string | undefined;
+    async function load() {
+      let result: ImagePreview = { kind: "failed" };
+      try {
+        const response = await fetch(url, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+        if (!response.ok) result = await imagePreviewError(response);
+        else if (/^image\/(?:jpeg|png|webp)(?:\s*;|$)/i.test(response.headers.get("Content-Type") || "")) {
+          const image = await response.blob();
+          if (!controller.signal.aborted && image.size > 0) {
+            src = URL.createObjectURL(image);
+            result = { kind: "ready", src };
+          }
+        }
+      } catch { /* The same retry handles a failed or interrupted preview. */ }
+      if (!controller.signal.aborted) {
+        setPreview(result);
+        if (result.kind !== "ready") onLoad?.();
+      }
+    }
+    void load();
+    return () => { controller.abort(); if (src) URL.revokeObjectURL(src); };
+  }, [attempt, onLoad, requested, url]);
+
+  const retryAt = preview.kind === "limited" ? preview.retryAt : 0;
+  useEffect(() => {
+    if (!retryAt) return;
+    const enable = () => {
+      const remaining = retryAt - Date.now();
+      if (remaining > 0) timer = setTimeout(enable, Math.min(remaining, 2_147_483_647));
+      else setPreview({ kind: "limited", retryAt: 0 });
+    };
+    let timer: ReturnType<typeof setTimeout>;
+    enable();
+    return () => clearTimeout(timer);
+  }, [retryAt]);
+
+  function retry() {
+    if (retryAt > Date.now()) return;
+    setPreview({ kind: "loading" });
+    setAttempt(value => value + 1);
+  }
+
+  const unavailable = preview.kind === "unavailable" || preview.kind === "denied";
+  const retryDate = retryAt ? new Date(retryAt) : null;
+  const feedback = preview.kind === "unavailable" ? "WhatsApp no pudo entregar este archivo."
+    : preview.kind === "denied" ? "Tu sesión o tus permisos no permiten abrir este archivo."
+    : preview.kind === "limited" ? (retryDate ? `WhatsApp limitó temporalmente la carga. Puedes reintentar a las ${timeFormatter.format(retryDate)} del ${dayFormatter.format(retryDate)}.` : "Ya puedes volver a intentar.")
+    : "No se pudo cargar la imagen.";
+
+  return <>
+    <div ref={anchor}>
+      {preview.kind === "ready" ? <button type="button" className={styles.imageTrigger} aria-label={`Abrir ${name}`} aria-haspopup="dialog" aria-expanded={viewing} onClick={() => setViewing(true)}>
+        <Image src={preview.src} unoptimized width={640} height={480} alt={name} onLoad={onLoad} onError={() => { setPreview({ kind: "failed" }); onLoad?.(); }} className={sticker ? chatSkin.stickerImage : styles.messageImage} />
+      </button> : preview.kind === "loading" ? <div className={chatSkin.imagePlaceholder} aria-busy={requested || undefined}>
+        <ImageIcon aria-hidden="true" size={20} />
+        {requested ? <span role="status">Cargando imagen…</span> : canObserve ? <span>{name}</span> : <Button type="button" variant="secondary" onClick={() => setRequested(true)}>Cargar imagen</Button>}
+      </div> : <div className={styles.mediaUnavailable}>
+        <ImageIcon aria-hidden="true" size={20} />
+        <div><span role="status">{name}<small>{feedback}</small></span>
+          {!unavailable && <Button type="button" variant="secondary" disabled={Boolean(retryAt)} onClick={retry}><RefreshCw aria-hidden="true" size={16} />Reintentar imagen</Button>}
+        </div>
+      </div>}
+    </div>
+    {caption}
+    {!unavailable && !retryAt && download}
+    {viewing && preview.kind === "ready" && <AttentionImageViewer url={preview.src} downloadUrl={url} name={name} onClose={() => setViewing(false)} />}
+  </>;
 }
 const deliveryNames = { pending: "Pendiente", queued: "En cola", sending: "En proceso", accepted: "Aceptado por WhatsApp", sent: "Enviado", delivered: "Entregado", read: "Leído", failed: "No enviado", uncertain: "Envío por confirmar" } as const;
 function MessageDelivery({ message }: { message: AttentionMessage }) {

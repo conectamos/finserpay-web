@@ -593,6 +593,54 @@ test("download checks metadata, auth, magic and hash then supplies local byte ra
   const suffix = await adapter({ fetch: mediaMock().transport }).downloadMedia({ mediaId: "1234567890", range: "bytes=-3" });
   assert.deepEqual(Buffer.from(suffix.bytes), png.subarray(-3));
 });
+test("download reports a missing Meta media object without retrying the scoped metadata read", async () => {
+  const metaId = "1234567890";
+  for (const [status, code, subcode, expected] of [
+    [400, 100, 33, { code: "META_MEDIA_UNAVAILABLE", status: 404 }],
+    [400, 100, 34, { code: "META_HTTP_ERROR", status: 502 }],
+    [403, 100, 33, { code: "META_HTTP_ERROR", status: 503 }],
+  ]) {
+    const mock = transportMock({ custom: url => url.pathname.endsWith(`/${metaId}`)
+      ? json({ error: { code, error_subcode: subcode, message: "private details" } }, status) : undefined });
+    await assert.rejects(adapter({ fetch: mock.transport }).downloadMedia({ mediaId: metaId }), expected);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(mock.requests[0].url.searchParams.get("phone_number_id"), META_ATTENTION_LINE.phoneNumberId);
+  }
+});
+test("download refreshes a private CDN 404 once, even when its error body exceeds the media size", async () => {
+  const metaId = "1234567890";
+  for (const [firstStatus, secondStatus, expected] of [[404, 200, null], [404, 404, "META_MEDIA_UNAVAILABLE"], [403, 200, "META_HTTP_ERROR"]]) {
+    let metadataReads = 0;
+    const mock = transportMock({ custom: url => {
+      if (url.origin === "https://graph.facebook.com" && url.pathname.endsWith(`/${metaId}`)) {
+        assert.equal(url.searchParams.get("phone_number_id"), META_ATTENTION_LINE.phoneNumberId);
+        return json({ id: metaId, mime_type: "image/png", file_size: png.length,
+          url: `https://lookaside.fbsbx.com/whatsapp_business/attachments/?signed=${++metadataReads}` });
+      }
+      assert.equal(url.hostname, "lookaside.fbsbx.com");
+      const status = url.searchParams.get("signed") === "1" ? firstStatus : secondStatus;
+      return status === 200 ? new Response(png, { headers: { "content-type": "image/png" } }) : new Response("x".repeat(20_000), { status });
+    } });
+    const result = adapter({ fetch: mock.transport }).downloadMedia({ mediaId: metaId });
+    if (expected) await assert.rejects(result, { code: expected });
+    else assert.deepEqual(Buffer.from((await result).bytes), png);
+    assert.deepEqual(mock.requests.map(({ url }) => url.searchParams.get("signed")), firstStatus === 403 ? [null, "1"] : [null, "1", null, "2"]);
+  }
+});
+test("private media accepts documented text size and generic binary header with a valid hash and file signature", async () => {
+  const binary = bytes => () => new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
+  const metaId = "1234567890";
+  const actual = mediaMock({ metadata: { file_size: String(png.length) }, binary: binary(png) });
+  const downloaded = await adapter({ fetch: actual.transport }).downloadMedia({ mediaId: metaId });
+  assert.equal(downloaded.mimeType, "image/png");
+  assert.deepEqual(Buffer.from(downloaded.bytes), png);
+  for (const overrides of [
+    { metadata: { file_size: ` ${png.length}` }, binary: binary(png) },
+    { metadata: { sha256: undefined }, binary: binary(png) },
+    { metadata: { sha256: "0".repeat(64) }, binary: binary(png) },
+    { bytes: Buffer.alloc(png.length), binary: binary(Buffer.alloc(png.length)) },
+  ]) await assert.rejects(adapter({ fetch: mediaMock(overrides).transport }).downloadMedia({ mediaId: metaId }));
+});
 test("XLSX real se descarga privado con autenticación, hash y rango sin habilitar envío de Office", async () => {
   const mock = mediaMock({ bytes: xlsx, type: xlsxMime }), result = await adapter({ fetch: mock.transport }).downloadMedia({ mediaId: "1234567890" });
   assert.equal(result.status, 200); assert.equal(result.mimeType, xlsxMime); assert.deepEqual(Buffer.from(result.bytes), xlsx);

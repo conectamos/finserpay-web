@@ -28,12 +28,18 @@ test("ventana, archivo y validación previa usan explicaciones fijas correspondi
 });
 
 test("incertidumbre conserva la advertencia de no reenviar aunque el código sea de conexión", () => {
-  for (const errorCode of ["META_UNAVAILABLE", "LEASE_EXPIRED_AFTER_SEND", "ACK_PENDING", "SECRET_TOKEN_IN_PROVIDER_ERROR"]) {
+  for (const errorCode of ["META_RATE_LIMITED", "META_UNAVAILABLE", "LEASE_EXPIRED_AFTER_SEND", "ACK_PENDING", "SECRET_TOKEN_IN_PROVIDER_ERROR"]) {
     const message = attentionMetaReplyMessage(row({ status: "uncertain", errorCode }));
     assert.equal(message.deliveryStatus, "uncertain");
     assert.equal(message.deliveryError, "El envío está pendiente de confirmación. No lo reenvíes.");
     assert.doesNotMatch(message.deliveryError, /nuevo intento|SECRET|ACK_PENDING|META_UNAVAILABLE/);
   }
+});
+
+test("el límite de WhatsApp explica un envío fallido sin reintentar el mensaje", () => {
+  const failed = attentionMetaReplyMessage(row({ errorCode: "META_RATE_LIMITED" }));
+  assert.equal(failed.deliveryStatus, "failed");
+  assert.match(failed.deliveryError, /limitó temporalmente.*mensaje no se envió/i);
 });
 
 test("estados confirmados no se convierten en fallos ni publican códigos obsoletos", () => {

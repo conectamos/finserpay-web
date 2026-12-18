@@ -56,7 +56,7 @@ test("una gestión de solicitud pendiente bloquea el cambio de tipo hasta resolv
 // Deliberately allow responses after abort to cover navigation and late replies.
 function mount(options = {}) {
   let cursor = 0, dirty = false, effects = [], tree, timerId = 0, now = 0, uuid = 10;
-  const slots = [], timers = new Map(), requests = [], objectUrls = [], revokedUrls = [], mediaElements = [];
+  const slots = [], timers = new Map(), requests = [], objectUrls = [], revokedUrls = [], mediaElements = [], observers = [];
   const epoch = Date.now();
   class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [epoch + now])); } static now() { return epoch + now; } }
   const changed = (a, b) => !a || !b || a.length !== b.length || b.some((v, i) => !Object.is(v, a[i]));
@@ -81,17 +81,24 @@ function mount(options = {}) {
     close() { this.closed = true; }
     emit(name, data = {}) { this.events.get(name)?.({ data: JSON.stringify(data) }); }
   }
+  class FakeIntersectionObserver {
+    constructor(callback, init) { this.callback = callback; this.root = init.root; this.threshold = init.threshold; observers.push(this); }
+    observe(target) { this.target = target; }
+    disconnect() { this.target = null; }
+    emit(ratio) { if (this.target) this.callback([{ isIntersecting: ratio > 0, intersectionRatio: ratio }]); }
+  }
 
   runInNewContext(outputText, {
     module: loaded, exports: loaded.exports, FormData, File, AbortController, URLSearchParams, Date: ClockDate, Intl: options.intl || Intl,
     URL: { createObjectURL(file) { const value = `blob:synthetic-${objectUrls.length + 1}`; objectUrls.push({ file, value }); return value; }, revokeObjectURL(value) { revokedUrls.push(value); } },
     document: { get visibilityState() { return environment.visibilityState; }, getElementById: id => options.messageTargets?.[id] || null, querySelector: selector => selector === "dialog[open]" && options.openDialog ? {} : null, ...eventTarget("document") }, navigator: { get onLine() { return environment.onLine; } }, window: eventTarget("window"),
     ...(options.sse ? { EventSource: FakeEventSource } : {}),
+    ...(options.previewRoot ? { IntersectionObserver: FakeIntersectionObserver } : {}),
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}` }, sessionStorage: { getItem: () => null, removeItem() {}, setItem() {} },
     setTimeout: (fn, delay) => schedule(fn, delay), clearTimeout: id => timers.delete(id), setInterval: (fn, delay) => schedule(fn, delay, delay), clearInterval: id => timers.delete(id),
     requestAnimationFrame: fn => schedule(fn, 0), cancelAnimationFrame: id => timers.delete(id),
     fetch: (url, init) => new Promise((resolve, reject) => requests.push({ url, init, done: false,
-      respond(body, status = 200) { this.done = true; resolve({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body }); },
+      respond(body, status = 200, { headers, blob } = {}) { this.done = true; resolve({ ok: status >= 200 && status < 300, status, headers: new Headers(headers), json: async () => body, blob: async () => blob }); },
       fail() { this.done = true; reject(new Error("Conexión interrumpida")); },
     })),
     require(name) {
@@ -106,6 +113,10 @@ function mount(options = {}) {
   });
   function render() {
     cursor = 0; effects = []; dirty = false; tree = options.component ? loaded.exports.testUi[options.component](options.props) : loaded.exports.default({ actor: options.actor || actor });
+    if (options.previewRoot && options.component === "MediaImage") {
+      const anchor = nodes(tree).find(node => node.type === "div" && node.props.ref);
+      anchor.props.ref.current ??= { closest: selector => selector === '[data-attention="messages"]' ? options.previewRoot : null };
+    }
     if (options.mediaRefs) for (const node of nodes(tree)) if (["img", "video", "audio"].includes(node.type) && node.props.ref && !node.props.ref.current) {
       const element = { tag: node.type, src: "", pauses: 0, pause() { this.pauses++; }, removeAttribute(name) { if (name === "src") this.src = ""; } };
       node.props.ref.current = element; mediaElements.push(element);
@@ -124,7 +135,7 @@ function mount(options = {}) {
   const all = () => nodes(tree);
   const composer = () => all().find(node => node.type?.name === "ReplyComposer");
   render();
-  return { requests, flush, advance, all, composer, ui: loaded.exports.testUi, sources, environment, objectUrls, revokedUrls, mediaElements,
+  return { requests, flush, advance, all, composer, ui: loaded.exports.testUi, sources, environment, objectUrls, revokedUrls, mediaElements, observers,
     dropSurface: () => all().find(node => node.type?.name === "ChatDropSurface"),
     setProps(patch) { options.props = { ...options.props, ...patch }; render(); },
     dispatch(target, name) { events.get(`${target}:${name}`)?.(); },
@@ -652,41 +663,101 @@ test("reproductores y descargas solo usan URLs locales del mensaje; estados no a
   assert.equal(f.ui.MessageDelivery({ message: outbound }), null); f.unmount();
 });
 
-test("imagen fallida ofrece reintento accesible sobre la misma ruta privada y conserva una sola descarga", async () => {
+test("las miniaturas esperan a entrar en el historial visible y comparten su imagen privada con el visor", async () => {
   for (const url of [`/api/atencion/${chat.id}/messages/${outbound.id}/media`, `/api/atencion/solicitudes/${chat.id}/files/${outbound.id}`]) {
     let layouts = 0;
-    const f = mount({ component: "MediaImage", props: { url, name: "Soporte recibido", onLoad: () => layouts++ } });
-    const first = f.all().find(n => n.props.src === url);
-    assert.equal(first.props.unoptimized, true);
-    assert.equal(first.props.width, 640); assert.equal(first.props.height, 480);
-    first.props.onError(); await f.flush();
+    const previewRoot = {};
+    const f = mount({ component: "MediaImage", previewRoot, props: { url, name: "Soporte recibido", onLoad: () => layouts++ } });
+    assert.equal(f.requests.length, 0, "el historial sin posicionar no solicita medios");
+    await f.advance(0);
+    assert.equal(f.observers[0].root, previewRoot);
+    assert.ok(f.observers[0].threshold > 0);
+    f.observers[0].emit(0); await f.flush();
+    assert.equal(f.requests.length, 0, "fuera de la parte visible no se solicita el archivo");
+    f.observers[0].emit(0.4); await f.flush();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].url, url);
+    assert.equal(f.requests[0].init.cache, "no-store");
+    assert.equal(f.requests[0].init.credentials, "same-origin");
+    f.requests[0].fail(); await f.flush();
     const status = f.all().find(n => n.props.role === "status");
     assert.match(text(status), /No se pudo cargar la imagen/); assert.doesNotMatch(text(status), /Meta/);
     assert.equal(f.all().some(n => n.props.src), false, "no debe conservar una imagen rota");
     const retry = f.all().find(n => n.props.type === "button" && text(n) === "Reintentar imagen");
     assert.ok(retry); retry.props.onClick(); await f.flush();
-    const replacement = f.all().find(n => n.props.src === url);
-    assert.ok(replacement); assert.notEqual(replacement.key, first.key);
-    assert.equal(f.ui.privateMediaUrl(replacement.props.src), url, "el reintento no añade query ni expone la URL de proveedor");
-    replacement.props.onLoad(); assert.equal(layouts, 2);
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests[1].url, url, "el reintento conserva la ruta privada y no expone una URL del proveedor");
+    const image = new Blob(["PNG de prueba"], { type: "image/png" });
+    f.requests[1].respond(null, 200, { headers: { "Content-Type": image.type }, blob: image }); await f.flush();
+    const thumbnail = f.all().find(n => n.props.src === "blob:synthetic-1");
+    assert.ok(thumbnail); assert.equal(thumbnail.props.unoptimized, true);
+    assert.equal(thumbnail.props.width, 640); assert.equal(thumbnail.props.height, 480);
+    assert.equal(f.objectUrls[0].file, image);
+    thumbnail.props.onLoad(); assert.equal(layouts, 2);
     const openImage = () => f.all().find(n => n.props["aria-haspopup"] === "dialog");
     assert.equal(openImage().props["aria-expanded"], false);
     assert.equal(openImage().props.href, undefined, "la miniatura no navega a otra pestaña");
     openImage().props.onClick(); await f.flush();
     const viewer = f.all().find(n => n.type?.name === "./attention-image-viewer");
-    assert.ok(viewer); assert.equal(viewer.props.url, url);
+    assert.ok(viewer); assert.equal(viewer.props.url, thumbnail.props.src);
+    assert.equal(viewer.props.downloadUrl, url);
+    assert.equal(f.requests.length, 2, "abrir el visor no vuelve a consultar al proveedor");
     assert.equal(openImage().props["aria-expanded"], true);
     viewer.props.onClose(); await f.flush();
     assert.equal(openImage().props["aria-expanded"], false);
     assert.equal(f.all().some(n => n.type?.name === "./attention-image-viewer"), false);
     assert.equal(layouts, 2, "abrir y cerrar el visor no mueve el historial");
     const message = f.ui.MessageContent({ text: "", dapta: false, media: { kind: "image", url } });
-    const download = nodes(message).filter(n => n.type === "a" && n.props["aria-label"] === "Descargar Imagen" && text(n) === "Descargar");
+    const imageProps = nodes(message).find(n => n.type?.name === "MediaImage").props;
+    const download = nodes(imageProps.download).filter(n => n.type === "a" && n.props["aria-label"] === "Descargar Imagen" && text(n) === "Descargar");
     assert.equal(download.length, 1);
     assert.equal(download[0].props.target, undefined);
     assert.equal(download[0].props.download, "Imagen");
     f.unmount();
+    assert.deepEqual(f.revokedUrls, ["blob:synthetic-1"]);
   }
+});
+
+test("una imagen limitada respeta Retry-After sin repetir la consulta y distingue un archivo no disponible", async () => {
+  const url = `/api/atencion/${chat.id}/messages/${outbound.id}/media`;
+  const download = jsx("a", { href: url, children: "Descargar" });
+  const f = mount({ component: "MediaImage", previewRoot: {}, props: { url, name: "Imagen", download, caption: "Pie de foto" } });
+  await f.advance(0);
+  f.observers[0].emit(1); await f.flush();
+  f.requests[0].respond({ code: "META_RATE_LIMITED", error: "No mostrar detalle interno" }, 429, { headers: { "Retry-After": "4" } }); await f.flush();
+  const retry = () => f.all().find(n => n.props.type === "button" && text(n) === "Reintentar imagen");
+  const status = () => text(f.all().find(n => n.props.role === "status"));
+  assert.match(status(), /Puedes reintentar a las/);
+  assert.doesNotMatch(status(), /No mostrar detalle interno/);
+  assert.equal(retry().props.disabled, true);
+  assert.equal(f.all().some(n => n.props.href === url), false);
+  retry().props.onClick(); await f.advance(3999);
+  assert.equal(f.requests.length, 1);
+  assert.equal(retry().props.disabled, true);
+  await f.advance(1);
+  assert.equal(f.requests.length, 1, "el vencimiento del plazo no dispara otra consulta");
+  assert.equal(retry().props.disabled, false);
+  retry().props.onClick(); await f.flush();
+  assert.equal(f.requests.length, 2);
+  f.requests[1].respond({ code: "META_MEDIA_UNAVAILABLE" }, 404); await f.flush();
+  assert.match(status(), /WhatsApp no pudo entregar este archivo/);
+  assert.equal(retry(), undefined);
+  assert.equal(f.all().some(n => n.props.href === url), false);
+  assert.ok(f.all().some(n => text(n).includes("Pie de foto")));
+  f.unmount();
+});
+
+test("al salir del historial se cancela la vista previa y no se usa una respuesta tardía", async () => {
+  const url = `/api/atencion/${chat.id}/messages/${outbound.id}/media`;
+  const f = mount({ component: "MediaImage", previewRoot: {}, props: { url, name: "Sticker", sticker: true } });
+  await f.advance(0);
+  f.observers[0].emit(1); await f.flush();
+  const pending = f.requests[0];
+  f.unmount();
+  assert.equal(pending.init.signal.aborted, true);
+  pending.respond(null, 200, { headers: { "Content-Type": "image/webp" }, blob: new Blob(["Sticker de prueba"]) });
+  await f.flush();
+  assert.equal(f.objectUrls.length, 0);
 });
 
 const makeDragEvent = (files = [], types = ["Files"]) => ({ dataTransfer: { files, types, dropEffect: "none" }, prevented: false, preventDefault() { this.prevented = true; } });

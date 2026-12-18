@@ -291,6 +291,20 @@
   font-size: .9em;
 }
 .workspaceShell .mediaContent { gap: 6px; margin-top: 0; }
+.imagePlaceholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 84px;
+  width: min(216px, 100%);
+  padding: 8px 12px;
+  border-radius: var(--fp-radius-md);
+  background: var(--fp-bg);
+  color: var(--fp-muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.imagePlaceholder svg { flex: none; }
 .attachmentRow {
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr) auto;
