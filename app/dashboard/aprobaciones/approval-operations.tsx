@@ -10,7 +10,7 @@ import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
 import AucoCreditReissue from "./auco-credit-reissue";
 import { AnalystAucoDestination, AnalystAucoSurnameReview } from "./centro/analyst-center";
 
-type Operation = "imei" | "contact" | "signature" | "signature-state" | "remission" | "identity";
+type Operation = "imei" | "contact" | "signature" | "signature-state" | "auco-recheck" | "remission" | "identity";
 type ActivePanel = "imei" | "signature" | "identity" | null;
 type OperationMode = "all" | "imei" | "signature";
 type ApiResult = { ok: boolean; code?: string; error?: string; message?: string; operation?: {
@@ -285,7 +285,10 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const imeiKeys = useRef<{ request: string | null; confirm: string | null }>({ request: null, confirm: null });
   const identityRequest = useRef<{ key: string; fingerprint: string } | null>(null);
   const [aucoBusy, setAucoBusy] = useState(false);
+  const [aucoRecheck, setAucoRecheck] = useState<{ id: number; signal: AbortSignal; uncertain: boolean } | null>(null);
   const busy = aucoBusy ? "auco" : operation;
+  const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW";
+  const currentRecheck = aucoReview && aucoRecheck?.id === detail.id && !aucoRecheck.signal.aborted ? aucoRecheck : null;
 
   useEffect(() => () => {
     searchController.current?.abort();
@@ -643,6 +646,56 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
       } catch {
         setActionError("No fue posible verificar el contacto actualizado. Busca nuevamente el crédito antes de enviar la firma.");
       }
+      submitting.current = false;
+      setBusy(null);
+    }
+  }
+
+  async function revalidateAuco() {
+    if (!aucoReview || !currentRecheck || currentRecheck.uncertain || busy || submitting.current ||
+        currentRecheck.signal.aborted || currentRecheck.signal !== detailController.current?.signal) return;
+    const target = detail;
+    const { signal } = currentRecheck;
+    submitting.current = true;
+    setBusy("auco-recheck");
+    setActionError("");
+    setNotice("");
+    try {
+      const response = await fetch(`/api/aprobaciones/centro/auco/${target.id}/revalidar`, {
+        method: "POST", cache: "no-store", redirect: "error", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }), signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      });
+      const result = await response.json();
+      if (signal.aborted) return;
+      if (!response.ok) {
+        if (response.status >= 400 && response.status < 500 && typeof result?.error === "string" && result.error.trim()) {
+          setActionError(result.error);
+          setAucoRecheck(null);
+          return;
+        }
+        throw new Error();
+      }
+      if (typeof result?.state !== "string" || !result.state || typeof result.message !== "string" || !result.message.trim()) {
+        throw new Error();
+      }
+      // Read the actual local record once. A lost response must never replay the POST.
+      const { item } = await jsonRequest<DetailResult>(casePath(target),
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]) }, "No se pudo consultar la solicitud.");
+      if (signal.aborted) return;
+      if (item?.id !== target.id || item.kind !== "DRAFT" || item.signature.provider !== "AUCO" ||
+          item.signature.processUuid !== target.signature.processUuid ||
+          (item.signature.rawStatus !== result.state && item.signature.status !== "SIGNED")) throw new Error();
+      setDetail(item);
+      setAucoRecheck(null);
+      if (item.signature.status === "TECHNICAL_ERROR") setActionError(result.message);
+      else setNotice(item.signature.status === "SIGNED" && result.state !== "SIGNED"
+        ? "Firma verificada. Actualiza la fábrica para continuar a entrega." : result.message);
+    } catch {
+      if (!signal.aborted) {
+        setAucoRecheck({ ...currentRecheck, uncertain: true });
+        setActionError("No se pudo confirmar el resultado. Consulta la solicitud antes de continuar. No repitas el envío.");
+      }
+    } finally {
       submitting.current = false;
       setBusy(null);
     }
@@ -1201,17 +1254,35 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                 <p>Validación facial aprobada. Folio firmado el {dateLabel(detail.signature.signedAt)}.</p>
                 <a className="fp-ui-button is-secondary mt-4" target="_blank" rel="noopener noreferrer"
                   href={`/api/aprobaciones/solicitudes/D-${detail.id}/folio-auco`}>Ver folio firmado</a>
-              </> : <p>{detail.signature.status === "TECHNICAL_ERROR"
-                ? "Revisa el expediente antes de solicitar otro envío."
-                : ["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING"].includes(detail.signature.rawStatus || "")
-                  ? "Validación facial aprobada. Falta confirmar la firma del folio de seis páginas."
-                  : "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas."}</p>}
+              </> : <p>{aucoReview
+                ? "Comprueba la identidad y la firma sin pedir nuevas fotos. Si todo coincide y falta enviar el folio, AUCO lo enviará por WhatsApp."
+                : detail.signature.status === "TECHNICAL_ERROR"
+                  ? "Revisa el expediente antes de solicitar otro envío."
+                  : ["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING"].includes(detail.signature.rawStatus || "")
+                    ? "Validación facial aprobada. Falta confirmar la firma del folio de seis páginas."
+                    : "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas."}</p>}
+              {aucoReview && (currentRecheck?.uncertain
+                ? <Button className="mt-4" variant="secondary" disabled={Boolean(busy)}
+                    onClick={() => void loadDetail(selected)}>Consultar solicitud</Button>
+                : <Button className="mt-4" variant="secondary" disabled={Boolean(busy || confirmation || currentRecheck)}
+                    onClick={() => {
+                      const signal = detailController.current?.signal;
+                      if (signal && !signal.aborted && !busy && !submitting.current) {
+                        setAucoRecheck({ id: detail.id, signal, uncertain: false });
+                      }
+                    }}>
+                    <RefreshCw size={17} aria-hidden="true" />Revalidar con AUCO
+                  </Button>)}
             </div>
           </div>
         </Card>
         {detail.signature.status === "PENDING" && ["READY", "FACE_PENDING"].includes(detail.signature.rawStatus || "") &&
           <AnalystAucoDestination key={detail.id} draftId={detail.id} clientName={detail.clientName} />}
-        {detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW" &&
+        {currentRecheck && !currentRecheck.uncertain && <ConfirmDialog open title="Revalidar con AUCO"
+          description={`Se revisará la solicitud ${visible(detail.number)} de ${visible(detail.clientName)}. Si la validación facial ya fue aprobada, los datos coinciden y el folio aún no se ha enviado, AUCO lo enviará por WhatsApp. Si ya está firmado, se verificará sin reenviarlo.`}
+          confirmLabel="Confirmar revalidación" busy={busy === "auco-recheck"}
+          onCancel={() => { if (!submitting.current) setAucoRecheck(null); }} onConfirm={() => void revalidateAuco()} />}
+        {aucoReview && !currentRecheck?.uncertain && busy !== "auco-recheck" &&
           <AnalystAucoSurnameReview key={detail.id} draftId={detail.id} onBusyChange={setAucoBusy}
             onSent={() => {
               const signal = detailController.current?.signal;

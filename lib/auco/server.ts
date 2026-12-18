@@ -108,9 +108,19 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone)};
 }
 
-type Wake = { kind:"document"|"veriface"; hash:string };
+type Wake = { kind:"document"|"veriface"; hash:string } | {kind:"recheck"; actor:number};
 
-async function mutate(id:number,action:Action,token?:string,system?:Wake) {
+async function finishConfirmed(row:Row) {
+  if (!row.docHash || !row.faceHash) return false;
+  const [evidence]=await prisma.$queryRaw<{ok:boolean}[]>`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
+      WHERE "processHash"=${row.docHash} AND kind='document' AND status='FINISH' AND NOT "needsReview")
+    AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
+      WHERE "processHash"=${row.faceHash} AND kind='veriface' AND status='APPROVED' AND finished AND NOT "needsReview") AS ok`;
+  return evidence?.ok===true;
+}
+
+async function mutate(id:number,action:Action,token?:string,system?:Wake): Promise<Awaited<ReturnType<typeof transition>>> {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
   let lock=await tryAcquireSolicitudOperationLock(id);
@@ -126,8 +136,12 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake) {
   if(!lock) throw Error("AUCO_CONFLICT");
   try {
     const row=await byDraft(id);
-    if (system && (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
+    if (system && system.kind!=="recheck" &&
+        (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
     const receipt=row.sealed?openReceipt(row):undefined;
+    const recheckedBy=system?.kind==="recheck"?system.actor:undefined;
+    if (system?.kind==="recheck" && (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
+        row.state!=="REVIEW" || !Number.isSafeInteger(system.actor) || system.actor<=0)) throw Error("AUCO_CONFLICT");
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
     if(!actorId)throw Error("AUCO_FORBIDDEN");
@@ -140,22 +154,28 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake) {
     const draft=await prepare(id,receipt);
     if(action==="whatsapp" && (!token ||
         !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
-    const ports: Parameters<typeof transition>[1]={
+    const ports={
       api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
       save:(target,state,data)=>writeReceipt(prisma,target,state,data),
       alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
+      finishConfirmed,recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
-    };
+    } satisfies Parameters<typeof transition>[1];
+    if(row.state==="REVIEW" && receipt?.channel==="whatsapp" && receipt.signature &&
+       action==="refresh" && (recheckedBy || system?.kind==="document")) {
+      const { recoverSignedDocument }=await import("./document-recovery");
+      return await recoverSignedDocument(row,receipt,draft,ports) ?? summary(row,receipt);
+    }
     const status=await transition({row,receipt,draft,action,actorId,token},ports);
     // Only a fresh face review or its matching webhook can start a comparison.
     // A GET, an old advisor refresh and a document callback cannot authorize it.
     if (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
         status.state!=="REVIEW" || receipt.identityAt || receipt.signature || receipt.surnameReview ||
-        !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && system?.kind==="veriface"))) return status;
+        !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && (system?.kind==="veriface" || recheckedBy)))) return status;
     const { resumeAutomaticSurname }=await import("./analyst-surname");
     const resumed=await resumeAutomaticSurname({
       draftId:id, processUuid:row.processUuid, revision:status.revision,
-    },draft,ports.originalIdentity!);
+    },draft,ports.originalIdentity,recheckedBy);
     if (!resumed) return status;
     return await transition({...resumed,draft,action,actorId},ports);
   } finally { await lock.release() }
@@ -170,12 +190,24 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
-        OR ("state"='REVIEW' AND ${kind}::text='veriface' AND "docHash" IS NULL))`;
+        OR ("state"='REVIEW' AND ${kind}::text='veriface' AND "docHash" IS NULL)
+        OR ("state"='REVIEW' AND ${kind}::text='document' AND "docHash" IS NOT NULL))`;
   if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash});
   else if (!rows.length) {
     const { reconcileReissue } = await import("./reissue");
     await reconcileReissue(hash, kind);
   }
+}
+
+export async function recheckAucoReview(id:number,actor:number) {
+  if(!productionAucoEnabled() || !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(actor) || actor<=0)
+    throw Error("AUCO_FORBIDDEN");
+  const result=await mutate(id,"refresh",undefined,{kind:"recheck",actor});
+  const message=result.state==="SIGNED" ? "PDF firmado y verificado. Actualiza la fábrica para continuar a entrega."
+    : result.state==="SIGN_PENDING" ? "AUCO recibió el folio para firma por WhatsApp. No repitas el envío."
+    : result.state==="REVIEW" ? "La evidencia todavía requiere revisión. No repitas la validación ni la firma."
+    : "Consulta el estado en la fábrica. No repitas el envío.";
+  return {state:result.state,message};
 }
 
 export async function handleAuco(request:Request,id?:number) {

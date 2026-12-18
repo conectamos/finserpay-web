@@ -1,0 +1,105 @@
+import "server-only";
+import { isDeepStrictEqual } from "node:util";
+import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import prisma from "@/lib/prisma";
+import { transition, summary, type Prepared } from "./flow";
+import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+
+type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
+
+// Recheck the same events at commit, including any intervening negative notice.
+// A document FINISH has finished=NULL. Only veriface sets that boolean.
+const eligible = `
+  p."draftId"=$1 AND p."revision"=$2 AND p."processUuid"=$3::uuid
+  AND p."faceHash"=$4 AND p."docHash"=$5 AND p."state"='REVIEW'
+  AND p."completedAt" IS NULL AND p."creditoId" IS NULL
+  AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
+  AND clock_timestamp() < to_timestamp($6::double precision / 1000)
+  AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
+    AND a."revision"=p."revision"-1 AND a."state"='SIGN_PENDING')
+  AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
+    AND a."revision"=p."revision" AND a."state"='REVIEW')
+  AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
+    AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
+  AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='document'
+    AND w."processHash"=p."docHash" AND w."status"='FINISH' AND NOT w."needsReview")
+  AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w
+    WHERE w."processHash" IN (p."faceHash",p."docHash") AND w."needsReview")`;
+
+const openDraft = `
+  d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+  AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()`;
+
+async function forbidden(): Promise<never> {
+  throw Error("AUCO_ORDER");
+}
+
+// Called under the draft operation lock. Never reopen the stored process. Only
+// the fully verified SIGNED result may replace REVIEW, in one audited write.
+export async function recoverSignedDocument(
+  row: Row, receipt: Receipt, draft: Prepared, ports: Parameters<typeof transition>[1],
+): Promise<Awaited<ReturnType<typeof transition>> | null> {
+  const { original, signature, identityAt, startedAt } = receipt;
+  const deadline = startedAt + 86_400_000;
+  if (!ports.whatsapp || row.state !== "REVIEW" || !row.sealed || !row.faceHash || !row.docHash ||
+      row.creditoId !== null || row.completedAt || receipt.channel !== "whatsapp" ||
+      !receipt.contactAuthorizedAt || !receipt.face || !identityAt || !Number.isSafeInteger(identityAt) ||
+      !Number.isSafeInteger(startedAt) || identityAt < startedAt || Date.now() >= deadline ||
+      receipt.signed || receipt.ticket || receipt.mobile || !original || !signature ||
+      !/^[\w-]{2}$/.test(signature.signerId) || receipt.fingerprint !== draft.fingerprint ||
+      !isDeepStrictEqual(receipt, openReceipt(row))) return null;
+
+  const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
+  if (!seal || seal.checksum !== readFinancingTermsSeal(draft.snapshot.financialTermsSeal)?.checksum ||
+      seal.snapshot.folio !== original.folio || seal.snapshot.documento !== receipt.documentNumber ||
+      receipt.snapshot.aucoFolio !== original.folio || receipt.snapshot.clienteNombre !== receipt.fullName ||
+      receipt.snapshot.clienteDocumento !== receipt.documentNumber ||
+      digest(Buffer.from(original.bytes, "base64")) !== original.sha) return null;
+
+  const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.docHash, deadline];
+  const [current] = await prisma.$queryRawUnsafe<VersionedDraft[]>(`
+    SELECT d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload,
+           d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion"
+    FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
+    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$7`, ...args, row.sealed);
+  if (!current || fingerprint(current) !== receipt.fingerprint) return null;
+
+  // Use the ordinary checks for the same signer, WhatsApp trail, original
+  // identity, PDF, certificate and six marks. No provider creation is available.
+  const verified: { receipt?: Receipt } = {};
+  const result = await transition({
+    row: { ...row, state: "SIGN_PENDING" }, receipt, action: "refresh", actorId: receipt.actorId,
+    draft: { ...draft, render: forbidden },
+  }, {
+    ...ports, authorize: forbidden,
+    api: { ...ports.api, createFace: forbidden, uploadDocument: forbidden },
+    save: async (target, state, data) => {
+      if (state === "SIGNED") verified.receipt = data;
+      return { ...target, state };
+    },
+  });
+  const completed = verified.receipt;
+  if (result.state !== "SIGNED" || !result.signed || !completed?.signed ||
+      completed.signed.at < identityAt || completed.signed.at >= deadline) return null;
+  if (ports.recheckedBy !== undefined) {
+    if (!Number.isSafeInteger(ports.recheckedBy) || ports.recheckedBy <= 0) return null;
+    completed.recheckedBy = ports.recheckedBy;
+  }
+
+  const sealed = sealReceipt({ ...row, state: "SIGNED", revision: row.revision + 1 }, completed);
+  const [updated] = await prisma.$queryRawUnsafe<Row[]>(`
+    WITH locked AS (
+      SELECT d.id FROM public."CreditoBorrador" d
+      WHERE d.id=$1 AND d.xmin::text=$7 AND ${openDraft} FOR UPDATE
+    ), changed AS (
+      UPDATE public."AucoFactoryProcess" p
+      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$9,
+          "completedAt"=$10::timestamptz, "updatedAt"=now()
+      WHERE ${eligible} AND p.xmin::text=$8 AND p."draftId" IN (SELECT id FROM locked)
+      RETURNING p.*
+    ), audited AS (
+      INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
+      SELECT "draftId","revision","state" FROM changed
+    ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, new Date(completed.signed.at));
+  return updated ? summary(updated, completed) : null;
+}

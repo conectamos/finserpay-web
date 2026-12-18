@@ -17,6 +17,8 @@ export type Prepared={
 type Port={
   api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
   originalIdentity?:typeof originalIdentityProof;
+  finishConfirmed?:(row:Row)=>Promise<boolean>;
+  recheckedBy?:number;
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
@@ -142,6 +144,8 @@ export async function transition(input:{
     if(!receipt.face) throw Error("AUCO_ORDER");
     const decision = receipt.surnameReview;
     if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
+        (decision.reason!==undefined && (decision.method!=="DATACREDITO" ||
+          decision.reason!=="SELFIE_RETRY" || decision.registeredSurname!==decision.readSurname)) ||
         (decision.method==="DATACREDITO"
           ? (!ports.originalIdentity || !/^[a-f0-9]{64}$/.test(decision.originalProof) || "actorId" in decision)
           : ((decision.method!==undefined && decision.method!=="ANALYST") ||
@@ -153,7 +157,8 @@ export async function transition(input:{
       return false;
     }
     const face=await readProvider(ports.api.getFace({
-      ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest } : {}),
+      ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest,
+        ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}) } : {}),
     }));
     if(!face) return false;
     if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;
@@ -239,10 +244,19 @@ export async function transition(input:{
   if(result.status==="CREATED"&&result.signerStatus!=="FINISH"&&!receipt.verifyingSince) return mobile?frame():current();
   if(result.status!=="FINISH"||result.signerStatus!=="FINISH"||!result.url)return wait();
   if (!signature.signerId) return wait();
-  const trail=await readProvider(ports.api.getRoadmap({...signature,...channel}));
+  const trail=await readProvider(ports.api.getRoadmap({...signature,...channel,
+    ...(whatsapp && ports.finishConfirmed ? {identityAt:receipt.identityAt} : {})}));
   if(!trail)return current();
   if(trail.review)return move("REVIEW");
   if(!trail.signed)return wait();
+  if(trail.priorRejection) {
+    const {rejectedAt,readAt,signedAt}=trail;
+    if(!whatsapp || !ports.finishConfirmed || !rejectedAt || !readAt || !signedAt ||
+       !(receipt.identityAt<rejectedAt && rejectedAt<readAt && readAt<signedAt))return move("REVIEW");
+    if(!await ports.finishConfirmed(row))return wait();
+    receipt.priorRejection=true;
+    receipt.signatureTimeline={rejectedAt,readAt,signedAt};
+  }
   if(!await checkFace())return current();
   const source=Buffer.from(original.bytes,"base64");
   if(digest(source)!==original.sha)return move("REVIEW");
