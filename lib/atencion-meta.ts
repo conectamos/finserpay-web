@@ -489,12 +489,6 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         let graphError = false;
         let providerError: Dict = {};
         try { providerError = dict(dict(JSON.parse(Buffer.from(bytes).toString("utf8"))).error); graphError = Number.isInteger(providerError.code); } catch { /* no raw provider payload in errors */ }
-        if (url.origin === GRAPH && isMetaRateLimitResponse(response.status, graphError ? providerError.code as number : null)) {
-          try {
-            const observed = await (await rateGuard()).observe(scope(), { status: response.status, code: graphError ? providerError.code as number : null, headers: response.headers });
-            if (observed.limited && observed.retryAt !== null) throw new MetaRateLimitError(observed.retryAt);
-          } catch (error) { throw rateError(error); }
-        }
         // Provider descriptions can contain credentials or customer data. Only
         // fixed stages and bounded numeric/boolean diagnostics reach the log.
         const numeric = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -502,6 +496,12 @@ export function createMetaAttentionAdapter(options: Options = {}) {
           ...(numeric(providerError.code) ? { graphCode: providerError.code } : {}),
           ...(numeric(providerError.error_subcode) ? { graphSubcode: providerError.error_subcode } : {}),
           ...(typeof providerError.is_transient === "boolean" ? { isTransient: providerError.is_transient } : {}) }));
+        if (url.origin === GRAPH && isMetaRateLimitResponse(response.status, graphError ? providerError.code as number : null)) {
+          try {
+            const observed = await (await rateGuard()).observe(scope(), { status: response.status, code: graphError ? providerError.code as number : null, headers: response.headers });
+            if (observed.limited && observed.retryAt !== null) throw new MetaRateLimitError(observed.retryAt);
+          } catch (error) { throw rateError(error); }
+        }
         throw new MetaHttpRejection(response.status, graphError ? providerError.code as number : null,
           numeric(providerError.error_subcode) ? providerError.error_subcode as number : null, sending);
       }

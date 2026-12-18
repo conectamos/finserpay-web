@@ -7,6 +7,7 @@ import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
 import { installAttentionPaymentReceiptSchema } from "../scripts/atencion-payment-receipt-schema.mjs";
 import { installPaymentAppliedReceiptSchema, paymentAppliedReceiptSchemaStatements } from "../scripts/payment-applied-receipt-schema.mjs";
+import { installWhatsAppMetaRateLimitSchema } from "../scripts/whatsapp-meta-rate-limit-schema.mjs";
 
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -14,6 +15,7 @@ const {createAttentionMetaStore,attentionMetaReplyMessage}=await jiti.import("..
 const {readMetaManualTemplate}=await jiti.import("../lib/atencion-meta-templates.ts");
 const {createAttentionStore}=await jiti.import("../lib/atencion-storage.ts");
 const {createAttentionReadModel}=await jiti.import("../lib/atencion-read-model.ts");
+const {createMetaRateLimitGuard}=await jiti.import("../lib/whatsapp-meta-rate-limit.ts");
 const {createWhatsAppAutomationMetaStore}=await jiti.import("../lib/whatsapp-automation-meta-storage.ts");
 const migration=readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8");
 const scope={phoneNumberId:"1162059967000416",wabaId:"2148284059050848"};
@@ -110,6 +112,7 @@ async function fixture(t,opts={}){
     INSERT INTO "Sede" VALUES(10,'Central',1,true);
     INSERT INTO "Usuario" VALUES(1,'Central',true,10,1),(5,'Analista A',true,10,3),(6,'Analista B',true,10,3);`);
   await db.exec(migration);
+  await installWhatsAppMetaRateLimitSchema({query:(sql,values=[])=>db.query(sql,values)});
   let clock=new Date(instant);const queries=opts.trackQueries?[]:undefined;const database=adapter(db,queries);
   const meta=createAttentionMetaStore(database,{scope,sendingEnabled:true,cutoverConfirmed:true,now:()=>clock,...opts});
   const legacy=createAttentionStore(database);
@@ -451,6 +454,75 @@ test("lecturas Meta sin migración conservan detalle y no anuncian envío habili
   const model=createAttentionReadModel({database:f.database,env:{...daptaEnv,...metaEnv},now:()=>new Date(instant)});
   const status=await model.integration(true);assert.equal(status.canSend,false);assert.equal(status.canSync,true);assert.equal(status.status,"meta_pending");
   const enriched=await model.detail(analyst,detail);assert.equal(enriched.permissions.canSend,false);assert.deepEqual(enriched.messages,detail.messages);
+});
+
+test("lecturas muestran la pausa WABA y su hora Colombia sin Graph ni modificar la pausa o perder el chat",async t=>{
+  const f=await fixture(t,{trackQueries:true}),row=await f.ingest();await f.assign(row.id);
+  const detail=await f.legacy.getAttentionDetail(analyst,row.id);
+  let clock=new Date(instant);
+  const guard=createMetaRateLimitGuard(f.database,{now:()=>+clock});
+  const observed=await guard.observe(scope,{status:400,code:4});
+  const model=createAttentionReadModel({database:f.database,env:{...daptaEnv,...metaEnv},now:()=>clock});
+  const start=f.queries.length;
+  t.mock.method(globalThis,"fetch",async()=>{throw new Error("No provider network allowed during polling");});
+  const paused=await model.integration(true),enriched=await model.detail(analyst,detail);
+  assert.equal(paused.status,"meta_rate_limited");assert.equal(paused.canSend,false);assert.equal(paused.canSync,true);
+  assert.match(paused.message,/11:00:00.*hora de Colombia/);
+  assert.match(paused.message,/consulta el estado antes de enviar/);
+  assert.equal(enriched.permissions.canSend,false);assert.equal(enriched.messaging.canReply,false);
+  assert.equal(enriched.messaging.reason,paused.message);
+  assert.equal(enriched.messaging.windowExpiresAt,"2026-10-31T15:00:00.000Z");
+  assert.deepEqual(enriched.conversation,detail.conversation);assert.deepEqual(enriched.messages,detail.messages);
+  assert.equal(enriched.permissions.manage,detail.permissions.manage);assert.equal(enriched.permissions.assign,detail.permissions.assign);
+  // Existing authorized detail reads keep their access audit; availability
+  // itself must not extend the pause or mutate either the chat or its outbox.
+  assert.ok(f.queries.slice(start).filter(sql=>/^\s*(?:INSERT|UPDATE|DELETE|CREATE|ALTER)\b/i.test(sql))
+    .every(sql=>sql.startsWith('INSERT INTO "AttentionAudit"')));
+  const saved=(await f.db.query('SELECT "retryAt",strikes FROM "WhatsAppMetaRateLimit"')).rows[0];
+  assert.equal(+new Date(saved.retryAt),observed.retryAt);assert.equal(saved.strikes,1);
+  clock=new Date(observed.retryAt);
+  assert.equal((await model.integration(true)).status,"meta_ready");
+  assert.equal((await model.detail(analyst,detail)).messaging.canReply,true);
+  await guard.observe(scope,{status:400,code:4});
+  await f.assign(row.id,other);
+  await assert.rejects(model.detail(analyst,detail),{status:404});
+});
+
+test("lecturas fallan cerradas si la pausa no puede comprobarse sin filtrar el error ni ocultar historial",async t=>{
+  const f=await fixture(t),row=await f.ingest();await f.assign(row.id);
+  const detail=await f.legacy.getAttentionDetail(analyst,row.id);
+  const database={...f.database,$queryRawUnsafe:async(sql,...values)=>{
+    if(sql.includes('SELECT "retryAt" FROM "WhatsAppMetaRateLimit"'))throw new Error("PRIVATE_DATABASE_ERROR");
+    return f.database.$queryRawUnsafe(sql,...values);
+  }};
+  const model=createAttentionReadModel({database,env:{...daptaEnv,...metaEnv},now:()=>new Date(instant)});
+  t.mock.method(globalThis,"fetch",async()=>{throw new Error("No provider network allowed during polling");});
+  const paused=await model.integration(true),enriched=await model.detail(analyst,detail);
+  assert.equal(paused.status,"meta_pending");assert.equal(paused.canSend,false);
+  assert.match(paused.message,/No se pudo comprobar la disponibilidad.*WhatsApp/);
+  assert.equal(enriched.messaging.canReply,false);assert.equal(enriched.permissions.canSend,false);
+  assert.equal(enriched.messaging.reason,paused.message);assert.deepEqual(enriched.messages,detail.messages);
+  assert.doesNotMatch(JSON.stringify({paused,enriched}),/PRIVATE_DATABASE_ERROR|SELECT|retryAt|strikes/);
+});
+
+test("la última lectura rechaza reasignación o revocación durante la consulta de pausa sin devolver historial",async t=>{
+  for(const change of ["assignment","revocation"]){
+    const f=await fixture(t),row=await f.ingest();await f.assign(row.id);
+    const detail=await f.legacy.getAttentionDetail(analyst,row.id);
+    let checked=false,response;
+    const database={...f.database,$queryRawUnsafe:async(sql,...values)=>{
+      const result=await f.database.$queryRawUnsafe(sql,...values);
+      if(sql.includes('SELECT "retryAt" FROM "WhatsAppMetaRateLimit"')){
+        checked=true;
+        if(change==="assignment")await f.assign(row.id,other);
+        else await f.db.query('UPDATE "Usuario" SET activo=false WHERE id=$1',[analyst.userId]);
+      }
+      return result;
+    }};
+    const model=createAttentionReadModel({database,env:{...daptaEnv,...metaEnv},now:()=>new Date(instant)});
+    await assert.rejects(async()=>{response=await model.detail(analyst,detail);},{status:change==="assignment"?404:403});
+    assert.equal(checked,true);assert.equal(response,undefined);
+  }
 });
 
 test("eco de WhatsApp conserva chat cerrado, analista, modo y ventana; duplica cero y no retrocede actividad",async t=>{
