@@ -17,13 +17,14 @@ const reader = compile("last-pdf-page.ts");
 const controls = new Proxy({}, { get: (_, name) => name });
 const elements = tree => Array.isArray(tree) ? tree.flatMap(elements) : !tree?.props ? [] : [tree, ...elements(tree.props.children)];
 const text = tree => Array.isArray(tree) ? tree.map(text).join("") : typeof tree === "string" ? tree : tree?.props ? text(tree.props.children) : "";
-const signed = { key: "documento-firmado", label: "Documento firmado", pdf: true, available: true, provider: "AUCO", href: "/api/aprobaciones/81/documento" };
+const signed = { key: "documento-firmado", label: "Documento firmado", pdf: true, available: true, provider: "AUCO", href: "/api/aprobaciones/solicitudes/C-81/folio-auco" };
 const photo = { key: "foto-entrega", label: "Foto de entrega", pdf: false, available: true, href: "/api/aprobaciones/81/evidencias?tipo=foto-entrega" };
 
 // Execute both real tab selection and the real PDF loader. The test supplies the
 // browser boundary and PDF.js page count. No client document leaves the process.
-function mount(doc, { status = "ACTIVO", source = "CREDIT", aucoCorrectionsLocked = false } = {}) {
-  const requests = [], pages = [], unmount = [];
+function mount(doc, { status = "ACTIVO", source = "CREDIT", aucoCorrectionsLocked = false,
+  pendingFirstPage, numPages = 7 } = {}) {
+  const requests = [], pages = [], unmount = [], destroyed = [];
   let tab = "summary", current, panel;
   const modules = {
     "react/jsx-runtime": jsxRuntime, "lucide-react": controls, "@/app/_components/finser-ui": controls,
@@ -34,11 +35,12 @@ function mount(doc, { status = "ACTIVO", source = "CREDIT", aucoCorrectionsLocke
     "pdfjs-dist": {
       version: "local", GlobalWorkerOptions: {},
       getDocument: () => ({
-        promise: Promise.resolve({ numPages: 7, async getPage(page) {
+        promise: Promise.resolve({ numPages, async getPage(page) {
           pages.push(page);
+          if (pages.length === 1 && pendingFirstPage) await pendingFirstPage;
           return { getTextContent: async () => ({ items: [] }) };
         } }),
-        destroy: async () => {},
+        destroy: async () => { destroyed.push(true); },
       }),
     },
   };
@@ -88,23 +90,24 @@ function mount(doc, { status = "ACTIVO", source = "CREDIT", aucoCorrectionsLocke
     await setImmediate();
     return { panel, viewer: viewers[0], controls };
   }
-  return { requests, pages, render, select: label => { byName(label).props.onClick(); return render(); },
+  return { requests, pages, destroyed, render, select: label => { byName(label).props.onClick(); return render(); },
     next: label => { byName(label).props.onKeyDown({ key: "ArrowRight", preventDefault() {} }); return render(); } };
 }
 
 for (const status of ["ACTIVO", "ANULADO"]) {
-  test(`Solicitud de crédito ${status}: la última página de AUCO solo se carga en Documentos`, async () => {
+  test(`Solicitud de crédito ${status} carga la firma y el certificado de AUCO en una descarga al abrir Documentos`, async () => {
     const ui = mount(signed, { status });
     assert.equal((await ui.render()).viewer, undefined);
     await ui.select("Historial");
     assert.equal(ui.requests.length, 0);
     const { panel, viewer, controls } = await ui.select("Documentos");
     assert.equal(viewer.props.viewer, true);
+    assert.equal(viewer.props.auco, true);
     assert.equal(viewer.props.folio, "QA-81");
     assert.equal(viewer.props.href, signed.href);
     assert.match(text(panel), /Documento firmado.*Folio firmado en AUCO/);
     assert.doesNotMatch(text(panel), /FirmaSeguro/);
-    assert.deepEqual(ui.pages, [7]);
+    assert.deepEqual(ui.pages, [6, 7]);
     assert.deepEqual(ui.requests.map(item => item.href), [signed.href]);
     assert.equal(ui.requests[0].options.cache, "no-store");
     assert.equal(ui.requests[0].options.credentials, "same-origin");
@@ -114,24 +117,59 @@ for (const status of ["ACTIVO", "ANULADO"]) {
     assert.equal(full.props.href, signed.href);
     assert.equal(full.props.target, "_blank");
     assert.equal(full.props.rel, "noopener noreferrer");
-    assert.ok(elements(controls).some(node => node.props["aria-label"] === "Ampliar última página"));
-    assert.ok(elements(controls).some(node => node.props["aria-label"] === "Reducir última página"));
+    assert.match(text(controls), /Firma y certificado de AUCO/);
+    assert.ok(elements(controls).some(node => node.props["aria-label"] === "Ampliar firma y certificado"));
+    assert.ok(elements(controls).some(node => node.props["aria-label"] === "Reducir firma y certificado"));
     assert.equal((await ui.select("Resumen")).viewer, undefined);
     assert.equal(ui.requests[0].options.signal.aborted, true);
+    assert.equal(ui.destroyed.length, 1);
     await ui.next("Resumen");
-    assert.deepEqual(ui.pages, [7, 7]);
+    assert.deepEqual(ui.pages, [6, 7, 6, 7]);
+    assert.equal(ui.requests[1].options.signal.aborted, false);
     await ui.select("Historial");
     assert.equal(ui.requests[1].options.signal.aborted, true);
     assert.equal(ui.requests.length, 2);
+    assert.equal(ui.destroyed.length, 2);
   });
 }
 
+test("salir de Documentos mientras la página de firma está en curso impide leer el certificado anterior", async () => {
+  let release;
+  const pendingFirstPage = new Promise(resolve => { release = resolve; });
+  const ui = mount(signed, { pendingFirstPage });
+  await ui.render();
+  await ui.select("Documentos");
+  assert.deepEqual(ui.pages, [6]);
+  await ui.select("Historial");
+  assert.equal(ui.requests[0].options.signal.aborted, true);
+  assert.equal(ui.destroyed.length, 1);
+  await ui.select("Documentos");
+  assert.deepEqual(ui.pages, [6, 6, 7]);
+  release();
+  await setImmediate();
+  assert.deepEqual(ui.pages, [6, 6, 7]);
+  assert.equal(ui.requests.length, 2);
+  assert.equal(ui.requests[1].options.signal.aborted, false);
+  await ui.select("Resumen");
+  assert.equal(ui.destroyed.length, 2);
+});
+
+test("un PDF AUCO de una sola página nunca solicita la página cero", async () => {
+  const ui = mount(signed, { numPages: 1 });
+  await ui.render();
+  await ui.select("Documentos");
+  assert.deepEqual(ui.pages, [1]);
+  assert.equal(ui.requests.length, 1);
+  await ui.select("Resumen");
+});
+
 test("el borrador AUCO utiliza su archivo nominal y conserva el proveedor en el editor de fotos", async () => {
-  const draft = { ...signed, href: "/api/aprobaciones/solicitudes/D-81/archivo/documento-firmado" };
+  const draft = { ...signed, href: "/api/aprobaciones/solicitudes/D-81/folio-auco" };
   const ui = mount(draft, { source: "DRAFT", status: "ABIERTO" });
   await ui.render();
   const { panel } = await ui.next("Resumen");
   assert.deepEqual(ui.requests.map(item => item.href), [draft.href]);
+  assert.deepEqual(ui.pages, [6, 7]);
   assert.equal(elements(panel).find(item => item.type === "EvidenceEditor").props.provider, "AUCO");
   await ui.select("Resumen");
 });
@@ -147,12 +185,13 @@ test("una validación AUCO iniciada permite consultar sin mostrar editores", asy
 });
 
 test("FirmaSeguro mantiene su apertura actual y no activa el visor de AUCO", async () => {
-  const ui = mount({ ...signed, provider: undefined });
+  const legacy = { ...signed, provider: undefined, href: "/api/aprobaciones/81/documento" };
+  const ui = mount(legacy);
   await ui.render();
   const { panel, viewer } = await ui.select("Documentos");
   assert.equal(viewer, undefined);
   assert.match(text(panel), /Contrato generado por FirmaSeguro/);
-  assert.equal(elements(panel).find(node => node.type === "a" && node.props.href === signed.href).props["aria-label"], "Abrir Documento firmado");
+  assert.equal(elements(panel).find(node => node.type === "a" && node.props.href === legacy.href).props["aria-label"], "Abrir Documento firmado");
   assert.equal(ui.requests.length, 0);
 });
 

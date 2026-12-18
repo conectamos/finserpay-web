@@ -119,7 +119,7 @@ export default function AnalystRequestDetailView({ detail, returnHref = requests
             <FolderOpen size={17} aria-hidden="true" />{preview ? "Abrir PDF completo" : "Abrir"}
           </a> : <span className={styles.emptyAction}>—</span>}
           {preview && <div className={styles.signedPreview}>
-            <LastPdfPagePreview key={`${detail.id}:${preview}`} href={preview} folio={detail.number} viewer />
+            <LastPdfPagePreview auco key={`${detail.id}:${preview}`} href={preview} folio={detail.number} viewer />
           </div>}
         </li>;
       })}</ul>}
