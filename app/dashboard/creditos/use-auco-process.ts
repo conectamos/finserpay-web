@@ -32,15 +32,24 @@ export function useAucoProcess(id:number|null,watch:boolean) {
     if(!id)return;
     let cancelled=false;
     let timeout:number|undefined;
+    let review:AucoSummary|null=null;
     const controller=new AbortController();
     async function check(current:number){
       let again=true;
       try {
         const process=await readProvider(current,controller.signal);
         if(cancelled)return;
+        // Only WhatsApp reviews can be resolved by the server while the advisor waits.
+        // Keep reading the same draft, even if a stale response arrives after a review.
+        if (review && (!process || process.channel !== "whatsapp" || process.processUuid !== review.processUuid ||
+            process.revision < review.revision || (process.revision === review.revision && process.state !== "REVIEW") ||
+            ["READY","SHARED","FACE_RESERVED"].includes(process.state))) {
+          throw Error("No se pudo confirmar el estado de la revisión.");
+        }
+        review=process?.state==="REVIEW" && process.channel==="whatsapp" ? process : null;
         if(process) update(process);
         else setStatus(old=>old?.id===current && old.process?{...old,unavailable:true}:{id:current,process:null,unavailable:false});
-        again=Boolean(watch&&process&&!["SIGNED","BLOCKED","REVIEW"].includes(process.state));
+        again=Boolean(watch && process && (review || !["SIGNED","BLOCKED","REVIEW"].includes(process.state)));
       } catch {
         if(cancelled)return;
         setStatus(old=>({id:current,process:old?.id===current?old.process:null,unavailable:true}));

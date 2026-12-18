@@ -212,6 +212,142 @@ const confirm = ui => find(ui, "@/app/_components/finser-confirm-dialog")[0];
 const chat = { ...ready, state: "FACE_PENDING", revision: 1, channel: "whatsapp", whatsappAvailable: false,
   qrAvailable: false, destinationProof: undefined };
 
+// Exercise the factory's own read-only hook independently of the advisor's
+// explicit controls and provider reconciliation. No real timers or network.
+const waitingReview = { ...chat, state: "REVIEW", revision: 3 };
+const awaitingSignature = { ...chat, state: "SIGN_PENDING", revision: 7, identityApproved: true };
+const verifiedSignature = { ...awaitingSignature, state: "SIGNED", revision: 9, signed: true,
+  financialTermsChecksum: "a".repeat(64), remission: {} };
+
+function factoryWatch(replies) {
+  const calls = [], timers = new Map();
+  let serial = 0, cleanup = [], props;
+  const hook = harness("dashboard/creditos/use-auco-process.ts", {
+    window: {
+      setTimeout(fn, delay) { timers.set(++serial, { fn, delay }); return serial; },
+      clearTimeout(id) { timers.delete(id); },
+    },
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      const reply = await replies.shift();
+      if (reply instanceof Error) throw reply;
+      return { ok: true, json: async () => reply };
+    },
+  }, { "@/lib/auco/summary": summaryModule });
+  hook.exports.default = ({ id, watch }) => hook.exports.useAucoProcess(id, watch);
+  function unmount() {
+    cleanup.forEach(stop => stop?.());
+    cleanup = [];
+  }
+  async function observe() {
+    await settle();
+    for (const { url, init } of calls) {
+      assert.equal(url, "/api/creditos/borradores/71/auco");
+      assert.equal(init.method, "GET");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.body, undefined);
+    }
+    return hook.render(props);
+  }
+  async function mount(watch = true) {
+    unmount();
+    props = { id: 71, watch };
+    hook.render(props);
+    cleanup = hook.effects.map(run => run());
+    return observe();
+  }
+  function tick() {
+    assert.equal(timers.size, 1, "debe existir un único sondeo local pendiente");
+    const [id, { fn, delay }] = timers.entries().next().value;
+    assert.equal(delay, 5000);
+    timers.delete(id);
+    fn();
+    return observe();
+  }
+  return { calls, timers, mount, unmount, tick, observe };
+}
+
+for (const intermediate of [[], [waitingReview, awaitingSignature]]) {
+  test("la fábrica detecta la firma desde revisión de WhatsApp " +
+    (intermediate.length ? "pasando por firma pendiente" : "directamente"), async () => {
+    const monitor = factoryWatch([waitingReview, ...intermediate, verifiedSignature]);
+    assert.equal((await monitor.mount()).process, waitingReview);
+    for (const step of intermediate) assert.equal((await monitor.tick()).process, step);
+    const result = await monitor.tick();
+    assert.equal(result.waiting, false);
+    assert.equal(result.process, verifiedSignature);
+    assert.equal(monitor.calls.length, intermediate.length + 2);
+    assert.equal(monitor.timers.size, 0);
+    monitor.unmount();
+  });
+}
+
+test("el sondeo de revisión no continúa fuera del paso, en web, con bloqueo ni con firma verificada", async () => {
+  for (const state of [{ ...waitingReview, channel: "web" }, { ...waitingReview, state: "BLOCKED" }, verifiedSignature]) {
+    const monitor = factoryWatch([state]);
+    assert.equal((await monitor.mount()).process, state);
+    assert.equal(monitor.calls.length, 1);
+    assert.equal(monitor.timers.size, 0);
+    monitor.unmount();
+  }
+  const monitor = factoryWatch([waitingReview, waitingReview]);
+  await monitor.mount();
+  assert.equal(monitor.timers.size, 1);
+  await monitor.mount(false);
+  assert.equal(monitor.timers.size, 0);
+  assert.equal(monitor.calls[0].init.signal.aborted, true);
+  monitor.unmount();
+});
+
+test("una falla temporal de lectura conserva la revisión y permite recuperar el folio verificado", async () => {
+  const monitor = factoryWatch([waitingReview, Error("offline"), verifiedSignature]);
+  await monitor.mount();
+  const disconnected = await monitor.tick();
+  assert.equal(disconnected.waiting, true);
+  assert.equal(disconnected.process, waitingReview);
+  const recovered = await monitor.tick();
+  assert.equal(recovered.waiting, false);
+  assert.equal(recovered.process, verifiedSignature);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+});
+
+test("una revisión no acepta firmas desactualizadas, ajenas ni de otro canal y sigue consultando", async () => {
+  const stale = [
+    { ...verifiedSignature, revision: waitingReview.revision - 1 },
+    { ...verifiedSignature, revision: waitingReview.revision },
+    { ...verifiedSignature, processUuid: "aaaaaaaa-bbbb-cccc-dddd-000000000001" },
+    { ...verifiedSignature, channel: "web" },
+    { ...verifiedSignature, remission: null },
+    { ...chat, state: "FACE_RESERVED", revision: 4 },
+    { provider: "LEGACY" },
+  ];
+  const monitor = factoryWatch([waitingReview, ...stale, verifiedSignature]);
+  await monitor.mount();
+  for (let i = 0; i < stale.length; i++) {
+    const result = await monitor.tick();
+    assert.equal(result.process, waitingReview);
+    assert.equal(result.waiting, true);
+  }
+  assert.equal((await monitor.tick()).process, verifiedSignature);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+});
+
+test("desmontar la fábrica aborta la consulta y descarta una respuesta tardía sin programar otra", async () => {
+  let release;
+  const monitor = factoryWatch([waitingReview, new Promise(resolve => { release = resolve; })]);
+  await monitor.mount();
+  await monitor.tick();
+  assert.equal(monitor.calls.length, 2);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+  assert.equal(monitor.calls.at(-1).init.signal.aborted, true);
+  release(awaitingSignature);
+  assert.equal((await monitor.observe()).process, waitingReview);
+  assert.equal(monitor.timers.size, 0);
+});
+
 function advisor(initial, replies = []) {
   const calls = [], chats = [], updates = [];
   const timers = new Map();
@@ -424,6 +560,7 @@ test("consultar una revisión solo lee el estado local y reanuda el seguimiento 
   assert.equal(timers.size, 0);
   assert.equal(calls.length, 0);
   assert.match(JSON.stringify(view()), /analista.*Gestionar firma.*No repitas/);
+  assert.match(JSON.stringify(view()), /El estado se actualizará automáticamente/);
   const consult = button(view(), "Consultar estado").onClick;
   const first = consult();
   assert.equal(button(view(), "Consultando…").disabled, true);
