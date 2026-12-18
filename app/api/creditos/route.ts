@@ -1,4 +1,5 @@
 import type { DataCreditoIdentity } from "@/lib/datacredito/identity";
+import { getColombiaDepartmentLabel } from "@/lib/colombia-locations";
 import type { VerifiedAucoContract } from "@/lib/auco/credit-close";
 import { CREDIT_CLIENT_REDACTED_FIELDS, type CreditClientRedactedField } from "@/lib/credit-client-data-visibility";
 import type { CreditRiskAuthorization } from "@/lib/datacredito/risk-exception";
@@ -3415,7 +3416,7 @@ export async function POST(req: Request) {
         telefono: clienteTelefono,
         correo: clienteCorreo,
         direccion: clienteDireccion,
-        departamento: clienteDepartamento,
+        departamento: getColombiaDepartmentLabel(clienteDepartamento),
         ciudad: clienteCiudad,
         genero: clienteGenero,
         estadoCivil: clienteEstadoCivil,

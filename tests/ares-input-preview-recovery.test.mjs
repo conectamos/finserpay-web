@@ -12,6 +12,9 @@ const { calculateFrenchAmortization } = await jiti.import("../lib/credit-amortiz
 const {
   getCreditInstallmentOptions,
   normalizeCreditInstallments,
+  parseCreditInstallmentSelection,
+  shouldPreserveIphoneFactoryInstallments,
+  MAX_CREDIT_INSTALLMENTS,
   validateIphoneInstallmentLimit,
 } = await jiti.import("../lib/credit-factory.ts");
 const { resolveCreditPolicyFinancialSettings } = await jiti.import("../lib/credit-policy-financial-settings.ts");
@@ -77,7 +80,7 @@ function preview({
     IPHONE_DEFAULT_CREDIT_INSTALLMENTS: 40,
     fechaPrimerPago: date,
     activeDataCreditoOffer: { financialSettings: settings, suretyPercentage: 75 },
-    globalCreditSettings: settings,
+    globalCreditSettings: settings, creditSettings: settings, signedIphoneRemission: null,
     resolvedPolicyFinancialSettings: financialSettings,
     tasaInteresEaNumero: 29.24,
     effectiveFianzaCuotaPorcentaje: 75 / count,
@@ -168,6 +171,48 @@ test("conserva los tres ejemplos ARES y bloquea cuotas por fuera del rango de ve
     assert.equal(saleResult.stepEquipoReady, expected >= 90_000);
     assert.equal(saleResult.creditInstallmentOptions.includes(String(count)), expected >= 90_000);
   }
+});
+
+test("la vista de iPhone conserva la cuota sellada y aplica los límites actuales a las ventas nuevas", () => {
+  const names = ["aucoIphonePlanLocked", "signedIphoneRemission", "cuotaInicialNumero", "cuotaInicialValida",
+    "lockedIphoneInstallments", "policyInstallmentOptions", "plazoMesesNumero", "iphoneFactorySignaturePending",
+    "iphoneFactoryTermsLocked", "iphoneFactoryRangeActive", "creditInstallmentOptions", "valorCuota",
+    "valorCuotaExacta", "valorCuotaPactada", "iphoneInstallmentLimit", "iphoneInstallmentLimitExceeded"];
+  const script = names.map(declaration).join("\n") +
+    "\n({ plazoMesesNumero, valorCuota, valorCuotaPactada, cuotaInicialValida, creditInstallmentOptions, iphoneInstallmentLimitExceeded, iphoneFactorySignaturePending });";
+  const signed = { signed: true, financialTermsChecksum: "sello", remission: {
+    valorVenta: 3200000, valorInicial: 960000, numeroCuotas: 48, valorCuota: 95600,
+    fechaPrimerPago: "2027-01-02", frecuenciaPago: "QUINCENAL",
+  } };
+  const run = overrides => runInNewContext(script, {
+    auco: signed, aucoSigned: true, aucoStarted: true, dataCreditoCreditCreationMode: true,
+    currentDevicePlatform: "iphone", iphoneFactory: true, firmaSeguroProcessResolutionPending: false,
+    firmaSeguroProcessUiState: "pending", valorTotalEquipoNumero: 3200000, cuotaInicial: "960000",
+    cuotaInicialMinimaNumero: 1100000, plazoMeses: "48", plazoMaximoCuotas: 24, dataCreditoInstallmentCount: 24,
+    iphoneMaxInstallmentValue: 92000, simulationPolicyReady: false,
+    activeDataCreditoOffer: null, simulatorMode: false, creditSettings: settings,
+    globalCreditSettings: settings, fechaPrimerPago: "2027-01-02",
+    financialPlan: { valorCuota: 140000 }, amortizationPlan: { cuotaCobro: 140000, cuotaTotal: 140015 },
+    useMemo: callback => callback(), getCreditInstallmentOptions, normalizeCreditInstallments,
+    parseCreditInstallmentSelection, shouldPreserveIphoneFactoryInstallments, MAX_CREDIT_INSTALLMENTS,
+    validateIphoneInstallmentLimit, ...overrides,
+  });
+  const result = run({});
+  assert.equal(result.plazoMesesNumero, 48);
+  assert.deepEqual(Array.from(result.creditInstallmentOptions), ["48"]);
+  assert.equal(result.valorCuota, 95600);
+  assert.equal(result.valorCuotaPactada, 95600);
+  assert.equal(result.cuotaInicialValida, true);
+  assert.equal(result.iphoneInstallmentLimitExceeded, false);
+  assert.equal(result.iphoneFactorySignaturePending, false);
+  assert.equal(run({ valorTotalEquipoNumero: 2900000 }).iphoneFactorySignaturePending, true);
+  const pending = run({ auco: { signed: false }, aucoSigned: false });
+  assert.equal(pending.plazoMesesNumero, 48);
+  assert.equal(pending.iphoneInstallmentLimitExceeded, true);
+  const fresh = run({ auco: null, aucoStarted: false, aucoSigned: false });
+  assert.equal(fresh.plazoMesesNumero, 24);
+  assert.equal(fresh.cuotaInicialValida, false);
+  assert.equal(fresh.iphoneInstallmentLimitExceeded, true);
 });
 
 test("el motor estricto conserva el rechazo de cobros inferiores al capital; solo el preview se recupera", () => {

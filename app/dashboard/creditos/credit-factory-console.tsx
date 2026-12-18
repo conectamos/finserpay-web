@@ -1,7 +1,7 @@
 "use client";
 import AucoDraftPanel from "./auco-draft-panel";
 import { readProvider, useAucoProcess } from "./use-auco-process";
-import type { AucoSummary } from "@/lib/auco/summary";
+import { hasStartedAucoProcess, type AucoSummary } from "@/lib/auco/summary";
 import {resolveSelectedPaymentAmount} from "@/lib/manual-payment-amount";
 import { creditReportSadmin, creditReportDocument } from "@/lib/credit-report-identifiers";
 import { creditDisplayNumber } from "@/lib/credit-display-number";
@@ -3263,7 +3263,7 @@ export default function CreditFactoryConsole({
   const auco = provider.process;
   const legacyAllowed = !auco && !provider.waiting;
   const aucoSigned = Boolean(!provider.waiting && auco?.signed && auco.identityApproved && auco.remission);
-  const aucoStarted = Boolean(auco && (auco.state !== "READY" || auco.ticketActive));
+  const aucoStarted = hasStartedAucoProcess(auco);
   const [enrollmentRequestBusy, setEnrollmentRequestBusy] = useState(false);
   const deliveryWorkspace = createClientMode && wizardStep === 5;
   const equipmentSignatureWorkspace = createClientMode && !simulatorMode && (wizardStep === 2 || wizardStep === 4);
@@ -4154,10 +4154,22 @@ export default function CreditFactoryConsole({
     0,
     initialPaymentBreakdown.platformInitialPayment - percentageInitialPayment
   );
-  const cuotaInicialNumero = Math.max(0, Number(cuotaInicial || 0));
+  // La remisión procede del sello que el servidor verificó para este borrador.
+  const aucoIphonePlanLocked = dataCreditoCreditCreationMode && iphoneFactory && aucoStarted;
+  const signedIphoneRemission =
+    aucoIphonePlanLocked && aucoSigned && auco?.financialTermsChecksum && auco.remission &&
+    auco.remission.valorVenta === valorTotalEquipoNumero &&
+    Number.isFinite(auco.remission.valorInicial) && auco.remission.valorInicial >= 0 &&
+    auco.remission.valorInicial < valorTotalEquipoNumero &&
+    Number.isFinite(auco.remission.valorCuota) && auco.remission.valorCuota > 0 &&
+    parseCreditInstallmentSelection(auco.remission.numeroCuotas, MAX_CREDIT_INSTALLMENTS) &&
+    auco.remission.fechaPrimerPago && auco.remission.frecuenciaPago
+      ? auco.remission
+      : null;
+  const cuotaInicialNumero = signedIphoneRemission?.valorInicial ?? Math.max(0, Number(cuotaInicial || 0));
   const cuotaInicialValida =
     valorTotalEquipoNumero > 0 &&
-    cuotaInicialNumero >= cuotaInicialMinimaNumero &&
+    (Boolean(signedIphoneRemission) || cuotaInicialNumero >= cuotaInicialMinimaNumero) &&
     cuotaInicialNumero <= valorTotalEquipoNumero;
   const plazoMaximoCuotas = normalizeCreditInstallmentLimit(
     dataCreditoInstallmentCount ||
@@ -4168,11 +4180,17 @@ export default function CreditFactoryConsole({
       ? IPHONE_MAX_CREDIT_INSTALLMENTS
       : DEFAULT_MAX_CREDIT_INSTALLMENTS
   );
-  const policyInstallmentOptions = useMemo(
-    () => getCreditInstallmentOptions(plazoMaximoCuotas),
-    [plazoMaximoCuotas]
-  );
-  const plazoMesesNumero = normalizeCreditInstallments(
+  // Una oferta recargada no puede reescribir el plazo de un proceso en curso.
+  const lockedIphoneInstallments = aucoIphonePlanLocked
+    ? parseCreditInstallmentSelection(signedIphoneRemission?.numeroCuotas ?? plazoMeses, MAX_CREDIT_INSTALLMENTS)
+    : null;
+  const policyInstallmentOptions = useMemo(() => {
+    if (aucoIphonePlanLocked) {
+      return lockedIphoneInstallments ? [String(lockedIphoneInstallments)] : [];
+    }
+    return getCreditInstallmentOptions(plazoMaximoCuotas);
+  }, [aucoIphonePlanLocked, lockedIphoneInstallments, plazoMaximoCuotas]);
+  const plazoMesesNumero = lockedIphoneInstallments ?? normalizeCreditInstallments(
     plazoMeses,
     dataCreditoInstallmentCount ||
       (iphoneFactory
@@ -4205,16 +4223,23 @@ export default function CreditFactoryConsole({
     firmaSeguroDraftProcess?.frozenCorrectionReissue]);
 
   const iphoneFactorySignaturePending = dataCreditoCreditCreationMode && iphoneFactory && (
-    firmaSeguroProcessResolutionPending
+    firmaSeguroProcessResolutionPending ||
+    (aucoIphonePlanLocked && (!lockedIphoneInstallments || (auco?.signed === true && !signedIphoneRemission)))
   );
   const iphoneFactoryTermsLocked = shouldPreserveIphoneFactoryInstallments({
     platform: currentDevicePlatform,
     isFactoryMode: dataCreditoCreditCreationMode,
     signatureLoading: iphoneFactorySignaturePending,
     signatureState: firmaSeguroProcessUiState,
+    aucoStarted,
   });
   const iphoneFactoryRangeActive =
     dataCreditoCreditCreationMode && iphoneFactory && !iphoneFactoryTermsLocked;
+  // Una carga de configuración puede haber empezado antes de conocer el proveedor.
+  const iphonePlanDefaultsLockedRef = useRef(false);
+  useEffect(() => {
+    iphonePlanDefaultsLockedRef.current = aucoIphonePlanLocked || iphoneFactorySignaturePending;
+  }, [aucoIphonePlanLocked, iphoneFactorySignaturePending]);
   const creditInstallmentOptions = useMemo(() => {
     if (iphoneFactoryTermsLocked) return policyInstallmentOptions;
     if (
@@ -4310,13 +4335,17 @@ export default function CreditFactoryConsole({
   const effectiveFianzaCuotaPorcentaje =
     resolvedPolicyFinancialSettings.fianzaCuotaPorcentaje;
   const frecuenciaPagoCredito =
-    firmaSeguroDraftCorrectionPending && firmaSeguroSignedCorrectionFrequency
-      ? normalizePaymentFrequency(firmaSeguroSignedCorrectionFrequency)
-      : resolvedPolicyFinancialSettings.frecuenciaPago;
+    signedIphoneRemission
+      ? normalizePaymentFrequency(signedIphoneRemission.frecuenciaPago)
+      : firmaSeguroDraftCorrectionPending && firmaSeguroSignedCorrectionFrequency
+        ? normalizePaymentFrequency(firmaSeguroSignedCorrectionFrequency)
+        : resolvedPolicyFinancialSettings.frecuenciaPago;
 
   useEffect(() => {
     const syncFirstPaymentDate = () => {
       if (
+        aucoIphonePlanLocked ||
+        iphoneFactorySignaturePending ||
         firmaSeguroDraftCorrectionPending ||
         firmaSeguroDraftProcess?.frozenCorrectionReissue
       ) {
@@ -4369,6 +4398,8 @@ export default function CreditFactoryConsole({
       document.removeEventListener("visibilitychange", syncWhenVisible);
     };
   }, [
+    aucoIphonePlanLocked,
+    iphoneFactorySignaturePending,
     firmaSeguroDraftCorrectionPending,
     firmaSeguroDraftProcess?.frozenCorrectionReissue,
     frecuenciaPagoCredito,
@@ -4440,10 +4471,10 @@ export default function CreditFactoryConsole({
       : 0,
   };
   const saldoFinanciado = financialPlan.montoCreditoTotal;
-  const valorCuota = financialPlan.valorCuota;
+  const valorCuota = signedIphoneRemission?.valorCuota ?? financialPlan.valorCuota;
   const valorCuotaExacta = amortizationPlan?.cuotaTotal ?? valorCuota;
   const comercialEsCuotaPactada = amortizationPlan?.version === "ARES_FRANCES_V2";
-  const valorCuotaPactada = amortizationPlan?.cuotaCobro ?? valorCuotaExacta;
+  const valorCuotaPactada = signedIphoneRemission?.valorCuota ?? amortizationPlan?.cuotaCobro ?? valorCuotaExacta;
   const cuotaPactadaLabel = comercialEsCuotaPactada ? "Valor de cada cuota" : "Valor exacto por cuota";
   const cuotaInternaLabel = comercialEsCuotaPactada ? "Referencia matemática (no se cobra)" : "Cuota exacta para recaudo";
   const iphoneInstallmentLimit = validateIphoneInstallmentLimit({
@@ -4452,7 +4483,7 @@ export default function CreditFactoryConsole({
     enforceFactoryRange: iphoneFactoryRangeActive,
     iphoneMaxInstallmentValue,
   });
-  const iphoneInstallmentLimitExceeded = Boolean(amortizationPlan) &&
+  const iphoneInstallmentLimitExceeded = !signedIphoneRemission && Boolean(amortizationPlan) &&
     iphoneInstallmentLimit.outsideRange;
   const iphoneInstallmentLimitMessage = iphoneInstallmentLimit.message;
   const visibleIphoneInstallmentLimitMessage = canSeeInternalPricing
@@ -7118,7 +7149,7 @@ export default function CreditFactoryConsole({
     setFianzaPorcentaje(
       preservedTerms?.fianzaPorcentaje || String(nextSettings.fianzaPorcentaje)
     );
-    if (!simulatorMode) {
+    if (!simulatorMode && !iphonePlanDefaultsLockedRef.current) {
       const restoredInstallments = preservedTerms?.plazoMeses
         ? normalizeCreditInstallments(
             preservedTerms.plazoMeses,
@@ -7634,13 +7665,14 @@ export default function CreditFactoryConsole({
         currentValue,
         totalValue: valorEquipoTotal,
         minimumValue: cuotaInicialMinimaNumero,
-        preserveCurrent: draftResumeHydrating || firmaSeguroProcessExists,
+        preserveCurrent: draftResumeHydrating || firmaSeguroProcessExists || iphoneFactorySignaturePending,
       });
     });
   }, [
     cuotaInicialMinimaNumero,
     draftResumeHydrating,
     firmaSeguroProcessExists,
+    iphoneFactorySignaturePending,
     simulationPolicyReady,
     simulatorPlanResetGeneration,
     simulatorMode,
@@ -12070,10 +12102,28 @@ export default function CreditFactoryConsole({
     const restoredWizardStep = assigned && savedStep >= 4
       ? assigned.signed && assigned.identityApproved && assigned.remission && savedStep >= 5 ? 5 : 4
       : savedStep;
-    const restoredInstallments = value("plazoMeses") || plazoMeses;
+    const payloadPlatform = value("plataformaDispositivo").trim().toUpperCase();
+    const restoredDevicePlatform: DevicePlatform =
+      payloadPlatform === "IPHONE" || payloadPlatform === "IOS"
+        ? "iphone"
+        : payloadPlatform === "ANDROID"
+          ? "android"
+          : devicePlatform || "android";
+    const restoringAucoIphone = restoredDevicePlatform === "iphone" && hasStartedAucoProcess(assigned);
+    const signedPlan = restoringAucoIphone && assigned?.signed && assigned.identityApproved &&
+      assigned.financialTermsChecksum ? assigned.remission : null;
+    const restoredInstallments = signedPlan ? String(signedPlan.numeroCuotas)
+      : value("plazoMeses") || (restoringAucoIphone ? "" : plazoMeses);
+    if (restoringAucoIphone) {
+      iphonePlanDefaultsLockedRef.current = true;
+      if (!parseCreditInstallmentSelection(restoredInstallments, MAX_CREDIT_INSTALLMENTS) ||
+          (assigned?.signed && (!signedPlan || signedPlan.valorVenta !== Number(value("valorEquipoTotal"))))) {
+        throw new Error("No se pudo verificar el plan de AUCO. Vuelve a cargar la solicitud antes de continuar.");
+      }
+    }
     const restoredFirstPaymentDate =
-      value("fechaPrimerPago") || fechaPrimerPago;
-    const restoredPaymentFrequency = value("frecuenciaPago");
+      signedPlan?.fechaPrimerPago || value("fechaPrimerPago") || fechaPrimerPago;
+    const restoredPaymentFrequency = signedPlan?.frecuenciaPago || value("frecuenciaPago");
     setFirmaSeguroSignedCorrectionFrequency(
       checked("firmaSeguroCorrectionPending") ? restoredPaymentFrequency : null
     );
@@ -12134,13 +12184,6 @@ export default function CreditFactoryConsole({
     const restoredEquipoModelo = value("equipoModelo");
     const restoredCatalogId = Number(value("equipoCatalogoId") || 0);
     const restoredImei = value("imei");
-    const payloadPlatform = value("plataformaDispositivo").trim().toUpperCase();
-    const restoredDevicePlatform: DevicePlatform =
-      payloadPlatform === "IPHONE" || payloadPlatform === "IOS"
-        ? "iphone"
-        : payloadPlatform === "ANDROID"
-          ? "android"
-          : devicePlatform || "android";
     deliveryEvidenceDeviceIdentityRef.current = deliveryEvidenceDeviceIdentity({
       platform: restoredDevicePlatform,
       brand: restoredEquipoMarca,
@@ -12208,7 +12251,7 @@ export default function CreditFactoryConsole({
       })
     );
     setValorEquipoTotal(value("valorEquipoTotal"));
-    setCuotaInicial(value("cuotaInicial"));
+    setCuotaInicial(signedPlan ? String(signedPlan.valorInicial) : value("cuotaInicial"));
     setPlazoMeses(restoredInstallments);
     setTasaInteresEa(String(creditSettings.tasaInteresEa));
     setFianzaPorcentaje(restoredSuretyPercentage);
@@ -12890,15 +12933,27 @@ export default function CreditFactoryConsole({
       MAX_CREDIT_INSTALLMENTS
     );
     const sameAssessment = dataCreditoAssessmentId === result.assessmentId;
+    const preserveAucoTerm = result.platform === "IPHONE" && (
+      restoringDraftAssessment
+        ? hasStartedAucoProcess(restoredDraftSnapshot?.auco)
+        : sameAssessment && restoredDraftId === draftId && aucoIphonePlanLocked
+    );
+    const selectionLimit = preserveAucoTerm ? MAX_CREDIT_INSTALLMENTS : maxInstallmentCount;
     const restoredInstallmentCount =
       restoringDraftAssessment && restoredDraftSnapshot
         ? parseCreditInstallmentSelection(
             restoredDraftSnapshot.plazoMeses,
-            maxInstallmentCount
+            selectionLimit
           )
         : sameAssessment || refreshingFinancialTerms
-          ? parseCreditInstallmentSelection(plazoMeses, maxInstallmentCount)
+          ? parseCreditInstallmentSelection(plazoMeses, selectionLimit)
           : null;
+    if (preserveAucoTerm && restoredInstallmentCount === null) {
+      setDraftResumeLoadFailed(true);
+      updateDraftResumeHydration(false);
+      setNotice({ text: "No se pudo verificar el plazo guardado de AUCO. Revisa la solicitud antes de continuar.", tone: "red" });
+      return;
+    }
     const installmentCount = restoredInstallmentCount ?? maxInstallmentCount;
     const financialSettings = resolveCreditPolicyFinancialSettings({
       globalSettings: globalCreditSettings,

@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
 const nativeRequire = createRequire(import.meta.url);
 const actual = {};
-for (const moduleName of ["credit-factory", "credit-client-validation", "credit-client-name",
+for (const moduleName of ["credit-factory", "colombia-locations", "credit-client-validation", "credit-client-name",
   "credit-contact-phones", "credit-amortization", "credit-amortization-contract",
   "credit-policy-financial-settings", "credit-current-origination-terms", "signed-credit-close",
   "solicitud-operation-access", "veriff-access", "veriff-identity", "datacredito/policy",
@@ -41,7 +41,7 @@ const bodyBase = {
   clienteTipoDocumento: identity.documentType, clienteDocumento: identity.documentNumber,
   clienteDireccion: "Calle 1 # 2-3", clienteFechaNacimiento: "1995-05-02",
   clienteFechaExpedicion: "2014-06-03", clienteTelefono: "3001234567",
-  clienteCorreo: "fixture@example.invalid", clienteDepartamento: "TOLIMA", clienteCiudad: "IBAGUE",
+  clienteCorreo: "fixture@example.invalid", clienteDepartamento: "VALLE_DEL_CAUCA", clienteCiudad: "CALI",
   clienteGenero: "FEMENINO", clienteEstadoCivil: "SOLTERO", clienteEstrato: "3",
   referenciaFamiliar1Nombre: "ANA LOPEZ", referenciaFamiliar1Parentesco: "Madre", referenciaFamiliar1Telefono: "3011234567",
   referenciaFamiliar2Nombre: "LUIS PEREZ", referenciaFamiliar2Parentesco: "Padre", referenciaFamiliar2Telefono: "3021234567",
@@ -263,6 +263,9 @@ for (const platform of ["IPHONE", "ANDROID"]) test(`AUCO ${platform} usa solo el
   const result = await f.send({ cuotaInicial: 42, clienteNombre: "NO FIRMADO" });
   assert.equal(result.status, 200, JSON.stringify({ result, debug: f.debug }));
   assert.equal(f.credit.contratoSnapshot.firma.proveedorDigital, "AUCO");
+  assert.equal(f.credit.clienteDepartamento, "VALLE_DEL_CAUCA");
+  assert.equal(f.credit.contratoSnapshot.cliente.departamento, "VALLE DEL CAUCA");
+  assert.equal(f.credit.contratoSnapshot.cliente.ciudad, "CALI");
   assert.equal(f.credit.contratoSnapshot.firma.sha256, f.receipt.signedHash);
   assert.equal(f.credit.contratoSnapshot.evidencia.identidad.provider, "AUCO");
   assert.equal(f.credit.contratoSnapshot.financiero.selloFinanciero.checksum, f.seal.checksum);

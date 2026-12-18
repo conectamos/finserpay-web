@@ -980,9 +980,11 @@ export function shouldPreserveIphoneFactoryInstallments(options: {
   isFactoryMode: boolean;
   signatureLoading: boolean;
   signatureState: string;
+  aucoStarted?: boolean;
 }) {
   return options.isFactoryMode && isIphoneCreditPlatform(options.platform) && (
     options.signatureLoading ||
+    options.aucoStarted === true ||
     options.signatureState === "waiting" ||
     options.signatureState === "signed"
   );

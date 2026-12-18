@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 
 const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -15,6 +20,33 @@ const factoryPromise = readProjectFile(
   "app/dashboard/creditos/credit-factory-console.tsx"
 );
 const stylesPromise = readProjectFile("app/globals.css");
+
+// Exercise the shared proposal and equipment components with the actual
+// props from the factory. Only CSS modules have no runtime in Node.
+const require = createRequire(import.meta.url);
+function executeTsx(source, context) {
+  const code = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  return runInNewContext(code, { require, exports: {}, ...context }, { timeout: 1000 });
+}
+
+async function component(file, imports = {}) {
+  const exports = {};
+  executeTsx(await readProjectFile("app/dashboard/creditos/" + file + ".tsx"), {
+    exports,
+    require(name) {
+      if (name.endsWith(".module.css")) return { default: {} };
+      return imports[name] || require(name);
+    },
+  });
+  return exports.default;
+}
+
+const EquipmentVisual = await component("equipment-visual");
+const CreditFinancingProposal = await component("credit-financing-proposal", {
+  "./equipment-visual": { default: EquipmentVisual },
+});
 
 function sourceBetween(source, startMarker, endMarker) {
   const start = source.indexOf(startMarker);
@@ -102,8 +134,10 @@ test("el IMEI no bloquea el cálculo del plan, pero sí el avance a identidad", 
   );
   assert.match(
     derived,
-    /const stepTwoPlanLocked =\s*!stepTwoPlanEquipmentReady \|\|\s*!stepTwoPolicyAvailable \|\|\s*signedContractEditLocked;/
+    /const stepTwoPlanLocked =\s*!stepTwoPlanEquipmentReady \|\|\s*!stepTwoPolicyAvailable \|\|\s*signedContractEditLocked \|\|\s*firmaSeguroDraftCorrectionPending \|\|\s*Boolean\(firmaSeguroDraftProcess\?\.processUuid\);/
   );
+  assert.match(derived, /const signedContractEditLocked = aucoStarted \|\|/);
+  assert.match(derived, /const stepEquipoReady =[\s\S]*?\(simulatorMode \|\| imeiValido\);/);
   assert.match(derived, /const stepTwoProposalReady =\s*stepTwoPlanEquipmentReady && stepTwoPolicyAvailable && financialPreviewReady;/);
   assert.match(derived, /const stepTwoComplete =\s*stepEquipoReady &&/);
   const optionSyncMarker = "setPlazoMeses(creditInstallmentOptions[0]);";
@@ -117,8 +151,9 @@ test("el IMEI no bloquea el cálculo del plan, pero sí el avance a identidad", 
   assert.match(step, /id="step-two-plan-availability"/);
   assert.match(step, /"Política no disponible"/);
   assert.match(step, /"Completa la marca, el modelo y el precio para configurar el plan\."/);
-  assert.match(step, /"Puedes calcular el plan sin IMEI; ingresa sus 15 números antes de continuar\."/);
-  assert.match(step, /\{stepTwoPlanEquipmentReady && stepTwoPlanSelectionValid/);
+  assert.match(step, /"Configura el plan; ingresa el IMEI antes de continuar\."/);
+  assert.match(step, /term=\{stepTwoPlanEquipmentReady && stepTwoPlanSelectionValid \? plazoMesesNumero : null\}/);
+  assert.match(factory, /if \(createClientMode && !simulatorMode && wizardStep === 2 && targetStep > 2\) \{\s*await requestEquipmentImeiConfirmation\(targetStep\);\s*return;/);
   assert.match(
     step,
     /<fieldset[\s\S]*?disabled=\{stepTwoPlanLocked\}[\s\S]*?aria-describedby="step-two-plan-availability"[\s\S]*?className="fp-step2-plan-fields"/
@@ -161,35 +196,27 @@ test("la inicial sincroniza input y range y los plazos provienen de opciones din
 
 test("la propuesta se recalcula con las variables financieras reales", async () => {
   const { step } = await stepTwoSources();
-  const proposal = sourceBetween(
-    step,
-    'className="fp-step2-proposal"',
-    "</section>"
-  );
-
+  const element = sourceBetween(step, "<CreditFinancingProposal", "/>") + "/>";
+  const render = (changes = {}) => renderToStaticMarkup(executeTsx("(" + element + ")", {
+    CreditFinancingProposal, displayEquipmentName: "Equipo de prueba", equipoMarca: "Equipo",
+    currentDevicePlatform: "android", stepTwoProposalReady: true, frecuenciaPagoLabel: "Quincenal",
+    valorCuota: 73_210, valorTotalEquipoNumero: 1_250_000, cuotaInicialValida: true, cuotaInicialNumero: 350_000,
+    saldoBaseFinanciado: 900_000, stepTwoPlanEquipmentReady: true, stepTwoPlanSelectionValid: true,
+    plazoMesesNumero: 18, ...changes,
+  })).replace(/\s+/g, " ");
+  const proposal = render();
   assert.match(proposal, /aria-live="polite"/);
-  assert.match(proposal, /<dt>Equipo<\/dt>[\s\S]*referenciaEquipo/);
-  assert.match(
-    proposal,
-    /<dt>Valor<\/dt>[\s\S]*currency\(valorTotalEquipoNumero\)/
-  );
-  assert.match(
-    proposal,
-    /<dt>Inicial<\/dt>[\s\S]*currency\(cuotaInicialNumero\)/
-  );
-  assert.match(
-    proposal,
-    /<dt>Financiado<\/dt>[\s\S]*currency\(saldoBaseFinanciado\)/
-  );
-  assert.match(
-    proposal,
-    /<dt>Plazo<\/dt>[\s\S]*plazoMesesNumero \+ " cuotas"/
-  );
-  assert.match(
-    proposal,
-    /Cuota \{frecuenciaPagoLabel\.toLowerCase\(\)\}[\s\S]*stepTwoProposalReady \? currency\(valorCuota\) : "—"/
-  );
-  assert.doesNotMatch(proposal, />\s*\$\s*0\s*</);
+  assert.match(proposal, /<strong>Equipo de prueba<\/strong>/);
+  assert.match(proposal, /<dt>Valor del equipo<\/dt><dd>\$ ?1\.250\.000<\/dd>/);
+  assert.match(proposal, /<dt>Inicial<\/dt><dd>\$ ?350\.000<\/dd>/);
+  assert.match(proposal, /<dt>Financiado<\/dt><dd>\$ ?900\.000<\/dd>/);
+  assert.match(proposal, /<dt>Plazo<\/dt><dd>18 cuotas<\/dd>/);
+  assert.match(proposal, /<dt>Cuota quincenal<\/dt><dd>\$ ?73\.210<\/dd>/);
+  assert.match(render({ frecuenciaPagoLabel: "Mensual", valorCuota: 150_700 }), /<dt>Cuota mensual<\/dt><dd>\$ ?150\.700<\/dd>/);
+  const pending = render({ stepTwoProposalReady: false, valorTotalEquipoNumero: 0,
+    cuotaInicialValida: false, stepTwoPlanSelectionValid: false });
+  assert.equal(pending.match(/<dd>—<\/dd>/g)?.length, 5);
+  assert.doesNotMatch(pending, />\s*\$\s*0\s*</);
 });
 
 test("Continuar refleja pending, expone aria-busy y evita envíos duplicados", async () => {
@@ -199,17 +226,26 @@ test("Continuar refleja pending, expone aria-busy y evita envíos duplicados", a
     "const handleStepTwoContinue = async () => {",
     "const createWhatsAppOtp"
   );
-  const actions = sourceWindow(factory, ") : wizardStep === 2 ? (", 5_000);
+  const actions = sourceBetween(factory, 'className="fp-step2-action-buttons"', "</div>");
 
   assert.match(factory, /const stepTwoContinueInFlightRef = useRef\(false\);/);
   assert.match(
     derived,
     /const stepTwoOperationPending =[\s\S]*creating \|\|[\s\S]*firmaSeguroSubmitting \|\|[\s\S]*iphoneFactorySignaturePending \|\|[\s\S]*draftStatus === "loading" \|\|[\s\S]*draftStatus === "saving" \|\|[\s\S]*stepTwoContinuing;/
   );
-  assert.match(
-    derived,
-    /const stepTwoContinueDisabled =[\s\S]*!stepTwoComplete \|\| stepTwoOperationPending;/
-  );
+  const disabled = sourceBetween(derived, "const stepTwoContinueDisabled =", "const stepTwoProposalReady =");
+  for (const correction of [false, true]) {
+    for (const complete of [false, true]) {
+      for (const pending of [false, true]) {
+        for (const imei of ["9".repeat(14), "9".repeat(15), "9".repeat(16)]) {
+          assert.equal(runInNewContext(disabled + "stepTwoContinueDisabled", {
+            firmaSeguroDraftCorrectionPending: correction, stepTwoComplete: complete,
+            stepTwoOperationPending: pending, imeiDigits: imei,
+          }), pending || (correction ? imei.length !== 15 : !complete));
+        }
+      }
+    }
+  }
   assert.match(
     handler,
     /stepTwoContinueInFlightRef\.current \|\|[\s\S]*stepTwoContinueDisabled[\s\S]*return;/
@@ -240,7 +276,7 @@ test("un precio temporalmente inválido conserva la inicial y el borrador restau
   );
   const restore = sourceBetween(
     factory,
-    "const applyDraftPayload = (draft: CreditDraftItem) => {",
+    "const applyDraftPayload = (draft: CreditDraftItem, assigned: AucoSummary | null = null) => {",
     "const createNewSaleFromClient"
   );
 
@@ -255,8 +291,11 @@ test("un precio temporalmente inválido conserva la inicial y el borrador restau
 
   assert.match(
     restore,
-    /const restoredInstallments = value\("plazoMeses"\) \|\| plazoMeses;/
+    /const restoringAucoIphone = restoredDevicePlatform === "iphone" && hasStartedAucoProcess\(assigned\);/
   );
+  assert.match(restore, /const signedPlan = restoringAucoIphone && assigned\?\.signed && assigned\.identityApproved &&\s*assigned\.financialTermsChecksum \? assigned\.remission : null;/);
+  assert.match(restore, /const restoredInstallments = signedPlan \? String\(signedPlan\.numeroCuotas\)\s*: value\("plazoMeses"\) \|\| \(restoringAucoIphone \? "" : plazoMeses\);/);
+  assert.match(restore, /if \(restoringAucoIphone\) \{\s*iphonePlanDefaultsLockedRef\.current = true;\s*if \(!parseCreditInstallmentSelection\(restoredInstallments, MAX_CREDIT_INSTALLMENTS\)/);
   assert.match(
     restore,
     /pendingDraftFinancialTermsRef\.current = \{[\s\S]*plazoMeses: restoredInstallments,[\s\S]*fechaPrimerPago: restoredFirstPaymentDate,[\s\S]*frecuenciaPago: restoredPaymentFrequency,[\s\S]*restoringDraft: true,/
@@ -268,7 +307,7 @@ test("un precio temporalmente inválido conserva la inicial y el borrador restau
     restore,
     /setValorEquipoTotal\(value\("valorEquipoTotal"\)\);/
   );
-  assert.match(restore, /setCuotaInicial\(value\("cuotaInicial"\)\);/);
+  assert.match(restore, /setCuotaInicial\(signedPlan \? String\(signedPlan\.valorInicial\) : value\("cuotaInicial"\)\);/);
   assert.match(restore, /setPlazoMeses\(restoredInstallments\);/);
   assert.match(restore, /setFechaPrimerPago\(restoredFirstPaymentDate\);/);
 });
@@ -286,7 +325,9 @@ test("Limpiar usa ConfirmDialog y solo borra los datos editables del paso 2", as
     1_000
   );
 
-  assert.match(clear, /if \(firmaSeguroProcessExists\)/);
+  assert.match(factory, /const firmaSeguroProcessExists = auco \? aucoStarted : Boolean\(\s*firmaSeguroDraftProcess\?\.processUuid\s*\);/);
+  assert.match(clear, /if \(firmaSeguroProcessExists \|\| firmaSeguroDraftCorrectionPending\) \{[\s\S]*?return;\s*\}/);
+  assert.match(factory, /onClick=\{\(\) => setStepTwoClearConfirmOpen\(true\)\}\s*disabled=\{stepTwoOperationPending \|\| firmaSeguroProcessExists \|\| firmaSeguroDraftCorrectionPending\}/);
   for (const setter of [
     "setEquipoMarca",
     "setEquipoModelo",
@@ -325,11 +366,22 @@ test("el equipo usa un Smartphone local como fallback y no solicita una imagen e
     "/* Step 2 — equipment and plan */"
   );
 
-  assert.match(devicePreview, /<Smartphone strokeWidth=\{1\.55\} \/>/);
-  assert.match(devicePreview, /referenciaEquipo \|\| "Sin equipo seleccionado"/);
+  assert.match(devicePreview, /<EquipmentVisual reference=\{displayEquipmentName\} platform=\{currentDevicePlatform\} \/>/);
+  assert.match(devicePreview, /displayEquipmentName \|\| "Sin equipo seleccionado"/);
   assert.match(devicePreview, /Selecciona una marca y modelo/);
-  assert.doesNotMatch(devicePreview, /<(?:img|NextImage)\b/i);
+  assert.doesNotMatch(devicePreview, /<(?:img|NextImage|Image)\b|\bimageUrl=/i);
+  assert.doesNotMatch(sourceBetween(step, "<CreditFinancingProposal", "/>"), /\bimageUrl=/);
+  const visual = platform => renderToStaticMarkup(createElement(EquipmentVisual, { reference: "", platform }));
+  const fallback = visual(null);
+  assert.match(fallback, /<svg [^>]*lucide-smartphone/);
+  assert.doesNotMatch(fallback, /<img\b/i);
+  for (const [platform, icon] of [["android", "android"], ["iphone", "apple"]]) {
+    const html = decodeURIComponent(visual(platform));
+    assert.ok(html.includes("/assets/dashboard/" + icon + ".svg"));
+    assert.doesNotMatch(html, /(?:src|srcSet|url)=["']?(?:https?:)?\/\//i);
+  }
   assert.doesNotMatch(styles, /url\(/i);
+  assert.doesNotMatch(await readProjectFile("app/dashboard/creditos/equipment-signature.module.css"), /url\(/i);
 });
 
 test("el CSS del paso 2 responde sin overflow horizontal y respeta reduced motion", async () => {

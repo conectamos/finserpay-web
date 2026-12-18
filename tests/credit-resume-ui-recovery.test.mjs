@@ -47,6 +47,8 @@ async function restoredApprovalFixture(snapshotOverrides = {}) {
   const calls = { currentTerms: 0, cancelAutosave: [], hydration: [], state: {} };
   const context = {
     module: { exports: {} },
+    hasStartedAucoProcess: jiti("../lib/auco/summary.ts").hasStartedAucoProcess,
+    aucoIphonePlanLocked: false,
     normalizeCreditInstallments: factory.normalizeCreditInstallments,
     parseCreditInstallmentSelection: factory.parseCreditInstallmentSelection,
     normalizePaymentFrequency: factory.normalizePaymentFrequency,
@@ -72,7 +74,7 @@ async function restoredApprovalFixture(snapshotOverrides = {}) {
   for (const name of ["DataCreditoAssessmentId", "DataCreditoResumeErrorCode", "DataCreditoApproval",
     "DataCreditoBypassed", "ClienteTipoDocumento", "ClienteDocumento", "ClientePrimerApellido",
     "ClientePrimerNombre", "ClienteSegundoApellido", "EditingDataCreditoNames", "FianzaPorcentaje",
-    "PlazoMeses", "FechaPrimerPago", "WizardStep", "Notice"]) {
+    "PlazoMeses", "FechaPrimerPago", "WizardStep", "Notice", "VeriffRestoreFailure", "VeriffInlineMessage", "DraftResumeLoadFailed"]) {
     calls.state[name] = [];
     context[`set${name}`] = value => calls.state[name].push(value);
   }
@@ -110,6 +112,69 @@ test("retomar el mismo assessment conserva la oferta y el paso guardados aunque 
   assert.deepEqual(fixture.snapshot, originalSnapshot, "la hidratación no modifica el snapshot original");
   assert.equal(context.restoredDraftSnapshotRef.current, null, "el snapshot temporal se consume al completar la restauración");
   assert.deepEqual(calls.hydration, [false]);
+});
+
+test("retomar un iPhone con AUCO iniciado conserva 48 cuotas aunque la oferta actual solo muestre 24", async () => {
+  for (const auco of [{ state: "READY", ticketActive: true }, { state: "FACE_PENDING" },
+    { state: "SIGN_PENDING" }, { state: "SIGNED", signed: true }]) {
+    const fixture = await restoredApprovalFixture({ auco, wizardStep: 4, plazoMeses: "48" });
+    await fixture.submit();
+    assert.deepEqual(fixture.calls.state.PlazoMeses, ["48"], auco.state);
+    assert.deepEqual(fixture.calls.state.FechaPrimerPago, ["2026-12-10"]);
+    assert.equal(fixture.context.pendingDraftFinancialTermsRef.current.plazoMeses, "48");
+    assert.equal(fixture.calls.state.DataCreditoApproval[0].offer.installmentCount, 24);
+    assert.deepEqual(fixture.calls.hydration, [false]);
+  }
+  for (const [platform, state] of [["IPHONE", "READY"], ["ANDROID", "SIGNED"]]) {
+    const fixture = await restoredApprovalFixture({ auco: { state }, plazoMeses: "48" });
+    fixture.result.platform = platform;
+    await fixture.submit();
+    assert.deepEqual(fixture.calls.state.PlazoMeses, ["24"]);
+  }
+});
+
+test("un plazo de AUCO ausente o inválido detiene la restauración en vez de inventar cuotas", async () => {
+  for (const plazoMeses of ["", "0", "3.5", "61"]) {
+    const fixture = await restoredApprovalFixture({ auco: { state: "SIGN_PENDING" }, plazoMeses });
+    await fixture.submit();
+    assert.deepEqual(fixture.calls.state.PlazoMeses, []);
+    assert.deepEqual(fixture.calls.state.DataCreditoApproval, []);
+    assert.match(fixture.calls.state.Notice[0].text, /plazo guardado de AUCO/);
+    assert.deepEqual(fixture.calls.state.DraftResumeLoadFailed, [true]);
+    assert.deepEqual(fixture.calls.hydration, [false]);
+  }
+});
+
+test("el iPhone recupera el plazo, la inicial y la fecha del folio verificado sin copiar valores de otra venta", async () => {
+  const source = await readProjectFile("app/dashboard/creditos/credit-factory-console.tsx");
+  const restore = sourceBlock(source, 'const payloadPlatform = value("plataformaDispositivo")', "setFirmaSeguroSignedCorrectionFrequency(");
+  const script = ts.transpileModule(restore + "\n({ restoredInstallments, restoredFirstPaymentDate, restoredPaymentFrequency, signedPlan });", {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const factory = jiti("../lib/credit-factory.ts");
+  const { hasStartedAucoProcess } = jiti("../lib/auco/summary.ts");
+  const payload = { plataformaDispositivo: "IPHONE", valorEquipoTotal: "3200000", plazoMeses: "24",
+    cuotaInicial: "1050000", fechaPrimerPago: "2026-12-30", frecuenciaPago: "MENSUAL" };
+  const remission = { numeroCuotas: 48, valorVenta: 3200000, valorInicial: 960000, valorCuota: 95600,
+    fechaPrimerPago: "2027-01-02", frecuenciaPago: "QUINCENAL" };
+  const signed = { state: "SIGNED", signed: true, identityApproved: true, financialTermsChecksum: "test", remission };
+  const run = (assigned, changes = {}) => runInNewContext(script, {
+    hasStartedAucoProcess, assigned, devicePlatform: "android", plazoMeses: "6",
+    value: key => ({ ...payload, ...changes })[key] ?? "", iphonePlanDefaultsLockedRef: { current: false },
+    MAX_CREDIT_INSTALLMENTS: factory.MAX_CREDIT_INSTALLMENTS, parseCreditInstallmentSelection: factory.parseCreditInstallmentSelection,
+  });
+  const result = run(signed);
+  assert.equal(result.restoredInstallments, "48");
+  assert.equal(result.restoredFirstPaymentDate, remission.fechaPrimerPago);
+  assert.equal(result.restoredPaymentFrequency, remission.frecuenciaPago);
+  assert.equal(result.signedPlan.valorInicial, remission.valorInicial);
+  assert.equal(run({ state: "SIGN_PENDING" }).restoredInstallments, "24");
+  assert.throws(() => run({ state: "SIGN_PENDING" }, { plazoMeses: "" }), /verificar el plan/);
+  assert.throws(() => run(signed, { valorEquipoTotal: "1000000" }), /verificar el plan/);
+  for (const change of [{ identityApproved: false }, { financialTermsChecksum: "" }, { remission: null }]) {
+    assert.throws(() => run({ ...signed, ...change }), /verificar el plan/);
+  }
+  assert.equal(run(signed, { plataformaDispositivo: "ANDROID" }).restoredInstallments, "24");
 });
 
 test("la marca de renovación sigue exigiendo términos vigentes si cambia la solicitud o el assessment", async () => {
