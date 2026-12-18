@@ -1,5 +1,5 @@
 import "server-only";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import prisma from "@/lib/prisma";
 import { getCreditApprovalDetail, type ApprovalDatabase } from "@/lib/credit-approval";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
@@ -86,10 +86,10 @@ export async function initialPdf(id:number) {
   return Buffer.from(ctx.initial.signedDocumentBase64,"base64");
 }
 
-async function save(target:Row, state:Phase, receipt:Receipt, creditId:number) {
+async function save(target:Row, state:Phase, receipt:Receipt, creditId:number, db: ApprovalDatabase=prisma) {
   const revision = target.revision + 1;
   const sealed = sealReceipt({...target,state,revision},receipt);
-  const [saved] = await prisma.$queryRawUnsafe<ReissueRow[]>(`
+  const [saved] = await db.$queryRawUnsafe<ReissueRow[]>(`
     UPDATE public."AucoApprovalReissue"
       SET "state"=$1,"revision"="revision"+1,"sealed"=$2,"updatedAt"=now(),
         "faceHash"=$3,"docHash"=$4,"completedAt"=$5::timestamptz
@@ -102,7 +102,9 @@ async function save(target:Row, state:Phase, receipt:Receipt, creditId:number) {
   return {...saved,creditoId:null};
 }
 
-async function advance(ctx:Context, operation:ReissueRow, start:boolean) {
+type Operation = Row & { creditoId: number; requestedByUserId: number };
+async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Receipt)=>Promise<Row>) {
+  const start = !!reserve;
   const { source, phone } = ctx;
   const original = source.original;
   const signed = source.receipt;
@@ -125,7 +127,11 @@ async function advance(ctx:Context, operation:ReissueRow, start:boolean) {
   },{
     api:createAucoCreditClient(keys),whatsapp:true,
     authorize:async()=>{ if(!start) await confirmOrganization(keys); },
-    save:(target,state,data)=>save(target,state,data,operation.creditoId),
+    save:async(target,state,data)=>{
+      if(target.state!=="READY")return save(target,state,data,operation.creditoId);
+      if(!reserve || state!=="FACE_RESERVED")throw new ReissueError(stale);
+      return reserve(data);
+    },
     alerted:async row=>await hasAlerts(prisma,source.row) || await hasAlerts(prisma,row),
     verify:verifyAucoPdf,
   });
@@ -138,33 +144,42 @@ export async function changeReissue(id:number, actor:Actor, body:ReissueAction) 
   const lock=await tryAcquireSolicitudOperationLock(before.initial.id);
   if(!lock)throw new ReissueError("Hay una operación en curso. Actualiza el expediente.");
   try {
-    const start=body.action==="send";
-    if(start) await confirmOrganization(productionKeys());
-    const {ctx,operation}=await prisma.$transaction(async db=>{
-      const ctx=await load(db,id,true);
-      if(!ctx || ctx.initial.id!==before.initial.id)throw new ReissueError(stale);
+    const verify = (ctx: Context) => {
       const allowed=summary(ctx,actor);
-      if(!/^[a-f0-9]{64}$/.test(body.proof) || !timingSafeEqual(Buffer.from(allowed.proof),Buffer.from(body.proof)))
+      if(ctx.initial.id!==before.initial.id || !/^[a-f0-9]{64}$/.test(body.proof) ||
+          !timingSafeEqual(Buffer.from(allowed.proof),Buffer.from(body.proof))) throw new ReissueError(stale);
+      return allowed;
+    };
+    if(body.action==="refresh") {
+      const ctx=await load(prisma,id);
+      if(!ctx || !verify(ctx).canRefresh || !ctx.pending)throw new ReissueError(stale);
+      await advance(ctx,ctx.pending);
+    } else {
+      if(!verify(before).canSend || !body.confirmed || body.reason.trim().length<5 || body.reason.length>500)
         throw new ReissueError(stale);
-      if(body.action==="refresh"){
-        if(!allowed.canRefresh || !ctx.pending)throw new ReissueError(stale);
-        return {ctx,operation:ctx.pending};
-      }
-      if (!allowed.canSend || !body.confirmed || !body.reason.trim() || body.reason.length<5 || body.reason.length>500)
-        throw new ReissueError(stale);
-      const detail=await getCreditApprovalDetail(db,id,actor);
-      if(detail.capabilities.correctionBlockedReason || !detail.document.available ||
-        detail.document.processUuid!==ctx.current.processUuid || detail.review.revision!==ctx.credit.revision)
-        throw new ReissueError(stale);
-      const [operation]=await db.$queryRawUnsafe<ReissueRow[]>(`
-        INSERT INTO public."AucoApprovalReissue"
-          ("creditoId","draftId","previousProcessUuid","requestedByUserId","reason","sourceHash")
-        VALUES ($1,$2,$3::uuid,$4,$5,$6) RETURNING *`,id,ctx.initial.id,ctx.current.processUuid,
-        actor.id,body.reason,ctx.source.original.sha);
-      if(!operation)throw new ReissueError(stale);
-      return {ctx,operation};
-    },{timeout:20000});
-    await advance(ctx,operation,start);
+      await confirmOrganization(productionKeys());
+      // READY exists only in memory until we can commit its first reservation.
+      // The provider must never be contacted before that transaction commits.
+      const operation: Operation = {
+        processUuid:randomUUID(),draftId:before.initial.id,creditoId:id,requestedByUserId:actor.id,
+        state:"READY",revision:0,sealed:null,completedAt:null,faceHash:null,docHash:null,ticketHash:null,mobileHash:null,
+      };
+      await advance(before,operation,receipt=>prisma.$transaction(async db=>{
+        const ctx=await load(db,id,true);
+        if(!ctx || !verify(ctx).canSend)throw new ReissueError(stale);
+        const detail=await getCreditApprovalDetail(db,id,actor);
+        if(detail.capabilities.correctionBlockedReason || !detail.document.available ||
+          detail.document.processUuid!==ctx.current.processUuid || detail.review.revision!==ctx.credit.revision)
+          throw new ReissueError(stale);
+        const [inserted]=await db.$queryRawUnsafe<ReissueRow[]>(`
+          INSERT INTO public."AucoApprovalReissue"
+            ("creditoId","draftId","previousProcessUuid","requestedByUserId","reason","sourceHash","processUuid")
+          VALUES ($1,$2,$3::uuid,$4,$5,$6,$7::uuid) RETURNING *`,id,ctx.initial.id,ctx.current.processUuid,
+          actor.id,body.reason,ctx.source.original.sha,operation.processUuid);
+        if(!inserted)throw new ReissueError(stale);
+        return save(inserted,"FACE_RESERVED",receipt,id,db);
+      },{timeout:20000}));
+    }
     return await inspectAucoReissue(id,actor);
   } finally { await lock.release(); }
 }
@@ -181,6 +196,6 @@ export async function reconcileReissue(hash:string,kind:"document"|"veriface") {
   try {
     const ctx=await load(prisma,item.creditoId);
     if(ctx?.valid && ctx.pending?.processUuid===item.processUuid && active(ctx.pending.state) &&
-        ctx.pending[column]===hash)await advance(ctx,ctx.pending,false);
+        ctx.pending[column]===hash)await advance(ctx,ctx.pending);
   } finally { await lock.release(); }
 }

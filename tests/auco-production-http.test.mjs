@@ -350,6 +350,17 @@ for (const redirected of [false,true]) test(redirected
         delivery.push("sign");return {code:"NEWPDF0123",signerId:""};
       };
       modulesAU["./verify"].verifyAucoPdf=async()=>Buffer.from("%PDF-second-checked");
+      // A failed reservation rolls the entire revision back, including invalidation of the OK.
+      await db.exec(`CREATE FUNCTION fail_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'SYNTHETIC_RESERVATION_FAILURE'; END $$;
+        CREATE TRIGGER abort_reservation BEFORE UPDATE ON "AucoApprovalReissue"
+          FOR EACH ROW WHEN (NEW."state"='FACE_RESERVED') EXECUTE FUNCTION fail_reservation();`);
+      assert.equal((await again(requestAgain)).status,503);
+      assert.deepEqual(delivery,[]);
+      assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "AucoApprovalReissue"')).length,0);
+      assert.equal((await adapter.$queryRawUnsafe('SELECT * FROM "CreditApprovalReview"'))[0].status,"APPROVED");
+      assert.equal((await (await again()).json()).proof,requestAgain.proof);
+      await db.exec('DROP TRIGGER abort_reservation ON "AucoApprovalReissue"');
       const submitted=await (await again(requestAgain)).json();
       assert.equal(submitted.state,"FACE_PENDING",JSON.stringify(submitted));
       assert.equal((await again(requestAgain)).status,409);

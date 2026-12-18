@@ -172,7 +172,8 @@ function CreditForm({ creditId, clientName, disabled = false, onBusyChange, onUp
     {info?.previous && <a className="fp-ui-button is-secondary" download href={`${url}?original=1`}><Download size={16} aria-hidden="true" />Descargar folio inicial</a>}
     {editing && info?.canSend && <form className="max-w-2xl space-y-3" onSubmit={event => { event.preventDefault(); void run("send"); }}>
       <p>AUCO solicitará una nueva validación facial y, si la aprueba, enviará el folio al mismo chat para firmar. Solo el cliente debe ingresar su código en AUCO.</p>
-      <p className="rounded-[var(--fp-radius-sm)] bg-[var(--fp-amber-soft)] p-3">El envío puede consumir nuevos procesos. Se conservarán ambas versiones del folio sin cambiar la venta ni sus condiciones.</p>
+      <p>Se conservarán ambas versiones del folio sin cambiar la venta ni sus condiciones.</p>
+      <p className="rounded-[var(--fp-radius-sm)] bg-[var(--fp-amber-soft)] p-3">El envío puede consumir nuevos procesos. La liquidación quedará bloqueada hasta que se verifique la firma y se dé un nuevo OK. Si se exige grabación de llamada, tendrás que adjuntarla para la nueva revisión.</p>
       <label className="block font-semibold">Motivo de la nueva firma
         <textarea className="fp-ui-input mt-1 block min-h-24 w-full p-3 text-base" required rows={3} minLength={5} maxLength={500}
           placeholder="Describe qué debe corregir el cliente" disabled={disabled} value={reason}
