@@ -44,7 +44,13 @@ async function specimen(variant) {
     doc.text(signer.name,180,194).text("Foto",180,210);
     doc.text("Número de documento: "+signer.code,50,410);
     doc.fontSize(9).text("Hash del documento: "+stamp,50,441);
-    if(variant!=="photo")doc.image(png,63.4,186.5,{width:96,height:170.5});
+    if (variant === "letter-portrait") {
+      doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
+    } else if (variant === "distorted-portrait") {
+      doc.image(png, 63.3, 183.3, { width: 98.4, height: 166.1 });
+    } else if (variant !== "photo") {
+      doc.image(png, 63.4, 186.5, { width: 96, height: 170.5 });
+    }
     if(variant==="initials") doc.text("CS",90,240);
     if(variant==="annex") doc.addPage();
   }
@@ -71,9 +77,16 @@ test("valida el certificado, foto, seis marcas y seis sellos sobre datos sintét
   for(const patch of [{code:"INCORRECTO"},{name:"OTRA PERSONA"},{identification:"1000000001"}]){
     await assert.rejects(verifyVisible(original,signed,{...signer,...patch}),/REVIEW/);
   }
-  for(const variant of ["extra","missing","hash","photo","initials","annex"]){
+  for(const variant of ["extra","missing","hash","photo","initials","annex","distorted-portrait"]){
     await assert.rejects(verifyVisible(original,await specimen(variant),signer),/REVIEW/,variant);
   }
+});
+
+test("valida el retrato de AUCO en la variante compacta del certificado carta", async () => {
+  const result = await verifyVisible(await specimen(), await specimen("letter-portrait"), signer);
+  assert.equal(result.certificatePhoto, true);
+  assert.equal(result.markedPages, 6);
+  assert.equal(result.stampedPages, 6);
 });
 
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{

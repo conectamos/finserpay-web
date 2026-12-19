@@ -53,8 +53,8 @@ const incomplete = {
   attempts: [earlier, approved],
 };
 
-test("AUCO permite reintentar cuando el último intento aprobado está incompleto y el OCR coincide, solo por GET", async () => {
-  let reply = incomplete;
+function faceRestartClient(initial = incomplete) {
+  let reply = initial;
   const requests = [];
   const config = { productionAucoEnabled: () => true };
   const retry = compile("face-retry", { "node:crypto": crypto });
@@ -67,7 +67,11 @@ test("AUCO permite reintentar cuando el último intento aprobado está incomplet
       return Response.json(reply);
     },
   });
-  const client = createAucoCreditClient(keys);
+  return { client: createAucoCreditClient(keys), requests, replyWith(value) { reply = value; } };
+}
+
+test("AUCO permite reintentar cuando el último intento aprobado está incompleto y el OCR coincide, solo por GET", async () => {
+  const { client, requests, replyWith } = faceRestartClient();
   assert.equal(await client.inspectFaceRestart(query), true);
   for (const patch of [
     { finish: false },
@@ -85,18 +89,85 @@ test("AUCO permite reintentar cuando el último intento aprobado está incomplet
     { attempts: [earlier, { ...approved, photo: "https://synthetic.invalid/photo",
       identificationCardBack: "https://synthetic.invalid/back" }] },
   ]) {
-    reply = { ...incomplete, ...patch };
+    replyWith({ ...incomplete, ...patch });
     assert.equal(await client.inspectFaceRestart(query), false, JSON.stringify(patch));
   }
   for (const patch of [
     { custom: { reference: "b905583a-2fdb-42b1-8ed0-f82db5cc23ff" } },
     { phone: "+573000000001" }, { identificationNumber: "987654321" }, { email: "otro@demo.local" },
   ]) {
-    reply = { ...incomplete, ...patch };
+    replyWith({ ...incomplete, ...patch });
     await assert.rejects(client.inspectFaceRestart(query), /AUCO_MISMATCH/);
   }
-  reply = { ...incomplete, attempts: [earlier, { ...approved, identificationCardData: null }] };
+  replyWith({ ...incomplete, attempts: [earlier, { ...approved, identificationCardData: null }] });
   await assert.rejects(client.inspectFaceRestart(query), /AUCO_SCHEMA/);
+  assert.ok(requests.every(({ url, options }) => url.origin === origin && url.pathname === "/v1.5/ext/veriface" &&
+    url.searchParams.get("code") === oldFace && options.method === "GET" && !options.body && options.headers.Authorization === keys.puk));
+});
+
+test("una selfie aprobada después de múltiples rostros permite solo un reinicio con captura completa", async () => {
+  const previous = {
+    ...earlier,
+    errorMessages: [{ key: "FACE", error: "error_multiple_faces" }],
+  };
+  const selfieOnly = {
+    date: approved.date,
+    successful: true,
+    photo: "https://synthetic.invalid/successful-selfie",
+  };
+  const split = { ...incomplete, attempts: [previous, selfieOnly] };
+  const { client, requests, replyWith } = faceRestartClient(split);
+  assert.equal(await client.inspectFaceRestart(query), true);
+  const face = await client.getFace(query);
+  assert.equal(face.status, "REVIEW", "Las capturas de dos intentos no aprueban la identidad");
+  assert.deepEqual(Object.keys(face), ["status"]);
+
+  const withAttempts = (first = previous, second = selfieOnly) => ({ ...split, attempts: [first, second] });
+  const denied = [
+    ["alerta en el proceso", { ...split, signals: [{ severity: "ALERT" }] }],
+    ["alerta en el intento anterior", withAttempts({ ...previous, signals: [{ severity: "ALERT" }] })],
+    ["alerta en el intento aprobado", withAttempts(previous, { ...selfieOnly, signals: [{ severity: "ALERT" }] })],
+    ["dos errores en el mismo intento", withAttempts({ ...previous, errorMessages: [
+      ...previous.errorMessages, { key: "FACE", error: "error_multiple_faces" },
+    ] })],
+    ["error de captura distinto", withAttempts({ ...previous, errorMessages: earlier.errorMessages })],
+    ["otro intento anterior", { ...split, attempts: [
+      { ...previous, date: "2026-01-01T10:28:30Z" }, previous, selfieOnly,
+    ] }],
+    ["validación manual del proveedor", { ...split, emailValidated: keys.creator }],
+    ["documento distinto en OCR del proceso", { ...split, ocrData: { ...ocr, documentNumber: "987654321" } }],
+    ["nombre distinto en OCR del proceso", { ...split, ocrData: { ...ocr, fullName: "OTRA PERSONA" } }],
+    ["documento distinto del primer intento", withAttempts({ ...previous,
+      identificationCardData: { ...ocr, documentNumber: "987654321" } })],
+    ["nombre distinto del primer intento", withAttempts({ ...previous,
+      identificationCardData: { ...ocr, fullName: "OTRA PERSONA" } })],
+    ["falta el OCR anterior", withAttempts({ ...previous, identificationCardData: undefined })],
+    ["OCR anterior sin apellido", withAttempts({ ...previous,
+      identificationCardData: { ...ocr, surname: undefined } })],
+    ["falta frente de la captura anterior", withAttempts({ ...previous, identificationCardFront: undefined })],
+    ["falta reverso de la captura anterior", withAttempts({ ...previous, identificationCardBack: undefined })],
+    ["falta selfie de la captura anterior", withAttempts({ ...previous, photo: undefined })],
+    ["falta selfie del intento aprobado", withAttempts(previous, { ...selfieOnly, photo: undefined })],
+    ["selfie anterior reutilizada", withAttempts(previous, { ...selfieOnly, photo: previous.photo })],
+    ["la cronología no es inequívoca", withAttempts({ ...previous, date: selfieOnly.date })],
+  ];
+  for (const [label, response] of denied) {
+    replyWith(response);
+    const allowed = await client.inspectFaceRestart(query).catch(error => {
+      assert.equal(error.message, "AUCO_SCHEMA", label);
+      return false;
+    });
+    assert.equal(allowed, false, label);
+  }
+  for (const response of [
+    { ...split, custom: { reference: "b905583a-2fdb-42b1-8ed0-f82db5cc23ff" } },
+    { ...split, name: "OTRA PERSONA" },
+    { ...split, identificationNumber: "987654321" },
+    { ...split, phone: "+573000000001" },
+  ]) {
+    replyWith(response);
+    await assert.rejects(client.inspectFaceRestart(query), /AUCO_MISMATCH/);
+  }
   assert.ok(requests.every(({ url, options }) => url.origin === origin && url.pathname === "/v1.5/ext/veriface" &&
     url.searchParams.get("code") === oldFace && options.method === "GET" && !options.body && options.headers.Authorization === keys.puk));
 });
