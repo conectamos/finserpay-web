@@ -395,6 +395,43 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
   }
 
+  async function inspectFaceRestart(input: FaceQuery): Promise<boolean> {
+    if (input.channel !== "whatsapp") return false;
+    const data = await readFace(input);
+    if (data.status !== "APPROVED" || data.finish !== true || data.emailValidated ||
+        typeof data.hash !== "string" || !data.hash || !Array.isArray(data.attempts) ||
+        ![2, 3].includes(data.attempts.length)) return false;
+
+    const attempts = data.attempts.map(object);
+    const approved = attempts.find(attempt => attempt.successful === true);
+    const approvedAt = attemptTime(approved?.date);
+    if (!approved || !Number.isFinite(approvedAt) || approved.errorMessages != null &&
+        (!Array.isArray(approved.errorMessages) || approved.errorMessages.length > 0) ||
+        [data, ...attempts].some(({ signals }) => signals != null &&
+          (!Array.isArray(signals) || signals.some(signal => object(signal).severity !== "INFO")))) return false;
+
+    // Recognize capture failures, and require AUCO to confirm the same identity
+    // on the successful attempt even though its image references are incomplete.
+    for (const attempt of attempts) {
+      if (attempt === approved) continue;
+      const errors = attempt.errorMessages;
+      if (attempt.successful !== false || !(attemptTime(attempt.date) < approvedAt) ||
+          !Array.isArray(errors) || errors.length !== 1) return false;
+      const { key, error } = object(errors[0]);
+      if ((key !== "ID_FRONT" || error !== "error_identification_not_document") &&
+          (key !== "FACE" || error !== "error_photo_not_face")) return false;
+    }
+    const { identificationCardFront, identificationCardBack, photo } = approved;
+    return hasFaceImage(identificationCardFront) &&
+      (identificationCardBack == null || photo == null) &&
+      (identificationCardBack == null || hasFaceImage(identificationCardBack)) && (photo == null || hasFaceImage(photo)) &&
+      [data.ocrData, approved.identificationCardData].map(object).every(ocr =>
+        typeof ocr.fullName === "string" && ocr.fullName.trim() && typeof ocr.name === "string" &&
+        typeof ocr.givenNames === "string" && ocr.givenNames.trim() && typeof ocr.surname === "string" && ocr.surname.trim() &&
+        matchesOcrNumber(ocr.documentNumber, input.documentNumber) &&
+        matchesOcrName(ocr, input.name, input.documentNumber, data.name));
+  }
+
   async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean }) {
     const { documentNumber, name, surnameReviewDigest } = input;
     const data = await readFace(input);
@@ -535,7 +572,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { signed: !review && signatures.length === 1, review };
   }
 
-  return { createFace, getFace, inspectSurname, uploadDocument, getDocument, getRoadmap };
+  return { createFace, getFace, inspectSurname, inspectFaceRestart, uploadDocument, getDocument, getRoadmap };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

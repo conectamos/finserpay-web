@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import * as crypto from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { PGlite } from "@electric-sql/pglite";
+import { createJiti } from "jiti";
+import ts from "typescript";
+import { aucoFolioFixture } from "./helpers/auco-production-folio.mjs";
+
+function compile(name, dependencies, globals = {}) {
+  const file = new URL("../lib/auco/" + name + ".ts", import.meta.url);
+  const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  });
+  const exports = {};
+  runInNewContext(outputText, {
+    exports, Buffer, URL, AbortSignal, TextDecoder,
+    require(name) {
+      assert.ok(Object.hasOwn(dependencies, name), "Dependencia inesperada: " + name);
+      return dependencies[name];
+    },
+    ...globals,
+  }, { filename: fileURLToPath(file) });
+  return exports;
+}
+
+const origin = "https://api.auco.ai";
+const keys = { creator: "owner@demo.local", puk: "puk_" + "q".repeat(32), prk: "prk_" + "p".repeat(32) };
+const phone = "+573000000000";
+const oldFace = "B".repeat(16);
+const newFace = "C".repeat(16);
+const name = "ANA GOMEZ DE PRUEBA";
+const identification = "123456789";
+const reference = "12345678-aaaa-42cd-b001-123456789abc";
+const query = { reference, name, documentNumber: identification, channel: "whatsapp", phone, code: oldFace };
+const ocr = { givenNames: "ANA", surname: "GOMEZ DE PRUEBA", name, fullName: "GOMEZ DE PRUEBA ANA",
+  documentNumber: identification };
+const approved = {
+  successful: true, date: "2026-01-01T10:30:00Z",
+  identificationCardFront: "https://synthetic.invalid/front", identificationCardData: ocr,
+};
+const earlier = {
+  successful: false, date: "2026-01-01T10:29:00Z", identificationCardFront: "https://synthetic.invalid/previous-front",
+  identificationCardBack: "https://synthetic.invalid/previous-back", photo: "https://synthetic.invalid/previous-photo",
+  identificationCardData: ocr, errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_document" }],
+};
+const incomplete = {
+  country: "CO", identificationType: "CC", identificationNumber: identification, name, phone,
+  email: keys.creator, code: oldFace, platform: "whatsapp", status: "APPROVED", finish: true,
+  custom: { reference }, createdAt: "2026-01-01T10:28:00Z", hash: "a".repeat(64), ocrData: ocr,
+  attempts: [earlier, approved],
+};
+
+test("AUCO permite reintentar cuando el último intento aprobado está incompleto y el OCR coincide, solo por GET", async () => {
+  let reply = incomplete;
+  const requests = [];
+  const config = { productionAucoEnabled: () => true };
+  const retry = compile("face-retry", { "node:crypto": crypto });
+  const { createAucoCreditClient } = compile("client", {
+    "server-only": {}, "./config": config, "./face-retry": retry, "node:crypto": crypto, "node:buffer": { Buffer },
+  }, {
+    process: { env: {}, versions: { node: "test" } },
+    async fetch(url, options) {
+      requests.push({ url, options });
+      return Response.json(reply);
+    },
+  });
+  const client = createAucoCreditClient(keys);
+  assert.equal(await client.inspectFaceRestart(query), true);
+  for (const patch of [
+    { finish: false },
+    { status: "BLOCKED" },
+    { emailValidated: keys.creator },
+    { signals: [{ severity: "ALERT" }] },
+    { ocrData: { ...ocr, documentNumber: "987654321" } },
+    { ocrData: { ...ocr, surname: "GOMEZ DE PRUEBO" } },
+    { attempts: [{ ...earlier, date: "2026-01-01T10:31:00Z" }, approved] },
+    { attempts: [{ ...earlier, successful: true }, approved] },
+    { attempts: [earlier, { ...approved, identificationCardData: { ...ocr, documentNumber: "987654321" } }] },
+    { attempts: [earlier, { ...approved, signals: [{ severity: "ALERT" }] }] },
+    { attempts: [earlier, { ...approved, identificationCardFront: null }] },
+    { attempts: [{ ...earlier, errorMessages: [{ key: "ID_FRONT", error: "error_document_number_mismatch" }] }, approved] },
+    { attempts: [earlier, { ...approved, photo: "https://synthetic.invalid/photo",
+      identificationCardBack: "https://synthetic.invalid/back" }] },
+  ]) {
+    reply = { ...incomplete, ...patch };
+    assert.equal(await client.inspectFaceRestart(query), false, JSON.stringify(patch));
+  }
+  for (const patch of [
+    { custom: { reference: "b905583a-2fdb-42b1-8ed0-f82db5cc23ff" } },
+    { phone: "+573000000001" }, { identificationNumber: "987654321" }, { email: "otro@demo.local" },
+  ]) {
+    reply = { ...incomplete, ...patch };
+    await assert.rejects(client.inspectFaceRestart(query), /AUCO_MISMATCH/);
+  }
+  reply = { ...incomplete, attempts: [earlier, { ...approved, identificationCardData: null }] };
+  await assert.rejects(client.inspectFaceRestart(query), /AUCO_SCHEMA/);
+  assert.ok(requests.every(({ url, options }) => url.origin === origin && url.pathname === "/v1.5/ext/veriface" &&
+    url.searchParams.get("code") === oldFace && options.method === "GET" && !options.body && options.headers.Authorization === keys.puk));
+});
+
+const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("../", import.meta.url)) }, fsCache: false });
+const load = name => jiti.import("../lib/" + name + ".ts");
+const record = await load("auco/record");
+const contract = await load("credit-amortization-contract");
+const evidence = await load("auco/evidence");
+const errors = await load("credit-approval-errors");
+const { calculateFrenchAmortization } = await load("credit-amortization");
+
+test("la ruta de reintento exige sesión nominal, origen y confirmación ligados a la solicitud", async () => {
+  const site = "https://finser.test";
+  const proof = "1787970100000." + "a".repeat(64);
+  const calls = [];
+  let nominal = { id: 17, nombre: "Analista" };
+  let shared;
+  const http = compile("../analyst-center-http", {
+    "server-only": {}, "next/server": { NextResponse: Response },
+    "@/lib/auth": { getNominalApprovalWorkspaceSessionUser: async () => nominal },
+    "@/lib/approval-shared-session": { getApprovalSharedRequestActor: async () => shared },
+    "@/lib/credit-approval-errors": errors,
+    "@/lib/approval-operations-read": { OperationalCaseReadError: class extends Error {} },
+  });
+  const route = compile("../../app/api/aprobaciones/centro/auco/[id]/nuevo-intento/route", {
+    "@/lib/analyst-center-http": http,
+    "@/lib/auco/config": { origin: site },
+    "@/lib/auco/face-restart": {
+      inspectAucoFaceRestart: async (...args) => {
+        calls.push(["inspect", ...args]);
+        return { available: true, suffix: "0000", proof };
+      },
+      restartAucoFace: async (...args) => {
+        calls.push(["restart", ...args]);
+        return { state: "FACE_PENDING" };
+      },
+    },
+    "@/lib/credit-approval-errors": errors,
+  }, { Response });
+  const confirmed = JSON.stringify({ proof, confirm: true });
+  async function request(method, { id = "71", suffix = "", body = confirmed, headers = {} } = {}) {
+    const target = site + "/api/aprobaciones/centro/auco/" + id + "/nuevo-intento" + suffix;
+    const response = await route[method](new Request(target, { method,
+      headers: { origin: site, "sec-fetch-site": "same-origin", "content-type": "application/json", ...headers },
+      body: method === "POST" ? body : undefined,
+    }), { params: Promise.resolve({ id }) });
+    assert.equal(response.headers.get("cache-control"), "private, no-store, max-age=0");
+    assert.equal(response.headers.get("vary"), "Cookie");
+    return response;
+  }
+  for (const method of ["GET", "POST"]) {
+    nominal = undefined;
+    assert.equal((await request(method)).status, 401);
+    nominal = { id: 17, nombre: "Analista" };
+    shared = { id: 17 };
+    assert.equal((await request(method)).status, 403);
+    shared = undefined;
+    assert.equal((await request(method, { id: "071" })).status, 400);
+    assert.equal((await request(method, { suffix: "?phone=%2B573000000001" })).status, 400);
+  }
+  for (const [parameters, status] of [
+    [{ headers: { origin: "https://otro.invalid" } }, 403],
+    [{ headers: { "sec-fetch-site": "same-site" } }, 403],
+    [{ headers: { "content-type": "text/plain" } }, 400],
+    [{ body: JSON.stringify({ proof, confirm: true, phone }) }, 400],
+    [{ body: JSON.stringify({ proof, confirm: false }) }, 400],
+    [{ body: " ".repeat(200) + confirmed }, 400],
+  ]) assert.equal((await request("POST", parameters)).status, status);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await (await request("GET")).json(), { available: true, suffix: "0000", proof });
+  assert.deepEqual(await (await request("POST")).json(), { state: "FACE_PENDING" });
+  assert.deepEqual(calls, [["inspect", 71, 17], ["restart", 71, 17, proof]]);
+});
+
+function draftFixture() {
+  const { row, credit } = aucoFolioFixture();
+  row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
+  const draft = { ...row, imei: row.payload.imei };
+  const financialTermsSeal = contract.createFinancingTermsSeal({
+    folio: credit.folio, documento: row.clienteDocumento,
+    contrato: { ...row.payload, tipoDocumento: row.payload.clienteTipoDocumento },
+    amortizacion: calculateFrenchAmortization({
+      calculoVersion: credit.calculoVersion, valorVenta: credit.valorEquipoTotal, cuotaInicial: credit.cuotaInicial,
+      numeroCuotas: credit.plazoMeses, frecuenciaPago: credit.frecuenciaPago, fechaPrimerPago: credit.fechaPrimerPago,
+      tasaInteresEa: credit.tasaInteresEa, fianzaCuotaPorcentaje: credit.fianzaCuotaPorcentaje,
+      seguroCuotaPorcentaje: credit.seguroCuotaPorcentaje,
+    }),
+    parametros: { fianzaTotalPorcentaje: 75, fianzaModalidad: "TOTAL_CREDITO", fianzaFuente: "TEST",
+      tasaPeriodoDecimales: 12, redondeoComercial: { modo: "PISO", multiplo: 50 } },
+  });
+  const startedAt = Date.now() - 10000;
+  const receipt = {
+    startedAt, actorId: row.usuarioId, contactAuthorizedAt: startedAt, channel: "whatsapp",
+    fingerprint: record.fingerprint(draft), face: oldFace, documentNumber: draft.clienteDocumento,
+    fullName: credit.clienteNombre, email: credit.clienteCorreo, phone: "+57" + credit.clienteTelefono,
+    snapshot: { ...draft.payload, financialTermsSeal, aucoFolio: credit.folio },
+  };
+  const prepared = {
+    fingerprint: receipt.fingerprint, snapshot: receipt.snapshot,
+    signer: { phone: receipt.phone, identification: receipt.documentNumber, name: receipt.fullName, email: receipt.email },
+    render: async () => assert.fail("El reintento facial no prepara un folio"),
+  };
+  return { draft, receipt, prepared };
+}
+
+test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borrador existente", async t => {
+  const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
+  process.env.AUCO_PRODUCTION_STORAGE_KEY = crypto.randomBytes(32).toString("base64url");
+  const db = new PGlite();
+  t.after(async () => {
+    if (key === undefined) delete process.env.AUCO_PRODUCTION_STORAGE_KEY;
+    else process.env.AUCO_PRODUCTION_STORAGE_KEY = key;
+    await db.close();
+  });
+  await db.waitReady;
+  t.mock.method(globalThis, "fetch", () => assert.fail("No se permite tráfico externo"));
+  await db.exec(`
+    CREATE TABLE "Credito" (id integer PRIMARY KEY);
+    CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
+      "sedeId" integer, "estado" text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
+      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz);
+  `);
+  for (const file of ["setup-auco-webhook.sql", "setup-auco-factory.sql"]) {
+    await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
+  }
+  const prisma = { async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; } };
+  const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
+  const { draft, receipt, prepared } = draftFixture();
+  const id = draft.id;
+  const actor = 72;
+  const calls = [];
+  let locked = false;
+  let providerReady = true;
+  let providerFailure = false;
+  let closeBeforeReservation = false;
+  let providerCode = newFace;
+
+  async function setup(change = {}) {
+    calls.length = 0;
+    locked = providerFailure = closeBeforeReservation = false;
+    providerReady = true;
+    providerCode = newFace;
+    await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
+    await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
+      VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
+    await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
+    let row = await processRow();
+    for (const phase of ["FACE_RESERVED", "FACE_PENDING", "REVIEW"]) {
+      row = await evidence.writeReceipt(prisma, row, phase, { ...receipt, ...change });
+    }
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+      VALUES ($1,'veriface',$2,'APPROVED',true,false)`, [record.digest("aviso original"), row.faceHash]);
+    return row;
+  }
+  const api = {
+    async inspectFaceRestart(input) {
+      assert.equal(input.code, oldFace);
+      assert.equal(input.phone, receipt.phone);
+      return providerReady;
+    },
+    async createFace(input) {
+      const row = await processRow();
+      assert.equal(row.state, "FACE_RESERVED");
+      assert.equal(row.faceHash, null, "La invitación anterior queda desvinculada antes del envío");
+      assert.notEqual(input.reference, row.processUuid);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.name, receipt.fullName);
+      assert.equal(input.channel, "whatsapp");
+      calls.push(input);
+      if (providerFailure) throw Error("Respuesta ambigua");
+      return { code: providerCode };
+    },
+    async uploadDocument() { assert.fail("El reintento facial no envía un folio"); },
+  };
+  const service = compile("face-restart", {
+    "server-only": {}, "node:crypto": crypto,
+    "@/lib/prisma": { default: prisma }, "@/lib/credit-amortization-contract": contract,
+    "@/lib/credit-approval-errors": errors,
+    "@/lib/firmaseguro-storage": { tryAcquireSolicitudOperationLock: async () => {
+      if (locked) return null;
+      locked = true;
+      return { release: async () => { locked = false; } };
+    } },
+    "./record": record, "./evidence": evidence, "./client": { createAucoCreditClient: () => api },
+    "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
+    "./draft": { prepare: async () => prepared },
+    "./server": { confirmOrganization: async () => {
+      if (closeBeforeReservation) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
+    } },
+  }, { process });
+  const inspect = () => service.inspectAucoFaceRestart(id, actor);
+  const restart = (proof, user = actor) => service.restartAucoFace(id, user, proof);
+
+  await t.test("mantiene condiciones financieras, historial e invalida reservas repetidas", async () => {
+    const old = await setup();
+    const view = await inspect();
+    assert.equal(view.available, true);
+    assert.equal(view.suffix, receipt.phone.slice(-4));
+    assert.equal((await processRow()).state, "REVIEW");
+    assert.equal(calls.length, 0);
+    await assert.rejects(restart(view.proof, actor + 1));
+    const results = await Promise.allSettled([restart(view.proof), restart(view.proof)]);
+    assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(calls.length, 1);
+    const current = await processRow();
+    assert.equal(current.state, "FACE_PENDING");
+    assert.equal(current.processUuid, old.processUuid);
+    assert.equal(current.faceHash, record.digest("veriface:" + newFace));
+    assert.equal(current.docHash, null);
+    const actual = record.openReceipt(current);
+    assert.deepEqual(actual.snapshot, receipt.snapshot);
+    assert.equal(actual.fingerprint, receipt.fingerprint);
+    assert.equal(actual.identityAt, undefined);
+    assert.equal(actual.signature, undefined);
+    assert.equal(actual.faceRestart.actorId, actor);
+    assert.equal(actual.faceRestart.previousRevision, old.revision);
+    assert.equal(actual.faceRestart.previousReference, old.processUuid);
+    assert.equal(actual.faceRestart.previousFaceHash, old.faceHash);
+    assert.equal(actual.faceRestart.previousSealed, old.sealed);
+    const audit = await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision');
+    assert.deepEqual(audit.rows.map(row => row.state), ["FACE_RESERVED", "FACE_PENDING", "REVIEW", "FACE_RESERVED", "FACE_PENDING"]);
+    assert.equal((await db.query('SELECT COUNT(*)::int AS total FROM "CreditoBorrador"')).rows[0].total, 1);
+    await assert.rejects(restart(view.proof));
+    assert.equal(calls.length, 1);
+  });
+
+  await t.test("no se envía con firma previa, alertas, cambio de identidad o vencimiento", async () => {
+    for (const change of [
+      { identityAt: Date.now() }, { signature: { code: "D".repeat(10) } },
+      { fingerprint: "distinto" }, { startedAt: Date.now() - 86401000 },
+    ]) {
+      await setup(change);
+      assert.equal((await inspect()).available, false);
+      assert.equal(calls.length, 0);
+    }
+    for (const sql of [
+      'UPDATE "AucoWebhookInbox" SET "needsReview"=true',
+      'UPDATE "CreditoBorrador" SET "currentStep"=3',
+      'UPDATE "CreditoBorrador" SET "expiresAt"=now()-interval \'1 minute\'',
+      'UPDATE "AucoFactoryAudit" SET state=\'SIGN_RESERVED\' WHERE revision=1',
+    ]) {
+      await setup();
+      const { proof } = await inspect();
+      await db.exec(sql);
+      await assert.rejects(restart(proof));
+      assert.equal(calls.length, 0);
+    }
+    await setup();
+    const { proof } = await inspect();
+    providerReady = false;
+    await assert.rejects(restart(proof));
+    providerReady = true;
+    closeBeforeReservation = true;
+    await assert.rejects(restart(proof));
+    assert.equal(calls.length, 0);
+    assert.equal((await processRow()).state, "REVIEW");
+  });
+
+  await t.test("una respuesta ambigua o un código reutilizado impiden cualquier segundo envío", async () => {
+    for (const ambiguous of [true, false]) {
+      await setup();
+      const { proof } = await inspect();
+      providerFailure = ambiguous;
+      if (!ambiguous) providerCode = oldFace;
+      await assert.rejects(restart(proof));
+      assert.equal(calls.length, 1);
+      const after = await processRow();
+      assert.equal(after.faceHash, null);
+      assert.equal(after.docHash, null);
+      assert.equal((await inspect()).available, false);
+      await assert.rejects(restart(proof));
+      assert.equal(calls.length, 1);
+    }
+  });
+});

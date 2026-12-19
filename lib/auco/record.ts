@@ -27,6 +27,15 @@ export type Receipt = {
   ticket?: Grant;
   mobile?: Grant;
   face?: string;
+  // Keep the previous encrypted receipt and correlation in the same audit trail.
+  faceRestart?: {
+    actorId: number;
+    at: number;
+    previousFaceHash: string;
+    previousReference: string;
+    previousRevision: number;
+    previousSealed: string;
+  };
   identityAt?: number;
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.

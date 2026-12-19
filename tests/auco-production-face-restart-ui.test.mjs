@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+
+const source = readFileSync(new URL("../app/dashboard/aprobaciones/approval-operations.tsx", import.meta.url), "utf8");
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+}).outputText;
+const endpoint = "/api/aprobaciones/centro/auco/42/nuevo-intento";
+const now = 1797690000000;
+const offer = { available: true, suffix: "0054", proof: (now + 300000) + "." + "a".repeat(64) };
+const sent = { state: "FACE_PENDING", message: "AUCO aceptó el nuevo intento por WhatsApp." };
+
+function find(tree, type) {
+  if (Array.isArray(tree)) return tree.flatMap(child => find(child, type));
+  if (!tree?.props) return [];
+  return [...(tree.type === type ? [tree.props] : []), ...find(tree.props.children, type)];
+}
+
+function mount(props = {}) {
+  const values = [], effects = [], requests = [], updates = [], busy = [];
+  let cursor = 0, mapIndex = 0, view, clock = now;
+  const jsx = (type, props) => ({ type, props });
+  const react = {
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in values)) values[i] = initial;
+      return [values[i], next => { values[i] = next; }];
+    },
+    useRef(initial) { return values[cursor++] ??= { current: initial }; },
+    useEffect(effect, dependencies) {
+      const i = mapIndex++;
+      const prior = effects[i];
+      if (prior?.dependencies.every((x, j) => x === dependencies[j])) return;
+      prior?.cleanup?.();
+      effects[i] = { dependencies, cleanup: effect() };
+    },
+  };
+  const deps = {
+    react, "react/jsx-runtime": { jsx, jsxs: jsx }, "lucide-react": {},
+    "@/app/_components/finser-ui": { Button: "Button" },
+    "@/app/_components/finser-confirm-dialog": { default: "ConfirmDialog" },
+    "./approval-operations.module.css": {}, "./auco-credit-reissue": {},
+    "./credit-welcome-voice-result": {}, "./centro/analyst-center": {},
+  };
+  const exports = {};
+  runInNewContext(compiled, {
+    exports, AbortController, AbortSignal, Date: { now: () => clock }, Intl,
+    require(name) {
+      assert.ok(Object.hasOwn(deps, name), `Dependencia no registrada ${name}`);
+      return deps[name];
+    },
+    fetch: (url, options) => new Promise((resolve, reject) => requests.push({
+      url, options, reject, reply(data, status) { resolve({ status, ok: status < 400, json: async () => data }); },
+    })),
+  });
+  const input = {
+    draftId: 42, onBusyChange: value => busy.push(value),
+    onUpdated: async (_signal, message) => updates.push(message), ...props,
+  };
+  function render() {
+    cursor = 0;
+    mapIndex = 0;
+    view = exports.AnalystAucoFaceRestart(input);
+  }
+  const button = text => find(view, "Button").find(node => node.children === text);
+  const dialog = () => find(view, "ConfirmDialog")[0];
+  async function settle() { await setImmediate(); render(); }
+  render();
+  return {
+    requests, updates, busy, button, dialog, render, settle,
+    setTime: value => { clock = value; },
+    reply: async (result, status = 200) => { requests.at(-1).reply(result, status); await settle(); },
+    click(label) { button(label).onClick(); render(); },
+    snapshot: () => JSON.stringify(view),
+    unmount: () => effects.forEach(effect => effect.cleanup?.()),
+  };
+}
+
+test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
+  assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
+  assert.match(source, /\{aucoReview && <AnalystAucoFaceRestart key=\{detail.id\} draftId=\{detail.id\}/);
+});
+
+test("muestra solo el sufijo, exige confirmar y envía una sola vez al mismo WhatsApp", async () => {
+  const ui = mount();
+  assert.equal(ui.requests[0].url, endpoint);
+  assert.equal(ui.requests[0].options.method, "GET");
+  assert.equal(ui.requests[0].options.cache, "no-store");
+  await ui.reply(offer);
+  ui.click("Nuevo intento de validación");
+  assert.equal(ui.requests.length, 1);
+  assert.match(ui.dialog().description, /WhatsApp terminado en 0054.*validación adicional.*fotos del documento y la selfie.*después de verificar la identidad/);
+  assert.ok(!ui.snapshot().includes(offer.proof));
+  assert.equal(ui.busy.at(-1), true);
+  ui.dialog().onCancel();
+  ui.render();
+  assert.equal(ui.requests.length, 1);
+  ui.click("Nuevo intento de validación");
+  const confirm = ui.dialog().onConfirm;
+  confirm();
+  confirm();
+  ui.render();
+  assert.equal(ui.requests.length, 2);
+  assert.equal(ui.requests[1].url, endpoint);
+  assert.equal(ui.requests[1].options.method, "POST");
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { proof: offer.proof, confirm: true });
+  assert.equal(ui.dialog().busy, true);
+  await ui.reply(sent);
+  assert.deepEqual(ui.updates, [sent.message]);
+  assert.equal(ui.busy.at(-1), false);
+  assert.equal(ui.button("Nuevo intento de validación"), undefined);
+});
+
+test("un envío incierto o un conflicto solo permite consultar el expediente", async () => {
+  for (const status of [409, 502, 200, null]) {
+    const ui = mount();
+    await ui.reply(offer);
+    ui.click("Nuevo intento de validación");
+    const confirm = ui.dialog().onConfirm;
+    confirm();
+    ui.render();
+    if (status === null) {
+      ui.requests[1].reject(new Error("Tiempo de espera agotado"));
+      await ui.settle();
+    } else await ui.reply({ error: "La solicitud cambió." }, status);
+    assert.equal(ui.button("Nuevo intento de validación"), undefined);
+    assert.ok(ui.button("Consultar solicitud"));
+    assert.match(ui.snapshot(), status === 409 ? /La solicitud cambió/ : /No se pudo confirmar el envío/);
+    ui.click("Consultar solicitud");
+    await ui.settle();
+    assert.deepEqual(ui.updates, [undefined]);
+    confirm();
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.requests.filter(request => request.options.method === "POST").length, 1);
+  }
+});
+
+test("con respuesta incompleta, oferta vencida o expediente desmontado no envía solicitudes", async () => {
+  for (const result of [
+    { available: false }, { ...offer, suffix: "3000000054" }, { ...offer, proof: "x" },
+  ]) {
+    const ui = mount();
+    await ui.reply(result);
+    assert.equal(ui.button("Nuevo intento de validación"), undefined);
+    assert.equal(ui.requests.length, 1);
+  }
+  const expired = mount();
+  await expired.reply(offer);
+  expired.click("Nuevo intento de validación");
+  expired.setTime(now + 300000);
+  expired.dialog().onConfirm();
+  expired.render();
+  assert.equal(expired.requests.length, 1);
+  assert.match(expired.snapshot(), /autorización de envío venció/);
+
+  const stale = mount();
+  await stale.reply(offer);
+  stale.click("Nuevo intento de validación");
+  stale.dialog().onConfirm();
+  stale.render();
+  stale.unmount();
+  assert.equal(stale.requests[1].options.signal.aborted, true);
+  stale.requests[1].reply(sent, 200);
+  await setImmediate();
+  assert.deepEqual(stale.updates, []);
+  assert.equal(stale.requests.length, 2);
+});

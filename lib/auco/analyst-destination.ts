@@ -108,7 +108,8 @@ export async function sendAnalystDestination(id: number, actor: number, edit: Ed
     const receipt: Receipt = { actorId: actor, channel: "whatsapp", startedAt: at, contactAuthorizedAt: at,
       fingerprint: draft.fingerprint, snapshot: prior?.snapshot ?? snapshot, phone: signer.phone,
       email: signer.email, fullName: signer.name, documentNumber: signer.identification,
-      destination: { phone, reference, changes } };
+      destination: { phone, reference, changes },
+      ...(prior?.faceRestart ? { faceRestart: prior.faceRestart } : {}) };
     const reserved = await writeReceipt(prisma, row, "FACE_RESERVED", receipt);
     try {
       const { code } = await api.createFace({ reference, name: signer.name, documentNumber: signer.identification,
