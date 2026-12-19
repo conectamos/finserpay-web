@@ -495,6 +495,7 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
   let expectedSource = "REVIEW";
   let historyFallback = false;
   let ocrMismatch = false;
+  let removeNoticesBeforeReservation = false;
   let sources = [];
   async function setup(change = {}, phase = "REVIEW") {
     calls.length = 0;
@@ -503,6 +504,7 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
     sources = [];
     historyFallback = false;
     ocrMismatch = false;
+    removeNoticesBeforeReservation = false;
     providerReady = true;
     providerCode = newFace;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
@@ -521,11 +523,13 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
   }
   const api = {
     async inspectFaceRestart(input, source, reportOcrMismatch) {
-      assert.ok(source === expectedSource || (historyFallback && source === "CAPTURE_HISTORY"), source);
+      assert.ok(source === expectedSource || (historyFallback && source === "CAPTURE_HISTORY") ||
+        (ocrMismatch && source === "OCR_RECAPTURE"), source);
       sources.push(source);
       assert.equal(input.code, oldFace);
       assert.equal(input.phone, receipt.phone);
       assert.equal(reportOcrMismatch, true);
+      if (source === "OCR_RECAPTURE") return providerReady;
       if (ocrMismatch) throw Error("AUCO_CAPTURE_OCR_MISMATCH");
       return providerReady && (!historyFallback || source === "CAPTURE_HISTORY");
     },
@@ -558,6 +562,7 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
     "./draft": { prepare: async () => prepared },
     "./server": { confirmOrganization: async () => {
       if (closeBeforeReservation) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
+      if (removeNoticesBeforeReservation) await db.exec('DELETE FROM "AucoWebhookInbox"');
       if (alertBeforeReservation) await db.query(`INSERT INTO "AucoWebhookInbox"
         ("eventKey","kind","processHash","status","finished","needsReview")
         VALUES ($1,'veriface',$2,'BLOCKED',true,true)`, [record.digest("alerta tardía"), (await processRow()).faceHash]);
@@ -694,6 +699,84 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
       await assert.rejects(restart(view.proof));
       assert.equal(calls.length,0);
     }
+  });
+
+  await t.test("una lectura intermedia distinta solo permite una captura nueva tras bloqueo técnico y validación manual", async () => {
+    const before = await setup();
+    expectedSource = "CAPTURE_HISTORY";
+    ocrMismatch = true;
+    await db.exec('DELETE FROM "AucoWebhookInbox"');
+    assert.equal((await inspect()).available, false, "REVIEW sin avisos no acredita el bloqueo ni la revisión manual");
+    const capture = record.digest("finser.auco.capture-block.v1:" + before.faceHash + ":1");
+    const manual = record.digest(JSON.stringify(["auco-v1", "veriface", before.faceHash, "VALIDATED", true, "", true]));
+    const addNotices = (manualKey = manual, secondsBefore = 1, finished = true) => db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview","receivedAt") VALUES
+      ($1,'veriface',$3,'BLOCKED',$5,true,now()-$4::int*interval '1 second'),
+      ($2,'veriface',$3,'VALIDATED',true,true,now())`, [
+      finished ? capture : record.digest("finser.auco.capture-block.v1:" + before.faceHash + ":0"),
+      manualKey, before.faceHash, secondsBefore, finished,
+    ]);
+    for (const [secondsBefore, finished] of [[-1, true], [0, true], [1, false]]) {
+      await addNotices(manual, secondsBefore, finished);
+      assert.equal((await inspect()).available, false, "El bloqueo técnico final debe preceder a la revisión manual");
+      await db.exec('DELETE FROM "AucoWebhookInbox"');
+    }
+    await addNotices(record.digest("finser.auco.manual-face.v1:" + before.faceHash));
+    assert.equal((await inspect()).available, true);
+    await db.exec(`DELETE FROM "AucoWebhookInbox" WHERE status='BLOCKED'`);
+    assert.equal((await inspect()).available, false, "Un aviso manual aislado no basta");
+    await db.exec('DELETE FROM "AucoWebhookInbox"');
+    await addNotices();
+    sources.length = 0;
+    const view = await inspect();
+    assert.equal(view.available, true);
+    assert.equal(view.suffix, receipt.phone.slice(-4));
+    assert.deepEqual(sources, ["CAPTURE_HISTORY", "OCR_RECAPTURE"]);
+    providerReady = false;
+    await assert.rejects(restart(view.proof), /solicitud cambió/);
+    providerReady = true;
+    ocrMismatch = false;
+    await assert.rejects(restart(view.proof), /solicitud cambió/, "La autorización no vale para otro tipo de recuperación");
+    ocrMismatch = true;
+    removeNoticesBeforeReservation = true;
+    await assert.rejects(restart(view.proof), /solicitud cambió/);
+    assert.equal((await processRow()).revision, before.revision);
+    assert.equal(calls.length, 0);
+
+    removeNoticesBeforeReservation = false;
+    await addNotices();
+    const { proof } = await inspect();
+    assert.equal((await restart(proof)).state, "FACE_PENDING");
+    await assert.rejects(restart(proof));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phone, receipt.phone);
+    const after = await processRow();
+    assert.equal(after.docHash, null);
+    assert.equal(after.faceHash, record.digest("veriface:" + newFace));
+    const saved = record.openReceipt(after);
+    assert.equal(saved.faceRestart.previousSealed, before.sealed);
+    assert.equal(saved.faceRestart.previousFaceHash, before.faceHash);
+    assert.equal(saved.identityAt, undefined);
+    assert.equal(saved.signature, undefined);
+    assert.equal(saved.manualFace, undefined);
+    assert.deepEqual(saved.snapshot, receipt.snapshot);
+    const notices = await db.query(`SELECT "eventKey" FROM "AucoWebhookInbox"
+      WHERE "processHash"=$1 AND "needsReview" ORDER BY "receivedAt"`, [before.faceHash]);
+    assert.deepEqual(notices.rows.map(row => row.eventKey), [capture, manual]);
+    assert.equal(saved.faceRestart.ocrManualKey, manual);
+    const destination = compile("analyst-destination", {
+      "server-only": {}, "node:crypto": crypto, "@/lib/prisma": { default: prisma },
+      "@/lib/firmaseguro-storage": {}, "./record": record, "./evidence": evidence,
+      "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
+      "./draft": {}, "./server": {}, "./client": {},
+    }, { process, Error });
+    const contact = await destination.analystDestination(id, actor);
+    assert.equal(contact.canSend, false, "La segunda invitación no se puede cambiar de WhatsApp");
+    assert.equal(contact.proof, "");
+    assert.equal(await evidence.hasAlerts(prisma, after, saved.faceRestart), false);
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+      VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("late invalidation"), before.faceHash]);
+    assert.equal(await evidence.hasAlerts(prisma, after, saved.faceRestart), true);
   });
 
   await t.test("una cédula distinta se explica al analista y bloquea el envío", async () => {

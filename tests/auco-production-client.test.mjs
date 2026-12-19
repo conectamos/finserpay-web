@@ -272,6 +272,65 @@ test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR
   assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
 });
 
+test("una lectura intermedia contradictoria solo permite repetir las fotos tras tres fallos técnicos de documento", async () => {
+  const { client, calls, replies, data } = mock();
+  const correct = { ...ocr, name: person.name, surname: "PEÑA", documentNumber: person.documentNumber };
+  const different = { ...correct, documentNumber: "123456780" };
+  const failure = (minute, reading, error = "error_identification_not_identification") => ({
+    successful: false, date: "2026-01-01T10:" + minute + ":00Z", identificationCardData: reading,
+    errorMessages: [{ key: "ID_FRONT", error }],
+  });
+  const first = { ...whatsappAttempt, ...failure(30, correct) };
+  const middle = failure(31, different);
+  const last = failure(32, correct, "error_identification_not_document");
+  const original = { ...data, platform: "whatsapp", phone: contact.phone, code: face.code,
+    status: "VALIDATED", finish: true, ocrData: correct, attempts: [first, middle, last] };
+  const inspect = (patch = {}, input = whatsappFace) => {
+    replies["GET /veriface"] = { ...original, ...patch };
+    return client.inspectFaceRestart(input, "OCR_RECAPTURE", true);
+  };
+  assert.equal(await inspect({ attempts: [last, first, middle] }), true, "se contrasta la secuencia cronológica");
+  assert.equal(await inspect(), true);
+  assert.equal(await client.inspectFaceRestart(whatsappFace, "CAPTURE_HISTORY"), false);
+  await assert.rejects(client.inspectFaceRestart(whatsappFace, "CAPTURE_HISTORY", true), /AUCO_CAPTURE_OCR_MISMATCH/);
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  assert.equal(await client.inspectSurname(whatsappFace, true), null);
+  assert.equal(await client.inspectManualFace(whatsappFace), null);
+  replies["GET /veriface"] = { ...original, emailValidated: "operator@demo.local" };
+  assert.equal(await client.inspectManualFace(whatsappFace), null, "el revisor tampoco corrige la cédula contradictoria");
+  assert.equal(await inspect({}, face), false);
+  for (const patch of [{ phone: "+573000000001" }, { custom: {} }, { identificationNumber: different.documentNumber }]) {
+    await assert.rejects(inspect(patch), /AUCO_MISMATCH/);
+  }
+  for (const patch of [
+    ...["BLOCKED", "INVALIDATED", "APPROVED", "INPROGRESS", "EXPIRED"].map(status => ({ status })),
+    { finish: false }, { finish: undefined }, { finished: false },
+    { status: "EXPIRED", attempts: [], ocrData: null },
+    { signals: [{ severity: "ALERT" }] }, { alerts: ["fraud"] }, { errorMessages: ["reject"] },
+    { ocrData: different }, { ocrData: undefined }, { ocrData: { ...correct, name: "OTRA" } },
+    { ocrData: { ...correct, signals: [{ severity: "ALERT" }] } },
+    { attempts: [first, last] }, { attempts: [first, middle, last, last] },
+    { attempts: [{ ...first, identificationCardData: different }, middle, last] },
+    { attempts: [first, middle, { ...last, identificationCardData: different }] },
+    { attempts: [first, middle, { ...last, identificationCardData: undefined }] },
+    ...[{ successful: true }, { successful: undefined }, { date: "invalid" }, { date: first.date },
+      { date: "2026-01-01T10:33:00Z" },
+      { signals: [{ severity: "REPORT" }] }, { alerts: ["fraud"] },
+      { identificationCardData: { ...different, signals: [{ severity: "ALERT" }] } },
+      { identificationCardData: { ...different, name: "OTRA" } },
+      { ocrData: { ...different, documentNumber: "111111111" } },
+      { identificationCardData: correct }, { identificationCardData: { ...correct, documentNumber: "123.456.789" } },
+      { identificationCardData: { ...different, documentNumber: "?" } },
+      { errorMessages: [] }, { errorMessages: [{ key: "FACE", error: "error_multiple_faces" }] },
+      { errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+      { errorMessages: [...middle.errorMessages, { key: "ID_FRONT", error: "unknown" }] },
+    ].map(change => ({ attempts: [first, { ...middle, ...change }, last] })),
+  ]) {
+    assert.equal(await inspect(patch), false, JSON.stringify(patch));
+  }
+  assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
+});
+
 function manualFixture() {
   const fixture = mock();
   const first = { ...whatsappAttempt, successful: false,

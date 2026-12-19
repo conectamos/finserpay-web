@@ -26,15 +26,9 @@ const eligibleProcess = `p."state" IN ('REVIEW','BLOCKED','FACE_PENDING') AND p.
 // Only the webhook receiver can identify capture-only notices. A legacy
 // manual confirmation may accompany a known technical block. The live
 // response must still prove that every capture failed for a technical reason.
-const sourceForRestart = `(SELECT CASE
-    WHEN count(*)=0 AND p."state" IN ('FACE_PENDING','BLOCKED') THEN p."state"
-    WHEN count(*)=0 AND p."state"='REVIEW' THEN 'CAPTURE_HISTORY'
-    WHEN p."state"='REVIEW' AND bool_and(approved) THEN 'REVIEW'
-    WHEN bool_and(capture_block) THEN 'CAPTURE_BLOCK'
-    WHEN bool_and(capture_block OR manual_face OR legacy_manual)
-      AND (bool_or(manual_face) OR bool_or(capture_block)) THEN 'CAPTURE_HISTORY'
-    END FROM (
-      SELECT w.kind='veriface' AND w.status='APPROVED' AND w.finished IS TRUE AND NOT w."needsReview" AS approved,
+const notices = `(
+      SELECT w."eventKey", w."receivedAt", w.finished,
+        w.kind='veriface' AND w.status='APPROVED' AND w.finished IS TRUE AND NOT w."needsReview" AS approved,
         w.kind='veriface' AND w.status='BLOCKED' AND w."needsReview"
           AND w."eventKey"=encode(sha256(convert_to('finser.auco.capture-block.v1:'||w."processHash"||':'
             ||CASE WHEN w.finished THEN '1' ELSE '0' END,'UTF8')),'hex') AS capture_block,
@@ -44,16 +38,32 @@ const sourceForRestart = `(SELECT CASE
           AND w."eventKey"=encode(sha256(convert_to(
             '["auco-v1","veriface","'||w."processHash"||'","VALIDATED",true,"",true]', 'UTF8')),'hex') AS legacy_manual
       FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash"
-    ) notices)`;
+    ) notices`;
+const sourceForRestart = `(SELECT CASE
+    WHEN count(*)=0 AND p."state" IN ('FACE_PENDING','BLOCKED') THEN p."state"
+    WHEN count(*)=0 AND p."state"='REVIEW' THEN 'CAPTURE_HISTORY'
+    WHEN p."state"='REVIEW' AND bool_and(approved) THEN 'REVIEW'
+    WHEN bool_and(capture_block) THEN 'CAPTURE_BLOCK'
+    WHEN bool_and(capture_block OR manual_face OR legacy_manual)
+      AND (bool_or(manual_face) OR bool_or(capture_block)) THEN 'CAPTURE_HISTORY'
+    END FROM ${notices})`;
+// Require exactly one completed technical block followed by a manual notice.
+// Bind the pair at inspection and again under the webhook lock at reservation.
+const ocrManualKey = `(SELECT CASE WHEN p.state='REVIEW' AND count(*)=2
+    AND max("receivedAt") FILTER (WHERE capture_block AND finished IS TRUE)
+      < min("receivedAt") FILTER (WHERE manual_face OR legacy_manual)
+    THEN max("eventKey") FILTER (WHERE manual_face OR legacy_manual) END FROM ${notices})`;
 const reasons = {
   FACE_PENDING: "AUCO aún no registra capturas. Puedes enviar una invitación nueva al mismo WhatsApp.",
   BLOCKED: "La invitación venció sin capturas. Puedes enviar una nueva al mismo WhatsApp.",
   CAPTURE_BLOCK: "AUCO confirmó errores de captura. Pide al cliente que esté solo en la foto, con buena luz, y que muestre las dos caras de la cédula sin reflejos.",
   CAPTURE_HISTORY: "AUCO confirmó que fallaron las fotos del intento anterior. Envía una validación nueva por WhatsApp en esta misma solicitud.",
+  OCR_RECAPTURE: "AUCO leyó otra cédula en una foto intermedia. Solicita al cliente fotos nuevas de ambas caras de su cédula y una selfie. La firma seguirá bloqueada hasta completar la nueva validación.",
   REVIEW: "AUCO devolvió una captura incompleta. El cliente debe repetir las fotos de la cédula y la selfie.",
 };
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
-  draftVersion: string; source: keyof typeof reasons | null; eligible: boolean;
+  draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE"> | null;
+  ocrManualKey: string | null; eligible: boolean;
 };
 const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
   ({ available: false as const, reason });
@@ -66,7 +76,8 @@ async function inspect(id: number) {
   if (!keys.whatsapp) return unavailable();
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d.xmin::text AS "draftVersion", (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source
+      d.payload, d.xmin::text AS "draftVersion", (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source,
+      ${ocrManualKey} AS "ocrManualKey"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
       AND p."state" IN ('FACE_PENDING','BLOCKED','REVIEW')`, id);
@@ -81,7 +92,7 @@ async function inspect(id: number) {
   const phone = prior.destination?.phone ?? prior.phone;
   const reference = prior.destination?.reference ?? row.processUuid;
   if (now >= deadline) return unavailable("Venció el plazo de 24 horas para solicitar una nueva captura.");
-  if (prior.channel !== "whatsapp" || !prior.face || prior.identityAt || prior.identityRejection ||
+  if (prior.channel !== "whatsapp" || !prior.face || prior.identityAt || prior.identityRejection || prior.manualFace ||
       prior.original || prior.signature || prior.signed || prior.surnameReview || prior.verifyingSince ||
       !Number.isSafeInteger(prior.startedAt) || !Number.isSafeInteger(prior.contactAuthorizedAt) ||
       !prior.contactAuthorizedAt || prior.contactAuthorizedAt < prior.startedAt || prior.contactAuthorizedAt > now ||
@@ -100,7 +111,7 @@ async function inspect(id: number) {
   const api = createAucoCreditClient(keys);
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
     code: prior.face, channel: "whatsapp" as const, phone };
-  let recovery = source;
+  let recovery: keyof typeof reasons = source;
   try {
     if (!await api.inspectFaceRestart(input, source, true)) {
       if ((source === "BLOCKED" || source === "FACE_PENDING" || source === "CAPTURE_BLOCK") &&
@@ -113,10 +124,12 @@ async function inspect(id: number) {
       }
     }
   } catch (error) {
-    if (error instanceof Error && error.message === "AUCO_CAPTURE_OCR_MISMATCH") {
+    if (!(error instanceof Error) || error.message !== "AUCO_CAPTURE_OCR_MISMATCH") throw error;
+    if (source !== "CAPTURE_HISTORY" || !row.ocrManualKey ||
+        !await api.inspectFaceRestart(input, "OCR_RECAPTURE", true)) {
       return unavailable("AUCO leyó un número de cédula distinto al de la solicitud en una de las fotos. Contrasta el documento original antes de continuar.");
     }
-    throw error;
+    recovery = "OCR_RECAPTURE";
   }
   return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery };
 }
@@ -128,7 +141,8 @@ function makeProof({ row, prior, phone, recovery }: Eligible, actorId: number, e
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
     .update(JSON.stringify(["finser.auco.face-restart.v1", actorId, row.draftId, row.processUuid, row.revision,
-      row.faceHash, row.state, row.source, recovery, row.draftVersion, prior.fingerprint, phone, expiresAt])).digest("hex");
+      row.faceHash, row.state, row.source, recovery, row.draftVersion, prior.fingerprint, phone, expiresAt,
+      ...(recovery === "OCR_RECAPTURE" ? [row.ocrManualKey] : [])])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
 
@@ -159,13 +173,13 @@ async function reserve({ row }: Eligible, next: Receipt, expiresAt: number) {
       WHERE p."draftId" IN (SELECT id FROM locked) AND p."revision"=$4
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."sealed"=$7
         AND clock_timestamp()<to_timestamp($8::double precision / 1000) AND ${eligibleProcess}
-        AND ${sourceForRestart}=$9
+        AND ${sourceForRestart}=$9 AND ($10::text IS NULL OR ${ocrManualKey}=$10)
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM reserved
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed,
-      row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source);
+      row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source, next.faceRestart?.ocrManualKey ?? null);
     return result;
   });
   if (!saved || saved.revision !== row.revision + 1) throw changed();
@@ -203,6 +217,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       documentNumber: prior.documentNumber,
       destination: { reference: nextReference, phone, changes: prior.destination?.changes ?? [] },
       faceRestart: {
+        ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
         actorId, at, previousFaceHash: row.faceHash, previousReference: reference,
         previousRevision: row.revision, previousSealed: row.sealed,
       },

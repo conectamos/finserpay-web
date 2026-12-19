@@ -29,6 +29,7 @@ export type Receipt = {
   face?: string;
   // Keep the previous encrypted receipt and correlation in the same audit trail.
   faceRestart?: {
+    ocrManualKey?: string;
     actorId: number;
     at: number;
     previousFaceHash: string;

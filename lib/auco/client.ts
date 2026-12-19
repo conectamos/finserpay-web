@@ -544,16 +544,44 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   async function inspectFaceRestart(
     input: FaceQuery,
-    source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY",
+    source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY" | "OCR_RECAPTURE",
     reportOcrMismatch = false,
   ): Promise<boolean> {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
     const manualDecision = data.emailValidated != null && data.emailValidated !== "";
-    if (manualDecision && (source !== "CAPTURE_HISTORY" || data.status !== "VALIDATED" ||
+    if (manualDecision && ((source !== "CAPTURE_HISTORY" && source !== "OCR_RECAPTURE") || data.status !== "VALIDATED" ||
         !matches(data.emailValidated, mail) || data.emailValidated.length > 254)) return false;
     if (!Array.isArray(data.attempts) || !empty(data.errorMessages)) return false;
+    // A contradictory OCR reading can never prove identity. Only offer a fresh
+    // capture when the mismatch is isolated to the failed middle document scan.
+    if (source === "OCR_RECAPTURE") {
+      const quiet = (item: Json) => empty(item.signals) && empty(item.alerts) && item.alert == null;
+      const reading = (value: unknown, intermediate: boolean) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const ocr = object(value);
+        const number = ocr.documentNumber;
+        if (!quiet(ocr) || !matches(number, /^[1-9]\d{5,9}$/) ||
+            (number === input.documentNumber) === intermediate) return false;
+        return [ocr.givenNames, ocr.surname, ocr.name, ocr.fullName].every(field =>
+          typeof field === "string" && field.trim()) && matchesOcrName(ocr, input.name, number, data.name);
+      };
+      if (data.status !== "VALIDATED" || !quiet(data) || data.attempts.length !== 3 ||
+          (data.finish ?? data.finished) !== true || (data.finish !== undefined && data.finish !== true) ||
+          (data.finished !== undefined && data.finished !== true) || !reading(data.ocrData, false) ||
+          (data.identificationCardData != null && !reading(data.identificationCardData, false))) return false;
+      const ordered = data.attempts.map(object).sort((a, b) => attemptTime(a.date) - attemptTime(b.date));
+      return ordered.every((attempt, index) => {
+        const at = attemptTime(attempt.date);
+        const errors = attempt.errorMessages;
+        return Number.isSafeInteger(at) && (!index || at > attemptTime(ordered[index - 1].date)) &&
+          attempt.successful === false && quiet(attempt) && reading(attempt.identificationCardData, index === 1) &&
+          (attempt.ocrData == null || (reading(attempt.ocrData, index === 1) &&
+            object(attempt.ocrData).documentNumber === object(attempt.identificationCardData).documentNumber)) &&
+          Array.isArray(errors) && errors.length === 1 && quiet(object(errors[0])) && captureError(errors[0]) === "ID_FRONT";
+      });
+    }
     if (data.status === "INPROGRESS" || data.status === "EXPIRED") {
       if (source === "REVIEW" || source === "CAPTURE_BLOCK" || source === "CAPTURE_HISTORY" || data.attempts.length ||
           data.ocrData != null || !empty(data.signals)) return false;

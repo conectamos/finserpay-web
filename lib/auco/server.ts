@@ -168,7 +168,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     const ports={
       api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
       save:(target,state,data)=>writeReceipt(prisma,target,state,data),
-      alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
+      alerted:target=>hasAlerts(prisma,target,receipt?.faceRestart),verify:verifyAucoPdf,
       finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
