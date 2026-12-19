@@ -1,7 +1,6 @@
 import {
   analystCenterErrorResponse,
   analystCenterPrivateHeaders,
-  analystCenterQuery,
   requireAnalystCenterActor,
 } from "@/lib/analyst-center-http";
 import { origin } from "@/lib/auco/config";
@@ -16,11 +15,12 @@ const invalid = () => new CreditApprovalError(
   "INVALID_REQUEST", "Confirma la solicitud y el destino antes de enviar otro intento.", 400,
 );
 
-async function draftId(request: Request, context: Context) {
-  analystCenterQuery(request, []);
+async function requestTarget(request: Request, context: Context) {
+  const url = new URL(request.url);
+  if (url.hash || url.href.endsWith("?") || (url.search && url.search !== "?etapa=firma")) throw invalid();
   const { id } = await context.params;
   if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) > 2147483647) throw invalid();
-  return Number(id);
+  return { id: Number(id), signature: url.search === "?etapa=firma" };
 }
 
 async function readProof(request: Request): Promise<string> {
@@ -51,7 +51,12 @@ async function readProof(request: Request): Promise<string> {
 export async function GET(request: Request, context: Context) {
   try {
     const actor = await requireAnalystCenterActor();
-    return json(await inspectAucoFaceRestart(await draftId(request, context), actor.id));
+    const { id, signature } = await requestTarget(request, context);
+    if (signature) {
+      const { inspectAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
+      return json(await inspectAucoSignatureReminder(id, actor.id));
+    }
+    return json(await inspectAucoFaceRestart(id, actor.id));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }
@@ -63,7 +68,13 @@ export async function POST(request: Request, context: Context) {
     if (request.headers.get("origin") !== origin || ![null, "same-origin"].includes(request.headers.get("sec-fetch-site"))) {
       throw new CreditApprovalError("INVALID_ORIGIN", "Origen no permitido.", 403);
     }
-    return json(await restartAucoFace(await draftId(request, context), actor.id, await readProof(request)));
+    const { id, signature } = await requestTarget(request, context);
+    const proof = await readProof(request);
+    if (signature) {
+      const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
+      return json(await sendAucoSignatureReminder(id, actor.id, proof));
+    }
+    return json(await restartAucoFace(id, actor.id, proof));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }

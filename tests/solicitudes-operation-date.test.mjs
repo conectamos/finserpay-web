@@ -220,7 +220,14 @@ test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso 
     assert.equal((await exported("2026-10-13",central,{estado:"LISTA_PARA_ENTREGA"})).some(r=>r.entityId===202),false);
     const credit=(await list("2026-10-17")).items.find(r=>r.id==="C-101");
     assert.equal(credit.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"SIGNED");
+    await pg.exec(`UPDATE "AucoFactoryProcess" SET "state"='BLOCKED',"docHash"=NULL,"completedAt"=NULL WHERE "draftId"=202;
+      UPDATE "CreditoBorrador" SET "estado"='CERRADO',"closedReason"='RECHAZADA' WHERE id=202`);
+    const rejected = (await list("2026-10-13")).items.find(r=>r.id==="D-202");
+    assert.equal(rejected.estado,"RECHAZADA");
+    assert.equal(rejected.timeline.find(e=>e.key==="AUCO_FACE").status,"Rechazada");
+    assert.equal(rejected.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"No enviada");
   } finally {
+    await pg.exec(`UPDATE "CreditoBorrador" SET "estado"='ABIERTO',"closedReason"=NULL WHERE id=202`);
     await pg.exec('DROP TABLE "AucoFactoryProcess","AucoWebhookInbox"');
   }
 });

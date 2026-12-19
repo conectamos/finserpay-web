@@ -135,7 +135,7 @@ test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta
         "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz, "expiresAt" timestamptz);
       CREATE TABLE "AucoFactoryProcess" ("draftId" int, "state" text, "faceHash" text, "docHash" text,
         "updatedAt" timestamptz, "completedAt" timestamptz);
-      CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text);
+      CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text, kind text, status text);
       INSERT INTO "CreditoBorrador" ("id","estado","currentStep") VALUES (72,'ABIERTO',4);
       INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash") VALUES (72,'FACE_PENDING','face-test');
       INSERT INTO "AucoWebhookInbox" VALUES (true,'unrelated'), (false,'face-test');
@@ -150,6 +150,18 @@ test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta
     assert.equal(item.signature.provider, "AUCO");
     assert.equal(item.signature.status, "TECHNICAL_ERROR");
     assert.equal(item.signature.rawStatus, "REVIEW");
+    assert.equal(item.signature.aucoStage, "FACE");
+    assert.equal(item.signature.aucoIssue, "ALERT");
+    await local.exec(`UPDATE "AucoWebhookInbox" SET kind='veriface',status='INVALIDATED' WHERE "needsReview"`);
+    assert.equal((await read.getOperationalCase("DRAFT", 72, db)).signature.aucoIssue, "INVALIDATION");
+    await local.exec(`UPDATE "AucoFactoryProcess" SET "docHash"='doc-test',"state"='SIGN_PENDING';
+      DELETE FROM "AucoWebhookInbox";
+      INSERT INTO "AucoWebhookInbox" VALUES (false,'doc-test','document','FINISH')`);
+    const signed = (await read.getOperationalCase("DRAFT", 72, db)).signature;
+    assert.equal(signed.aucoStage, "SIGNATURE");
+    assert.equal(signed.aucoIssue, "VERIFY_PDF");
+    assert.equal(signed.status, "PENDING");
+    assert.doesNotMatch(JSON.stringify(signed), /doc-test|face-test/);
     assert.equal(item.capabilities.canRedirectPendingSignature, false);
   } finally { await local.close(); }
 });

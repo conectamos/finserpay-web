@@ -29,15 +29,19 @@ export async function readActor() {
 }
 
 
-export async function authorizeAdvisor(id:number) {
+export async function authorizeAdvisor(id:number, allowRejected = false): Promise<number | null> {
   const actor=await readActor();
-  const [owner]=await prisma.$queryRaw<{usuarioId:number;vendedorId:number|null;aliadoId:number}[]>`
-    SELECT d."usuarioId", d."vendedorId", s."aliadoId" FROM "CreditoBorrador" d
+  const [owner]=await prisma.$queryRaw<{usuarioId:number;vendedorId:number|null;aliadoId:number;estado:string}[]>`
+    SELECT d."usuarioId", d."vendedorId", s."aliadoId", d."estado" FROM "CreditoBorrador" d
     JOIN "Sede" s ON d."sedeId"=s."id" JOIN "Aliado" a ON a."id"=s."aliadoId"
-    WHERE d."id"=${id} AND s."activa" AND a."activo" AND d."estado"='ABIERTO' AND d."creditoId" IS NULL
+    WHERE d."id"=${id} AND s."activa" AND a."activo" AND d."creditoId" IS NULL
+    AND (d."estado"='ABIERTO' OR (${allowRejected === true} AND d."estado"='CERRADO'
+      AND d."closedReason"='RECHAZADA' AND d."closedAt" IS NOT NULL AND d."currentStep"=4))
     AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`;
   if(!owner||!canOperateSolicitud({...actor,owner})) throw Error("AUCO_FORBIDDEN");
-  return actor.userId;
+  // A closed draft grants no actor for mutations. The read handler still has
+  // to verify the rejection on the sealed AUCO receipt.
+  return owner.estado === "CERRADO" ? null : actor.userId;
 }
 
 export async function prepare(id:number, previous?:Receipt):Promise<Prepared> {

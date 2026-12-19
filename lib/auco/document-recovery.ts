@@ -11,14 +11,14 @@ type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string
 // A document FINISH has finished=NULL. Only veriface sets that boolean.
 const eligible = `
   p."draftId"=$1 AND p."revision"=$2 AND p."processUuid"=$3::uuid
-  AND p."faceHash"=$4 AND p."docHash"=$5 AND p."state"='REVIEW'
+  AND p."faceHash"=$4 AND p."docHash"=$5 AND p."state" IN ('REVIEW','BLOCKED')
   AND p."completedAt" IS NULL AND p."creditoId" IS NULL
   AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
   AND clock_timestamp() < to_timestamp($6::double precision / 1000)
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
     AND a."revision"=p."revision"-1 AND a."state"='SIGN_PENDING')
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-    AND a."revision"=p."revision" AND a."state"='REVIEW')
+    AND a."revision"=p."revision" AND a."state"=p."state")
   AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
     AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
   AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='document'
@@ -35,13 +35,14 @@ async function forbidden(): Promise<never> {
 }
 
 // Called under the draft operation lock. Never reopen the stored process. Only
-// the fully verified SIGNED result may replace REVIEW, in one audited write.
+// the fully verified SIGNED result may replace a hold, in one audited write.
 export async function recoverSignedDocument(
   row: Row, receipt: Receipt, draft: Prepared, ports: Parameters<typeof transition>[1],
 ): Promise<Awaited<ReturnType<typeof transition>> | null> {
   const { original, signature, identityAt, startedAt } = receipt;
   const deadline = startedAt + 86_400_000;
-  if (!ports.whatsapp || row.state !== "REVIEW" || !row.sealed || !row.faceHash || !row.docHash ||
+  const analystCheck = row.state === "BLOCKED" && Number.isSafeInteger(ports.recheckedBy) && Number(ports.recheckedBy) > 0;
+  if (!ports.whatsapp || (row.state !== "REVIEW" && !analystCheck) || !row.sealed || !row.faceHash || !row.docHash ||
       row.creditoId !== null || row.completedAt || receipt.channel !== "whatsapp" ||
       !receipt.contactAuthorizedAt || !receipt.face || !identityAt || !Number.isSafeInteger(identityAt) ||
       !Number.isSafeInteger(startedAt) || identityAt < startedAt || Date.now() >= deadline ||

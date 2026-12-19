@@ -33,6 +33,8 @@ export function summary(row:Row,receipt?:Receipt):AucoSummary {
     provider:"AUCO",state,processUuid:row.processUuid,revision:row.revision,
     channel:receipt?.channel,
     signed,identityApproved:!!receipt?.identityAt && state!=="BLOCKED" && state!=="REVIEW",
+    ...(state === "BLOCKED" && receipt?.identityRejection?.reason === "INVALIDATED" ? {identityRejected:true as const} : {}),
+    ...(state === "BLOCKED" && receipt?.channel === "whatsapp" && !receipt.identityRejection ? {canResume:true as const} : {}),
     mobileActive:!!receipt?.mobile && receipt.mobile.expires>Date.now() && !signed,
     ticketActive:!!receipt?.ticket && receipt.ticket.expires>Date.now(),
     verifying:state==="SIGN_PENDING" && !!receipt?.verifyingSince,

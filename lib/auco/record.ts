@@ -37,6 +37,7 @@ export type Receipt = {
     previousSealed: string;
   };
   identityAt?: number;
+  identityRejection?: { at: number; reason: "INVALIDATED" };
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.
   surnameReview?: {
@@ -51,6 +52,12 @@ export type Receipt = {
        { method: "DATACREDITO"; originalProof: string });
   original?: { folio: string; name: string; bytes: string; sha: string };
   signature?: { code: string; signerId: string };
+  signatureReminder?: {
+    actorId: number;
+    at: number;
+    status: "RESERVED" | "ACCEPTED" | "UNCERTAIN";
+    count: number;
+  };
   recheckedBy?: number;
   priorRejection?: boolean;
   signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };

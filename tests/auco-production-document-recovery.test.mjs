@@ -132,14 +132,14 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
     },
   };
 
-  async function setup(change = {}) {
+  async function setup(change = {}, hold = "REVIEW") {
     calls.length = 0;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
-    for (const phase of ["FACE_RESERVED","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING","REVIEW"]) {
+    for (const phase of ["FACE_RESERVED","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING",hold]) {
       row = await evidence.writeReceipt(prisma, row, phase, { ...initial, original, signature, identityAt, ...change });
     }
     await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
@@ -181,6 +181,32 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
     assert.equal(receipt.identityAt, identityAt);
     const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision DESC LIMIT 3')).rows;
     assert.deepEqual(audit.map(a => a.state), ["SIGNED","REVIEW","SIGN_PENDING"]);
+  });
+
+  await t.test("un bloqueo de firma exige analista, cierre confirmado, historial limpio y PDF íntegro", async () => {
+    const actor = {recheckedBy:27};
+    for (const change of [
+      `DELETE FROM "AucoWebhookInbox" WHERE status='FINISH'`,
+      `UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE status='APPROVED'`,
+      `UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE status='FINISH'`,
+    ]) {
+      const row = await setup({}, "BLOCKED");
+      await db.exec(change);
+      assert.equal(await run(row, actor), null);
+      await assertNoWrite(row);
+      assert.deepEqual(calls, []);
+    }
+    const row = await setup({}, "BLOCKED");
+    assert.equal(await run(row), null);
+    assert.deepEqual(calls, []);
+    assert.equal(await run(row, { ...actor, verify: async () => null }), null);
+    await assertNoWrite(row);
+    calls.length=0;
+    assert.equal((await run(row, actor))?.state,"SIGNED");
+    assert.deepEqual(calls, ["document","roadmap","face","pdf"]);
+    const saved=await processRow();
+    assert.equal(record.openReceipt(saved).recheckedBy,27);
+    assert.equal(saved.docHash,row.docHash);
   });
 
   await t.test("no puede suplir una aprobación, una firma pendiente ni una validación de integridad", async () => {

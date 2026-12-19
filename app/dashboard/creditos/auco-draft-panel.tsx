@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, StatusPill } from "@/app/_components/finser-ui";
-import { isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
+import { canConsultAucoStatus, isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
 import { readProvider } from "./use-auco-process";
 import styles from "./auco-draft-panel.module.css";
 
@@ -84,7 +84,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const [confirmRevision, setConfirmRevision] = useState<number | null>(null);
   const [destination, setDestination] = useState<{ revision: number; suffix: string; proof: string } | null>(null);
   const [attempted, setAttempted] = useState(false);
-  const [checkedReview, setCheckedReview] = useState(false);
+  const [checkedRevision, setCheckedRevision] = useState<number | null>(null);
   const [pendingAction, setPendingAction] = useState<Action | null>(null);
   const [error, setError] = useState<{ action: Action; message: string } | null>(null);
   const busy = pendingAction !== null;
@@ -95,7 +95,8 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const stopped = state === "REVIEW" || state === "BLOCKED";
   const reserved = state === "FACE_RESERVED" || state === "SIGN_RESERVED";
   const whatsapp = channel === "whatsapp";
-  const canConsult = whatsapp && state === "REVIEW";
+  const rejected = summary.identityRejected === true;
+  const canConsult = canConsultAucoStatus(summary);
   const tracking = whatsapp && !stopped && !signed && state !== "READY";
   const replacing = !!(ticketActive || mobileActive);
   const canSend = !whatsapp && !attempted && !replacing && state === "READY" &&
@@ -109,14 +110,15 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const statusText = (tracking || canSend) && state in chatProgress
     ? chatProgress[state as keyof typeof chatProgress] : progress[state];
   const whatsappFlow = whatsapp || attempted || (state === "READY" && summary.whatsappAvailable === true);
-  const statusNote = verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
+  const statusNote = rejected ? "AUCO invalidó la identidad. La solicitud quedó cerrada y no se puede continuar con la entrega."
+    : verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
     : canConsult ? "Pide al analista que revise la solicitud en «Gestionar firma». El estado se actualizará automáticamente. No repitas la validación ni la firma."
     : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
     : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
     : state === "READY" && canSend ? null : statusText;
-  const faceStatus = identityApproved ? "Validada" : stopped ? "Revisar"
+  const faceStatus = rejected ? "Rechazada" : identityApproved ? "Validada" : stopped ? "Revisar"
     : state === "FACE_RESERVED" ? "Preparando" : state === "FACE_PENDING" ? "En validación" : "Por validar";
-  const signatureStatus = signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando"
+  const signatureStatus = rejected ? "No enviada" : signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando"
     : state === "SIGN_RESERVED" ? "Preparando" : state === "SIGN_PENDING" ? "Por firmar" : "Sin firmar";
 
   useEffect(() => {
@@ -154,7 +156,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     setConfirmRevision(null);
     setDestination(null);
     setError(null);
-    if (action === "consult") setCheckedReview(false);
+    if (action === "consult") setCheckedRevision(null);
     if (action === "share") setIssued(null);
     try {
       let result: unknown;
@@ -179,8 +181,11 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
           (action === "share" && result.channel !== "web")) throw Error("AUCO_STATUS");
       if (action === "consult") {
         if (result.state === "FACE_RESERVED") throw Error("AUCO_STATUS");
-        setCheckedReview(result.state === "REVIEW");
-        if (result.state === "REVIEW" && result.revision === revision) return;
+        if (canConsultAucoStatus(result)) {
+          if (result.revision === revision && result.state !== state) throw Error("AUCO_STATUS");
+          setCheckedRevision(result.revision);
+          if (result.revision === revision) return;
+        }
       }
       if (action !== "refresh" && result.revision <= revision) throw Error("AUCO_STATUS");
       const grant = action === "share" && result.ticketActive ? readAccess(result) : null;
@@ -188,6 +193,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       const next: AucoSummary = {
         provider: "AUCO", state: result.state, processUuid: result.processUuid, revision: result.revision,
         identityApproved: result.identityApproved, signed: result.signed, verifying: result.verifying,
+        identityRejected: result.identityRejected, canResume: result.canResume,
         ticketActive: result.ticketActive, mobileActive: result.mobileActive, folio: result.folio,
         financialTermsChecksum: result.financialTermsChecksum, remission: result.remission,
         channel: result.channel, whatsappAvailable: result.whatsappAvailable,
@@ -214,7 +220,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       }
     }
   }, [canConsult, confirming, confirmRevision, destinationProof, draftId, endpoint, error, issuedRevision, onChange, processUuid,
-    replacing, reserved, revision, shareable, signed, stopped, tracking, whatsapp]);
+    replacing, reserved, revision, shareable, signed, state, stopped, tracking, whatsapp]);
 
   useEffect(() => {
     if (!tracking) return;
@@ -237,7 +243,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       <div className={styles.card}>
         <div className={styles.send}>
           <div>
-            <h3>{signed ? "Solicitud completada" : canConsult ? "Solicitud en revisión" : "Envía la solicitud al cliente"}</h3>
+            <h3>{rejected ? "Solicitud rechazada" : signed ? "Solicitud completada" : canConsult ? "Solicitud en revisión" : "Envía la solicitud al cliente"}</h3>
             {phoneSuffix && <p>WhatsApp terminado en <strong>{phoneSuffix}</strong></p>}
             {summary.folio && <p>Folio {summary.folio}</p>}
           </div>
@@ -255,15 +261,15 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
           <div className={styles.step}>
             <span className={styles.stateIcon}><ScanFace aria-hidden="true" /></span>
             <strong>Validación facial</strong>
-            <StatusPill tone={identityApproved ? "positive" : stopped ? "warning" : "neutral"}>{faceStatus}</StatusPill>
+            <StatusPill tone={rejected ? "danger" : identityApproved ? "positive" : stopped ? "warning" : "neutral"}>{faceStatus}</StatusPill>
           </div>
           <div className={styles.step}>
             <span className={styles.stateIcon}><FilePenLine aria-hidden="true" /></span>
             <div>
               <strong>Firma del folio</strong>
-              <p>{whatsappFlow ? "AUCO envía el folio después de validar la identidad." : "El cliente firma el folio después de validar su identidad."}</p>
+              {!rejected && <p>{whatsappFlow ? "AUCO envía el folio después de validar la identidad." : "El cliente firma el folio después de validar su identidad."}</p>}
             </div>
-            <StatusPill tone={signed ? "positive" : stopped ? "warning" : "neutral"}>{signatureStatus}</StatusPill>
+            <StatusPill tone={signed ? "positive" : stopped && !rejected ? "warning" : "neutral"}>{signatureStatus}</StatusPill>
           </div>
         </div>
 
@@ -300,7 +306,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
                 onClick={() => request("consult")}>
                 <RefreshCw size={16} aria-hidden="true" />{pendingAction === "consult" ? "Consultando…" : "Consultar estado"}
               </Button>
-              {checkedReview && <p role="status">La solicitud sigue en revisión.</p>}
+              {checkedRevision === revision && <p role="status">La solicitud sigue en revisión.</p>}
               {error?.action === "consult" && <p role="alert" className={styles.error}>{error.message}</p>}
             </div>
           )}
@@ -315,7 +321,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
           )}
         </div>
       </div>
-      {whatsappFlow && (
+      {whatsappFlow && !rejected && (
         <p className={styles.codeNote}><Info size={18} aria-hidden="true" />Si AUCO solicita un código personal, el cliente debe ingresarlo únicamente en el chat oficial de AUCO.</p>
       )}
       {confirming && !error && (

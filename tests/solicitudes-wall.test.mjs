@@ -232,6 +232,18 @@ test("deriva etapas usando los estados reales de los subsistemas", () => {
   }
 });
 
+test("la decisión final de identidad prevalece sobre la alerta de AUCO y conserva el estudio aprobado", () => {
+  for (const aucoPhase of ["BLOCKED", "REVIEW"]) {
+    const draft = { source: "DRAFT", draftState: "ABIERTO", dataCreditoStatus: "APROBADO", currentStep: 4, aucoPhase };
+    assert.equal(resolveSolicitudStage(draft), "ERROR_TECNICO");
+    const closed = { ...draft, draftState: "CERRADO", closedReason: "RECHAZADA", manualSaleAuthorized: true };
+    assert.equal(resolveSolicitudStage(closed), "RECHAZADA");
+    assert.equal(resolveSolicitudProcessStage(closed), null);
+    assert.equal(resolveSolicitudStage({ ...closed, closedReason: "DESISTIDA" }), "CANCELADA");
+    assert.equal(resolveSolicitudStage({ ...closed, source: "CREDIT", creditState: "ENTREGADO" }), "APROBADA");
+  }
+});
+
 test("el muro oculta canceladas y desistidas sin borrar su clasificación histórica", () => {
   const desistida = resolveSolicitudStage({
     source: "DRAFT",

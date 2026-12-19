@@ -542,7 +542,9 @@ export function resolveSolicitudStage(signals: SolicitudSignals): SolicitudState
     return "CANCELADA";
   }
 
-  if ((dataCreditoStatus === "RECHAZADO" || closedReason === "RECHAZADA") && !hasPaidCreditCaseAuthority(signals) && !hasManualSaleAuthority(signals)) {
+  // A final AUCO identity decision closes the draft without rewriting the
+  // assessment. Its webhook can still project REVIEW instead of BLOCKED.
+  if ((closedReason === "RECHAZADA" || dataCreditoStatus === "RECHAZADO") && !hasPaidCreditCaseAuthority(signals) && !hasManualSaleAuthority(signals)) {
     return "RECHAZADA";
   }
 

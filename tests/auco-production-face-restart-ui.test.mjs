@@ -82,7 +82,44 @@ function mount(props = {}) {
 
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
-  assert.match(source, /\{aucoReview && <AnalystAucoFaceRestart key=\{detail.id\} draftId=\{detail.id\}/);
+  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart key=\{detail.id .* draftId=\{detail.id\}/);
+});
+
+test("el recordatorio confirma el mismo folio, no muestra la prueba y solo envía una petición", async () => {
+  const ui = mount({ signature: true });
+  assert.equal(ui.requests[0].url, endpoint + "?etapa=firma");
+  await ui.reply(offer);
+  assert.equal(ui.button("Nuevo intento de validación"), undefined);
+  ui.click("Enviar recordatorio de firma");
+  assert.match(ui.dialog().description, /mismo folio pendiente.*0054.*sin repetir la validación/);
+  assert.ok(!ui.snapshot().includes(offer.proof));
+  const confirm = ui.dialog().onConfirm;
+  confirm();
+  confirm();
+  ui.render();
+  assert.equal(ui.requests.length, 2);
+  assert.equal(ui.requests[1].url, endpoint + "?etapa=firma");
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { proof: offer.proof, confirm: true });
+  await ui.reply({state:"SIGN_PENDING", message:"Recordatorio aceptado."});
+  assert.deepEqual(ui.updates, ["Recordatorio aceptado."]);
+  assert.equal(ui.button("Enviar recordatorio de firma"), undefined);
+  ui.click("Consultar solicitud");
+  await ui.settle();
+  ui.click("Actualizar opciones");
+  await ui.reply({available:false,reason:"Espera cinco minutos."});
+  assert.match(ui.snapshot(), /Espera cinco minutos/);
+  confirm();
+  assert.deepEqual(ui.requests.map(request=>request.options.method),["GET","POST","GET"]);
+});
+
+test("el analista conoce el motivo y puede actualizar la oferta sin enviar un mensaje", async () => {
+  const ui = mount({ signature: true });
+  await ui.reply({ available:false, reason:"Espera cinco minutos." });
+  assert.match(ui.snapshot(), /Espera cinco minutos/);
+  ui.click("Actualizar opciones");
+  await ui.reply(offer);
+  assert.ok(ui.button("Enviar recordatorio de firma"));
+  assert.deepEqual(ui.requests.map(r => r.options.method), ["GET","GET"]);
 });
 
 test("muestra solo el sufijo, exige confirmar y envía una sola vez al mismo WhatsApp", async () => {
@@ -156,6 +193,12 @@ test("con respuesta incompleta, oferta vencida o expediente desmontado no envía
   expired.render();
   assert.equal(expired.requests.length, 1);
   assert.match(expired.snapshot(), /autorización de envío venció/);
+  expired.click("Consultar solicitud");
+  await expired.settle();
+  expired.click("Actualizar opciones");
+  await expired.reply({...offer,proof:String(now+600000)+offer.proof.slice(13)});
+  assert.ok(expired.button("Nuevo intento de validación"));
+  assert.ok(expired.requests.every(request=>request.options.method==="GET"));
 
   const stale = mount();
   await stale.reply(offer);

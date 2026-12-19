@@ -43,6 +43,22 @@ const whatsappAttempt = { ...ok,
   photo: "https://evidence.invalid/photo?temporary",
 };
 
+test("exige invalidación inequívoca, intentos fallidos y la identidad de la invitación activa", async () => {
+  const { client, data } = mock();
+  const rejected = { platform: "whatsapp", phone: contact.phone, status: "INVALIDATED",
+    finish: true, attempts: [{ successful: false }] };
+  Object.assign(data, rejected);
+  assert.equal(await client.confirmInvalidatedFace(whatsappFace), true);
+  assert.equal(await client.confirmInvalidatedFace(face), false);
+  for (const value of [{ status: "BLOCKED" }, { status: "APPROVED" }, { finish: false },
+    { attempts: [] }, { attempts: [{}] }, { attempts: [{ successful: false }, ok] }]) {
+    Object.assign(data, rejected, value);
+    assert.equal(await client.confirmInvalidatedFace(whatsappFace), false);
+  }
+  Object.assign(data, rejected, { phone: "+573000000001" });
+  await assert.rejects(client.confirmInvalidatedFace(whatsappFace), /AUCO_MISMATCH/);
+});
+
 function mock() {
   const calls = [];
   const env = {

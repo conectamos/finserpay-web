@@ -74,9 +74,12 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   const actor = 72;
   const candidate = { registeredSurname: "DE PRUEBA", readSurname: "DE PRUEBO", approvedAt: initial.startedAt + 1000,
     digest: record.digest("VINCULO-SINTETICO") };
-  let locked = false, pushes, reads, invalid, lost, stale, conflict;
+  let locked = false, pushes, reads, invalid, lost, stale, conflict, directReads, directAnswers, nextReference;
   async function setup(change = {}, pending = false) {
     pushes = reads = 0;
+    directReads = 0;
+    directAnswers = [];
+    nextReference = undefined;
     invalid = lost = stale = conflict = false;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
@@ -103,7 +106,16 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       return invalid ? null : candidate;
     },
     async getFace(input) {
-      if (!input.surnameReviewDigest) return { status: "REVIEW" };
+      if (!input.surnameReviewDigest) {
+        directReads++;
+        assert.equal(input.channel, "whatsapp");
+        assert.equal(input.phone, initial.phone);
+        assert.equal(input.reference, nextReference ?? (await processRow()).processUuid);
+        assert.equal(input.code, initial.face);
+        assert.equal(input.name, initial.fullName);
+        assert.equal(input.documentNumber, initial.documentNumber);
+        return directAnswers.shift() ?? { status: "REVIEW" };
+      }
       reads++;
       assert.equal(input.surnameReviewDigest, candidate.digest);
       return stale ? { status: "REVIEW" } : { status: "APPROVED", approvedAt: candidate.approvedAt };
@@ -133,7 +145,8 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
     "./draft": { prepare: async () => prepared },
     "./server": { confirmOrganization: async () => {
-      if (conflict) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
+      if (typeof conflict === "function") await conflict();
+      else if (conflict) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
     } },
     "./verify": { verifyAucoPdf: async () => assert.fail("La aprobación no completa la firma") },
   };
@@ -251,6 +264,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       "@/lib/prisma": { default: { ...prisma, $queryRaw: (parts,...params) => prisma.$queryRawUnsafe(
         parts.map((s,i)=>i ? "$"+i+s : s).join(""), ...params) } },
       "./config": config, "./analyst-surname": service, "./reissue": { reconcileReissue: async()=>{} },
+      "./identity-rejection": { rejectInvalidatedIdentity: async () => null },
       "./draft": { prepare: async()=>prepared, authorizeAdvisor: async()=>initial.actorId },
       "./verify": { verifyAucoPdf: async()=>Buffer.from("%PDF-checked-test") },
       "./original-identity": { originalIdentityProof: async (draftId, expected) => {
@@ -275,9 +289,156 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
           header:{key:"Authorization",value:"Bearer "+webhookSecret}}]});
       }});
     const notify = () => server.reconcileAuco(faceHash,"veriface");
+    const recheck = () => server.recheckAucoReview(id, actor);
+    const approved = { status: "APPROVED", approvedAt: candidate.approvedAt };
     const refresh = () => server.handleAuco(new Request(origin+"/api/creditos/borradores/"+id+"/auco",{
       method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify({action:"refresh"}),
     }),id);
+    async function restarted(change = {}, priorChange = {}, unused = false) {
+      await start(unused, {face:"C".repeat(16), startedAt:initial.startedAt-20000,
+        contactAuthorizedAt:initial.startedAt-20000, ...priorChange});
+      if (unused) await db.exec('DELETE FROM "AucoWebhookInbox"');
+      const prior = await processRow();
+      nextReference = "a80edd54-b93e-4deb-97ad-3b30159d0098";
+      const current = { ...initial, destination:{phone:initial.phone, reference:nextReference, changes:[]},
+        faceRestart: { actorId: actor, at:initial.startedAt, previousRevision:prior.revision,
+          previousReference:prior.processUuid, previousFaceHash:prior.faceHash, previousSealed:prior.sealed, ...change } };
+      const revision = prior.revision + 1;
+      const sealed = record.sealReceipt({...prior, revision, state:"FACE_RESERVED"}, {...current,face:undefined});
+      await db.query(`UPDATE "AucoFactoryProcess" SET "state"='FACE_RESERVED', "revision"=$2, "sealed"=$1, "faceHash"=NULL`, [sealed,revision]);
+      await db.query(`INSERT INTO "AucoFactoryAudit" ("draftId","revision","state") VALUES ($1,$2,'FACE_RESERVED')`, [id,revision]);
+      const pending = await evidence.writeReceipt(prisma, await processRow(), "FACE_PENDING", current);
+      await evidence.writeReceipt(prisma, pending, "REVIEW", current);
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'veriface',$2,'APPROVED',true,false)`, [record.digest("nuevo-aviso"),faceHash]);
+      invalid = true;
+      directAnswers = [approved, approved, approved];
+      return prior;
+    }
+    await t.test("sustituir una invitación sin capturas conserva la revisión normal de apellido", async()=>{
+      await restarted({}, {}, true);
+      invalid = false;
+      assert.equal((await inspect()).available, true);
+      assert.equal((await approve(await decision())).sent, true);
+      assert.equal(directReads, 0);
+      assert.equal(reads, 2);
+      assert.equal(pushes, 1);
+      const receipt = record.openReceipt(await processRow());
+      assert.equal(receipt.surnameReview.actorId, actor);
+      assert.equal(receipt.faceRestart.previousRevision, 2);
+    });
+    await t.test("segunda invitación aprobada con evidencia tardía conserva el reinicio y solo envía tras la relectura nominal", async()=>{
+      const prior = await restarted();
+      await notify();
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(directReads, 0);
+      assert.equal((await recheck()).state, "SIGN_PENDING");
+      assert.equal(directReads, 3);
+      assert.equal(pushes, 1);
+      const receipt = record.openReceipt(await processRow());
+      assert.equal(receipt.faceRestart.previousSealed, prior.sealed);
+      assert.equal(receipt.face, initial.face);
+      assert.equal(receipt.recheckedBy, actor);
+      assert.equal(receipt.surnameReview, undefined);
+    });
+    await t.test("sin secuencia exacta, comprobante previo íntegro o confirmación limpia, el reinicio sigue en revisión", async()=>{
+      for (const [change, priorChange] of [
+        [{previousSealed:"alterado"}], [{previousRevision:2}], [{previousFaceHash:faceHash}],
+        [{previousReference:"otra"}], [{}, {original:{folio:"ya-enviado"}}], [{}, {faceRestart:{}}],
+        [{}, {signature:{code:"D".repeat(10)}}], [{}, {phone:"+573000000001"}],
+      ]) {
+        await restarted(change, priorChange);
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal(directReads, 0);
+        assert.equal(pushes, 0);
+      }
+      for (const sql of [
+        `UPDATE "AucoFactoryAudit" SET state='SIGN_RESERVED' WHERE revision=1`,
+        `UPDATE "AucoFactoryAudit" SET state='FACE_PENDING' WHERE revision IN (3,4)`,
+        `UPDATE "AucoFactoryAudit" SET state='FACE_RESERVED' WHERE revision=5`,
+        `DELETE FROM "AucoFactoryAudit" WHERE revision=2`,
+        `UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE "eventKey"='${record.digest("aviso")}'`,
+        `DELETE FROM "AucoWebhookInbox" WHERE "eventKey"='${record.digest("nuevo-aviso")}'`,
+      ]) {
+        await restarted();
+        await db.exec(sql);
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal(directReads, 0);
+        assert.equal(pushes, 0);
+      }
+      const prior = await restarted();
+      conflict = () => db.query('UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE "processHash"=$1', [prior.faceHash]);
+      await assert.rejects(recheck());
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(pushes, 0);
+    });
+    await t.test("solo el analista puede retomar la captura completa recuperada y el flujo ordinario la verifica dos veces", async()=>{
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, approved];
+      assert.equal((await inspect()).available, false);
+      await notify();
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(directReads, 0);
+      assert.equal((await recheck()).state, "SIGN_PENDING");
+      assert.equal(directReads, 3);
+      assert.equal(checked, 0);
+      assert.equal(pushes, 1);
+      const row = await processRow();
+      const receipt = record.openReceipt(row);
+      assert.equal(receipt.recheckedBy, actor);
+      assert.equal(receipt.surnameReview, undefined);
+      assert.equal(receipt.identityAt, approved.approvedAt);
+      assert.equal(receipt.face, initial.face);
+      assert.equal(receipt.actorId, initial.actorId);
+      assert.equal(receipt.signed, undefined);
+      const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+      assert.deepEqual(audit.map(r => r.state), ["FACE_RESERVED","FACE_PENDING","REVIEW","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"]);
+    });
+    await t.test("una relectura ambigua, vencida o con alertas no habilita el folio", async()=>{
+      for (const answer of [
+        {status:"REVIEW"}, {status:"BLOCKED"}, {status:"INVALIDATED"}, {status:"INPROGRESS"},
+        {status:"APPROVED"}, {...approved,approvedAt:initial.startedAt-1}, {...approved,approvedAt:Date.now()+180000},
+      ]) {
+        await start(false);
+        invalid = true;
+        directAnswers = [answer, approved, approved];
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal((await processRow()).revision, 3);
+        assert.equal(pushes, 0);
+      }
+      for (const sql of ['UPDATE "AucoWebhookInbox" SET "needsReview"=true', 'DELETE FROM "AucoWebhookInbox"']) {
+        await start(false);
+        invalid = true;
+        directAnswers = [approved, approved, approved];
+        await db.exec(sql);
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal(directReads, 0);
+        assert.equal(pushes, 0);
+      }
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, {status:"REVIEW"}];
+      assert.equal((await recheck()).state, "REVIEW");
+      assert.equal(directReads, 3);
+      assert.equal(pushes, 0);
+    });
+    await t.test("el analista no puede omitir el cruce de apellido ni los controles de la reserva", async()=>{
+      await start(false);
+      answers = [null];
+      directAnswers = [approved, approved, approved];
+      assert.equal((await recheck()).state, "REVIEW");
+      assert.equal(checked, 1);
+      assert.equal(directReads, 0);
+      assert.equal(pushes, 0);
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, approved];
+      conflict = true;
+      await assert.rejects(recheck());
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(pushes, 0);
+    });
     await t.test("AUCO aprobado y DataCrédito original coincidente dan un solo envío y cierre verificado", async()=>{
       await start();
       await notify();

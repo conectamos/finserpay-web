@@ -15,41 +15,66 @@ const reviewWindow = 24 * 60 * 60 * 1000;
 const proofWindow = 5 * 60 * 1000;
 const openDraft = `d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND COALESCE(d."expiresAt", d."createdAt"+interval '15 days')>clock_timestamp()`;
-const eligibleProcess = `p."state"='REVIEW' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
+const eligibleProcess = `p."state" IN ('REVIEW','BLOCKED','FACE_PENDING') AND p."creditoId" IS NULL AND p."completedAt" IS NULL
   AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-    AND a."revision"=p."revision"-1 AND a."state"='FACE_PENDING')
+    AND a."revision"=p."revision"-1 AND (a."state"='FACE_PENDING'
+      OR (p."state"='FACE_PENDING' AND a."state"='FACE_RESERVED')))
   AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-    AND a."revision"<p."revision" AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING'))
-  AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
-    AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
-  AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash" AND w."needsReview")`;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string };
+    AND a."revision"<p."revision" AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING'))`;
+
+// Re-evaluate the entire inbox at reservation. Only the webhook receiver can
+// assign the capture-only key. Legacy blocks and any mixed evidence stay closed.
+const sourceForRestart = `(SELECT CASE
+    WHEN count(*)=0 AND p."state" IN ('FACE_PENDING','BLOCKED') THEN p."state"
+    WHEN p."state"='REVIEW' AND bool_and(w."kind"='veriface' AND w."status"='APPROVED'
+      AND w.finished AND NOT w."needsReview") THEN 'REVIEW'
+    WHEN bool_and(w."kind"='veriface' AND w."status"='BLOCKED' AND w."needsReview"
+      AND w."eventKey"=encode(sha256(convert_to('finser.auco.capture-block.v1:'||w."processHash"||':'
+        ||CASE WHEN w.finished THEN '1' ELSE '0' END,'UTF8')),'hex')) THEN 'CAPTURE_BLOCK'
+    END FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash")`;
+const reasons = {
+  FACE_PENDING: "AUCO aún no registra capturas. Puedes enviar una invitación nueva al mismo WhatsApp.",
+  BLOCKED: "La invitación venció sin capturas. Puedes enviar una nueva al mismo WhatsApp.",
+  CAPTURE_BLOCK: "AUCO confirmó errores de captura. Pide al cliente que esté solo en la foto, con buena luz, y que muestre las dos caras de la cédula sin reflejos.",
+  REVIEW: "AUCO devolvió una captura incompleta. El cliente debe repetir las fotos de la cédula y la selfie.",
+};
+type Selected = Row & Parameters<typeof fingerprint>[0] & {
+  draftVersion: string; source: keyof typeof reasons | null; eligible: boolean;
+};
+const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
+  ({ available: false as const, reason });
 const changed = () => new CreditApprovalError("AUCO_FACE_RESTART_CONFLICT",
   "La solicitud cambió o ya no permite otro intento. Consulta su estado antes de continuar.", 409);
 
 async function inspect(id: number) {
-  if (!productionAucoEnabled()) return null;
+  if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
-  if (!keys.whatsapp) return null;
+  if (!keys.whatsapp) return unavailable();
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d.xmin::text AS "draftVersion"
+      d.payload, d.xmin::text AS "draftVersion", (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
-    WHERE p."draftId"=$1 AND ${openDraft} AND ${eligibleProcess}`, id);
-  if (!row?.sealed || !row.faceHash) return null;
+    WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
+      AND p."state" IN ('FACE_PENDING','BLOCKED','REVIEW')`, id);
+  if (!row?.sealed) return unavailable();
   const prior = openReceipt(row);
+  if (prior.faceRestart) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
+  if (!row.eligible || !row.faceHash) return unavailable();
+  const source = row.source;
+  if (!source) return unavailable("El resultado requiere revisión en AUCO antes de continuar.");
   const now = Date.now();
   const deadline = prior.startedAt + reviewWindow;
   const phone = prior.destination?.phone ?? prior.phone;
   const reference = prior.destination?.reference ?? row.processUuid;
-  if (prior.channel !== "whatsapp" || !prior.face || prior.faceRestart || prior.identityAt ||
+  if (now >= deadline) return unavailable("Venció el plazo de 24 horas para solicitar una nueva captura.");
+  if (prior.channel !== "whatsapp" || !prior.face || prior.identityAt ||
       prior.original || prior.signature || prior.signed || prior.surnameReview || prior.verifyingSince ||
       !Number.isSafeInteger(prior.startedAt) || !Number.isSafeInteger(prior.contactAuthorizedAt) ||
       !prior.contactAuthorizedAt || prior.contactAuthorizedAt < prior.startedAt || prior.contactAuthorizedAt > now ||
-      !Number.isSafeInteger(prior.actorId) || prior.actorId <= 0 || now >= deadline || prior.startedAt > now ||
+      !Number.isSafeInteger(prior.actorId) || prior.actorId <= 0 || prior.startedAt > now ||
       prior.documentNumber !== row.clienteDocumento || prior.fingerprint !== fingerprint(row) ||
-      !/^\+573\d{9}$/.test(phone)) return null;
+      !/^\+573\d{9}$/.test(phone)) return unavailable();
 
   const draft = await prepare(id, prior);
   const seal = readFinancingTermsSeal(prior.snapshot.financialTermsSeal);
@@ -57,32 +82,37 @@ async function inspect(id: number) {
       draft.fingerprint !== prior.fingerprint || draft.signer.identification !== prior.documentNumber ||
       draft.signer.name !== prior.fullName || draft.signer.phone !== prior.phone ||
       draft.signer.email !== prior.email || seal.snapshot.folio !== prior.snapshot.aucoFolio ||
-      seal.snapshot.documento !== prior.documentNumber) return null;
+      seal.snapshot.documento !== prior.documentNumber) return unavailable();
 
   const api = createAucoCreditClient(keys);
   if (!await api.inspectFaceRestart({ reference, documentNumber: prior.documentNumber,
-    name: prior.fullName, code: prior.face, channel: "whatsapp", phone })) return null;
-  return { row, prior, phone, reference, deadline, keys, api };
+    name: prior.fullName, code: prior.face, channel: "whatsapp", phone }, source)) {
+    return unavailable(source === "FACE_PENDING"
+      ? "AUCO no confirmó una invitación sin usar. Consulta el estado de la validación."
+      : "AUCO no confirmó un error de captura recuperable. Revisa la validación en AUCO.");
+  }
+  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source };
 }
 
-type Eligible = NonNullable<Awaited<ReturnType<typeof inspect>>>;
+type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
 
 function makeProof({ row, prior, phone }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
     .update(JSON.stringify(["finser.auco.face-restart.v1", actorId, row.draftId, row.processUuid, row.revision,
-      row.faceHash, row.draftVersion, prior.fingerprint, phone, expiresAt])).digest("hex");
+      row.faceHash, row.state, row.source, row.draftVersion, prior.fingerprint, phone, expiresAt])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
 
 export async function inspectAucoFaceRestart(id: number, actorId: number) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw changed();
   const current = await inspect(id);
-  if (!current) return { available: false };
+  if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
-  if (expiresAt <= Date.now()) return { available: false };
-  return { available: true, suffix: current.phone.slice(-4), proof: makeProof(current, actorId, expiresAt) };
+  if (expiresAt <= Date.now()) return unavailable();
+  return { available: true, reason: reasons[current.source], suffix: current.phone.slice(-4),
+    proof: makeProof(current, actorId, expiresAt) };
 }
 
 async function reserve({ row }: Eligible, next: Receipt, expiresAt: number) {
@@ -98,12 +128,13 @@ async function reserve({ row }: Eligible, next: Receipt, expiresAt: number) {
       WHERE p."draftId" IN (SELECT id FROM locked) AND p."revision"=$4
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."sealed"=$7
         AND clock_timestamp()<to_timestamp($8::double precision / 1000) AND ${eligibleProcess}
+        AND ${sourceForRestart}=$9
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM reserved
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed,
-    row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt);
+    row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source);
   if (!saved || saved.revision !== row.revision + 1) throw changed();
   return saved;
 }
@@ -116,10 +147,10 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
   if (!lock) throw changed();
   try {
     const current = await inspect(id);
-    if (!current || expiresAt > current.deadline ||
+    if (!current.available || expiresAt > current.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
     const { row, prior, phone, reference, keys, api } = current;
-    if (!row.sealed || !row.faceHash || await hasAlerts(prisma, row)) throw changed();
+    if (!row.sealed || !row.faceHash || (current.source !== "CAPTURE_BLOCK" && await hasAlerts(prisma, row))) throw changed();
     await confirmOrganization(keys);
     const at = Date.now();
     if (at >= expiresAt) throw changed();
