@@ -20,6 +20,7 @@ function load(source, dependencies = {}, globals = {}) {
 const core = load(read("lib/document-blacklist-core.ts"));
 const helpers = load(read("lib/solicitud-blacklist-locks.ts"), { "@/lib/document-blacklist-core": core });
 const canonical = load(read("lib/solicitudes.ts"));
+const imeiConfirmation = load(read("lib/credit-imei-confirmation.ts"));
 const storage = read("lib/solicitudes-storage.ts");
 const saveSource = storage.slice(storage.indexOf("export async function saveSolicitudDraft("), storage.indexOf("export class SolicitudDataCreditoLinkError"));
 const sameOwnerSource = storage.slice(storage.indexOf("function sameOwner("), storage.indexOf("async function lockIdentity("));
@@ -94,7 +95,7 @@ function fixture({ preliminary = baseRow, row = baseRow, blocked = false, synchr
     },
   };
   const { saveSolicitudDraft } = load(`${sameOwnerSource}\n${saveSource}`, {}, {
-    prisma, ...helpers,
+    prisma, ...helpers, ...imeiConfirmation,
     normalizeDigits: (value) => String(value || "").replace(/\D/g, ""),
     normalizePlatform: (value) => value || null,
     normalizeDraftStep: (value, fallback = 1) => value == null ? fallback : Math.max(1, Math.min(5, Number(value))),
@@ -102,6 +103,11 @@ function fixture({ preliminary = baseRow, row = baseRow, blocked = false, synchr
     isCompleteImei: (value) => /^\d{15}$/.test(String(value || "")),
     ensureSolicitudSchema: async () => undefined,
     ensureFirmaSeguroSchema: async () => undefined,
+    aucoPhase: async (draftId, transaction) => {
+      assert.equal(draftId, row.id);
+      assert.equal(transaction.held.has(`operation:${draftId}`), true);
+      return null;
+    },
     getUnresolvedDraftDispatch: async () => null,
     expireStaleWith: async () => undefined,
     assertDocumentNotBlacklisted: async (document, tx) => {
@@ -117,6 +123,10 @@ function fixture({ preliminary = baseRow, row = baseRow, blocked = false, synchr
     preserveAnalystDataCorrectionAutosave: (_stored, payload) => payload,
     preserveAnalystFinancialCorrectionAutosave: (_stored, payload) => payload,
     preserveAnalystEvidenceCorrectionAutosave: (_stored, payload) => payload,
+    assertImeiNotReservedByActiveDeviceReplacement: async (transaction, imei) => {
+      assert.equal(imei, row.imei);
+      assert.equal(transaction.held.has(`operation:${row.id}`), true);
+    },
     imeiReissueSignedAt: () => null,
     isSolicitudImeiChangeBlocked: canonical.isSolicitudImeiChangeBlocked,
     ActiveSolicitudConflictError: Error,
@@ -126,7 +136,17 @@ function fixture({ preliminary = baseRow, row = baseRow, blocked = false, synchr
 }
 
 test("autoguardado completo y evidence-only concurrentes toman blacklist antes de operation y terminan", { timeout: 2000 }, async () => {
-  const run = fixture({ synchronizeReads: true });
+  const imei = "490154203237518";
+  const row = {
+    ...baseRow,
+    imei,
+    payload: {
+      ...baseRow.payload,
+      imei,
+      imeiConfirmation: { imei, confirmedAt: "2026-10-01T12:00:00Z", confirmedByUserId: 4, confirmedBySellerId: 8 },
+    },
+  };
+  const run = fixture({ preliminary: row, row, synchronizeReads: true });
   const evidence = { ...baseInput, clienteDocumento: null, currentStep: 5, payloadScope: "DELIVERY_EVIDENCE", payload: { fotoEntregaDataUrl: "data:image/png;base64,fixture" } };
   const results = await Promise.all([run.save(baseInput), run.save(evidence)]);
   assert.deepEqual(results.map((item) => item.id), [11, 11]);

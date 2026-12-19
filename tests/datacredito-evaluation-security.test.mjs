@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import ts from "typescript";
 import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
+import { DocumentBlacklistError } from "../lib/document-blacklist-core.ts";
 import { SecondCreditAuthorizationError } from "../lib/second-credit-authorization-core.ts";
 const jiti = createJiti(import.meta.url);
 const { createDataCreditoClient, DataCreditoError: RealDataCreditoError } = await jiti.import("../lib/datacredito/client.ts");
@@ -318,8 +319,17 @@ function evaluationFixture(options = {}) {
       ...operationAccess,
       canOperateSolicitud: input => options.authorized !== false && operationAccess.canOperateSolicitud(input),
     },
-    "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async input => record("blacklist", input) },
-    "@/lib/document-blacklist-response": { documentBlacklistErrorResponse: () => null },
+    "@/lib/document-blacklist": {
+      assertDocumentNotBlacklisted: async (document, transaction) => {
+        record("blacklist", { document, insideTransaction: Boolean(transaction) });
+        await options.checkBlacklist?.({ transaction, calls });
+      },
+    },
+    "@/lib/document-blacklist-response": {
+      documentBlacklistErrorResponse: error => error instanceof DocumentBlacklistError
+        ? Response.json({ ok: false, code: error.code, error: error.message }, { status: error.status })
+        : null,
+    },
     "@/lib/datacredito/config": { resolveDataCreditoConfig: () => ({ timeoutMs: 1000 }) },
     "@/lib/prisma": { default: { $transaction: async operation => operation({}) } },
     "@/lib/datacredito": {
@@ -355,7 +365,11 @@ function evaluationFixture(options = {}) {
     },
     "@/lib/datacredito/secure-record": {
       DataCreditoSecureRecordConfigurationError, DataCreditoSecureRecordValidationError,
-      assertDataCreditoSecureRecordConfigured() {}, encryptDataCreditoSecureRecord: () => "encrypted-test-envelope",
+      assertDataCreditoSecureRecordConfigured() {},
+      encryptDataCreditoSecureRecord: input => {
+        record("seal", input);
+        return "encrypted-test-envelope";
+      },
     },
     "@/lib/datacredito/storage": storageMocks,
     "@/lib/datacredito/resume-gate": { canRecoverAssessmentIdentityMismatch: () => false, canRecoverPendingAssessment: () => false },
@@ -683,6 +697,55 @@ test("revocación o tercer crédito antes del despacho devuelve ambos cupos sin 
       assert.equal(api.state.locked, false);
     });
   } finally { await f.pg.close(); }
+});
+
+test("el endpoint conserva el bloqueo de lista negra y distingue si la consulta ya se despachó", async t => {
+  const f = await compensationDatabase();
+  t.after(() => f.pg.close());
+  for (const afterDispatch of [false, true]) {
+    await t.test(afterDispatch ? "bloqueo después de la respuesta" : "bloqueo antes del despacho", async () => {
+      await f.reset();
+      let blacklistActive = true;
+      const error = new DocumentBlacklistError("DOCUMENT_BLACKLISTED", "Cédula bloqueada en prueba", 403);
+      const providerPayload = { fixture: "respuesta del proveedor" };
+      const expectedCode = afterDispatch ? "PROVIDER_OUTCOME_AMBIGUOUS" : error.code;
+      const api = evaluationFixture({
+        checkBlacklist: ({ transaction, calls }) => {
+          const reachedDispatch = calls.some(call => call.name === "provider-dispatch");
+          if (!blacklistActive || (afterDispatch ? !reachedDispatch : !transaction)) return;
+          if (afterDispatch) {
+            assert.equal(calls.filter(call => call.name === "secure").length, 2);
+            assert.deepEqual(calls.findLast(call => call.name === "seal").input.providerPayload, providerPayload);
+          }
+          throw error;
+        },
+        provider: () => ({ outcome: "SCORE", score: 700, providerPayload, durationMs: 5, transactionCode: "TX00" }),
+        compensate: f.failDataCreditoAssessmentBeforeProviderDispatch,
+        persistFailure: f.failDataCreditoAssessment,
+      });
+
+      const response = await api.request({});
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { ok: false, code: error.code, error: error.message });
+      assert.equal(api.calls.filter(call => call.name === "provider-dispatch").length, Number(afterDispatch));
+      assert.equal(api.calls.filter(call => call.name === "complete").length, 0);
+      assert.equal(api.calls.findLast(call => call.name === "attach").input.status, "NO_EVALUADO");
+      assert.equal(api.calls.findLast(call => call.name === "attach").input.errorCode, expectedCode);
+      assert.deepEqual((await f.pg.query('SELECT status,"errorCode" FROM "DataCreditoAssessment"')).rows,
+        [{ status: "NO_EVALUADO", errorCode: expectedCode }]);
+      assert.equal((await f.pg.query('SELECT "usedCount" FROM "DataCreditoDailyQuotaUsage"')).rows[0].usedCount, Number(afterDispatch));
+      assert.equal((await f.pg.query('SELECT "usedCount" FROM "DataCreditoBranchDailyQuotaUsage"')).rows[0].usedCount, Number(afterDispatch));
+
+      if (afterDispatch) {
+        blacklistActive = false;
+        const retry = await api.request({});
+        assert.equal(retry.status, 409);
+        assert.equal((await retry.json()).code, "ASSESSMENT_REQUIRES_REVIEW");
+        assert.equal(api.calls.filter(call => call.name === "provider-dispatch").length, 1);
+      }
+      assert.equal(api.state.locked, false);
+    });
+  }
 });
 
 test("timeout después del despacho real conserva ambigüedad, duración y cupo; otro envío no llama al proveedor", async () => {

@@ -152,27 +152,49 @@ test("el reintento de un crédito ya creado devuelve el resultado sin nuevas ven
 });
 
 test("la llamada pagada ejecuta el guard con la misma transacción antes de tocar el proveedor", async () => {
-  const start = evaluationSource.indexOf("const providerTimeoutMs =");
+  const start = evaluationSource.indexOf("const operationLock = solicitudOperationLock;");
   const end = evaluationSource.indexOf("const transactionCode =", start);
   assert.ok(start > 0 && end > start);
   const section = evaluationSource.slice(start, end);
-  for (const blocked of [false, true]) {
+  const auditError = new Error("No se confirmó la auditoría del despacho");
+  for (const { tracked, denied, expected } of [
+    { tracked: true, denied: null, expected: ["begin", "guard", "second-credit", "audit", "provider", "provider", "end"] },
+    { tracked: false, denied: null, expected: ["begin", "guard", "second-credit", "provider", "provider", "end"] },
+    { tracked: true, denied: blockedError, expected: ["begin", "guard", "end"] },
+    { tracked: true, denied: auditError, expected: ["begin", "guard", "second-credit", "audit", "end"] },
+  ]) {
     const tx = {};
     const calls = [];
     const { run } = moduleFromSource(`exports.run = async function(documentNumber) { let providerStartedAt = null; const correlationId = 'fixture-correlation'; const firstSurname = 'Apellido'; ${section} return result; };`, {}, {
+      reservation: { tracked },
+      pending: { id: "pending-fixture" },
+      solicitudOperationLock: {
+        recordInquiryDispatch: async id => {
+          assert.equal(id, "pending-fixture");
+          await Promise.resolve();
+          calls.push("audit");
+          if (denied === auditError) throw denied;
+        },
+      },
       resolveDataCreditoConfig: () => ({ timeoutMs: 12_000 }),
       prisma: { $transaction: async (callback, options) => { assert.equal(options.timeout, 53_000); calls.push("begin"); try { return await callback(tx); } finally { calls.push("end"); } } },
-      assertDocumentNotBlacklisted: async (document, db) => { assert.equal(document, "1062402825"); assert.equal(db, tx); calls.push("guard"); if (blocked) throw blockedError; },
+      assertDocumentNotBlacklisted: async (document, db) => { assert.equal(document, "1062402825"); assert.equal(db, tx); calls.push("guard"); if (denied === blockedError) throw denied; },
       assertSecondCreditEligibility: async (db, document) => { assert.equal(db, tx); assert.equal(document, "1062402825"); calls.push("second-credit"); return null; },
-      queryDataCreditoNaturalPerson: async input => { input.onProviderDispatch?.();calls.push("provider"); return { providerPayload: { fixture: true } }; },
+      queryDataCreditoNaturalPerson: async input => {
+        // The client awaits the callback immediately before each inquiry POST.
+        await input.onProviderDispatch?.();
+        calls.push("provider");
+        await input.onProviderDispatch?.();
+        calls.push("provider");
+        return { providerPayload: { fixture: true } };
+      },
     });
-    if (blocked) {
-      await assert.rejects(() => run("1062402825"), (error) => error === blockedError);
-      assert.deepEqual(calls, ["begin", "guard", "end"]);
+    if (denied) {
+      await assert.rejects(() => run("1062402825"), (error) => error === denied);
     } else {
       assert.equal((await run("1062402825")).providerPayload.fixture, true);
-      assert.deepEqual(calls, ["begin", "guard", "second-credit", "provider", "end"]);
     }
+    assert.deepEqual(calls, expected);
   }
 });
 
@@ -266,13 +288,19 @@ test("el catch conserva el resultado de una consulta iniciada y responde el bloq
   assert.ok(start > 0 && end > start);
   for (const error of [blockedError, Object.assign(new Error("Unavailable"), { code: "DOCUMENT_BLACKLIST_UNAVAILABLE", status: 503 })]) {
     for (const pendingAssessmentId of [null, "pending-fixture"]) {
-      for (const providerStartedAt of [null, 1]) {
+      for (const { providerStartedAt, percentageControlled } of [
+        { providerStartedAt: null, percentageControlled: false },
+        { providerStartedAt: null, percentageControlled: true },
+        { providerStartedAt: Date.now() - 10, percentageControlled: false },
+        { providerStartedAt: Date.now() - 10, percentageControlled: true },
+      ]) {
         if (!pendingAssessmentId && providerStartedAt) continue;
         for (const failAttachment of [false, true]) {
           const expectedCode = providerStartedAt ? "PROVIDER_OUTCOME_AMBIGUOUS" : error.code;
           const calls = [];
           const { run } = moduleFromSource(`exports.run = async function(error) { ${evaluationSource.slice(start, end)} };`, {}, {
-            pendingAssessmentId, solicitudId: pendingAssessmentId ? 9 : null, providerStartedAt,
+            pendingAssessmentId, solicitudId: pendingAssessmentId ? 9 : null, providerStartedAt, percentageControlled,
+            financialTermsRefreshRequested: false,
             dailyQuotaReservation: null,
             correlationId: "fixture-correlation",
             ActiveSolicitudConflictError: class extends Error {},
@@ -282,8 +310,21 @@ test("el catch conserva el resultado de una consulta iniciada y responde el bloq
             safeProviderValue: (value) => value,
             documentBlacklistErrorResponse: () => Response.json({ code: error.code }, { status: error.status }),
             failDataCreditoAssessment: async (input) => { assert.equal(input.id, "pending-fixture"); assert.equal(input.errorCode, expectedCode); assert.equal(input.durationMs !== null, Boolean(providerStartedAt)); calls.push("fail"); },
-            attachDataCreditoToSolicitud: async (input) => { assert.equal(input.solicitudId, 9); assert.equal(input.assessmentId, "pending-fixture"); assert.equal(input.status, "NO_EVALUADO"); assert.equal(input.errorCode, expectedCode); calls.push("attach"); if (failAttachment) throw new Error("Fixture attachment failed"); },
-            markSolicitudDataCreditoTechnicalError: async (input) => { assert.equal(input.solicitudId, 9); assert.equal(input.errorCode, expectedCode); calls.push("fallback"); },
+            attachDataCreditoToSolicitud: async (input) => {
+              assert.equal(input.solicitudId, 9);
+              assert.equal(input.assessmentId, "pending-fixture");
+              assert.equal(input.status, "NO_EVALUADO");
+              assert.equal(input.errorCode, expectedCode);
+              assert.equal(input.percentageControlled, percentageControlled);
+              calls.push("attach");
+              if (failAttachment) throw new Error("Fixture attachment failed");
+            },
+            markSolicitudDataCreditoTechnicalError: async (input) => {
+              assert.equal(input.solicitudId, 9);
+              assert.equal(input.errorCode, expectedCode);
+              assert.equal(input.percentageControlled, percentageControlled);
+              calls.push("fallback");
+            },
           });
           const response = await run(error);
           assert.equal(response.status, error.status);
