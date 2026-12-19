@@ -218,6 +218,74 @@ const waitingReview = { ...chat, state: "REVIEW", revision: 3 };
 const awaitingSignature = { ...chat, state: "SIGN_PENDING", revision: 7, identityApproved: true };
 const verifiedSignature = { ...awaitingSignature, state: "SIGNED", revision: 9, signed: true,
   financialTermsChecksum: "a".repeat(64), remission: {} };
+const recoverable = { ...chat, state: "BLOCKED", revision: 4, canResume: true };
+const rejected = { ...chat, state: "BLOCKED", revision: 5, identityRejected: true };
+
+test("el resumen distingue una invalidación definitiva del bloqueo en espera del analista", () => {
+  const { summary } = harness("../lib/auco/flow.ts", {}, {
+    "@/lib/credit-amortization-contract": { readFinancingTermsSeal: () => null },
+  }).exports;
+  const receipt = { channel: "whatsapp", snapshot: {} };
+  const decision = { ...receipt, identityRejection: { reason: "INVALIDATED", at: Date.now() } };
+  const restart = summary(recoverable, receipt);
+  assert.equal(restart.canResume, true);
+  assert.equal(restart.identityRejected, undefined);
+  const closed = summary(rejected, decision);
+  assert.equal(closed.identityRejected, true);
+  assert.equal(closed.canResume, undefined);
+  assert.equal(summary(waitingReview, decision).identityRejected, undefined);
+  assert.equal(summary(recoverable, { ...receipt, channel: "web" }).canResume, undefined);
+  for (const result of [restart, closed]) {
+    assert.equal(summaryModule.isAucoSummary(result), true);
+    assert.doesNotMatch(JSON.stringify(result), /identityRejection|INVALIDATED|snapshot/);
+  }
+  for (const invalid of [
+    { ...closed, canResume: true }, { ...closed, identityApproved: true }, { ...closed, folio: "TEST" },
+    { ...waitingReview, identityRejected: true }, { ...chat, canResume: true },
+    { ...restart, channel: "web" }, { ...restart, canResume: "true" },
+  ]) assert.equal(summaryModule.isAucoSummary(invalid), false);
+});
+
+test("el asesor solo puede leer un cierre por rechazo vigente, propio y sin crédito vinculado", async t => {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(`
+    CREATE TABLE "Aliado" (id integer PRIMARY KEY, activo boolean);
+    CREATE TABLE "Sede" (id integer PRIMARY KEY, activa boolean, "aliadoId" integer);
+    CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
+      "sedeId" integer, "creditoId" integer, estado text, "currentStep" integer,
+      "closedReason" text, "closedAt" timestamptz, "expiresAt" timestamptz, "createdAt" timestamptz DEFAULT now());
+    INSERT INTO "Aliado" VALUES (1, true), (2, true), (3, false);
+    INSERT INTO "Sede" VALUES (1, true, 1), (2, true, 2), (3, true, 3), (4, false, 1);
+    INSERT INTO "CreditoBorrador" VALUES
+      (1, 8, 7, 1, null, 'ABIERTO', 4, null, null, null),
+      (2, 8, 7, 1, null, 'CERRADO', 4, 'RECHAZADA', now(), null),
+      (3, 8, 7, 1, null, 'CERRADO', 4, 'DESISTIDA', now(), null),
+      (4, 8, 7, 1, null, 'CERRADO', 4, 'RECHAZADA', now(), now()-interval '1 hour'),
+      (5, 8, 6, 1, null, 'CERRADO', 4, 'RECHAZADA', now(), null),
+      (6, 8, 7, 2, null, 'CERRADO', 4, 'RECHAZADA', now(), null),
+      (7, 8, 7, 1, 99, 'CERRADO', 4, 'RECHAZADA', now(), null),
+      (8, 8, 7, 1, null, 'CERRADO', 1, 'RECHAZADA', now(), null),
+      (9, 8, 7, 1, null, 'CERRADO', 4, 'RECHAZADA', null, null),
+      (10, 8, 7, 4, null, 'CERRADO', 4, 'RECHAZADA', now(), null);
+  `);
+  const { authorizeAdvisor } = harness("../lib/auco/draft.ts", {}, {
+    "@/lib/auth": { getSessionUser: async () => ({ id: 8, aliadoId: 1, rolNombre: "VENDEDOR" }) },
+    "@/lib/roles": { isAdminRole: () => false },
+    "@/lib/seller-auth": { getSellerSessionUser: async () => ({ id: 7, tipoPerfil: "VENDEDOR" }) },
+    "@/lib/solicitud-operation-access": harness("../lib/solicitud-operation-access.ts").exports,
+    "@/lib/prisma": { default: { async $queryRaw(parts, ...params) {
+      return (await db.query(parts.reduce((sql, part, i) => sql + "$" + i + part), params)).rows;
+    } } },
+  }).exports;
+  assert.equal(await authorizeAdvisor(1), 8);
+  assert.equal(await authorizeAdvisor(1, true), 8);
+  assert.equal(await authorizeAdvisor(2, true), null);
+  await assert.rejects(authorizeAdvisor(2), /AUCO_FORBIDDEN/);
+  await assert.rejects(authorizeAdvisor(2, "true"), /AUCO_FORBIDDEN/);
+  for (let id = 3; id <= 11; id++) await assert.rejects(authorizeAdvisor(id, true), /AUCO_FORBIDDEN/);
+});
 
 function factoryWatch(replies) {
   const calls = [], timers = new Map();
@@ -297,6 +365,30 @@ test("el sondeo de revisión no continúa fuera del paso, en web, con bloqueo ni
   assert.equal(monitor.timers.size, 0);
   assert.equal(monitor.calls[0].init.signal.aborted, true);
   monitor.unmount();
+});
+
+test("el bloqueo recuperable sigue por GET, exige una revisión más nueva y se detiene al rechazar", async () => {
+  const capture = { ...chat, revision: 6 };
+  const monitor = factoryWatch([recoverable, recoverable, { ...rejected, revision: 4 }, capture, awaitingSignature, verifiedSignature]);
+  assert.equal((await monitor.mount()).process, recoverable);
+  assert.equal((await monitor.tick()).process, recoverable);
+  const stale = await monitor.tick();
+  assert.equal(stale.waiting, true);
+  assert.equal(stale.process, recoverable);
+  assert.equal((await monitor.tick()).process, capture);
+  assert.equal((await monitor.tick()).process, awaitingSignature);
+  assert.equal((await monitor.tick()).process, verifiedSignature);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+  const final = factoryWatch([waitingReview, recoverable, rejected]);
+  await final.mount();
+  assert.equal((await final.tick()).process, recoverable);
+  const result = await final.tick();
+  assert.equal(result.process, rejected);
+  assert.equal(final.timers.size, 0);
+  result.update(verifiedSignature);
+  assert.equal((await final.observe()).process, rejected);
+  final.unmount();
 });
 
 test("una falla temporal de lectura conserva la revisión y permite recuperar el folio verificado", async () => {
@@ -550,6 +642,25 @@ test("la disponibilidad por canal y la vigencia del proceso limitan las acciones
     stop();
   }
   assert.equal(button(advisor({ ...ready, state: "REVIEW", channel: "web" }).view(), "Consultar estado"), undefined);
+});
+
+test("la fábrica deja consultar un bloqueo recuperable y distingue el rechazo sin pedir otro envío", async () => {
+  const { calls, updates, timers, view, mount } = advisor(chat, [recoverable, recoverable, rejected]);
+  await button(view(), "Actualizar estado").onClick();
+  assert.equal(updates[0].canResume, true);
+  const stop = mount();
+  assert.equal(timers.size, 0);
+  assert.match(JSON.stringify(view()), /Gestionar firma/);
+  await button(view(), "Consultar estado").onClick();
+  assert.match(JSON.stringify(view()), /sigue en revisión/);
+  await button(view(), "Consultar estado").onClick();
+  assert.deepEqual(calls.map(c => c.init.method), ["POST", "GET", "GET"]);
+  assert.equal(updates.at(-1).identityRejected, true);
+  assert.equal(find(view(), "Button").length, 0);
+  assert.equal(find(view(), "a").length, 0);
+  assert.match(JSON.stringify(view()), /Solicitud rechazada.*Rechazada.*No enviada.*AUCO invalidó la identidad/);
+  assert.doesNotMatch(JSON.stringify(view()), /Revisar|Gestionar firma|Enviar por WhatsApp|código personal/);
+  stop();
 });
 
 test("consultar una revisión solo lee el estado local y reanuda el seguimiento si el analista habilitó el folio", async () => {

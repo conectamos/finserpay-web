@@ -2718,6 +2718,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
 
   const phase = row.aucoPhase;
   const review = phase === "BLOCKED" || phase === "REVIEW";
+  const rejectedIdentity = review && row.source === "DRAFT" && row.rawState === "CERRADO" && row.closedReason === "RECHAZADA";
   const approved = ["FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING", "SIGNED"].includes(phase ?? "");
   const timeline = [
     { key: "CREADA", label: "Solicitud creada", status: "COMPLETADA", at: toIso(row.createdAt) },
@@ -2736,8 +2737,8 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
       ? {
           key: "AUCO_FACE",
           label: "Validación facial de AUCO",
-          status: review ? "Requiere revisión" : approved ? "APPROVED" : "PENDING",
-          at: phase === "FACE_APPROVED" || phase === "FACE_PENDING" ? toIso(row.aucoUpdatedAt) : null,
+          status: rejectedIdentity ? "Rechazada" : review ? "Requiere revisión" : approved ? "APPROVED" : "PENDING",
+          at: rejectedIdentity || phase === "FACE_APPROVED" || phase === "FACE_PENDING" ? toIso(row.aucoUpdatedAt) : null,
         }
       : row.veriffStatus
       ? {
@@ -2751,7 +2752,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
       ? {
           key: "AUCO_SIGNATURE",
           label: "Firma de AUCO",
-          status: review ? "Requiere revisión" : phase === "SIGNED" ? "SIGNED" : phase === "SIGN_PENDING" ? "SENT" : "PENDING",
+          status: rejectedIdentity ? "No enviada" : review ? "Requiere revisión" : phase === "SIGNED" ? "SIGNED" : phase === "SIGN_PENDING" ? "SENT" : "PENDING",
           at: phase === "SIGNED" ? toIso(row.aucoCompletedAt) : phase === "SIGN_PENDING" ? toIso(row.aucoUpdatedAt) : null,
         }
       : row.firmaStatus

@@ -105,6 +105,62 @@ test("AUCO permite reintentar cuando el último intento aprobado está incomplet
     url.searchParams.get("code") === oldFace && options.method === "GET" && !options.body && options.headers.Authorization === keys.puk));
 });
 
+test("solo ofrece reemplazar una invitación sin usar y con el mismo destino confirmado por AUCO", async () => {
+  const pending = { ...incomplete, status: "INPROGRESS", finish: false, hash: undefined, attempts: [], ocrData: undefined };
+  const { client, replyWith, requests } = faceRestartClient(pending);
+  assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), true);
+  for (const source of ["REVIEW", "BLOCKED", "CAPTURE_BLOCK"]) {
+    assert.equal(await client.inspectFaceRestart(query, source), false);
+  }
+  for (const patch of [
+    { finish: true }, { hash: incomplete.hash }, { attempts: [earlier] }, { attempts: undefined },
+    { ocrData: ocr }, { signals: [{ severity: "INFO" }] }, { emailValidated: keys.creator },
+    { signals: [{ severity: "ALERT" }] }, { status: "INVALIDATED" }, { status: "BLOCKED" },
+    { errorMessages: [{ key: "FACE", error: "unknown" }] },
+  ]) {
+    replyWith({ ...pending, ...patch });
+    assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), false);
+  }
+  replyWith({ ...pending, phone: "+573000000001" });
+  await assert.rejects(client.inspectFaceRestart(query, "FACE_PENDING"), /AUCO_MISMATCH/);
+  const expired = { ...pending, status: "EXPIRED", finish: true };
+  replyWith(expired);
+  assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), true);
+  assert.equal(await client.inspectFaceRestart(query, "BLOCKED"), true);
+  assert.equal(await client.inspectFaceRestart(query, "REVIEW"), false);
+  replyWith({ ...expired, attempts: [earlier] });
+  assert.equal(await client.inspectFaceRestart(query, "BLOCKED"), false);
+  assert.ok(requests.every(({ options }) => options.method === "GET"));
+});
+
+test("los intentos agotados requieren bloqueo técnico en el webhook y en toda la respuesta de AUCO", async () => {
+  const other = { ...earlier, date: "2026-01-01T10:30:00Z",
+    errorMessages: [{ key: "FACE", error: "error_photo_not_face" }] };
+  const blocked = { ...incomplete, status: "BLOCKED", attempts: [earlier, other] };
+  const { client, replyWith } = faceRestartClient(blocked);
+  const inspect = () => client.inspectFaceRestart(query, "CAPTURE_BLOCK");
+  assert.equal(await inspect(), true);
+  assert.equal((await client.getFace(query)).status, "BLOCKED");
+  for (const source of [undefined, "BLOCKED", "REVIEW", "FACE_PENDING"]) {
+    assert.equal(await client.inspectFaceRestart(query, source), false);
+  }
+  for (const patch of [
+    { attempts: [] }, { status: "INVALIDATED" }, { status: "APPROVED" }, { emailValidated: keys.creator },
+    { signals: [{ severity: "INFO" }] }, { signals: [{ severity: "ALERT" }] },
+    { ocrData: { ...ocr, surname: "OTRA PERSONA" } },
+    { attempts: [earlier, { ...other, identificationCardData: { ...ocr, documentNumber: "99999999" } }] },
+    { attempts: [earlier, { ...other, signals: [{ severity: "REPORT" }] }] },
+    { attempts: [earlier, { ...other, successful: true }] },
+    { attempts: [earlier, { ...other, errorMessages: [] }] },
+    { attempts: [earlier, { ...other, errorMessages: [...other.errorMessages, ...earlier.errorMessages] }] },
+    { attempts: [earlier, { ...other, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }] },
+    { attempts: [earlier, { ...other, errorMessages: [{ key: "FACE", error: "unknown" }] }] },
+  ]) {
+    replyWith({ ...blocked, ...patch });
+    assert.equal(await inspect(), false);
+  }
+});
+
 test("una selfie aprobada después de múltiples rostros permite solo un reinicio con captura completa", async () => {
   const previous = {
     ...earlier,
@@ -123,6 +179,15 @@ test("una selfie aprobada después de múltiples rostros permite solo un reinici
   assert.deepEqual(Object.keys(face), ["status"]);
 
   const withAttempts = (first = previous, second = selfieOnly) => ({ ...split, attempts: [first, second] });
+  const withoutFace = { ...previous, errorMessages: [{ key: "FACE", error: "error_photo_not_face" }] };
+  replyWith(withAttempts(withoutFace));
+  assert.equal(await client.inspectFaceRestart(query, "REVIEW"), true);
+  assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), false);
+  assert.equal((await client.getFace(query)).status, "REVIEW");
+  replyWith(withAttempts(withoutFace, { ...selfieOnly, identificationCardData: ocr, identificationCardBack: earlier.identificationCardBack }));
+  assert.equal(await client.inspectFaceRestart(query, "REVIEW"), true);
+  replyWith(withAttempts({ ...withoutFace, identificationCardData: { ...ocr, name: "OTRA PERSONA" } }, approved));
+  assert.equal(await client.inspectFaceRestart(query, "REVIEW"), false);
   const denied = [
     ["alerta en el proceso", { ...split, signals: [{ severity: "ALERT" }] }],
     ["alerta en el intento anterior", withAttempts({ ...previous, signals: [{ severity: "ALERT" }] })],
@@ -206,6 +271,16 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
         return { state: "FACE_PENDING" };
       },
     },
+    "@/lib/auco/signature-reminder": {
+      inspectAucoSignatureReminder: async (...args) => {
+        calls.push(["inspect-signature", ...args]);
+        return { available: true, suffix: "0001", proof };
+      },
+      sendAucoSignatureReminder: async (...args) => {
+        calls.push(["remind-signature", ...args]);
+        return { state: "SIGN_PENDING" };
+      },
+    },
     "@/lib/credit-approval-errors": errors,
   }, { Response });
   const confirmed = JSON.stringify({ proof, confirm: true });
@@ -219,15 +294,21 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
     assert.equal(response.headers.get("vary"), "Cookie");
     return response;
   }
+  const signature = "?etapa=firma";
   for (const method of ["GET", "POST"]) {
-    nominal = undefined;
-    assert.equal((await request(method)).status, 401);
-    nominal = { id: 17, nombre: "Analista" };
-    shared = { id: 17 };
-    assert.equal((await request(method)).status, 403);
-    shared = undefined;
-    assert.equal((await request(method, { id: "071" })).status, 400);
-    assert.equal((await request(method, { suffix: "?phone=%2B573000000001" })).status, 400);
+    for (const suffix of ["", signature]) {
+      nominal = undefined;
+      assert.equal((await request(method, { suffix })).status, 401);
+      nominal = { id: 17, nombre: "Analista" };
+      shared = { id: 17 };
+      assert.equal((await request(method, { suffix })).status, 403);
+      shared = undefined;
+      assert.equal((await request(method, { id: "071", suffix })).status, 400);
+    }
+    for (const suffix of ["?phone=%2B573000000001", "?etapa=cara", "?etapa=", "?etapa=FIRMA",
+      "?etapa=%66irma", "?etapa=firma&etapa=firma", "?etapa=firma&otro=1", "?etapa=firma&"]) {
+      assert.equal((await request(method, { suffix })).status, 400);
+    }
   }
   for (const [parameters, status] of [
     [{ headers: { origin: "https://otro.invalid" } }, 403],
@@ -236,11 +317,19 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
     [{ body: JSON.stringify({ proof, confirm: true, phone }) }, 400],
     [{ body: JSON.stringify({ proof, confirm: false }) }, 400],
     [{ body: " ".repeat(200) + confirmed }, 400],
-  ]) assert.equal((await request("POST", parameters)).status, status);
+  ]) {
+    for (const suffix of ["", signature]) {
+      assert.equal((await request("POST", { ...parameters, suffix })).status, status);
+    }
+  }
   assert.deepEqual(calls, []);
   assert.deepEqual(await (await request("GET")).json(), { available: true, suffix: "0000", proof });
   assert.deepEqual(await (await request("POST")).json(), { state: "FACE_PENDING" });
   assert.deepEqual(calls, [["inspect", 71, 17], ["restart", 71, 17, proof]]);
+  calls.length = 0;
+  assert.deepEqual(await (await request("GET", { suffix: signature })).json(), { available: true, suffix: "0001", proof });
+  assert.deepEqual(await (await request("POST", { suffix: signature })).json(), { state: "SIGN_PENDING" });
+  assert.deepEqual(calls, [["inspect-signature", 71, 17], ["remind-signature", 71, 17, proof]]);
 });
 
 function draftFixture() {
@@ -306,9 +395,12 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
   let closeBeforeReservation = false;
   let providerCode = newFace;
 
-  async function setup(change = {}) {
+  let alertBeforeReservation = false;
+  let expectedSource = "REVIEW";
+  async function setup(change = {}, phase = "REVIEW") {
     calls.length = 0;
-    locked = providerFailure = closeBeforeReservation = false;
+    locked = providerFailure = closeBeforeReservation = alertBeforeReservation = false;
+    expectedSource = phase;
     providerReady = true;
     providerCode = newFace;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
@@ -316,15 +408,18 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
-    for (const phase of ["FACE_RESERVED", "FACE_PENDING", "REVIEW"]) {
-      row = await evidence.writeReceipt(prisma, row, phase, { ...receipt, ...change });
+    const steps = ["FACE_RESERVED", "FACE_PENDING"];
+    if (phase !== "FACE_PENDING") steps.push(phase);
+    for (const step of steps) {
+      row = await evidence.writeReceipt(prisma, row, step, { ...receipt, ...change });
     }
-    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+    if (phase === "REVIEW") await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
       VALUES ($1,'veriface',$2,'APPROVED',true,false)`, [record.digest("aviso original"), row.faceHash]);
     return row;
   }
   const api = {
-    async inspectFaceRestart(input) {
+    async inspectFaceRestart(input, source) {
+      assert.equal(source, expectedSource);
       assert.equal(input.code, oldFace);
       assert.equal(input.phone, receipt.phone);
       return providerReady;
@@ -358,10 +453,68 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
     "./draft": { prepare: async () => prepared },
     "./server": { confirmOrganization: async () => {
       if (closeBeforeReservation) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
+      if (alertBeforeReservation) await db.query(`INSERT INTO "AucoWebhookInbox"
+        ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'veriface',$2,'BLOCKED',true,true)`, [record.digest("alerta tardía"), (await processRow()).faceHash]);
     } },
   }, { process });
   const inspect = () => service.inspectAucoFaceRestart(id, actor);
   const restart = (proof, user = actor) => service.restartAucoFace(id, user, proof);
+
+  await t.test("la invitación sin capturas y la vencida admiten un único envío con la misma solicitud", async () => {
+    for (const phase of ["FACE_PENDING", "BLOCKED"]) {
+      await setup({}, phase);
+      const view = await inspect();
+      assert.equal(view.available, true);
+      assert.match(view.reason, /capturas/);
+      assert.equal((await restart(view.proof)).state, "FACE_PENDING");
+      const again = await inspect();
+      assert.equal(again.available, false);
+      assert.match(again.reason, /Ya se solicitó/);
+      await assert.rejects(restart(view.proof));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].phone, receipt.phone);
+    }
+  });
+
+  await t.test("solo admite eventos técnicos conocidos y comprueba las alertas al reservar", async () => {
+    const block = async (finished, eventKey) => {
+      const row = await processRow();
+      const key = eventKey ?? record.digest("finser.auco.capture-block.v1:" + row.faceHash + (finished ? ":1" : ":0"));
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'veriface',$2,'BLOCKED',$3,true)`, [key, row.faceHash, finished]);
+    };
+    for (const finished of [true, false]) {
+      await setup({}, "BLOCKED");
+      expectedSource = "CAPTURE_BLOCK";
+      await block(finished);
+      const view = await inspect();
+      assert.equal(view.available, true);
+      assert.match(view.reason, /errores de captura/);
+      assert.equal((await restart(view.proof)).state, "FACE_PENDING");
+      assert.equal(calls.length, 1);
+    }
+    await setup({}, "BLOCKED");
+    await block(true, record.digest("histórico ambiguo"));
+    assert.equal((await inspect()).available, false);
+    await block(true);
+    assert.equal((await inspect()).available, false);
+    await setup();
+    await block(true);
+    assert.equal((await inspect()).available, false, "Un bloqueo y una aprobación no habilitan el reinicio");
+    for (const phase of ["BLOCKED", "FACE_PENDING"]) {
+      await setup({}, phase);
+      if (phase === "BLOCKED") {
+        expectedSource = "CAPTURE_BLOCK";
+        await block(true);
+      }
+      const view = await inspect();
+      alertBeforeReservation = true;
+      await assert.rejects(restart(view.proof), /solicitud cambió/);
+      assert.equal(calls.length, 0);
+      assert.equal((await processRow()).state, phase);
+    }
+  });
 
   await t.test("mantiene condiciones financieras, historial e invalida reservas repetidas", async () => {
     const old = await setup();

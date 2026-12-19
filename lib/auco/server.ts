@@ -108,7 +108,7 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone)};
 }
 
-type Wake = { kind:"document"|"veriface"; hash:string } | {kind:"recheck"; actor:number};
+type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean } | {kind:"recheck"; actor:number};
 
 async function finishConfirmed(row:Row) {
   if (!row.docHash || !row.faceHash) return false;
@@ -141,10 +141,18 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     const receipt=row.sealed?openReceipt(row):undefined;
     const recheckedBy=system?.kind==="recheck"?system.actor:undefined;
     if (system?.kind==="recheck" && (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
-        row.state!=="REVIEW" || !Number.isSafeInteger(system.actor) || system.actor<=0)) throw Error("AUCO_CONFLICT");
+        !["FACE_PENDING","FACE_APPROVED","SIGN_PENDING","REVIEW","BLOCKED"].includes(row.state) ||
+        !Number.isSafeInteger(system.actor) || system.actor<=0)) throw Error("AUCO_CONFLICT");
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
     if(!actorId)throw Error("AUCO_FORBIDDEN");
+    if (action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" && row.faceHash && !row.docHash &&
+        ["FACE_PENDING","REVIEW","BLOCKED"].includes(row.state) && await hasAlerts(prisma,row)) {
+      const { rejectInvalidatedIdentity }=await import("./identity-rejection");
+      const rejected=await rejectInvalidatedIdentity(row,receipt,createAucoCreditClient(keys));
+      if (rejected) return summary(rejected,openReceipt(rejected));
+    }
+    if (system?.kind==="veriface" && system.invalidationOnly) return summary(row,receipt);
     if(row.state==="SIGNED") {
       const signed=await getAucoEvidenceForDraft(id);
       if(!signed?.signed)throw Error("AUCO_EVIDENCE");
@@ -183,17 +191,17 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
 
 // A notification only wakes a server read. WhatsApp can advance to one signature
 // after two authoritative reads, the advisor mandate and a committed reservation.
-export async function reconcileAuco(hash:string,kind:"document"|"veriface") {
+export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false) {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
-        OR ("state"='REVIEW' AND ${kind}::text='veriface' AND "docHash" IS NULL)
+        OR ("state" IN ('REVIEW','BLOCKED') AND ${kind}::text='veriface' AND "docHash" IS NULL)
         OR ("state"='REVIEW' AND ${kind}::text='document' AND "docHash" IS NOT NULL))`;
-  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash});
-  else if (!rows.length) {
+  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash,invalidationOnly});
+  else if (!rows.length && !invalidationOnly) {
     const { reconcileReissue } = await import("./reissue");
     await reconcileReissue(hash, kind);
   }
@@ -203,8 +211,14 @@ export async function recheckAucoReview(id:number,actor:number) {
   if(!productionAucoEnabled() || !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(actor) || actor<=0)
     throw Error("AUCO_FORBIDDEN");
   const result=await mutate(id,"refresh",undefined,{kind:"recheck",actor});
-  const message=result.state==="SIGNED" ? "PDF firmado y verificado. Actualiza la fábrica para continuar a entrega."
+  if(result.identityRejected) return {state:result.state,identityRejected:true,
+    message:"AUCO confirmó la invalidación definitiva de identidad. La solicitud quedó rechazada."};
+  const message=result.state==="SIGNED" ? "PDF firmado y verificado. La fábrica ya puede continuar a entrega."
+    : result.state==="FACE_PENDING" ? "La validación facial sigue pendiente en AUCO."
+    : result.verifying ? "AUCO está preparando el PDF. Espera la verificación antes de continuar."
     : result.state==="SIGN_PENDING" ? "AUCO recibió el folio para firma por WhatsApp. No repitas el envío."
+    : result.state==="BLOCKED" ? "El proceso está bloqueado en AUCO. Revisa las opciones disponibles para esta etapa."
+    : result.state==="REVIEW" && result.folio ? "El folio sigue en revisión. Verifica el estado en AUCO antes de continuar."
     : result.state==="REVIEW" ? "La evidencia todavía requiere revisión. No repitas la validación ni la firma."
     : "Consulta el estado en la fábrica. No repitas el envío.";
   return {state:result.state,message};
@@ -218,11 +232,13 @@ export async function handleAuco(request:Request,id?:number) {
     if(id!==undefined && (!Number.isSafeInteger(id)||id<=0||id>2147483647))return failure(400);
     if(query && (request.method!=="GET"||query!=="?pdf=1"))return failure(400);
     if(request.method==="GET"&&id!==undefined){
-      await authorizeAdvisor(id);
+      const advisor=await authorizeAdvisor(id,!query);
       const state=await aucoPhase(id);
+      if(advisor===null && (!state || query))return failure(410);
       if(!state)return Response.json({provider:"LEGACY"},{headers});
       const row=await byDraft(id);
       const receipt=row.sealed?openReceipt(row):undefined;
+      if(advisor===null && !summary(row,receipt).identityRejected)return failure(410);
       if(query||row.state==="SIGNED"){
         const signed=await getAucoEvidenceForDraft(id);
         if(!signed?.signed||!signed.signedDocumentBase64)return failure(409);
@@ -238,9 +254,9 @@ export async function handleAuco(request:Request,id?:number) {
     const result=await mutate(id??await resolveToken(token,action),action,token);
     if(!mobile) {
       const {provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,qr,expiresAt}=result;
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume}=result;
       return Response.json({provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,qr,expiresAt,
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume,
         qrAvailable:channel==="web"&&Boolean(productionKeys().sdk),whatsappAvailable:false},{headers});
     }
     const response=Response.json({state:result.state,frame:result.frame,verifying:result.verifying,

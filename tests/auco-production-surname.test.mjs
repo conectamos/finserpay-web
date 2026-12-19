@@ -74,9 +74,11 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   const actor = 72;
   const candidate = { registeredSurname: "DE PRUEBA", readSurname: "DE PRUEBO", approvedAt: initial.startedAt + 1000,
     digest: record.digest("VINCULO-SINTETICO") };
-  let locked = false, pushes, reads, invalid, lost, stale, conflict;
+  let locked = false, pushes, reads, invalid, lost, stale, conflict, directReads, directAnswers;
   async function setup(change = {}, pending = false) {
     pushes = reads = 0;
+    directReads = 0;
+    directAnswers = [];
     invalid = lost = stale = conflict = false;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
@@ -103,7 +105,16 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       return invalid ? null : candidate;
     },
     async getFace(input) {
-      if (!input.surnameReviewDigest) return { status: "REVIEW" };
+      if (!input.surnameReviewDigest) {
+        directReads++;
+        assert.equal(input.channel, "whatsapp");
+        assert.equal(input.phone, initial.phone);
+        assert.equal(input.reference, (await processRow()).processUuid);
+        assert.equal(input.code, initial.face);
+        assert.equal(input.name, initial.fullName);
+        assert.equal(input.documentNumber, initial.documentNumber);
+        return directAnswers.shift() ?? { status: "REVIEW" };
+      }
       reads++;
       assert.equal(input.surnameReviewDigest, candidate.digest);
       return stale ? { status: "REVIEW" } : { status: "APPROVED", approvedAt: candidate.approvedAt };
@@ -251,6 +262,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       "@/lib/prisma": { default: { ...prisma, $queryRaw: (parts,...params) => prisma.$queryRawUnsafe(
         parts.map((s,i)=>i ? "$"+i+s : s).join(""), ...params) } },
       "./config": config, "./analyst-surname": service, "./reissue": { reconcileReissue: async()=>{} },
+      "./identity-rejection": { rejectInvalidatedIdentity: async () => null },
       "./draft": { prepare: async()=>prepared, authorizeAdvisor: async()=>initial.actorId },
       "./verify": { verifyAucoPdf: async()=>Buffer.from("%PDF-checked-test") },
       "./original-identity": { originalIdentityProof: async (draftId, expected) => {
@@ -275,9 +287,78 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
           header:{key:"Authorization",value:"Bearer "+webhookSecret}}]});
       }});
     const notify = () => server.reconcileAuco(faceHash,"veriface");
+    const recheck = () => server.recheckAucoReview(id, actor);
+    const approved = { status: "APPROVED", approvedAt: candidate.approvedAt };
     const refresh = () => server.handleAuco(new Request(origin+"/api/creditos/borradores/"+id+"/auco",{
       method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify({action:"refresh"}),
     }),id);
+    await t.test("solo el analista puede retomar la captura completa recuperada y el flujo ordinario la verifica dos veces", async()=>{
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, approved];
+      assert.equal((await inspect()).available, false);
+      await notify();
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(directReads, 0);
+      assert.equal((await recheck()).state, "SIGN_PENDING");
+      assert.equal(directReads, 3);
+      assert.equal(checked, 0);
+      assert.equal(pushes, 1);
+      const row = await processRow();
+      const receipt = record.openReceipt(row);
+      assert.equal(receipt.recheckedBy, actor);
+      assert.equal(receipt.surnameReview, undefined);
+      assert.equal(receipt.identityAt, approved.approvedAt);
+      assert.equal(receipt.face, initial.face);
+      assert.equal(receipt.actorId, initial.actorId);
+      assert.equal(receipt.signed, undefined);
+      const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+      assert.deepEqual(audit.map(r => r.state), ["FACE_RESERVED","FACE_PENDING","REVIEW","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"]);
+    });
+    await t.test("una relectura ambigua, vencida o con alertas no habilita el folio", async()=>{
+      for (const answer of [
+        {status:"REVIEW"}, {status:"BLOCKED"}, {status:"INVALIDATED"}, {status:"INPROGRESS"},
+        {status:"APPROVED"}, {...approved,approvedAt:initial.startedAt-1}, {...approved,approvedAt:Date.now()+180000},
+      ]) {
+        await start(false);
+        invalid = true;
+        directAnswers = [answer, approved, approved];
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal((await processRow()).revision, 3);
+        assert.equal(pushes, 0);
+      }
+      for (const sql of ['UPDATE "AucoWebhookInbox" SET "needsReview"=true', 'DELETE FROM "AucoWebhookInbox"']) {
+        await start(false);
+        invalid = true;
+        directAnswers = [approved, approved, approved];
+        await db.exec(sql);
+        assert.equal((await recheck()).state, "REVIEW");
+        assert.equal(directReads, 0);
+        assert.equal(pushes, 0);
+      }
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, {status:"REVIEW"}];
+      assert.equal((await recheck()).state, "REVIEW");
+      assert.equal(directReads, 3);
+      assert.equal(pushes, 0);
+    });
+    await t.test("el analista no puede omitir el cruce de apellido ni los controles de la reserva", async()=>{
+      await start(false);
+      answers = [null];
+      directAnswers = [approved, approved, approved];
+      assert.equal((await recheck()).state, "REVIEW");
+      assert.equal(checked, 1);
+      assert.equal(directReads, 0);
+      assert.equal(pushes, 0);
+      await start(false);
+      invalid = true;
+      directAnswers = [approved, approved, approved];
+      conflict = true;
+      await assert.rejects(recheck());
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(pushes, 0);
+    });
     await t.test("AUCO aprobado y DataCrédito original coincidente dan un solo envío y cierre verificado", async()=>{
       await start();
       await notify();

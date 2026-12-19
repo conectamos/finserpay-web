@@ -48,7 +48,8 @@ async function selected(id: number) {
 
 async function inspect(id: number, actor: number) {
   if (!Number.isSafeInteger(actor) || actor <= 0) throw new SurnameReviewError(closed, 403);
-  return inspectEvidence(id);
+  const result = await inspectEvidence(id);
+  return result?.candidate ? result : null;
 }
 
 async function inspectEvidence(id: number, automatic = false) {
@@ -59,7 +60,9 @@ async function inspectEvidence(id: number, automatic = false) {
   if (!row || await hasAlerts(prisma, row)) return null;
   const receipt = openReceipt(row);
   const phone = receipt.destination?.phone ?? receipt.phone;
-  if (receipt.channel !== "whatsapp" || !receipt.contactAuthorizedAt || !receipt.face ||
+  if (receipt.channel !== "whatsapp" || !receipt.contactAuthorizedAt || !receipt.face || receipt.identityRejection ||
+      !Number.isSafeInteger(receipt.contactAuthorizedAt) || receipt.contactAuthorizedAt < receipt.startedAt ||
+      receipt.contactAuthorizedAt > Date.now() ||
       receipt.identityAt || receipt.surnameReview || receipt.original || receipt.signature ||
       receipt.signed || receipt.verifyingSince || receipt.ticket || receipt.mobile ||
       !Number.isSafeInteger(receipt.startedAt) || Date.now() >= receipt.startedAt + windowMs ||
@@ -69,11 +72,14 @@ async function inspectEvidence(id: number, automatic = false) {
   if (!terms || terms.snapshot.documento !== receipt.documentNumber ||
       terms.snapshot.folio !== receipt.snapshot.aucoFolio || receipt.snapshot.clienteNombre !== receipt.fullName) return null;
   const api = createAucoCreditClient(keys);
-  const candidate = await api.inspectSurname({
+  const query = {
     reference: receipt.destination?.reference ?? row.processUuid, code: receipt.face,
-    name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp", phone,
-  }, automatic);
-  if (!candidate || !Number.isSafeInteger(candidate.approvedAt) || candidate.approvedAt < receipt.startedAt ||
+    name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp" as const, phone,
+  };
+  const candidate = await api.inspectSurname(query, automatic);
+  const context = { row, receipt, phone, keys, api, query, checksum: terms.checksum };
+  if (candidate === null) return { ...context, candidate };
+  if (!Number.isSafeInteger(candidate.approvedAt) || candidate.approvedAt < receipt.startedAt ||
       candidate.approvedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(candidate.digest)) return null;
   // Some DataCrédito approvals provide only the canonical full name. Both
   // provider readings must already agree on the exact given-name boundary.
@@ -81,7 +87,7 @@ async function inspectEvidence(id: number, automatic = false) {
   const second = canonical(receipt.snapshot.clienteSegundoApellido);
   if (!canonical(receipt.fullName).endsWith(" " + candidate.registeredSurname) ||
       ((first || second) && [first, second].filter(Boolean).join(" ") !== candidate.registeredSurname)) return null;
-  return { row, receipt, candidate, phone, keys, api, checksum: terms.checksum };
+  return { ...context, candidate };
 }
 
 function proofFor(row: Selected, actor: number, candidate: AucoSurnameReview, expiresAt: number) {
@@ -118,6 +124,8 @@ async function resume(row: Selected, receipt: Receipt, expiresAt: number) {
          AND p."revision"=$4 AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."docHash" IS NULL
          AND p."creditoId" IS NULL AND p."completedAt" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
          AND clock_timestamp() < to_timestamp($7::double precision / 1000)
+         AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
+           AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
          AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash" AND w."needsReview")
          AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
            AND a."revision"<p."revision" AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING'))
@@ -147,12 +155,28 @@ export async function resumeAutomaticSurname(
   originalIdentity: typeof originalIdentityProof,
   recheckedBy?: number,
 ) {
+  if (recheckedBy !== undefined && (!Number.isSafeInteger(recheckedBy) || recheckedBy <= 0)) return null;
   const result = await inspectEvidence(expected.draftId, true);
   if (!result || !matchesDraft(result, draft)) return null;
   const { row, receipt, candidate, keys } = result;
+  if (row.processUuid !== expected.processUuid || row.revision !== expected.revision) return null;
+  const expiresAt = receipt.startedAt + windowMs;
+  if (candidate === null) {
+    // A named recheck can resume an ordinary approval after delayed evidence.
+    // Never synthesize a surname override or accept identity here. The ordinary
+    // transition must read the same invitation twice before reserving a folio.
+    if (!recheckedBy) return null;
+    const face = await result.api.getFace(result.query);
+    if (face.status !== "APPROVED" || !Number.isSafeInteger(face.approvedAt) ||
+        face.approvedAt < receipt.startedAt || face.approvedAt >= expiresAt ||
+        face.approvedAt > Date.now() + 60000) return null;
+    await confirmOrganization(keys);
+    if (Date.now() >= expiresAt || await hasAlerts(prisma, row)) return null;
+    receipt.recheckedBy = recheckedBy;
+    return { row: await resume(row, receipt, expiresAt), receipt };
+  }
   const assessmentId = receipt.snapshot.dataCreditoAssessmentId;
-  if (row.processUuid !== expected.processUuid || row.revision !== expected.revision ||
-      typeof assessmentId !== "string" || !assessmentId || draft.snapshot.dataCreditoAssessmentId !== assessmentId ||
+  if (typeof assessmentId !== "string" || !assessmentId || draft.snapshot.dataCreditoAssessmentId !== assessmentId ||
       receipt.snapshot.creditRiskExceptionId || receipt.snapshot.manualSaleAuthorizationId) return null;
   const originalProof = await originalIdentity(row.draftId, {
     assessmentId, documentNumber: receipt.documentNumber, fullName: receipt.fullName,
@@ -161,7 +185,6 @@ export async function resumeAutomaticSurname(
   if (!originalProof || !/^[a-f0-9]{64}$/.test(originalProof)) return null;
   await confirmOrganization(keys);
   const reviewedAt = Date.now();
-  const expiresAt = receipt.startedAt + windowMs;
   if (reviewedAt >= expiresAt || candidate.approvedAt > reviewedAt + 60000) return null;
   if (recheckedBy) receipt.recheckedBy = recheckedBy;
   receipt.surnameReview = {

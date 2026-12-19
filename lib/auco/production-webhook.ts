@@ -7,6 +7,13 @@ const DOCUMENT = new Set(["CREATE", "NOTIFICATION", "FINISH", "REJECT", "REJECTE
 const NO_CODE = new Set(["BLOCKED", "REJECTED", "REJECT"]);
 const RECEIVED = new Set(["CREATE", "NOTIFICATION", "FINISH", "APPROVED"]);
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const captureFailures = new Set(["ERROR_IDENTIFICATION_NOT_DOCUMENT", "ERROR_PHOTO_NOT_FACE", "ERROR_MULTIPLE_FACES"]);
+
+// A technical lock must remain a review. Give it a distinct idempotency key
+// so a subsequent Guardian alert is never deduplicated as the same event.
+export function captureBlockKey(hash: string, finished: boolean) {
+  return sha("finser.auco.capture-block.v1:" + hash + ":" + (finished ? "1" : "0"));
+}
 type Json = Record<string, unknown>;
 type Settings = Record<string, string | undefined>;
 
@@ -78,7 +85,10 @@ function notice(raw: string): AucoNotice | null {
     signals.some(s => !isMap(s) || s.severity !== "INFO"));
   const needsReview = !processHash || flagged || !RECEIVED.has(status) || finished === false;
   const participant = isMap(body.signer) && typeof body.signer.id === "string" ? body.signer.id : "";
-  const eventKey = sha(JSON.stringify([
+  const captureOnly = face && status === "BLOCKED" && typeof body.message === "string" &&
+    captureFailures.has(body.message.toUpperCase()) && !flagged &&
+    (signals == null || (Array.isArray(signals) && signals.length === 0));
+  const eventKey = captureOnly && processHash && finished !== null ? captureBlockKey(processHash, finished) : sha(JSON.stringify([
     "auco-v1", kind, processHash ?? sha(raw), status, finished, participant, needsReview,
   ]));
   return { eventKey, kind, processHash, status, finished, needsReview };

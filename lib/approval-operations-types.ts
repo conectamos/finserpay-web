@@ -16,6 +16,8 @@ export type OperationalCaseSummary = {
 
 export type OperationalSignature = {
   provider?: "AUCO" | "FIRMA_SEGURO";
+  aucoStage?: "FACE" | "SIGNATURE";
+  aucoIssue?: "INVALIDATION" | "CAPTURE_BLOCK" | "SIGN_REJECT" | "SIGN_EXPIRED" | "ALERT" | "VERIFY_PDF" | null;
   status: "SIGNED" | "PENDING" | "TECHNICAL_ERROR" | "NOT_SENT";
   rawStatus: string | null;
   processUuid: string | null;

@@ -14,12 +14,13 @@ export async function POST(request: Request) {
       ON CONFLICT ("eventKey") DO NOTHING
     `;
     const hash=event.processHash;
-    if (inserted===1 && hash && process.env.NEXT_RUNTIME==="nodejs") {
+    const retryInvalidation=inserted===0 && event.kind==="veriface" && event.status==="INVALIDATED" && event.finished===true;
+    if ((inserted===1 || retryInvalidation) && hash && process.env.NEXT_RUNTIME==="nodejs") {
       const { after }=await import("next/server");
       after(async()=>{
         try {
           const { reconcileAuco }=await import("@/lib/auco/server");
-          await reconcileAuco(hash,event.kind);
+          await reconcileAuco(hash,event.kind,retryInvalidation);
         } catch {
           // The inbox is durable. The mobile session or advisor can retry the read.
           console.warn("AUCO_RECONCILIATION_PENDING");

@@ -81,7 +81,24 @@ test("separa avisos de identidad, firma individual y cierre sin permitir un dict
   assert.notEqual((await send(signed)).event.eventKey,(await send({...signed,signals:[{severity:"ALERT"}]})).event.eventKey);
 });
 
-function route(env,db) {
+test("un bloqueo técnico no oculta una alerta posterior de GUARDIAN ni un motivo desconocido", async () => {
+  for (const finish of [true, false]) {
+    const capture = { ...face, finish, status: "BLOCKED", message: "ERROR_MULTIPLE_FACES" };
+    const { event } = await send(capture);
+    assert.equal(event.needsReview, true);
+    assert.equal(event.eventKey, hooks.captureBlockKey(event.processHash, finish));
+    for (const patch of [
+      { message: "IDENTITY_GUARD_BLOCKED" }, { message: undefined },
+      { signals: [{ severity: "ALERT", code: "ALERT_FACE" }] }, { signals: "unexpected" },
+    ]) {
+      const other = (await send({ ...capture, ...patch })).event;
+      assert.notEqual(other.eventKey, event.eventKey);
+      assert.equal(other.needsReview, true);
+    }
+  }
+});
+
+function route(env,db,after,reconcileAuco) {
   const source=readFileSync(new URL("../app/api/auco/webhook/route.ts",import.meta.url),"utf8");
   const code=ts.transpileModule(source,{compilerOptions:{
     target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.CommonJS,esModuleInterop:true
@@ -90,10 +107,24 @@ function route(env,db) {
   runInNewContext(code,{exports,process:{env},require(name){
     if(name==="@/lib/auco/production-webhook")return hooks;
     if(name==="@/lib/prisma")return db();
+    if(name==="next/server")return {after};
+    if(name==="@/lib/auco/server")return {reconcileAuco};
     throw Error("Unexpected dependency");
   }});
   return exports.POST;
 }
+test("solo un duplicado de invalidación final permite volver a consultar sin iniciar envíos",async()=>{
+  const callbacks=[],wakes=[];
+  const endpoint=route({...config,NEXT_RUNTIME:"nodejs"},()=>({$executeRaw:async()=>0}),
+    callback=>callbacks.push(callback),(...args)=>wakes.push(args));
+  for(const event of [face,signed,{...face,status:"INVALIDATED",finish:false},{...face,status:"INVALIDATED",finish:true}]){
+    assert.equal((await endpoint(post(event))).status,200);
+  }
+  assert.equal(callbacks.length,1);
+  await callbacks[0]();
+  assert.equal(wakes.length,1);
+  assert.deepEqual(wakes[0].slice(1),["veriface",true]);
+});
 test("POST real con PostgreSQL efímero, sin red, datos de clientes ni cambios en tablas del negocio",async()=>{
   let connections=0;
   const disabled=route({...config,AUCO_PRODUCTION_WEBHOOKS_ENABLED:"false"},()=>{connections++;throw Error()});
