@@ -7,14 +7,12 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type ComponentType,
   type DragEvent,
   type HTMLInputTypeAttribute,
   type ReactNode,
 } from "react";
 import {
   AlertCircle,
-  Building2,
   Check,
   ChevronDown,
   CircleCheck,
@@ -24,20 +22,14 @@ import {
   Info,
   LoaderCircle,
   RefreshCw,
-  Smartphone,
-  Store,
   Trash2,
   UploadCloud,
-  UserRound,
-  UsersRound,
-  WalletCards,
 } from "lucide-react";
 import {
   Badge,
   Button,
   Card,
   DataTable,
-  EmptyState,
   Input,
   PageHeader,
   Select,
@@ -45,6 +37,9 @@ import {
 } from "@/app/_components/finser-ui";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { getQuincenalFirstPaymentDateObject } from "@/lib/credit-factory";
+import { parseMassCreditMoney } from "@/lib/mass-credit-money";
+import styles from "./mass-credit-import.module.css";
+import singleStyles from "./mass-credit-single.module.css";
 
 type MassCreditInputRow = {
   aliado: string;
@@ -356,41 +351,41 @@ function hasManualCreditData(row: MassCreditInputRow) {
 }
 
 function parseRows(raw: string) {
+  let offset = 0;
   const lines = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+    .split("\n")
+    .map((line) => {
+      const start = offset;
+      offset += line.length + 1;
+      return { text: line.trim(), start, end: start + line.trimEnd().length };
+    })
+    .filter(({ text }) => Boolean(text));
 
   if (!lines.length) return [];
 
-  const delimiter = detectDelimiter(lines[0]);
-  const firstCells = parseDelimitedLine(lines[0], delimiter);
+  const delimiter = detectDelimiter(lines[0].text);
+  const firstCells = parseDelimitedLine(lines[0].text, delimiter);
   const headerFields = firstCells.map((cell) => HEADER_ALIASES[normalizeHeader(cell)]);
   const hasHeader = headerFields.filter(Boolean).length >= 5;
   const rows = hasHeader ? lines.slice(1) : lines;
   const positions = hasHeader ? headerFields : FIELD_ORDER;
 
-  return rows
-    .map((line) => {
-      const cells = parseDelimitedLine(line, delimiter);
-      const row = emptyRow();
+  return rows.flatMap(({ text, start, end }) => {
+    const cells = parseDelimitedLine(text, delimiter);
+    const row = emptyRow();
 
-      positions.forEach((field, index) => {
-        if (field) row[field] = cells[index] || "";
-      });
+    positions.forEach((field, index) => {
+      if (field) row[field] = cells[index] || "";
+    });
 
-      return row;
-    })
-    .filter((row) => FIELD_ORDER.some((field) => String(row[field] || "").trim()));
+    return FIELD_ORDER.some((field) => row[field]) ? [{ row, start, end }] : [];
+  });
 }
+
+const pesoAmount = new Intl.NumberFormat("es-CO", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 function money(value: number) {
-  return `$ ${Math.round(Number(value || 0)).toLocaleString("es-CO")}`;
-}
-
-function inputMoney(value: unknown) {
-  const normalized = String(value || "").replace(/[^\d]/g, "");
-  return Number(normalized || 0);
+  return `$ ${pesoAmount.format(Number(value || 0))}`;
 }
 
 function formatBytes(value: number) {
@@ -421,6 +416,8 @@ async function postRows(rows: MassCreditInputRow[], commit: boolean, requestId?:
 
 export default function MassCreditImportConsole() {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const editorDetailsRef = useRef<HTMLDetailsElement>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
   const [mode, setMode] = useState<InputMode>("bulk");
   const [sadminMode, setSadminMode] = useState<SadminMode>("EXISTING");
   const [rawText, setRawText] = useState(TEMPLATE_HEADER);
@@ -437,9 +434,10 @@ export default function MassCreditImportConsole() {
     single: null,
   });
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
-  const [loading, setLoading] = useState<"catalog" | "create" | "file" | "validate" | "template" | null>(null);
+  const [loading, setLoading] = useState<"catalog" | "create" | "file" | "validate" | "template" | null>("catalog");
   const [notice, setNotice] = useState("");
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>("all");
+  const [bulkEdited, setBulkEdited] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [creationFailed, setCreationFailed] = useState(false);
   const [temporaryImeiConfirmed, setTemporaryImeiConfirmed] = useState(false);
@@ -449,7 +447,7 @@ export default function MassCreditImportConsole() {
   const parsedRows = useMemo(() => parseRows(rawText), [rawText]);
   const bulkRows = useMemo(
     () =>
-      parsedRows.map((row) => ({
+      parsedRows.map(({ row }) => ({
         ...row,
         aliado: row.aliado || bulkDefaults.aliado,
         sede: row.sede || bulkDefaults.sede,
@@ -458,16 +456,21 @@ export default function MassCreditImportConsole() {
     [bulkDefaults, parsedRows]
   );
   const activeRows = mode === "single" ? (hasManualCreditData(manualRow) ? [manualRow] : []) : bulkRows;
-  const validation = validations[mode];
+  const validation = mode === "bulk" && bulkEdited ? null : validations[mode];
+  const bulkPreview = validations.bulk;
+  const stalePreview = bulkEdited && Boolean(bulkPreview);
   const temporaryImeiForRequest = mode === "bulk" && temporaryImeiConfirmed;
   const templateExampleRow = TEMPLATE_EXAMPLE_ROW.map((value, index) =>
     sadminMode === "PENDING" && FIELD_ORDER[index] === "numeroCreditoSadmin" ? "" : value
   );
-  const totalAmount = activeRows.reduce((sum, row) => sum + inputMoney(row.valorCredito), 0);
+  const totalAmount = validation?.rows.length
+    ? validation.rows.reduce((sum, row) => sum + parseMassCreditMoney(row.normalized.valorCredito), 0)
+    : activeRows.reduce((sum, row) => sum + parseMassCreditMoney(row.valorCredito), 0);
   const assignmentValues = mode === "bulk" ? bulkDefaults : manualRow;
 
   const setModeValidation = (target: InputMode, value: ValidationResponse | null) => {
     setValidations((current) => ({ ...current, [target]: value }));
+    if (target === "bulk") setBulkEdited(false);
     setCreationFailed(false);
   };
 
@@ -516,7 +519,7 @@ export default function MassCreditImportConsole() {
 
   const bulkStage = validation?.commit
     ? 4
-    : validation?.summary.invalid
+    : bulkPreview?.summary.invalid
       ? 3
       : validation?.summary.valid
         ? 4
@@ -525,11 +528,11 @@ export default function MassCreditImportConsole() {
           : 1;
 
   const visibleRows = useMemo(() => {
-    const rows = validation?.rows || [];
+    const rows = bulkPreview?.rows || [];
     if (previewFilter === "valid") return rows.filter((row) => row.ok);
     if (previewFilter === "errors") return rows.filter((row) => !row.ok);
     return rows;
-  }, [previewFilter, validation?.rows]);
+  }, [previewFilter, bulkPreview]);
 
   const involvedAllies = new Set(activeRows.map((row) => normalizeOption(row.aliado)).filter(Boolean)).size;
   const involvedStores = new Set(activeRows.map((row) => normalizeOption(row.sede)).filter(Boolean)).size;
@@ -537,9 +540,9 @@ export default function MassCreditImportConsole() {
   const validationDisabledReason = !activeRows.length
     ? mode === "bulk"
       ? "Carga un archivo CSV para continuar."
-      : "Completa los datos del credito para continuar."
+      : "Completa los datos del crédito para continuar."
     : mode === "bulk" && activeRows.length > MAX_IMPORT_ROWS
-      ? `El lote supera el limite de ${MAX_IMPORT_ROWS} registros.`
+      ? `El lote supera el límite de ${MAX_IMPORT_ROWS} registros.`
       : loading
         ? "Hay un proceso en curso."
         : "";
@@ -547,28 +550,25 @@ export default function MassCreditImportConsole() {
   const createDisabledReason = validation?.commit
     ? "Este lote ya fue creado."
     : !validation
-      ? "Primero valida la informacion."
+      ? "Primero valida la información."
       : validation.summary.invalid > 0
         ? "Corrige los errores y valida nuevamente."
         : !validation.summary.valid
-          ? "No hay filas validas para crear."
+          ? "No hay filas válidas para crear."
           : "";
 
-  const loadCatalog = useCallback(async (showNotice = true) => {
-    try {
-      setLoading("catalog");
-      const response = await fetch("/api/creditos/masivos", { cache: "no-store" });
-      const data = (await response.json().catch(() => null)) as CatalogResponse & { error?: string };
-
-      if (!response.ok) throw new Error(data?.error || "No se pudo cargar el catalogo");
-      setCatalog(data);
-      if (showNotice) setNotice("Catalogo actualizado.");
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Error cargando catalogo");
-    } finally {
-      setLoading(null);
-    }
-  }, []);
+  const loadCatalog = useCallback((showNotice: boolean) =>
+    fetch("/api/creditos/masivos", { cache: "no-store" })
+      .then(async (response) => {
+        const data = (await response.json().catch(() => null)) as (CatalogResponse & { error?: string }) | null;
+        if (!response.ok || !data) throw new Error(data?.error || "No se pudo cargar el catálogo");
+        setCatalog(data);
+        if (showNotice) setNotice("Catálogo actualizado.");
+      })
+      .catch((error: unknown) => {
+        setNotice(error instanceof Error ? error.message : "Error cargando el catálogo");
+      })
+      .finally(() => setLoading(null)), []);
 
   useEffect(() => {
     void loadCatalog(false);
@@ -586,6 +586,7 @@ export default function MassCreditImportConsole() {
     if (loading || (value !== "EXISTING" && value !== "PENDING") || value === sadminMode) return;
     setSadminMode(value);
     setValidations({ bulk: null, single: null });
+    setBulkEdited(false);
     pendingRequests.current = {};
     setCreationFailed(false);
     setConfirmOpen(false);
@@ -638,7 +639,7 @@ export default function MassCreditImportConsole() {
     try {
       setLoading("file");
       setNotice("");
-      const text = await file.text();
+      const text = (await file.text()).replace(/\r\n/g, "\n");
       const rows = parseRows(text);
 
       if (!rows.length) throw new Error("El archivo no contiene registros para validar.");
@@ -691,6 +692,19 @@ export default function MassCreditImportConsole() {
     setPreviewFilter("all");
   };
 
+  function correctCsvRow(rowNumber: number) {
+    const entry = parsedRows[rowNumber - 1];
+    const editor = editorRef.current;
+    const editorDetails = editorDetailsRef.current;
+    if (!entry || !editor || !editorDetails || stalePreview || loading) return;
+    editorDetails.open = true;
+    editor.focus();
+    editor.setSelectionRange(entry.start, entry.end);
+    const lineHeight = Number.parseFloat(getComputedStyle(editor).lineHeight);
+    const precedingLines = rawText.slice(0, entry.start).split("\n").length - 1;
+    editor.scrollTop = Math.max(0, precedingLines * lineHeight - editor.clientHeight / 3);
+  }
+
   const validate = async () => {
     if (validationDisabledReason) return;
     try {
@@ -701,7 +715,7 @@ export default function MassCreditImportConsole() {
       setPreviewFilter(data.summary.invalid ? "errors" : "all");
       setNotice(
         data.summary.invalid
-          ? `${data.summary.invalid} fila(s) requieren correccion.`
+          ? `${data.summary.invalid} fila(s) requieren corrección.`
           : `${data.summary.valid} fila(s) listas para crear.`
       );
     } catch (error) {
@@ -816,82 +830,69 @@ export default function MassCreditImportConsole() {
     }
   };
 
-  const noticeDanger = /error|no se pudo|debe|supera|solo puedes|corrige/i.test(notice);
+  const noticeDanger = /error|no se pudo|no contiene|ningún crédito|requieren corrección|debe|supera|solo puedes|corrige/i.test(notice);
 
   return (
-    <main className="mx-auto w-full max-w-[1680px] px-4 py-6 sm:px-6 lg:px-7 xl:px-8">
+    <main className={styles.main}>
       <PageHeader
-        eyebrow="Creacion de creditos"
-        title="Creditos masivos"
-        description="Carga, valida y crea multiples creditos en un solo proceso."
+        className={styles.heading}
+        title="Créditos masivos"
         actions={
           <>
-            <Button variant="secondary" onClick={() => void loadCatalog()} disabled={loading !== null}>
+            <Button onClick={() => { setLoading("catalog"); void loadCatalog(true); }} disabled={loading !== null}>
               <RefreshCw className={loading === "catalog" ? "h-4 w-4 animate-spin" : "h-4 w-4"} strokeWidth={1.8} />
-              {loading === "catalog" ? "Actualizando" : "Catalogo"}
+              {loading === "catalog" ? "Actualizando" : "Catálogo"}
             </Button>
-            <Button variant="secondary" onClick={() => void downloadExcelTemplate()} disabled={loading !== null}>
+            <Button onClick={() => void downloadExcelTemplate()} disabled={loading !== null}>
               <Download className="h-4 w-4" strokeWidth={1.8} />
-              {loading === "template" ? "Preparando plantilla" : "Plantilla Excel para CSV"}
+              {loading === "template" ? "Preparando plantilla" : "Plantilla Excel"}
             </Button>
-            <Button variant="ghost" onClick={downloadTemplate} disabled={loading !== null}>
+            <Button onClick={downloadTemplate} disabled={loading !== null}>
               <Download className="h-4 w-4" strokeWidth={1.8} />
-              Descargar plantilla CSV
+              Plantilla CSV
             </Button>
           </>
         }
       />
 
-      <Tabs className="mt-4" aria-label="Modo de creacion">
-        <button type="button" role="tab" aria-selected={mode === "bulk"} onClick={() => switchMode("bulk")}>
-          Carga de archivo
-        </button>
-        <button type="button" role="tab" aria-selected={mode === "single"} onClick={() => switchMode("single")}>
-          Credito individual
-        </button>
-      </Tabs>
-
-      <Card className="mt-4 grid gap-4 !rounded-lg sm:grid-cols-[minmax(0,360px)_1fr] sm:items-center">
+      <div className={styles.controls}>
+        <Tabs className={styles.tabs} aria-label="Modo de creación">
+          <button id="mass-credit-bulk" type="button" role="tab" aria-controls="mass-credit-panel" aria-selected={mode === "bulk"} disabled={Boolean(loading)} onClick={() => switchMode("bulk")}>
+            Carga de archivo
+          </button>
+          <button id="mass-credit-single" type="button" role="tab" aria-controls="mass-credit-panel" aria-selected={mode === "single"} disabled={Boolean(loading)} onClick={() => switchMode("single")}>
+            Crédito individual
+          </button>
+        </Tabs>
         <ManualSelect
-          label="Estado de los créditos en SADMIN"
+          className={styles.sadmin}
+          label="Estado en SADMIN"
           placeholder="Selecciona el estado SADMIN"
           value={sadminMode}
           disabled={loading !== null}
+          describedBy="mass-credit-sadmin-note"
           onChange={updateSadminMode}
           options={[
             { value: "EXISTING", label: "Ya existen en SADMIN" },
             { value: "PENDING", label: "Pendientes de crear en SADMIN" },
           ]}
         />
-        <p className="text-sm leading-5 text-[var(--fp-muted)]">
-          {sadminMode === "PENDING"
-            ? "Deja vacío el número de crédito en SADMIN. Se crearán en FINSER PAY y aparecerán en Aprobaciones de SADMIN como pendientes hasta que el administrador registre el número real y confirme su creación."
-            : "El número de crédito en SADMIN es obligatorio. Antes de crear, el administrador debe confirmar que los créditos y sus codeudores ya existen en ese sistema."}
-        </p>
-      </Card>
+      </div>
+      <p className={styles.sadminNote} id="mass-credit-sadmin-note">
+        {sadminMode === "PENDING"
+          ? "Deja vacío el número de crédito en SADMIN. Registra el número real y confirma su creación desde Aprobaciones de SADMIN."
+          : "Ingresa el número SADMIN con sus ceros iniciales. Antes de crear, confirma que el crédito y sus codeudores ya están registrados allí."}
+      </p>
 
-      {mode === "bulk" ? <BulkStepper stage={bulkStage} committed={Boolean(validation?.commit)} /> : null}
-
-      <section className="mt-4 grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
-        <Card className="!rounded-lg !p-0">
+      <div id="mass-credit-panel" role="tabpanel" aria-labelledby={`mass-credit-${mode}`}>
+        {mode === "bulk" && <BulkStepper stage={bulkStage} committed={Boolean(validation?.commit)} />}
+        <section className={styles.workspace}>
+          <fieldset className={styles.inputPanel} disabled={loading !== null}>
           {mode === "bulk" ? (
-            <>
-              <div className="p-5 sm:p-6">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-black text-[#151a21]">Carga de archivo</h2>
-                    <p className="mt-1 text-sm text-[#667085]">Importa la informacion con la plantilla oficial.</p>
-                  </div>
-                  <button type="button" onClick={loadExample} disabled={Boolean(loading)} className="text-sm font-bold text-[#526f0e] underline underline-offset-4">
-                    Ver ejemplo
-                  </button>
-                </div>
-
+            <Card className={styles.uploadCard}>
                 <div
-                  className={[
-                    "mt-5 grid min-h-56 place-items-center border border-dashed px-5 py-8 text-center transition",
-                    dragging ? "border-[#8caf27] bg-[#f7fbe9]" : "border-[#cfd6de] bg-[#fbfcfd]",
-                  ].join(" ")}
+                  className={styles.dropZone}
+                  data-dragging={dragging}
                   onDragEnter={(event) => {
                     event.preventDefault();
                     setDragging(true);
@@ -902,14 +903,10 @@ export default function MassCreditImportConsole() {
                 >
                   {fileInfo ? (
                     <div className="w-full max-w-xl">
-                      <span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[#eef7da] text-[#6f9417]">
-                        <FileSpreadsheet className="h-7 w-7" strokeWidth={1.7} />
-                      </span>
-                      <h3 className="mt-4 break-all text-base font-black text-[#151a21]">{fileInfo.name}</h3>
-                      <p className="mt-1 text-sm text-[#667085]">
-                        {formatBytes(fileInfo.size)} · {parsedRows.length} registro(s) · seleccionado a las {fileInfo.selectedAt.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })}
-                      </p>
-                      <div className="mt-5 flex flex-wrap justify-center gap-2">
+                      <FileSpreadsheet className={styles.uploadIcon} aria-hidden="true" />
+                      <p className={styles.fileName}>{fileInfo.name}</p>
+                      <p className={styles.fileRequirements}>{formatBytes(fileInfo.size)} · {parsedRows.length} {parsedRows.length === 1 ? "registro" : "registros"}</p>
+                      <div className={styles.fileActions}>
                         <Button variant="secondary" onClick={() => fileInputRef.current?.click()} disabled={Boolean(loading)}>
                           <RefreshCw className="h-4 w-4" strokeWidth={1.8} />
                           Reemplazar
@@ -921,36 +918,21 @@ export default function MassCreditImportConsole() {
                       </div>
                     </div>
                   ) : (
-                    <div>
-                      <UploadCloud className="mx-auto h-12 w-12 text-[#344054]" strokeWidth={1.45} />
-                      <h3 className="mt-3 text-base font-black text-[#151a21]">Arrastra tu archivo CSV aquí</h3>
-                      <p className="mt-1 text-sm text-[#667085]">o selecciona un archivo desde tu equipo</p>
-                      <Button className="mt-5" onClick={() => fileInputRef.current?.click()} disabled={Boolean(loading)}>
-                        {loading === "file" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" strokeWidth={1.8} />}
-                        Seleccionar archivo
+                    <div className={styles.dropPrompt}>
+                      <UploadCloud className={styles.uploadIcon} aria-hidden="true" />
+                      <p>Arrastra tu archivo CSV aquí</p>
+                      <Button onClick={() => fileInputRef.current?.click()} aria-describedby="mass-credit-file-requirements" disabled={Boolean(loading)}>
+                        {loading === "file" ? "Leyendo archivo…" : "Seleccionar archivo"}
                       </Button>
                     </div>
                   )}
-                  <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={loadFile} className="sr-only" />
+                  <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={loadFile} hidden />
+                  <p id="mass-credit-file-requirements" className={styles.fileRequirements}>CSV UTF-8 · Máx. 5 MB · Hasta {MAX_IMPORT_ROWS} registros</p>
                 </div>
-                <p className="mt-3 text-center text-xs font-semibold text-[#667085]">
-                  Formato CSV · Máximo 5 MB · Hasta {MAX_IMPORT_ROWS} registros
-                </p>
-                <p className="mt-3 text-sm text-[var(--fp-muted)]">
-                  Para trabajar en Excel, descarga la plantilla Excel, llena el IMEI como Texto y usa Archivo → Guardar como → CSV UTF-8. Sube ese CSV directamente aquí. Si ves 1E+15, revisa el valor completo en la barra de fórmulas; si faltan dígitos, recupera el IMEI original.
-                </p>
-              </div>
-
-              <div className="border-t border-[#e4e7ec] p-5 sm:p-6">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-black text-[#151a21]">Configuracion predeterminada</h3>
-                  <span title="Solo se aplica cuando la fila no incluye el dato.">
-                    <Info className="h-4 w-4 text-[#98a2b3]" strokeWidth={1.8} />
-                  </span>
-                  <p className="text-xs text-[#667085]">Se aplica solo a columnas vacias.</p>
-                </div>
+                <div className={styles.defaults}>
+                  <p>Valores predeterminados para celdas vacías</p>
                 <AssignmentFields
-                  className="mt-4"
+                  className={styles.assignment}
                   values={bulkDefaults}
                   catalog={catalog}
                   loading={loading}
@@ -961,10 +943,8 @@ export default function MassCreditImportConsole() {
                   sedesById={sedesById}
                   onChange={updateAssignment}
                 />
-                {!selectedAliado ? (
-                  <p className="mt-3 text-xs text-[#667085]">Selecciona primero un aliado para habilitar sede y vendedor. El vendedor debe estar asignado a la sede de cada fila; los valores predeterminados solo completan celdas vacías.</p>
-                ) : null}
-                <label className="mt-5 flex items-start gap-3 border-t border-[var(--fp-border)] pt-4 text-sm">
+                </div>
+                <label className={styles.historyCheck}>
                   <input
                     type="checkbox"
                     checked={temporaryImeiConfirmed}
@@ -974,48 +954,33 @@ export default function MassCreditImportConsole() {
                       setModeValidation("bulk", null);
                       setNotice("Vuelve a validar el archivo antes de crear los créditos.");
                     }}
-                    className="mt-1 h-4 w-4 shrink-0 accent-[var(--fp-lime)]"
+                    className="h-4 w-4 shrink-0 accent-[var(--fp-lime)]"
                   />
-                  <span>
-                    <strong className="block text-[var(--fp-graphite)]">Registrar lote histórico con IMEI temporales</strong>
-                    <span className="mt-1 block text-[var(--fp-muted)]">Todos los créditos del archivo quedarán marcados como pendientes de corrección de IMEI. Se exigen 15 dígitos y números únicos. La corrección posterior se hace por el proceso administrativo de IMEI históricos; Cambio por garantía no aplica.</span>
-                  </span>
+                  <span>Lote histórico con IMEI temporales</span>
                 </label>
-                <details className="group mt-5 border-t border-[#e4e7ec] pt-4">
-                  <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-bold text-[#344054] [&::-webkit-details-marker]:hidden">
-                    <ChevronDown className="h-4 w-4 transition group-open:rotate-180" strokeWidth={1.8} />
-                    Ver campos requeridos y datos cargados
+                {temporaryImeiConfirmed && <p className={styles.sadminNote}>Todos los créditos del lote quedarán pendientes de corrección administrativa. Usa IMEI únicos de 15 dígitos.</p>}
+                <details className={styles.disclosure}>
+                  <summary>
+                    <Info size={16} aria-hidden="true" />Ayuda para preparar el CSV<ChevronDown size={16} aria-hidden="true" />
                   </summary>
-                  <p className="mt-3 text-xs leading-5 text-[#667085]">{FIELD_ORDER.map((field) => FIELD_LABELS[field]).join(" · ")}</p>
-                  <p className="mt-2 text-sm leading-5 text-[var(--fp-muted)]">Dirección, correo, fecha de nacimiento y sexo son obligatorios. Usa AAAA-MM-DD o D/M/AAAA para las fechas; el cliente debe tener al menos 18 años. Sexo: MASCULINO, FEMENINO, OTRO o PREFIERO_NO_DECIR. El número SADMIN es obligatorio si ya existe; si está pendiente de creación, deja esa columna vacía.</p>
-                  <p className="mt-2 text-sm leading-5 text-[var(--fp-muted)]">FRECUENCIA: QUINCENAL paga los días 02 y 17; CATORCENAL paga cada 14 días; MENSUAL conserva el día de pago mensual. Para QUINCENAL, FECHA DE PAGO debe coincidir con la política: créditos del 1 al 5, día 17 del mismo mes; del 6 al 20, día 02 del siguiente mes; del 21 al 31, día 17 del siguiente mes.</p>
-                  <textarea
-                    value={rawText}
-                    onChange={(event) => {
-                      setRawText(event.target.value);
-                      setModeValidation("bulk", null);
-                    }}
-                    spellCheck={false}
-                    wrap="off"
-                    aria-label="Contenido editable de la carga"
-                    className="mt-4 h-56 w-full resize-y rounded-md border border-[#d8dee5] bg-[#fbfcfd] p-3 font-mono text-xs leading-5 text-[#344054] outline-none focus:border-[#8caf27] focus:ring-2 focus:ring-[#b7e63d]/20"
-                  />
+                  <div className={styles.helpContent}>
+                    <p>En Excel, guarda el IMEI como Texto y exporta la plantilla a CSV UTF-8. Si el IMEI se ve como 1E+15, comprueba los 15 dígitos y recupera el valor original si se truncó.</p>
+                    <p>{FIELD_ORDER.map((field) => FIELD_LABELS[field]).join(" · ")}</p>
+                    <p>El cliente debe ser mayor de edad. Usa fechas AAAA-MM-DD o D/M/AAAA y completa la dirección, el correo, la fecha de nacimiento y el sexo.</p>
+                    <p>QUINCENAL paga los días 02 y 17. CATORCENAL paga cada 14 días. MENSUAL paga cada mes. El primer pago quincenal cae el 17 del mismo mes si el crédito se origina del día 1 al 5, el 02 del mes siguiente del día 6 al 20 y el 17 del mes siguiente del día 21 al 31.</p>
+                    <p>El vendedor debe pertenecer a la sede de la fila. Los IMEI históricos requieren la corrección administrativa correspondiente.</p>
+                    <Button variant="ghost" onClick={loadExample}>Ver ejemplo</Button>
+                  </div>
                 </details>
-              </div>
-            </>
+            </Card>
           ) : (
-            <div className="p-5 sm:p-6">
-              <div>
-                <h2 className="text-lg font-black text-[#151a21]">Credito individual</h2>
-                <p className="mt-1 text-sm text-[#667085]">Registra un credito con las mismas validaciones del lote masivo.</p>
-              </div>
-
-              <FormSection icon={UsersRound} title="Cliente" description="Identificación y datos de contacto. Dirección, correo, nacimiento y sexo son obligatorios.">
+            <div className={singleStyles.form} role="group" aria-label="Datos del crédito individual">
+              <FormSection title="Cliente" description="Dirección, correo, fecha de nacimiento y sexo son obligatorios.">
                 <ManualField label="Fecha" type="date" value={manualRow.fecha} onChange={(value) => updateManualField("fecha", value)} />
                 <ManualField label="Número de crédito en SADMIN" value={manualRow.numeroCreditoSadmin} onChange={(value) => updateManualField("numeroCreditoSadmin", value)} />
-                <ManualField label="Cedula" inputMode="numeric" value={manualRow.cedula} onChange={(value) => updateManualField("cedula", value)} />
-                <ManualField label="Cliente" value={manualRow.cliente} onChange={(value) => updateManualField("cliente", value)} />
-                <ManualField label="Telefono" inputMode="tel" value={manualRow.telefono} onChange={(value) => updateManualField("telefono", value)} />
+                <ManualField label="Cédula" inputMode="numeric" value={manualRow.cedula} onChange={(value) => updateManualField("cedula", value)} />
+                <ManualField label="Nombre" value={manualRow.cliente} onChange={(value) => updateManualField("cliente", value)} />
+                <ManualField label="Teléfono" inputMode="tel" value={manualRow.telefono} onChange={(value) => updateManualField("telefono", value)} />
                 <ManualField label="Dirección" value={manualRow.direccion} onChange={(value) => updateManualField("direccion", value)} />
                 <ManualField label="Correo electrónico" type="email" value={manualRow.correo} onChange={(value) => updateManualField("correo", value)} />
                 <ManualField label="Fecha de nacimiento" type="date" value={manualRow.fechaNacimiento} onChange={(value) => updateManualField("fechaNacimiento", value)} />
@@ -1028,14 +993,14 @@ export default function MassCreditImportConsole() {
                 />
               </FormSection>
 
-              <FormSection icon={Smartphone} title="Equipo" description="Referencia e identificador unico.">
+              <FormSection title="Equipo" fieldClassName={singleStyles.equipmentFields}>
                 <ManualField label="Referencia" value={manualRow.referencia} onChange={(value) => updateManualField("referencia", value)} />
                 <ManualField label="IMEI" inputMode="numeric" value={manualRow.imei} onChange={(value) => updateManualField("imei", value)} />
               </FormSection>
 
-              <FormSection icon={Store} title="Asignacion comercial" description="Aliado, sede y vendedor responsables.">
+              <FormSection title="Asignación comercial">
                 <AssignmentFields
-                  className="md:col-span-2 xl:col-span-3"
+                  className={singleStyles.assignmentFields}
                   values={manualRow}
                   catalog={catalog}
                   loading={loading}
@@ -1048,9 +1013,13 @@ export default function MassCreditImportConsole() {
                 />
               </FormSection>
 
-              <FormSection icon={WalletCards} title="Condiciones del credito" description="Quincenal paga los días 02 y 17; Catorcenal conserva intervalos de 14 días. Primer pago quincenal: créditos del 1 al 5, día 17 del mismo mes; del 6 al 20, día 02 del siguiente mes; del 21 al 31, día 17 del siguiente mes.">
+              <FormSection
+                title="Condiciones del crédito"
+                fieldClassName={singleStyles.financialFields}
+                help="Quincenal paga los días 02 y 17. Catorcenal conserva intervalos de 14 días. Para el primer pago quincenal, los créditos del 1 al 5 pagan el día 17 del mismo mes. Los del 6 al 20 pagan el día 02 del mes siguiente. Los del 21 al 31 pagan el día 17 del mes siguiente."
+              >
                 <ManualField label="Inicial" inputMode="numeric" value={manualRow.inicial} onChange={(value) => updateManualField("inicial", value)} />
-                <ManualField label="Valor del credito" inputMode="numeric" value={manualRow.valorCredito} onChange={(value) => updateManualField("valorCredito", value)} />
+                <ManualField label="Valor del crédito" inputMode="numeric" value={manualRow.valorCredito} onChange={(value) => updateManualField("valorCredito", value)} />
                 <ManualField label="Cuota" inputMode="numeric" value={manualRow.cuota} onChange={(value) => updateManualField("cuota", value)} />
                 <ManualField label="Plazo" inputMode="numeric" value={manualRow.plazo} onChange={(value) => updateManualField("plazo", value)} />
                 <label className="grid gap-1.5">
@@ -1065,62 +1034,67 @@ export default function MassCreditImportConsole() {
               </FormSection>
             </div>
           )}
-        </Card>
+          </fieldset>
 
-        <Card className="!rounded-lg !p-5 xl:sticky xl:top-4">
-          <h2 className="text-base font-black text-[#151a21]">Resumen de carga</h2>
-          <div className="mt-4 grid grid-cols-2 gap-2">
-            <SummaryBox label="Filas" value={String(validation?.summary.total ?? activeRows.length)} />
-            <SummaryBox label="Validas" value={String(validation?.summary.valid ?? 0)} tone="green" />
-            <SummaryBox label="Con errores" value={String(validation?.summary.invalid ?? 0)} tone="red" />
-            <SummaryBox label="Creadas" value={String(validation?.summary.created ?? 0)} />
+          <Card className={styles.summary}>
+          <h2>{mode === "bulk" ? "Resumen de carga" : "Resumen del crédito"}</h2>
+          {mode === "bulk" && (
+            <dl className={styles.summaryList}>
+              <div><dt>Filas</dt><dd>{activeRows.length}</dd></div>
+              <div><dt>Válidas</dt><dd data-tone="positive">{stalePreview ? "—" : validation?.summary.valid ?? 0}</dd></div>
+              <div><dt>Con errores</dt><dd data-tone="danger">{stalePreview ? "—" : validation?.summary.invalid ?? 0}</dd></div>
+              <div><dt>Creadas</dt><dd>{validation?.summary.created ?? validation?.created ?? 0}</dd></div>
+            </dl>
+          )}
+          <div className={styles.amount} data-single={mode === "single"}>
+            <span>Monto total <small>COP</small></span>
+            <strong>{money(totalAmount)}</strong>
           </div>
-          <div className="mt-3 border border-[#d8dee5] bg-[#f8fafb] px-4 py-3">
-            <p className="text-xs font-bold text-[#667085]">Monto total</p>
-            <p className="mt-1 text-2xl font-black text-[#151a21]">{money(totalAmount)}</p>
-          </div>
+          {mode === "single" && validation && (
+            <div className={styles.singleResult} role="status">
+              <Badge tone={validation.commit || validation.summary.invalid === 0 ? "positive" : "danger"}>
+                {validation.commit ? "Crédito creado" : validation.summary.invalid ? "Hay datos por corregir" : "Validación aprobada"}
+              </Badge>
+              {validation.rows.map(row => (
+                <div key={row.rowNumber}>
+                  {row.createdFolio && <p>Folio <strong>{row.createdFolio}</strong></p>}
+                  {row.errors.length > 0 && <ul className={styles.errorList}>{row.errors.map((message, i) => <li key={i}>{message}</li>)}</ul>}
+                  {row.warnings.length > 0 && <ul className={styles.warningList}>{row.warnings.map((message, i) => <li key={i}>{message}</li>)}</ul>}
+                </div>
+              ))}
+            </div>
+          )}
 
-          <div className="mt-4 grid gap-2">
-            <Button onClick={() => void validate()} disabled={Boolean(validationDisabledReason)} title={validationDisabledReason || undefined}>
+          <div className={styles.summaryActions}>
+            <Button onClick={() => void validate()} disabled={Boolean(validationDisabledReason)} aria-describedby={validationDisabledReason ? "mass-credit-action-note" : undefined}>
               {loading === "validate" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <FileCheck2 className="h-4 w-4" strokeWidth={1.8} />}
-              {loading === "validate" ? "Validando" : mode === "bulk" ? "Validar archivo" : "Validar credito"}
+              {loading === "validate" ? "Validando…" : mode === "bulk" ? "Validar archivo" : "Validar crédito"}
             </Button>
             <Button
-              variant="secondary"
               onClick={() => setConfirmOpen(true)}
               disabled={!canCreate || loading !== null}
-              title={createDisabledReason || undefined}
+              aria-describedby={createDisabledReason ? "mass-credit-action-note" : undefined}
             >
               {loading === "create" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" strokeWidth={1.8} />}
-              {loading === "create" ? "Creando" : creationFailed ? "Reintentar guardado" : mode === "bulk" ? "Crear creditos" : "Crear credito"}
+              {loading === "create" ? "Creando…" : creationFailed ? "Reintentar guardado" : mode === "bulk" ? "Crear créditos" : "Crear crédito"}
             </Button>
-            <Button variant="ghost" onClick={clearCurrentMode} disabled={Boolean(loading)}>
-              <Trash2 className="h-4 w-4" strokeWidth={1.8} />
-              Limpiar
-            </Button>
-            {validation?.rows.length ? (
-              <Button variant="ghost" onClick={downloadResult}>
+            {(mode === "single" || fileInfo || activeRows.length > 0) && (
+              <Button variant="secondary" onClick={clearCurrentMode} disabled={Boolean(loading)}>Limpiar</Button>
+            )}
+            {Boolean(validation?.rows.length) && (
+              <Button variant="ghost" onClick={downloadResult} disabled={Boolean(loading)}>
                 <Download className="h-4 w-4" strokeWidth={1.8} />
                 Descargar resultado
               </Button>
-            ) : null}
+            )}
           </div>
 
-          {validationDisabledReason || createDisabledReason ? (
-            <p className="mt-3 text-center text-xs text-[#667085]">{validationDisabledReason || createDisabledReason}</p>
-          ) : null}
-
-          <div className="mt-5 grid grid-cols-3 border-t border-[#e4e7ec] pt-4 text-center">
-            <CatalogMetric icon={Building2} label="aliados" value={catalog?.aliados?.length || 0} />
-            <CatalogMetric icon={Store} label="sedes" value={catalog?.sedes?.length || 0} />
-            <CatalogMetric icon={UserRound} label="vendedores" value={catalog?.vendedores?.length || 0} />
-          </div>
+          {(validationDisabledReason || createDisabledReason) && (
+            <p className={styles.actionNote} id="mass-credit-action-note">{validationDisabledReason || createDisabledReason}</p>
+          )}
 
           {notice ? (
-            <div className={[
-              "mt-4 flex items-start gap-2 border px-3 py-3 text-sm font-semibold",
-              noticeDanger ? "border-[#f3b7b2] bg-[#fff1f0] text-[#b42318]" : "border-[#c9df91] bg-[#f5fae9] text-[#4f6f0c]",
-            ].join(" ")} role="status" aria-live="polite">
+            <div className={styles.notice} data-tone={noticeDanger ? "danger" : "neutral"} role="status" aria-live="polite">
               {noticeDanger ? <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /> : <CircleCheck className="mt-0.5 h-4 w-4 shrink-0" />}
               <span>{notice}</span>
             </div>
@@ -1128,112 +1102,114 @@ export default function MassCreditImportConsole() {
         </Card>
       </section>
 
-      <Card className="mt-4 !overflow-hidden !rounded-lg !p-0">
-        <div className="flex flex-col gap-3 border-b border-[#e4e7ec] px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-black text-[#151a21]">Vista previa y validacion</h2>
-              <Badge>{validation?.summary.total || 0} registros</Badge>
+        {mode === "bulk" && (
+          <Card className={styles.preview}>
+            <div className={styles.previewHeader}>
+              <h2>Vista previa y validación</h2>
+              <div className={styles.filters} role="group" aria-label="Filtrar filas">
+                <button type="button" aria-pressed={previewFilter === "all"} onClick={() => setPreviewFilter("all")}>Todos</button>
+                <button type="button" aria-pressed={previewFilter === "valid"} onClick={() => setPreviewFilter("valid")}>Válidos</button>
+                <button type="button" aria-pressed={previewFilter === "errors"} onClick={() => setPreviewFilter("errors")}>Con errores</button>
+              </div>
             </div>
-            <p className="mt-1 text-sm text-[#667085]">La API conserva las reglas vigentes de validación y duplicidad. Revisa los 15 dígitos y el dígito de control del IMEI antes de crear.</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {(["all", "valid", "errors"] as PreviewFilter[]).map((filter) => (
-              <button
-                key={filter}
-                type="button"
-                onClick={() => setPreviewFilter(filter)}
-                aria-pressed={previewFilter === filter}
-                className={[
-                  "min-h-10 rounded-md border px-3 text-xs font-bold transition",
-                  previewFilter === filter
-                    ? "border-[#151a21] bg-[#151a21] text-white"
-                    : filter === "errors"
-                      ? "border-[#f3b7b2] bg-white text-[#b42318]"
-                      : filter === "valid"
-                        ? "border-[#c9df91] bg-white text-[#4f6f0c]"
-                        : "border-[#d8dee5] bg-white text-[#475467]",
-                ].join(" ")}
-              >
-                {filter === "all" ? "Todos" : filter === "valid" ? "Validos" : "Con errores"}
-              </button>
-            ))}
-            <Button onClick={() => setConfirmOpen(true)} disabled={!canCreate || loading !== null} title={createDisabledReason || undefined}>
-              Crear {validation?.summary.valid || 0} credito(s)
-            </Button>
-          </div>
-        </div>
-
-        {validation?.rows.length ? (
-          <DataTable className="!rounded-none !border-0">
-            <table className="min-w-[1120px] w-full text-left text-xs">
-              <thead className="bg-[#f5f7f8] text-[#475467]">
-                <tr>
-                  {['Fila', 'Estado', 'Cliente', 'Cedula', 'IMEI', 'Número de crédito en SADMIN', 'Sede', 'Vendedor', 'Credito', 'Cuota', 'Notas'].map((label) => (
-                    <th key={label} className="border-b border-[#d8dee5] px-4 py-3 font-black">{label}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {visibleRows.map((row) => {
-                  const warning = row.ok && row.warnings.length > 0;
-                  return (
-                    <tr key={row.rowNumber} className={row.ok ? (warning ? "bg-[#fffbeb]" : "bg-white") : "bg-[#fff7f6]"}>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3 font-black">{row.rowNumber}</td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3">
-                        <Badge tone={row.ok ? (warning ? "warning" : "positive") : "danger"}>
-                          {row.createdFolio || (row.ok ? (warning ? "Advertencia" : "Valido") : "Error")}
-                        </Badge>
-                      </td>
-                      <td className="min-w-[220px] max-w-xs border-b border-[#e4e7ec] px-4 py-3 text-[var(--fp-graphite)]">
-                        <strong>{row.normalized.cliente || "-"}</strong>
-                        <dl className="mt-1 space-y-0.5 break-words leading-5 text-[var(--fp-muted)]">
-                          <div><dt className="inline font-medium">Dirección:</dt>{" "}<dd className="inline">{row.normalized.direccion || "-"}</dd></div>
-                          <div><dt className="inline font-medium">Correo:</dt>{" "}<dd className="inline">{row.normalized.correo || "-"}</dd></div>
-                          <div><dt className="inline font-medium">Nacimiento:</dt>{" "}<dd className="inline">{row.normalized.fechaNacimiento || "-"}</dd></div>
-                          <div><dt className="inline font-medium">Sexo:</dt>{" "}<dd className="inline">{GENDER_OPTIONS.find((option) => option.value === row.normalized.sexo)?.label || row.normalized.sexo || "-"}</dd></div>
-                        </dl>
-                      </td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3">{row.normalized.cedula || "-"}</td>
-                      <td className="whitespace-nowrap border-b border-[var(--fp-border)] px-4 py-3 font-mono">{row.normalized.imei || "-"}</td>
-                      <td className="border-b border-[var(--fp-border)] px-4 py-3">
-                        <span className="block">{row.normalized.numeroCreditoSadmin || "-"}</span>
-                        <Badge tone={row.normalized.estadoSadmin === "PENDIENTE_CREACION" || (!row.normalized.estadoSadmin && sadminMode === "PENDING") ? "warning" : row.createdFolio ? "positive" : "neutral"} className="mt-1">
-                          {row.normalized.estadoSadmin === "PENDIENTE_CREACION" || (!row.normalized.estadoSadmin && sadminMode === "PENDING")
-                            ? "Pendiente de creación en SADMIN"
-                            : row.createdFolio ? "Confirmado en SADMIN" : "Número por confirmar"}
-                        </Badge>
-                      </td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3">{row.normalized.sede || "-"}</td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3">{row.normalized.vendedor || "-"}</td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3 font-black">{money(row.normalized.valorCredito)}</td>
-                      <td className="border-b border-[#e4e7ec] px-4 py-3">{money(row.normalized.cuota)} · {row.normalized.plazo} pagos</td>
-                      <td className="max-w-sm border-b border-[#e4e7ec] px-4 py-3 leading-5 text-[#475467]">{[...row.errors, ...row.warnings].join(" | ") || "Sin novedades"}</td>
+            {stalePreview && <p className={styles.stalePreview} role="status">Resultado de la validación anterior. Valida el archivo para actualizarlo.</p>}
+            {visibleRows.length > 0 ? (
+              <DataTable className={styles.tableWrap}>
+                <table className={styles.table} aria-label="Resultado por fila">
+                  <thead>
+                    <tr>
+                      {["Fila", "Estado", "Cliente", "Cédula", "IMEI", "Número de crédito en SADMIN", "Sede", "Vendedor", "Crédito", "Cuota", "Notas"].map((label) => (
+                        <th key={label} scope="col">{label}</th>
+                      ))}
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </DataTable>
-        ) : (
-          <EmptyState
-            className="!min-h-56 !rounded-none !border-0"
-            title="Aun no hay registros"
-            description={mode === "bulk" ? "Carga un archivo CSV para revisar y validar la información." : "Completa y valida el credito individual para ver el resultado."}
-            action={<FileCheck2 className="h-9 w-9 text-[#98a2b3]" strokeWidth={1.5} />}
-          />
+                  </thead>
+                  <tbody>
+                    {visibleRows.map((row) => {
+                      const warning = row.ok && row.warnings.length > 0;
+                      const pendingSadmin = row.normalized.estadoSadmin === "PENDIENTE_CREACION" || (!row.normalized.estadoSadmin && sadminMode === "PENDING");
+                      return (
+                        <tr key={row.rowNumber} data-error={!row.ok}>
+                          <td data-label="Fila"><strong>{row.rowNumber}</strong></td>
+                          <td data-label="Estado">
+                            <Badge tone={row.ok ? (warning ? "warning" : "positive") : "danger"}>
+                              {row.createdFolio || (row.ok ? (warning ? "Advertencia" : "Válido") : "Error")}
+                            </Badge>
+                          </td>
+                          <td data-label="Cliente">
+                            <div>
+                              <strong>{row.normalized.cliente || "—"}</strong>
+                              <dl className={styles.clientData}>
+                                <div><dt>Dirección</dt><dd>{row.normalized.direccion || "—"}</dd></div>
+                                <div><dt>Correo</dt><dd>{row.normalized.correo || "—"}</dd></div>
+                                <div><dt>Nacimiento</dt><dd>{row.normalized.fechaNacimiento || "—"}</dd></div>
+                                <div><dt>Sexo</dt><dd>{GENDER_OPTIONS.find((option) => option.value === row.normalized.sexo)?.label || row.normalized.sexo || "—"}</dd></div>
+                              </dl>
+                            </div>
+                          </td>
+                          <td data-label="Cédula">{row.normalized.cedula || "—"}</td>
+                          <td data-label="IMEI">{row.normalized.imei || "—"}</td>
+                          <td data-label="SADMIN">
+                            <div>
+                              <span className="block">{row.normalized.numeroCreditoSadmin || "—"}</span>
+                              <Badge tone={pendingSadmin ? "warning" : row.createdFolio ? "positive" : "neutral"} className="mt-1">
+                                {pendingSadmin ? "Pendiente de creación en SADMIN" : row.createdFolio ? "Confirmado en SADMIN" : "Número por confirmar"}
+                              </Badge>
+                            </div>
+                          </td>
+                          <td data-label="Sede">{row.normalized.sede || "—"}</td>
+                          <td data-label="Vendedor">{row.normalized.vendedor || "—"}</td>
+                          <td className={styles.numeric} data-label="Crédito"><strong>{money(row.normalized.valorCredito)}</strong></td>
+                          <td className={styles.numeric} data-label="Cuota"><span>{money(row.normalized.cuota)} · {row.normalized.plazo} pagos</span></td>
+                          <td data-label="Notas">
+                            <div>
+                              {row.errors.length > 0 && <ul className={styles.errorList}>{row.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>}
+                              {row.warnings.length > 0 && <ul className={styles.warningList}>{row.warnings.map((message, index) => <li key={index}>{message}</li>)}</ul>}
+                              {!row.errors.length && !row.warnings.length && "Sin novedades"}
+                              {!row.ok && !stalePreview && (
+                                <Button variant="ghost" className={styles.correctRow} disabled={Boolean(loading)} aria-label={`Corregir fila ${row.rowNumber}`} onClick={() => correctCsvRow(row.rowNumber)}>Corregir fila</Button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </DataTable>
+            ) : (
+              <p className={styles.previewEmpty}>
+                {bulkPreview?.rows.length ? "No hay registros para este filtro." : activeRows.length ? "Valida el archivo para revisar los registros." : "Aún no hay registros."}
+              </p>
+            )}
+            <details ref={editorDetailsRef} className={styles.disclosure}>
+              <summary>Editar contenido CSV<ChevronDown size={16} aria-hidden="true" /></summary>
+              <div className={styles.helpContent}>
+                <p id="mass-credit-edit-note">Conserva los encabezados del archivo y vuelve a validar después de corregir los datos.</p>
+                <textarea
+                  ref={editorRef}
+                  aria-label="Contenido editable de la carga"
+                  aria-describedby="mass-credit-edit-note"
+                  className={styles.csvEditor}
+                  disabled={Boolean(loading)}
+                  readOnly={Boolean(bulkPreview?.commit)}
+                  value={rawText}
+                  onChange={(event) => {
+                    setRawText(event.target.value);
+                    setBulkEdited(true);
+                    setCreationFailed(false);
+                    setNotice("");
+                  }}
+                />
+              </div>
+            </details>
+          </Card>
         )}
-      </Card>
-
-      <div className="mt-4 flex items-center gap-2 border border-[#cfd9e3] bg-[#f6f9fc] px-4 py-3 text-sm text-[#475467]">
-        <Info className="h-4 w-4 shrink-0 text-[#4f6f0c]" strokeWidth={1.8} />
-        <span>El número SADMIN es obligatorio cuando ya existe y debe conservar sus ceros iniciales; para créditos pendientes de creación, déjalo vacío. No se admiten números repetidos ni cédulas que ya tengan crédito. El vendedor debe estar asignado a la sede. Corrige los errores antes de crear.</span>
       </div>
 
       <ConfirmDialog
         open={confirmOpen}
-        title="Confirmar creacion de creditos"
-        description={`Se crearan ${validation?.summary.valid || activeRows.length} credito(s) por ${money(totalAmount)}, distribuidos en ${involvedAllies} aliado(s) y ${involvedStores} sede(s). ${sadminMode === "PENDING" ? "Se crearán en FINSER PAY y aparecerán en Aprobaciones de SADMIN como pendientes de creación. El administrador deberá registrar el número real y confirmar su creación en SADMIN." : "Al confirmar, declaras que los créditos y sus codeudores ya existen en SADMIN y que verificaste cada número contra ese sistema. Se guardará tu confirmación con el crédito y su solicitud en FINSER PAY."}${temporaryImeiForRequest ? " Los IMEI de todo el lote son temporales y quedarán pendientes de corrección administrativa posterior." : ""}${mode === "single" ? " Al guardar el crédito individual se enviará la bienvenida por WhatsApp al celular registrado del cliente." : ""}`}
+        title="Confirmar creación de créditos"
+        description={`Se crearán ${validation?.summary.valid || activeRows.length} crédito(s) por ${money(totalAmount)}, distribuidos en ${involvedAllies} aliado(s) y ${involvedStores} sede(s). ${sadminMode === "PENDING" ? "Se crearán en FINSER PAY y aparecerán en Aprobaciones de SADMIN como pendientes de creación. El administrador deberá registrar el número real y confirmar su creación en SADMIN." : "Al confirmar, declaras que los créditos y sus codeudores ya existen en SADMIN y que verificaste cada número contra ese sistema. Se guardará tu confirmación con el crédito y su solicitud en FINSER PAY."}${temporaryImeiForRequest ? " Los IMEI de todo el lote son temporales y quedarán pendientes de corrección administrativa posterior." : ""}${mode === "single" ? " Al guardar el crédito individual se enviará la bienvenida por WhatsApp al celular registrado del cliente." : ""}`}
         confirmLabel={sadminMode === "PENDING" ? "Crear y dejar pendiente en SADMIN" : "Confirmar SADMIN y crear"}
         busy={loading === "create"}
         onCancel={() => setConfirmOpen(false)}
@@ -1244,35 +1220,17 @@ export default function MassCreditImportConsole() {
 }
 
 function BulkStepper({ stage, committed }: { stage: number; committed: boolean }) {
-  const steps = [
-    ["Cargar archivo", "Sube tu archivo CSV"],
-    ["Validar informacion", "Revisamos los datos"],
-    ["Corregir errores", "Ajusta los datos invalidos"],
-    ["Crear creditos", "Genera los creditos validos"],
-  ];
+  const steps = ["Cargar archivo", "Validar", "Corregir errores", "Crear créditos"];
 
   return (
-    <ol className="mt-4 grid gap-2 md:grid-cols-4" aria-label="Progreso de la carga">
-      {steps.map(([title, description], index) => {
+    <ol className={styles.stepper} aria-label="Progreso de la carga">
+      {steps.map((title, index) => {
         const number = index + 1;
         const complete = committed || number < stage;
-        const active = !committed && number === stage;
         return (
-          <li key={title} className="relative flex min-h-16 items-center gap-3 border-b border-[#d8dee5] px-2 py-2">
-            <span className={[
-              "grid h-9 w-9 shrink-0 place-items-center rounded-full border text-sm font-black",
-              complete
-                ? "border-[#8caf27] bg-[#8caf27] text-white"
-                : active
-                  ? "border-[#b7e63d] bg-[#151a21] text-white shadow-[0_0_0_3px_rgba(183,230,61,0.18)]"
-                  : "border-[#d8dee5] bg-[#eef1f4] text-[#667085]",
-            ].join(" ")}>
-              {complete ? <Check className="h-4 w-4" strokeWidth={2.2} /> : number}
-            </span>
-            <span className="min-w-0">
-              <strong className="block text-sm text-[#151a21]">{title}</strong>
-              <small className="mt-0.5 block text-xs text-[#667085]">{description}</small>
-            </span>
+          <li key={title} aria-current={!committed && number === stage ? "step" : undefined} data-complete={complete}>
+            <span className={styles.stepNumber} aria-hidden="true">{complete ? <Check size={16} /> : number}</span>
+            <span>{title}</span>
           </li>
         );
       })}
@@ -1283,26 +1241,27 @@ function BulkStepper({ stage, committed }: { stage: number; committed: boolean }
 function FormSection({
   children,
   description,
-  icon: Icon,
+  fieldClassName,
+  help,
   title,
 }: {
   children: ReactNode;
-  description: string;
-  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
+  description?: string;
+  fieldClassName?: string;
+  help?: string;
   title: string;
 }) {
   return (
-    <section className="mt-6 border-t border-[#e4e7ec] pt-5">
-      <div className="flex items-center gap-3">
-        <span className="grid h-9 w-9 place-items-center rounded-full bg-[#eef7da] text-[#5f7f12]">
-          <Icon className="h-4 w-4" strokeWidth={1.8} />
-        </span>
-        <span>
-          <h3 className="text-sm font-black text-[#151a21]">{title}</h3>
-          <p className="mt-0.5 text-xs text-[#667085]">{description}</p>
-        </span>
-      </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">{children}</div>
+    <section className={singleStyles.section}>
+      <h2>{title}</h2>
+      {description && <p className={singleStyles.note}>{description}</p>}
+      <div className={[singleStyles.fields, fieldClassName].filter(Boolean).join(" ")}>{children}</div>
+      {help && (
+        <details className={singleStyles.paymentHelp}>
+          <summary>Reglas de frecuencia y primer pago</summary>
+          <p className={singleStyles.note}>{help}</p>
+        </details>
+      )}
     </section>
   );
 }
@@ -1383,31 +1342,6 @@ function AssignmentFields({
   );
 }
 
-function SummaryBox({ label, tone = "default", value }: { label: string; tone?: "default" | "green" | "red"; value: string }) {
-  const toneClass =
-    tone === "green"
-      ? "border-[#c9df91] bg-[#f5fae9] text-[#4f6f0c]"
-      : tone === "red"
-        ? "border-[#f3b7b2] bg-[#fff1f0] text-[#b42318]"
-        : "border-[#d8dee5] bg-[#f8fafb] text-[#151a21]";
-  return (
-    <div className={["border px-3 py-3", toneClass].join(" ")}>
-      <p className="text-xs font-bold opacity-75">{label}</p>
-      <p className="mt-1 text-xl font-black">{value}</p>
-    </div>
-  );
-}
-
-function CatalogMetric({ icon: Icon, label, value }: { icon: ComponentType<{ className?: string; strokeWidth?: number }>; label: string; value: number }) {
-  return (
-    <div className="border-r border-[#e4e7ec] px-2 last:border-0">
-      <Icon className="mx-auto h-4 w-4 text-[#667085]" strokeWidth={1.7} />
-      <strong className="mt-1 block text-base text-[#151a21]">{value}</strong>
-      <span className="block text-[11px] text-[#667085]">{label}</span>
-    </div>
-  );
-}
-
 function ManualField({
   inputMode,
   label,
@@ -1430,6 +1364,8 @@ function ManualField({
 }
 
 function ManualSelect({
+  className,
+  describedBy,
   disabled = false,
   label,
   onChange,
@@ -1437,6 +1373,8 @@ function ManualSelect({
   placeholder,
   value,
 }: {
+  className?: string;
+  describedBy?: string;
   disabled?: boolean;
   label: string;
   onChange: (value: string) => void;
@@ -1445,9 +1383,9 @@ function ManualSelect({
   value: string;
 }) {
   return (
-    <label className="grid gap-1.5">
+    <label className={className || "grid gap-1.5"}>
       <span className="text-xs font-bold text-[#475467]">{label}</span>
-      <Select value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled}>
+      <Select aria-describedby={describedBy} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled}>
         <option value="">{placeholder}</option>
         {options.map((option) => (
           <option key={option.key || option.value} value={option.value}>{option.label}</option>

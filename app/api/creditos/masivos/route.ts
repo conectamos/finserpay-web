@@ -1,4 +1,5 @@
 import { readImportCustomer } from "@/lib/mass-credit-customer";
+import { parseMassCreditMoney as parseMoney } from "@/lib/mass-credit-money";
 import { sendDaptaWelcome } from "@/lib/dapta-welcome";
 import { enqueueCreditWelcomeVoice, ensureCreditWelcomeVoiceSchema } from "@/lib/credit-welcome-voice-store";
 import {
@@ -202,43 +203,6 @@ function normalizeFrequency(value: unknown) {
   }
 
   return normalized;
-}
-
-function parseMoney(value: unknown) {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0;
-  }
-
-  const raw = String(value ?? "").trim();
-
-  if (!raw) {
-    return 0;
-  }
-
-  let normalized = raw.replace(/[^\d,.-]/g, "");
-
-  if (!normalized || normalized === "-" || normalized === "." || normalized === ",") {
-    return 0;
-  }
-
-  const lastComma = normalized.lastIndexOf(",");
-  const lastDot = normalized.lastIndexOf(".");
-
-  if (lastComma >= 0 && lastDot >= 0) {
-    normalized =
-      lastComma > lastDot
-        ? normalized.replace(/\./g, "").replace(",", ".")
-        : normalized.replace(/,/g, "");
-  } else if (lastComma >= 0) {
-    normalized = /^\d{1,3}(,\d{3})+$/.test(normalized)
-      ? normalized.replace(/,/g, "")
-      : normalized.replace(",", ".");
-  } else if (/^\d{1,3}(\.\d{3})+$/.test(normalized)) {
-    normalized = normalized.replace(/\./g, "");
-  }
-
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? Math.round(parsed * 100) / 100 : 0;
 }
 
 function roundMoney(value: number) {

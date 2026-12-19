@@ -34,6 +34,7 @@ function databaseFixture() {
             if (/^null$/i.test(token)) return null;
             if (/^(true|false)$/i.test(token)) return token.toLowerCase() === "true";
             if (/^\d+$/.test(token)) return Number(token);
+            if (token === "'PENDIENTE_CREAR'" || token === "'CREADO_CORRECTAMENTE'") return token.slice(1, -1);
             assert.fail(`Unsupported fixture INSERT token: ${token}`);
           });
           const registration = Object.fromEntries(fields.map((field, i) => [field, values[i]]));

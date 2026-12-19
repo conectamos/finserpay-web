@@ -31,6 +31,8 @@ function mount(fetch) {
     document: { createElement: () => ({ click() {} }) },
     require(name) {
       if (name === "@/lib/mass-credit-spreadsheet") return { ...spreadsheet, buildMassCreditWorkbook: (headers, example) => spreadsheet.buildMassCreditWorkbook([...headers], [...example]) };
+      if (name.endsWith(".module.css")) return { default: ui };
+      if (name === "@/lib/mass-credit-money") return load("lib/mass-credit-money.ts");
       if (name === "@/lib/credit-factory") return load("lib/credit-factory.ts");
       if (name === "react") return hooks;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
@@ -66,7 +68,7 @@ test("CSV template and preview preserve number; failed save offers retry with sa
     if (body.commit && fail) { fail = false; throw new Error("Error de conexión: reintenta"); }
     return Response.json(body.commit ? created(body.rows) : preview(body.rows));
   });
-  await h.flush(); button(h, "Descargar plantilla CSV").props.onClick();
+  await h.flush(); button(h, "Plantilla CSV").props.onClick();
   const downloaded = (await h.downloads[0].text()).replace(/^\uFEFF/, "").split("\n");
   assert.equal(downloaded[0].split(";").length, 20);
   assert.deepEqual(downloaded[0].split(";").slice(-4), ["DIRECCION", "CORREO", "FECHA DE NACIMIENTO", "SEXO"]);
@@ -80,7 +82,7 @@ test("CSV template and preview preserve number; failed save offers retry with sa
   assert.equal(requests[0].rows[0].fechaNacimiento, "15/1/1990");
   assert.equal(requests[0].rows[0].sexo, "FEMENINO");
   for (const text of [/Calle 10; local 2, piso 3/, /Cliente@Example.Test/, /15\/1\/1990/, /Femenino/]) assert.match(h.text(), text);
-  button(h, "Crear creditos").props.onClick(); await h.flush();
+  button(h, "Crear créditos").props.onClick(); await h.flush();
   let dialog = h.find(node => node.type === "ConfirmDialog");
   assert.equal(dialog.props.open, true); assert.match(dialog.props.description, /ya existen en SADMIN/);
   dialog.props.onConfirm(); await h.flush();
@@ -101,15 +103,15 @@ test("individual exposes field and posts it through preview and creation; server
     if (body.commit && rejectCommit) return Response.json({ ...result, ok: false, rows: result.rows.map(row => ({ ...row, ok: false, errors: ["Esta cédula ya tiene un crédito"] })), summary: { ...result.summary, invalid: 1, valid: 0 } });
     return Response.json(body.commit ? created(body.rows) : result);
   });
-  await h.flush(); button(h, "Credito individual").props.onClick(); await h.flush();
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
   const field = h.find(node => node.props?.label === "Número de crédito en SADMIN");
   field.props.onChange("000INDIVIDUAL"); await h.flush();
   for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "INDIVIDUAL@Example.Test"],
     ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "PREFIERO_NO_DECIR"]]) {
     h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
   }
-  button(h, "Validar credito").props.onClick(); await h.flush();
-  button(h, "Crear credito").props.onClick(); await h.flush();
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  button(h, "Crear crédito").props.onClick(); await h.flush();
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.equal(requests[0].rows.length, 1); assert.equal(requests[0].rows[0].numeroCreditoSadmin, "000INDIVIDUAL");
   assert.equal(requests[0].welcomeOnCreate, undefined);
@@ -119,11 +121,11 @@ test("individual exposes field and posts it through preview and creation; server
     assert.equal(requests[0].rows[0][key], value); assert.equal(requests[1].rows[0][key], value);
   }
   assert.match(h.text(), /No se creó ningún crédito/); assert.match(h.text(), /ya tiene un crédito/);
-  assert.equal(button(h, "Crear credito").props.disabled, true);
+  assert.equal(button(h, "Crear crédito").props.disabled, true);
   rejectCommit = false;
   h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("000INDIVIDUAL2"); await h.flush();
-  button(h, "Validar credito").props.onClick(); await h.flush();
-  button(h, "Crear credito").props.onClick(); await h.flush();
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  button(h, "Crear crédito").props.onClick(); await h.flush();
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.match(h.text(), /1 crédito\(s\) creados/);
   assert.equal(requests.at(-1).rows[0].numeroCreditoSadmin, "000INDIVIDUAL2");
@@ -146,7 +148,7 @@ test("Excel template helps prepare CSV with exact IMEI and leading zeros through
     return Response.json(body.commit ? created(body.rows) : preview(body.rows));
   });
   await h.flush();
-  button(h, "Plantilla Excel para CSV").props.onClick();
+  button(h, "Plantilla Excel").props.onClick();
   await waitFor(h, () => h.downloads.length === 1);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(await h.downloads[0].arrayBuffer());
@@ -174,7 +176,7 @@ test("Excel template helps prepare CSV with exact IMEI and leading zeros through
     assert.equal(requests[0].rows[0][key], value);
   }
   assert.match(h.text(), /001234567890128/);
-  button(h, "Crear creditos").props.onClick(); await h.flush();
+  button(h, "Crear créditos").props.onClick(); await h.flush();
   h.find(n => n.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.equal(requests[1].rows[0].imei, "001234567890128");
   assert.equal(requests[1].sadminConfirmed, true);
@@ -203,7 +205,35 @@ test("CSV with scientific IMEI shows its row error and blocks creation", async (
   await h.flush(); await upload(h, csv.replace("490154203237518", "1E+15"));
   button(h, "Validar archivo").props.onClick(); await h.flush();
   assert.match(h.text(), /IMEI en notación científica/);
-  assert.equal(button(h, "Crear creditos").props.disabled, true);
+  assert.equal(button(h, "Crear créditos").props.disabled, true);
+});
+
+test("changing a validated CSV invalidates creation until the corrected rows are validated again", async () => {
+  const requests = [];
+  const h = mount(async (_url, options) => {
+    if (!options?.body) return Response.json(catalog);
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    return Response.json(preview(body.rows));
+  });
+  await h.flush();
+  await upload(h, csv);
+  button(h, "Validar archivo").props.onClick();
+  await h.flush();
+  assert.equal(button(h, "Crear créditos").props.disabled, false);
+
+  const edited = csv.replace("600000", "610.000,50");
+  h.find(node => node.type === "textarea").props.onChange({ target: { value: edited } });
+  await h.flush();
+  assert.match(h.text(), /Resultado de la validación anterior/);
+  assert.match(h.text(), /610\.000,5/);
+  assert.equal(button(h, "Crear créditos").props.disabled, true);
+
+  button(h, "Validar archivo").props.onClick();
+  await h.flush();
+  assert.equal(requests[1].rows[0].valorCredito, "610.000,50");
+  assert.equal(button(h, "Crear créditos").props.disabled, false);
+  assert.doesNotMatch(h.text(), /Resultado de la validación anterior/);
 });
 
 
@@ -216,9 +246,9 @@ test("temporary-IMEI confirmation is CSV-only and persists from revalidation thr
     return Response.json(body.commit ? created(body.rows) : preview(body.rows));
   });
   await h.flush();
-  assert.match(h.text(), /Registrar lote histórico con IMEI temporales/);
-  button(h, "Credito individual").props.onClick(); await h.flush();
-  assert.doesNotMatch(h.text(), /Registrar lote histórico con IMEI temporales/);
+  assert.match(h.text(), /Lote histórico con IMEI temporales/);
+  button(h, "Crédito individual").props.onClick(); await h.flush();
+  assert.doesNotMatch(h.text(), /Lote histórico con IMEI temporales/);
   button(h, "Carga de archivo").props.onClick(); await h.flush();
 
   const [header, first] = csv.split("\n");
@@ -226,20 +256,20 @@ test("temporary-IMEI confirmation is CSV-only and persists from revalidation thr
   await upload(h, [header, first.replace("490154203237518", "100000000000000"), second].join("\n"));
   button(h, "Validar archivo").props.onClick(); await h.flush();
   assert.equal(requests[0].temporaryImeiConfirmed, false);
-  assert.equal(button(h, "Crear creditos").props.disabled, false);
+  assert.equal(button(h, "Crear créditos").props.disabled, false);
 
-  const label = h.find(node => node.type === "label" && content(node).includes("Registrar lote histórico con IMEI temporales"));
+  const label = h.find(node => node.type === "label" && content(node).includes("Lote histórico con IMEI temporales"));
   const checkbox = nodes(label).find(node => node.type === "input" && node.props.type === "checkbox");
   assert.ok(checkbox);
   checkbox.props.onChange({ target: { checked: true } }); await h.flush();
-  assert.equal(button(h, "Crear creditos").props.disabled, true);
+  assert.equal(button(h, "Crear créditos").props.disabled, true);
   assert.match(h.text(), /Vuelve a validar el archivo/);
 
   button(h, "Validar archivo").props.onClick(); await h.flush();
   assert.equal(requests[1].temporaryImeiConfirmed, true);
   assert.equal(requests[1].rows.length, 2);
-  assert.equal(button(h, "Crear creditos").props.disabled, false);
-  button(h, "Crear creditos").props.onClick(); await h.flush();
+  assert.equal(button(h, "Crear créditos").props.disabled, false);
+  button(h, "Crear créditos").props.onClick(); await h.flush();
   const dialog = h.find(node => node.type === "ConfirmDialog");
   assert.equal(dialog.props.open, true);
   assert.match(dialog.props.description, /IMEI de todo el lote son temporales/);
@@ -298,14 +328,14 @@ test("customer errors from the real API appear by row in preview and block UI cr
   button(h, "Validar archivo").props.onClick(); await h.flush();
   assert.equal(requests.length, 1); assert.equal(requests[0].commit, false);
   for (const message of [/CORREO.*válido/, /FECHA DE NACIMIENTO inválida/, /SEXO obligatorio/]) assert.match(h.text(), message);
-  assert.equal(button(h, "Crear creditos").props.disabled, true);
+  assert.equal(button(h, "Crear créditos").props.disabled, true);
   button(h, "Descargar resultado").props.onClick(); await h.flush();
   const result = (await h.downloads[0].text()).replace(/^\uFEFF/, "").split("\n");
   assert.deepEqual(result[0].split(";").slice(-5), ["DIRECCION", "CORREO", "FECHA DE NACIMIENTO", "SEXO", "ESTADO SADMIN"]);
   assert.match(result[1], /correo-sin-arroba/);
 });
 
-const sadminSelector = h => h.find(node => node.props?.label === "Estado de los créditos en SADMIN");
+const sadminSelector = h => h.find(node => node.props?.label === "Estado en SADMIN");
 const blankSadminCsv = csv.replace(";000ABC;", ";;");
 const pendingPreview = rows => {
   const result = preview(rows);
@@ -332,7 +362,7 @@ test("pending CSV mode leaves numbers blank and confirms creation in FINSER PAY 
   await upload(h, blankSadminCsv); button(h, "Validar archivo").props.onClick(); await h.flush();
   assert.equal(requests[0].sadminMode, "PENDING"); assert.equal(requests[0].sadminConfirmed, false);
   assert.equal(requests[0].rows[0].numeroCreditoSadmin, ""); assert.match(h.text(), /Pendiente de creación en SADMIN/);
-  button(h, "Crear creditos").props.onClick(); await h.flush();
+  button(h, "Crear créditos").props.onClick(); await h.flush();
   const dialog = h.find(node => node.type === "ConfirmDialog"); assert.equal(dialog.props.open, true);
   assert.equal(dialog.props.confirmLabel, "Crear y dejar pendiente en SADMIN");
   assert.match(dialog.props.description, /Aprobaciones de SADMIN como pendientes de creación/);
@@ -356,14 +386,14 @@ test("individual pending form sends complete customer values and no SADMIN attes
     const body = JSON.parse(options.body); requests.push(body);
     return Response.json(body.commit ? pendingCreated(body.rows) : pendingPreview(body.rows));
   });
-  await h.flush(); button(h, "Credito individual").props.onClick(); await h.flush();
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
   for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "PENDING@Example.Test"],
     ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "FEMENINO"]]) {
     h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
   }
-  button(h, "Validar credito").props.onClick(); await h.flush();
-  button(h, "Crear credito").props.onClick(); await h.flush();
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  button(h, "Crear crédito").props.onClick(); await h.flush();
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.equal(requests[0].rows.length, 1); assert.equal(requests[1].rows.length, 1);
   for (const body of requests) {
@@ -382,17 +412,17 @@ test("switching SADMIN mode invalidates previously validated CSV and individual 
     const body = JSON.parse(options.body); requests.push(body); return Response.json(preview(body.rows));
   });
   await h.flush(); await upload(h, csv);
-  button(h, "Validar archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear creditos").props.disabled, false);
-  button(h, "Credito individual").props.onClick(); await h.flush();
+  button(h, "Validar archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear créditos").props.disabled, false);
+  button(h, "Crédito individual").props.onClick(); await h.flush();
   h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
-  button(h, "Validar credito").props.onClick(); await h.flush(); assert.equal(button(h, "Crear credito").props.disabled, false);
-  button(h, "Crear credito").props.onClick(); await h.flush(); assert.equal(h.find(node => node.type === "ConfirmDialog").props.open, true);
+  button(h, "Validar crédito").props.onClick(); await h.flush(); assert.equal(button(h, "Crear crédito").props.disabled, false);
+  button(h, "Crear crédito").props.onClick(); await h.flush(); assert.equal(h.find(node => node.type === "ConfirmDialog").props.open, true);
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
   assert.equal(h.find(node => node.type === "ConfirmDialog").props.open, false);
-  assert.equal(button(h, "Crear credito").props.disabled, true); assert.match(h.text(), /Vuelve a validar/);
-  button(h, "Carga de archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear creditos").props.disabled, true);
+  assert.equal(button(h, "Crear crédito").props.disabled, true); assert.match(h.text(), /Vuelve a validar/);
+  button(h, "Carga de archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear créditos").props.disabled, true);
   button(h, "Validar archivo").props.onClick(); await h.flush(); assert.equal(requests.at(-1).sadminMode, "PENDING");
-  assert.equal(button(h, "Crear creditos").props.disabled, false);
+  assert.equal(button(h, "Crear créditos").props.disabled, false);
 });
 
 test("pending save failure offers confirmed retry with the same ID; switching mode resets its operation ID", async () => {
@@ -406,36 +436,36 @@ test("pending save failure offers confirmed retry with the same ID; switching mo
   });
   await h.flush(); sadminSelector(h).props.onChange("PENDING"); await h.flush(); await upload(h, blankSadminCsv);
   button(h, "Validar archivo").props.onClick(); await h.flush();
-  button(h, "Crear creditos").props.onClick(); await h.flush(); h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
+  button(h, "Crear créditos").props.onClick(); await h.flush(); h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   const failedId = requests.at(-1).requestId; assert.match(h.text(), /Error de conexión/);
   button(h, "Reintentar guardado").props.onClick(); await h.flush(); h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.equal(requests.at(-1).requestId, failedId); assert.equal(requests.at(-1).sadminConfirmed, false);
   sadminSelector(h).props.onChange("EXISTING"); await h.flush(); await upload(h, csv);
   button(h, "Validar archivo").props.onClick(); await h.flush();
-  button(h, "Crear creditos").props.onClick(); await h.flush(); h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
+  button(h, "Crear créditos").props.onClick(); await h.flush(); h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.notEqual(requests.at(-1).requestId, failedId); assert.equal(requests.at(-1).sadminMode, "EXISTING"); assert.equal(requests.at(-1).sadminConfirmed, true);
 });
 
 test("pending CSV and Excel templates keep the SADMIN column but omit an invented example number", async () => {
   const h = mount(async () => Response.json(catalog)); await h.flush(); sadminSelector(h).props.onChange("PENDING"); await h.flush();
-  button(h, "Descargar plantilla CSV").props.onClick(); await h.flush();
+  button(h, "Plantilla CSV").props.onClick(); await h.flush();
   const downloaded = (await h.downloads[0].text()).replace(/^\uFEFF/, "").split("\n");
   assert.equal(downloaded[0].split(";")[15], "Número de crédito en SADMIN");
   assert.equal(downloaded[1].split(";")[15], ""); assert.equal(downloaded[0].split(";").length, 20);
-  button(h, "Plantilla Excel para CSV").props.onClick(); await waitFor(h, () => h.downloads.length === 2);
+  button(h, "Plantilla Excel").props.onClick(); await waitFor(h, () => h.downloads.length === 2);
   const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(await h.downloads[1].arrayBuffer());
   const sheet = workbook.getWorksheet("Creditos");
   assert.equal(sheet.getCell("P1").value, "Número de crédito en SADMIN"); assert.equal(sheet.getCell("P2").value, ""); assert.equal(sheet.columnCount, 20);
 });
 test("CSV and Excel default to fixed 02/17 dates and explain the distinct catorcenal frequency", async () => {
   const h = mount(async () => Response.json(catalog)); await h.flush();
-  button(h, "Descargar plantilla CSV").props.onClick();
+  button(h, "Plantilla CSV").props.onClick();
   const downloaded = (await h.downloads[0].text()).replace(/^\uFEFF/, "").split("\n");
   const row = downloaded[1].split(";");
   assert.equal(row[0], "2026-06-27"); assert.equal(row[13], "QUINCENAL"); assert.equal(row[14], "2026-07-17");
   assert.match(h.text(), /QUINCENAL paga los días 02 y 17/);
   assert.match(h.text(), /CATORCENAL paga cada 14 días/);
-  button(h, "Plantilla Excel para CSV").props.onClick(); await waitFor(h, () => h.downloads.length === 2);
+  button(h, "Plantilla Excel").props.onClick(); await waitFor(h, () => h.downloads.length === 2);
   const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(await h.downloads[1].arrayBuffer());
   const sheet = workbook.getWorksheet("Creditos");
   assert.equal(sheet.getCell("N2").value, "QUINCENAL"); assert.equal(sheet.getCell("O2").value, "2026-07-17");
@@ -451,7 +481,7 @@ test("individual defaults to quincenal, recalculates the first payment after act
     if (!options?.body) return Response.json(catalog);
     const body = JSON.parse(options.body); requests.push(body); return Response.json(preview(body.rows));
   });
-  await h.flush(); button(h, "Credito individual").props.onClick(); await h.flush();
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
   const frequencyControl = () => h.find(node => node.type === "Select" && nodes(node).some(child => child.type === "option" && child.props.value === "QUINCENAL"));
   const field = label => h.find(node => node.props?.label === label);
   assert.equal(frequencyControl().props.value, "QUINCENAL");
@@ -459,12 +489,12 @@ test("individual defaults to quincenal, recalculates the first payment after act
   field("Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
   field("Fecha").props.onChange("2026-09-05"); await h.flush();
   assert.equal(field("Fecha del primer pago").props.value, "2026-09-17");
-  button(h, "Validar credito").props.onClick(); await h.flush();
+  button(h, "Validar crédito").props.onClick(); await h.flush();
   assert.equal(requests[0].rows[0].frecuencia, "QUINCENAL"); assert.equal(requests[0].rows[0].fechaPago, "2026-09-17");
-  assert.equal(button(h, "Crear credito").props.disabled, false);
+  assert.equal(button(h, "Crear crédito").props.disabled, false);
   field("Fecha").props.onChange("2026-09-06"); await h.flush();
   assert.equal(field("Fecha del primer pago").props.value, "2026-10-02");
-  assert.equal(button(h, "Crear credito").props.disabled, true);
+  assert.equal(button(h, "Crear crédito").props.disabled, true);
   frequencyControl().props.onChange({ target: { value: "CATORCENAL" } }); await h.flush();
   field("Fecha del primer pago").props.onChange("2026-09-28"); await h.flush();
   field("Fecha").props.onChange("2026-09-21"); await h.flush();
