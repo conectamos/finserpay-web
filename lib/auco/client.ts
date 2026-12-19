@@ -12,7 +12,7 @@ type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
 type FaceQuery = Person & WithPhone & { code: string };
 export type AucoSurnameReview = {
-  reason?: "SELFIE_RETRY";
+  reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR";
   registeredSurname: string;
   readSurname: string;
   digest: string;
@@ -284,6 +284,50 @@ function surnameCandidate(data: Json, input: FaceQuery): AucoSurnameReview | nul
   return { registeredSurname, readSurname, digest, approvedAt: evidence.approvedAt };
 }
 
+function givenNameOcrCandidate(data: Json, input: FaceQuery): AucoSurnameReview | null {
+  if (input.channel !== "whatsapp" || data.platform !== "whatsapp" ||
+      !Array.isArray(data.attempts) || data.attempts.length !== 1 || !matchesName(data.name, input.name) ||
+      (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+      (data.errorMessages != null && (!Array.isArray(data.errorMessages) || data.errorMessages.length))) return null;
+  const evidence = faceEvidence(data, input.documentNumber);
+  if (typeof evidence === "string") return null;
+  const [first, second] = evidence.readings;
+  if (typeof first.givenNames !== "string" || typeof first.surname !== "string" ||
+      typeof first.fullName !== "string") return null;
+
+  const registeredName = canonicalName(input.name);
+  const registeredWords = registeredName.split(" ");
+  const readGiven = canonicalName(first.givenNames);
+  const readGivenWords = readGiven.split(" ");
+  const validWord = (word: string) => /^\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*$/u.test(word) &&
+    /^[\p{Script=Latin}\p{M}'-]+$/u.test(word);
+  if (registeredWords.length !== 4 || readGivenWords.length !== 2 ||
+      ![...registeredWords, ...readGivenWords].every(validWord)) return null;
+  const firstMatches = registeredWords[0] === readGivenWords[0];
+  const secondMatches = registeredWords[1] === readGivenWords[1];
+  // The general path covers an exact match. This recovery covers one given
+  // name in its original position only when both surnames agree exactly.
+  if (firstMatches === secondMatches) return null;
+
+  const registeredSurname = registeredWords.slice(2).join(" ");
+  const readName = readGiven + " " + registeredSurname;
+  const readFullName = canonicalName(first.fullName);
+  if (!matchesName(first.surname, registeredSurname) || !matchesName(second.surname, registeredSurname) ||
+      !matchesName(second.givenNames, readGiven) || !matchesName(second.fullName, readFullName) ||
+      !matchesName(first.name, readName) || !matchesName(second.name, readName) ||
+      (readFullName !== readName && readFullName !== registeredSurname + " " + readGiven)) return null;
+
+  // Use the process receipt, provider hash and approved attempt. Temporary
+  // image URLs are checked for completeness by faceEvidence and never retained.
+  const digest = createHash("sha256").update(JSON.stringify([
+    "finser.auco.whatsapp-given-name-ocr.v1", data.email, input.reference, input.code,
+    input.phone, input.documentNumber, registeredName, data.hash, evidence.approvedAt,
+    readGiven, registeredSurname, readFullName,
+  ])).digest("hex");
+  return { reason: "GIVEN_NAME_OCR", registeredSurname, readSurname: registeredSurname,
+    digest, approvedAt: evidence.approvedAt };
+}
+
 function evidenceUrl(value: unknown) {
   if (value == null) return undefined;
   if (typeof value !== "string" || value.length > 8192 || !URL.canParse(value)) throw Error("AUCO_URL");
@@ -409,10 +453,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return !capturesOnly || matches(data.emailValidated, mail);
   }
 
-  async function inspectSurname(input: FaceQuery, automatic = false): Promise<AucoSurnameReview | null> {
+  async function inspectSurname(input: FaceQuery, automatic = false, allowGivenNameOcr = automatic): Promise<AucoSurnameReview | null> {
     if (input.channel !== "whatsapp") return null;
     const data = await readFace(input);
-    const surname = surnameCandidate(data, input);
+    const surname = surnameCandidate(data, input) ??
+      (allowGivenNameOcr ? givenNameOcrCandidate(data, input) : null);
     if (surname || !automatic) return surname;
     const retry = approvedSelfieRetry(data, input);
     return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
@@ -503,13 +548,15 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       [data.ocrData, identificationCardData].every(matchesFullReading);
   }
 
-  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean }) {
-    const { documentNumber, name, surnameReviewDigest } = input;
+  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean }) {
+    const { documentNumber, name, surnameReviewDigest, givenNameOcr, selfieRetry } = input;
     const data = await readFace(input);
+    if (givenNameOcr && (selfieRetry || surnameReviewDigest === undefined)) return { status: "REVIEW" } as const;
     if (surnameReviewDigest !== undefined) {
       // Only the backend may supply the analyst decision from the sealed receipt.
       // If evidence has changed, never fall through to automatic acceptance.
-      const candidate = input.selfieRetry ? approvedSelfieRetry(data, input) : surnameCandidate(data, input);
+      const candidate = selfieRetry ? approvedSelfieRetry(data, input) :
+        givenNameOcr ? givenNameOcrCandidate(data, input) : surnameCandidate(data, input);
       if (!candidate || candidate.digest !== surnameReviewDigest) return { status: "REVIEW" } as const;
       return { status: "APPROVED", approvedAt: candidate.approvedAt } as const;
     }

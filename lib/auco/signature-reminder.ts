@@ -81,7 +81,8 @@ async function inspect(id: number) {
         surnameReview.sourceRevision >= row.revision || !Number.isSafeInteger(surnameReview.reviewedAt) ||
         surnameReview.reviewedAt < startedAt || surnameReview.reviewedAt >= deadline ||
         (surnameReview.reason !== undefined && (surnameReview.method !== "DATACREDITO" ||
-          surnameReview.reason !== "SELFIE_RETRY" || surnameReview.registeredSurname !== surnameReview.readSurname))) return invalid;
+          !["SELFIE_RETRY", "GIVEN_NAME_OCR"].includes(surnameReview.reason) ||
+          surnameReview.registeredSurname !== surnameReview.readSurname))) return invalid;
     if (surnameReview.method === "DATACREDITO") {
       const assessmentId = receipt.snapshot.dataCreditoAssessmentId;
       if ("actorId" in surnameReview || typeof assessmentId !== "string" || draft.snapshot.dataCreditoAssessmentId !== assessmentId ||
@@ -96,7 +97,7 @@ async function inspect(id: number) {
   const api = createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
   const identity = await api.getFace({ ...person, code: face, surnameReviewDigest: surnameReview?.digest,
-    selfieRetry: surnameReview?.reason === "SELFIE_RETRY" });
+    selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR" });
   if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
   const doc = await api.getDocument({ ...person, ...signature, originalSha256: original.sha,
     email: receipt.email, forReminder: true });

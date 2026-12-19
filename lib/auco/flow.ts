@@ -147,7 +147,8 @@ export async function transition(input:{
     const decision = receipt.surnameReview;
     if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
         (decision.reason!==undefined && (decision.method!=="DATACREDITO" ||
-          decision.reason!=="SELFIE_RETRY" || decision.registeredSurname!==decision.readSurname)) ||
+          !["SELFIE_RETRY","GIVEN_NAME_OCR"].includes(decision.reason) ||
+          decision.registeredSurname!==decision.readSurname)) ||
         (decision.method==="DATACREDITO"
           ? (!ports.originalIdentity || !/^[a-f0-9]{64}$/.test(decision.originalProof) || "actorId" in decision)
           : ((decision.method!==undefined && decision.method!=="ANALYST") ||
@@ -160,7 +161,8 @@ export async function transition(input:{
     }
     const face=await readProvider(ports.api.getFace({
       ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest,
-        ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}) } : {}),
+        ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}),
+        ...(decision.reason==="GIVEN_NAME_OCR"?{givenNameOcr:true}:{}) } : {}),
     }));
     if(!face) return false;
     if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;

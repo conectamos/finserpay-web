@@ -283,6 +283,93 @@ function surnameFixture() {
   return { ...f, query, reading, attempt };
 }
 
+function givenNameOcrFixture({
+  secondName = "VALERIA", readGiven = "ANA VALERI", familyFirst = true, surname = "RIVAS LUNA",
+} = {}) {
+  const f = mock();
+  const query = { ...whatsappFace, name: "ANA " + secondName + " " + surname };
+  const name = readGiven + " " + surname;
+  const reading = { givenNames: readGiven, surname, name, fullName: familyFirst ? surname + " " + readGiven : name,
+    documentNumber: person.documentNumber };
+  const attempt = { ...whatsappAttempt, identificationCardData: { ...reading } };
+  Object.assign(f.data, { name: query.name, platform: "whatsapp", phone: query.phone,
+    code: query.code, validationTypes: undefined, attempts: [attempt], ocrData: { ...reading } });
+  return { ...f, query, reading, attempt };
+}
+
+test("una sola discrepancia de nombre exige el intento aprobado y la prueba de revisión", async () => {
+  for (const settings of [
+    {},
+    { secondName: "ESTEFANÍA", readGiven: "ANA ESTELA", familyFirst: false },
+    { readGiven: "IRENE VALERIA" },
+  ]) {
+    const { client, query, data, attempt } = givenNameOcrFixture(settings);
+    assert.equal(await client.inspectSurname(query), null);
+    assert.equal(await client.inspectSurname(query, true, false), null);
+    assert.equal((await client.getFace(query)).status, "REVIEW");
+    assert.equal((await client.getFace({ ...query, givenNameOcr: true })).status, "REVIEW");
+    const review = await client.inspectSurname(query, true);
+    assert.equal(review.reason, "GIVEN_NAME_OCR");
+    assert.equal(review.registeredSurname, "RIVAS LUNA");
+    assert.equal(review.readSurname, "RIVAS LUNA");
+    assert.equal(review.approvedAt, Date.parse(ok.date));
+    assert.match(review.digest, /^[a-f0-9]{64}$/);
+    const decision = { ...query, givenNameOcr: true, surnameReviewDigest: review.digest };
+    assert.equal((await client.getFace({ ...query, surnameReviewDigest: review.digest })).status, "REVIEW");
+    assert.equal((await client.getFace({ ...decision, selfieRetry: true })).status, "REVIEW");
+    attempt.photo = "https://evidence.invalid/photo?renewed";
+    assert.equal((await client.inspectSurname(query, true, true)).digest, review.digest);
+    assert.deepEqual({ ...await client.getFace(decision) }, { status: "APPROVED", approvedAt: review.approvedAt });
+    data.hash = "changed-after-review";
+    assert.equal((await client.getFace(decision)).status, "REVIEW");
+  }
+});
+
+test("la discrepancia de un nombre no oculta otros cambios, alertas o fotos incompletas", async () => {
+  const { client, query, data, reading, attempt, replies } = givenNameOcrFixture();
+  const { digest } = await client.inspectSurname(query, true, true);
+  const decision = { ...query, surnameReviewDigest: digest, givenNameOcr: true };
+  const changeReading = (givenNames, surname = reading.surname) => {
+    const altered = { ...reading, givenNames, surname,
+      name: givenNames + " " + surname, fullName: surname + " " + givenNames };
+    return { ocrData: altered, attempts: [{ ...attempt, identificationCardData: { ...altered } }] };
+  };
+  for (const patch of [
+    { finish: false }, { hash: "" }, { status: "VALIDATED" }, { emailValidated: keys.creator },
+    { signals: [{ severity: "ALERT" }] }, { errorMessages: ["UNKNOWN"] },
+    { attempts: [] }, { attempts: [attempt, attempt] },
+    { attempts: [{ successful: false, date: "2026-01-01T10:20:00Z" }, attempt] },
+    { attempts: [{ ...attempt, photo: null }] },
+    { attempts: [{ ...attempt, identificationCardFront: null }] },
+    { attempts: [{ ...attempt, identificationCardBack: null }] },
+    { attempts: [{ ...attempt, signals: [{ severity: "ALERT" }] }] },
+    { attempts: [{ ...attempt, identificationCardData: { ...reading, documentNumber: "123456780" } }] },
+    { ocrData: { ...reading, documentNumber: "123456780" } },
+    { ocrData: { ...reading, fullName: reading.name } },
+    { ocrData: { ...reading, givenNames: undefined } },
+    changeReading("AN VALERI"), changeReading("ANA VALERIA"), changeReading("LUCÍA VALERO"),
+    changeReading("ANA VALERІ"), // Cyrillic І
+    changeReading("ANA"), changeReading("ANA VALERI TERCER"), changeReading("VALERIA ANA"),
+    changeReading(reading.givenNames, "RIVAS"), changeReading(reading.givenNames, "RIVAS LONÁ"),
+    changeReading(reading.givenNames, "LUNA RIVAS"),
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    assert.equal(await client.inspectSurname(query, true, true), null, JSON.stringify(patch));
+    assert.equal((await client.getFace(decision)).status, "REVIEW", JSON.stringify(patch));
+  }
+  for (const patch of [
+    { identificationNumber: "123456780" }, { phone: "+573000000009" }, { code: "T".repeat(16) },
+    { name: reading.name }, { custom: {} }, { email: "otro@demo.local" }, { platform: "web" },
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    await assert.rejects(client.inspectSurname(query, true, true), /AUCO_MISMATCH/);
+  }
+  for (const surname of ["RIVAS", "RIVAS DE LUNA"]) {
+    const other = givenNameOcrFixture({ surname });
+    assert.equal(await other.client.inspectSurname(other.query, true), null);
+  }
+});
+
 test("la discrepancia de apellido solo permite revisión explícita y vinculada al mismo intento", async () => {
   const { client, query, calls, data, attempt } = surnameFixture();
   const review = await client.inspectSurname(query);

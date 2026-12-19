@@ -23,6 +23,7 @@ const compiled = ts.transpileModule(source, { compilerOptions: {
 
 function fixture() {
   const { row, credit } = aucoFolioFixture();
+  row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = "ANA BEATRIZ DE PRUEBA";
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei, currentStep: 4 };
   const financialTermsSeal = contract.createFinancingTermsSeal({
@@ -74,12 +75,17 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   const actor = 72;
   const candidate = { registeredSurname: "DE PRUEBA", readSurname: "DE PRUEBO", approvedAt: initial.startedAt + 1000,
     digest: record.digest("VINCULO-SINTETICO") };
+  const nameCandidate = { ...candidate, readSurname: candidate.registeredSurname,
+    digest: record.digest("NOMBRE-SINTETICO"), reason: "GIVEN_NAME_OCR" };
   let locked = false, pushes, reads, invalid, lost, stale, conflict, directReads, directAnswers, nextReference;
+  let nameReview, candidateRequests;
   async function setup(change = {}, pending = false) {
     pushes = reads = 0;
     directReads = 0;
     directAnswers = [];
     nextReference = undefined;
+    nameReview = null;
+    candidateRequests = [];
     invalid = lost = stale = conflict = false;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
@@ -100,9 +106,11 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   };
   const api = {
     async createFace() { assert.fail("La validación facial no se vuelve a crear"); },
-    async inspectSurname(input) {
+    async inspectSurname(input, automatic, allowGivenNameOcr) {
       assert.equal(input.code, initial.face);
       assert.equal(input.phone, initial.phone);
+      candidateRequests.push({ automatic, allowGivenNameOcr });
+      if (nameReview) return allowGivenNameOcr || nameReview.unprompted ? nameReview.evidence : null;
       return invalid ? null : candidate;
     },
     async getFace(input) {
@@ -117,8 +125,10 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
         return directAnswers.shift() ?? { status: "REVIEW" };
       }
       reads++;
-      assert.equal(input.surnameReviewDigest, candidate.digest);
-      return stale ? { status: "REVIEW" } : { status: "APPROVED", approvedAt: candidate.approvedAt };
+      const expected = nameReview?.evidence ?? candidate;
+      assert.equal(input.surnameReviewDigest, expected.digest);
+      assert.equal(Boolean(input.givenNameOcr), Boolean(nameReview));
+      return stale ? { status: "REVIEW" } : { status: "APPROVED", approvedAt: expected.approvedAt };
     },
     async uploadDocument(input) {
       pushes++;
@@ -126,6 +136,8 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       assert.equal(input.channel, "whatsapp");
       assert.equal(input.phone, initial.phone);
       assert.equal(input.email, initial.email);
+      assert.equal(input.name, initial.fullName);
+      assert.equal(input.documentNumber, initial.documentNumber);
       if (lost) throw Error("Respuesta ambigua");
       return { code: "D".repeat(10), signerId: "AA" };
     },
@@ -253,11 +265,12 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     const company = "organizacion-sintetica";
     const config = { origin, webhook, productionAucoEnabled: () => true,
       productionKeys: () => ({ whatsapp:true, company:record.digest(company) }) };
-    let answers, checked;
+    let answers, checked, originalName;
     const start = async (pending = true, change = {}) => {
       await setup(change, pending);
       answers = [];
       checked = 0;
+      originalName = initial.fullName;
     };
     const modules = {
       ...dependencies,
@@ -273,6 +286,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
         assert.deepEqual({...expected},{ documentNumber:initial.documentNumber, fullName:initial.fullName,
           registeredSurname:candidate.registeredSurname, assessmentId:initial.snapshot.dataCreditoAssessmentId });
         checked++;
+        if (expected.fullName !== originalName) return null;
         return answers.length ? answers.shift() : original;
       } },
     };
@@ -438,6 +452,62 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       await assert.rejects(recheck());
       assert.equal((await processRow()).state, "REVIEW");
       assert.equal(pushes, 0);
+    });
+    await t.test("la diferencia de un nombre se verifica con DataCrédito desde el aviso o la revalidación", async()=>{
+      for (const nominal of [false, true]) {
+        await start(!nominal);
+        nameReview = { evidence: nameCandidate };
+        const prior = await processRow();
+        if (nominal) assert.equal((await recheck()).state, "SIGN_PENDING");
+        else await notify();
+        assert.deepEqual(candidateRequests, [{ automatic:true, allowGivenNameOcr:true }]);
+        assert.equal(checked, 2);
+        assert.equal(reads, 2);
+        assert.equal(pushes, 1);
+        const row = await processRow();
+        const receipt = record.openReceipt(row);
+        assert.equal(row.state, "SIGN_PENDING");
+        assert.equal(row.faceHash, prior.faceHash);
+        assert.equal(receipt.face, initial.face);
+        assert.equal(receipt.fullName, initial.fullName);
+        assert.equal(receipt.recheckedBy, nominal ? actor : undefined);
+        assert.equal(receipt.surnameReview.reason, "GIVEN_NAME_OCR");
+        assert.equal(receipt.surnameReview.method, "DATACREDITO");
+        assert.equal(receipt.surnameReview.originalProof, original);
+        assert.equal(receipt.surnameReview.actorId, undefined);
+        await server.reconcileAuco(docHash, "document");
+        await notify();
+        assert.equal((await processRow()).state, "SIGNED");
+        assert.equal(pushes, 1);
+      }
+    });
+    await t.test("la aprobación manual de apellido no puede resolver una diferencia de nombres", async()=>{
+      await start(false);
+      const oldDecision = await decision();
+      nameReview = { evidence: nameCandidate, unprompted:true };
+      candidateRequests = [];
+      assert.equal((await inspect()).available, false);
+      await assert.rejects(approve(oldDecision));
+      assert.deepEqual(candidateRequests, [
+        { automatic:false, allowGivenNameOcr:false },
+        { automatic:false, allowGivenNameOcr:false },
+      ]);
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(checked, 0);
+      assert.equal(pushes, 0);
+    });
+    await t.test("la diferencia de un nombre queda en revisión con DataCrédito ausente o distinto", async()=>{
+      for (const situation of ["sin-evidencia", "otro-nombre", "otro-apellido", "fuente-cambió"]) {
+        await start(false);
+        nameReview = { evidence: nameCandidate };
+        if (situation === "sin-evidencia") answers = [null];
+        if (situation === "otro-nombre") originalName = "ANA DE PRUEBA";
+        if (situation === "otro-apellido") nameReview.evidence = { ...nameCandidate, readSurname: "DE PRUEBO" };
+        if (situation === "fuente-cambió") answers = [original, record.digest("otra-fuente")];
+        assert.equal((await recheck()).state, "REVIEW", situation);
+        assert.equal(pushes, 0, situation);
+        assert.equal(checked, situation === "otro-apellido" ? 0 : situation === "fuente-cambió" ? 2 : 1, situation);
+      }
     });
     await t.test("AUCO aprobado y DataCrédito original coincidente dan un solo envío y cierre verificado", async()=>{
       await start();
