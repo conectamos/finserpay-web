@@ -256,18 +256,68 @@ test("AUCO solo permite verificar el folio cuando ya se notificó la firma", asy
   } finally { ui.dispose(); }
 });
 
-test("una validación manual permite consultar un nuevo intento y mantiene pendiente la firma", async () => {
+test("la revisión manual ofrece revalidar antes de pedir fotos y confirma el posible envío al mismo WhatsApp", async () => {
   const item = aucoDraft();
   Object.assign(item.signature, { aucoStage: "FACE", aucoIssue: "MANUAL_FACE" });
+  const ui = await workspace({ item, openLegacy: false, sync: ({ items }) => {
+    items.set(item.id, aucoDraft(item.id, "SIGN_PENDING"));
+    return response({ state: "SIGN_PENDING", message: "AUCO recibió el folio." });
+  } });
+  try {
+    assert.match(text(ui.tree()), /Validación manual de AUCO/);
+    assert.match(text(ui.tree()), /Revalidar con AUCO.*firma y el PDF verificados/);
+    assert.doesNotMatch(text(ui.tree()), /aprobada|nuevas fotos|«Validado»/i);
+    assert.equal(button(ui.tree(), "Verificar firma y PDF"), undefined);
+    assert.ok(!nodes(ui.tree()).some(node => node.type === "AnalystAucoSurnameReview" ||
+      node.type === "AnalystAucoDestination" || node.type?.name === "AnalystAucoFaceRestart"));
+    recheck(ui).props.onClick();
+    await ui.flush();
+    assert.match(dialog(ui).description, /revisión manual.*SOL-18.*Cliente 18.*único folio al mismo WhatsApp autorizado.*no se reenviará/);
+    assert.equal(posts(ui).length, 0);
+    dialog(ui).onConfirm();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.deepEqual(posts(ui).map(r => [r.url, JSON.parse(r.body)]), [["/api/aprobaciones/centro/auco/18/revalidar", { confirm: true }]]);
+    assert.match(text(ui.tree()), /Firma pendiente/);
+    assert.equal(recheck(ui), undefined);
+    assert.ok(button(ui.tree(), "Verificar firma y PDF"));
+  } finally { ui.dispose(); }
+});
+
+test("la revalidación manual sin evidencias suficientes conserva las opciones de captura solo para la ficha consultada", async () => {
+  const item = aucoDraft();
+  Object.assign(item.signature, { aucoStage: "FACE", aucoIssue: "MANUAL_FACE" });
+  const ui = await workspace({ item, openLegacy: false, sync: () => response({
+    state: "REVIEW", message: "Faltan evidencias de la validación."
+  }) });
+  const retry = () => nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart");
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.match(text(ui.tree()), /Faltan evidencias/);
+    assert.equal(retry().props.draftId, item.id);
+    assert.equal(retry().props.signature, false);
+    await ui.select({ ...aucoDraft(19), signature: { ...item.signature } });
+    assert.equal(retry(), undefined);
+    await ui.select(item);
+    assert.equal(retry(), undefined);
+    assert.equal(posts(ui).length, 1);
+  } finally { ui.dispose(); }
+});
+
+test("la revisión manual con un folio existente solo ofrece verificar la firma y el PDF", async () => {
+  const item = aucoDraft();
+  Object.assign(item.signature, { aucoStage: "SIGNATURE", aucoIssue: "MANUAL_FACE" });
   const ui = await workspace({ item, openLegacy: false });
   try {
-    const retry = nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart");
-    assert.equal(retry.props.draftId, item.id);
-    assert.equal(retry.props.signature, false);
-    assert.match(text(ui.tree()), /Validación manual de AUCO/);
-    assert.match(text(ui.tree()), /«Validado».*requiere una captura facial aprobada/);
-    assert.equal(button(ui.tree(), "Verificar firma y PDF"), undefined);
-    assert.ok(!nodes(ui.tree()).some(node => node.type === "AnalystAucoSurnameReview"));
+    assert.match(text(ui.tree()), /pendiente de verificación.*folio existente/);
+    assert.equal(recheck(ui), undefined);
+    assert.ok(!nodes(ui.tree()).some(node => node.type?.name === "AnalystAucoFaceRestart"));
+    button(ui.tree(), "Verificar firma y PDF").props.onClick();
+    await ui.flush();
+    assert.match(dialog(ui).description, /No se enviará otro folio/);
     assert.equal(posts(ui).length, 0);
   } finally { ui.dispose(); }
 });

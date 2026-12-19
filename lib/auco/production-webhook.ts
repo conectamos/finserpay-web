@@ -17,6 +17,9 @@ const captureFailures = new Set([
 export function captureBlockKey(hash: string, finished: boolean) {
   return sha("finser.auco.capture-block.v1:" + hash + ":" + (finished ? "1" : "0"));
 }
+export function manualFaceKey(hash: string) {
+  return sha("finser.auco.manual-face.v1:" + hash);
+}
 type Json = Record<string, unknown>;
 type Settings = Record<string, string | undefined>;
 
@@ -96,9 +99,9 @@ function notice(raw: string): AucoNotice | null {
     eventKey = captureBlockKey(processHash, finished);
   } else if (face && status === "VALIDATED" && processHash) {
     // Preserve a distinct alert even when the manual decision was already received.
-    const clean = finished === true && (signals == null || (Array.isArray(signals) && signals.length === 0));
-    const prefix = clean ? "finser.auco.manual-face.v1:" : "finser.auco.manual-face-alert.v1:";
-    eventKey = sha(prefix + processHash);
+    const clean = finished === true && (signals == null || (Array.isArray(signals) && signals.length === 0)) &&
+      (body.message == null || body.message === "") && body.errorMessages == null;
+    eventKey = clean ? manualFaceKey(processHash) : sha("finser.auco.manual-face-alert.v1:" + processHash);
   } else {
     eventKey = sha(JSON.stringify(["auco-v1", kind, processHash ?? sha(raw), status, finished, participant, needsReview]));
   }

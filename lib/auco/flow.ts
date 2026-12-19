@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, matchesGrant, newGrant, type Receipt, type Row, type Phase } from "./record";
+import { digest, matchesGrant, matchesManualFace, newGrant, type Receipt, type Row, type Phase } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -144,6 +144,14 @@ export async function transition(input:{
   };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
+    if (receipt.manualFace) {
+      // A resolved webhook alone cannot authorize either dispatch or delivery.
+      // Re-read the same manual decision and bind its proof to the sealed receipt.
+      const proof = await readProvider(ports.api.inspectManualFace({ ...person, code: receipt.face }));
+      if (matchesManualFace(row, receipt, proof)) return true;
+      if (row.state !== "REVIEW") await move("REVIEW");
+      return false;
+    }
     const decision = receipt.surnameReview;
     if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
         (decision.reason!==undefined && (decision.method!=="DATACREDITO" ||

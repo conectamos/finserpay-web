@@ -46,6 +46,12 @@ async function specimen(variant) {
     doc.fontSize(9).text("Hash del documento: "+stamp,50,441);
     if (variant === "letter-portrait") {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
+    } else if (variant === "letter-short") {
+      doc.image(png, 63.3, 178, { width: 90.6, height: 161 });
+    } else if (variant === "letter-wrong-position") {
+      doc.image(png, 63.3, 186.5, { width: 90.6, height: 161 });
+    } else if (variant === "letter-wrong-ratio") {
+      doc.image(png, 63.3, 178, { width: 92.5, height: 159 });
     } else if (variant === "distorted-portrait") {
       doc.image(png, 63.3, 183.3, { width: 98.4, height: 166.1 });
     } else if (variant !== "photo") {
@@ -87,6 +93,17 @@ test("valida el retrato de AUCO en la variante compacta del certificado carta", 
   assert.equal(result.certificatePhoto, true);
   assert.equal(result.markedPages, 6);
   assert.equal(result.stampedPages, 6);
+});
+
+test("el retrato corto de AUCO solo corresponde a su posición y proporción en carta", async () => {
+  const original = await specimen();
+  const result = await verifyVisible(original, await specimen("letter-short"), signer);
+  assert.equal(result.certificatePhoto, true);
+  assert.equal(result.markedPages, 6);
+  assert.equal(result.stampedPages, 6);
+  for (const variant of ["letter-wrong-position", "letter-wrong-ratio"]) {
+    await assert.rejects(verifyVisible(original, await specimen(variant), signer), /REVIEW/);
+  }
 });
 
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{
