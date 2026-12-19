@@ -83,7 +83,8 @@ test("separa avisos de identidad, firma individual y cierre sin permitir un dict
 
 test("un bloqueo técnico no oculta una alerta posterior de GUARDIAN ni un motivo desconocido", async () => {
   for (const finish of [true, false]) {
-    const capture = { ...face, finish, status: "BLOCKED", message: "ERROR_MULTIPLE_FACES" };
+    const capture = { ...face, finish, status: "BLOCKED",
+      message: finish ? "ERROR_IDENTIFICATION_NOT_IDENTIFICATION" : "ERROR_MULTIPLE_FACES" };
     const { event } = await send(capture);
     assert.equal(event.needsReview, true);
     assert.equal(event.eventKey, hooks.captureBlockKey(event.processHash, finish));
@@ -95,6 +96,18 @@ test("un bloqueo técnico no oculta una alerta posterior de GUARDIAN ni un motiv
       assert.notEqual(other.eventKey, event.eventKey);
       assert.equal(other.needsReview, true);
     }
+  }
+});
+
+test("el aviso de validación manual conserva cualquier alerta concurrente", async () => {
+  const manual = { ...face, finish:true, status:"VALIDATED" };
+  const {event} = await send(manual);
+  assert.equal(event.status,"VALIDATED");
+  assert.equal(event.needsReview,true);
+  for(const diff of [{ signals:[{severity:"ALERT"}] }, { signals:[{severity:"INFO"}] }, {finish:false}]) {
+    const {event:other}=await send({...manual,...diff});
+    assert.notEqual(other.eventKey,event.eventKey);
+    assert.equal(other.needsReview,true);
   }
 });
 

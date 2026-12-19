@@ -109,7 +109,7 @@ test("solo ofrece reemplazar una invitación sin usar y con el mismo destino con
   const pending = { ...incomplete, status: "INPROGRESS", finish: false, hash: undefined, attempts: [], ocrData: undefined };
   const { client, replyWith, requests } = faceRestartClient(pending);
   assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), true);
-  for (const source of ["REVIEW", "BLOCKED", "CAPTURE_BLOCK"]) {
+  for (const source of ["REVIEW", "BLOCKED", "CAPTURE_BLOCK", "CAPTURE_HISTORY"]) {
     assert.equal(await client.inspectFaceRestart(query, source), false);
   }
   for (const patch of [
@@ -128,6 +128,7 @@ test("solo ofrece reemplazar una invitación sin usar y con el mismo destino con
   assert.equal(await client.inspectFaceRestart(query, "FACE_PENDING"), true);
   assert.equal(await client.inspectFaceRestart(query, "BLOCKED"), true);
   assert.equal(await client.inspectFaceRestart(query, "REVIEW"), false);
+  assert.equal(await client.inspectFaceRestart(query, "CAPTURE_HISTORY"), false);
   replyWith({ ...expired, attempts: [earlier] });
   assert.equal(await client.inspectFaceRestart(query, "BLOCKED"), false);
   assert.ok(requests.every(({ options }) => options.method === "GET"));
@@ -163,6 +164,11 @@ test("los intentos agotados requieren bloqueo técnico en el webhook y en toda l
   const inspect = () => client.inspectFaceRestart(query, "CAPTURE_BLOCK");
   assert.equal(await inspect(), true);
   assert.equal((await client.getFace(query)).status, "BLOCKED");
+  replyWith({ ...blocked, attempts: [
+    { ...earlier, errorMessages: [...earlier.errorMessages, { key: "FACE", error: "error_multiple_faces" }] }, other,
+  ] });
+  assert.equal(await inspect(), true);
+  replyWith(blocked);
   for (const source of [undefined, "BLOCKED", "REVIEW", "FACE_PENDING"]) {
     assert.equal(await client.inspectFaceRestart(query, source), false);
   }
@@ -174,13 +180,80 @@ test("los intentos agotados requieren bloqueo técnico en el webhook y en toda l
     { attempts: [earlier, { ...other, signals: [{ severity: "REPORT" }] }] },
     { attempts: [earlier, { ...other, successful: true }] },
     { attempts: [earlier, { ...other, errorMessages: [] }] },
-    { attempts: [earlier, { ...other, errorMessages: [...other.errorMessages, ...earlier.errorMessages] }] },
     { attempts: [earlier, { ...other, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }] },
     { attempts: [earlier, { ...other, errorMessages: [{ key: "FACE", error: "unknown" }] }] },
   ]) {
     replyWith({ ...blocked, ...patch });
     assert.equal(await inspect(), false);
   }
+});
+
+test("el historial de capturas técnicas admite reiniciar un proceso bloqueado o validado manualmente", async () => {
+  const attempts = [
+    { ...earlier, errorMessages: [...earlier.errorMessages, { key: "FACE", error: "error_multiple_faces" }] },
+    { successful: false, date: "2026-01-01T10:30:00Z",
+      errorMessages: [{ key: "FACE", error: "error_photo_not_face" }] },
+    { successful: false, date: "2026-01-01T10:31:00Z",
+      errorMessages: [{ key: "FACE", error: "error_multiple_faces" }] },
+  ];
+  const manual = { ...incomplete, status: "VALIDATED", attempts, emailValidated: "revision@auco.test" };
+  const { client, replyWith, requests } = faceRestartClient(manual);
+  const inspect = () => client.inspectFaceRestart(query, "CAPTURE_HISTORY");
+  assert.equal(await inspect(), true);
+  assert.equal((await client.getFace(query)).status, "REVIEW", "VALIDATED no aprueba la identidad");
+  assert.equal(await client.confirmInvalidatedFace(query), false);
+
+  for (const response of [
+    { ...manual, emailValidated: undefined },
+    { ...manual, finish: undefined, finished: true, attempts: attempts.slice(0, 1) },
+    { ...manual, status: "BLOCKED", emailValidated: "", attempts: attempts.slice(0, 2) },
+    { ...manual, ocrData: undefined, attempts: attempts.slice(1) },
+    { ...manual, ocrData: undefined, emailValidated: undefined, attempts: attempts.map(({ date }, index) => ({
+      successful: false, date, errorMessages: [{ key: "ID_FRONT",
+        error: index < 2 ? "error_identification_not_identification" : "error_identification_not_document" }],
+    })) },
+  ]) {
+    replyWith(response);
+    assert.equal(await inspect(), true);
+  }
+  for (const patch of [
+    { status: "INVALIDATED" }, { status: "APPROVED" }, { status: "BLOCKED" },
+    { finish: false }, { finish: undefined }, { finished: false },
+    { attempts: [] }, { attempts: [...attempts, attempts[2]] },
+    { signals: [{ severity: "REPORT" }] }, { signals: [{ severity: "INFO" }] },
+    { errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+    { emailValidated: "correo inválido" }, { emailValidated: true },
+    { ocrData: { ...ocr, documentNumber: "987654321" } },
+    { ocrData: { ...ocr, surname: "OTRA PERSONA" } },
+  ]) {
+    replyWith({ ...manual, ...patch });
+    assert.equal(await inspect(), false, JSON.stringify(patch));
+  }
+  replyWith({ ...manual, attempts: [attempts[0],
+    { ...attempts[1], identificationCardData: { ...ocr, documentNumber: "987654321" } }, attempts[2]] });
+  await assert.rejects(client.inspectFaceRestart(query, "CAPTURE_HISTORY", true), /AUCO_CAPTURE_OCR_MISMATCH/);
+  for (const patch of [
+    { successful: true }, { successful: undefined }, { date: "dato inválido" },
+    { signals: [{ severity: "ALERT" }] }, { signals: "dato inválido" },
+    { identificationCardData: { ...ocr, documentNumber: "987654321" } },
+    { identificationCardData: { ...ocr, name: "OTRA PERSONA" } },
+    { errorMessages: [] }, { errorMessages: undefined },
+    { errorMessages: [...attempts[0].errorMessages, { key: "FACE", error: "error_face_mismatch" }] },
+    { errorMessages: [{ key: "ID_BACK", error: "unknown" }] },
+  ]) {
+    replyWith({ ...manual, attempts: [{ ...attempts[0], ...patch }, ...attempts.slice(1)] });
+    assert.equal(await inspect(), false, JSON.stringify(patch));
+  }
+  for (const patch of [
+    { custom: { reference: "b905583a-2fdb-42b1-8ed0-f82db5cc23ff" } },
+    { code: newFace }, { phone: "+573000000001" }, { identificationNumber: "987654321" },
+    { email: "otro@demo.local" }, { name: "OTRA PERSONA" }, { platform: "web" },
+  ]) {
+    replyWith({ ...manual, ...patch });
+    await assert.rejects(inspect(), /AUCO_MISMATCH/);
+  }
+  assert.ok(requests.every(({ url, options }) => url.origin === origin && url.pathname === "/v1.5/ext/veriface" &&
+    url.searchParams.get("code") === oldFace && options.method === "GET" && !options.body && options.headers.Authorization === keys.puk));
 });
 
 test("una selfie aprobada después de múltiples rostros permite solo un reinicio con captura completa", async () => {
@@ -405,7 +478,8 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
   for (const file of ["setup-auco-webhook.sql", "setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
   }
-  const prisma = { async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; } };
+  const sqlClient = client => ({ async $queryRawUnsafe(sql, ...values) { return (await client.query(sql, values)).rows; } });
+  const prisma = { ...sqlClient(db), $transaction: callback => db.transaction(tx => callback(sqlClient(tx))) };
   const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
   const { draft, receipt, prepared } = draftFixture();
   const id = draft.id;
@@ -419,10 +493,16 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
 
   let alertBeforeReservation = false;
   let expectedSource = "REVIEW";
+  let historyFallback = false;
+  let ocrMismatch = false;
+  let sources = [];
   async function setup(change = {}, phase = "REVIEW") {
     calls.length = 0;
     locked = providerFailure = closeBeforeReservation = alertBeforeReservation = false;
     expectedSource = phase;
+    sources = [];
+    historyFallback = false;
+    ocrMismatch = false;
     providerReady = true;
     providerCode = newFace;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
@@ -440,11 +520,14 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
     return row;
   }
   const api = {
-    async inspectFaceRestart(input, source) {
-      assert.equal(source, expectedSource);
+    async inspectFaceRestart(input, source, reportOcrMismatch) {
+      assert.ok(source === expectedSource || (historyFallback && source === "CAPTURE_HISTORY"), source);
+      sources.push(source);
       assert.equal(input.code, oldFace);
       assert.equal(input.phone, receipt.phone);
-      return providerReady;
+      assert.equal(reportOcrMismatch, true);
+      if (ocrMismatch) throw Error("AUCO_CAPTURE_OCR_MISMATCH");
+      return providerReady && (!historyFallback || source === "CAPTURE_HISTORY");
     },
     async createFace(input) {
       const row = await processRow();
@@ -569,6 +652,60 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
     assert.equal((await db.query('SELECT COUNT(*)::int AS total FROM "CreditoBorrador"')).rows[0].total, 1);
     await assert.rejects(restart(view.proof));
     assert.equal(calls.length, 1);
+  });
+
+  await t.test("un bloqueo técnico con decisión manual admite otra captura, sin mover datos ni habilitar firma", async () => {
+    const add = (p, status, eventKey, finished = true) => db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview") VALUES ($1,'veriface',$2,$3,$4,true)`,
+    [eventKey, p.faceHash, status, finished]);
+    for (const history of ["without-notices","manual-notice", "capture-then-legacy-manual"]) {
+      const p = await setup({}, history === "capture-then-legacy-manual" ? "REVIEW" : "BLOCKED");
+      if (history === "capture-then-legacy-manual") await db.query('DELETE FROM "AucoWebhookInbox"');
+      const legacy = record.digest(JSON.stringify(["auco-v1","veriface",p.faceHash,"VALIDATED",true,"",true]));
+      if (history === "without-notices") historyFallback = true;
+      if (history === "manual-notice") {
+        expectedSource = "CAPTURE_HISTORY";
+        await add(p,"VALIDATED",record.digest("finser.auco.manual-face.v1:"+p.faceHash));
+      }
+      if (history === "capture-then-legacy-manual") {
+        expectedSource = "CAPTURE_HISTORY";
+        await add(p,"BLOCKED",record.digest("finser.auco.capture-block.v1:"+p.faceHash+":1"));
+        await add(p,"VALIDATED",legacy);
+      }
+      const view = await inspect();
+      assert.equal(view.available,true);
+      assert.match(view.reason,/fallaron las fotos/);
+      assert.equal(sources.at(-1),"CAPTURE_HISTORY");
+      assert.equal((await restart(view.proof)).state,"FACE_PENDING");
+      const after = await processRow();
+      assert.equal(after.docHash,null);
+      assert.equal(record.openReceipt(after).identityAt,undefined);
+      assert.equal(record.openReceipt(after).faceRestart.previousSealed,p.sealed);
+      assert.equal(calls.length,1);
+    }
+    for (const anomaly of ["INVALIDATED","APPROVED","BLOCKED","VALIDATED"]) {
+      const p = await setup({}, "BLOCKED");
+      expectedSource = "CAPTURE_HISTORY";
+      await add(p,"BLOCKED",record.digest("finser.auco.capture-block.v1:"+p.faceHash+":1"));
+      await add(p,"VALIDATED",record.digest("finser.auco.manual-face.v1:"+p.faceHash));
+      const view = await inspect();
+      await add(p,anomaly,record.digest("aviso no técnico "+anomaly));
+      assert.equal((await inspect()).available,false);
+      await assert.rejects(restart(view.proof));
+      assert.equal(calls.length,0);
+    }
+  });
+
+  await t.test("una cédula distinta se explica al analista y bloquea el envío", async () => {
+    const before = await setup({}, "BLOCKED");
+    const view = await inspect();
+    ocrMismatch = true;
+    const blocked = await inspect();
+    assert.equal(blocked.available,false);
+    assert.match(blocked.reason,/número de cédula distinto/);
+    await assert.rejects(restart(view.proof));
+    assert.equal((await processRow()).revision,before.revision);
+    assert.equal(calls.length,0);
   });
 
   await t.test("no se envía con firma previa, alertas, cambio de identidad o vencimiento", async () => {

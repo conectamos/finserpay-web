@@ -256,6 +256,22 @@ test("AUCO solo permite verificar el folio cuando ya se notificó la firma", asy
   } finally { ui.dispose(); }
 });
 
+test("una validación manual permite consultar un nuevo intento y mantiene pendiente la firma", async () => {
+  const item = aucoDraft();
+  Object.assign(item.signature, { aucoStage: "FACE", aucoIssue: "MANUAL_FACE" });
+  const ui = await workspace({ item, openLegacy: false });
+  try {
+    const retry = nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart");
+    assert.equal(retry.props.draftId, item.id);
+    assert.equal(retry.props.signature, false);
+    assert.match(text(ui.tree()), /Validación manual de AUCO/);
+    assert.match(text(ui.tree()), /«Validado».*requiere una captura facial aprobada/);
+    assert.equal(button(ui.tree(), "Verificar firma y PDF"), undefined);
+    assert.ok(!nodes(ui.tree()).some(node => node.type === "AnalystAucoSurnameReview"));
+    assert.equal(posts(ui).length, 0);
+  } finally { ui.dispose(); }
+});
+
 test("una invalidación confirmada retira las acciones de reenvío y cierra el panel", async () => {
   const item = aucoDraft();
   item.signature.aucoIssue="INVALIDATION";

@@ -82,7 +82,7 @@ function mount(props = {}) {
 
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
-  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart key=\{detail.id .* draftId=\{detail.id\}/);
+  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue\} draftId=\{detail.id\}/);
 });
 
 test("el recordatorio confirma el mismo folio, no muestra la prueba y solo envía una petición", async () => {
@@ -120,6 +120,24 @@ test("el analista conoce el motivo y puede actualizar la oferta sin enviar un me
   await ui.reply(offer);
   assert.ok(ui.button("Enviar recordatorio de firma"));
   assert.deepEqual(ui.requests.map(r => r.options.method), ["GET","GET"]);
+});
+
+test("la decisión del servidor habilita las nuevas fotos y conserva el borrador", async () => {
+  const ui = mount();
+  await ui.reply({ available: false, reason: "La validación requiere revisar la identidad antes de solicitar más fotos." });
+  assert.match(ui.snapshot(), /requiere revisar la identidad/);
+  assert.equal(ui.button("Nuevo intento de validación"), undefined);
+  ui.click("Actualizar opciones");
+  await ui.reply({ ...offer, reason: "AUCO confirmó que los intentos anteriores fallaron por errores de captura." });
+  assert.match(ui.snapshot(), /fallaron por errores de captura/);
+  ui.click("Nuevo intento de validación");
+  assert.match(ui.dialog().description, /0054 para esta misma solicitud/);
+  assert.deepEqual(ui.requests.map(request => [request.options.method, request.url]), [
+    ["GET", endpoint], ["GET", endpoint],
+  ]);
+  ui.dialog().onConfirm();
+  assert.equal(ui.requests.at(-1).options.method, "POST");
+  assert.equal(ui.requests.at(-1).url, endpoint);
 });
 
 test("muestra solo el sufijo, exige confirmar y envía una sola vez al mismo WhatsApp", async () => {
