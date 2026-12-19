@@ -115,10 +115,13 @@ async function inspectEvidence(id: number, automatic = false) {
     reference: receipt.destination?.reference ?? row.processUuid, code: receipt.face,
     name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp" as const, phone,
   };
-  const candidate = await api.inspectSurname(query, automatic);
+  // Name OCR differences always require the independent DataCrédito comparison.
+  const candidate = await api.inspectSurname(query, automatic, automatic);
   const context = { row, receipt, phone, keys, api, query, checksum: terms.checksum };
   if (candidate === null) return { ...context, candidate };
   if (row.history.at(-4) === "REVIEW") return null;
+  if (candidate.reason === "GIVEN_NAME_OCR" &&
+      (!automatic || candidate.registeredSurname !== candidate.readSurname)) return null;
   if (!Number.isSafeInteger(candidate.approvedAt) || candidate.approvedAt < receipt.startedAt ||
       candidate.approvedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(candidate.digest)) return null;
   // Some DataCrédito approvals provide only the canonical full name. Both
