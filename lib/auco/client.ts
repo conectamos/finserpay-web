@@ -410,8 +410,34 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         [data, ...attempts].some(({ signals }) => signals != null &&
           (!Array.isArray(signals) || signals.some(signal => object(signal).severity !== "INFO")))) return false;
 
-    // Recognize capture failures, and require AUCO to confirm the same identity
-    // on the successful attempt even though its image references are incomplete.
+    const matchesFullReading = (value: unknown) => {
+      const ocr = object(value);
+      return typeof ocr.fullName === "string" && !!ocr.fullName.trim() && typeof ocr.name === "string" &&
+        typeof ocr.givenNames === "string" && !!ocr.givenNames.trim() && typeof ocr.surname === "string" && !!ocr.surname.trim() &&
+        matchesOcrNumber(ocr.documentNumber, input.documentNumber) &&
+        matchesOcrName(ocr, input.name, input.documentNumber, data.name);
+    };
+
+    // An approved selfie after multiple faces may lack its own ID evidence.
+    // Allow a new full capture while keeping both previous attempts in review.
+    const [first, second] = attempts;
+    const firstErrors = first.errorMessages;
+    if (Array.isArray(firstErrors) && firstErrors.length === 1 &&
+        object(firstErrors[0]).key === "FACE" && object(firstErrors[0]).error === "error_multiple_faces") {
+      if (attempts.length !== 2 || approved !== second || first.successful !== false ||
+          !(attemptTime(first.date) < approvedAt) || second.identificationCardFront != null ||
+          second.identificationCardBack != null || second.identificationCardData != null ||
+          !matchesFullReading(data.ocrData) || !matchesFullReading(first.identificationCardData)) return false;
+      const captures = [first.identificationCardFront, first.identificationCardBack, first.photo, second.photo];
+      if (!captures.every(hasFaceImage)) return false;
+      return new Set(captures.map(value => {
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      })).size === captures.length;
+    }
+
+    // Require AUCO to confirm the same identity on the successful attempt
+    // after other recognized capture failures.
     for (const attempt of attempts) {
       if (attempt === approved) continue;
       const errors = attempt.errorMessages;
@@ -425,11 +451,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return hasFaceImage(identificationCardFront) &&
       (identificationCardBack == null || photo == null) &&
       (identificationCardBack == null || hasFaceImage(identificationCardBack)) && (photo == null || hasFaceImage(photo)) &&
-      [data.ocrData, approved.identificationCardData].map(object).every(ocr =>
-        typeof ocr.fullName === "string" && ocr.fullName.trim() && typeof ocr.name === "string" &&
-        typeof ocr.givenNames === "string" && ocr.givenNames.trim() && typeof ocr.surname === "string" && ocr.surname.trim() &&
-        matchesOcrNumber(ocr.documentNumber, input.documentNumber) &&
-        matchesOcrName(ocr, input.name, input.documentNumber, data.name));
+      [data.ocrData, approved.identificationCardData].every(matchesFullReading);
   }
 
   async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean }) {

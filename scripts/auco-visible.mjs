@@ -119,8 +119,10 @@ function photo(page, label) {
         !within(y-(height-label.transform[5]), 0, 0.075*height)) return false;
     const compact = within(x/width,0.075,0.135) && within(y/height,0.18,0.27) &&
       within(w/width,0.05,0.12) && within(h/height,0.075,0.17) && within(w/h,0.35,1.2);
-    const full = near(width,612,0.5) && near(height,792,0.5) && near(x,63.4,2) && near(y,186.5,3) &&
-      near(w,96,1.5) && near(h,170.5,2) && near(iw/ih,9/16,0.015) && Math.min(iw,ih) >= 96 &&
+    // AUCO uses slightly different portrait dimensions in the same Letter certificate.
+    const full = near(width,612,0.5) && near(height,792,0.5) && near(x,63.4,2) && near(y,186.5,4) &&
+      near(w,96,2.5) && near(h,170.5,4.5) && near(w/h,9/16,0.02) &&
+      near(iw/ih,9/16,0.015) && Math.min(iw,ih) >= 96 &&
       /\b(?:FOTO|SELFIE|BIOM[EÉ]TR|RECONOCIMIENTO FACIAL)/.test(lines(page.text));
     return compact || full;
   });
