@@ -103,7 +103,9 @@ function aucoDraftLabel(signature: OperationalCaseDetail["signature"]) {
 function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
   switch (signature.aucoIssue) {
     case "INVALIDATION": return "AUCO informó una invalidación de identidad. Revalida para confirmar si es definitiva. Si los resultados difieren, revisa el caso en AUCO.";
-    case "MANUAL_FACE": return "AUCO marcó esta validación como «Validado». Para enviar el folio se requiere una captura facial aprobada. Si los errores anteriores fueron de captura, puedes pedir nuevas fotos por WhatsApp desde esta solicitud.";
+    case "MANUAL_FACE": return signature.aucoStage === "SIGNATURE"
+      ? "La revisión manual de identidad sigue pendiente de verificación en FINSER PAY. Verifica la firma y el PDF del folio existente."
+      : "AUCO informó una revisión manual. «Revalidar con AUCO» comprueba la identidad y las evidencias. La entrega requiere la firma y el PDF verificados.";
     case "CAPTURE_BLOCK": return "AUCO bloqueó la captura. Si se confirman errores de captura recuperables, puedes pedir nuevas fotos por WhatsApp desde esta solicitud.";
     case "SIGN_REJECT": return "AUCO informó un rechazo de firma. Revisa el historial del folio en AUCO antes de continuar.";
     case "SIGN_EXPIRED": return "El folio venció en AUCO. Revisa el expediente con soporte. El cliente no debe repetir la validación.";
@@ -460,14 +462,17 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const [aucoBusy, setAucoBusy] = useState(false);
   const [faceRestartBusy, setFaceRestartBusy] = useState(false);
   const [aucoRecheck, setAucoRecheck] = useState<{ id: number; signal: AbortSignal; uncertain: boolean } | null>(null);
+  const [manualFaceChecked, setManualFaceChecked] = useState<{ id: number; signal: AbortSignal } | null>(null);
   const busy = aucoBusy || faceRestartBusy ? "auco" : operation;
   const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW";
   const canRecheckAuco = showAucoDraft && ["REVIEW", "BLOCKED", "FACE_PENDING", "FACE_APPROVED", "SIGN_PENDING"]
     .includes(detail.signature.rawStatus ?? "");
   const aucoDocument = showAucoDraft && (detail.signature.aucoStage === "SIGNATURE" || detail.signature.rawStatus === "SIGN_PENDING");
+  const manualFace = showAucoDraft && !aucoDocument && detail.signature.aucoIssue === "MANUAL_FACE";
   const offerAucoAction = canRecheckAuco && (aucoDocument
     ? detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue
-    : detail.signature.rawStatus !== "FACE_APPROVED" && !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? ""));
+    : detail.signature.rawStatus !== "FACE_APPROVED" && !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? "") &&
+      (!manualFace || (manualFaceChecked?.id === detail.id && !manualFaceChecked.signal.aborted)));
   const currentRecheck = canRecheckAuco && aucoRecheck?.id === detail.id && !aucoRecheck.signal.aborted ? aucoRecheck : null;
 
   useEffect(() => () => {
@@ -843,6 +848,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     const { signal } = currentRecheck;
     submitting.current = true;
     setBusy("auco-recheck");
+    setManualFaceChecked(null);
     setActionError("");
     setNotice("");
     try {
@@ -880,6 +886,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
            !(result.state === "BLOCKED" && item.signature.rawStatus === "REVIEW"))) throw new Error();
       setDetail(item);
       setAucoRecheck(null);
+      if (manualFace && item.signature.aucoIssue === "MANUAL_FACE" && item.signature.status === "TECHNICAL_ERROR") {
+        setManualFaceChecked({ id: target.id, signal });
+      }
       if (item.signature.status === "TECHNICAL_ERROR") setActionError(result.message);
       else setNotice(item.signature.status === "SIGNED" && result.state !== "SIGNED"
         ? "Firma verificada. Actualiza la fábrica para continuar a entrega." : result.message);
@@ -1477,6 +1486,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         {currentRecheck && !currentRecheck.uncertain && <ConfirmDialog open title={aucoDocument ? "Verificar firma y PDF" : "Revalidar con AUCO"}
           description={aucoDocument
             ? `Se consultará la firma de la solicitud ${visible(detail.number)} y se verificará el PDF si ya está disponible. No se enviará otro folio.`
+            : manualFace
+            ? `FINSER PAY comprobará la revisión manual de AUCO para la solicitud ${visible(detail.number)} de ${visible(detail.clientName)}. Si se confirma la identidad y el folio aún no se ha enviado, AUCO enviará un único folio al mismo WhatsApp autorizado. Si ya se envió, no se reenviará.`
             : `Se revisará la solicitud ${visible(detail.number)} de ${visible(detail.clientName)}. Si la validación facial ya fue aprobada, los datos coinciden y el folio aún no se ha enviado, AUCO lo enviará por WhatsApp. Si ya está firmado, se verificará sin reenviarlo. Si AUCO confirma una invalidación definitiva de identidad, la solicitud quedará rechazada.`}
           confirmLabel="Confirmar revalidación" busy={busy === "auco-recheck"}
           onCancel={() => { if (!submitting.current) setAucoRecheck(null); }} onConfirm={() => void revalidateAuco()} />}

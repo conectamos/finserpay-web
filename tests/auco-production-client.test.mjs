@@ -272,6 +272,98 @@ test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR
   assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
 });
 
+function manualFixture() {
+  const fixture = mock();
+  const first = { ...whatsappAttempt, successful: false,
+    errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_document" }] };
+  const second = { successful: false, date: "2026-01-01T10:31:00Z", photo: "https://evidence.invalid/photo2",
+    errorMessages: [{ key: "FACE", error: "error_multiple_faces" }] };
+  const third = { successful: false, date: "2026-01-01T10:32:00Z", photo: "https://evidence.invalid/photo3",
+    errorMessages: [{ key: "FACE", error: "error_photo_not_face" }] };
+  const manual = { ...fixture.data, platform: "whatsapp", phone: contact.phone, code: face.code,
+    status: "VALIDATED", emailValidated: "operator@demo.local", finish: true, createdAt: "2026-01-01T10:29:00Z",
+    attempts: [first, second, third] };
+  const inspect = (patch = {}, input = whatsappFace) => {
+    fixture.replies["GET /veriface"] = { ...manual, ...patch };
+    return fixture.client.inspectManualFace(input);
+  };
+  return { ...fixture, inspect, first, second, third };
+}
+
+test("la decisión manual de AUCO genera una prueba estable, separada del éxito biométrico", async () => {
+  const { client, calls, inspect, first, second, third } = manualFixture();
+  assert.equal(await inspect({}, face), null);
+  assert.equal(calls.length, 0);
+  const result = await inspect();
+  assert.deepEqual(Object.keys(result).sort(), ["digest", "firstAttemptAt", "lastAttemptAt"]);
+  assert.match(result.digest, /^[a-f0-9]{64}$/);
+  assert.equal(result.firstAttemptAt, Date.parse(first.date));
+  assert.equal(result.lastAttemptAt, Date.parse(third.date));
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  const renewed = { ...first, photo: first.photo + "=renewed" };
+  assert.deepEqual(await inspect({ finish: undefined, finished: true, attempts: [third, renewed, second] }), result);
+  for (const patch of [
+    { emailValidated: "another@demo.local" }, { hash: "new-provider-hash" },
+    { attempts: [first, second] }, { attempts: [first, { ...second, date: "2026-01-01T10:31:15Z" }, third] },
+    { attempts: [first, { ...second, errorMessages: third.errorMessages }, third] },
+    { attempts: [{ ...first, photo: "https://evidence.invalid/other" }, second, third] },
+    { attempts: [first, second, { ...third, successful: true, errorMessages: [] }] },
+  ]) {
+    const changed = await inspect(patch);
+    assert.ok(changed);
+    assert.notEqual(changed.digest, result.digest);
+  }
+  for (const patch of [
+    { attempts: [whatsappAttempt] }, { attempts: [first], ocrData: undefined },
+    { attempts: [{ ...first, identificationCardData: undefined }] },
+  ]) {
+    const proof = await inspect(patch);
+    assert.equal(proof.firstAttemptAt, proof.lastAttemptAt);
+  }
+  assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code &&
+    c.headers.Authorization === keys.puk && c.body === undefined));
+});
+
+test("una revisión manual exige la misma invitación y descarta alertas, rechazos, incoherencias o fotos incompletas", async () => {
+  const { inspect, first, second, third } = manualFixture();
+  for (const patch of [
+    { phone: "+573000000009" }, { email: "other@demo.local" }, { name: "OTRA" }, { code: "X".repeat(16) },
+    { platform: "web" }, { custom: {} }, { country: "US" }, { identificationType: "CE" },
+    { identificationNumber: "123456780" },
+  ]) await assert.rejects(inspect(patch), /AUCO_MISMATCH/);
+  const incomplete = { ...first, identificationCardBack: null };
+  const partial = { documentNumber: person.documentNumber };
+  for (const patch of [
+    ...["APPROVED", "INVALIDATED", "INPROGRESS", "BLOCKED", "EXPIRED"].map(status => ({ status })),
+    { finish: false }, { finish: undefined }, { finished: false }, { finish: false, finished: true },
+    { hash: " " }, { hash: null }, { emailValidated: "" }, { emailValidated: "inválido" },
+    { emailValidated: undefined }, { emailValidated: true }, { emailValidated: "x".repeat(255) + "@demo.local" },
+    { signals: [{ severity: "INFO" }] }, { alerts: [{}] }, { signals: {} }, { errorMessages: ["reject"] },
+    { attempts: [] }, { attempts: [null] }, { attempts: [first, second, third, third] },
+    { attempts: [first, first] }, { attempts: [whatsappAttempt, second] },
+    { attempts: [{ ...whatsappAttempt, similarity: 0 }] },
+    { attempts: [{ ...whatsappAttempt, errorMessages: first.errorMessages }] },
+    { attempts: [{ ...first, date: "2026-02-30T10:30:00Z" }] },
+    { attempts: [incomplete, { ...second, identificationCardBack: first.identificationCardBack }] },
+    { attempts: [{ ...first, photo: null }] }, { attempts: [{ ...first, photo: first.identificationCardFront }] },
+    { attempts: [{ ...first, identificationCardBack: "http://evidence.invalid/back" }] },
+    { attempts: [{ ...first, identificationCardData: partial }], ocrData: partial },
+    { createdAt: second.date }, { createdAt: "invalid" },
+    ...[{ successful: true }, { successful: undefined }, { signals: [{ severity: "ALERT" }] }, { alerts: ["warning"] },
+      { date: "invalid" }, { errorMessages: [] }, { errorMessages: ["unknown"] },
+      { errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+      { errorMessages: [...second.errorMessages, { key: "ID_FRONT", error: "unknown" }] },
+    ].map(change => ({ attempts: [first, { ...second, ...change }, third] })),
+  ]) assert.equal(await inspect(patch), null, JSON.stringify(patch));
+  for (const change of [{ documentNumber: "987654321" }, { name: "OTRA" }, { givenNames: "OTRA" },
+    { surname: "OTRO" }, { fullName: "OTRA" }]) {
+    const conflict = { ...ocr, ...change };
+    assert.equal(await inspect({ ocrData: conflict }), null);
+    assert.equal(await inspect({ attempts: [first, { ...second, identificationCardData: conflict }, third] }), null);
+    assert.equal(await inspect({ attempts: [first, { ...third, ocrData: conflict }] }), null);
+  }
+});
+
 function surnameFixture() {
   const f = mock();
   const query = { ...whatsappFace, name: "ANA MARÍA RIVAS LUNA" };

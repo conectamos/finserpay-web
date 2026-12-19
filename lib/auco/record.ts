@@ -38,6 +38,12 @@ export type Receipt = {
   };
   identityAt?: number;
   identityRejection?: { at: number; reason: "INVALIDATED" };
+  // A final manual AUCO decision is distinct from an automatic biometric match.
+  // No raw OCR, reviewer email or temporary photo URL is stored here.
+  manualFace?: {
+    eventKey: string; digest: string; sourceRevision: number; validatedAt: number;
+    priorIdentityAt?: number;
+  };
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.
   surnameReview?: {
@@ -72,6 +78,25 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export function matchesManualFace(row: Row, receipt: Receipt, proof: {
+  digest: string; firstAttemptAt: number; lastAttemptAt: number;
+} | null) {
+  const decision = receipt.manualFace;
+  if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection ||
+      receipt.surnameReview || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
+      receipt.contactAuthorizedAt < receipt.startedAt || !Number.isSafeInteger(decision.sourceRevision) ||
+      decision.sourceRevision < 1 || decision.sourceRevision >= row.revision ||
+      decision.eventKey !== digest("finser.auco.manual-face.v1:" + row.faceHash) ||
+      !/^[a-f0-9]{64}$/.test(decision.digest) || proof.digest !== decision.digest ||
+      !Number.isSafeInteger(proof.firstAttemptAt) || !Number.isSafeInteger(proof.lastAttemptAt) ||
+      proof.firstAttemptAt < receipt.contactAuthorizedAt || proof.firstAttemptAt > proof.lastAttemptAt ||
+      !Number.isSafeInteger(decision.validatedAt) || proof.lastAttemptAt > decision.validatedAt + 60_000 ||
+      decision.validatedAt < receipt.contactAuthorizedAt || decision.validatedAt > Date.now() + 60_000 ||
+      decision.validatedAt >= receipt.startedAt + 86_400_000) return false;
+  if (decision.priorIdentityAt !== undefined && (!receipt.signature || !receipt.original ||
+      proof.lastAttemptAt !== decision.priorIdentityAt || decision.priorIdentityAt > decision.validatedAt)) return false;
+  return receipt.identityAt === (decision.priorIdentityAt ?? decision.validatedAt);
+}
 export function newGrant(ms: number, deadline: number) {
   const token = randomBytes(32).toString("base64url");
   return { token, grant: { hash:digest(token), expires:Math.min(Date.now()+ms, deadline) } };

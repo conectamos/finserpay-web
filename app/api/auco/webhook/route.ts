@@ -1,4 +1,4 @@
-import { receiveAucoWebhook } from "@/lib/auco/production-webhook";
+import { manualFaceKey, receiveAucoWebhook } from "@/lib/auco/production-webhook";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,7 +22,12 @@ export async function POST(request: Request) {
       after(async()=>{
         try {
           const { reconcileAuco }=await import("@/lib/auco/server");
-          await reconcileAuco(hash,event.kind,retryInvalidation);
+          // Only a newly inserted clean manual decision wakes the automatic path.
+          // Older notices require a named recheck in Gestionar firma.
+          if (inserted===1 && event.kind==="veriface" && event.status==="VALIDATED" &&
+              event.finished===true && event.eventKey===manualFaceKey(hash)) {
+            await reconcileAuco(hash,event.kind,false,event.eventKey);
+          } else await reconcileAuco(hash,event.kind,retryInvalidation);
         } catch {
           // The inbox is durable. The mobile session or advisor can retry the read.
           console.warn("AUCO_RECONCILIATION_PENDING");

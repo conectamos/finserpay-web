@@ -438,6 +438,85 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return null;
   }
 
+  // A manual review is a separate decision. The caller must also check its
+  // authenticated notice, the active invitation and the time window.
+  async function inspectManualFace(input: FaceQuery) {
+    if (input.channel !== "whatsapp") return null;
+    const data = await readFace(input);
+    const record = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const quiet = (item: Json) => empty(item.signals) && empty(item.alerts) && item.alert == null;
+    if (data.status !== "VALIDATED" || (data.finish !== true && data.finished !== true) ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        !matches(data.emailValidated, mail) || data.emailValidated.length > 254 ||
+        typeof data.hash !== "string" || !data.hash.trim() || !quiet(data) || !empty(data.errorMessages) ||
+        !Array.isArray(data.attempts) || data.attempts.length < 1 || data.attempts.length > 3) return null;
+
+    let completeReading = false;
+    function reading(value: unknown) {
+      if (value == null) return null;
+      if (!record(value) || !quiet(value) ||
+          (value.documentNumber != null && !matchesOcrNumber(value.documentNumber, input.documentNumber)) ||
+          !matchesOcrName(value, input.name, input.documentNumber, data.name)) return false;
+      const fields = [value.givenNames, value.surname, value.name, value.fullName];
+      if (matchesOcrNumber(value.documentNumber, input.documentNumber) &&
+          fields.every(field => typeof field === "string" && field.trim())) completeReading = true;
+      return [value.documentNumber, ...fields];
+    }
+    const readings = [reading(data.ocrData), reading(data.identificationCardData)];
+    if (readings.includes(false)) return null;
+    const timestamp = (value: unknown) => {
+      const at = attemptTime(value);
+      if (typeof value === "string" && Number.isFinite(at)) {
+        const day = value.slice(0, 10);
+        if (!new Date(day + "T00:00:00Z").toISOString().startsWith(day)) return NaN;
+      }
+      return at;
+    };
+    const createdAt = data.createdAt === undefined ? null : timestamp(data.createdAt);
+    if (createdAt !== null && !Number.isSafeInteger(createdAt)) return null;
+    let completeCapture = false;
+    const attempts = [];
+    for (const attempt of data.attempts) {
+      if (!record(attempt) || !quiet(attempt) || typeof attempt.successful !== "boolean") return null;
+      const at = timestamp(attempt.date);
+      if (!Number.isSafeInteger(at) || (createdAt !== null && at < createdAt)) return null;
+      const errors = attempt.errorMessages;
+      if (attempt.successful) {
+        if (!empty(errors) || !attempt.photo) return null;
+      } else if (!Array.isArray(errors) || !errors.length ||
+          !errors.every(item => record(item) && quiet(item) && captureError(item))) return null;
+      const score = attempt.similarity;
+      if (score != null && (typeof score !== "number" || !Number.isFinite(score) ||
+          score < 0 || score > 100 || (attempt.successful && !score))) return null;
+      const ocr = [reading(attempt.identificationCardData), reading(attempt.ocrData)];
+      if (ocr.includes(false)) return null;
+      const images = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo];
+      if (images.some(value => value != null && !hasFaceImage(value))) return null;
+      // Hash stable image identities only. Temporary query strings rotate and
+      // neither image addresses nor OCR data leave this adapter.
+      const paths = images.map(value => {
+        if (value == null) return null;
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      });
+      const present = paths.filter(Boolean);
+      if (new Set(present).size !== present.length) return null;
+      if (present.length === 3) completeCapture = true;
+      attempts.push({ at, successful: attempt.successful, ocr, paths, similarity: score,
+        errors: Array.isArray(errors) ? errors.map(item => [item.key, item.error]) : [] });
+    }
+    if (!completeReading || !completeCapture) return null;
+    attempts.sort((a, b) => a.at - b.at);
+    const last = attempts.length - 1;
+    if (attempts.some((attempt, i, all) => i < last && (attempt.successful || attempt.at === all[i + 1].at))) return null;
+    const digest = createHash("sha256").update(JSON.stringify([
+      "finser.auco.manual-face-proof.v1", data.email, data.emailValidated, input.reference, input.code,
+      input.phone, input.documentNumber, canonicalName(input.name), data.hash, createdAt, readings, attempts,
+    ])).digest("hex");
+    return { digest, firstAttemptAt: attempts[0].at, lastAttemptAt: attempts[last].at };
+  }
+
   async function confirmInvalidatedFace(input: FaceQuery) {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
@@ -721,7 +800,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (reply.message !== "OK" || Object.keys(reply).length !== 1) throw Error("AUCO_REMINDER_UNCERTAIN");
   }
 
-  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, uploadDocument, getDocument, getRoadmap, remindDocument };
+  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectManualFace,
+    uploadDocument, getDocument, getRoadmap, remindDocument };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

@@ -104,7 +104,9 @@ test("el aviso de validación manual conserva cualquier alerta concurrente", asy
   const {event} = await send(manual);
   assert.equal(event.status,"VALIDATED");
   assert.equal(event.needsReview,true);
-  for(const diff of [{ signals:[{severity:"ALERT"}] }, { signals:[{severity:"INFO"}] }, {finish:false}]) {
+  assert.equal(event.eventKey,hooks.manualFaceKey(event.processHash));
+  for(const diff of [{ signals:[{severity:"ALERT"}] }, { signals:[{severity:"INFO"}] }, {finish:false},
+    {message:"IDENTITY_GUARD_BLOCKED"}, {errorMessages:[{key:"FACE",error:"error_face_mismatch"}]}]) {
     const {event:other}=await send({...manual,...diff});
     assert.notEqual(other.eventKey,event.eventKey);
     assert.equal(other.needsReview,true);
@@ -126,6 +128,27 @@ function route(env,db,after,reconcileAuco) {
   }});
   return exports.POST;
 }
+test("solo un aviso VALIDATED nuevo, final y limpio lleva su clave a la conciliación",async()=>{
+  const callbacks=[],wakes=[];
+  const seen=new Set();
+  const endpoint=route({...config,NEXT_RUNTIME:"nodejs"},()=>({$executeRaw:async(_parts,key)=>{
+    if(seen.has(key)) return 0;
+    seen.add(key);
+    return 1;
+  }}),callback=>callbacks.push(callback),(...args)=>wakes.push(args));
+  const manual={...face,status:"VALIDATED"};
+  const {event}=await send(manual);
+  for(const notice of [face, {...manual,signals:[{severity:"ALERT"}]}, manual, manual, signed]) {
+    assert.equal((await endpoint(post(notice))).status,200);
+  }
+  for(const callback of callbacks) await callback();
+  assert.deepEqual(wakes,[
+    [event.processHash,"veriface",false],
+    [event.processHash,"veriface",false],
+    [event.processHash,"veriface",false,hooks.manualFaceKey(event.processHash)],
+    [(await send(signed)).event.processHash,"document",false],
+  ]);
+});
 test("solo un duplicado de invalidación final permite volver a consultar sin iniciar envíos",async()=>{
   const callbacks=[],wakes=[];
   const endpoint=route({...config,NEXT_RUNTIME:"nodejs"},()=>({$executeRaw:async()=>0}),

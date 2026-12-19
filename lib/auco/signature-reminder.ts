@@ -9,7 +9,7 @@ import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
-import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, matchesManualFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
@@ -96,9 +96,13 @@ async function inspect(id: number) {
   }
   const api = createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
-  const identity = await api.getFace({ ...person, code: face, surnameReviewDigest: surnameReview?.digest,
-    selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR" });
-  if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
+  if (receipt.manualFace) {
+    if (!matchesManualFace(row, receipt, await api.inspectManualFace({ ...person, code: face }))) return invalid;
+  } else {
+    const identity = await api.getFace({ ...person, code: face, surnameReviewDigest: surnameReview?.digest,
+      selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR" });
+    if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
+  }
   const doc = await api.getDocument({ ...person, ...signature, originalSha256: original.sha,
     email: receipt.email, forReminder: true });
   if (doc.status !== "CREATED" || !["NOTIFICATION", "PENDING"].includes(doc.signerStatus)) return invalid;

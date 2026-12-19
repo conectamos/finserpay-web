@@ -108,15 +108,18 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone)};
 }
 
-type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean } | {kind:"recheck"; actor:number};
+type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean; manualEventKey?:string } |
+  {kind:"recheck"; actor:number};
 
-async function finishConfirmed(row:Row) {
+async function finishConfirmed(row:Row,manualKey?:string) {
   if (!row.docHash || !row.faceHash) return false;
   const [evidence]=await prisma.$queryRaw<{ok:boolean}[]>`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
       WHERE "processHash"=${row.docHash} AND kind='document' AND status='FINISH' AND NOT "needsReview")
     AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
-      WHERE "processHash"=${row.faceHash} AND kind='veriface' AND status='APPROVED' AND finished AND NOT "needsReview") AS ok`;
+      WHERE "processHash"=${row.faceHash} AND kind='veriface' AND finished AND NOT "needsReview"
+        AND ((status='APPROVED' AND ${manualKey ?? null}::text IS NULL)
+          OR (status='VALIDATED' AND "eventKey"=${manualKey ?? null}::text))) AS ok`;
   return evidence?.ok===true;
 }
 
@@ -166,9 +169,27 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
       save:(target,state,data)=>writeReceipt(prisma,target,state,data),
       alerted:target=>hasAlerts(prisma,target),verify:verifyAucoPdf,
-      finishConfirmed,recheckedBy,
+      finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
+    // A fresh manual notice or a named analyst recheck can resolve a hold.
+    // Never start this path on an advisor refresh or a document callback.
+    const manualEventKey=system?.kind==="veriface"?system.manualEventKey:undefined;
+    if ((manualEventKey || recheckedBy) && action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
+        row.faceHash && !receipt.manualFace && !receipt.identityRejection &&
+        ["FACE_PENDING","REVIEW","BLOCKED","SIGN_PENDING"].includes(row.state)) {
+      const [notice]=await prisma.$queryRaw<{eventKey:string}[]>`
+        SELECT "eventKey" FROM public."AucoWebhookInbox"
+        WHERE "processHash"=${row.faceHash} AND kind='veriface' AND status='VALIDATED' AND finished AND "needsReview"
+          AND "eventKey"=${manualEventKey ?? digest("finser.auco.manual-face.v1:"+row.faceHash)}`;
+      if (notice) {
+        const { resumeManualFace }=await import("./manual-face");
+        const resumed=await resumeManualFace(row,receipt,draft,ports.api,ports.authorize,manualEventKey,recheckedBy);
+        if (resumed) return await transition({...resumed,draft,action,actorId},{
+          ...ports,finishConfirmed:target=>finishConfirmed(target,resumed.receipt.manualFace?.eventKey),
+        });
+      }
+    }
     if((row.state==="REVIEW" || (row.state==="BLOCKED" && recheckedBy)) && receipt?.channel==="whatsapp" && receipt.signature &&
        action==="refresh" && (recheckedBy || system?.kind==="document")) {
       const { recoverSignedDocument }=await import("./document-recovery");
@@ -191,17 +212,20 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
 
 // A notification only wakes a server read. WhatsApp can advance to one signature
 // after two authoritative reads, the advisor mandate and a committed reservation.
-export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false) {
+export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false,manualEventKey?:string) {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
+  if (manualEventKey!==undefined && (kind!=="veriface" || invalidationOnly ||
+      manualEventKey!==digest("finser.auco.manual-face.v1:"+hash))) return;
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
         OR ("state" IN ('REVIEW','BLOCKED') AND ${kind}::text='veriface' AND "docHash" IS NULL)
-        OR ("state"='REVIEW' AND ${kind}::text='document' AND "docHash" IS NOT NULL))`;
-  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash,invalidationOnly});
-  else if (!rows.length && !invalidationOnly) {
+        OR ("state"='REVIEW' AND "docHash" IS NOT NULL
+          AND (${kind}::text='document' OR ${manualEventKey!==undefined}::boolean)))`;
+  if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash,invalidationOnly,manualEventKey});
+  else if (!rows.length && !invalidationOnly && !manualEventKey) {
     const { reconcileReissue } = await import("./reissue");
     await reconcileReissue(hash, kind);
   }

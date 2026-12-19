@@ -20,7 +20,9 @@ const eligible = `
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
     AND a."revision"=p."revision" AND a."state"=p."state")
   AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
-    AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
+    AND w."processHash"=p."faceHash" AND w.finished AND NOT w."needsReview"
+    AND ((w."status"='APPROVED' AND $7::text IS NULL)
+      OR (w."status"='VALIDATED' AND w."eventKey"=$7::text)))
   AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='document'
     AND w."processHash"=p."docHash" AND w."status"='FINISH' AND NOT w."needsReview")
   AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w
@@ -57,12 +59,13 @@ export async function recoverSignedDocument(
       receipt.snapshot.clienteDocumento !== receipt.documentNumber ||
       digest(Buffer.from(original.bytes, "base64")) !== original.sha) return null;
 
-  const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.docHash, deadline];
+  const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.docHash, deadline,
+    receipt.manualFace?.eventKey ?? null];
   const [current] = await prisma.$queryRawUnsafe<VersionedDraft[]>(`
     SELECT d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload,
            d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
-    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$7`, ...args, row.sealed);
+    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$8`, ...args, row.sealed);
   if (!current || fingerprint(current) !== receipt.fingerprint) return null;
 
   // Use the ordinary checks for the same signer, WhatsApp trail, original
@@ -91,12 +94,12 @@ export async function recoverSignedDocument(
   const [updated] = await prisma.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
-      WHERE d.id=$1 AND d.xmin::text=$7 AND ${openDraft} FOR UPDATE
+      WHERE d.id=$1 AND d.xmin::text=$8 AND ${openDraft} FOR UPDATE
     ), changed AS (
       UPDATE public."AucoFactoryProcess" p
-      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$9,
-          "completedAt"=$10::timestamptz, "updatedAt"=now()
-      WHERE ${eligible} AND p.xmin::text=$8 AND p."draftId" IN (SELECT id FROM locked)
+      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$10,
+          "completedAt"=$11::timestamptz, "updatedAt"=now()
+      WHERE ${eligible} AND p.xmin::text=$9 AND p."draftId" IN (SELECT id FROM locked)
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
