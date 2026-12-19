@@ -66,7 +66,17 @@ export type AucoEvidence = {
   identityApprovedAt:Date|null;documentNumber:string;fullName:string;signedHash:string|null;
 };
 
-export async function hasAlerts(db:Db,row:Row) {
+export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"]) {
+  if (restart?.ocrManualKey) {
+    // Only the two notices that justified recapture may remain unresolved.
+    // A subsequent warning against the former invitation must stop the sale.
+    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+      SELECT count(*)=2 AND count(*) FILTER (WHERE kind='veriface' AND finished AND "needsReview"
+        AND ((status='BLOCKED' AND "eventKey"=$2) OR (status='VALIDATED' AND "eventKey"=$3)))=2 AS ok
+      FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,restart.previousFaceHash,
+      digest("finser.auco.capture-block.v1:"+restart.previousFaceHash+":1"),restart.ocrManualKey);
+    if (prior?.ok!==true) return true;
+  }
   const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
       AND "processHash" IN ($1::text,$2::text)) AS alert`,row.faceHash,row.docHash);
@@ -93,7 +103,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     terms.snapshot.folio!==original.folio||terms.snapshot.documento!==documentNumber||
     snapshot.clienteDocumento!==documentNumber||snapshot.clienteNombre!==fullName||
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
-    digest(Buffer.from(original.bytes,"base64"))!==original.sha||await hasAlerts(db,row)) return empty;
+    digest(Buffer.from(original.bytes,"base64"))!==original.sha||await hasAlerts(db,row,receipt.faceRestart)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
       SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"
