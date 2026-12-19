@@ -98,6 +98,127 @@ function aucoDraftLabel(signature: OperationalCaseDetail["signature"]) {
   }
 }
 
+type FaceRestartOffer = { suffix: string; proof: string };
+type FaceRestartProps = {
+  draftId: number;
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
+  onUpdated: (signal: AbortSignal, message?: string) => Promise<void>;
+};
+
+function faceRestartMessage(value: unknown) {
+  return typeof value === "string" && value.trim().length <= 250 &&
+    !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value.trim() : "";
+}
+
+export function AnalystAucoFaceRestart({ draftId, disabled, onBusyChange, onUpdated }: FaceRestartProps) {
+  const url = `/api/aprobaciones/centro/auco/${draftId}/nuevo-intento`;
+  const [offer, setOffer] = useState<FaceRestartOffer | null>(null);
+  const [phase, setPhase] = useState<"idle" | "confirm" | "sending" | "consulting" | "check">("idle");
+  const [message, setMessage] = useState("");
+  const active = useRef<AbortController | null>(null);
+  const submitted = useRef(false);
+  const updating = useRef(false);
+  const busy = phase === "confirm" || phase === "sending" || phase === "consulting";
+
+  useEffect(() => {
+    if (!Number.isSafeInteger(draftId) || draftId <= 0 || draftId > 2147483647) return;
+    const request = new AbortController();
+    active.current = request;
+    void (async () => {
+      try {
+        const response = await fetch(url, {
+          method: "GET", cache: "no-store", credentials: "same-origin", redirect: "error",
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (request.signal.aborted || data?.available !== true ||
+            typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix) ||
+            typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
+            Number(data.proof.slice(0, 13)) <= Date.now()) return;
+        setOffer({ suffix: data.suffix, proof: data.proof });
+      } catch {
+        // An unavailable review option must never enable an unverified send.
+      }
+    })();
+    return () => request.abort();
+  }, [draftId, url]);
+
+  useEffect(() => {
+    if (!busy) return;
+    onBusyChange?.(true);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
+
+  async function consult() {
+    const signal = active.current?.signal;
+    if (disabled || phase !== "check" || !signal || signal.aborted || updating.current) return;
+    updating.current = true;
+    setPhase("consulting");
+    try {
+      await onUpdated(signal);
+    } catch {
+      if (!signal.aborted) setMessage("No se pudo consultar la solicitud. Vuelve a consultar antes de continuar.");
+    } finally {
+      updating.current = false;
+      if (!signal.aborted) setPhase("check");
+    }
+  }
+
+  async function send() {
+    const signal = active.current?.signal;
+    if (disabled || !offer || phase !== "confirm" || !signal || signal.aborted || submitted.current) return;
+    if (Number(offer.proof.slice(0, 13)) <= Date.now()) {
+      setPhase("check");
+      setMessage("La autorización de envío venció. Consulta la solicitud y vuelve a abrirla.");
+      return;
+    }
+    submitted.current = true;
+    setPhase("sending");
+    try {
+      const response = await fetch(url, {
+        method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proof: offer.proof, confirm: true }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+      });
+      const data = await response.json();
+      if (signal.aborted) return;
+      if (response.status === 409) {
+        setMessage(faceRestartMessage(data?.error) || "La solicitud cambió. Consulta el expediente antes de continuar.");
+        return;
+      }
+      if (!response.ok || data?.state !== "FACE_PENDING") throw new Error();
+      const sent = faceRestartMessage(data.message) || "AUCO aceptó el nuevo envío de validación facial por WhatsApp.";
+      setMessage(sent);
+      try { await onUpdated(signal, sent); }
+      catch { if (!signal.aborted) setMessage(sent + " Consulta la solicitud para verificar el estado."); }
+    } catch {
+      if (!signal.aborted) setMessage("No se pudo confirmar el envío. Consulta la solicitud antes de solicitar otro intento.");
+    } finally {
+      if (!signal.aborted) setPhase("check");
+    }
+  }
+
+  if (!offer) return null;
+  return <div className="mt-4 space-y-2">
+    {phase === "idle" && <Button variant="secondary" disabled={disabled} onClick={() => setPhase("confirm")}>
+      Nuevo intento de validación
+    </Button>}
+    {message && <p role="status">{message}</p>}
+    {(phase === "check" || phase === "consulting") && <Button variant="secondary"
+      disabled={disabled || phase === "consulting"} onClick={() => void consult()}>Consultar solicitud</Button>}
+    {(phase === "confirm" || phase === "sending") && <ConfirmDialog open
+      title="Nuevo intento de validación"
+      description={`AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix} y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. La firma del folio se habilitará después de verificar la identidad.`}
+      confirmLabel="Confirmar y enviar"
+      busy={phase === "sending" || disabled}
+      onCancel={() => { if (!submitted.current) setPhase("idle"); }}
+      onConfirm={() => void send()} />}
+  </div>;
+}
+
 function replacementLabel(status: string) {
   const labels: Record<string, string> = {
     PENDING_ENROLLMENT: "Pendiente de enrolamiento",
@@ -285,8 +406,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const imeiKeys = useRef<{ request: string | null; confirm: string | null }>({ request: null, confirm: null });
   const identityRequest = useRef<{ key: string; fingerprint: string } | null>(null);
   const [aucoBusy, setAucoBusy] = useState(false);
+  const [faceRestartBusy, setFaceRestartBusy] = useState(false);
   const [aucoRecheck, setAucoRecheck] = useState<{ id: number; signal: AbortSignal; uncertain: boolean } | null>(null);
-  const busy = aucoBusy ? "auco" : operation;
+  const busy = aucoBusy || faceRestartBusy ? "auco" : operation;
   const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW";
   const currentRecheck = aucoReview && aucoRecheck?.id === detail.id && !aucoRecheck.signal.aborted ? aucoRecheck : null;
 
@@ -1273,6 +1395,13 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                     }}>
                     <RefreshCw size={17} aria-hidden="true" />Revalidar con AUCO
                   </Button>)}
+              {aucoReview && <AnalystAucoFaceRestart key={detail.id} draftId={detail.id}
+                disabled={Boolean(aucoBusy || operation || confirmation || currentRecheck)}
+                onBusyChange={setFaceRestartBusy}
+                onUpdated={async (signal, message) => {
+                  await refreshDetail(selected, signal);
+                  if (!signal.aborted && message) setNotice(message);
+                }} />}
             </div>
           </div>
         </Card>
