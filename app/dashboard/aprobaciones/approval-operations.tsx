@@ -117,7 +117,7 @@ function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
   return "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas.";
 }
 
-type FaceRestartOffer = { suffix: string; proof: string };
+type FaceRestartOffer = { suffix: string; proof: string; signal: AbortSignal };
 type FaceRestartProps = {
   draftId: number;
   signature?: boolean;
@@ -136,7 +136,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   const title = signature ? "Enviar recordatorio de firma" : "Nuevo intento de validación";
   const [attempt, setAttempt] = useState(0);
   const [offer, setOffer] = useState<FaceRestartOffer | null>(null);
-  const [phase, setPhase] = useState<"idle" | "confirm" | "sending" | "consulting" | "check">("idle");
+  const [phase, setPhase] = useState<"idle" | "confirm" | "sending" | "consulting" | "check" | "checked">("idle");
   const [message, setMessage] = useState("");
   const active = useRef<AbortController | null>(null);
   const submitted = useRef(false);
@@ -165,7 +165,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
             typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
             Number(data.proof.slice(0, 13)) <= Date.now()) throw new Error();
         setMessage(faceRestartMessage(data.reason));
-        setOffer({ suffix: data.suffix, proof: data.proof });
+        setOffer({ suffix: data.suffix, proof: data.proof, signal: request.signal });
       } catch {
         if (!request.signal.aborted) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
       }
@@ -186,20 +186,33 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     setPhase("consulting");
     try {
       await onUpdated(signal);
+      if (!signal.aborted) setPhase("checked");
     } catch {
-      if (!signal.aborted) setMessage("No se pudo consultar la solicitud. Vuelve a consultar antes de continuar.");
+      if (!signal.aborted) {
+        setMessage("No se pudo consultar la solicitud. Vuelve a consultar antes de continuar.");
+        setPhase("check");
+      }
     } finally {
       updating.current = false;
-      if (!signal.aborted) setPhase("check");
     }
+  }
+
+  function refreshOptions() {
+    if (disabled || busy || updating.current) return;
+    active.current?.abort();
+    submitted.current = false;
+    setOffer(null);
+    setMessage("");
+    setPhase("idle");
+    setAttempt(value => value + 1);
   }
 
   async function send() {
     const signal = active.current?.signal;
-    if (disabled || !offer || phase !== "confirm" || !signal || signal.aborted || submitted.current) return;
+    if (disabled || !offer || phase !== "confirm" || !signal || offer.signal !== signal || signal.aborted || submitted.current) return;
     if (Number(offer.proof.slice(0, 13)) <= Date.now()) {
       setPhase("check");
-      setMessage("La autorización de envío venció. Consulta la solicitud y vuelve a abrirla.");
+      setMessage("La autorización de envío venció. Consulta la solicitud y actualiza las opciones.");
       return;
     }
     submitted.current = true;
@@ -232,10 +245,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
 
   if (!offer) return <div className="mt-4 space-y-2">
     <p role="status">{message || "Comprobando las opciones de envío…"}</p>
-    {message && <Button variant="secondary" disabled={disabled} onClick={() => {
-      setMessage("");
-      setAttempt(value => value + 1);
-    }}>Actualizar opciones</Button>}
+    {message && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
   </div>;
   return <div className="mt-4 space-y-2">
     {message && <p role="status">{message}</p>}
@@ -244,6 +254,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     </Button>}
     {(phase === "check" || phase === "consulting") && <Button variant="secondary"
       disabled={disabled || phase === "consulting"} onClick={() => void consult()}>Consultar solicitud</Button>}
+    {phase === "checked" && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
     {(phase === "confirm" || phase === "sending") && <ConfirmDialog open
       title={title}
       description={signature
@@ -297,7 +308,7 @@ function technicalOperation(status: string | undefined) {
 }
 
 class ApiRequestError extends Error {
-  constructor(message: string, readonly code?: string) {
+  constructor(message: string, readonly code?: string, readonly status?: number) {
     super(message);
     this.name = "ApiRequestError";
   }
@@ -306,7 +317,7 @@ class ApiRequestError extends Error {
 async function jsonRequest<T extends ApiResult>(url: string, init: RequestInit, fallback: string): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...init });
   const payload = await response.json().catch(() => null) as T | null;
-  if (!response.ok || !payload?.ok) throw new ApiRequestError(payload?.error || fallback, payload?.code);
+  if (!response.ok || !payload?.ok) throw new ApiRequestError(payload?.error || fallback, payload?.code, response.status);
   return payload;
 }
 
@@ -572,8 +583,12 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         if (result.item.signature.status === "SIGNED") {
           setNotice("Firma aprobada. El estado del expediente se actualizó.");
         }
-      } catch {
-        // Un fallo transitorio de consulta no cambia el estado de la firma; el siguiente ciclo vuelve a intentarlo.
+      } catch (error) {
+        if (!closed && !submitting.current && showAucoDraft && error instanceof ApiRequestError && error.status === 404) {
+          setDetail(null);
+          setSelected(null);
+          setDetailError("El expediente ya no está disponible en Gestionar firma. Consulta su estado en Solicitudes.");
+        }
       } finally {
         inFlight = false;
         controller = null;

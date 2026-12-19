@@ -386,13 +386,26 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return data;
   }
 
+  function captureError(value: unknown) {
+    const { key, error } = object(value);
+    if ((key === "ID_FRONT" || key === "ID_BACK") && error === "error_identification_not_document") return key;
+    if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces")) return key;
+    return null;
+  }
+
   async function confirmInvalidatedFace(input: FaceQuery) {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
-    return data.status === "INVALIDATED" && (data.finish === undefined || data.finish === true) &&
-      (data.finished === undefined || data.finished === true) &&
-      Array.isArray(data.attempts) && data.attempts.length > 0 &&
-      data.attempts.every(attempt => object(attempt).successful === false);
+    if (data.status !== "INVALIDATED" || (data.finish !== undefined && data.finish !== true) ||
+        (data.finished !== undefined && data.finished !== true) ||
+        !Array.isArray(data.attempts) || !data.attempts.length) return false;
+    const attempts = data.attempts.map(object);
+    if (attempts.some(attempt => attempt.successful !== false)) return false;
+    // With capture errors alone, require the manual decision as well. A
+    // conflicting INVALIDATED remains on hold and cannot start a new capture.
+    const capturesOnly = attempts.every(({ errorMessages }) => Array.isArray(errorMessages) &&
+      errorMessages.length > 0 && errorMessages.every(captureError));
+    return !capturesOnly || matches(data.emailValidated, mail);
   }
 
   async function inspectSurname(input: FaceQuery, automatic = false): Promise<AucoSurnameReview | null> {
@@ -431,10 +444,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (attempt.successful !== false || !Number.isFinite(attemptTime(attempt.date)) ||
           !Array.isArray(errors) || errors.length !== 1) return null;
       if (attempt.identificationCardData != null && !matchesFullReading(attempt.identificationCardData)) return null;
-      const { key, error } = object(errors[0]);
-      if (key === "ID_FRONT" && error === "error_identification_not_document") return key;
-      if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces")) return key;
-      return null;
+      return captureError(errors[0]);
     };
     // The inbox must independently attest that the block was for capture only.
     if (source === "CAPTURE_BLOCK") {
@@ -443,7 +453,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         attempts.every(attempt => empty(attempt.signals) && captureFailure(attempt));
     }
     if ((source && source !== "REVIEW") || data.status !== "APPROVED" || data.finish !== true ||
-        typeof data.hash !== "string" || !data.hash.trim() || attempts.length < 2) return false;
+        typeof data.hash !== "string" || !data.hash.trim()) return false;
     const approved = attempts.find(attempt => attempt.successful === true);
     const approvedAt = attemptTime(approved?.date);
     if (!approved || !Number.isFinite(approvedAt) || !empty(approved.errorMessages) ||

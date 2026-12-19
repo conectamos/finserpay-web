@@ -17,7 +17,7 @@ const closed = "No hay una diferencia de apellido que se pueda revisar en esta s
 const changed = "La solicitud o la validación cambió. Vuelve a buscar la solicitud.";
 const windowMs = 24 * 60 * 60 * 1000;
 const proofLifetime = 5 * 60 * 1000;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string };
+type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string; history: string[] };
 type Decision = { proof: string; surname: string; confirmed: true };
 export class SurnameReviewError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
@@ -25,25 +25,64 @@ export class SurnameReviewError extends Error {
 const canonical = (value: unknown) => typeof value === "string"
   ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";
 
-// Only a facial review, never a failed upload, signed document or previous decision.
+// Recheck the complete, gap-free sequence inside the reservation too. A restart
+// can leave one earlier REVIEW, only on the encrypted invitation it superseded.
+const history = `(SELECT CASE WHEN min(a.revision)=1 AND max(a.revision)=p.revision AND count(*)=p.revision
+  THEN jsonb_agg(a.state ORDER BY a.revision) END FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId")`;
+const priorApproved = (param: "$1" | "$10") => `(SELECT bool_and(w.kind='veriface' AND w.status='APPROVED' AND w.finished AND NOT w."needsReview")
+  FROM public."AucoWebhookInbox" w WHERE w."processHash"=${param}::text)`;
+
 // The approved notification binds this review to the same invitation as the live GET.
 async function selected(id: number) {
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d."id", d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento",
-           d."imei", d."payload", d.xmin::text AS "draftVersion"
+           d."imei", d."payload", d.xmin::text AS "draftVersion", ${history} AS history
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND p."state"='REVIEW' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
       AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
       AND d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
       AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
-      AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-        AND a."revision"=p."revision"-1 AND a."state"='FACE_PENDING')
-      AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-        AND a."revision"<p."revision" AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING'))
       AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
         AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
     `, id);
   return row;
+}
+
+function onlyCaptures(states: string[]) {
+  return states.length >= 2 && states.length % 2 === 0 &&
+    states.every((state, index) => state === (index % 2 === 0 ? "FACE_RESERVED" : "FACE_PENDING"));
+}
+
+async function validHistory(row: Selected, receipt: Receipt) {
+  if (!Array.isArray(row.history) || row.history.at(-1) !== "REVIEW") return false;
+  const restart = receipt.faceRestart;
+  if (!restart) return onlyCaptures(row.history.slice(0, -1));
+  const previous = row.history.at(-4);
+  if ((previous !== "REVIEW" && previous !== "FACE_PENDING") ||
+      restart.previousRevision !== row.revision - 3 || row.history.at(-3) !== "FACE_RESERVED" ||
+      row.history.at(-2) !== "FACE_PENDING" || !onlyCaptures(row.history.slice(0, previous === "REVIEW" ? -4 : -3)) ||
+      !Number.isSafeInteger(restart.actorId) || restart.actorId <= 0 || restart.at !== receipt.startedAt ||
+      restart.at !== receipt.contactAuthorizedAt || !receipt.destination?.reference ||
+      restart.previousReference === receipt.destination.reference || restart.previousFaceHash === row.faceHash ||
+      !/^[a-f0-9]{64}$/.test(restart.previousFaceHash)) return false;
+  let prior: Receipt;
+  try {
+    prior = openReceipt({ ...row, state: previous, revision: restart.previousRevision,
+      sealed: restart.previousSealed, faceHash: restart.previousFaceHash });
+  } catch { return false; }
+  if (!prior.face || prior.channel !== "whatsapp" || prior.faceRestart || prior.identityRejection ||
+      prior.identityAt || prior.surnameReview || prior.original || prior.signature || prior.signed ||
+      prior.signatureReminder || prior.signatureTimeline || prior.priorRejection || prior.verifyingSince ||
+      !Number.isSafeInteger(prior.startedAt) || !prior.contactAuthorizedAt || !Number.isSafeInteger(prior.contactAuthorizedAt) ||
+      prior.contactAuthorizedAt < prior.startedAt || prior.contactAuthorizedAt > restart.at || restart.at >= prior.startedAt + windowMs ||
+      prior.actorId !== receipt.actorId || prior.fingerprint !== receipt.fingerprint || prior.documentNumber !== receipt.documentNumber ||
+      prior.fullName !== receipt.fullName || prior.email !== receipt.email || prior.phone !== receipt.phone ||
+      (prior.destination?.phone ?? prior.phone) !== receipt.destination.phone ||
+      (prior.destination?.reference ?? row.processUuid) !== restart.previousReference ||
+      JSON.stringify(prior.snapshot) !== JSON.stringify(receipt.snapshot) ||
+      JSON.stringify(prior.destination?.changes ?? []) !== JSON.stringify(receipt.destination.changes)) return false;
+  const [events] = await prisma.$queryRawUnsafe<{ clean: boolean | null }[]>(`SELECT ${priorApproved("$1")} AS clean`, restart.previousFaceHash);
+  return previous === "REVIEW" ? events?.clean === true : events?.clean === null;
 }
 
 async function inspect(id: number, actor: number) {
@@ -67,7 +106,7 @@ async function inspectEvidence(id: number, automatic = false) {
       receipt.signed || receipt.verifyingSince || receipt.ticket || receipt.mobile ||
       !Number.isSafeInteger(receipt.startedAt) || Date.now() >= receipt.startedAt + windowMs ||
       receipt.fingerprint !== fingerprint(row) || receipt.documentNumber !== row.clienteDocumento ||
-      !/^\+573\d{9}$/.test(phone)) return null;
+      !/^\+573\d{9}$/.test(phone) || !await validHistory(row, receipt)) return null;
   const terms = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
   if (!terms || terms.snapshot.documento !== receipt.documentNumber ||
       terms.snapshot.folio !== receipt.snapshot.aucoFolio || receipt.snapshot.clienteNombre !== receipt.fullName) return null;
@@ -79,6 +118,7 @@ async function inspectEvidence(id: number, automatic = false) {
   const candidate = await api.inspectSurname(query, automatic);
   const context = { row, receipt, phone, keys, api, query, checksum: terms.checksum };
   if (candidate === null) return { ...context, candidate };
+  if (row.history.at(-4) === "REVIEW") return null;
   if (!Number.isSafeInteger(candidate.approvedAt) || candidate.approvedAt < receipt.startedAt ||
       candidate.approvedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(candidate.digest)) return null;
   // Some DataCrédito approvals provide only the canonical full name. Both
@@ -127,13 +167,15 @@ async function resume(row: Selected, receipt: Receipt, expiresAt: number) {
          AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
            AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
          AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash" AND w."needsReview")
-         AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-           AND a."revision"<p."revision" AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING'))
+         AND ${history}=$8::jsonb AND p."sealed"=$9
+         AND ($10::text IS NULL OR ${priorApproved("$10")} IS NOT DISTINCT FROM $11::boolean)
        RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
         SELECT "draftId","revision","state" FROM resumed
-    ) SELECT * FROM resumed`, row.draftId, row.draftVersion, sealed, row.revision, row.processUuid, row.faceHash, expiresAt);
+    ) SELECT * FROM resumed`, row.draftId, row.draftVersion, sealed, row.revision, row.processUuid, row.faceHash, expiresAt,
+    JSON.stringify(row.history), row.sealed, receipt.faceRestart?.previousFaceHash ?? null,
+    row.history.at(-4) === "REVIEW" ? true : null);
   if (!updated) throw new SurnameReviewError(changed);
   return updated;
 }

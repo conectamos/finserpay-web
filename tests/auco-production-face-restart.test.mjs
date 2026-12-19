@@ -133,6 +133,28 @@ test("solo ofrece reemplazar una invitación sin usar y con el mismo destino con
   assert.ok(requests.every(({ options }) => options.method === "GET"));
 });
 
+test("varios rostros o una foto ilegible admiten otra captura, nunca la aprobación de identidad", async () => {
+  const { client, replyWith } = faceRestartClient(incomplete);
+  for (const [key,error] of [["FACE","error_multiple_faces"],["FACE","error_photo_not_face"],
+    ["ID_FRONT","error_identification_not_document"],["ID_BACK","error_identification_not_document"]]) {
+    const technical={...incomplete, status:"BLOCKED", attempts:[{...earlier,errorMessages:[{key,error}]}]};
+    replyWith(technical);
+    assert.equal(await client.inspectFaceRestart(query,"CAPTURE_BLOCK"),true);
+    assert.equal(await client.confirmInvalidatedFace(query),false);
+    assert.equal((await client.getFace(query)).status,"BLOCKED");
+    replyWith({...technical,status:"INVALIDATED"});
+    assert.equal(await client.confirmInvalidatedFace(query),false);
+    assert.equal(await client.inspectFaceRestart(query,"CAPTURE_BLOCK"),false);
+    replyWith({...technical,status:"INVALIDATED",emailValidated:keys.creator});
+    assert.equal(await client.confirmInvalidatedFace(query),true);
+    assert.equal(await client.inspectFaceRestart(query,"CAPTURE_BLOCK"),false);
+  }
+  replyWith({...incomplete,attempts:[approved]});
+  assert.equal(await client.inspectFaceRestart(query,"REVIEW"),true);
+  replyWith({...incomplete,attempts:[{...approved,identificationCardData:null}]});
+  await assert.rejects(client.inspectFaceRestart(query,"REVIEW"), /AUCO_SCHEMA/);
+});
+
 test("los intentos agotados requieren bloqueo técnico en el webhook y en toda la respuesta de AUCO", async () => {
   const other = { ...earlier, date: "2026-01-01T10:30:00Z",
     errorMessages: [{ key: "FACE", error: "error_photo_not_face" }] };

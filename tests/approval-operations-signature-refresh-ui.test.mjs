@@ -30,6 +30,7 @@ const fixture = (status = "TECHNICAL_ERROR", id = 18) => ({
 
 async function workspace({ item = fixture(), sync, openLegacy = true, routeProps } = {}) {
   const slots = [], requests = [];
+  let poll, missing = false;
   let hookIndex = 0, dirty = true, effects = [], tree;
   const items = new Map([[item.id, item]]);
   const props = { mode: "signature", initialCase: { kind: item.kind, id: item.id }, ...routeProps };
@@ -53,14 +54,15 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
   };
   runInNewContext(compiled, {
     module: loaded, exports: loaded.exports, AbortController, AbortSignal, Intl, Date,
-    window: { setInterval: () => 1, clearInterval() {} },
-    document: { hidden: true, addEventListener() {}, removeEventListener() {} },
+    window: { setInterval: fn => {poll=fn;return 1;}, clearInterval() {poll=undefined;} },
+    document: { get hidden(){ return !missing; }, addEventListener() {}, removeEventListener() {} },
     fetch: async (url, options = {}) => {
       requests.push({ url, method: options.method || "GET", ...options });
       if (url.endsWith("/firma/actualizar")) return sync({ url, options });
       if (url.endsWith("/revalidar")) return sync({ url, options, items });
       if (/^\/api\/creditos\/borradores\/\d+\/corregir-identidad$/.test(url)) return response({ ok: true, canCorrect: false });
       const match = /^\/api\/aprobaciones\/operativo\/(?:draft|credit)\/(\d+)$/.exec(url);
+      if (match && missing) return {...response({ok:false},false),status:404};
       if (match) return response({ ok: true, item: items.get(Number(match[1])) });
       throw new Error("Unexpected request: " + url);
     },
@@ -90,6 +92,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
   await flush();
   return {
     requests, flush, tree: () => tree,
+    async closedElsewhere() {missing=true;poll();await setImmediate();await flush();},
     async select(next) { items.set(next.id, next); props.initialCase = { kind: next.kind, id: next.id }; dirty = true; return flush(); },
     dispose() { slots.forEach(slot => slot?.cleanup?.()); },
   };
@@ -228,6 +231,17 @@ test("AUCO distingue validación, firma y cierre y descarta la confirmación al 
       assert.equal(recheck(ui), undefined);
     }
     assert.equal(posts(ui).length, 0);
+  } finally { ui.dispose(); }
+});
+
+test("el sondeo retira opciones obsoletas si el borrador dejó de estar abierto", async () => {
+  const ui = await workspace({ item:aucoDraft(), openLegacy:false });
+  try {
+    assert.ok(recheck(ui));
+    await ui.closedElsewhere();
+    assert.equal(recheck(ui),undefined);
+    assert.match(text(ui.tree()), /Consulta su estado en Solicitudes/);
+    assert.equal(posts(ui).length,0);
   } finally { ui.dispose(); }
 });
 

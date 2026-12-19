@@ -210,6 +210,25 @@ test("el rechazo por identidad exige una invalidación final de AUCO y conserva 
     assert.equal(await run(current, undefined, { ...initial, fullName: "OTRA PERSONA" }), null);
   });
 
+  await t.test("una aprobación intercalada antes del cierre revierte también el comprobante", async () => {
+    const before=await setup();
+    await db.exec(`
+      CREATE FUNCTION late_approval() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+          VALUES (repeat('e',64),'veriface',NEW."faceHash",'APPROVED',true,false);
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER late_approval AFTER UPDATE ON "AucoFactoryProcess" FOR EACH ROW EXECUTE FUNCTION late_approval();
+    `);
+    try {
+      await assert.rejects(run(before),/AUCO_CONFLICT/);
+      assert.deepEqual(await readProcess(),before);
+      assert.equal((await readDraft()).estado,"ABIERTO");
+    } finally {
+      await db.exec('DROP TRIGGER late_approval ON "AucoFactoryProcess"');
+    }
+  });
+
   await t.test("recomprueba la versión y las señales tras el GET y revierte un cierre incompleto", async () => {
     for (const race of [
       async row => notify(row.faceHash, "APPROVED"),

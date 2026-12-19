@@ -63,6 +63,10 @@ export async function rejectInvalidatedIdentity(
     ...current, identityRejection: { at, reason: "INVALIDATED" },
   });
   return prisma.$transaction(async tx => {
+    // A separate statement gives the decision a fresh snapshot after any
+    // concurrent webhook for this face commits. Never lock during the GET.
+    await tx.$queryRawUnsafe(`
+      SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('auco:notice:' || $1::text, 0))`,row.faceHash);
     const [saved] = await tx.$queryRawUnsafe<Row[]>(`
       WITH locked AS (
         SELECT d.id FROM public."CreditoBorrador" d
@@ -80,7 +84,10 @@ export async function rejectInvalidatedIdentity(
     const [closed] = await tx.$queryRawUnsafe<{ id: number }[]>(`
       UPDATE public."CreditoBorrador" d SET "estado"='CERRADO',"closedReason"='RECHAZADA',
         "closedAt"=$2::timestamptz,"updatedAt"=$2::timestamptz
-      WHERE d.id=$1 AND ${openDraft} RETURNING id`, row.draftId, new Date(at));
+      WHERE d.id=$1 AND ${openDraft}
+        AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=$3
+          AND w.kind='veriface' AND w.status IN ('APPROVED','VALIDATED'))
+      RETURNING id`, row.draftId, new Date(at), row.faceHash);
     if (!closed) throw Error("AUCO_CONFLICT");
     return saved;
   });

@@ -36,7 +36,7 @@ const sourceForRestart = `(SELECT CASE
 const reasons = {
   FACE_PENDING: "AUCO aún no registra capturas. Puedes enviar una invitación nueva al mismo WhatsApp.",
   BLOCKED: "La invitación venció sin capturas. Puedes enviar una nueva al mismo WhatsApp.",
-  CAPTURE_BLOCK: "AUCO agotó los intentos por errores de captura. El cliente debe repetir las fotos de la cédula y la selfie.",
+  CAPTURE_BLOCK: "AUCO confirmó errores de captura. Pide al cliente que esté solo en la foto, con buena luz, y que muestre las dos caras de la cédula sin reflejos.",
   REVIEW: "AUCO devolvió una captura incompleta. El cliente debe repetir las fotos de la cédula y la selfie.",
 };
 type Selected = Row & Parameters<typeof fingerprint>[0] & {

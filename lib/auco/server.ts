@@ -169,7 +169,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       finishConfirmed,recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
-    if(row.state==="REVIEW" && receipt?.channel==="whatsapp" && receipt.signature &&
+    if((row.state==="REVIEW" || (row.state==="BLOCKED" && recheckedBy)) && receipt?.channel==="whatsapp" && receipt.signature &&
        action==="refresh" && (recheckedBy || system?.kind==="document")) {
       const { recoverSignedDocument }=await import("./document-recovery");
       return await recoverSignedDocument(row,receipt,draft,ports) ?? summary(row,receipt);
@@ -217,6 +217,7 @@ export async function recheckAucoReview(id:number,actor:number) {
     : result.state==="FACE_PENDING" ? "La validación facial sigue pendiente en AUCO."
     : result.verifying ? "AUCO está preparando el PDF. Espera la verificación antes de continuar."
     : result.state==="SIGN_PENDING" ? "AUCO recibió el folio para firma por WhatsApp. No repitas el envío."
+    : result.state==="BLOCKED" && result.folio ? "El folio está bloqueado y no se pudo verificar el cierre. Revisa la trazabilidad en AUCO antes de continuar."
     : result.state==="BLOCKED" ? "El proceso está bloqueado en AUCO. Revisa las opciones disponibles para esta etapa."
     : result.state==="REVIEW" && result.folio ? "El folio sigue en revisión. Verifica el estado en AUCO antes de continuar."
     : result.state==="REVIEW" ? "La evidencia todavía requiere revisión. No repitas la validación ni la firma."

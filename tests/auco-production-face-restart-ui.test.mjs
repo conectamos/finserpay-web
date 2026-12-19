@@ -103,6 +103,13 @@ test("el recordatorio confirma el mismo folio, no muestra la prueba y solo enví
   await ui.reply({state:"SIGN_PENDING", message:"Recordatorio aceptado."});
   assert.deepEqual(ui.updates, ["Recordatorio aceptado."]);
   assert.equal(ui.button("Enviar recordatorio de firma"), undefined);
+  ui.click("Consultar solicitud");
+  await ui.settle();
+  ui.click("Actualizar opciones");
+  await ui.reply({available:false,reason:"Espera cinco minutos."});
+  assert.match(ui.snapshot(), /Espera cinco minutos/);
+  confirm();
+  assert.deepEqual(ui.requests.map(request=>request.options.method),["GET","POST","GET"]);
 });
 
 test("el analista conoce el motivo y puede actualizar la oferta sin enviar un mensaje", async () => {
@@ -186,6 +193,12 @@ test("con respuesta incompleta, oferta vencida o expediente desmontado no envía
   expired.render();
   assert.equal(expired.requests.length, 1);
   assert.match(expired.snapshot(), /autorización de envío venció/);
+  expired.click("Consultar solicitud");
+  await expired.settle();
+  expired.click("Actualizar opciones");
+  await expired.reply({...offer,proof:String(now+600000)+offer.proof.slice(13)});
+  assert.ok(expired.button("Nuevo intento de validación"));
+  assert.ok(expired.requests.every(request=>request.options.method==="GET"));
 
   const stale = mount();
   await stale.reply(offer);

@@ -6,11 +6,13 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   return receiveAucoWebhook(request, process.env, async event => {
     const { default: prisma } = await import("@/lib/prisma");
+    // Serialize only the insert and the final local decision for this process.
+    // No advisory lock is held while calling AUCO.
     const inserted = await prisma.$executeRaw`
       INSERT INTO public."AucoWebhookInbox"
         ("eventKey", "kind", "processHash", "status", "finished", "needsReview")
-      VALUES
-        (${event.eventKey}, ${event.kind}, ${event.processHash}, ${event.status}, ${event.finished}, ${event.needsReview})
+      SELECT ${event.eventKey}, ${event.kind}, ${event.processHash}, ${event.status}, ${event.finished}, ${event.needsReview}
+      FROM pg_advisory_xact_lock(hashtextextended('auco:notice:' || ${event.processHash ?? event.eventKey}::text, 0))
       ON CONFLICT ("eventKey") DO NOTHING
     `;
     const hash=event.processHash;
