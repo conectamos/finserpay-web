@@ -562,7 +562,7 @@ test("un nuevo intento se reserva y envía una vez al mismo WhatsApp en el borra
         ("eventKey","kind","processHash","status","finished","needsReview")
         VALUES ($1,'veriface',$2,'BLOCKED',true,true)`, [record.digest("alerta tardía"), (await processRow()).faceHash]);
     } },
-  }, { process });
+  }, { process, Error });
   const inspect = () => service.inspectAucoFaceRestart(id, actor);
   const restart = (proof, user = actor) => service.restartAucoFace(id, user, proof);
 
