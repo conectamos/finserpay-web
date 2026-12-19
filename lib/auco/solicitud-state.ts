@@ -23,6 +23,7 @@ export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", 
       p."docHash" IS NOT NULL AS "hasDocument",
       (SELECT CASE
          WHEN w.kind='veriface' AND w.status='INVALIDATED' THEN 'INVALIDATION'
+         WHEN w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE THEN 'MANUAL_FACE'
          WHEN w.kind='veriface' AND w.status='BLOCKED' THEN 'CAPTURE_BLOCK'
          WHEN w.kind='document' AND w.status IN ('REJECT','REJECTED') THEN 'SIGN_REJECT'
          WHEN w.kind='document' AND w.status='EXPIRED' THEN 'SIGN_EXPIRED'
@@ -31,7 +32,8 @@ export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", 
        FROM public."AucoWebhookInbox" w
        WHERE w."processHash" IN (p."faceHash",p."docHash")
          AND (w."needsReview" OR (w.kind='document' AND w.status IN ('NOTIFICATION','FINISH')))
-       ORDER BY w."needsReview" DESC, (w.status='INVALIDATED') DESC, w.status LIMIT 1) AS issue,`;
+       ORDER BY w."needsReview" DESC, (w.status='INVALIDATED') DESC NULLS LAST,
+         (w.status='VALIDATED' AND w.finished IS TRUE) DESC NULLS LAST, w.status LIMIT 1) AS issue,`;
   return `LEFT JOIN (
     SELECT p."${key}", p."updatedAt", p."completedAt",${detail}
       CASE WHEN EXISTS (

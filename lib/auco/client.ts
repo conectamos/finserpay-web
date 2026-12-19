@@ -388,6 +388,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   function captureError(value: unknown) {
     const { key, error } = object(value);
+    if (key === "ID_FRONT" && error === "error_identification_not_identification") return key;
     if ((key === "ID_FRONT" || key === "ID_BACK") && error === "error_identification_not_document") return key;
     if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces")) return key;
     return null;
@@ -417,14 +418,20 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
   }
 
-  async function inspectFaceRestart(input: FaceQuery, source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK"): Promise<boolean> {
+  async function inspectFaceRestart(
+    input: FaceQuery,
+    source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY",
+    reportOcrMismatch = false,
+  ): Promise<boolean> {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
-    if ((data.emailValidated != null && data.emailValidated !== "") || !Array.isArray(data.attempts) ||
-        !empty(data.errorMessages)) return false;
+    const manualDecision = data.emailValidated != null && data.emailValidated !== "";
+    if (manualDecision && (source !== "CAPTURE_HISTORY" || data.status !== "VALIDATED" ||
+        !matches(data.emailValidated, mail) || data.emailValidated.length > 254)) return false;
+    if (!Array.isArray(data.attempts) || !empty(data.errorMessages)) return false;
     if (data.status === "INPROGRESS" || data.status === "EXPIRED") {
-      if (source === "REVIEW" || source === "CAPTURE_BLOCK" || data.attempts.length ||
+      if (source === "REVIEW" || source === "CAPTURE_BLOCK" || source === "CAPTURE_HISTORY" || data.attempts.length ||
           data.ocrData != null || !empty(data.signals)) return false;
       if (data.status === "EXPIRED") return data.finish === undefined || data.finish === true;
       return source !== "BLOCKED" && data.hash == null && (data.finish === undefined || data.finish === false);
@@ -433,25 +440,41 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const attempts = data.attempts.map(object);
     const matchesFullReading = (value: unknown) => {
       const ocr = object(value);
+      if (reportOcrMismatch && typeof ocr.documentNumber === "string" &&
+          /^\d+(?:[. ]\d+)*$/.test(ocr.documentNumber) &&
+          !matchesOcrNumber(ocr.documentNumber, input.documentNumber)) {
+        throw Error("AUCO_CAPTURE_OCR_MISMATCH");
+      }
       return typeof ocr.fullName === "string" && !!ocr.fullName.trim() && typeof ocr.name === "string" &&
         typeof ocr.givenNames === "string" && !!ocr.givenNames.trim() && typeof ocr.surname === "string" && !!ocr.surname.trim() &&
         matchesOcrNumber(ocr.documentNumber, input.documentNumber) &&
         matchesOcrName(ocr, input.name, input.documentNumber, data.name);
     };
 
-    const captureFailure = (attempt: Json) => {
+    const captureFailures = (attempt: Json) => {
       const errors = attempt.errorMessages;
       if (attempt.successful !== false || !Number.isFinite(attemptTime(attempt.date)) ||
-          !Array.isArray(errors) || errors.length !== 1) return null;
+          !Array.isArray(errors) || !errors.length) return null;
       if (attempt.identificationCardData != null && !matchesFullReading(attempt.identificationCardData)) return null;
-      return captureError(errors[0]);
+      const fields = errors.map(captureError);
+      return fields.every(Boolean) ? fields : null;
     };
-    // The inbox must independently attest that the block was for capture only.
-    if (source === "CAPTURE_BLOCK") {
-      return data.status === "BLOCKED" && empty(data.signals) &&
+    if (source === "CAPTURE_BLOCK" || source === "CAPTURE_HISTORY") {
+      // History-based recovery accepts a manual validation only as an
+      // invitation to capture new evidence, never as biometric approval.
+      const closedCaptureHistory = (data.status === "BLOCKED" || data.status === "VALIDATED") &&
+        (data.finish === true || data.finished === true) &&
+        (data.finish === undefined || data.finish === true) &&
+        (data.finished === undefined || data.finished === true);
+      const eligibleStatus = source === "CAPTURE_BLOCK" ? data.status === "BLOCKED" : closedCaptureHistory;
+      return eligibleStatus && empty(data.signals) &&
         (data.ocrData == null || matchesFullReading(data.ocrData)) &&
-        attempts.every(attempt => empty(attempt.signals) && captureFailure(attempt));
+        attempts.every(attempt => empty(attempt.signals) && captureFailures(attempt));
     }
+    const captureFailure = (attempt: Json) => {
+      const fields = captureFailures(attempt);
+      return fields?.length === 1 ? fields[0] : null;
+    };
     if ((source && source !== "REVIEW") || data.status !== "APPROVED" || data.finish !== true ||
         typeof data.hash !== "string" || !data.hash.trim()) return false;
     const approved = attempts.find(attempt => attempt.successful === true);

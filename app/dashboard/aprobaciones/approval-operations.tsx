@@ -85,6 +85,7 @@ function signatureLabel(status: OperationalCaseDetail["signature"]["status"]) {
 
 function aucoDraftLabel(signature: OperationalCaseDetail["signature"]) {
   if (signature.status === "SIGNED") return "Folio firmado";
+  if (signature.aucoIssue === "MANUAL_FACE") return "Validación manual de AUCO";
   if (signature.aucoIssue === "VERIFY_PDF") return "Firma por verificar";
   if (signature.status === "TECHNICAL_ERROR") return signature.rawStatus === "BLOCKED" ? "Proceso bloqueado" : "Requiere revisión";
   switch (signature.rawStatus) {
@@ -102,7 +103,8 @@ function aucoDraftLabel(signature: OperationalCaseDetail["signature"]) {
 function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
   switch (signature.aucoIssue) {
     case "INVALIDATION": return "AUCO informó una invalidación de identidad. Revalida para confirmar si es definitiva. Si los resultados difieren, revisa el caso en AUCO.";
-    case "CAPTURE_BLOCK": return "AUCO bloqueó la captura. Solo se habilitará un nuevo intento si confirma un error técnico recuperable.";
+    case "MANUAL_FACE": return "AUCO marcó esta validación como «Validado». Para enviar el folio se requiere una captura facial aprobada. Si los errores anteriores fueron de captura, puedes pedir nuevas fotos por WhatsApp desde esta solicitud.";
+    case "CAPTURE_BLOCK": return "AUCO bloqueó la captura. Si se confirman errores de captura recuperables, puedes pedir nuevas fotos por WhatsApp desde esta solicitud.";
     case "SIGN_REJECT": return "AUCO informó un rechazo de firma. Revisa el historial del folio en AUCO antes de continuar.";
     case "SIGN_EXPIRED": return "El folio venció en AUCO. Revisa el expediente con soporte. El cliente no debe repetir la validación.";
     case "ALERT": return "Hay una alerta de AUCO. Revisa el expediente en AUCO. La entrega seguirá bloqueada hasta aclararla.";
@@ -157,7 +159,9 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
         const data = await response.json();
         if (request.signal.aborted) return;
         if (data?.available === false) {
-          setMessage(faceRestartMessage(data.reason) || "El envío no está disponible. Consulta el estado en AUCO.");
+          setMessage(faceRestartMessage(data.reason) || (signature
+            ? "El recordatorio no está disponible. Consulta el estado de la firma en AUCO."
+            : "La validación sigue en revisión. Actualiza las opciones si cambia el resultado en AUCO."));
           return;
         }
         if (data?.available !== true ||
@@ -171,7 +175,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
       }
     })();
     return () => request.abort();
-  }, [draftId, url, attempt]);
+  }, [draftId, url, attempt, signature]);
 
   useEffect(() => {
     if (!busy) return;
@@ -259,7 +263,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
       title={title}
       description={signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
-        : `AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix} y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. La firma del folio se habilitará después de verificar la identidad.`}
+        : `AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. La firma del folio se habilitará después de verificar la identidad.`}
       confirmLabel="Confirmar y enviar"
       busy={phase === "sending" || disabled}
       onCancel={() => { if (!submitted.current) setPhase("idle"); }}
@@ -1456,7 +1460,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                     }}>
                     <RefreshCw size={17} aria-hidden="true" />{aucoDocument ? "Verificar firma y PDF" : "Revalidar con AUCO"}
                   </Button>)}
-              {offerAucoAction && <AnalystAucoFaceRestart key={detail.id + "-" + detail.signature.rawStatus} draftId={detail.id}
+              {offerAucoAction && <AnalystAucoFaceRestart
+                key={detail.id + "-" + detail.signature.rawStatus + "-" + detail.signature.aucoIssue} draftId={detail.id}
                 signature={aucoDocument}
                 disabled={Boolean(aucoBusy || operation || confirmation || currentRecheck)}
                 onBusyChange={setFaceRestartBusy}
