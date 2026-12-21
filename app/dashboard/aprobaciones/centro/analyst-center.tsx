@@ -350,6 +350,116 @@ export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
   </section>;
 }
 
+export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onUpdated }: {
+  draftId: number;
+  disabled?: boolean;
+  onBusyChange: (busy: boolean) => void;
+  onUpdated: (signal: AbortSignal, message: string) => Promise<void>;
+}) {
+  const endpoint = `/api/aprobaciones/centro/auco/${draftId}/evidencia-portal`;
+  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix: string; signal: AbortSignal } | null>(null);
+  const [phase, setPhase] = useState<"idle" | "editing" | "sending" | "finished">("idle");
+  const [portalCode, setPortalCode] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [result, setResult] = useState("");
+  const submitted = useRef(false);
+  const eligible = offer?.endpoint === endpoint && !offer.signal.aborted ? offer : null;
+  const busy = phase === "editing" || phase === "sending";
+  const validCode = /^[a-zA-Z0-9_-]{16}$/.test(portalCode);
+
+  useEffect(() => {
+    const request = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(endpoint, { method: "GET", cache: "no-store", credentials: "same-origin",
+          redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!request.signal.aborted && data?.available === true && typeof data.proof === "string" &&
+            /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() &&
+            typeof data.suffix === "string" && /^\d{4}$/.test(data.suffix)) {
+          setOffer({ endpoint, proof: data.proof, suffix: data.suffix, signal: request.signal });
+        }
+      } catch { /* An unavailable offer has no action. */ }
+    })();
+    return () => request.abort();
+  }, [endpoint]);
+
+  useEffect(() => {
+    if (!busy) return;
+    onBusyChange(true);
+    return () => onBusyChange(false);
+  }, [busy, onBusyChange]);
+
+  async function send() {
+    if (disabled || !eligible || eligible.signal.aborted || phase !== "editing" || !validCode || !confirmed || submitted.current) return;
+    submitted.current = true;
+    setPortalCode("");
+    setConfirmed(false);
+    if (Number(eligible.proof.slice(0, 13)) <= Date.now()) {
+      setResult("La confirmación venció. Vuelve a abrir la solicitud para consultar su estado.");
+      setPhase("finished");
+      return;
+    }
+    setPhase("sending");
+    const { signal } = eligible;
+    let message = "No se pudo confirmar el resultado. Consulta el estado de la solicitud en Gestionar firma.";
+    try {
+      const response = await fetch(endpoint, { method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proof: eligible.proof, portalCode, confirm: true }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(100000)]) });
+      if (response.status === 409) {
+        message = "La solicitud cambió o las evidencias requieren revisión. Consulta el expediente.";
+      } else if (response.ok) {
+        const data = await response.json();
+        if (data?.state === "SIGN_PENDING") {
+          message = "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
+        } else if (data?.state === "FACE_APPROVED" || data?.state === "SIGN_RESERVED") {
+          message = "Identidad aprobada. El envío del folio sigue pendiente de confirmación.";
+        } else if (data?.state === "REVIEW") {
+          message = "La solicitud sigue en revisión. Consulta el expediente para verificar el estado del envío.";
+        } else if (data?.state === "BLOCKED") {
+          message = "La solicitud quedó bloqueada. Consulta el expediente antes de continuar.";
+        } else if (data?.state === "SIGNED") {
+          message = "El folio está firmado y el PDF quedó verificado.";
+        }
+      }
+    } catch { /* The server may already have processed the confirmation. */ }
+    if (signal.aborted) return;
+    setResult(message);
+    setPhase("finished");
+    try { await onUpdated(signal, message); }
+    catch { /* The result stays visible if refreshing the case fails. */ }
+  }
+
+  if (!eligible) return null;
+  if (phase === "idle") return <Button variant="secondary" disabled={disabled}
+    onClick={() => setPhase("editing")}>Revisar evidencias en el portal de AUCO</Button>;
+  if (phase === "sending") return <p role="status">Confirmando las evidencias con AUCO…</p>;
+  if (phase === "finished") return <p role="status">{result}</p>;
+
+  return <section className={styles.auco} aria-label="Revisión de evidencias en el portal de AUCO">
+    <form onSubmit={event => { event.preventDefault(); void send(); }}>
+      <p>Abre la validación en tu sesión de AUCO y copia el código que aparece en ese proceso.</p>
+      <label className={styles.aucoPhone}>Código del proceso en AUCO
+        <Input type="text" required pattern="[a-zA-Z0-9_\x2d]{16}" autoComplete="off" autoCapitalize="none" spellCheck={false}
+          maxLength={64} disabled={disabled} value={portalCode} aria-invalid={Boolean(portalCode) && !validCode}
+          onChange={event => { setPortalCode(event.currentTarget.value); setConfirmed(false); }} />
+      </label>
+      <label className={styles.aucoConsent}>
+        <input type="checkbox" required checked={confirmed} disabled={disabled || !validCode}
+          onChange={event => setConfirmed(event.currentTarget.checked)} />
+        <span>Confirmo que el mismo proceso muestra «Identidad verificada» y que el frente de la cédula, el reverso y la selfie aparecen como «Aceptada» en AUCO.</span>
+      </label>
+      <p>Si la revisión se confirma, AUCO enviará el folio para firma al WhatsApp terminado en <strong>{eligible.suffix}</strong>.</p>
+      <div className={styles.actions}>
+        <Button type="submit" disabled={disabled || !validCode || !confirmed}>Confirmar evidencias y enviar folio</Button>
+        <Button variant="secondary" onClick={() => { setPortalCode(""); setConfirmed(false); setPhase("idle"); }}>Cancelar</Button>
+      </div>
+    </form>
+  </section>;
+}
+
 export default function AnalystCenter() {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<AnalystCenterCase[]>([]);

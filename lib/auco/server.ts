@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
+import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
 import { digest, openReceipt, matchesGrant, type Row } from "./record";
 import { verifyAucoPdf } from "./verify";
@@ -205,11 +205,13 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         return prisma.$transaction(async tx=>{
           await lockAucoNotices(tx,[restart?.previousFaceHash,restart?.additionalCapture?.previousFaceHash,
             transfer?.sourceDocHash,transfer?.sourceFaceHash,target.faceHash,target.docHash]);
-          if (await hasAlerts(tx,target,restart,transfer)) throw Error("AUCO_CONFLICT");
+          if (await hasAlerts(tx,target,restart,transfer) ||
+              (data.portalFace && !await hasPortalFaceNotice(tx,target,data.portalFace))) throw Error("AUCO_CONFLICT");
           return writeReceipt(tx,target,state,data);
         });
       },
-      alerted:target=>hasAlerts(prisma,target,receipt?.faceRestart,redirect),verify:verifyAucoPdf,
+      alerted:async target=>await hasAlerts(prisma,target,receipt?.faceRestart,redirect) ||
+        (!!receipt?.portalFace && !await hasPortalFaceNotice(prisma,target,receipt.portalFace)),verify:verifyAucoPdf,
       finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
