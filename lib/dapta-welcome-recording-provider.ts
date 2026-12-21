@@ -20,11 +20,27 @@ const CALL_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;
 const MAX_JSON = 1024 * 1024, SIGNED_TTL = 10 * 60_000, CLOCK_SKEW = 60_000;
 const object = (value: unknown): value is Dict => value !== null && typeof value === "object" && !Array.isArray(value);
 const fail = (code: DaptaWelcomeRecordingProviderCode, retryAt?: number): never => { throw new DaptaWelcomeRecordingProviderError(code, retryAt); };
-function unwrap(value: unknown, code: DaptaWelcomeRecordingProviderCode): Dict {
+const RECORDING_FIELDS = ["url", "expires_at", "file_name", "sha256", "size_bytes"];
+const hasRecordingFields = (row: Dict) => RECORDING_FIELDS.some(key => Object.hasOwn(row, key));
+
+function unwrap(value: unknown, code: DaptaWelcomeRecordingProviderCode, recordingCallId?: string): Dict {
   if (!object(value)) return fail(code);
   let row = value;
   for (let depth = 0; depth < 3; depth++) {
     if (row.ok === false || row.success === false || (row.error !== undefined && row.error !== null && row.error !== "" && row.error !== false)) return fail(code);
+    // The recording endpoint can return signed metadata alongside the associated call.
+    if (recordingCallId && hasRecordingFields(row)) {
+      if (Object.hasOwn(row, "data")) return fail(code);
+      const expected = canonicalCallId(recordingCallId);
+      if (Object.hasOwn(row, "call_id") && canonicalCallId(row.call_id) !== expected) return fail("CORRELATION");
+      if (Object.hasOwn(row, "call")) {
+        const call = row.call;
+        if (!object(call) || hasRecordingFields(call)) return fail(code);
+        const ids = ["call_id", "id"].filter(key => Object.hasOwn(call, key));
+        if (!ids.length || ids.some(key => canonicalCallId(call[key]) !== expected)) return fail("CORRELATION");
+      }
+      return row;
+    }
     const envelopes = ["call", "data"].filter(key => Object.hasOwn(row, key));
     if (!envelopes.length) return row;
     if (envelopes.length !== 1 || !object(row[envelopes[0]])) return fail(code);
@@ -149,7 +165,7 @@ export function createDaptaWelcomeRecordingProvider(options: { env?: NodeJS.Proc
     if (!/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return fail(recording ? "INVALID_MEDIA" : "INVALID_RESPONSE");
     let value: unknown;
     try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { return fail(recording ? "INVALID_MEDIA" : "INVALID_RESPONSE"); }
-    return { cfg, row: unwrap(value, recording ? "INVALID_MEDIA" : "INVALID_RESPONSE") };
+    return { cfg, row: unwrap(value, recording ? "INVALID_MEDIA" : "INVALID_RESPONSE", recording ? providerCallId : undefined) };
   }
   return {
     status(): { configured: boolean; reason: "CONFIGURATION" | null } {

@@ -10,6 +10,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 
 function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = false, failTwoDays = false, initialBatchDate,
   welcomeEnabled = false, holdWelcome = false, failWelcome = false, cronEnabled = true,
+  holdRecordingImport = false, failRecordingImport = false,
   reviewEnabled = false, holdReview = false, failReview = false, holdCuota = false, failCuota = false,
   holdBloqueo = false, failBloqueo = false, holdExtension = false, failExtension = false,
   holdCompliance = false, failCompliance = false, failComplianceWhatsApp = false } = {}) {
@@ -17,6 +18,7 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
   let timerCallback;
   let paused = hold;
   let welcomePaused = holdWelcome;
+  let recordingImportPaused = holdRecordingImport;
   let reviewPaused = holdReview;
   let cuotaPaused = holdCuota;
   let bloqueoPaused = holdBloqueo;
@@ -26,6 +28,8 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
   const complianceCalls = [], complianceWhatsAppCalls = [], complianceReleases = [];
   const calls = [];
   const welcomeCalls = [];
+  const recordingImportCalls = [];
+  const recordingImportReleases = [];
   const reviewCalls = [];
   const cuotaCalls = [];
   const cuotaReleases = [];
@@ -92,6 +96,14 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
         return { configured: true, selected: 1, accepted: 1, unknown: 0, skipped: 0 };
       },
     },
+    "@/lib/credit-welcome-recording-import": {
+      runCreditWelcomeRecordingImport: async () => {
+        recordingImportCalls.push(clock.getTime());
+        if (failRecordingImport) throw new Error("private recording URL and bearer credential");
+        if (recordingImportPaused) await new Promise(resolve => recordingImportReleases.push(resolve));
+        return "idle";
+      },
+    },
     "@/lib/credit-voice-review-campaign": {
       runVoiceReviewCampaign: async () => {
         reviewCalls.push({});
@@ -145,13 +157,17 @@ function cronFixture({ now = "2026-10-07T21:00:00Z", hold = false, failData = fa
     setClock: value => { clock = new Date(value); },
     release: () => { paused = false; releases.splice(0).forEach(resolve => resolve()); },
     releaseWelcome: () => { welcomePaused = false; welcomeReleases.splice(0).forEach(resolve => resolve()); },
+    releaseRecordingImport: () => {
+      recordingImportPaused = false;
+      recordingImportReleases.splice(0).forEach(resolve => resolve());
+    },
     releaseReview: () => { reviewPaused = false; reviewReleases.splice(0).forEach(resolve => resolve()); },
     releaseCuota: () => { cuotaPaused = false; cuotaReleases.splice(0).forEach(resolve => resolve()); },
     releaseBloqueo: () => { bloqueoPaused = false; bloqueoReleases.splice(0).forEach(resolve => resolve()); },
     releaseExtension: () => { extensionPaused = false; extensionReleases.splice(0).forEach(resolve => resolve()); },
     releaseCompliance: () => { compliancePaused = false; complianceReleases.splice(0).forEach(resolve => resolve()); },
     extensionCalls, complianceCalls, complianceWhatsAppCalls,
-    calls, welcomeCalls, reviewCalls, cuotaCalls, bloqueoCalls, operationalCalls, logs, errors, state: () => scope.__finserpayInternalCron,
+    calls, welcomeCalls, recordingImportCalls, reviewCalls, cuotaCalls, bloqueoCalls, operationalCalls, logs, errors, state: () => scope.__finserpayInternalCron,
   };
 }
 
@@ -593,4 +609,43 @@ test("review campaign errors remain sanitized and never block reminders or devic
   assert.match(JSON.stringify(f.errors), /campana de solicitudes pendientes/);
   assert.doesNotMatch(JSON.stringify(f.errors), /private|phone|token|webhook|credential/);
   assert.ok(f.operationalCalls.some(call => call.name === "unlock"));
+});
+
+test("recording import starts independently and its thirty-second jobs do not overlap", async () => {
+  const f = cronFixture({ now: "2026-10-08T15:00:00Z", holdRecordingImport: true });
+  f.start(); await nextTurn();
+
+  assert.equal(f.recordingImportCalls.length, 1);
+  assert.equal(f.state().running.has("credit-welcome-recording-import"), true);
+  assert.equal(f.state().running.has("credit-welcome-voice"), false);
+  assert.deepEqual(f.calls.map(call => call.name), campaigns);
+  assert.ok(f.operationalCalls.some(call => call.name === "unlock"));
+
+  f.setClock("2026-10-08T15:00:30Z");
+  f.tick(); await nextTurn();
+  assert.equal(f.recordingImportCalls.length, 1);
+  assert.equal(f.welcomeCalls.length, 2);
+
+  f.releaseRecordingImport(); await nextTurn();
+  assert.equal(f.state().running.has("credit-welcome-recording-import"), false);
+  f.tick(); await nextTurn();
+  assert.equal(f.recordingImportCalls.length, 2);
+  f.tick(); await nextTurn();
+  assert.equal(f.recordingImportCalls.length, 2);
+});
+
+test("recording import errors stay private and leave reminders, device jobs and the next attempt available", async () => {
+  const f = cronFixture({ now: "2026-10-08T15:00:00Z", failRecordingImport: true });
+  f.start(); await nextTurn();
+
+  assert.equal(f.recordingImportCalls.length, 1);
+  assert.equal(f.state().running.has("credit-welcome-recording-import"), false);
+  assert.deepEqual(f.calls.map(call => call.name), campaigns);
+  assert.ok(f.operationalCalls.some(call => call.name === "unlock"));
+  assert.equal(f.errors.length, 1);
+  assert.match(JSON.stringify(f.errors), /importación privada de grabaciones/);
+  assert.doesNotMatch(JSON.stringify(f.errors), /private|bearer|credential|URL/);
+
+  f.tick(); await nextTurn();
+  assert.equal(f.recordingImportCalls.length, 2);
 });

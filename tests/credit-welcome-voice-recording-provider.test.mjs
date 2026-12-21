@@ -142,6 +142,26 @@ test("download verifies real audio, exact size and SHA-256, never forwards beare
   }
 });
 
+test("recording metadata alongside the matching call remains a private downloadable file", async () => {
+  const metadata = { ...validMetadata(), content_type: "audio/wav", call: { call_id: callId, metadata: null } };
+  for (const envelope of [metadata, { data: metadata }]) {
+    const f = fixture({ metadata: envelope });
+    assert.deepEqual(Buffer.from((await f.provider.download({ providerCallId: callId })).bytes), audio);
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests[1].init.headers.Authorization, undefined);
+  }
+  for (const fields of [{ call: { call_id: eventId } }, { call_id: eventId }, { call: {} }]) {
+    const f = fixture({ metadata: { ...metadata, ...fields } });
+    await assert.rejects(f.provider.download({ providerCallId: callId }), errorIs("CORRELATION"));
+    assert.equal(f.requests.length, 1);
+  }
+  for (const fields of [{ data: validMetadata() }, { call: { call_id: callId, url: validMetadata().url } }]) {
+    const f = fixture({ metadata: { ...metadata, ...fields } });
+    await assert.rejects(f.provider.download({ providerCallId: callId }), errorIs("INVALID_MEDIA"));
+    assert.equal(f.requests.length, 1);
+  }
+});
+
 test("invalid signed URL authority, expiry, filename, size or hash is rejected before any blob request", async () => {
   for (const patch of [
     ...["https://unlisted.example/private", "https://recordings.vendor.example.evil.example/private", "http://recordings.vendor.example/private",
