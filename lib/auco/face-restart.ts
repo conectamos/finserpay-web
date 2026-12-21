@@ -1,8 +1,9 @@
 import "server-only";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import prisma from "@/lib/prisma";
-import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { readFinancingTermsSeal, type FinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
+import { resolveActivationFirstPaymentDate } from "@/lib/credit-factory";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
@@ -104,6 +105,16 @@ function additionalCaptureSource(row: Selected, prior: Receipt) {
   return {eventKey:row.incompleteApprovalKey,approvedAt,contactAt,firstRestart};
 }
 
+function firstPaymentChangeForRestart(prior: FinancingTermsSeal, current: FinancingTermsSeal) {
+  const { fechaPrimerPago: previous, ...priorTerms } = prior.snapshot;
+  const { fechaPrimerPago: next, ...currentTerms } = current.snapshot;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(previous) || !/^\d{4}-\d{2}-\d{2}$/.test(next) || next <= previous) return null;
+  if (Object.keys(priorTerms).length !== Object.keys(currentTerms).length ||
+      Object.keys(priorTerms).some(key => !Object.hasOwn(currentTerms, key) ||
+        priorTerms[key as keyof typeof priorTerms] !== currentTerms[key as keyof typeof currentTerms])) return null;
+  return { previous, next, priorChecksum: prior.checksum, newChecksum: current.checksum };
+}
+
 async function inspect(id: number) {
   if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
@@ -140,11 +151,25 @@ async function inspect(id: number) {
 
   const draft = await prepare(id, prior);
   const seal = readFinancingTermsSeal(prior.snapshot.financialTermsSeal);
-  if (!seal || seal.checksum !== readFinancingTermsSeal(draft.snapshot.financialTermsSeal)?.checksum ||
+  const currentSeal = readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
+  if (!seal || !currentSeal ||
       draft.fingerprint !== prior.fingerprint || draft.signer.identification !== prior.documentNumber ||
       draft.signer.name !== prior.fullName || draft.signer.phone !== prior.phone ||
       draft.signer.email !== prior.email || seal.snapshot.folio !== prior.snapshot.aucoFolio ||
       seal.snapshot.documento !== prior.documentNumber) return unavailable();
+  const firstPaymentChange = additional && firstPaymentChangeForRestart(seal, currentSeal);
+  if (seal.checksum !== currentSeal.checksum && (!firstPaymentChange ||
+      (row.payload as Record<string, unknown>).fechaPrimerPago !== firstPaymentChange.previous ||
+      prior.snapshot.fechaPrimerPago !== firstPaymentChange.previous ||
+      draft.snapshot.fechaPrimerPago !== firstPaymentChange.next)) {
+    return unavailable("Las condiciones del crédito cambiaron. Revisa el plan de pagos antes de solicitar una nueva captura.");
+  }
+  const refreshedTerms = firstPaymentChange && {
+    change: firstPaymentChange,
+    frequency: currentSeal.snapshot.frecuenciaPago,
+    fingerprint: fingerprint({ ...row, payload: { ...(row.payload as Record<string, unknown>), fechaPrimerPago: firstPaymentChange.next } }),
+    snapshot: { ...prior.snapshot, fechaPrimerPago: firstPaymentChange.next, financialTermsSeal: currentSeal },
+  };
 
   const api = createAucoCreditClient(keys);
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
@@ -153,7 +178,7 @@ async function inspect(id: number) {
     if (await hasAlerts(prisma,row,additional.firstRestart) ||
         !await api.inspectIncompleteApprovedFace(input,additional.contactAt,additional.approvedAt)) return unavailable();
     return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
-      recovery:"ADDITIONAL_CAPTURE" as const,allowAlternatePhone:false,additional};
+      recovery:"ADDITIONAL_CAPTURE" as const,allowAlternatePhone:false,additional,refreshedTerms};
   }
   let recovery: keyof typeof reasons = source;
   let allowAlternatePhone = false;
@@ -179,12 +204,12 @@ async function inspect(id: number) {
     }
     recovery = "OCR_RECAPTURE";
   }
-  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone, additional:null };
+  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone, additional:null, refreshedTerms:null };
 }
 
 type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
 
-function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional }: Eligible, actorId: number, expiresAt: number) {
+function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional, refreshedTerms }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
@@ -192,6 +217,7 @@ function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additiona
       row.faceHash, row.state, row.source, recovery, row.draftVersion, prior.fingerprint, phone, expiresAt,
       ...(recovery === "OCR_RECAPTURE" ? [row.ocrManualKey] : []),
       ...(additional ? [additional.eventKey,additional.firstRestart.ocrManualKey,additional.firstRestart.previousFaceHash] : []),
+      ...(refreshedTerms ? [refreshedTerms.change] : []),
       ...(allowAlternatePhone ? ["alternate-phone", row.technicalBlockKey] : [])])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
@@ -202,17 +228,21 @@ export async function inspectAucoFaceRestart(id: number, actorId: number) {
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return unavailable();
+  const change = current.refreshedTerms?.change;
   return { available: true, reason: reasons[current.recovery], suffix: current.phone.slice(-4),
     ...(current.allowAlternatePhone ? { allowAlternatePhone: true as const } : {}),
+    ...(change ? { firstPaymentChange: { previous: change.previous, next: change.next } } : {}),
     proof: makeProof(current, actorId, expiresAt) };
 }
 
-async function reserve({ row, additional }: Eligible, next: Receipt, expiresAt: number) {
+async function reserve({ row, additional, refreshedTerms }: Eligible, next: Receipt, expiresAt: number) {
   const sealed = sealReceipt({ ...row, state: "FACE_RESERVED", revision: row.revision + 1 }, next);
   const saved = await prisma.$transaction(async tx => {
     // Match the webhook receiver's lock and start the reservation with a fresh view of the inbox.
     await lockAucoNotices(tx, [row.faceHash,additional?.firstRestart.previousFaceHash]);
     if (additional && await hasAlerts(tx,{...row,faceHash:null},next.faceRestart)) throw changed();
+    if (refreshedTerms && resolveActivationFirstPaymentDate({frequency:refreshedTerms.frequency}).dateKey !==
+        refreshedTerms.change.next) throw changed();
     const [result] = await tx.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
@@ -229,20 +259,25 @@ async function reserve({ row, additional }: Eligible, next: Receipt, expiresAt: 
         AND ${sourceForRestart}=$9 AND ($10::text IS NULL OR ${ocrManualKey}=$10)
         AND ($11::text IS NULL OR ${technicalBlockKey}=$11)
       RETURNING p.*
+    ), updated_date AS (
+      UPDATE public."CreditoBorrador" d
+      SET payload=jsonb_set(d.payload, '{fechaPrimerPago}', to_jsonb($13::text)), "updatedAt"=clock_timestamp()
+      FROM reserved r WHERE d.id=r."draftId" AND $13::text IS NOT NULL
+      RETURNING d.id
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM reserved
-    ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed,
+    ) SELECT * FROM reserved WHERE $13::text IS NULL OR EXISTS (SELECT 1 FROM updated_date)`, row.draftId, row.draftVersion, sealed,
       row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source,
       additional ? null : next.faceRestart?.ocrManualKey ?? null,
-      next.faceRestart?.technicalBlockKey ?? null, additional?.eventKey ?? null);
+      next.faceRestart?.technicalBlockKey ?? null, additional?.eventKey ?? null, refreshedTerms?.change.next ?? null);
+    if (!result || result.revision !== row.revision + 1) throw changed();
     return result;
   });
-  if (!saved || saved.revision !== row.revision + 1) throw changed();
   return saved;
 }
 
-export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string) {
+export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string, confirmedFirstPaymentDate?: string) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0 || !/^\d{13}\.[a-f0-9]{64}$/.test(proof)) throw changed();
   if (alternatePhone !== undefined && !/^3\d{9}$/.test(alternatePhone)) throw changed();
   const expiresAt = Number(proof.slice(0, 13));
@@ -253,7 +288,8 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     const current = await inspect(id);
     if (!current.available || expiresAt > current.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
-    const { row, prior, phone, reference, keys, api, additional } = current;
+    const { row, prior, phone, reference, keys, api, additional, refreshedTerms } = current;
+    if (confirmedFirstPaymentDate !== refreshedTerms?.change.next) throw changed();
     const nextPhone = alternatePhone === undefined ? phone : "+57" + alternatePhone;
     if (alternatePhone !== undefined && (!current.allowAlternatePhone || !row.technicalBlockKey || nextPhone === phone)) {
       throw changed();
@@ -275,8 +311,8 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       channel: "whatsapp",
       startedAt: at,
       contactAuthorizedAt: at,
-      fingerprint: prior.fingerprint,
-      snapshot: prior.snapshot,
+      fingerprint: refreshedTerms?.fingerprint ?? prior.fingerprint,
+      snapshot: refreshedTerms?.snapshot ?? prior.snapshot,
       phone: prior.phone,
       email: prior.email,
       fullName: prior.fullName,
@@ -285,7 +321,8 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       faceRestart: additional ? {
         ...additional.firstRestart,
         additionalCapture: {actorId,at,previousFaceHash:row.faceHash,previousReference:reference,
-          previousRevision:row.revision,previousSealed:row.sealed,approvedEventKey:additional.eventKey},
+          previousRevision:row.revision,previousSealed:row.sealed,approvedEventKey:additional.eventKey,
+          ...(refreshedTerms ? { firstPaymentChange: refreshedTerms.change } : {})},
       } : {
         ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
         ...(current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),

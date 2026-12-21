@@ -378,6 +378,7 @@ const contract = await load("credit-amortization-contract");
 const evidence = await load("auco/evidence");
 const errors = await load("credit-approval-errors");
 const { calculateFrenchAmortization } = await load("credit-amortization");
+const { addPaymentFrequency } = await load("credit-factory");
 
 test("la ruta de reintento exige sesión nominal, origen y confirmación ligados a la solicitud", async () => {
   const site = "https://finser.test";
@@ -419,6 +420,8 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
   }, { Response });
   const confirmed = JSON.stringify({ proof, confirm: true });
   const confirmedAlternate = { proof, confirm: true, alternatePhone, sameCustomer: true };
+  const firstPayment = "2027-01-15";
+  const confirmedDate = { proof, confirm: true, confirmedFirstPaymentDate: firstPayment };
   async function request(method, { id = "71", suffix = "", body = confirmed, headers = {} } = {}) {
     const target = site + "/api/aprobaciones/centro/auco/" + id + "/nuevo-intento" + suffix;
     const response = await route[method](new Request(target, { method,
@@ -458,6 +461,9 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
     [{ body: JSON.stringify({ ...confirmedAlternate, alternatePhone: "+57" + alternatePhone }) }, 400],
     [{ body: JSON.stringify({ ...confirmedAlternate, alternatePhone: "399000000" }) }, 400],
     [{ body: JSON.stringify({ ...confirmedAlternate, confirm: false }) }, 400],
+    [{ body: JSON.stringify({ ...confirmedDate, confirmedFirstPaymentDate: "15/01/2027" }) }, 400],
+    [{ body: JSON.stringify({ ...confirmedDate, confirmedFirstPaymentDate: "2027-02-30" }) }, 400],
+    [{ body: JSON.stringify({ ...confirmedAlternate, confirmedFirstPaymentDate: firstPayment }) }, 400],
     [{ body: " ".repeat(200) + confirmed }, 400],
   ]) {
     for (const suffix of ["", signature]) {
@@ -466,13 +472,17 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
   }
   const alternateBody = JSON.stringify(confirmedAlternate);
   assert.equal((await request("POST", { suffix: signature, body: alternateBody })).status, 400);
+  const dateBody = JSON.stringify(confirmedDate);
+  assert.equal((await request("POST", { suffix: signature, body: dateBody })).status, 400);
   assert.deepEqual(calls, []);
   assert.deepEqual(await (await request("GET")).json(), {
     available: true, suffix: "0000", proof, allowAlternatePhone: true,
   });
   assert.deepEqual(await (await request("POST")).json(), { state: "FACE_PENDING" });
   assert.deepEqual(await (await request("POST", { body: alternateBody })).json(), { state: "FACE_PENDING" });
-  assert.deepEqual(calls, [["inspect", 71, 17], ["restart", 71, 17, proof], ["restart", 71, 17, proof, alternatePhone]]);
+  assert.deepEqual(await (await request("POST", { body: dateBody })).json(), { state: "FACE_PENDING" });
+  assert.deepEqual(calls, [["inspect", 71, 17], ["restart", 71, 17, proof], ["restart", 71, 17, proof, alternatePhone],
+    ["restart", 71, 17, proof, undefined, firstPayment]]);
   calls.length = 0;
   assert.deepEqual(await (await request("GET", { suffix: signature })).json(), { available: true, suffix: "0001", proof });
   assert.deepEqual(await (await request("POST", { suffix: signature })).json(), { state: "SIGN_PENDING" });
@@ -483,18 +493,20 @@ function draftFixture() {
   const { row, credit } = aucoFolioFixture();
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei };
-  const financialTermsSeal = contract.createFinancingTermsSeal({
+  const sealFor = (fechaPrimerPago, changes = {}) => contract.createFinancingTermsSeal({
     folio: credit.folio, documento: row.clienteDocumento,
     contrato: { ...row.payload, tipoDocumento: row.payload.clienteTipoDocumento },
     amortizacion: calculateFrenchAmortization({
       calculoVersion: credit.calculoVersion, valorVenta: credit.valorEquipoTotal, cuotaInicial: credit.cuotaInicial,
-      numeroCuotas: credit.plazoMeses, frecuenciaPago: credit.frecuenciaPago, fechaPrimerPago: credit.fechaPrimerPago,
+      numeroCuotas: credit.plazoMeses, frecuenciaPago: credit.frecuenciaPago, fechaPrimerPago,
       tasaInteresEa: credit.tasaInteresEa, fianzaCuotaPorcentaje: credit.fianzaCuotaPorcentaje,
-      seguroCuotaPorcentaje: credit.seguroCuotaPorcentaje,
+      seguroCuotaPorcentaje: credit.seguroCuotaPorcentaje, ...changes,
     }),
     parametros: { fianzaTotalPorcentaje: 75, fianzaModalidad: "TOTAL_CREDITO", fianzaFuente: "TEST",
       tasaPeriodoDecimales: 12, redondeoComercial: { modo: "PISO", multiplo: 50 } },
   });
+  const financialTermsSeal = sealFor(credit.fechaPrimerPago);
+  draft.payload.fechaPrimerPago = financialTermsSeal.snapshot.fechaPrimerPago;
   const startedAt = Date.now() - 10000;
   const receipt = {
     startedAt, actorId: row.usuarioId, contactAuthorizedAt: startedAt, channel: "whatsapp",
@@ -507,7 +519,7 @@ function draftFixture() {
     signer: { phone: receipt.phone, identification: receipt.documentNumber, name: receipt.fullName, email: receipt.email },
     render: async () => assert.fail("El reintento facial no prepara un folio"),
   };
-  return { draft, receipt, prepared };
+  return { draft, receipt, prepared, sealFor };
 }
 
 test("un nuevo intento se reserva y envía una vez en el borrador existente", async t => {
@@ -525,7 +537,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     CREATE TABLE "Credito" (id integer PRIMARY KEY);
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, "estado" text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
-      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz,
+      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now(), "expiresAt" timestamptz,
       "closedAt" timestamptz, "closedReason" text);
     CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
     CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);
@@ -537,7 +549,8 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const sqlClient = client => ({ async $queryRawUnsafe(sql, ...values) { return (await client.query(sql, values)).rows; } });
   const prisma = { ...sqlClient(db), $transaction: callback => db.transaction(tx => callback(sqlClient(tx))) };
   const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
-  const { draft, receipt, prepared } = draftFixture();
+  const draftRow = async () => (await db.query('SELECT * FROM "CreditoBorrador"')).rows[0];
+  const { draft, receipt, prepared, sealFor } = draftFixture();
   const id = draft.id;
   const actor = 72;
   const calls = [];
@@ -557,6 +570,8 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let expectedPhone = receipt.phone;
   let finalBlockChecks = 0;
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
+  let currentPrepared = prepared;
+  let reservationDate;
   async function setup(change = {}, phase = "REVIEW") {
     calls.length = 0;
     locked = providerFailure = closeBeforeReservation = alertBeforeReservation = false;
@@ -574,6 +589,8 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     incompleteReady = true;
     duringAuthorization = undefined;
     clockOffset = 0;
+    currentPrepared = prepared;
+    reservationDate = prepared.snapshot.fechaPrimerPago;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
@@ -642,6 +659,10 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const service = compile("face-restart", {
     "server-only": {}, "node:crypto": crypto,
     "@/lib/prisma": { default: prisma }, "@/lib/credit-amortization-contract": contract,
+    "@/lib/credit-factory": { resolveActivationFirstPaymentDate: ({ frequency }) => {
+      assert.equal(frequency, currentPrepared.snapshot.frecuenciaPago);
+      return { dateKey: reservationDate };
+    } },
     "@/lib/credit-approval-errors": errors,
     "@/lib/firmaseguro-storage": { tryAcquireSolicitudOperationLock: async () => {
       if (locked) return null;
@@ -650,7 +671,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     } },
     "./record": record, "./evidence": evidence, "./client": { createAucoCreditClient: () => api },
     "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
-    "./draft": { prepare: async () => prepared },
+    "./draft": { prepare: async () => ({ ...currentPrepared, fingerprint: record.fingerprint(await draftRow()) }) },
     "./server": { confirmOrganization: async () => {
       await duringAuthorization?.();
       if (closeBeforeReservation) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
@@ -662,6 +683,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   }, { process, Error, Date: class extends Date { static now() { return Date.now() + clockOffset; } } });
   const inspect = () => service.inspectAucoFaceRestart(id, actor);
   const restart = (proof, user = actor) => service.restartAucoFace(id, user, proof);
+  const restartWithDate = (proof, date) => service.restartAucoFace(id, actor, proof, undefined, date);
   const restartAlternate = (proof, options = {}) =>
     service.restartAucoFace(id, options.actor ?? actor, proof, options.phone ?? alternatePhone);
 
@@ -676,6 +698,18 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const addHistoricalInvalidation = hash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
     VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("invalidación tardía:" + hash), hash]);
+
+  function recomputeTerms(periods, changes) {
+    const previousDate = prepared.snapshot.fechaPrimerPago;
+    const previous = new Date(previousDate + "T12:00:00Z");
+    const earlier = new Date(Date.UTC(previous.getUTCFullYear(), previous.getUTCMonth() - (previous.getUTCDate() === 2 ? 1 : 0),
+      previous.getUTCDate() === 2 ? 17 : 2, 12));
+    const date = periods < 0 ? earlier : addPaymentFrequency(previous, prepared.snapshot.frecuenciaPago, periods);
+    const financialTermsSeal = sealFor(date, changes);
+    reservationDate = financialTermsSeal.snapshot.fechaPrimerPago;
+    currentPrepared = { ...prepared, snapshot: { ...prepared.snapshot, fechaPrimerPago: reservationDate, financialTermsSeal } };
+    return reservationDate;
+  }
 
   async function setupAdditionalCapture() {
     const first = await setup();
@@ -750,6 +784,98 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     assert.equal(await evidence.hasAlerts(prisma, latest, captured.faceRestart), true);
   });
 
+  await t.test("la fecha de pago posterior requiere confirmación exacta y se actualiza con la reserva", async () => {
+    const { incomplete, prior } = await setupAdditionalCapture();
+    clockOffset = 25 * 60 * 60 * 1000;
+    const originalDraft = await draftRow();
+    const unchanged = await inspect();
+    assert.equal(unchanged.available, true);
+    assert.equal(unchanged.firstPaymentChange, undefined);
+    const previous = prior.snapshot.fechaPrimerPago;
+    await assert.rejects(restartWithDate(unchanged.proof, previous), /solicitud cambió/);
+    const next = recomputeTerms(1);
+    const amendedSnapshot = currentPrepared.snapshot;
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    assert.equal(offer.allowAlternatePhone, undefined);
+    assert.equal(offer.firstPaymentChange.previous, previous);
+    assert.equal(offer.firstPaymentChange.next, next);
+    assert.deepEqual(Object.keys(offer.firstPaymentChange).sort(), ["next", "previous"]);
+    const { financialTermsSeal: originalSeal } = prior.snapshot;
+    const { financialTermsSeal: currentSeal } = amendedSnapshot;
+    assert.notEqual(originalSeal.checksum, currentSeal.checksum);
+    assert.deepEqual(currentSeal.snapshot, { ...originalSeal.snapshot, fechaPrimerPago: next });
+
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    await assert.rejects(restartWithDate(offer.proof, previous), /solicitud cambió/);
+    await assert.rejects(restartWithDate(unchanged.proof, next), /solicitud cambió/);
+    const anotherDate = recomputeTerms(2);
+    await assert.rejects(restartWithDate(offer.proof, anotherDate), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), incomplete);
+    assert.deepEqual(await draftRow(), originalDraft);
+
+    recomputeTerms(1);
+    duringAuthorization = () => { reservationDate = anotherDate; };
+    await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), incomplete);
+    assert.deepEqual(await draftRow(), originalDraft);
+    duringAuthorization = undefined;
+    recomputeTerms(1);
+    const results = await Promise.allSettled([restartWithDate(offer.proof, next), restartWithDate(offer.proof, next)]);
+    assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(results.find(result => result.status === "fulfilled").value.state, "FACE_PENDING");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phone, prior.destination.phone);
+    const amendedDraft = await draftRow();
+    assert.deepEqual(amendedDraft.payload, { ...originalDraft.payload, fechaPrimerPago: next });
+    const row = await processRow();
+    assert.equal(row.docHash, null);
+    const updated = record.openReceipt(row);
+    assert.equal(updated.fingerprint, record.fingerprint(amendedDraft));
+    assert.notEqual(updated.fingerprint, prior.fingerprint);
+    assert.deepEqual(updated.snapshot, amendedSnapshot);
+    assert.equal(updated.identityAt, undefined);
+    const archived = updated.faceRestart.additionalCapture;
+    assert.equal(archived.previousSealed, incomplete.sealed);
+    assert.deepEqual(record.openReceipt({ ...incomplete, sealed: archived.previousSealed }), prior);
+    assert.deepEqual(archived.firstPaymentChange, {
+      previous, next, priorChecksum: originalSeal.checksum, newChecksum: currentSeal.checksum,
+    });
+    await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
+    assert.equal(calls.length, 1);
+  });
+
+  await t.test("la recaptura rechaza una fecha anterior, montos distintos y fechas fuera de ese caso", async () => {
+    for (const [label, offset, changes] of [
+      ["fecha retroactiva", -1],
+      ["precio", 1, { valorVenta: draft.payload.valorEquipoTotal + 1000 }],
+      ["cuota inicial", 1, { cuotaInicial: draft.payload.cuotaInicial - 1000 }],
+      ["tasa", 1, { tasaInteresEa: 35 }],
+    ]) {
+      const { incomplete } = await setupAdditionalCapture();
+      const offer = await inspect();
+      assert.equal(offer.available, true);
+      const beforeDraft = await draftRow();
+      const next = recomputeTerms(offset, changes);
+      assert.equal((await inspect()).available, false, label);
+      await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/, label);
+      assert.equal(calls.length, 0);
+      assert.deepEqual(await processRow(), incomplete);
+      assert.deepEqual(await draftRow(), beforeDraft);
+    }
+
+    const ordinary = await setup();
+    const offer = await inspect();
+    await assert.rejects(restartWithDate(offer.proof, prepared.snapshot.fechaPrimerPago), /solicitud cambió/);
+    const next = recomputeTerms(1);
+    await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
+    assert.equal((await inspect()).available, false);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), ordinary);
+  });
+
   await t.test("la captura adicional conserva los bloqueos por evidencia, borrador alterado y avisos concurrentes", async () => {
     for (const [label, change] of [
       ["respuesta sin evidencia suficiente", () => { incompleteReady = false; }],
@@ -819,10 +945,11 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       "@/lib/credit-amortization-contract": contract,
       "./record": record, "./evidence": evidence, "./production-webhook": hooks,
     });
-    for (const withAlert of [false, true]) {
+    for (const [withAlert, withNewDate] of [[false, false], [true, false], [false, true]]) {
       const { incomplete } = await setupAdditionalCapture();
+      const next = withNewDate ? recomputeTerms(1) : undefined;
       const { proof } = await inspect();
-      assert.equal((await restart(proof)).state, "FACE_PENDING");
+      assert.equal((await (next ? restartWithDate(proof, next) : restart(proof))).state, "FACE_PENDING");
       const row = await processRow();
       const value = record.openReceipt(row);
       const key = hooks.manualFaceKey(row.faceHash);
@@ -831,7 +958,8 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
         VALUES ($1,'veriface',$2,'VALIDATED',true,true)`, [key, row.faceHash]);
       const decision = { digest: record.digest("validación manual de la tercera captura"),
         firstAttemptAt: value.contactAuthorizedAt, lastAttemptAt: value.contactAuthorizedAt };
-      const result = await resumeManualFace(row, value, prepared, {
+      const verifiedDraft = { ...currentPrepared, fingerprint: record.fingerprint(await draftRow()) };
+      const result = await resumeManualFace(row, value, verifiedDraft, {
         inspectManualFace: async input => {
           assert.equal(input.code, value.face);
           assert.equal(input.reference, value.destination.reference);
@@ -850,6 +978,32 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
         assert.equal(result.receipt.manualFace.digest, decision.digest);
         assert.deepEqual(result.receipt.faceRestart, value.faceRestart);
         assert.equal(notice.needsReview, false);
+        if (next) {
+          assert.equal(verifiedDraft.snapshot.fechaPrimerPago, next);
+          const { transition } = await load("auco/flow");
+          const pdf = Buffer.from("%PDF-TEST-" + next);
+          let uploads = 0;
+          const advanced = await transition({ ...result, action: "refresh", actorId: actor,
+            draft: { ...verifiedDraft, render: async () => ({
+              bytes: pdf, sha256: record.digest(pdf), fileName: "folio-de-prueba.pdf",
+              folio: verifiedDraft.snapshot.aucoFolio, position: [],
+            }) },
+          }, {
+            api: { inspectManualFace: async () => decision, uploadDocument: async input => {
+              uploads++;
+              assert.deepEqual(input.pdf, pdf);
+              assert.equal(input.phone, value.destination.phone);
+              return { code: "E".repeat(10), signerId: "11" };
+            } },
+            whatsapp: true, authorize: async () => {},
+            save: (target, state, data) => evidence.writeReceipt(prisma, target, state, data),
+            alerted: target => evidence.hasAlerts(prisma, target, value.faceRestart),
+            verify: async () => assert.fail("El cliente todavía no ha firmado"),
+          });
+          assert.equal(advanced.state, "SIGN_PENDING");
+          assert.equal(uploads, 1);
+          assert.equal(record.openReceipt(await processRow()).snapshot.fechaPrimerPago, next);
+        }
       }
       assert.equal(calls.length, 1);
     }

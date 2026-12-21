@@ -46,6 +46,7 @@ export type Receipt = {
       previousRevision: number;
       previousSealed: string;
       approvedEventKey: string;
+      firstPaymentChange?: { previous: string; next: string; priorChecksum: string; newChecksum: string };
     };
   };
   identityAt?: number;
