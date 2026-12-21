@@ -23,7 +23,9 @@ async function requestTarget(request: Request, context: Context) {
   return { id: Number(id), signature: url.search === "?etapa=firma" };
 }
 
-async function readConfirmation(request: Request, signature: boolean): Promise<{ proof: string; alternatePhone?: string }> {
+async function readConfirmation(request: Request, signature: boolean): Promise<{
+  proof: string; alternatePhone?: string; confirmedFirstPaymentDate?: string;
+}> {
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "") ||
       Number(request.headers.get("content-length")) > 192) throw invalid();
   const reader = request.body.getReader();
@@ -42,6 +44,13 @@ async function readConfirmation(request: Request, signature: boolean): Promise<{
         !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof)) throw invalid();
     const count = Object.keys(data).length;
     if (count === 2) return { proof: data.proof };
+    if (!signature && count === 3 && typeof data.confirmedFirstPaymentDate === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(data.confirmedFirstPaymentDate)) {
+      const day = new Date(`${data.confirmedFirstPaymentDate}T00:00:00.000Z`);
+      if (Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === data.confirmedFirstPaymentDate) {
+        return { proof: data.proof, confirmedFirstPaymentDate: data.confirmedFirstPaymentDate };
+      }
+    }
     if (signature || count !== 4 || data.sameCustomer !== true ||
         typeof data.alternatePhone !== "string" || !/^3\d{9}$/.test(data.alternatePhone)) throw invalid();
     return { proof: data.proof, alternatePhone: data.alternatePhone };
@@ -73,10 +82,13 @@ export async function POST(request: Request, context: Context) {
       throw new CreditApprovalError("INVALID_ORIGIN", "Origen no permitido.", 403);
     }
     const { id, signature } = await requestTarget(request, context);
-    const { proof, alternatePhone } = await readConfirmation(request, signature);
+    const { proof, alternatePhone, confirmedFirstPaymentDate } = await readConfirmation(request, signature);
     if (signature) {
       const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await sendAucoSignatureReminder(id, actor.id, proof));
+    }
+    if (confirmedFirstPaymentDate) {
+      return json(await restartAucoFace(id, actor.id, proof, undefined, confirmedFirstPaymentDate));
     }
     return json(await (alternatePhone
       ? restartAucoFace(id, actor.id, proof, alternatePhone)

@@ -121,7 +121,10 @@ function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
   return "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas.";
 }
 
-type FaceRestartOffer = { suffix: string; proof: string; signal: AbortSignal; url: string; allowAlternatePhone: boolean };
+type FaceRestartOffer = {
+  suffix: string; proof: string; signal: AbortSignal; url: string; allowAlternatePhone: boolean;
+  firstPaymentChange?: { previousLabel: string; nextLabel: string; next: string };
+};
 type FaceRestartProps = {
   draftId: number;
   signature?: boolean;
@@ -134,6 +137,14 @@ type FaceRestartProps = {
 function faceRestartMessage(value: unknown) {
   return typeof value === "string" && value.trim().length <= 250 &&
     !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value.trim() : "";
+}
+
+const paymentDateFormat = new Intl.DateTimeFormat("es-CO", { dateStyle: "long", timeZone: "UTC" });
+
+function paymentDateLabel(value: unknown) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? paymentDateFormat.format(date) : null;
 }
 
 export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, disabled, onBusyChange, onUpdated }: FaceRestartProps) {
@@ -181,10 +192,20 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, disa
             typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix) ||
             typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
             Number(data.proof.slice(0, 13)) <= Date.now()) throw new Error();
+        let firstPaymentChange: FaceRestartOffer["firstPaymentChange"];
+        if (data.firstPaymentChange !== undefined) {
+          const change = data.firstPaymentChange;
+          const previousLabel = paymentDateLabel(change?.previous);
+          const nextLabel = paymentDateLabel(change?.next);
+          if (signature || redirectFolio || data.allowAlternatePhone === true || !previousLabel || !nextLabel ||
+              change.previous === change.next) throw new Error();
+          firstPaymentChange = { previousLabel, nextLabel, next: change.next };
+        }
         setMessage(faceRestartMessage(data.reason));
         setOffer({
           suffix: data.suffix, proof: data.proof, signal: request.signal, url,
           allowAlternatePhone: !signature && !redirectFolio && data.allowAlternatePhone === true,
+          firstPaymentChange,
         });
       } catch {
         if (!request.signal.aborted) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
@@ -261,6 +282,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, disa
     const body = redirectFolio ? { proof: offer.proof, phone, sameCustomer: true, confirm: true } : {
       proof: offer.proof, confirm: true,
       ...(useAlternate && { alternatePhone: phone, sameCustomer: true }),
+      ...(offer.firstPaymentChange && { confirmedFirstPaymentDate: offer.firstPaymentChange.next }),
     };
     try {
       const response = await fetch(url, {
@@ -349,8 +371,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, disa
         ? `AUCO anulará el enlace de firma del WhatsApp terminado en ${offer.suffix}. El folio original quedará en el expediente. El cliente recibirá una nueva validación facial en el WhatsApp terminado en ${phone.slice(-4)} y deberá tomar nuevas fotos. Después de verificar la identidad, AUCO enviará el folio para firma a ese chat. La nueva validación y el envío pueden consumir procesos adicionales.`
         : signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
+        : offer.firstPaymentChange
+        ? `La fecha del primer pago cambia del ${offer.firstPaymentChange.previousLabel} al ${offer.firstPaymentChange.nextLabel}. Confirma que el cliente aceptó la nueva fecha y autorizó repetir la captura. AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix}. El cliente deberá fotografiar ambas caras de la cédula y tomarse una selfie.`
         : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`}
-      confirmLabel="Confirmar y enviar"
+      confirmLabel={offer.firstPaymentChange ? "Confirmar aceptación y enviar" : "Confirmar y enviar"}
       busy={phase === "sending" || disabled}
       onCancel={cancel}
       onConfirm={() => void send()} />}
