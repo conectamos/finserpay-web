@@ -95,6 +95,16 @@ export async function previousIdentityHasAlert(db:Db,faceHash:string) {
   return row?.found!==false;
 }
 
+export async function finalFaceNoticeAt(db:Db,row:Row): Promise<number|null> {
+  if (!row.faceHash) return null;
+  const eventKey=digest(JSON.stringify(["auco-v1","veriface",row.faceHash,"APPROVED",true,"",false]));
+  const [notice]=await db.$queryRawUnsafe<{receivedAt:Date|null}[]>(`
+    SELECT CASE WHEN count(*)=1 THEN max("receivedAt") FILTER (WHERE
+      kind='veriface' AND status='APPROVED' AND finished IS TRUE AND NOT "needsReview" AND "eventKey"=$2)
+    END AS "receivedAt" FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,row.faceHash,eventKey);
+  return notice?.receivedAt?.getTime() ?? null;
+}
+
 export async function hasPortalFaceNotice(db:Db, row:Row, decision:NonNullable<Receipt["portalFace"]>) {
   if (!row.faceHash || !/^[a-f0-9]{64}$/.test(decision.eventKey) ||
       !Number.isSafeInteger(decision.approvedNoticeAt)) return false;
@@ -159,7 +169,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture)) {
+  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);
@@ -173,6 +183,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
+    (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`

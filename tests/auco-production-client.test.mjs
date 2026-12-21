@@ -174,6 +174,112 @@ test("una aprobación incompleta solo acredita que se puede solicitar una captur
     call.headers.Authorization === keys.puk));
 });
 
+test("la aprobación final usa dos componentes exactos del OCR sin depender de fotos", async () => {
+  const { client, calls, replies, contactAt, approvedNoticeAt, incomplete } = incompleteFaceFixture();
+  const input = { ...whatsappFace, name: "ANA MARIA LOPEZ PEREZ" };
+  const parts = { given: ["ANA", "MARIA"], surnames: ["LOPEZ", "PEREZ"] };
+  const reading = (givenNames, surname) => ({
+    givenNames, surname, documentNumber: person.documentNumber,
+    name: givenNames + " " + surname, fullName: surname + " " + givenNames,
+  });
+  const response = (ocrData, name = input.name) => ({
+    ...incomplete, name, finish: undefined, ocrData,
+    attempts: [
+      { successful: false, date: contactAt + 1000,
+        errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_document" }] },
+      { successful: true, date: contactAt + 2000, identificationCardData: ocrData },
+    ],
+  });
+  const inspect = (nameParts = parts, target = input) =>
+    client.inspectFinalFaceApproval(target, contactAt, approvedNoticeAt, nameParts);
+  for (const [given, surname] of [
+    ["ANA MARIA", "ORTEGA RUIZ"],
+    ["ROSA LAURA", "LOPEZ PEREZ"],
+    ["ROSA MARIA", "LOPEZ RUIZ"],
+  ]) {
+    replies["GET /veriface"] = response(reading(given, surname));
+    const proof = await inspect();
+    assert.match(proof.digest, /^[a-f0-9]{64}$/);
+    assert.equal(proof.approvedAt, contactAt + 2000);
+    assert.deepEqual(Object.keys(proof).sort(), ["approvedAt", "digest"]);
+  }
+  for (const ocr of [
+    { givenNames: "ANA MARIA", documentNumber: person.documentNumber, name: "ANA MARIA" },
+    { surname: "LOPEZ PEREZ", documentNumber: person.documentNumber, fullName: "LOPEZ PEREZ" },
+    reading("ANA MARIA", "ORTEGA"),
+    reading("ROSA", "LOPEZ PEREZ"),
+    reading("ANA", "LOPEZ"),
+  ]) {
+    replies["GET /veriface"] = response(ocr);
+    assert.ok(await inspect(), JSON.stringify(ocr));
+  }
+
+  const baseline = response(reading("ANA MARIA", "ORTEGA RUIZ"));
+  replies["GET /veriface"] = baseline;
+  const proof = await inspect();
+  const [failed, approved] = baseline.attempts;
+  replies["GET /veriface"] = { ...baseline, attempts: [
+    { ...approved, identificationCardFront: "https://evidence.invalid/unread", photo: null }, failed,
+  ] };
+  assert.equal((await inspect()).digest, proof.digest);
+  assert.equal(await client.inspectFinalFaceApproval(input, contactAt, approvedNoticeAt), null);
+  replies["GET /veriface"] = { ...baseline, ocrData: { givenNames: "ANA MARIA", documentNumber: person.documentNumber } };
+  assert.ok(await inspect());
+  replies["GET /veriface"] = { ...baseline, attempts: [
+    { ...failed, ocrData: reading("ANA MARIAA", "OTRA PERSONA") }, approved,
+  ] };
+  assert.equal((await inspect()).digest, proof.digest);
+
+  for (const ocr of [
+    reading("ANA LUCIA", "ORTEGA RUIZ"),
+    reading("ANA ANA", "ORTEGA RUIZ"),
+    reading("LOPEZ PEREZ", "ANA MARIA"),
+    { ...baseline.ocrData, fullName: "ANA CARMEN PEREZ GOMEZ" },
+  ]) {
+    replies["GET /veriface"] = response(ocr);
+    assert.equal(await inspect(), null);
+  }
+  const repeated = { ...input, name: "ANA ANA LOPEZ PEREZ" };
+  replies["GET /veriface"] = response(reading("ANA LUCIA", "ORTEGA RUIZ"), repeated.name);
+  assert.equal(await inspect({ ...parts, given: ["ANA", "ANA"] }, repeated), null);
+  const compound = { ...input, name: "ANA MARIA DE LA CRUZ" };
+  const compoundParts = { given: ["ANA MARIA", ""], surnames: ["DE LA", "CRUZ"] };
+  replies["GET /veriface"] = response(reading("ANA MARIA", "DE LA CRUZ"), compound.name);
+  assert.ok(await inspect(compoundParts, compound));
+  replies["GET /veriface"] = response(reading("ANA MARIA", "ROSAS CRUZ"), compound.name);
+  assert.equal(await inspect(compoundParts, compound), null);
+
+  for (const change of [
+    { status: "EXPIRED" }, { status: "INVALIDATED" }, { finish: false }, { finish: true, finished: false },
+    { emailValidated: keys.creator }, { alert: "GUARDIAN" }, { signals: [{ severity: "ALERT" }] },
+    { errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+    { ocrData: { ...baseline.ocrData, documentNumber: "200000000" } }, { ocrData: null },
+    { attempts: [failed, { ...approved, identificationCardData: { ...baseline.ocrData, documentNumber: "200000000" } }] },
+    { attempts: [failed, { ...approved, identificationCardData: reading("ROSA MARIA", "LOPEZ RUIZ") }] },
+    { ocrData: { givenNames: "ANA", documentNumber: person.documentNumber }, attempts: [
+      failed, { ...approved, identificationCardData: { surname: "LOPEZ", documentNumber: person.documentNumber } },
+    ] },
+    { attempts: [{ ...failed, identificationCardData: { ...baseline.ocrData, documentNumber: "200000000" } }, approved] },
+    { attempts: [{ ...failed, ocrData: { ...baseline.ocrData, documentNumber: "200000000" } }, approved] },
+    { attempts: [{ ...failed, ocrData: { ...baseline.ocrData, alert: "GUARDIAN" } }, approved] },
+    { attempts: [{ ...failed, signals: [{ severity: "INFO" }] }, approved] },
+    { attempts: [{ ...failed, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }, approved] },
+    { attempts: [failed, { ...approved, alerts: [{ code: "GUARDIAN" }] }] },
+    { attempts: [{ ...failed, date: contactAt - 1 }, approved] },
+    { attempts: [failed, { ...approved, date: approvedNoticeAt + 60_001 }] },
+    { attempts: [failed, { ...approved, date: failed.date }] },
+    { attempts: [{ ...failed, successful: true }, approved] },
+  ]) {
+    replies["GET /veriface"] = { ...baseline, ...change };
+    assert.equal(await inspect(), null, JSON.stringify(change));
+  }
+  replies["GET /veriface"] = baseline;
+  assert.equal(await client.inspectFinalFaceApproval(input, contactAt, contactAt - 1, parts), null);
+  await assert.rejects(inspect(parts, { ...input, phone: "+573000000001" }), /AUCO_MISMATCH/);
+  assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code &&
+    call.headers.Authorization === keys.puk));
+});
+
 test("la evidencia para revisión del portal fija el frente nuevo, reverso y selfie con procedencia estable", async () => {
   const fixture = incompleteFaceFixture();
   const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved } = fixture;

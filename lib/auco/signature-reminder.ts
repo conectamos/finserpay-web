@@ -7,9 +7,9 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, hasPortalFaceNotice, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
+import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
-import { digest, fingerprint, matchesManualFace, matchesPortalFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, finalFaceNameParts, fingerprint, matchesFinalFace, matchesManualFace, matchesPortalFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
@@ -98,7 +98,13 @@ async function inspect(id: number) {
   }
   const api = createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
-  if (receipt.portalFace) {
+  if (receipt.finalFace) {
+    const { noticeAt } = receipt.finalFace;
+    if (await finalFaceNoticeAt(prisma, row) !== noticeAt) return invalid;
+    const proof = await api.inspectFinalFaceApproval({ ...person, code: face }, contactAuthorizedAt, noticeAt,
+      finalFaceNameParts(receipt.snapshot, receipt.fullName));
+    if (!matchesFinalFace(row, receipt, proof)) return invalid;
+  } else if (receipt.portalFace) {
     if (!await hasPortalFaceNotice(prisma, row, receipt.portalFace)) return invalid;
     const proof = await api.inspectPortalApprovedFace({ ...person, code: face }, contactAuthorizedAt, receipt.portalFace.approvedNoticeAt);
     if (!matchesPortalFace(row, receipt, proof)) return invalid;
@@ -168,11 +174,12 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
   const redirect = receipt.folioRedirect;
   const added = receipt.faceRestart?.additionalCapture;
-  const [saved] = await (technicalBlockKey || redirect || added ? prisma.$transaction(async tx => {
+  const [saved] = await (technicalBlockKey || redirect || added || receipt.finalFace ? prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, added ? receipt.faceRestart?.previousFaceHash : undefined,
       redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
     if ((redirect || added) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
     if (receipt.portalFace && !await hasPortalFaceNotice(tx, row, receipt.portalFace)) throw changed();
+    if (receipt.finalFace && await finalFaceNoticeAt(tx,row) !== receipt.finalFace.noticeAt) throw changed();
     return update(tx);
   }) : update(prisma));
   if (!saved || saved.revision !== row.revision + 1) throw changed();

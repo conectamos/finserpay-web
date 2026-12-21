@@ -98,6 +98,8 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     }
     await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
       VALUES ($1,'veriface',$2,'APPROVED',true,false)`,[record.digest("aviso"),row.faceHash]);
+    // This fixture exercises the legacy surname decision, without a canonical final approval.
+    assert.equal(await evidence.finalFaceNoticeAt(prisma, row), null);
   }
   const bytes = Buffer.from("%PDF-synthetic");
   const prepared = {

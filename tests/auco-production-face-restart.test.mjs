@@ -570,6 +570,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let expectedPhone = receipt.phone;
   let finalBlockChecks = 0;
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
+  let finalFaceProof;
   let currentPrepared = prepared;
   let reservationDate;
   async function setup(change = {}, phase = "REVIEW") {
@@ -587,6 +588,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     finalBlockChecks = 0;
     expectedIncomplete = undefined;
     incompleteReady = true;
+    finalFaceProof = null;
     duringAuthorization = undefined;
     clockOffset = 0;
     currentPrepared = prepared;
@@ -613,6 +615,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     return key;
   }
   const api = {
+    async inspectFinalFaceApproval() { return finalFaceProof; },
     async inspectIncompleteApprovedFace(input, contactAt, approvedNoticeAt) {
       assert.ok(expectedIncomplete, "La verificación adicional solo consulta la captura aprobada incompleta");
       assert.equal(input.code, expectedIncomplete.face);
@@ -698,6 +701,139 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const addHistoricalInvalidation = hash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
     VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("invalidación tardía:" + hash), hash]);
+
+  await t.test("la aprobación final recupera una revisión previa al folio tras una lectura de AUCO", async t => {
+    const { resumeFinalFaceReview } = compile("final-face-recovery", {
+      "server-only": {}, "@/lib/prisma": { default: prisma }, "@/lib/credit-amortization-contract": contract,
+      "./record": record, "./evidence": evidence,
+    });
+    const approvalDigest = record.digest("aprobación final sintética de AUCO");
+    let reads = 0;
+    async function pendingReview() {
+      reads = 0;
+      const row = await setup();
+      const data = record.openReceipt(row);
+      const approvedAt = data.contactAuthorizedAt + 1000;
+      const noticeAt = data.contactAuthorizedAt + 2500;
+      await db.exec('DELETE FROM "AucoWebhookInbox"');
+      await addCleanApproval(row, noticeAt);
+      return { row, data, approvedAt, noticeAt };
+    }
+    const approve = (fixture, { terms = prepared, check } = {}) => resumeFinalFaceReview(fixture.row, fixture.data, terms, {
+      async inspectFinalFaceApproval(input, contactAt, noticeAt) {
+        reads++;
+        assert.equal(input.code, fixture.data.face);
+        assert.equal(input.reference, fixture.data.destination?.reference ?? fixture.row.processUuid);
+        assert.equal(input.phone, fixture.data.destination?.phone ?? fixture.data.phone);
+        assert.equal(input.channel, "whatsapp");
+        assert.equal(input.name, fixture.data.fullName);
+        assert.equal(input.documentNumber, fixture.data.documentNumber);
+        assert.equal(contactAt, fixture.data.contactAuthorizedAt);
+        assert.equal(noticeAt, fixture.noticeAt);
+        const proof = { digest: approvalDigest, approvedAt: fixture.approvedAt };
+        return check ? check(proof) : proof;
+      },
+      async createFace() { assert.fail("Recuperar la aprobación no envía una nueva captura"); },
+      async uploadDocument() { assert.fail("Recuperar la aprobación no envía el folio"); },
+    });
+
+    await t.test("sella la aprobación y deja el folio para el flujo normal", async () => {
+      const fixture = await pendingReview();
+      finalFaceProof = { digest: approvalDigest, approvedAt: fixture.approvedAt };
+      const restartOffer = await inspect();
+      assert.equal(restartOffer.available, false);
+      assert.match(restartOffer.reason, /Revalidar con AUCO/);
+      assert.deepEqual(calls, []);
+      assert.equal((await approve(fixture))?.row.state, "FACE_APPROVED");
+      assert.equal(reads, 1);
+      const saved = await processRow();
+      assert.equal(saved.faceHash, fixture.row.faceHash);
+      assert.equal(saved.docHash, null);
+      assert.equal(saved.revision, fixture.row.revision + 1);
+      const sealed = record.openReceipt(saved);
+      assert.equal(sealed.identityAt, fixture.approvedAt);
+      assert.deepEqual(sealed.finalFace, { digest: approvalDigest, approvedAt: fixture.approvedAt, noticeAt: fixture.noticeAt });
+      assert.equal(sealed.manualFace, undefined);
+      assert.equal(sealed.portalFace, undefined);
+      assert.equal(sealed.signature, undefined);
+      assert.equal(sealed.original, undefined);
+      assert.equal(sealed.recheckedBy, undefined);
+      assert.deepEqual(sealed.snapshot, fixture.data.snapshot);
+      const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+      assert.deepEqual(audit.map(item => item.state), ["FACE_RESERVED", "FACE_PENDING", "REVIEW", "FACE_APPROVED"]);
+      assert.equal(await approve(fixture), null);
+      assert.deepEqual(await processRow(), saved);
+    });
+
+    await t.test("rechaza un aviso incierto, un historial de firma o un borrador alterado", async () => {
+      for (const [label, change] of [
+        ["sin aviso", () => db.exec('DELETE FROM "AucoWebhookInbox"')],
+        ["aviso señalado", () => db.exec('UPDATE "AucoWebhookInbox" SET "needsReview"=true')],
+        ["aviso no final", () => db.exec('UPDATE "AucoWebhookInbox" SET finished=false')],
+        ["aviso previo al contacto", fixture => db.query('UPDATE "AucoWebhookInbox" SET "receivedAt"=$1',
+          [new Date(fixture.data.contactAuthorizedAt - 1)])],
+        ["alerta adicional", fixture => addHistoricalInvalidation(fixture.row.faceHash)],
+        ["historial incompleto", fixture => db.query('DELETE FROM "AucoFactoryAudit" WHERE revision=$1', [fixture.row.revision - 1])],
+        ["folio previo", fixture => db.query('UPDATE "AucoFactoryAudit" SET state=$1 WHERE revision=$2',
+          ["SIGN_PENDING", fixture.row.revision - 1])],
+        ["borrador distinto", () => db.exec(`UPDATE "CreditoBorrador" SET payload=payload || '{"clienteTelefono":"3100000008"}'::jsonb`)],
+        ["borrador cerrado", () => db.exec('UPDATE "CreditoBorrador" SET "closedAt"=now()')],
+      ]) {
+        const fixture = await pendingReview();
+        await change(fixture);
+        assert.equal(await approve(fixture), null, label);
+        assert.deepEqual(await processRow(), fixture.row, label);
+      }
+      const fixture = await pendingReview();
+      const financialTermsSeal = { ...prepared.snapshot.financialTermsSeal, checksum: record.digest("otro sello") };
+      assert.equal(await approve(fixture, { terms: { ...prepared, snapshot: { ...prepared.snapshot, financialTermsSeal } } }), null);
+      assert.equal(reads, 0);
+
+      const pending = await setup({}, "FACE_PENDING");
+      let row = await evidence.writeReceipt(prisma, pending, "FACE_APPROVED", { ...receipt, identityAt: receipt.contactAuthorizedAt + 1000 });
+      const bytes = Buffer.from("%PDF-folio-sintético");
+      const folio = { ...record.openReceipt(row), original: { folio: receipt.snapshot.aucoFolio, name: "folio.pdf",
+        sha: record.digest(bytes), bytes: bytes.toString("base64") } };
+      row = await evidence.writeReceipt(prisma, row, "SIGN_RESERVED", folio);
+      row = await evidence.writeReceipt(prisma, row, "SIGN_PENDING", { ...folio, signature: { code: "E".repeat(10), signerId: "01" } });
+      row = await evidence.writeReceipt(prisma, row, "SIGNED", { ...record.openReceipt(row), signed: {
+        at: Date.now(), sha: record.digest(bytes), bytes: bytes.toString("base64"),
+      } });
+      assert.equal(await approve({ ...fixture, row, data: record.openReceipt(row) }), null);
+      assert.equal(reads, 0);
+      assert.deepEqual(await processRow(), row);
+    });
+
+    await t.test("no consolida evidencia incierta ni cambios que llegan durante la lectura", async () => {
+      for (const [label, check] of [
+        ["respuesta sin evidencia", async () => null],
+        ["aprobación anterior al contacto", async (fixture, proof) => ({ ...proof, approvedAt: fixture.data.contactAuthorizedAt - 1 })],
+        ["alerta concurrente", async (fixture, proof) => { await addHistoricalInvalidation(fixture.row.faceHash); return proof; }],
+        ["aviso sustituido", async (_fixture, proof) => {
+          await db.query('UPDATE "AucoWebhookInbox" SET "eventKey"=$1', [record.digest("otra aprobación final")]);
+          return proof;
+        }],
+        ["borrador modificado durante la comprobación", async (_fixture, proof) => {
+          await db.exec('UPDATE "CreditoBorrador" SET "updatedAt"=clock_timestamp()');
+          return proof;
+        }],
+        ["revisión simultánea", async (fixture, proof) => {
+          const revision = fixture.row.revision + 1;
+          const sealed = record.sealReceipt({ ...fixture.row, revision }, fixture.data);
+          await db.query('UPDATE "AucoFactoryProcess" SET revision=$1, sealed=$2', [revision, sealed]);
+          await db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)', [id, revision, "REVIEW"]);
+          return proof;
+        }],
+      ]) {
+        const fixture = await pendingReview();
+        assert.equal(await approve(fixture, { check: proof => check(fixture, proof) }), null, label);
+        assert.equal(reads, 1, label);
+        const row = await processRow();
+        assert.equal(row.state, "REVIEW", label);
+        assert.equal(record.openReceipt(row).identityAt, undefined, label);
+      }
+    });
+  });
 
   function recomputeTerms(periods, changes) {
     const previousDate = prepared.snapshot.fechaPrimerPago;

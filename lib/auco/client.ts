@@ -214,6 +214,45 @@ function splitTwoNames(value: unknown): readonly [string, string] | null {
   return [words[0], words[1]];
 }
 
+function readFinalApprovalName(ocr: Json) {
+  const fields = [ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
+  if (fields.some(field => field != null && (typeof field !== "string" || !field.trim()))) return null;
+  const [given, surname, name, fullName] = fields.map(field => typeof field === "string" ? canonicalName(field) : undefined);
+  const grouped = given && surname ? given + " " + surname : undefined;
+  const value = grouped ?? name ?? fullName;
+  if (value && ((name && name !== value) || (given && value !== given && !value.startsWith(given + " ")) ||
+      (surname && value !== surname && !value.endsWith(" " + surname)) ||
+      (fullName && fullName !== value && (!grouped || fullName !== surname + " " + given)))) return null;
+  return { value: value === given || value === surname ? undefined : value, given, surname };
+}
+
+function matchesFinalApprovalName(ocr: { value?: string; given?: string; surname?: string }, name: string, nameParts?: AucoNameParts) {
+  if (ocr.value === canonicalName(name)) return true;
+  if (!nameParts) return false;
+  const given = ocr.given?.split(" ") ?? [];
+  const surnames = ocr.surname?.split(" ") ?? [];
+  const registeredGiven = nameParts.given.map(canonicalName);
+  const registeredSurnames = nameParts.surnames.map(canonicalName);
+  const simple = (word: string) => Array.from(word).length > 1 && !nameParticles.has(word) &&
+    /^[\p{Script=Latin}\p{M}]+$/u.test(word);
+  if (given.length > 2 || surnames.length > 2 || !matchesName([...registeredGiven, ...registeredSurnames].join(" "), name) ||
+      ![...given, ...surnames, ...registeredGiven, ...registeredSurnames].every(simple)) return false;
+  const matched = new Set([
+    ...registeredGiven.filter(word => given.includes(word)),
+    ...registeredSurnames.filter(word => surnames.includes(word)),
+  ]);
+  return matched.size >= 2;
+}
+
+type FinalApprovalName = NonNullable<ReturnType<typeof readFinalApprovalName>>;
+function finalApprovalNamesAgree(first: FinalApprovalName, last: FinalApprovalName) {
+  const agrees = (left: string | undefined, right: string | undefined) => !left || !right || left === right;
+  const fullAgrees = (name: string | undefined, parts: FinalApprovalName) => !name ||
+    ((!parts.given || name.startsWith(parts.given + " ")) && (!parts.surname || name.endsWith(" " + parts.surname)));
+  return agrees(first.value, last.value) && agrees(first.given, last.given) && agrees(first.surname, last.surname) &&
+    fullAgrees(first.value, last) && fullAgrees(last.value, first);
+}
+
 // The standard and analyst paths share the entire verification up to the OCR name.
 function faceEvidence(data: Json, documentNumber: string) {
   switch (data.status) {
@@ -451,6 +490,72 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if ((key === "ID_FRONT" || key === "ID_BACK") && error === "error_identification_not_document") return key;
     if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces")) return key;
     return null;
+  }
+
+  async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts):
+    Promise<{ digest: string; approvedAt: number } | null> {
+    const latest = Date.now() + 60_000;
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+        !Number.isSafeInteger(noticeAt) || noticeAt < contactAt || noticeAt > latest) return null;
+    const data = await readFace(input);
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
+    if (data.status !== "APPROVED" || (data.finish !== undefined && data.finish !== true) ||
+        (data.finished !== undefined && data.finished !== true) ||
+        (data.emailValidated != null && data.emailValidated !== "") || !quiet(data) || !empty(data.errorMessages) ||
+        typeof data.hash !== "string" || !data.hash.trim() || !Array.isArray(data.attempts) ||
+        data.attempts.length < 1 || data.attempts.length > 3) return null;
+
+    const attempts = data.attempts.map(value => {
+      const attempt = object(value);
+      return { attempt, at: attemptTime(attempt.date) };
+    }).sort((a, b) => a.at - b.at);
+    const success = attempts.at(-1)!;
+    if (success.attempt.successful !== true || success.at > Math.min(latest, noticeAt + 60_000) ||
+        !empty(success.attempt.errorMessages) || attempts.some(({ attempt, at }, index) =>
+          !quiet(attempt) || !Number.isSafeInteger(at) || at < contactAt || (index > 0 && at <= attempts[index - 1].at))) return null;
+    const history = [];
+    for (const { attempt, at } of attempts.slice(0, -1)) {
+      const errors = attempt.errorMessages;
+      if (attempt.successful !== false || !Array.isArray(errors) || !errors.length ||
+          !errors.every(error => quiet(object(error)) && captureError(error))) return null;
+      history.push([at, errors.map(value => {
+        const error = object(value);
+        return [error.key, error.error];
+      }).sort()]);
+    }
+
+    const finalReadings = [data.ocrData, success.attempt.identificationCardData];
+    if (finalReadings.some(reading => reading == null)) return null;
+    const [globalOcr, lastOcr] = finalReadings.map(object);
+    const first = readFinalApprovalName(globalOcr);
+    const last = readFinalApprovalName(lastOcr);
+    if (!first || !last || !finalApprovalNamesAgree(first, last) ||
+        !matchesFinalApprovalName(first, input.name, nameParts) || !matchesFinalApprovalName(last, input.name, nameParts) ||
+        [globalOcr, lastOcr].some(ocr => !matchesOcrNumber(ocr.documentNumber, input.documentNumber))) return null;
+
+    const corroboratesFinal = (value: unknown) => {
+      if (value == null) return true;
+      const reading = object(value);
+      const ocr = readFinalApprovalName(reading);
+      return quiet(reading) && !!ocr && (reading.documentNumber == null || matchesOcrNumber(reading.documentNumber, input.documentNumber)) &&
+        finalApprovalNamesAgree(first, ocr) && finalApprovalNamesAgree(last, ocr);
+    };
+    if (![...finalReadings, data.identificationCardData, success.attempt.ocrData].every(corroboratesFinal)) return null;
+    for (const { attempt } of attempts.slice(0, -1)) {
+      for (const value of [attempt.identificationCardData, attempt.ocrData]) {
+        if (value == null) continue;
+        // Names read during a failed capture cannot qualify the final result.
+        const reading = object(value);
+        if (!quiet(reading) || !matchesOcrNumber(reading.documentNumber, input.documentNumber)) return null;
+      }
+    }
+
+    const digest = createHash("sha256").update(JSON.stringify([
+      "finser.auco.final-face-approval.v1", creator, input.reference, input.code, input.phone, input.documentNumber,
+      canonicalName(input.name), contactAt, noticeAt, data.hash, first, last, history, success.at,
+    ])).digest("hex");
+    return { digest, approvedAt: success.at };
   }
 
   function partialNameEvidence(data: Json, input: FaceQuery, nameParts: AucoNameParts) {
@@ -1065,7 +1170,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
-    inspectPortalApprovedFace, uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectPortalApprovedFace, inspectFinalFaceApproval, uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

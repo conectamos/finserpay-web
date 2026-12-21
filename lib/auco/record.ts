@@ -52,6 +52,8 @@ export type Receipt = {
   };
   identityAt?: number;
   partialFace?: { digest: string; approvedAt: number };
+  // A provider approval bound to the authenticated notice for this invitation.
+  finalFace?: { digest: string; approvedAt: number; noticeAt: number };
   identityRejection?: { at: number; reason: "INVALIDATED" };
   // A final manual AUCO decision is distinct from an automatic biometric match.
   // No raw OCR, reviewer email or temporary photo URL is stored here.
@@ -109,22 +111,33 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+const canonicalNamePart = (value: unknown) => typeof value === "string"
+  ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";
+
 export function partialNameParts(snapshot: Record<string, unknown>, fullName: string): AucoNameParts | undefined {
-  const canonical = (value: unknown) => typeof value === "string"
-    ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";
-  const given = [snapshot.clientePrimerNombre, snapshot.clienteSegundoNombre].map(canonical)
+  const given = [snapshot.clientePrimerNombre, snapshot.clienteSegundoNombre].map(canonicalNamePart)
     .filter(Boolean).join(" ").split(" ");
-  const surnames = [snapshot.clientePrimerApellido, snapshot.clienteSegundoApellido].map(canonical);
+  const surnames = [snapshot.clientePrimerApellido, snapshot.clienteSegundoApellido].map(canonicalNamePart);
   if (given.length !== 2 || ![...given, ...surnames].every(word => word && !word.includes(" ")) ||
-      [...given, ...surnames].join(" ") !== canonical(fullName)) return undefined;
+      [...given, ...surnames].join(" ") !== canonicalNamePart(fullName)) return undefined;
   return { given: [given[0], given[1]], surnames: [surnames[0], surnames[1]] };
+}
+
+export function finalFaceNameParts(snapshot: Record<string, unknown>, fullName: string): AucoNameParts | undefined {
+  const fields = [
+    snapshot.clientePrimerNombre, snapshot.clienteSegundoNombre,
+    snapshot.clientePrimerApellido, snapshot.clienteSegundoApellido,
+  ].map(canonicalNamePart);
+  if (!fields.every(word => word && !word.includes(" ")) ||
+      fields.join(" ") !== canonicalNamePart(fullName)) return undefined;
+  return { given: [fields[0], fields[1]], surnames: [fields[2], fields[3]] };
 }
 
 export function matchesManualFace(row: Row, receipt: Receipt, proof: {
   digest: string; firstAttemptAt: number; lastAttemptAt: number;
 } | null) {
   const decision = receipt.manualFace;
-  if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection ||
+  if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection || receipt.finalFace ||
       receipt.surnameReview || receipt.partialFace || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
       receipt.contactAuthorizedAt < receipt.startedAt || !Number.isSafeInteger(decision.sourceRevision) ||
       decision.sourceRevision < 1 || decision.sourceRevision >= row.revision ||
@@ -147,7 +160,7 @@ export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceP
   const contactAt = receipt.contactAuthorizedAt;
   if (!decision || !proof || !capture || !restart?.ocrManualKey || restart.technicalBlockKey ||
       receipt.channel !== "whatsapp" || !receipt.destination || !receipt.face || !row.faceHash ||
-      receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || receipt.folioRedirect ||
+      receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.finalFace || receipt.identityRejection || receipt.folioRedirect ||
       digest("veriface:" + receipt.face) !== row.faceHash || capture.previousFaceHash === row.faceHash ||
       restart.previousFaceHash === row.faceHash || restart.previousFaceHash === capture.previousFaceHash ||
       restart.previousReference === receipt.destination.reference || capture.previousReference === receipt.destination.reference ||
@@ -167,6 +180,23 @@ export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceP
 
   return /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest &&
     proof.firstAttemptAt === firstAttemptAt && proof.lastAttemptAt === lastAttemptAt;
+}
+
+export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: string; approvedAt: number } | null) {
+  const decision = receipt.finalFace;
+  const contactAt = receipt.contactAuthorizedAt;
+  if (!decision || !proof || receipt.channel !== "whatsapp" || !receipt.face || !row.faceHash ||
+      receipt.manualFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection ||
+      digest("veriface:" + receipt.face) !== row.faceHash || !contactAt || !Number.isSafeInteger(contactAt) ||
+      !Number.isSafeInteger(receipt.startedAt) || receipt.startedAt <= 0 || contactAt < receipt.startedAt) return false;
+  const { approvedAt, noticeAt } = decision;
+  const deadline = receipt.startedAt + 86_400_000;
+  const latest = Date.now() + 60_000;
+  return Number.isSafeInteger(noticeAt) && Number.isSafeInteger(approvedAt) &&
+    noticeAt >= contactAt && noticeAt < deadline && noticeAt <= latest &&
+    approvedAt >= contactAt && approvedAt < deadline && approvedAt <= Math.min(latest, noticeAt + 60_000) &&
+    receipt.identityAt === approvedAt && proof.approvedAt === approvedAt &&
+    /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest;
 }
 
 export function newGrant(ms: number, deadline: number) {

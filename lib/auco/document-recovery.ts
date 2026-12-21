@@ -2,7 +2,7 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
-import { hasAlerts, hasPortalFaceNotice, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert } from "./evidence";
+import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
 import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
@@ -42,7 +42,7 @@ async function forbidden(): Promise<never> {
 export async function recoverSignedDocument(
   row: Row, receipt: Receipt, draft: Prepared, ports: Parameters<typeof transition>[1],
 ): Promise<Awaited<ReturnType<typeof transition>> | null> {
-  const { original, signature, identityAt, startedAt, folioRedirect, portalFace } = receipt;
+  const { original, signature, identityAt, startedAt, folioRedirect, portalFace, finalFace } = receipt;
   const deadline = startedAt + 86_400_000;
   const analystCheck = row.state === "BLOCKED" && Number.isSafeInteger(ports.recheckedBy) && Number(ports.recheckedBy) > 0;
   if (!ports.whatsapp || (row.state !== "REVIEW" && !analystCheck) || !row.sealed || !row.faceHash || !row.docHash ||
@@ -55,6 +55,7 @@ export async function recoverSignedDocument(
   if (portalFace && (!receipt.faceRestart?.additionalCapture || identityAt !== portalFace.lastAttemptAt ||
       receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || folioRedirect ||
       !await hasPortalFaceNotice(prisma, row, portalFace))) return null;
+  if (finalFace && await finalFaceNoticeAt(prisma, row) !== finalFace.noticeAt) return null;
   if (folioRedirect && (folioRedirect.status !== "CANCELLED" || folioRedirect.sourceDocHash === row.docHash ||
       await oldFolioHasFinish(prisma, folioRedirect.sourceDocHash) ||
       await previousIdentityHasAlert(prisma, folioRedirect.sourceFaceHash))) return null;
@@ -76,8 +77,8 @@ export async function recoverSignedDocument(
   if (!current || fingerprint(current) !== receipt.fingerprint) return null;
 
   // Use the ordinary checks for the same signer, WhatsApp trail, original
-  // identity, PDF, certificate and six marks. The transition re-reads a sealed
-  // portal approval as provider evidence. No provider creation is available.
+  // identity, PDF, certificate and six marks, including the current provider approval.
+  // No provider creation is available.
   const verified: { receipt?: Receipt } = {};
   const result = await transition({
     row: { ...row, state: "SIGN_PENDING" }, receipt, action: "refresh", actorId: receipt.actorId,
@@ -93,7 +94,8 @@ export async function recoverSignedDocument(
   const completed = verified.receipt;
   if (result.state !== "SIGNED" || !result.signed || !completed?.signed ||
       completed.signed.at < identityAt || completed.signed.at >= deadline ||
-      (portalFace && !isDeepStrictEqual(completed.portalFace, portalFace))) return null;
+      (portalFace && !isDeepStrictEqual(completed.portalFace, portalFace)) ||
+      (finalFace && !isDeepStrictEqual(completed.finalFace, finalFace))) return null;
   if (ports.recheckedBy !== undefined) {
     if (!Number.isSafeInteger(ports.recheckedBy) || ports.recheckedBy <= 0) return null;
     completed.recheckedBy = ports.recheckedBy;
@@ -116,13 +118,14 @@ export async function recoverSignedDocument(
       SELECT "draftId","revision","state" FROM changed
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
-  const [updated] = folioRedirect || restart?.additionalCapture ? await prisma.$transaction(async tx => {
+  const [updated] = folioRedirect || restart?.additionalCapture || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);
     if (folioRedirect && (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
         await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash))) return [];
     if (restart?.additionalCapture && await hasAlerts(tx,row,restart)) return [];
     if (portalFace && !await hasPortalFaceNotice(tx,row,portalFace)) return [];
+    if (finalFace && await finalFaceNoticeAt(tx,row) !== finalFace.noticeAt) return [];
     return commit(tx);
   }) : await commit(prisma);
   return updated ? summary(updated, completed) : null;

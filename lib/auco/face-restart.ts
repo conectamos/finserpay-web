@@ -8,8 +8,8 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
-import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
+import { digest, finalFaceNameParts, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const reviewWindow = 24 * 60 * 60 * 1000;
@@ -174,6 +174,11 @@ async function inspect(id: number) {
   const api = createAucoCreditClient(keys);
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
     code: prior.face, channel: "whatsapp" as const, phone };
+  const noticeAt = source==="REVIEW" ? await finalFaceNoticeAt(prisma,row) : null;
+  if (noticeAt!==null && !await hasAlerts(prisma,row,prior.faceRestart) &&
+      await api.inspectFinalFaceApproval(input,prior.contactAuthorizedAt,noticeAt,finalFaceNameParts(prior.snapshot,prior.fullName))) {
+    return unavailable("AUCO aprobó la identidad. Usa Revalidar con AUCO para continuar con esta misma validación.");
+  }
   if (additional) {
     if (await hasAlerts(prisma,row,additional.firstRestart) ||
         !await api.inspectIncompleteApprovedFace(input,additional.contactAt,additional.approvedAt)) return unavailable();

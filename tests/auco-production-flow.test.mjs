@@ -383,6 +383,112 @@ test("Si AUCO cambia o deja de devolver la prueba parcial, conserva la revisión
   }
 });
 
+async function finalFaceTrial() {
+  const f = await partialFaceTrial({ ...partialIdentity, clientePrimerNombre: "ANA", clienteSegundoNombre: "MARÍA" });
+  const approval = { digest: digest("synthetic final approval"), approvedAt: f.approved.approvedAt };
+  const noticeAt = approval.approvedAt;
+  const finalReads = [];
+  f.ports.finalFaceNoticeAt = async row => {
+    assert.equal(row.faceHash, digest("veriface:" + f.state.receipt.face));
+    return noticeAt;
+  };
+  f.ports.api.inspectFinalFaceApproval = async (input, contactAt, approvedNoticeAt, parts) => {
+    assert.equal(input.code, f.state.receipt.face);
+    assert.equal(input.phone, f.state.receipt.phone);
+    assert.equal(contactAt, f.state.receipt.contactAuthorizedAt);
+    assert.equal(approvedNoticeAt, noticeAt);
+    assert.deepEqual(parts, partialNameParts);
+    finalReads.push(input);
+    return approval;
+  };
+  return { ...f, approval, noticeAt, finalReads };
+}
+
+test("La aprobación final con aviso autenticado autoriza un folio y se vuelve a comprobar al recibirlo", async () => {
+  const { state, reads, approval, noticeAt, finalReads, events, run } = await finalFaceTrial();
+  const expected = { ...approval, noticeAt };
+  const sent = await run("refresh");
+  assert.equal(sent.state, "SIGN_PENDING");
+  assert.equal(finalReads.length, 2);
+  assert.deepEqual(state.receipt.finalFace, expected);
+  assert.equal(state.receipt.identityAt, approval.approvedAt);
+  assert.equal(state.receipt.partialFace, undefined);
+  assert.equal(JSON.stringify(sent).includes(approval.digest), false);
+  assert.equal((await run("refresh")).signed, true);
+  assert.equal(finalReads.length, 3);
+  assert.equal(reads.length, 0);
+  assert.deepEqual(state.receipt.finalFace, expected);
+  assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
+  assert.equal(events.filter(event => event === "CHECK_PDF").length, 1);
+});
+
+test("Una aprobación final inválida queda en revisión aunque el método anterior apruebe", async () => {
+  const { ports, state, reads, events, run } = await finalFaceTrial();
+  ports.api.inspectFinalFaceApproval = async () => null;
+  assert.equal((await run("refresh")).state, "REVIEW");
+  assert.equal(reads.length, 0);
+  assert.equal(state.receipt.finalFace, undefined);
+  assert.equal(events.includes("POST_SIGN"), false);
+});
+
+test("La comparación de dos componentes exige cuatro campos separados en la solicitud", async () => {
+  const { ports, state, reads, events, approved, run } = await partialFaceTrial();
+  ports.finalFaceNoticeAt = async () => approved.approvedAt;
+  ports.api.inspectFinalFaceApproval = async (_input, _contactAt, _noticeAt, parts) => {
+    assert.equal(parts, undefined);
+    return null;
+  };
+  assert.equal((await run("refresh")).state, "REVIEW");
+  assert.equal(state.receipt.finalFace, undefined);
+  assert.equal(reads.length, 0);
+  assert.equal(events.includes("POST_SIGN"), false);
+});
+
+test("Una aprobación final ya sellada se retoma con la misma prueba después de un fallo temporal", async () => {
+  const { ports, state, reads, approval, noticeAt, events, run } = await finalFaceTrial();
+  const inspect = ports.api.inspectFinalFaceApproval;
+  let attempts = 0;
+  ports.api.inspectFinalFaceApproval = async (...args) => {
+    if (++attempts === 2) throw Error("AUCO_UNAVAILABLE");
+    return inspect(...args);
+  };
+  await assert.rejects(run("refresh"), /AUCO_UNAVAILABLE/);
+  assert.equal(state.row.state, "FACE_APPROVED");
+  assert.deepEqual(state.receipt.finalFace, { ...approval, noticeAt });
+  assert.equal(events.includes("POST_SIGN"), false);
+  assert.equal((await run("refresh")).state, "SIGN_PENDING");
+  assert.equal(reads.length, 0);
+  assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
+});
+
+test("Un cambio en la prueba o el aviso de identidad deja en revisión el folio firmado", async () => {
+  for (const change of ["digest", "approvedAt", "noticeAt", "missingNotice"]) {
+    const { ports, reads, state, approval, noticeAt, events, run } = await finalFaceTrial();
+    assert.equal((await run("refresh")).state, "SIGN_PENDING");
+    if (change === "digest") ports.api.inspectFinalFaceApproval = async () => ({ ...approval, digest: digest("changed") });
+    if (change === "approvedAt") ports.api.inspectFinalFaceApproval = async () => ({ ...approval, approvedAt: approval.approvedAt + 1 });
+    if (change === "noticeAt") ports.finalFaceNoticeAt = async () => noticeAt + 1;
+    if (change === "missingNotice") ports.finalFaceNoticeAt = async () => null;
+    assert.equal((await run("refresh")).state, "REVIEW");
+    assert.equal(state.receipt.signed, undefined);
+    assert.equal(reads.length, 0);
+    assert.equal(events.includes("CHECK_PDF"), false);
+    assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
+  }
+});
+
+test("Un folio en curso conserva la prueba anterior aunque llegue un aviso de aprobación", async () => {
+  const { ports, state, approved, reads, finalReads, noticeAt, run } = await finalFaceTrial();
+  ports.finalFaceNoticeAt = async () => null;
+  assert.equal((await run("refresh")).state, "SIGN_PENDING");
+  ports.finalFaceNoticeAt = async () => noticeAt;
+  assert.equal((await run("refresh")).signed, true);
+  assert.equal(finalReads.length, 0);
+  assert.equal(reads.length, 3);
+  assert.equal(state.receipt.finalFace, undefined);
+  assert.deepEqual(state.receipt.partialFace, { digest: partialNameDigest, approvedAt: approved.approvedAt });
+});
+
 test("El flujo bloquea una prueba parcial sin los dos nombres y dos apellidos registrados", async () => {
   for (const identity of [
     { clienteNombre: partialIdentity.clienteNombre },

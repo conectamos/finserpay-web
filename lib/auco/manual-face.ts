@@ -129,7 +129,7 @@ export async function resumeManualFace(
   const deadline = receipt.startedAt + 86_400_000;
   const { original, signature, snapshot, identityAt } = receipt;
   if (!isDeepStrictEqual(receipt, openReceipt(row)) || receipt.channel !== "whatsapp" || !receipt.face ||
-      receipt.manualFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || receipt.signed ||
+      receipt.manualFace || receipt.portalFace || receipt.finalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || receipt.signed ||
       receipt.signatureTimeline || receipt.priorRejection || !Number.isSafeInteger(receipt.actorId) || receipt.actorId <= 0 ||
       !Number.isSafeInteger(receipt.startedAt) || Date.now() >= deadline ||
       !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||

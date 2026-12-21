@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
+import { aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
 import { digest, openReceipt, matchesGrant, type Row } from "./record";
 import { verifyAucoPdf } from "./verify";
@@ -198,20 +198,23 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         const transfer=data.folioRedirect;
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
         const guardAdditional=restart?.additionalCapture && (state==="SIGN_RESERVED" || state==="SIGNED");
+        const guardFinal=data.finalFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         if (state==="SIGNED" && guardTransfer &&
             (!redirected || !await redirected.verifyPriorFolioCancellation(target,data,api))) throw Error("AUCO_CONFLICT");
-        if (!guardTransfer && !guardAdditional && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey))
+        if (!guardTransfer && !guardAdditional && !guardFinal && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey))
           return writeReceipt(prisma,target,state,data);
         return prisma.$transaction(async tx=>{
           await lockAucoNotices(tx,[restart?.previousFaceHash,restart?.additionalCapture?.previousFaceHash,
             transfer?.sourceDocHash,transfer?.sourceFaceHash,target.faceHash,target.docHash]);
           if (await hasAlerts(tx,target,restart,transfer) ||
-              (data.portalFace && !await hasPortalFaceNotice(tx,target,data.portalFace))) throw Error("AUCO_CONFLICT");
+              (data.portalFace && !await hasPortalFaceNotice(tx,target,data.portalFace)) ||
+              (data.finalFace && await finalFaceNoticeAt(tx,target)!==data.finalFace.noticeAt)) throw Error("AUCO_CONFLICT");
           return writeReceipt(tx,target,state,data);
         });
       },
       alerted:async target=>await hasAlerts(prisma,target,receipt?.faceRestart,redirect) ||
         (!!receipt?.portalFace && !await hasPortalFaceNotice(prisma,target,receipt.portalFace)),verify:verifyAucoPdf,
+      finalFaceNoticeAt:target=>finalFaceNoticeAt(prisma,target),
       finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
@@ -244,12 +247,20 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       const { recoverSignedDocument }=await import("./document-recovery");
       return await recoverSignedDocument(row,receipt,draft,ports) ?? summary(row,receipt);
     }
+    if (row.state==="REVIEW" && receipt?.channel==="whatsapp" && !row.docHash && !redirect &&
+        action==="refresh" && keys.whatsapp && (!system || recheckedBy || system.kind==="veriface") &&
+        await finalFaceNoticeAt(prisma,row)!==null) {
+      const { resumeFinalFaceReview }=await import("./final-face-recovery");
+      const resumed=await resumeFinalFaceReview(row,receipt,draft,api);
+      if (resumed) return await transition({...resumed,draft,action,actorId},ports);
+    }
     const status=await transition({row,receipt,draft,action,actorId,token},ports);
     // Only a fresh face review or its matching webhook can start a comparison.
     // A GET, an old advisor refresh and a document callback cannot authorize it.
     if (redirect || action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
         status.state!=="REVIEW" || receipt.identityAt || receipt.signature || receipt.surnameReview ||
         !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && (system?.kind==="veriface" || recheckedBy)))) return status;
+    if (await finalFaceNoticeAt(prisma,row)!==null) return status;
     const { resumeAutomaticSurname }=await import("./analyst-surname");
     const resumed=await resumeAutomaticSurname({
       draftId:id, processUuid:row.processUuid, revision:status.revision,

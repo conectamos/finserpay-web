@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
+import { digest, finalFaceNameParts, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -17,6 +17,7 @@ export type Prepared={
 type Port={
   api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
   exactFaceName?:boolean;
+  finalFaceNoticeAt?:(row:Row)=>Promise<number|null>;
   originalIdentity?:typeof originalIdentityProof;
   finishConfirmed?:(row:Row)=>Promise<boolean>;
   recheckedBy?:number;
@@ -146,6 +147,31 @@ export async function transition(input:{
   };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
+    const previousFinal = receipt.finalFace;
+    const newFinal = whatsapp && row.state === "FACE_PENDING" && !receipt.identityAt &&
+      !receipt.manualFace && !receipt.portalFace && !receipt.surnameReview && !receipt.partialFace && !receipt.identityRejection;
+    if (previousFinal || (newFinal && ports.finalFaceNoticeAt)) {
+      const noticeAt = await ports.finalFaceNoticeAt?.(row) ?? null;
+      if (previousFinal || noticeAt !== null) {
+        const contactAt = receipt.contactAuthorizedAt;
+        const parts = ports.exactFaceName ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName);
+        const proof = contactAt && noticeAt !== null && (!previousFinal || previousFinal.noticeAt === noticeAt)
+          ? await readProvider(ports.api.inspectFinalFaceApproval({ ...person, code: receipt.face }, contactAt, noticeAt, parts))
+          : null;
+        const finalFace = previousFinal ?? (proof && noticeAt !== null ? { ...proof, noticeAt } : null);
+        if (finalFace && matchesFinalFace(row,
+          previousFinal ? receipt : { ...receipt, finalFace, identityAt: finalFace.approvedAt }, proof)) {
+          if (!previousFinal) {
+            receipt.finalFace = finalFace;
+            receipt.identityAt = finalFace.approvedAt;
+            await move("FACE_APPROVED");
+          }
+          return true;
+        }
+        if (row.state !== "REVIEW") await move("REVIEW");
+        return false;
+      }
+    }
     if (receipt.portalFace) {
       const proof = receipt.contactAuthorizedAt ? await readProvider(ports.api.inspectPortalApprovedFace(
         { ...person, code: receipt.face }, receipt.contactAuthorizedAt, receipt.portalFace.approvedNoticeAt,
