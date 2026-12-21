@@ -94,6 +94,15 @@ export async function exportMoraPortfolio(search: URLSearchParams, now = new Dat
   }
   return { items };
 }
+export async function exportCreditPortfolio(search: URLSearchParams, now = new Date()) {
+  const followup = portfolioFollowUpGroup(search, true);
+  const portfolio = await readPortfolio(search, now, true);
+  const items = followup ? (await readFollowUpQueue(portfolio.items, followup, now)).items : portfolio.items;
+  if (items.length > MORA_EXPORT_MAX_ROWS) {
+    throw new CreditApprovalError("CREDIT_PORTFOLIO_EXPORT_TOO_LARGE", "La exportación supera 10.000 registros. Aplica filtros para reducir los resultados e intenta de nuevo.", 413);
+  }
+  return { items };
+}
 export type MoraPortfolioExportItem = Awaited<ReturnType<typeof exportMoraPortfolio>>["items"][number];
 
 async function readPortfolio(search: URLSearchParams, now: Date, allCredits: boolean) {
@@ -189,15 +198,20 @@ async function readFollowUpQueue<T extends { id: number; estadoCartera: CreditPo
   return { items: selected.map(({ item }) => item), followupCounts };
 }
 
-async function listPortfolio(search: URLSearchParams, now: Date, allCredits: boolean) {
+function portfolioFollowUpGroup(search: URLSearchParams, allCredits: boolean): CreditFollowUpGroup | null {
   const followup = allCredits ? search.get("followup") : null;
   if (followup && !CREDIT_FOLLOWUP_GROUPS.includes(followup as CreditFollowUpGroup)) {
     throw new CreditApprovalError("INVALID_FILTER", "Grupo de seguimiento inválido.");
   }
+  return followup ? followup as CreditFollowUpGroup : null;
+}
+
+async function listPortfolio(search: URLSearchParams, now: Date, allCredits: boolean) {
+  const followup = portfolioFollowUpGroup(search, allCredits);
   const { items, counts, summaries } = await readPortfolio(search, now, allCredits);
   const page = Number(search.get("page") || 1);
   if (!Number.isSafeInteger(page)||page<1) throw new CreditApprovalError("INVALID_FILTER","Página inválida.");
-  const queue = followup ? await readFollowUpQueue(items, followup as CreditFollowUpGroup, now) : null;
+  const queue = followup ? await readFollowUpQueue(items, followup, now) : null;
   const pageItems = queue?.items ?? items;
   return { items: pageItems.slice((page-1)*25,page*25), total: pageItems.length, page, pageSize:25, hasMore:page*25<pageItems.length, ...(allCredits ? { counts } : {}),
     ...(queue ? { followupCounts: queue.followupCounts } : {}),
