@@ -34,6 +34,9 @@ function referencePhone(value: unknown): string | null {
   return typeof value === "string" ? value.trim() || null : null;
 }
 
+// Match JS trim before SQL chooses between a snapshot phone and its fallback.
+const phoneWhitespace = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
 function snapshotReferencePhones(snapshot: unknown): MoraReferencePhones {
   const root = snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
     ? snapshot as Record<string, unknown> : {};
@@ -50,8 +53,8 @@ function snapshotReferencePhones(snapshot: unknown): MoraReferencePhones {
 
 export async function readMoraCredit(id: number, includeInactive = false) {
   if (!Number.isSafeInteger(id) || id < 1) throw new CreditApprovalError("INVALID_CREDIT", "Crédito inválido.");
-  // The portfolio does not load contract snapshots or reference contacts. Only
-  // an authorized detail request reads the two references for this credit.
+  // Ordinary lists never load snapshots or reference contacts. Detail reads the
+  // snapshot; exports use the separate scalar-only, filtered bulk query below.
   const credit = await prisma.credito.findUnique({ where: { id }, select: { ...moraCreditSelect, contratoSnapshot: true } });
   if (!credit || (!includeInactive && ["ANULADO","ANULADA","CANCELADO","CANCELADA"].includes(credit.estado.trim().toUpperCase())))
     throw new CreditApprovalError("CREDIT_NOT_FOUND", "Crédito no encontrado.", 404);
@@ -69,6 +72,38 @@ export async function readMoraCredit(id: number, includeInactive = false) {
   const { contratoSnapshot: _snapshot, ...detail } = credit;
   void _snapshot;
   return { ...detail, ...references, producto: resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca) };
+}
+
+/** Reads only two contact scalars for the already-filtered export, never full snapshots. */
+export async function readMoraCreditReferencePhones(creditIds: number[]) {
+  const ids = [...new Set(creditIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  if (!ids.length) return new Map<number, MoraReferencePhones>();
+  const snapshotPhone = (index: 0 | 1) => `CASE
+    WHEN jsonb_typeof(credit."contratoSnapshot")='object'
+      AND jsonb_typeof(credit."contratoSnapshot"->'cliente')='object'
+      AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares}')='array'
+      AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares,${index}}')='object'
+      AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares,${index},telefono}')='string'
+    THEN credit."contratoSnapshot"#>>'{cliente,referenciasFamiliares,${index},telefono}' END`;
+  const rows = await prisma.$queryRawUnsafe<Array<MoraReferencePhones & { id: number }>>(`SELECT credit."id",
+    COALESCE(NULLIF(BTRIM(${snapshotPhone(0)},$2::text),''),
+      NULLIF(BTRIM(draft."referenciaFamiliar1Telefono",$2::text),'')) AS "referenciaFamiliar1Telefono",
+    COALESCE(NULLIF(BTRIM(${snapshotPhone(1)},$2::text),''),
+      NULLIF(BTRIM(draft."referenciaFamiliar2Telefono",$2::text),'')) AS "referenciaFamiliar2Telefono"
+    FROM "Credito" credit
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN jsonb_typeof("payload"->'referenciaFamiliar1Telefono')='string'
+          THEN "payload"->>'referenciaFamiliar1Telefono' END AS "referenciaFamiliar1Telefono",
+        CASE WHEN jsonb_typeof("payload"->'referenciaFamiliar2Telefono')='string'
+          THEN "payload"->>'referenciaFamiliar2Telefono' END AS "referenciaFamiliar2Telefono"
+        FROM "CreditoBorrador" WHERE "creditoId"=credit."id"
+        ORDER BY "updatedAt" DESC,"id" DESC LIMIT 1
+    ) draft ON TRUE
+    WHERE credit."id"=ANY($1::int[])`, ids, phoneWhitespace);
+  return new Map(rows.map(row => [row.id, {
+    referenciaFamiliar1Telefono: referencePhone(row.referenciaFamiliar1Telefono),
+    referenciaFamiliar2Telefono: referencePhone(row.referenciaFamiliar2Telefono),
+  }]));
 }
 
 // Read only the product scalar for credits already authorized by the caller.
@@ -103,6 +138,7 @@ export function moraCreditSummary(credit: MoraCreditSummarySource, now = new Dat
     imei: credit.imei || credit.deviceUid || null,
     valorVencido: Math.round(overdue.reduce((total, row) => total + row.saldoPendiente, 0)),
     valorUnaCuotaVencida: overdue[0] ? Math.round(overdue[0].saldoPendiente) : null,
+    cuotasVencidas: overdue.length,
     diasMora: first ? Math.max(0, Math.round((Date.parse(today+"T00:00:00Z")-Date.parse(first+"T00:00:00Z"))/86400000)) : 0,
     ultimoPago: credit.abonos.at(-1)?.fechaAbono.toISOString() || null,
     fechaCredito: credit.fechaCredito.toISOString(), enMora: overdue.length > 0,

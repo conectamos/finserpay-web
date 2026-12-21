@@ -43,8 +43,12 @@ function fixture() {
       return rows.filter(row => !where.estado?.notIn?.includes(row.estado))
         .filter(row => !("pazYSalvoEmitidoAt" in where) || row.pazYSalvoEmitidoAt === where.pazYSalvoEmitidoAt);
     } },
-    $queryRawUnsafe: async sql => {
+    $queryRawUnsafe: async (sql, ...values) => {
       assert.match(sql, /^SELECT/);
+      if (sql.includes('AS "referenciaFamiliar1Telefono"')) {
+        calls.push({ type: "references", ids: values[0] });
+        return [];
+      }
       calls.push({ type: sql.includes('FROM "CreditMoraManagementEvent"') ? "events" : "responsibles" });
       return sql.includes('FROM "CreditMoraManagementEvent"') ? events : [{ id: 7, nombre: "Analista sintético" }];
     },
@@ -82,10 +86,14 @@ test("exporta más de 25 resultados en una sola lectura y un solo reloj, sin amp
   assert.ok(result.items.every(row => row.enMora && row.estadoCartera === "EN_MORA"));
   assert.equal(result.items[0].diasMora, 19);
   assert.equal(result.items[0].valorVencido, 200000);
+  assert.equal(result.items[0].cuotasVencidas, 2);
   assert.equal(result.items[30].diasMora, 4, "el plan quincenal real ajusta el vencimiento al día 2");
   assert.equal(result.items[30].valorVencido, 100000);
+  assert.equal(result.items[30].cuotasVencidas, 1);
   for (const type of ["credits", "events", "extensions"]) assert.equal(f.calls.filter(call => call.type === type).length, 1, type);
   assert.equal(f.calls.filter(call => call.type === "responsibles").length, 0);
+  assert.equal(f.calls.filter(call => call.type === "references").length, 1);
+  assert.deepEqual(Array.from(f.calls.find(call => call.type === "references").ids), Array.from({ length: 60 }, (_, i) => i + 1));
   assert.ok(f.calls.filter(call => call.clock).every(call => call.clock === now));
   const select = f.calls.find(call => call.type === "credits").select;
   assert.equal(select.contratoSnapshot, undefined);
@@ -148,21 +156,28 @@ test("refactor conserva estados y contadores de gestión de cartera completa", a
 
 test("el límite de volumen rechaza la selección completa sin truncar y admite exportarla tras filtrar", async () => {
   let count = 10000;
+  const contacts = [];
   const service = loadApprovalModule("lib/analyst-mora-management.ts", {
     "@/lib/prisma": { default: {
       credito: { findMany: async () => Array.from({ length: count }, (_, i) => ({ id: i + 1, enMora: true, estadoCartera: "EN_MORA", diasMora: i < 10000 ? 20 : 30 })) },
       $queryRawUnsafe: async () => [],
     } },
     "@/lib/credit-approval-errors": approvalErrors, "@/lib/analyst-mora-access": {},
-    "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: row => row },
+    "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: row => row,
+      readMoraCreditReferencePhones: async ids => { contacts.push(ids); return new Map(); } },
     "@/lib/analyst-mora-schema": { ensureAnalystMoraSchema: async () => {} },
     "@/lib/analyst-mora-types": types, "@/lib/colombia-date": dates,
     "@/lib/analyst-mora-extension": { readActiveMoraExtensions: async () => new Map() },
   });
   assert.equal(service.MORA_EXPORT_MAX_ROWS, 10000);
   assert.equal((await service.exportMoraPortfolio(new URLSearchParams(), now)).items.length, 10000);
+  assert.equal(contacts.length, 1);
   count++;
   await assert.rejects(service.exportMoraPortfolio(new URLSearchParams(), now), error => error.status === 413 && error.code === "MORA_EXPORT_TOO_LARGE");
+  assert.equal(contacts.length, 1, "no consulta referencias cuando se supera el límite");
   assert.equal((await service.exportMoraPortfolio(new URLSearchParams("maxDays=20"), now)).items.length, 10000);
   assert.equal((await service.listMoraPortfolio(new URLSearchParams(), now)).total, 10001, "el límite de exportación no cambia el listado");
+  assert.equal(contacts.length, 2, "el listado ordinario no lee referencias");
+  assert.equal((await service.exportMoraPortfolio(new URLSearchParams("maxDays=0"), now)).items.length, 0);
+  assert.equal(contacts.length, 2, "una selección vacía no consulta referencias");
 });

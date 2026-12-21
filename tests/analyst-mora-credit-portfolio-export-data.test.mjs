@@ -46,6 +46,10 @@ function fixture() {
     } },
     $queryRawUnsafe: async (sql, ...values) => {
       assert.match(sql.trim(), /^SELECT/);
+      if (sql.includes('AS "referenciaFamiliar1Telefono"')) {
+        calls.push({ type: "references", ids: values[0] });
+        return [];
+      }
       if (sql.includes('to_char("agreementDate"')) {
         calls.push({ type: "agreements", ids: values[0] });
         return values[0].map(creditoId => ({ creditoId, agreementDate: expiredAgreements.has(creditoId) ? "2026-10-05" : null }));
@@ -97,9 +101,12 @@ test("Todos exporta mora, al día, pagados y anulados con una sola lectura y rel
   assert.deepEqual(Array.from(new Set(result.items.map(row => row.estadoCartera))).sort(), ["AL_DIA", "ANULADO", "EN_MORA", "PAGADO"]);
   assert.equal(result.items.find(row => row.id === 61).ultimaGestion.id, "event-61", "conserva la gestión de los clientes al día");
   assert.equal(result.items.find(row => row.id === 62).saldoPendiente, 0);
+  assert.ok(result.items.filter(row => row.estadoCartera !== "EN_MORA").every(row => row.cuotasVencidas === 0));
   for (const type of ["credits", "events", "extensions"]) assert.equal(f.calls.filter(call => call.type === type).length, 1, type);
   assert.deepEqual(plain(f.calls.find(call => call.type === "credits").where), {});
   assert.equal(f.calls.filter(call => call.type === "responsibles").length, 0);
+  assert.equal(f.calls.filter(call => call.type === "references").length, 1);
+  assert.deepEqual(Array.from(f.calls.find(call => call.type === "references").ids), result.items.map(item => item.id));
   assert.ok(f.calls.filter(call => call.clock).every(call => call.clock === now));
   assert.equal(f.calls.find(call => call.type === "credits").select.contratoSnapshot, undefined);
   assert.doesNotMatch(JSON.stringify(result), /private-request-hash|contratoSnapshot/);
@@ -159,21 +166,26 @@ test("exportación y listado validan los mismos filtros y grupos; exportar ignor
 
 test("más de 10.000 resultados se rechazan completos y un filtro permite exportar sin truncar", async () => {
   let count = 10000;
+  const contacts = [];
   const service = loadApprovalModule("lib/analyst-mora-management.ts", {
     "@/lib/prisma": { default: {
       credito: { findMany: async () => Array.from({ length: count }, (_, i) => ({ id: i + 1, estadoCartera: i < 10000 ? "AL_DIA" : "EN_MORA", diasMora: i < 10000 ? 0 : 30 })) },
       $queryRawUnsafe: async () => [],
     } },
     "@/lib/credit-approval-errors": approvalErrors, "@/lib/analyst-mora-access": {},
-    "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: row => row },
+    "@/lib/analyst-mora-credit": { moraCreditSelect: {}, moraCreditSummary: row => row,
+      readMoraCreditReferencePhones: async ids => { contacts.push(ids); return new Map(); } },
     "@/lib/analyst-mora-schema": { ensureAnalystMoraSchema: async () => {} },
     "@/lib/analyst-mora-types": types, "@/lib/colombia-date": dates,
     "@/lib/analyst-mora-extension": { readActiveMoraExtensions: async () => new Map() },
   });
   assert.equal((await service.exportCreditPortfolio(new URLSearchParams(), now)).items.length, 10000);
+  assert.equal(contacts.length, 1);
   count++;
   await assert.rejects(service.exportCreditPortfolio(new URLSearchParams(), now), error => error.status === 413 && error.code === "CREDIT_PORTFOLIO_EXPORT_TOO_LARGE");
+  assert.equal(contacts.length, 1, "no consulta referencias si la selección es demasiado grande");
   assert.equal((await service.exportCreditPortfolio(new URLSearchParams("financialStatus=AL_DIA"), now)).items.length, 10000);
   assert.equal((await service.exportCreditPortfolio(new URLSearchParams("followup=today"), now)).items.length, 0, "el límite se aplica a la selección de la cola, no a todos los créditos");
   assert.equal((await service.listCreditPortfolio(new URLSearchParams(), now)).total, 10001);
+  assert.equal(contacts.length, 2, "no consulta referencias para una cola vacía ni para el listado ordinario");
 });
