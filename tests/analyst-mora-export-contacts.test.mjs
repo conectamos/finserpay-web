@@ -3,7 +3,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
-import { loadApprovalModule, approvalErrors, plain } from "./credit-approval-test-loader.mjs";
+import { loadApprovalModule, approvalErrors } from "./credit-approval-test-loader.mjs";
 
 const now = new Date("2026-10-06T20:00:00Z");
 const products = loadApprovalModule("lib/ally-payments-core.ts");
