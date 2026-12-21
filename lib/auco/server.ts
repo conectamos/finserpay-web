@@ -7,6 +7,7 @@ import { productionAucoEnabled, productionKeys, webhook, origin } from "./config
 import { authorizeAdvisor, prepare } from "./draft";
 import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
+import { manualFaceKey } from "./production-webhook";
 import { digest, openReceipt, matchesGrant, type Row } from "./record";
 import { verifyAucoPdf } from "./verify";
 
@@ -123,14 +124,25 @@ async function finishConfirmed(row:Row,manualKey?:string) {
   return evidence?.ok===true;
 }
 
+async function pendingRedirectReview(row:Row,receipt:Parameters<typeof summary>[1]) {
+  if (!row.faceHash || row.docHash || !["REVIEW","BLOCKED"].includes(row.state) ||
+      receipt?.channel!=="whatsapp" || receipt.folioRedirect?.status!=="CANCELLED" ||
+      receipt.manualFace || receipt.identityRejection || Date.now()>=receipt.startedAt+86400000) return false;
+  const [notice]=await prisma.$queryRaw<{pending:boolean}[]>`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
+      WHERE "processHash"=${row.faceHash} AND "eventKey"=${manualFaceKey(row.faceHash)}
+        AND kind='veriface' AND status='VALIDATED' AND finished IS TRUE AND "needsReview") AS pending`;
+  return notice?.pending===true;
+}
+
 async function mutate(id:number,action:Action,token?:string,system?:Wake): Promise<Awaited<ReturnType<typeof transition>>> {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
   let lock=await tryAcquireSolicitudOperationLock(id);
-  // The advisor may be polling while the approval webhook arrives. Only
-  // retry acquiring the lock, never a transition or a provider submission.
+  // The advisor may be polling AUCO when the approval webhook arrives. A
+  // manual notice can wait for that read, but provider writes never retry.
   if (system?.kind==="veriface") {
-    for (const delay of [150, 400, 900, 1800]) {
+    for (const delay of system.manualEventKey ? [150, 400, 900, 1800, 3000, 6000, 9000] : [150, 400, 900, 1800]) {
       if (lock) break;
       await new Promise(resolve=>setTimeout(resolve,delay));
       lock=await tryAcquireSolicitudOperationLock(id);
@@ -200,18 +212,23 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
     // A fresh manual notice or a named analyst recheck can resolve a hold.
-    // Never start this path on an advisor refresh or a document callback.
+    // For a redirected folio, an advisor refresh can also pick up the same
+    // authenticated notice if the webhook could not acquire the operation lock.
     const manualEventKey=system?.kind==="veriface"?system.manualEventKey:undefined;
-    if (!redirect && (manualEventKey || recheckedBy) && action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
+    const manualRedirect=redirect?.status==="CANCELLED" && row.docHash===null;
+    const retryManualNotice=manualRedirect && !system;
+    if ((!redirect || manualRedirect) && (manualEventKey || recheckedBy || retryManualNotice) &&
+        action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
         row.faceHash && !receipt.manualFace && !receipt.identityRejection &&
         ["FACE_PENDING","REVIEW","BLOCKED","SIGN_PENDING"].includes(row.state)) {
       const [notice]=await prisma.$queryRaw<{eventKey:string}[]>`
         SELECT "eventKey" FROM public."AucoWebhookInbox"
         WHERE "processHash"=${row.faceHash} AND kind='veriface' AND status='VALIDATED' AND finished AND "needsReview"
-          AND "eventKey"=${manualEventKey ?? digest("finser.auco.manual-face.v1:"+row.faceHash)}`;
+          AND "eventKey"=${manualEventKey ?? manualFaceKey(row.faceHash)}`;
       if (notice) {
         const { resumeManualFace }=await import("./manual-face");
-        const resumed=await resumeManualFace(row,receipt,draft,ports.api,ports.authorize,manualEventKey,recheckedBy);
+        const proofNotice=retryManualNotice?notice.eventKey:manualEventKey;
+        const resumed=await resumeManualFace(row,receipt,draft,ports.api,ports.authorize,proofNotice,recheckedBy);
         if (resumed) return await transition({...resumed,draft,action,actorId},{
           ...ports,finishConfirmed:target=>finishConfirmed(target,resumed.receipt.manualFace?.eventKey),
         });
@@ -243,7 +260,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
 export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false,manualEventKey?:string) {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
   if (manualEventKey!==undefined && (kind!=="veriface" || invalidationOnly ||
-      manualEventKey!==digest("finser.auco.manual-face.v1:"+hash))) return;
+      manualEventKey!==manualFaceKey(hash))) return;
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
@@ -298,7 +315,9 @@ export async function handleAuco(request:Request,id?:number) {
         if(query)return new Response(new Uint8Array(Buffer.from(signed.signedDocumentBase64,"base64")),{headers:{
           ...headers,"Content-Type":"application/pdf","Content-Disposition":'attachment; filename="folio-firmado.pdf"'}});
       }
-      return Response.json({...summary(row,receipt),...await delivery(row,receipt)},{headers});
+      const manualRedirectPending=await pendingRedirectReview(row,receipt);
+      return Response.json({...summary(row,receipt),...await delivery(row,receipt),
+        ...(manualRedirectPending?{manualRedirectPending:true}:{})},{headers});
     }
     if(request.method!=="POST")return failure(405);
     if(!productionAucoEnabled())return failure(409);

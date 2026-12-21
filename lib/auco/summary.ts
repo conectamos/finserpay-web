@@ -7,6 +7,7 @@ export type AucoSummary = {
   destinationProof?:string;
   identityApproved:boolean; signed:boolean; mobileActive:boolean; ticketActive?:boolean; verifying:boolean;
   identityRejected?:true; canResume?:true;
+  manualRedirectPending?:true;
   folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
 };
 export function hasStartedAucoProcess(process: AucoSummary | null | undefined) {
@@ -29,6 +30,9 @@ export function isAucoSummary(value:unknown):value is AucoSummary {
       !x.identityApproved && !x.mobileActive && !x.ticketActive && !x.verifying && !x.folio)) &&
     (x.canResume === undefined || (x.canResume === true && x.state === "BLOCKED" &&
       x.channel === "whatsapp" && !x.identityRejected && !x.identityApproved && !x.verifying)) &&
+    (x.manualRedirectPending === undefined || (x.manualRedirectPending === true &&
+      x.channel === "whatsapp" && (x.state === "REVIEW" || x.state === "BLOCKED") &&
+      !x.identityRejected && !x.identityApproved && !x.folio && !x.verifying)) &&
     /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(x.processUuid) &&
     Number.isSafeInteger(x.revision) && typeof x.identityApproved==="boolean" &&
     typeof x.state==="string" && ["READY","SHARED","FACE_RESERVED","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED",
