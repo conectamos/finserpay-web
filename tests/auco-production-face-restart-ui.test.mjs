@@ -41,7 +41,7 @@ function mount(props = {}) {
   };
   const deps = {
     react, "react/jsx-runtime": { jsx, jsxs: jsx }, "lucide-react": {},
-    "@/app/_components/finser-ui": { Button: "Button" },
+    "@/app/_components/finser-ui": { Button: "Button", Input: "Input" },
     "@/app/_components/finser-confirm-dialog": { default: "ConfirmDialog" },
     "./approval-operations.module.css": {}, "./auco-credit-reissue": {},
     "./credit-welcome-voice-result": {}, "./centro/analyst-center": {},
@@ -68,10 +68,13 @@ function mount(props = {}) {
   }
   const button = text => find(view, "Button").find(node => node.children === text);
   const dialog = () => find(view, "ConfirmDialog")[0];
+  const radio = value => find(view, "input").find(node => node.type === "radio" && node.value === value);
+  const phone = () => find(view, "Input")[0];
+  const consent = () => find(view, "input").find(node => node.type === "checkbox");
   async function settle() { await setImmediate(); render(); }
   render();
   return {
-    requests, updates, busy, button, dialog, render, settle,
+    requests, updates, busy, button, dialog, radio, phone, consent, render, settle,
     setTime: value => { clock = value; },
     reply: async (result, status = 200) => { requests.at(-1).reply(result, status); await settle(); },
     click(label) { button(label).onClick(); render(); },
@@ -148,7 +151,7 @@ test("muestra solo el sufijo, exige confirmar y envía una sola vez al mismo Wha
   await ui.reply(offer);
   ui.click("Nuevo intento de validación");
   assert.equal(ui.requests.length, 1);
-  assert.match(ui.dialog().description, /WhatsApp terminado en 0054.*validación adicional.*fotos del documento y la selfie.*después de verificar la identidad/);
+  assert.match(ui.dialog().description, /WhatsApp terminado en 0054.*validación adicional.*fotos del documento y la selfie.*Después de verificar la identidad.*folio para firma al mismo chat/);
   assert.ok(!ui.snapshot().includes(offer.proof));
   assert.equal(ui.busy.at(-1), true);
   ui.dialog().onCancel();
@@ -168,6 +171,88 @@ test("muestra solo el sufijo, exige confirmar y envía una sola vez al mismo Wha
   assert.deepEqual(ui.updates, [sent.message]);
   assert.equal(ui.busy.at(-1), false);
   assert.equal(ui.button("Nuevo intento de validación"), undefined);
+});
+
+test("la opción alterna requiere permiso expreso del servidor para validación facial", async () => {
+  for (const flag of [undefined, false, "true", 1]) {
+    const ui = mount();
+    await ui.reply({ ...offer, allowAlternatePhone: flag });
+    ui.click("Nuevo intento de validación");
+    assert.equal(ui.radio("alternate"), undefined);
+    assert.match(ui.dialog().description, /0054 para esta misma solicitud/);
+  }
+
+  const signature = mount({ signature: true });
+  await signature.reply({ ...offer, allowAlternatePhone: true });
+  signature.click("Enviar recordatorio de firma");
+  assert.equal(signature.radio("alternate"), undefined);
+  assert.match(signature.dialog().description, /mismo folio pendiente.*0054/);
+});
+
+test("con permiso para elegir, el WhatsApp actual sigue preseleccionado y conserva el mismo envío", async () => {
+  const ui = mount();
+  await ui.reply({ ...offer, allowAlternatePhone: true });
+  ui.click("Nuevo intento de validación");
+  assert.equal(ui.radio("current").checked, true);
+  assert.equal(ui.radio("alternate").checked, false);
+  assert.equal(ui.phone(), undefined);
+  assert.equal(ui.dialog(), undefined);
+  ui.click("Continuar");
+  assert.match(ui.dialog().description, /WhatsApp terminado en 0054/);
+  ui.dialog().onConfirm();
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { proof: offer.proof, confirm: true });
+});
+
+test("el destino alterno exige reconfirmar la titularidad al editar el número y se envía una sola vez", async () => {
+  const ui = mount();
+  await ui.reply({ ...offer, allowAlternatePhone: true });
+  ui.click("Nuevo intento de validación");
+  ui.radio("alternate").onChange();
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, true);
+  assert.equal(ui.consent().disabled, true);
+
+  ui.phone().onChange({ currentTarget: { value: "300123456" } });
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, true);
+  assert.equal(ui.consent().disabled, true);
+
+  ui.phone().onChange({ currentTarget: { value: "3001234567" } });
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, true);
+  assert.equal(ui.consent().disabled, false);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, false);
+
+  const alternatePhone = "3101234568";
+  ui.phone().onChange({ currentTarget: { value: alternatePhone } });
+  ui.render();
+  assert.equal(ui.consent().checked, false);
+  assert.equal(ui.button("Continuar").disabled, true);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  ui.click("Continuar");
+  assert.match(ui.dialog().description, /WhatsApp terminado en 4568.*folio para firma al mismo chat/);
+  assert.ok(!ui.snapshot().includes(alternatePhone));
+  assert.ok(!ui.snapshot().includes(offer.proof));
+  assert.equal(ui.requests.length, 1);
+  const confirm = ui.dialog().onConfirm;
+  confirm();
+  confirm();
+  ui.render();
+  assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "POST"]);
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { proof: offer.proof, confirm: true, alternatePhone, sameCustomer: true });
+
+  await ui.reply({ error: "La solicitud cambió." }, 409);
+  assert.equal(ui.button("Nuevo intento de validación"), undefined);
+  ui.click("Consultar solicitud");
+  await ui.settle();
+  ui.click("Actualizar opciones");
+  await ui.reply(offer);
+  ui.click("Nuevo intento de validación");
+  assert.equal(ui.radio("alternate"), undefined);
+  assert.match(ui.dialog().description, /WhatsApp terminado en 0054/);
 });
 
 test("un envío incierto o un conflicto solo permite consultar el expediente", async () => {

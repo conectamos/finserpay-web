@@ -167,7 +167,16 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
   for (const file of ["setup-auco-webhook.sql", "setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
   }
-  const prisma = { async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; } };
+  const transactionQueries = [];
+  const prisma = {
+    async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; },
+    $transaction: run => db.transaction(tx => run({
+      async $queryRawUnsafe(sql, ...values) {
+        transactionQueries.push({ sql, values });
+        return (await tx.query(sql, values)).rows;
+      },
+    })),
+  };
   const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
   const current = async () => record.openReceipt(await processRow());
   const { draft, receipt, prepared } = draftFixture();
@@ -177,6 +186,7 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
   let locked = false, now, provider, beforeReserve;
   async function setup(change = {}, phase = "SIGN_PENDING") {
     calls.length = 0;
+    transactionQueries.length = 0;
     now = Date.now();
     beforeReserve = undefined;
     provider = responses(receipt);
@@ -288,6 +298,36 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
       assert.equal((await inspect()).available, false);
       assert.equal(calls.length, 0);
     }
+  });
+
+  await t.test("bloquea un aviso tardío de la invitación anterior al reservar el recordatorio", async () => {
+    const previousFaceHash = record.digest("veriface:" + "OLD_FACE");
+    const technicalBlockKey = record.digest("finser.auco.capture-block.v1:" + previousFaceHash + ":1");
+    const faceRestart = { technicalBlockKey, previousFaceHash, actorId: actor,
+      at: receipt.startedAt, previousReference: reference, previousRevision: 1, previousSealed: "fixture" };
+    const addNotice = (key, status) => db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview")
+      VALUES ($1,'veriface',$2,$3,true,true)`, [key, previousFaceHash, status]);
+
+    await setup({ faceRestart });
+    assert.equal((await inspect()).available, false);
+    await addNotice(technicalBlockKey, "BLOCKED");
+    await send((await inspect()).proof);
+    assert.deepEqual(calls, ["/document/reminder"]);
+
+    const row = await setup({ faceRestart });
+    await addNotice(technicalBlockKey, "BLOCKED");
+    const view = await inspect();
+    assert.equal(view.available, true);
+    beforeReserve = () => addNotice(record.digest("late invalidation"), "INVALIDATED");
+    await assert.rejects(send(view.proof), error => error.code === "AUCO_SIGNATURE_REMINDER_CONFLICT");
+    assert.equal(calls.length, 0);
+    assert.equal((await processRow()).revision, row.revision);
+    assert.deepEqual(transactionQueries.slice(0, 3).map(({ sql, values }) => {
+      assert.match(sql, /pg_advisory_xact_lock/);
+      return values[0];
+    }), [row.faceHash, row.docHash, previousFaceHash].sort());
+    assert.match(transactionQueries[3].sql, /UPDATE public\."AucoFactoryProcess"/);
   });
 
   await t.test("bloquea cambios de identidad, documento, firmante, canal o estado", async () => {

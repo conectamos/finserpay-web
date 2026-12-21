@@ -66,7 +66,28 @@ export type AucoEvidence = {
   identityApprovedAt:Date|null;documentNumber:string;fullName:string;signedHash:string|null;
 };
 
+export function onlyTechnicalCaptureBlockSql(hashParameter:"$1"|"$10", keyParameter:"$2"|"$11") {
+  return `(SELECT count(*)=1 AND count(*) FILTER (
+    WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview" AND "eventKey"=${keyParameter}
+  )=1 FROM public."AucoWebhookInbox" WHERE "processHash"=${hashParameter}::text)`;
+}
+
+export async function lockAucoNotices(db:Db,hashes:readonly (string|null|undefined)[]) {
+  for (const hash of [...new Set(hashes.filter((value):value is string=>typeof value==="string"))].sort()) {
+    await db.$queryRawUnsafe(`
+      SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('auco:notice:' || $1::text, 0))`,hash);
+  }
+}
+
 export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"]) {
+  if (restart?.technicalBlockKey !== undefined) {
+    const {previousFaceHash, technicalBlockKey}=restart;
+    if (restart.ocrManualKey || !/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
+        technicalBlockKey!==digest("finser.auco.capture-block.v1:"+previousFaceHash+":1")) return true;
+    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(
+      `SELECT ${onlyTechnicalCaptureBlockSql("$1", "$2")} AS ok`, previousFaceHash, technicalBlockKey);
+    if (prior?.ok!==true) return true;
+  }
   if (restart?.ocrManualKey) {
     // Only the two notices that justified recapture may remain unresolved.
     // A subsequent warning against the former invitation must stop the sale.

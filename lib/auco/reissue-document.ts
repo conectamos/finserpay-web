@@ -22,7 +22,8 @@ export async function originalSource(db: Db, creditId: number, initial: Initial)
   const receipt = openReceipt(row);
   if (!receipt.original || digest(Buffer.from(receipt.original.bytes, "base64")) !== receipt.original.sha ||
       !receipt.signed || receipt.signed.bytes !== initial.signedDocumentBase64 ||
-      !receipt.face || !receipt.identityAt || !receipt.signature) throw Error("AUCO_SOURCE");
+      !receipt.face || !receipt.identityAt || !receipt.signature ||
+      (receipt.faceRestart?.technicalBlockKey && await hasAlerts(db,row,receipt.faceRestart))) throw Error("AUCO_SOURCE");
   return { row, receipt, original: receipt.original };
 }
 

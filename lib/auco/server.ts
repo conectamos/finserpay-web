@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, writeReceipt } from "./evidence";
+import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
 import { digest, openReceipt, matchesGrant, type Row } from "./record";
 import { verifyAucoPdf } from "./verify";
@@ -167,7 +167,15 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
     const ports={
       api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
-      save:(target,state,data)=>writeReceipt(prisma,target,state,data),
+      save:(target,state,data)=>{
+        const restart=data.faceRestart;
+        if (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey) return writeReceipt(prisma,target,state,data);
+        return prisma.$transaction(async tx=>{
+          await lockAucoNotices(tx,[restart.previousFaceHash,target.faceHash]);
+          if (await hasAlerts(tx,target,restart)) throw Error("AUCO_CONFLICT");
+          return writeReceipt(tx,target,state,data);
+        });
+      },
       alerted:target=>hasAlerts(prisma,target,receipt?.faceRestart),verify:verifyAucoPdf,
       finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),

@@ -7,9 +7,11 @@ const DOCUMENT = new Set(["CREATE", "NOTIFICATION", "FINISH", "REJECT", "REJECTE
 const NO_CODE = new Set(["BLOCKED", "REJECTED", "REJECT"]);
 const RECEIVED = new Set(["CREATE", "NOTIFICATION", "FINISH", "APPROVED"]);
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
-const captureFailures = new Set([
-  "ERROR_IDENTIFICATION_NOT_DOCUMENT", "ERROR_IDENTIFICATION_NOT_IDENTIFICATION",
-  "ERROR_PHOTO_NOT_FACE", "ERROR_MULTIPLE_FACES",
+const captureFailures = new Map([
+  ["ERROR_IDENTIFICATION_NOT_DOCUMENT", ["ID_FRONT", "ID_BACK"]],
+  ["ERROR_IDENTIFICATION_NOT_IDENTIFICATION", ["ID_FRONT"]],
+  ["ERROR_PHOTO_NOT_FACE", ["FACE"]],
+  ["ERROR_MULTIPLE_FACES", ["FACE"]],
 ]);
 
 // A technical lock must remain a review. Give it a distinct idempotency key
@@ -34,6 +36,14 @@ export type AucoNotice = {
 
 function isMap(item: unknown): item is Json {
   return !!item && typeof item === "object" && !Array.isArray(item);
+}
+
+const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+
+function isCaptureError(value: unknown) {
+  if (!isMap(value) || typeof value.key !== "string" || typeof value.error !== "string" ||
+      Object.keys(value).some(key => key !== "key" && key !== "error")) return false;
+  return captureFailures.get(value.error.toUpperCase())?.includes(value.key) === true;
 }
 
 function active(env: Settings) {
@@ -87,19 +97,21 @@ function notice(raw: string): AucoNotice | null {
   if (code === undefined && (face || !NO_CODE.has(status))) return null;
   if (code !== undefined && (typeof code !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(code))) return null;
   const processHash = typeof code === "string" ? sha(kind + ":" + code) : null;
-  const flagged = signals != null && (!Array.isArray(signals) ||
-    signals.some(s => !isMap(s) || s.severity !== "INFO"));
+  const hasFaceAlert = face && (body.alert != null || !empty(body.alerts));
+  const flagged = hasFaceAlert || (signals != null && (!Array.isArray(signals) ||
+    signals.some(s => !isMap(s) || s.severity !== "INFO")));
   const needsReview = !processHash || flagged || !RECEIVED.has(status) || finished === false;
   const participant = isMap(body.signer) && typeof body.signer.id === "string" ? body.signer.id : "";
+  const quiet = !hasFaceAlert && empty(signals);
   const captureOnly = face && status === "BLOCKED" && typeof body.message === "string" &&
-    captureFailures.has(body.message.toUpperCase()) && !flagged &&
-    (signals == null || (Array.isArray(signals) && signals.length === 0));
+    captureFailures.has(body.message.toUpperCase()) && quiet &&
+    (body.errorMessages == null || (Array.isArray(body.errorMessages) && body.errorMessages.every(isCaptureError)));
   let eventKey: string;
   if (captureOnly && processHash && finished !== null) {
     eventKey = captureBlockKey(processHash, finished);
   } else if (face && status === "VALIDATED" && processHash) {
     // Preserve a distinct alert even when the manual decision was already received.
-    const clean = finished === true && (signals == null || (Array.isArray(signals) && signals.length === 0)) &&
+    const clean = finished === true && quiet &&
       (body.message == null || body.message === "") && body.errorMessages == null;
     eventKey = clean ? manualFaceKey(processHash) : sha("finser.auco.manual-face-alert.v1:" + processHash);
   } else {

@@ -23,7 +23,7 @@ async function requestTarget(request: Request, context: Context) {
   return { id: Number(id), signature: url.search === "?etapa=firma" };
 }
 
-async function readProof(request: Request): Promise<string> {
+async function readConfirmation(request: Request, signature: boolean): Promise<{ proof: string; alternatePhone?: string }> {
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "") ||
       Number(request.headers.get("content-length")) > 192) throw invalid();
   const reader = request.body.getReader();
@@ -39,8 +39,12 @@ async function readProof(request: Request): Promise<string> {
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(buffers)));
     if (data?.confirm !== true || typeof data.proof !== "string" ||
-        !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) || Object.keys(data).length !== 2) throw invalid();
-    return data.proof;
+        !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof)) throw invalid();
+    const count = Object.keys(data).length;
+    if (count === 2) return { proof: data.proof };
+    if (signature || count !== 4 || data.sameCustomer !== true ||
+        typeof data.alternatePhone !== "string" || !/^3\d{9}$/.test(data.alternatePhone)) throw invalid();
+    return { proof: data.proof, alternatePhone: data.alternatePhone };
   } catch {
     throw invalid();
   } finally {
@@ -69,12 +73,14 @@ export async function POST(request: Request, context: Context) {
       throw new CreditApprovalError("INVALID_ORIGIN", "Origen no permitido.", 403);
     }
     const { id, signature } = await requestTarget(request, context);
-    const proof = await readProof(request);
+    const { proof, alternatePhone } = await readConfirmation(request, signature);
     if (signature) {
       const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await sendAucoSignatureReminder(id, actor.id, proof));
     }
-    return json(await restartAucoFace(id, actor.id, proof));
+    return json(await (alternatePhone
+      ? restartAucoFace(id, actor.id, proof, alternatePhone)
+      : restartAucoFace(id, actor.id, proof)));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }
