@@ -10,6 +10,8 @@ const APPROVAL_ANALYST_RETRY_RELEASE_ROUTE =
   /^\/api\/creditos\/datacredito\/admin\/evaluaciones\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/autorizar-reintento$/i;
 const APPROVAL_ANALYST_WELCOME_VOICE_ROUTE =
   /^\/api\/creditos\/[1-9]\d*\/bienvenida-voz$/;
+const APPROVAL_ANALYST_WELCOME_RECORDING_ROUTE =
+  /^\/api\/creditos\/[1-9]\d*\/bienvenida-voz\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/grabacion$/i;
 
 const LEGACY_PAGE_PREFIXES = [
   "/inventario",
@@ -185,7 +187,8 @@ export function proxy(request: NextRequest) {
   const approvalAnalystSolicitudesApi =
     ["GET", "PATCH"].includes(request.method) && pathname === "/api/solicitudes";
   const approvalAnalystWelcomeVoiceApi =
-    ["GET", "POST"].includes(request.method) && APPROVAL_ANALYST_WELCOME_VOICE_ROUTE.test(pathname);
+    (["GET", "POST"].includes(request.method) && APPROVAL_ANALYST_WELCOME_VOICE_ROUTE.test(pathname)) ||
+    (["GET", "HEAD"].includes(request.method) && APPROVAL_ANALYST_WELCOME_RECORDING_ROUTE.test(pathname));
   const approvalAnalystApi =
     approvalApi ||
     attentionApi ||

@@ -517,6 +517,7 @@ test("welcome route wires a scoped lookup, nominal analysts and the manual POST"
     "@/lib/credit-welcome-voice-http": http, "@/lib/credit-welcome-voice-core": core, "@/lib/credit-welcome-voice-store": store,
     "@/lib/credit-welcome-voice-dispatch": { getCreditWelcomeVoiceConfig: () => null },
     "@/lib/credit-approval-http": { isSameApprovalOrigin: () => true },
+    "@/lib/credit-welcome-recording-archive-store": { listCreditWelcomeRecordingArchives: async () => [] },
   });
   const response = await route.GET(new Request("https://finser.test/api/creditos/72/bienvenida-voz"), { params: Promise.resolve({ id: "72" }) });
   assert.equal(response.status, 200);

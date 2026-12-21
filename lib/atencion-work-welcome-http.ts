@@ -8,7 +8,7 @@ import { assertAttentionOrigin, attentionHttpError, attentionJson, readAttention
 import { approvalCallAudioResponse, approvalCallRequestHeaders, readApprovalCallBytes } from "./credit-approval-call-http";
 import { prepareApprovalCallFile } from "./credit-approval-call-file";
 
-type Context = { params: Promise<{ id: string; recordingId?: string }> };
+type Context = { params: Promise<{ id: string; recordingId?: string; eventId?: string }> };
 function failure(error: unknown) {
   if (error instanceof AttentionError || error instanceof CreditApprovalError || error instanceof CreditWelcomeVoiceStoreError) {
     const requestCreated = (error as Error & { requestCreated?: boolean }).requestCreated;
@@ -47,6 +47,15 @@ export const attentionWorkWelcomeHandlers = {
   finish: async (request: Request, context: Context) => {
     try { assertAttentionOrigin(request); const { actor, id } = await access(context); return attentionJson(await (await attentionWorkWelcome()).finish(actor, id, await readAttentionJson(request, { maxBytes: 16000 }))); }
     catch (error) { return failure(error); }
+  },
+  archiveRecording: async (request: Request, context: Context) => {
+    try {
+      const { actor, id } = await access(context), eventId = (await context.params).eventId;
+      if (!eventId) throw new AttentionError("Grabación no disponible.", 404);
+      const audio = approvalCallAudioResponse(request, await (await attentionWorkWelcome()).archiveRecording(actor, id, eventId));
+      audio.headers.set("Vary", "Authorization, Cookie");
+      return audio;
+    } catch (error) { return failure(error); }
   },
   recording: async (request: Request, context: Context) => {
     try {

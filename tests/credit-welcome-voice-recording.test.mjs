@@ -25,7 +25,7 @@ test("human welcome gates use only real welcome case results; opt-out prevails w
   assert.equal(await recording.readSavedHumanWelcomeOutcome(client, 1), "OPT_OUT");
 });
 
-test("only a saved approval recording row is evidence, regardless of revision, and old schemas remain safe", async t => {
+test("only saved manual or archived Dapta audio is evidence, and old schemas remain safe", async t => {
   const db = new PGlite(); t.after(() => db.close());
   const client = adapter(db);
   assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 1), false);
@@ -38,6 +38,11 @@ test("only a saved approval recording row is evidence, regardless of revision, a
   await db.query('INSERT INTO "CreditApprovalCallRecording" VALUES (1,1,$1)', [new Uint8Array([1, 2, 3])]);
   assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 1), true);
   assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 2), false);
+  await db.exec(`CREATE TABLE "CreditWelcomeRecordingArchive" ("creditoId" integer,"status" text);
+    INSERT INTO "CreditWelcomeRecordingArchive" VALUES (2,'PENDING'),(3,'ARCHIVED'),(4,'STOPPED');`);
+  assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 2), false);
+  assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 3), true);
+  assert.equal(await recording.hasSavedCreditApprovalCallRecording(client, 4), false);
   // Uploads can run before the optional voice/campaign tables have been installed.
   await recording.stopAutomaticCreditWelcomeCallsForRecording(client, 1, now);
   assert.equal((await db.query('SELECT count(*)::int AS count FROM "CreditApprovalCallRecording"')).rows[0].count, 1);

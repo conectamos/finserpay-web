@@ -9,21 +9,22 @@ class AttentionError extends Error { constructor(message, status = 400) { super(
 class CreditApprovalError extends Error {}
 class CreditWelcomeVoiceStoreError extends Error {}
 const outcomes = { HUMAN_CONTACT: "Bienvenida realizada", NO_ANSWER: "No contestó", OPT_OUT: "No autoriza", UNCERTAIN: "Por confirmar" };
-const module = { exports: {} };
+const compiledModule = { exports: {} };
 runInNewContext(ts.transpileModule(readFileSync(new URL("../lib/atencion-work-welcome.ts", import.meta.url), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
-  module, exports: module.exports, require(name) {
+  module: compiledModule, exports: compiledModule.exports, require(name) {
     if (name === "server-only") return {};
     if (name === "node:crypto") return { createHash };
     if (name.endsWith("atencion-core")) return { AttentionError, attentionText: value => { if (typeof value !== "string" || !value.trim()) throw new AttentionError("Texto obligatorio"); return value.trim(); }, attentionUuid: value => { if (!/^[a-f0-9-]{36}$/.test(value)) throw new AttentionError("UUID inválido"); return value; } };
     if (name.endsWith("credit-approval")) return { CreditApprovalError };
     if (name.endsWith("credit-welcome-voice-store")) return { CreditWelcomeVoiceStoreError };
+    if (name.endsWith("credit-welcome-recording-archive-store")) return {};
     if (name.endsWith("credit-welcome-voice-phone")) return { normalizeManualVoicePhone: value => /^57\d{10}$/.test(value) ? value : null };
     if (name.endsWith("atencion-work-welcome-types")) return { attentionWelcomeOutcomes: outcomes };
     if (/atencion-work-storage|credit-approval-call-store|credit-welcome-voice-dispatch/.test(name)) return {};
     throw new Error(`Unexpected import ${name}`);
   },
 });
-const { createAttentionWorkWelcome } = module.exports;
+const { createAttentionWorkWelcome } = compiledModule.exports;
 const workId = "a0000000-0000-4000-8000-000000000001";
 const actor = { type: "attention", actor: { userId: 5, key: "analyst:5", name: "Analista", central: false } };
 
@@ -31,7 +32,7 @@ function fixture(mode = "human") {
   let state = {
     version: 1, status: "pending", mode, owner: 5, creditId: 121, kind: "welcome", source: "C",
     recording: null, required: true, phone: "+573001234567", name: "Cliente de prueba", reviewHash: "a".repeat(64), matches: true,
-    calls: [], ledger: {}, messages: [], notifications: 0, financialApproval: "PENDING", dispatched: 0,
+    calls: [], ledger: {}, messages: [], notifications: 0, financialApproval: "PENDING", dispatched: 0, archives: [], archiveReads: [],
   };
   function context(a, id, kind) {
     if (a.type !== "attention") throw new AttentionError("Solo analistas", 403);
@@ -79,6 +80,12 @@ function fixture(mode = "human") {
       return { state: { available: true, recording: state.recording }, unchanged: false };
     },
     recordingBytes: async (_ctx, recordingId) => { if (recordingId !== state.recording?.id) throw new AttentionError("Grabación ajena", 404); return { bytes: new Uint8Array([1, 2]), mimeType: "audio/ogg", fileName: "audio.ogg" }; },
+    archives: async ctx => state.archives.filter(item => item.creditId === ctx.work.targetId),
+    archiveBytes: async (ctx, eventId) => {
+      state.archiveReads.push({ creditId: ctx.work.targetId, eventId });
+      const archived = state.archives.find(item => item.creditId === ctx.work.targetId && item.eventId === eventId);
+      return archived ? { bytes: new Uint8Array([3, 4, 5]), mimeType: "audio/ogg", fileName: "bienvenida.ogg" } : null;
+    },
     dispatch: async (claim, prepare) => { const prepared = await prepare(claim.eventId); if (prepared) { state.dispatched++; state.calls.find(call => call.id === claim.eventId).status = "ACCEPTED"; } },
   });
   const finish = async (outcome = "HUMAN_CONTACT", extra = {}) => {
@@ -148,4 +155,29 @@ test("Dapta completion requires a real completed matching-current event and its 
   f.set({ calls: [{ id, creditId: 121, status: "COMPLETED", providerCallId: "real-provider-id", completedAt: "2026-10-31T15:00:00Z", source: "OPERATOR_REQUEST", communicationOutcome: "HUMAN_CONTACT" }], matches: false });
   await assert.rejects(f.service.finish(actor, workId, await f.finish("HUMAN_CONTACT", { voiceEventId: id })), /vigente/);
   f.set({ matches: true }); assert.equal((await f.service.finish(actor, workId, await f.finish("HUMAN_CONTACT", { voiceEventId: id }))).detail.item.state, "completed");
+});
+
+
+test("archived Dapta audio is bound to the authorized welcome work credit, including completed read-only work", async () => {
+  const f = fixture("dapta"), eventId = randomUUID(), foreignEvent = randomUUID();
+  f.set({ status: "completed", calls: [{ id: eventId, creditId: 121, status: "COMPLETED", audioStorage: "DAPTA_PRIVATE_LINK" },
+    { id: foreignEvent, creditId: 999, status: "COMPLETED" }],
+    archives: [{ eventId, creditId: 121, importedAt: "2026-12-17T15:00:00Z", sha256: "private-hash" },
+      { eventId: foreignEvent, creditId: 999, importedAt: "2026-12-17T15:00:00Z" }] });
+  const result = await f.service.voices(actor, workId);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].audioStorage, "FINSERPAY_PRIVATE");
+  assert.equal(result.items[0].recordingArchive.importedAt, "2026-12-17T15:00:00.000Z");
+  assert.equal(JSON.stringify(result.items).includes("private-hash"), false);
+  assert.equal(result.manualCall.canCall, false);
+  assert.equal((await f.service.archiveRecording(actor, workId, eventId)).bytes.length, 3);
+  assert.deepEqual(f.get().archiveReads, [{ creditId: 121, eventId }]);
+  await assert.rejects(f.service.archiveRecording(actor, workId, foreignEvent), { status: 404 });
+  const reads = f.get().archiveReads.length;
+  await assert.rejects(f.service.archiveRecording({ type: "attention", actor: { ...actor.actor, userId: 7 } }, workId, eventId), { status: 404 });
+  await assert.rejects(f.service.archiveRecording(actor, randomUUID(), eventId), { status: 404 });
+  await assert.rejects(f.service.archiveRecording({ type: "seller" }, workId, eventId), { status: 403 });
+  await assert.rejects(f.service.archiveRecording(actor, workId, "not-an-event"));
+  assert.equal(f.get().archiveReads.length, reads);
+  assert.equal(f.get().messages.length, 0); assert.equal(f.get().dispatched, 0);
 });

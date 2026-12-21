@@ -536,18 +536,22 @@ export function createCreditWelcomeVoiceStore(deps: { database?: StoreDatabase; 
     if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return;
     const start = new Date(value);
     if (!Number.isFinite(start.getTime()) || start.toISOString().slice(0, 10) !== value.slice(0, 10)) return;
-    const [recordings] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
-      `SELECT to_regclass('public."CreditApprovalCallRecording"') IS NOT NULL AS "present"`,
+    const [recordings] = await db.$queryRawUnsafe<Array<{ manual: boolean; archive: boolean }>>(
+      `SELECT to_regclass('public."CreditApprovalCallRecording"') IS NOT NULL AS "manual",
+        to_regclass('public."CreditWelcomeRecordingArchive"') IS NOT NULL AS "archive"`,
     );
-    // Do not resurrect a legacy initial event after its manual call was saved.
-    const recordingGuard = recordings?.present
+    // Do not recreate a followup after a welcome recording has been saved.
+    const manualRecordingGuard = recordings?.manual
       ? `AND NOT EXISTS (SELECT 1 FROM "CreditApprovalCallRecording" r WHERE r."creditoId"=e."creditoId")` : "";
+    const archiveRecordingGuard = recordings?.archive
+      ? `AND NOT EXISTS (SELECT 1 FROM "CreditWelcomeRecordingArchive" r WHERE r."creditoId"=e."creditoId" AND r."status"='ARCHIVED')` : "";
     await db.$executeRawUnsafe(`INSERT INTO "CreditWelcomeVoiceFollowup"
       ("creditoId","initialEventId","lastEventId","phase","fastAttempts","nextAttemptAt","createdAt","updatedAt")
       SELECT e."creditoId",e."id",e."id",'FAST',0,$2,$2,$2 FROM "CreditWelcomeVoiceEvent" e
       WHERE e."source" IN ('NORMAL','INDIVIDUAL_IMPORT') AND e."attemptNumber"=0 AND e."createdAt">=$1
       AND NOT EXISTS (SELECT 1 FROM "CreditWelcomeVoiceFollowup" f WHERE f."creditoId"=e."creditoId")
-      ${recordingGuard}
+      ${manualRecordingGuard}
+      ${archiveRecordingGuard}
       ORDER BY e."createdAt",e."id" LIMIT 500 ON CONFLICT ("creditoId") DO NOTHING`, start, now());
   }
   async function claimPendingCreditWelcomeVoice(options: { limit?: number } = {}): Promise<VoiceDispatchClaim[]> {

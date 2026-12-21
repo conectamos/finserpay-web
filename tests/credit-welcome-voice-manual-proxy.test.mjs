@@ -61,3 +61,19 @@ test("proxy passage never replaces server authentication or same-origin validati
   assert.equal((await f.post("approval_analyst_session=nominal-test", "https://other.test")).status, 403);
   assert.equal(f.sent(), 0);
 });
+
+test("only the private welcome recording read reaches its server-side authorization for nominal analysts", () => {
+  const route = `https://finser.test/api/creditos/72/bienvenida-voz/${requestId}/grabacion`;
+  const cookie = "approval_analyst_session=nominal-test";
+  for (const method of ["GET", "HEAD"]) {
+    const request = new NextRequest(route, { method, headers: { cookie } });
+    assert.equal(proxy(request).headers.get("x-middleware-next"), "1");
+    assert.equal(proxy(new NextRequest(route, { method })).status, 401);
+  }
+  assert.equal(proxy(new NextRequest(route, { method: "POST", headers: { cookie } })).status, 403);
+  assert.equal(proxy(new NextRequest(route + "/extra", { headers: { cookie } })).status, 403);
+  assert.equal(proxy(new NextRequest(route.replace(requestId, "invalid"), { headers: { cookie } })).status, 403);
+  for (const sharedCookie of ["approval_shared_session=shared-test", "approval_access_session=personal-test"]) {
+    assert.equal(proxy(new NextRequest(route, { headers: { cookie: sharedCookie } })).status, 401);
+  }
+});

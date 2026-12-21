@@ -9,6 +9,7 @@ import { saveCreditApprovalCall, readCreditApprovalCallBytes } from "./credit-ap
 import { createCreditWelcomeVoiceStore, ensureCreditWelcomeVoiceSchema, CreditWelcomeVoiceStoreError, type VoiceDispatchClaim, type VoiceCallRecord } from "./credit-welcome-voice-store";
 import { dispatchCreditWelcomeVoice, getCreditWelcomeVoiceConfig } from "./credit-welcome-voice-dispatch";
 import { normalizeManualVoicePhone } from "./credit-welcome-voice-phone";
+import { loadCreditWelcomeRecordingArchive, listCreditWelcomeRecordingArchives } from "./credit-welcome-recording-archive-store";
 import { attentionWelcomeOutcomes, type AttentionWelcomeOutcome, type AttentionWelcomeView, type AttentionWelcomeRecordingDetail } from "./atencion-work-welcome-types";
 
 type WorkStore = Pick<ReturnType<typeof createAttentionWorkStore>, "workflowRead" | "workflowMutate">;
@@ -21,6 +22,8 @@ export type AttentionWelcomeDependencies = {
   voice: (context: AttentionWorkWorkflowContext) => VoiceStore;
   saveRecording: (context: AttentionWorkWorkflowContext, input: RecordingInput) => ReturnType<typeof saveCreditApprovalCall>;
   recordingBytes: (context: AttentionWorkWorkflowContext, recordingId: string) => ReturnType<typeof readCreditApprovalCallBytes>;
+  archiveBytes?: (context: AttentionWorkWorkflowContext, eventId: string) => ReturnType<typeof loadCreditWelcomeRecordingArchive>;
+  archives?: (context: AttentionWorkWorkflowContext) => ReturnType<typeof listCreditWelcomeRecordingArchives>;
   dispatch: (claim: VoiceDispatchClaim, prepare: (eventId: string) => Promise<VoiceDispatchClaim | null>) => Promise<unknown>;
 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -60,18 +63,27 @@ function voiceCompleted(call: VoiceCallRecord | undefined, outcome: AttentionWel
 }
 
 export function createAttentionWorkWelcome(deps: AttentionWelcomeDependencies) {
+  async function voiceItems(context: AttentionWorkWorkflowContext) {
+    const calls = await deps.voice(context).listCreditWelcomeVoiceCallsForCredit(context.work.targetId);
+    const archives = new Map((await deps.archives?.(context) ?? []).map(item => [item.eventId, item]));
+    return calls.filter(call => call.creditId === context.work.targetId).map(call => {
+      const archive = archives.get(call.id);
+      return { ...call, ...(archive ? { audioStorage: "FINSERPAY_PRIVATE" as const,
+        recordingArchive: { importedAt: new Date(archive.importedAt).toISOString() } } : {}) };
+    });
+  }
   async function read(a: AttentionWorkActor, id: string): Promise<AttentionWelcomeView> {
     await deps.ensure();
     return deps.work.workflowRead(a, id, "welcome", async context => {
-      const detail = await deps.detail(context), voiceItems = await deps.voice(context).listCreditWelcomeVoiceCallsForCredit(context.work.targetId);
-      return { ok: true, detail: recordingProjection(context, detail), workVersion: context.work.version, callMode: context.work.callMode, contextHash: contextHash(context, detail), voiceItems };
+      const detail = await deps.detail(context), items = await voiceItems(context);
+      return { ok: true, detail: recordingProjection(context, detail), workVersion: context.work.version, callMode: context.work.callMode, contextHash: contextHash(context, detail), voiceItems: items };
     });
   }
   async function voices(a: AttentionWorkActor, id: string, requestId?: string) {
     if (requestId !== undefined) attentionUuid(requestId);
     await deps.ensure();
     return deps.work.workflowRead(a, id, "welcome", async context => {
-      const voice = deps.voice(context), detail = await deps.detail(context), items = await voice.listCreditWelcomeVoiceCallsForCredit(context.work.targetId);
+      const voice = deps.voice(context), detail = await deps.detail(context), items = await voiceItems(context);
       const manualCall = deps.configured() && context.work.state !== "completed" && context.work.callMode === "dapta"
         ? await voice.getCreditWelcomeVoiceOperatorAvailability(context.work.targetId)
         : { canCall: false, phone: detail.clienteTelefono, reason: context.work.state === "completed" ? "La solicitud está finalizada." : context.work.callMode !== "dapta" ? "Selecciona Agente de voz Dapta para solicitar una llamada." : "Las llamadas de bienvenida no están disponibles en este momento." };
@@ -160,7 +172,15 @@ export function createAttentionWorkWelcome(deps: AttentionWelcomeDependencies) {
     attentionUuid(recordingId);
     return deps.work.workflowRead(a, id, "welcome", context => deps.recordingBytes(context, recordingId));
   }
-  return { read, voices, call, upload, finish, recording };
+  async function archiveRecording(a: AttentionWorkActor, id: string, eventId: string) {
+    attentionUuid(eventId);
+    return deps.work.workflowRead(a, id, "welcome", async context => {
+      const recording = await deps.archiveBytes?.(context, eventId);
+      if (!recording) throw new AttentionError("Grabación no disponible.", 404);
+      return recording;
+    });
+  }
+  return { read, voices, call, upload, finish, recording, archiveRecording };
 }
 
 /** Domain writes run inside the already authorized work-case transaction. No nested transaction or copied business rules. */
@@ -175,6 +195,8 @@ export async function attentionWorkWelcome() {
     detail: context => getCreditApprovalDetail(context.db as ApprovalDatabase, context.work.targetId, actor(context)), voice: transactionalVoice,
     saveRecording: (context, input) => saveCreditApprovalCall(context.db as ApprovalDatabase, context.work.targetId, input, actor(context)),
     recordingBytes: (context, recordingId) => readCreditApprovalCallBytes(context.db as ApprovalDatabase, context.work.targetId, recordingId),
+    archiveBytes: (context, eventId) => loadCreditWelcomeRecordingArchive(context.db, context.work.targetId, eventId),
+    archives: context => listCreditWelcomeRecordingArchives(context.db, context.work.targetId),
     dispatch: (claim, prepare) => dispatchCreditWelcomeVoice({ limit: 1 }, { claim: async () => [claim], prepare }),
   });
 }

@@ -10,13 +10,13 @@ class CreditWelcomeVoiceStoreError extends AttentionError {}
 const id = "a0000000-0000-4000-8000-000000000001", actor = { type: "attention", actor: { key: "user:5" } };
 function fixture() {
   const log = []; let allowed = true, scoped = true, failure = null;
-  const service = Object.fromEntries(["read", "voices", "call", "upload", "finish", "recording"].map(method => [method, async (...args) => {
+  const service = Object.fromEntries(["read", "voices", "call", "upload", "finish", "recording", "archiveRecording"].map(method => [method, async (...args) => {
     log.push({ method, args }); if (failure) throw failure;
     if (!scoped) throw new AttentionError("Solicitud no encontrada", 404);
     return { ok: true, result: method };
   }]));
   const json = (body, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
-  const module = { exports: {} };
+  const compiledModule = { exports: {} };
   const deps = {
     "server-only": {}, "./atencion-core": { AttentionError }, "./credit-approval-errors": { CreditApprovalError },
     "./credit-welcome-voice-store": { CreditWelcomeVoiceStoreError },
@@ -31,8 +31,8 @@ function fixture() {
     "./credit-approval-call-file": { prepareApprovalCallFile: async () => ({ sizeBytes: 1, mimeType: "audio/ogg", sha256: "hash" }) },
   };
   runInNewContext(ts.transpileModule(readFileSync(new URL("../lib/atencion-work-welcome-http.ts", import.meta.url), "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    { module, exports: module.exports, URL, require: name => { assert.ok(name in deps, name); return deps[name]; } });
-  return { handlers: module.exports.attentionWorkWelcomeHandlers, log,
+    { module: compiledModule, exports: compiledModule.exports, URL, require: name => { assert.ok(name in deps, name); return deps[name]; } });
+  return { handlers: compiledModule.exports.attentionWorkWelcomeHandlers, log,
     deny: () => { allowed = false; }, unscope: () => { scoped = false; }, fail: error => { failure = error; } };
 }
 const context = (recordingId) => ({ params: Promise.resolve({ id, ...(recordingId ? { recordingId } : {}) }) });
@@ -47,7 +47,7 @@ test("welcome work routes require staff access and same origin before every muta
     assert.equal((await f.handlers[name](cross, context())).status, 403); assert.equal(f.log.length, 0);
     f.deny(); assert.equal((await f.handlers[name](request("POST"), context())).status, 403); assert.equal(f.log.length, 0);
   }
-  for (const name of ["read", "voices", "recording"]) {
+  for (const name of ["read", "voices", "recording", "archiveRecording"]) {
     const f = fixture(); f.deny(); assert.equal((await f.handlers[name](request(), context(id))).status, 403); assert.equal(f.log.length, 0);
   }
 });
@@ -74,4 +74,16 @@ test("call recovery rejects ambiguous query inputs and only firm pre-reservation
   assert.equal((await rejected.json()).requestCreated, false);
   f.fail(new Error("Private provider failure")); const uncertain = await f.handlers.call(request("POST"), context());
   assert.equal(uncertain.status, 503); assert.deepEqual(await uncertain.json(), { error: "No disponible" });
+});
+
+
+test("archived voice playback forwards only work and event scope with private Range response", async () => {
+  const f = fixture(), audio = request(); audio.headers.set("range", "bytes=1-3");
+  const result = await f.handlers.archiveRecording(audio, { params: Promise.resolve({ id, eventId: id }) });
+  assert.equal(result.status, 206); assert.equal(result.headers.get("vary"), "Authorization, Cookie");
+  assert.deepEqual(f.log[0].args, [actor, id, id]); assert.equal(f.log[1].range, "bytes=1-3");
+  const denied = fixture(); denied.unscope();
+  assert.equal((await denied.handlers.archiveRecording(audio, { params: Promise.resolve({ id, eventId: id }) })).status, 404);
+  assert.equal(denied.log.some(item => item.method === "audio"), false);
+  assert.equal((await f.handlers.archiveRecording(audio, context())).status, 404);
 });
