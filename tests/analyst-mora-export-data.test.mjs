@@ -11,6 +11,13 @@ const products = loadApprovalModule("lib/ally-payments-core.ts");
 const numbers = loadApprovalModule("lib/credit-display-number.ts");
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)) } });
 const paymentPlan = await jiti.import("../lib/credit-payment-plan.ts");
+function listComparable(items) {
+  return items.map(item => {
+    const row = { ...item };
+    for (const key of ["referenciaFamiliar1Nombre", "referenciaFamiliar1Parentesco", "referenciaFamiliar2Nombre", "referenciaFamiliar2Parentesco"]) delete row[key];
+    return row;
+  });
+}
 
 function source(id, patch = {}) {
   return {
@@ -112,7 +119,7 @@ test("filtros combinados de búsqueda, aliado, responsable, días, prórroga y s
   assert.equal(first.hasMore, true);
   assert.equal(second.items.length, 5);
   assert.equal(second.hasMore, false);
-  assert.deepEqual(plain(exported.items), plain([...first.items, ...second.items]));
+  assert.deepEqual(plain(listComparable(exported.items)), plain([...first.items, ...second.items]));
   assert.ok(exported.items.every(row => row.estadoGestion === "PRORROGA" && row.prorrogaActiva));
   assert.ok(exported.items.every(row => row.ultimaGestion.managementStatus === "SIN_RESPUESTA"));
   const other = await f.service.exportMoraPortfolio(new URLSearchParams("status=SIN_RESPUESTA&followUp=2026-10-08"), now);
@@ -126,7 +133,7 @@ test("búsqueda exacta y filtros vacíos o sin coincidencias conservan los resul
     const exported = await f.service.exportMoraPortfolio(new URLSearchParams(query), now);
     const listed = await f.service.listMoraPortfolio(new URLSearchParams(query), now);
     assert.equal(exported.items.length, listed.total, query);
-    assert.deepEqual(plain(exported.items.slice(0, 25)), plain(listed.items), query);
+    assert.deepEqual(plain(listComparable(exported.items.slice(0, 25))), plain(listed.items), query);
   }
   assert.equal((await f.service.exportMoraPortfolio(new URLSearchParams("q=0000059"), now)).items[0].id, 59);
 });

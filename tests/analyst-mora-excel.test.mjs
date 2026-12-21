@@ -10,6 +10,8 @@ const COP = '[$$-es-CO] #,##0.00';
 const fixture = (id = 1) => ({
   id, folio: `FC-${id}`, numeroCreditoVisible: `00000${id}`, clienteNombre: "María Muñoz & Hijos",
   clienteDocumento: "0012345678901234567890", clienteTelefono: "+57 03001234567", aliadoId: 7,
+  referenciaFamiliar1Nombre: "María Ñandú", referenciaFamiliar1Parentesco: "Madre",
+  referenciaFamiliar2Nombre: "Óscar Gómez", referenciaFamiliar2Parentesco: "Hermano",
   referenciaFamiliar1Telefono: "003001234567", referenciaFamiliar2Telefono: "+573100001234",
   aliadoNombre: "Aliado Bogotá", equipo: "Teléfono Ñ 256 GB", imei: "00123456789012345678",
   diasMora: 21, cuotasVencidas: 3, valorVencido: 1234.56, saldoPendiente: 9876.54,
@@ -23,7 +25,8 @@ const fixture = (id = 1) => ({
     approvedAt: "2026-10-28T12:00:00.000Z", approvedByName: "PRIVATE-APPROVER", installmentNumber: 2, installmentDueDate: "2026-10-21" },
 });
 const headers = [
-  "Crédito", "Cliente", "Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2",
+  "Crédito", "Cliente", "Documento", "Teléfono del cliente", "Nombre referencia 1", "Parentesco referencia 1", "Teléfono referencia 1",
+  "Nombre referencia 2", "Parentesco referencia 2", "Teléfono referencia 2",
   "Aliado", "Equipo", "IMEI", "Días de mora", "Cuotas vencidas",
   "Valor vencido (COP)", "Saldo pendiente (COP)", "Último pago (Bogotá)", "Estado de gestión",
   "Última gestión (resultado)", "Responsable", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)",
@@ -51,17 +54,19 @@ function reportCell(sheet, header, row = 2) {
   return sheet.getRow(row).getCell(column);
 }
 
-test("XLSX real incluye todos los créditos, 22 columnas, tipos nativos y formato financiero", async () => {
+test("XLSX real incluye todos los créditos, 26 columnas, tipos nativos y formato financiero", async () => {
   const items = Array.from({ length: 37 }, (_, index) => fixture(index + 1));
   const workbook = await roundTrip(items);
   assert.deepEqual(workbook.worksheets.map(sheet => sheet.name), ["Resumen", "Cartera en mora"]);
   const detail = workbook.getWorksheet("Cartera en mora");
   assert.equal(detail.rowCount, 38, "no debe truncarse a la página de 25 créditos");
-  assert.equal(detail.columnCount, 22);
+  assert.equal(detail.columnCount, 26);
   assert.deepEqual(detail.getRow(1).values.slice(1), headers);
   assert.deepEqual(Array.from({ length: 37 }, (_, index) => reportCell(detail, "Crédito", index + 2).value), items.map(item => item.numeroCreditoVisible));
   for (const [header, expected] of [["Cliente", items[0].clienteNombre], ["Documento", items[0].clienteDocumento],
     ["Teléfono del cliente", items[0].clienteTelefono], ["Teléfono referencia 1", items[0].referenciaFamiliar1Telefono],
+    ["Nombre referencia 1", items[0].referenciaFamiliar1Nombre], ["Parentesco referencia 1", items[0].referenciaFamiliar1Parentesco],
+    ["Nombre referencia 2", items[0].referenciaFamiliar2Nombre], ["Parentesco referencia 2", items[0].referenciaFamiliar2Parentesco],
     ["Teléfono referencia 2", items[0].referenciaFamiliar2Telefono], ["Equipo", items[0].equipo], ["IMEI", items[0].imei],
     ["Estado de gestión", "Prórroga"], ["Última gestión (resultado)", items[0].ultimaGestion.result], ["Responsable", items[0].ultimaGestion.responsibleName]]) {
     const cell = reportCell(detail, header);
@@ -84,7 +89,7 @@ test("XLSX real incluye todos los créditos, 22 columnas, tipos nativos y format
     assert.equal(reportCell(detail, header).type, ExcelJS.ValueType.Date);
     assert.equal(reportCell(detail, header).numFmt, "dd/mm/yyyy");
   }
-  assert.equal(detail.autoFilter, "A1:V38");
+  assert.equal(detail.autoFilter, "A1:Z38");
   assert.equal(detail.views[0].state, "frozen");
   assert.equal(detail.views[0].ySplit, 1);
   assert.equal(detail.views[0].showGridLines, false);
@@ -123,12 +128,14 @@ test("identidades y resultados con prefijos de fórmula permanecen texto sin enl
     "000123456789012345678901234567890", "__proto__", "Niña Ñandú — Bogotá 😀"];
   const items = literals.map((value, index) => ({ ...fixture(index + 1), numeroCreditoVisible: value,
     clienteNombre: value, clienteDocumento: value, clienteTelefono: value, aliadoNombre: value, equipo: value,
+    referenciaFamiliar1Nombre: value, referenciaFamiliar1Parentesco: value,
+    referenciaFamiliar2Nombre: value, referenciaFamiliar2Parentesco: value,
     referenciaFamiliar1Telefono: value, referenciaFamiliar2Telefono: value,
     imei: value, estadoGestion: value, ultimaGestion: { ...fixture().ultimaGestion, result: value, responsibleName: value } }));
   const workbook = await roundTrip(items, { generatedAt, filters: { q: '=HYPERLINK("https://example.test")' } });
   const detail = workbook.getWorksheet("Cartera en mora");
   literals.forEach((value, index) => {
-    for (const header of ["Crédito", "Cliente", "Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2", "Aliado", "Equipo", "IMEI", "Estado de gestión", "Última gestión (resultado)", "Responsable"]) {
+    for (const header of ["Crédito", "Cliente", "Documento", "Teléfono del cliente", "Nombre referencia 1", "Parentesco referencia 1", "Teléfono referencia 1", "Nombre referencia 2", "Parentesco referencia 2", "Teléfono referencia 2", "Aliado", "Equipo", "IMEI", "Estado de gestión", "Última gestión (resultado)", "Responsable"]) {
       const cell = reportCell(detail, header, index + 2);
       assert.equal(cell.value, value);
       assert.equal(cell.type, ExcelJS.ValueType.String);
@@ -144,12 +151,14 @@ test("identidades y resultados con prefijos de fórmula permanecen texto sin enl
 
 test("ceros permanecen números y ausencias no se convierten en saldos o gestiones inventados", async () => {
   const item = { ...fixture(), clienteDocumento: null, clienteTelefono: undefined, imei: null, diasMora: 0, cuotasVencidas: 0,
+    referenciaFamiliar1Nombre: null, referenciaFamiliar1Parentesco: undefined,
+    referenciaFamiliar2Nombre: undefined, referenciaFamiliar2Parentesco: null,
     referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: undefined,
     valorVencido: 0, saldoPendiente: 0, ultimoPago: null, ultimaGestion: null, prorrogaActiva: null, estadoGestion: "PENDIENTE" };
   const workbook = await roundTrip([item]);
   const detail = workbook.getWorksheet("Cartera en mora");
   for (const header of ["Días de mora", "Cuotas vencidas", "Valor vencido (COP)", "Saldo pendiente (COP)"]) assert.equal(reportCell(detail, header).value, 0);
-  for (const header of ["Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2", "IMEI", "Última gestión (resultado)", "Responsable"]) assert.equal(reportCell(detail, header).value, "");
+  for (const header of ["Documento", "Teléfono del cliente", "Nombre referencia 1", "Parentesco referencia 1", "Teléfono referencia 1", "Nombre referencia 2", "Parentesco referencia 2", "Teléfono referencia 2", "IMEI", "Última gestión (resultado)", "Responsable"]) assert.equal(reportCell(detail, header).value, "");
   for (const header of ["Último pago (Bogotá)", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)", "Prórroga hasta"]) assert.equal(reportCell(detail, header).value, null);
   assert.equal(reportCell(detail, "Prórroga activa").value, "No");
   assert.equal(reportCell(detail, "Estado de gestión").value, "Pendiente");
@@ -190,11 +199,12 @@ test("fechas inválidas o sin zona no se normalizan ni usan implícitamente la z
   assert.throws(() => buildMoraPortfolioWorkbook([], { generatedAt: new Date(NaN) }), /fecha de generación/);
 });
 
-test("prórroga depende de la autorización actual y solo exporta los teléfonos de referencia autorizados", async () => {
+test("prórroga depende de la autorización actual y solo exporta los datos de referencia autorizados", async () => {
   const item = { ...fixture(), estadoGestion: "SEGUIMIENTO", prorrogaActiva: null,
     ultimaGestion: { ...fixture().ultimaGestion, result: "Prórroga aprobada 4 días", resultCode: "PRORROGA_APROBADA" },
     contratoSnapshot: { secret: "PRIVATE-SNAPSHOT", referenciaTelefono: "PRIVATE-NESTED-PHONE" }, referenciaFamiliar1Telefono: "003001234568",
-    referenciaFamiliar2Telefono: "+573101234568", referenciaFamiliar1Nombre: "PRIVATE-REFERENCE-NAME",
+    referenciaFamiliar2Telefono: "+573101234568", referenciaFamiliar1Nombre: "María Ñandú",
+    referenciaFamiliar1Parentesco: "Madre", referenciaFamiliar2Nombre: "Óscar Gómez", referenciaFamiliar2Parentesco: "Hermano",
     referenciaFamiliar1Direccion: "PRIVATE-REFERENCE-ADDRESS", claveHash: "PRIVATE-PASSWORD-HASH", deviceUid: "PRIVATE-DEVICE-TOKEN" };
   const workbook = await roundTrip([item, { ...fixture(2), prorrogaActiva: { ...fixture().prorrogaActiva, expiresOn: null } }]);
   const detail = workbook.getWorksheet("Cartera en mora");
@@ -204,8 +214,12 @@ test("prórroga depende de la autorización actual y solo exporta los teléfonos
   assert.equal(reportCell(detail, "Prórroga hasta", 3).value, null, "vigencia abierta no inventa un vencimiento");
   assert.equal(reportCell(detail, "Teléfono referencia 1").value, item.referenciaFamiliar1Telefono);
   assert.equal(reportCell(detail, "Teléfono referencia 2").value, item.referenciaFamiliar2Telefono);
+  assert.equal(reportCell(detail, "Nombre referencia 1").value, item.referenciaFamiliar1Nombre);
+  assert.equal(reportCell(detail, "Parentesco referencia 1").value, item.referenciaFamiliar1Parentesco);
+  assert.equal(reportCell(detail, "Nombre referencia 2").value, item.referenciaFamiliar2Nombre);
+  assert.equal(reportCell(detail, "Parentesco referencia 2").value, item.referenciaFamiliar2Parentesco);
   const serialized = JSON.stringify(workbook.model);
-  for (const secret of ["PRIVATE-SNAPSHOT", "PRIVATE-NESTED-PHONE", "PRIVATE-REFERENCE-NAME", "PRIVATE-REFERENCE-ADDRESS", "PRIVATE-PASSWORD-HASH",
+  for (const secret of ["PRIVATE-SNAPSHOT", "PRIVATE-NESTED-PHONE", "PRIVATE-REFERENCE-ADDRESS", "PRIVATE-PASSWORD-HASH",
     "PRIVATE-DEVICE-TOKEN", "PRIVATE-IDEMPOTENCY", "PRIVATE-EXTENSION-REASON", "PRIVATE-APPROVER", "INTERNAL-COMMENT-NOT-EXPORTED", "INTERNAL-ACTOR-NOT-EXPORTED"]) {
     assert(!serialized.includes(secret), `${secret} no pertenece a las columnas autorizadas`);
   }
@@ -215,7 +229,7 @@ test("exportación vacía conserva encabezados, filtros y totales cero sin filas
   const workbook = await roundTrip([]);
   const detail = workbook.getWorksheet("Cartera en mora");
   assert.equal(detail.rowCount, 1);
-  assert.equal(detail.autoFilter, "A1:V1");
+  assert.equal(detail.autoFilter, "A1:Z1");
   const values = summaryValues(workbook);
   assert.equal(values.get("Créditos exportados").value, 0);
   assert.equal(values.get("Total valor vencido (COP)").value, 0);
@@ -240,9 +254,9 @@ test("gestión de cartera exporta todos los estados con su historial y conserva 
   assert.deepEqual(workbook.worksheets.map(sheet => sheet.name), ["Resumen", "Gestión de cartera"]);
   const detail = workbook.getWorksheet("Gestión de cartera");
   assert.equal(detail.rowCount, 38, "todos los resultados incluyen los que están fuera de la primera página");
-  assert.equal(detail.columnCount, 23);
-  assert.deepEqual(detail.getRow(1).values.slice(1), [...headers.slice(0, 9), "Estado de cartera", ...headers.slice(9)]);
-  assert.equal(detail.autoFilter, "A1:W38");
+  assert.equal(detail.columnCount, 27);
+  assert.deepEqual(detail.getRow(1).values.slice(1), [...headers.slice(0, 13), "Estado de cartera", ...headers.slice(13)]);
+  assert.equal(detail.autoFilter, "A1:AA38");
   assert.equal(detail.views[0].state, "frozen");
   const labels = ["En mora", "Al día", "Pagado", "Anulado"];
   items.forEach((item, index) => {
@@ -280,7 +294,7 @@ test("resumen general conserva la selección financiera y el grupo de seguimient
       assert.equal(summary.get("Búsqueda").value, "000001");
       assert.equal(summary.get("Créditos exportados").value, 0);
       assert.equal(workbook.getWorksheet("Gestión de cartera").rowCount, 1);
-      assert.equal(workbook.getWorksheet("Gestión de cartera").autoFilter, "A1:W1");
+      assert.equal(workbook.getWorksheet("Gestión de cartera").autoFilter, "A1:AA1");
       assert(!JSON.stringify(workbook.model).includes("PRIVATE-FILTER-TOKEN"));
     }
   }
@@ -310,23 +324,30 @@ test("alcance general conserva prórrogas activas, identificadores y texto liter
   assert(!JSON.stringify(workbook.model).includes("INTERNAL-COMMENT-NOT-EXPORTED"));
 });
 
-test("ambos reportes incluyen el teléfono del cliente, referencias disponibles y cuotas vencidas exactas", async () => {
+test("ambos reportes incluyen referencias completas o parciales y cuotas vencidas exactas", async () => {
   const items = [
     fixture(),
-    { ...fixture(2), referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: "0001234567890", cuotasVencidas: 1 },
-    { ...fixture(3), referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: undefined, cuotasVencidas: 0, diasMora: 0, valorVencido: 0 },
+    { ...fixture(2), referenciaFamiliar1Nombre: "Referencia sin teléfono", referenciaFamiliar1Parentesco: null,
+      referenciaFamiliar1Telefono: null, referenciaFamiliar2Nombre: null, referenciaFamiliar2Parentesco: "Prima",
+      referenciaFamiliar2Telefono: "0001234567890", cuotasVencidas: 1 },
+    { ...fixture(3), referenciaFamiliar1Nombre: null, referenciaFamiliar1Parentesco: undefined,
+      referenciaFamiliar2Nombre: undefined, referenciaFamiliar2Parentesco: null,
+      referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: undefined, cuotasVencidas: 0, diasMora: 0, valorVencido: 0 },
     { ...fixture(4), clienteTelefono: "+573001234569", referenciaFamiliar1Telefono: '=HYPERLINK("https://example.test")',
-      referenciaFamiliar2Telefono: "@SUM(A1:A2)", cuotasVencidas: 7, valorVencido: 1 },
+      referenciaFamiliar2Telefono: "@SUM(A1:A2)", referenciaFamiliar1Nombre: "=1+1", referenciaFamiliar1Parentesco: "+00123",
+      referenciaFamiliar2Nombre: "00000 Ñandú 😀", referenciaFamiliar2Parentesco: "@SUM(A1:A2)", cuotasVencidas: 7, valorVencido: 1 },
   ];
   for (const scope of ["overdue", "all"]) {
     const workbook = await roundTrip(items, { generatedAt, scope });
     const detail = workbook.getWorksheet(scope === "all" ? "Gestión de cartera" : "Cartera en mora");
-    assert.equal(detail.columnCount, scope === "all" ? 23 : 22);
+    assert.equal(detail.columnCount, scope === "all" ? 27 : 26);
     const exportedHeaders = detail.getRow(1).values.slice(1);
-    assert.deepEqual(exportedHeaders.slice(3, 6), ["Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2"]);
+    assert.deepEqual(exportedHeaders.slice(3, 10), ["Teléfono del cliente", "Nombre referencia 1", "Parentesco referencia 1", "Teléfono referencia 1", "Nombre referencia 2", "Parentesco referencia 2", "Teléfono referencia 2"]);
     assert.equal(exportedHeaders[exportedHeaders.indexOf("Días de mora") + 1], "Cuotas vencidas");
     items.forEach((item, index) => {
-      for (const [header, value] of [["Teléfono del cliente", item.clienteTelefono], ["Teléfono referencia 1", item.referenciaFamiliar1Telefono], ["Teléfono referencia 2", item.referenciaFamiliar2Telefono]]) {
+      for (const [header, value] of [["Teléfono del cliente", item.clienteTelefono],
+        ["Nombre referencia 1", item.referenciaFamiliar1Nombre], ["Parentesco referencia 1", item.referenciaFamiliar1Parentesco], ["Teléfono referencia 1", item.referenciaFamiliar1Telefono],
+        ["Nombre referencia 2", item.referenciaFamiliar2Nombre], ["Parentesco referencia 2", item.referenciaFamiliar2Parentesco], ["Teléfono referencia 2", item.referenciaFamiliar2Telefono]]) {
         const cell = reportCell(detail, header, index + 2);
         assert.equal(cell.value, value ?? "");
         assert.equal(cell.type, ExcelJS.ValueType.String);
