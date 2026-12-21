@@ -149,7 +149,14 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
     if(!actorId)throw Error("AUCO_FORBIDDEN");
-    if (receipt?.folioRedirect?.status==="RESERVED") return summary(row,receipt);
+    if (receipt?.folioRedirect?.status==="RESERVED") {
+      if (action==="refresh" && (recheckedBy || system?.kind==="document")) {
+        const { reconcileReservedFolio }=await import("./folio-redirect");
+        const restored=await reconcileReservedFolio(row,receipt,createAucoCreditClient(keys));
+        if (restored) return summary(restored.row,restored.receipt);
+      }
+      return summary(row,receipt);
+    }
     if (action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" && row.faceHash && !row.docHash &&
         ["FACE_PENDING","REVIEW","BLOCKED"].includes(row.state) && await hasAlerts(prisma,row)) {
       const { rejectInvalidatedIdentity }=await import("./identity-rejection");

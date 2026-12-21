@@ -136,13 +136,13 @@ function proofFor({row, input, keys}: Eligible, actor: number, expires: number) 
   return `${expires}.${mac}`;
 }
 
-async function signedDuringRedirect(current: Eligible) {
-  const { api, input, receipt } = current;
+async function hasCompletedSourceSignature(api: AucoCreditClient,
+  input: NonNullable<ReturnType<typeof providerInput>>, identityAt: number | undefined) {
   try {
     const doc = await api.getDocument(input);
     if (doc.status !== "FINISH" || doc.signerStatus !== "FINISH" || doc.signerId !== input.signerId) return false;
     const trail = await api.getRoadmap({ code: input.code, signerId: input.signerId, phone: input.phone,
-      channel: "whatsapp", identityAt: receipt.identityAt });
+      channel: "whatsapp", identityAt });
     return trail.signed && !trail.review && !trail.priorRejection;
   } catch {
     return false;
@@ -190,6 +190,23 @@ async function saveRedirect(row: Row, version: string, state: "REVIEW" | "FACE_R
   return saved;
 }
 
+// The ordinary verifier still checks the original PDF and signer after the hold clears.
+// This recovery never repeats cancellation or creates a capture.
+export async function reconcileReservedFolio(row: Row, receipt: Receipt, api: AucoCreditClient) {
+  const transfer = receipt.folioRedirect;
+  if (row.state !== "REVIEW" || transfer?.status !== "RESERVED" ||
+      row.docHash !== transfer.sourceDocHash || row.faceHash !== transfer.sourceFaceHash) return null;
+  const { originalRow, source } = restoreFolioRedirectSource(row, receipt);
+  const input = providerInput(originalRow, source);
+  if (!input || !await hasCompletedSourceSignature(api, input, source.identityAt)) return null;
+  const [draft] = await prisma.$queryRawUnsafe<{ draftVersion: string }[]>(`
+    SELECT d.xmin::text AS "draftVersion" FROM public."CreditoBorrador" d
+    WHERE d.id=$1 AND ${openDraft}`,row.draftId);
+  if (!draft || !checkedOriginal(source, await prepare(row.draftId, source))) return null;
+  const restored = await saveRedirect(row, draft.draftVersion, "SIGN_PENDING", source, transfer);
+  return { row: restored, receipt: source };
+}
+
 export async function redirectAucoFolio(id: number, actor: number, proof: string, phone: string) {
   if (!Number.isSafeInteger(actor) || actor <= 0 || !/^3\d{9}$/.test(phone) ||
       !/^\d{13}\.[a-f0-9]{64}$/.test(proof)) throw changed();
@@ -217,7 +234,7 @@ export async function redirectAucoFolio(id: number, actor: number, proof: string
         await saveRedirect(reserved,row.draftVersion,"SIGN_PENDING",receipt,transfer);
         throw changed();
       }
-      if (await signedDuringRedirect(current)) {
+      if (await hasCompletedSourceSignature(api,input,receipt.identityAt)) {
         await saveRedirect(reserved,row.draftVersion,"SIGN_PENDING",receipt,transfer);
         throw new FolioRedirectError("AUCO registró una firma en el folio anterior. Verifica la firma existente.");
       }

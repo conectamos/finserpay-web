@@ -327,6 +327,24 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
     }
   });
 
+  await t.test("un aviso tardío firmado puede recuperar el folio tras una cancelación incierta sin repetir llamadas", async () => {
+    const original = await setup();
+    const offer = await inspect();
+    cancellationConfirmed = false;
+    await assert.rejects(send(offer.proof), error => error.status === 502);
+    const reserved = await processRow();
+    assert.equal(reserved.state, "REVIEW");
+    assert.equal(await service.reconcileReservedFolio(reserved, record.openReceipt(reserved), provider), null);
+    documentResult = { ...documentResult, status: "FINISH", signerStatus: "FINISH" };
+    signatureTrail = { ...signatureTrail, signed: true };
+
+    const restored = await service.reconcileReservedFolio(reserved, record.openReceipt(reserved), provider);
+    assert.equal(restored?.row.state, "SIGN_PENDING");
+    assert.equal(restored?.row.docHash, original.docHash);
+    assert.deepEqual(restored?.receipt, receipt);
+    assert.deepEqual(calls, ["cancelar"]);
+  });
+
   await t.test("una firma con un firmante distinto o un historial que requiere revisión no restaura el folio", async () => {
     for (const differentSigner of [false, true]) {
       await setup();
