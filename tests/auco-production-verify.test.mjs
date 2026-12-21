@@ -25,6 +25,11 @@ async function specimen(variant) {
   // Procedural test texture. No camera images or identifiable people.
   for (let y=0;y<256;y++) for(let x=0;x<144;x++) values[y*144+x]=30+((x*2+y+x*y%39)%186);
   if (variant === "initials") values.fill(140);
+  if (variant === "two-tone-code") {
+    for (let y=0;y<256;y++) for (let x=0;x<144;x++) {
+      values[y*144+x] = (Math.floor(x/8)+Math.floor(y/8)) % 2 ? 255 : 0;
+    }
+  }
   const png = await sharp(values,{raw:{width:144,height:256,channels:1}}).png().toBuffer();
   const font="public/pdf-fonts/Geist-Regular.ttf";
   for(let i=1;i<=6;i++) {
@@ -38,30 +43,63 @@ async function specimen(variant) {
     doc.fontSize(5).text(i===5 && variant==="hash"?"b".repeat(64):stamp,40,bottom-9);
   }
   if(variant) {
-    doc.addPage({size:"LETTER",margin:0}).font(font).fontSize(12);
+    const a4 = variant === "a4-extended";
+    doc.addPage({size:a4 ? "A4" : "LETTER",margin:0}).font(font).fontSize(12);
     doc.text("Certificado de firma",100,44);
-    doc.text("Autenticidad",63.4,164);
-    doc.text(signer.name,180,194).text("Foto",180,210);
-    doc.text("Número de documento: "+signer.code,50,410);
-    doc.fontSize(9).text("Hash del documento: "+stamp,50,441);
+    const small = variant === "letter-small-shifted";
+    const large = variant === "letter-large-shifted";
+    const titleX = small ? 57 : large ? 73 : 63.4;
+    const titleY = small ? 151 : large ? 191 : 164;
+    const nameX = large ? 209 : 180;
+    const nameY = titleY + 30;
+    const metadataY = variant === "photo-crosses-metadata" ? 295 : large ? 464 : 410;
+    doc.text("Autenticidad",titleX,titleY);
+    doc.text(signer.name,nameX,nameY);
+    if (variant === "certificate-cc-mismatch") doc.text("Cédula: 1000000001",nameX,nameY+32);
+    if (variant === "caption-in-footer") doc.text("Foto",nameX,metadataY+60);
+    else if (a4 || variant === "caption-separated-rows") {
+      doc.text("Reconocimiento",nameX,nameY+16);
+      doc.text("facial",nameX+140,nameY+(a4 ? 16 : 33));
+    } else if (variant !== "header-image-only" && variant !== "compact-without-caption") {
+      doc.text(large ? "Fotografía" : "Foto",nameX,nameY+16);
+    }
+    if (a4) {
+      doc.text("Número de documento:",50,metadataY);
+      doc.text(signer.code,235,metadataY);
+    } else doc.text("Número de documento: "+signer.code,50,metadataY);
+    doc.fontSize(9).text("Hash del documento: "+stamp,50,metadataY+31);
     if (variant === "letter-portrait") {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
     } else if (variant === "letter-short") {
       doc.image(png, 63.3, 178, { width: 90.6, height: 161 });
     } else if (variant === "letter-mid-size") {
       doc.image(png, 63.2, 181.35, { width: 92.94, height: 164.97 });
-    } else if (variant === "letter-mid-size-shifted") {
-      doc.image(png, 63.2, 177, { width: 92.94, height: 164.97 });
-    } else if (variant === "letter-wrong-position") {
-      doc.image(png, 63.3, 186.5, { width: 90.6, height: 161 });
+    } else if (small) {
+      doc.image(png, titleX, titleY+23, { width: 85.5, height: 152 });
+    } else if (large) {
+      doc.image(png, titleX, titleY+22, { width: 101.25, height: 180 });
+      doc.image(png, 63.3, 33, { width: 34, height: 60 });
+    } else if (a4) {
+      doc.image(png, 63.3, 185, { width: 97.875, height: 174 });
+    } else if (variant === "compact-without-caption") {
+      doc.image(png, 63.3, 183, { width: 64.125, height: 114 });
+    } else if (variant === "photo-in-right-column") {
+      doc.image(png, 330, 183.3, { width: 94.1, height: 167 });
+    } else if (variant === "photo-below-authenticity") {
+      doc.image(png, 63.3, 473, { width: 94.1, height: 167 });
+    } else if (variant === "photo-far-from-name") {
+      doc.image(png, 63.3, 259, { width: 80, height: 142.22 });
+    } else if (variant === "header-image-only") {
+      doc.image(png, 63.3, 45, { width: 60, height: 106.67 });
     } else if (variant === "letter-wrong-ratio") {
       doc.image(png, 63.3, 178, { width: 92.5, height: 159 });
     } else if (variant === "distorted-portrait") {
       doc.image(png, 63.3, 183.3, { width: 98.4, height: 166.1 });
     } else if (variant !== "photo") {
       doc.image(png, 63.4, 186.5, { width: 96, height: 170.5 });
+      if (variant === "two-portraits") doc.image(png, 65, 184, { width: 90, height: 160 });
     }
-    if(variant==="initials") doc.text("CS",90,240);
+    if (variant === "initials" || variant === "photo-under-text") doc.text("CS",90,240);
     if(variant==="annex") doc.addPage();
   }
   doc.end();
@@ -87,36 +125,29 @@ test("valida el certificado, foto, seis marcas y seis sellos sobre datos sintét
   for(const patch of [{code:"INCORRECTO"},{name:"OTRA PERSONA"},{identification:"1000000001"}]){
     await assert.rejects(verifyVisible(original,signed,{...signer,...patch}),/REVIEW/);
   }
-  for(const variant of ["extra","missing","hash","photo","initials","annex","distorted-portrait"]){
+  for(const variant of ["extra","missing","hash","photo","initials","annex","certificate-cc-mismatch"]){
     await assert.rejects(verifyVisible(original,await specimen(variant),signer),/REVIEW/,variant);
   }
 });
 
-test("valida el retrato de AUCO en la variante compacta del certificado carta", async () => {
-  const result = await verifyVisible(await specimen(), await specimen("letter-portrait"), signer);
-  assert.equal(result.certificatePhoto, true);
-  assert.equal(result.markedPages, 6);
-  assert.equal(result.stampedPages, 6);
-});
-
-test("el retrato corto de AUCO solo corresponde a su posición y proporción en carta", async () => {
+test("valida el retrato con distintos tamaños y posiciones del bloque Autenticidad", async () => {
   const original = await specimen();
-  const result = await verifyVisible(original, await specimen("letter-short"), signer);
-  assert.equal(result.certificatePhoto, true);
-  assert.equal(result.markedPages, 6);
-  assert.equal(result.stampedPages, 6);
-  for (const variant of ["letter-wrong-position", "letter-wrong-ratio"]) {
-    await assert.rejects(verifyVisible(original, await specimen(variant), signer), /REVIEW/);
+  for (const variant of ["letter-portrait", "letter-short", "letter-mid-size",
+    "letter-small-shifted", "letter-large-shifted", "a4-extended", "compact-without-caption"]) {
+    const result = await verifyVisible(original, await specimen(variant), signer);
+    assert.equal(result.certificatePhoto, true, variant);
+    assert.equal(result.markedPages, 6, variant);
+    assert.equal(result.stampedPages, 6, variant);
   }
 });
 
-test("el retrato intermedio conserva la posición bajo Autenticidad y las seis firmas", async () => {
+test("exige un solo retrato visible y sin distorsión dentro de Autenticidad", async () => {
   const original = await specimen();
-  const result = await verifyVisible(original, await specimen("letter-mid-size"), signer);
-  assert.equal(result.certificatePhoto, true);
-  assert.equal(result.markedPages, 6);
-  assert.equal(result.stampedPages, 6);
-  await assert.rejects(verifyVisible(original, await specimen("letter-mid-size-shifted"), signer), /REVIEW/);
+  for (const variant of ["photo-in-right-column", "photo-below-authenticity", "photo-far-from-name",
+    "photo-crosses-metadata", "caption-in-footer", "caption-separated-rows", "header-image-only",
+    "letter-wrong-ratio", "distorted-portrait", "two-portraits", "photo-under-text", "two-tone-code"]) {
+    await assert.rejects(verifyVisible(original, await specimen(variant), signer), /REVIEW/, variant);
+  }
 });
 
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{
