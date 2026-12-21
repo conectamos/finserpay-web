@@ -662,3 +662,18 @@ test("a newly terminal polled result refreshes the work evidence once without ma
   f.render(); await f.read(); assert.equal(updates, 1);
   assert.equal(requests.length, 3); assert.ok(requests.every(request => request.method !== "POST"));
 });
+
+
+test("archived welcome playback uses only the contextual private route and never loads audio in compact history", () => {
+  for (const props of [{}, { endpoint: "/api/atencion/solicitudes/work-example/bienvenida/voz", readOnly: true }]) {
+    const f = fixture({ props, items: [call({ id: eventId, recordingArchive: { importedAt: "2026-12-17T15:00:00Z" }, audioStorage: "FINSERPAY_PRIVATE" })] });
+    assert.doesNotMatch(f.render(), /<audio|grabacion|Copiada automáticamente/);
+    f.click("Ver detalle del último intento"); const html = f.render();
+    const endpoint = props.endpoint || "/api/creditos/72/bienvenida-voz";
+    assert.match(html, /<audio/); assert.match(html, /controls=""/); assert.match(html, /preload="none"/);
+    assert.ok(html.includes(`src="${endpoint}/${eventId}/grabacion"`));
+    assert.match(html, /aria-label="Grabación de la llamada de bienvenida"/);
+    assert.match(html, /Copiada automáticamente desde Dapta y guardada en este expediente/);
+    assert.doesNotMatch(html, /app\.dapta\.ai|Abrir llamada en Dapta|Cargada por|type="file"/);
+  }
+});

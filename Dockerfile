@@ -169,6 +169,8 @@ COPY --from=builder \
   /app/scripts/ensure-cuotavencida-whatsapp-schema.mjs \
   /app/scripts/credit-welcome-voice-schema.mjs \
   /app/scripts/ensure-credit-welcome-voice-schema.mjs \
+  /app/scripts/credit-welcome-recording-archive-schema.mjs \
+  /app/scripts/ensure-credit-welcome-recording-archive-schema.mjs \
   ./scripts/
 COPY --from=builder /app/lib/solicitudes-export-schema-statements.json ./lib/solicitudes-export-schema-statements.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json

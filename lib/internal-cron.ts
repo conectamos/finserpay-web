@@ -2,6 +2,7 @@ import { syncAllCreditMora } from "@/lib/credit-mora-sync";
 import { runCreditDueReminders } from "@/lib/credit-due-reminders";
 import { runCreditOverdueDataCampaign } from "@/lib/credit-overdue-data-campaign";
 import { dispatchCreditWelcomeVoice } from "@/lib/credit-welcome-voice-dispatch";
+import { runCreditWelcomeRecordingImport } from "@/lib/credit-welcome-recording-import";
 import { runVoiceReviewCampaign } from "@/lib/credit-voice-review-campaign";
 import { runCollectionVoice, runCollectionMessages } from "@/lib/collection-voice-runtime";
 import { runCuotaVencidaWhatsApp } from "@/lib/cuotavencida-whatsapp-dispatch";
@@ -29,7 +30,7 @@ import {
 const BOGOTA_TIME_ZONE = "America/Bogota";
 const CHECK_INTERVAL_MS = 30_000;
 const MERCHANT_APPLICATION_INTERVAL_MINUTES = 5;
-type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "mora-extension-whatsapp" | "mora-extension-compliance";
+type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "credit-welcome-recording-import" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "mora-extension-whatsapp" | "mora-extension-compliance";
 
 type InternalCronState = {
   completed: Set<string>;
@@ -181,6 +182,15 @@ async function runScheduledTask(
       completed = true;
       return;
     }
+    if (taskName === "credit-welcome-recording-import") {
+      const outcome = await runCreditWelcomeRecordingImport();
+      if (outcome === "archived") logCron("Grabación de bienvenida archivada.");
+      if (outcome === "provider_auth_blocked") {
+        logCron("Dapta rechazó el acceso de la integración privada de grabaciones.");
+      }
+      completed = true;
+      return;
+    }
     if (taskName === "credit-welcome-voice") {
       const summary = await dispatchCreditWelcomeVoice({ limit: 5 });
       if (summary.selected > 0) logCron("Bienvenidas de voz procesadas.", summary);
@@ -270,6 +280,8 @@ async function runScheduledTask(
       console.error(taskName === "bloqueo-whatsapp" ? "[finserpay-cron] No se pudo procesar el lote manual de BLOQUEO." : "[finserpay-cron] No se pudo procesar el lote manual de Cuotavencida.");
     } else if (taskName === "voice-review-campaign") {
       console.error("[finserpay-cron] No se pudo procesar la campana de solicitudes pendientes.");
+    } else if (taskName === "credit-welcome-recording-import") {
+      console.error("[finserpay-cron] No se pudo procesar la importación privada de grabaciones.");
     } else if (taskName === "credit-welcome-voice") {
       console.error("[finserpay-cron] No se pudo procesar la cola de bienvenidas de voz.");
     } else if (taskName === "mora-extension-compliance") {
@@ -316,6 +328,7 @@ async function tick() {
   // The locked outbox prevents duplicate calls across instances. Launch it
   // independently so provider latency cannot delay payment/device tasks.
   void runScheduledTask("credit-welcome-voice", `credit-welcome-voice:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
+  void runScheduledTask("credit-welcome-recording-import", `credit-welcome-recording-import:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("voice-review-campaign", `voice-review-campaign:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("collection-voice", `collection-voice:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("cuotavencida-whatsapp", `cuotavencida-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
@@ -346,6 +359,7 @@ async function runStartupRecovery() {
   const { dateKey, timeKey } = getBogotaClock();
   const moraEffectiveDate = getMoraEffectiveDate(dateKey);
   void runScheduledTask("credit-welcome-voice", `credit-welcome-voice:startup:${dateKey}:${timeKey}`);
+  void runScheduledTask("credit-welcome-recording-import", `credit-welcome-recording-import:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("voice-review-campaign", `voice-review-campaign:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("cuotavencida-whatsapp", `cuotavencida-whatsapp:startup:${dateKey}:${timeKey}`);
   void runScheduledTask("bloqueo-whatsapp", `bloqueo-whatsapp:startup:${dateKey}:${timeKey}`);

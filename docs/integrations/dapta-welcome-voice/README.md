@@ -97,7 +97,18 @@ Solo para una nueva prueba expresamente autorizada después de una llamada contr
 
 La salida contiene solo `eventId`, `creditId` y `status`; no muestra número, URL privada, token ni condiciones. `ACCEPTED` significa que Dapta devolvió el identificador de llamada, no que la persona contestó. `UNKNOWN` exige conciliar el registro de Dapta y el callback; volver a ejecutar el comando no redespacha ese evento. El intento inicial de prueba conserva la unicidad por crédito de la llamada normal, por lo que habilitar posteriormente la función no vuelve a llamar a ese crédito; los intentos explícitos posteriores conservan su propia relación de auditoría.
 
-La importación automática del archivo de audio permanece pendiente del contrato de descarga privada de Dapta. No se garantiza audio para llamadas no conectadas ni retención indefinida.
+## Archivo privado de grabaciones aprobadas
+
+El resultado recibido por el callback selecciona la llamada exacta del expediente. La tarea de archivo verifica en la [API de Dapta](https://developers.dapta.ai) que la llamada finalizó, que coincide con el evento, el crédito y el agente, y que `call_analysis.call_successful` es `true`. Exige identidad validada por FINSERPAY. Consulta el resultado otra vez inmediatamente antes de guardar el archivo. Si el objetivo aún no se cumple, lo vuelve a consultar durante una ventana de hasta 48 horas para reconocer correcciones. El archivo conserva el resultado verificado en el momento de la importación.
+
+La descarga usa un enlace privado temporal. Se verifica el tamaño, el SHA-256 y el formato de audio antes de conservar el archivo en el expediente. El enlace de reproducción requiere una sesión autorizada de Aprobaciones de FINSERPAY central. El archivo es evidencia de la llamada y se conserva separado de las grabaciones cargadas por un asesor. Cuando se guarda, se aplica la regla que detiene las llamadas automáticas de bienvenida pendientes para ese crédito.
+
+La activación requiere una prueba autenticada con la clave del workspace y una grabación privada elegible. Configuración en el servicio de FINSERPAY:
+
+- `DAPTA_VOICE_RECORDINGS_API_KEY` guarda la clave de servicio en variables privadas.
+- `DAPTA_VOICE_RECORDINGS_MEDIA_ORIGINS` enumera por comas los orígenes HTTPS de descarga que confirmó Dapta. La clave Bearer se usa exclusivamente en `developers.dapta.ai`.
+- `DAPTA_WELCOME_RECORDINGS_START_AT` es la fecha y hora UTC desde la que se incluyen eventos nuevos, en formato ISO 8601 terminado en `Z`.
+- `DAPTA_WELCOME_RECORDINGS_ENABLED=true` activa el archivo. Por defecto se mantiene apagado.
 
 ## Referencias
 

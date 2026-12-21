@@ -280,7 +280,8 @@ export type WelcomeVoiceCallView = {
   id: string; creditId: number; status: string; source: string; providerCallId: string | null;
   createdAt: string; dispatchedAt: string | null; completedAt: string | null; durationSeconds: number | null;
   identityVerified: boolean; summary: string | null; doubts: string | null; recordingUrl: string | null;
-  audioStorage: "DAPTA_PRIVATE_LINK" | "UNAVAILABLE"; resultCode: string | null;
+  audioStorage: "DAPTA_PRIVATE_LINK" | "FINSERPAY_PRIVATE" | "UNAVAILABLE"; resultCode: string | null;
+  recordingArchive?: { importedAt: string };
   destinationPhone?: string | null; communicationOutcome?: string | null; disconnectionReason?: string | null;
 };
 export type WelcomeVoiceManualCallView = { canCall: boolean; phone: string | null; reason?: string };
@@ -359,38 +360,73 @@ export function createCreditWelcomeVoiceManualHandler(dependencies: {
   };
 }
 
-export function createCreditWelcomeVoiceReadHandler(dependencies: {
+type WelcomeVoiceReadAccess = {
   getUser: () => Promise<WelcomeVoiceReadUser | null>;
   getSeller: (user: WelcomeVoiceReadUser) => Promise<ReadSeller | null>;
   findCredit: (id: number, access: ReturnType<typeof buildCreditAccessWhere>) => Promise<{ id: number } | null>;
+};
+async function authorizeWelcomeVoiceRead(dependencies: WelcomeVoiceReadAccess, rawId: string) {
+  const user = await dependencies.getUser();
+  if (!user) return unauthorized();
+  if (user.activo !== true || user.sedeAccesoActiva !== true || user.aliadoAccesoActivo !== true) {
+    return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
+  }
+  const admin = isAdminRole(user.rolNombre);
+  const analyst = isApprovalAnalystRole(user.rolNombre) && canReviewCreditApprovals(user);
+  if (isApprovalAnalystRole(user.rolNombre) && !analyst) {
+    return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
+  }
+  const seller = admin || analyst ? null : await dependencies.getSeller(user);
+  if (!admin && !analyst && (!seller || seller.activo !== true)) {
+    return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
+  }
+  if (!/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(Number(rawId))) throw new WelcomeVoiceRequestError("INVALID_CREDIT");
+  const id = Number(rawId);
+  const access = buildCreditAccessWhere({ admin, adminCentral: analyst || (admin && isFinserPayCentralAlly(user.aliadoAccesoCodigo)),
+    aliadoId: user.aliadoAccesoId, sedeId: user.sedeId, sellerSedeId: seller?.sedeId, supervisor: seller?.tipoPerfil === "SUPERVISOR" });
+  const credit = await dependencies.findCredit(id, access);
+  if (!credit || credit.id !== id) return response({ ok: false, code: "CREDIT_NOT_FOUND", error: "Crédito no encontrado." }, 404);
+  return { user, admin, analyst, credit };
+}
+
+/** Reads only the archived bytes after the same nominal credit scope as history. */
+export function createCreditWelcomeVoiceRecordingHandler(dependencies: WelcomeVoiceReadAccess & {
+  loadRecording: (creditId: number, eventId: string) => Promise<{ bytes: Buffer; mimeType: string; fileName: string } | null>;
+  audioResponse: (request: Request, recording: { bytes: Buffer; mimeType: string; fileName: string }) => Response;
+}) {
+  return async function GET(request: Request, context: { params: Promise<{ id: string; eventId: string }> }) {
+    try {
+      const { id, eventId } = await context.params;
+      const authorized = await authorizeWelcomeVoiceRead(dependencies, id);
+      if (authorized instanceof Response) return authorized;
+      if (!canReviewCreditApprovals(authorized.user)) return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta grabación." }, 403);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(eventId)) throw new WelcomeVoiceRequestError("INVALID_INPUT");
+      const recording = await dependencies.loadRecording(authorized.credit.id, eventId.toLowerCase());
+      // Recheck active scope after loading private bytes; a revoked assignment is not a download grant.
+      const current = await authorizeWelcomeVoiceRead(dependencies, id);
+      if (current instanceof Response) return current;
+      if (current.user.id !== authorized.user.id) return unauthorized();
+      if (!canReviewCreditApprovals(current.user)) return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta grabación." }, 403);
+      if (!recording) return response({ ok: false, code: "RECORDING_NOT_FOUND", error: "Grabación no disponible." }, 404);
+      const audio = dependencies.audioResponse(request, recording);
+      audio.headers.set("Vary", "Authorization, Cookie");
+      return audio;
+    } catch (error) { return requestError(error); }
+  };
+}
+
+export function createCreditWelcomeVoiceReadHandler(dependencies: WelcomeVoiceReadAccess & {
   listCalls: (id: number) => Promise<WelcomeVoiceCallView[]>;
   safeUrl: (value: unknown) => string | null;
+  listArchives?: (id: number) => Promise<{ eventId: string; importedAt: Date | string }[]>;
   getManualCall?: (id: number) => Promise<WelcomeVoiceManualCallView>;
   getManualRequest?: (input: { creditId: number; requestId: string; actorId: number }) => Promise<{ eventId: string; status: string } | null>;
 }) {
   return async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
     try {
-      const user = await dependencies.getUser();
-      if (!user) return unauthorized();
-      if (user.activo !== true || user.sedeAccesoActiva !== true || user.aliadoAccesoActivo !== true) {
-        return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
-      }
-      const admin = isAdminRole(user.rolNombre);
-      const analyst = isApprovalAnalystRole(user.rolNombre) && canReviewCreditApprovals(user);
-      if (isApprovalAnalystRole(user.rolNombre) && !analyst) {
-        return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
-      }
-      const seller = admin || analyst ? null : await dependencies.getSeller(user);
-      if (!admin && !analyst && (!seller || seller.activo !== true)) {
-        return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta bienvenida." }, 403);
-      }
-      const rawId = (await context.params).id;
-      if (!/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(Number(rawId))) throw new WelcomeVoiceRequestError("INVALID_CREDIT");
-      const id = Number(rawId);
-      const access = buildCreditAccessWhere({ admin, adminCentral: analyst || (admin && isFinserPayCentralAlly(user.aliadoAccesoCodigo)),
-        aliadoId: user.aliadoAccesoId, sedeId: user.sedeId, sellerSedeId: seller?.sedeId, supervisor: seller?.tipoPerfil === "SUPERVISOR" });
-      const credit = await dependencies.findCredit(id, access);
-      if (!credit) return response({ ok: false, code: "CREDIT_NOT_FOUND", error: "Crédito no encontrado." }, 404);
+      const authorized = await authorizeWelcomeVoiceRead(dependencies, (await context.params).id);
+      if (authorized instanceof Response) return authorized;
+      const { user, admin, analyst, credit } = authorized;
       const requestIds = new URL(_request.url).searchParams.getAll("requestId");
       if (requestIds.length > 1 || (requestIds.length === 1
         && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestIds[0]))) {
@@ -399,14 +435,17 @@ export function createCreditWelcomeVoiceReadHandler(dependencies: {
       if (requestIds.length && !admin && !analyst) {
         return response({ ok: false, code: "FORBIDDEN", error: "No tienes permiso para consultar esta solicitud de llamada." }, 403);
       }
+      const archives = new Map((canReviewCreditApprovals(user) ? await dependencies.listArchives?.(credit.id) ?? [] : []).map(item => [item.eventId, item]));
       const items = (await dependencies.listCalls(credit.id)).filter(call => call.creditId === credit.id).map(call => {
         const recordingUrl = dependencies.safeUrl(call.recordingUrl);
+        const archive = archives.get(call.id);
         // Explicit projection prevents stored transcripts, snapshots and tokens from reaching the browser.
         return { id: call.id, creditId: call.creditId, status: call.status, source: call.source,
           providerCallId: call.providerCallId, createdAt: call.createdAt, dispatchedAt: call.dispatchedAt,
           completedAt: call.completedAt, durationSeconds: call.durationSeconds, identityVerified: call.identityVerified === true,
           summary: call.summary, doubts: call.doubts, recordingUrl,
-          audioStorage: recordingUrl ? "DAPTA_PRIVATE_LINK" : "UNAVAILABLE", resultCode: call.resultCode,
+          audioStorage: archive ? "FINSERPAY_PRIVATE" : recordingUrl ? "DAPTA_PRIVATE_LINK" : "UNAVAILABLE", resultCode: call.resultCode,
+          ...(archive ? { recordingArchive: { importedAt: new Date(archive.importedAt).toISOString() } } : {}),
           destinationPhone: normalizeManualVoicePhone(call.destinationPhone),
           communicationOutcome: ["HUMAN_CONTACT", "NO_ANSWER", "OPT_OUT", "UNCERTAIN"].includes(call.communicationOutcome ?? "")
             ? call.communicationOutcome : null,

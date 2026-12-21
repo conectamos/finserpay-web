@@ -22,17 +22,25 @@ export async function readSavedHumanWelcomeOutcome(db: RecordingReader, creditId
   return result?.outcome === "OPT_OUT" || result?.outcome === "HUMAN_CONTACT" ? result.outcome : null;
 }
 
-/** A manually saved approval recording is evidence even after a review changes. */
+/** A saved manual recording or approved Dapta archive completes the recording requirement for automatic calls. */
 export async function hasSavedCreditApprovalCallRecording(db: RecordingReader, creditId: number): Promise<boolean> {
   if (!Number.isSafeInteger(creditId) || creditId < 1 || creditId > 2_147_483_647) return false;
-  const [table] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
-    `SELECT to_regclass('public."CreditApprovalCallRecording"') IS NOT NULL AS "present"`,
+  const [tables] = await db.$queryRawUnsafe<Array<{ manual: boolean; archive: boolean }>>(
+    `SELECT to_regclass('public."CreditApprovalCallRecording"') IS NOT NULL AS "manual",
+      to_regclass('public."CreditWelcomeRecordingArchive"') IS NOT NULL AS "archive"`,
   );
-  if (!table?.present) return false;
-  const [saved] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
-    `SELECT EXISTS (SELECT 1 FROM "CreditApprovalCallRecording" WHERE "creditoId"=$1) AS "present"`, creditId,
+  if (tables?.manual) {
+    const [saved] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
+      `SELECT EXISTS (SELECT 1 FROM "CreditApprovalCallRecording" WHERE "creditoId"=$1) AS "present"`, creditId,
+    );
+    if (saved?.present) return true;
+  }
+  if (!tables?.archive) return false;
+  const [archived] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
+    `SELECT EXISTS (SELECT 1 FROM "CreditWelcomeRecordingArchive" WHERE "creditoId"=$1 AND "status"='ARCHIVED') AS "present"`,
+    creditId,
   );
-  return saved?.present === true;
+  return archived?.present === true;
 }
 
 /**

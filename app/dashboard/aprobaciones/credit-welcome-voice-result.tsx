@@ -378,7 +378,13 @@ export default function CreditWelcomeVoiceResult({ creditId, endpoint, scopeVers
           <section><h3>Resumen</h3><p className="whitespace-pre-wrap break-words">{selectedCall.summary || "El resultado de la conversación aún no está disponible."}</p></section>
           {selectedCall.doubts ? <section className={styles.doubts}><h3>Dudas y diferencias reportadas</h3><p className="whitespace-pre-wrap break-words">{selectedCall.doubts}</p></section> : null}
           <section><h3>Grabación</h3>
-            {privateCallLink(selectedCall.recordingUrl) ? <>
+            {selectedCall.recordingArchive && uuid.test(selectedCall.id) ? <>
+              <audio controls preload="none" aria-label="Grabación de la llamada de bienvenida" className="w-full"
+                src={`${apiEndpoint}/${encodeURIComponent(selectedCall.id)}/grabacion`}>
+                Tu navegador no puede reproducir este audio.
+              </audio>
+              <p className="text-sm">Copiada automáticamente desde Dapta y guardada en este expediente.</p>
+            </> : privateCallLink(selectedCall.recordingUrl) ? <>
               <a href={privateCallLink(selectedCall.recordingUrl)!} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="fp-ui-button is-secondary"><ExternalLink size={16} aria-hidden="true" />Abrir llamada en Dapta</a>
               <p className="text-sm">Necesitas acceso al espacio de trabajo de Dapta para consultar la llamada y descargar su grabación.</p>
             </> : <p>No hay un enlace privado disponible para consultar la grabación.</p>}

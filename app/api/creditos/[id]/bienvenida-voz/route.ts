@@ -7,6 +7,7 @@ import { ensureCreditWelcomeVoiceSchema, getCreditWelcomeVoiceOperatorAvailabili
   prepareCreditWelcomeVoiceOperatorCall } from "@/lib/credit-welcome-voice-store";
 import { dispatchCreditWelcomeVoice, getCreditWelcomeVoiceConfig } from "@/lib/credit-welcome-voice-dispatch";
 import { isSameApprovalOrigin } from "@/lib/credit-approval-http";
+import { listCreditWelcomeRecordingArchives } from "@/lib/credit-welcome-recording-archive-store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,6 +21,7 @@ export const GET = createCreditWelcomeVoiceReadHandler({
   findCredit: (id, access) => prisma.credito.findFirst({ where: { AND: [{ id }, access] }, select: { id: true } }),
   listCalls: listCreditWelcomeVoiceCallsForCredit,
   safeUrl: safeDaptaWelcomeVoiceUrl,
+  listArchives: id => listCreditWelcomeRecordingArchives(prisma, id),
   getManualRequest: getCreditWelcomeVoiceOperatorRequest,
   getManualCall: async id => getCreditWelcomeVoiceConfig()
     ? getCreditWelcomeVoiceOperatorAvailability(id)
