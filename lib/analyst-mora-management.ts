@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import prisma from "@/lib/prisma";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { assertMoraActor, type MoraActor } from "@/lib/analyst-mora-access";
-import { moraCreditSelect, moraCreditSummary, readMoraCredit } from "@/lib/analyst-mora-credit";
+import { moraCreditSelect, moraCreditSummary, readMoraCredit, readMoraCreditReferencePhones } from "@/lib/analyst-mora-credit";
 import { ensureAnalystMoraSchema } from "@/lib/analyst-mora-schema";
 import { CREDIT_FOLLOWUP_GROUPS, CREDIT_MANAGEMENT_RESULTS, CREDIT_PORTFOLIO_STATES, MORA_ACTIONS, MORA_MANAGEMENT_STATES, MORA_PORTFOLIO_STATES, getPendingCreditFollowUp, moraResultsForAction, moraResultLabel, type CreditFollowUpCounts, type CreditFollowUpGroup, type CreditPortfolioState, type MoraManagementEvent, type MoraManagementInput } from "@/lib/analyst-mora-types";
 import { readActiveMoraExtensions } from "@/lib/analyst-mora-extension";
@@ -92,7 +92,7 @@ export async function exportMoraPortfolio(search: URLSearchParams, now = new Dat
   if (items.length > MORA_EXPORT_MAX_ROWS) {
     throw new CreditApprovalError("MORA_EXPORT_TOO_LARGE", "La exportación supera 10.000 registros. Aplica filtros para reducir los resultados e intenta de nuevo.", 413);
   }
-  return { items };
+  return { items: await enrichPortfolioExportContacts(items) };
 }
 export async function exportCreditPortfolio(search: URLSearchParams, now = new Date()) {
   const followup = portfolioFollowUpGroup(search, true);
@@ -101,9 +101,18 @@ export async function exportCreditPortfolio(search: URLSearchParams, now = new D
   if (items.length > MORA_EXPORT_MAX_ROWS) {
     throw new CreditApprovalError("CREDIT_PORTFOLIO_EXPORT_TOO_LARGE", "La exportación supera 10.000 registros. Aplica filtros para reducir los resultados e intenta de nuevo.", 413);
   }
-  return { items };
+  return { items: await enrichPortfolioExportContacts(items) };
 }
 export type MoraPortfolioExportItem = Awaited<ReturnType<typeof exportMoraPortfolio>>["items"][number];
+
+async function enrichPortfolioExportContacts(items: Awaited<ReturnType<typeof readPortfolio>>["items"]) {
+  if (!items.length) return items;
+  const phones = await readMoraCreditReferencePhones(items.map(item => item.id));
+  return items.map(item => ({ ...item,
+    referenciaFamiliar1Telefono: phones.get(item.id)?.referenciaFamiliar1Telefono ?? null,
+    referenciaFamiliar2Telefono: phones.get(item.id)?.referenciaFamiliar2Telefono ?? null,
+  }));
+}
 
 async function readPortfolio(search: URLSearchParams, now: Date, allCredits: boolean) {
   await ensureAnalystMoraSchema();

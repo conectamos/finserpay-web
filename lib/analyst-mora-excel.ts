@@ -65,11 +65,14 @@ const columns: Column[] = [
   { header: "Crédito", width: 29, value: item => text(item.numeroCreditoVisible || item.folio) },
   { header: "Cliente", width: 34, value: item => text(item.clienteNombre) },
   { header: "Documento", width: 23, value: item => text(item.clienteDocumento) },
-  { header: "Teléfono", width: 22, value: item => text(item.clienteTelefono) },
+  { header: "Teléfono del cliente", width: 22, value: item => text(item.clienteTelefono) },
+  { header: "Teléfono referencia 1", width: 22, value: item => text(item.referenciaFamiliar1Telefono) },
+  { header: "Teléfono referencia 2", width: 22, value: item => text(item.referenciaFamiliar2Telefono) },
   { header: "Aliado", width: 30, value: item => text(item.aliadoNombre) },
   { header: "Equipo", width: 32, value: item => text(item.equipo) },
   { header: "IMEI", width: 23, value: item => text(item.imei) },
   { header: "Días de mora", width: 15, format: "0", value: item => amount(item.diasMora) },
+  { header: "Cuotas vencidas", width: 18, format: "0", value: item => amount(item.cuotasVencidas) },
   { header: "Valor vencido (COP)", width: 23, format: COP, value: item => amount(item.valorVencido) },
   { header: "Saldo pendiente (COP)", width: 24, format: COP, value: item => amount(item.saldoPendiente) },
   { header: "Último pago (Bogotá)", width: 24, format: DATETIME, value: item => colombiaTimestamp(item.ultimoPago) },
@@ -165,10 +168,11 @@ export function buildMoraPortfolioWorkbook(items: readonly MoraPortfolioExportIt
     if (filters.followup) entry("Seguimientos", Object.hasOwn(followupGroups, filters.followup) ? followupGroups[filters.followup] : text(filters.followup));
   }
 
+  const financialStatusPosition = columns.findIndex(column => column.header === "Días de mora");
   const detailColumns: Column[] = allCredits ? [
-    ...columns.slice(0, 7),
+    ...columns.slice(0, financialStatusPosition),
     { header: "Estado de cartera", width: 22, value: item => financialStatusLabel(item.estadoCartera) },
-    ...columns.slice(7),
+    ...columns.slice(financialStatusPosition),
   ] : columns;
   const detail = createSheet(workbook, title, detailColumns);
   for (const item of items) {

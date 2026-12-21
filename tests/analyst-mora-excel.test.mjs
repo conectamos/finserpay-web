@@ -10,8 +10,9 @@ const COP = '[$$-es-CO] #,##0.00';
 const fixture = (id = 1) => ({
   id, folio: `FC-${id}`, numeroCreditoVisible: `00000${id}`, clienteNombre: "María Muñoz & Hijos",
   clienteDocumento: "0012345678901234567890", clienteTelefono: "+57 03001234567", aliadoId: 7,
+  referenciaFamiliar1Telefono: "003001234567", referenciaFamiliar2Telefono: "+573100001234",
   aliadoNombre: "Aliado Bogotá", equipo: "Teléfono Ñ 256 GB", imei: "00123456789012345678",
-  diasMora: 21, valorVencido: 1234.56, saldoPendiente: 9876.54,
+  diasMora: 21, cuotasVencidas: 3, valorVencido: 1234.56, saldoPendiente: 9876.54,
   ultimoPago: "2026-10-28T04:59:59.000Z", fechaCredito: "2026-10-01T05:00:00.000Z", estadoGestion: "PRORROGA",
   ultimaGestion: { id: "event-1", creditoId: id, action: "LLAMADA", actedAt: "2026-10-28T05:00:00.000Z",
     responsibleUserId: 9, responsibleName: "José García", result: "Acuerdo de pago · 29/10/2026 · $ 1.234,56",
@@ -22,7 +23,8 @@ const fixture = (id = 1) => ({
     approvedAt: "2026-10-28T12:00:00.000Z", approvedByName: "PRIVATE-APPROVER", installmentNumber: 2, installmentDueDate: "2026-10-21" },
 });
 const headers = [
-  "Crédito", "Cliente", "Documento", "Teléfono", "Aliado", "Equipo", "IMEI", "Días de mora",
+  "Crédito", "Cliente", "Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2",
+  "Aliado", "Equipo", "IMEI", "Días de mora", "Cuotas vencidas",
   "Valor vencido (COP)", "Saldo pendiente (COP)", "Último pago (Bogotá)", "Estado de gestión",
   "Última gestión (resultado)", "Responsable", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)",
   "Prórroga activa", "Prórroga hasta", "Fecha crédito",
@@ -43,46 +45,52 @@ function summaryValues(workbook) {
   });
   return values;
 }
+function reportCell(sheet, header, row = 2) {
+  const column = sheet.getRow(1).values.indexOf(header);
+  assert.ok(column > 0, `No se encontró la columna ${header}`);
+  return sheet.getRow(row).getCell(column);
+}
 
-test("XLSX real incluye todos los créditos, 19 columnas, tipos nativos y formato financiero", async () => {
+test("XLSX real incluye todos los créditos, 22 columnas, tipos nativos y formato financiero", async () => {
   const items = Array.from({ length: 37 }, (_, index) => fixture(index + 1));
   const workbook = await roundTrip(items);
   assert.deepEqual(workbook.worksheets.map(sheet => sheet.name), ["Resumen", "Cartera en mora"]);
   const detail = workbook.getWorksheet("Cartera en mora");
   assert.equal(detail.rowCount, 38, "no debe truncarse a la página de 25 créditos");
-  assert.equal(detail.columnCount, 19);
+  assert.equal(detail.columnCount, 22);
   assert.deepEqual(detail.getRow(1).values.slice(1), headers);
-  assert.deepEqual(Array.from({ length: 37 }, (_, index) => detail.getCell(`A${index + 2}`).value), items.map(item => item.numeroCreditoVisible));
-  for (const [address, expected] of [["B2", items[0].clienteNombre], ["C2", items[0].clienteDocumento],
-    ["D2", items[0].clienteTelefono], ["F2", items[0].equipo], ["G2", items[0].imei],
-    ["L2", "Prórroga"], ["M2", items[0].ultimaGestion.result], ["N2", items[0].ultimaGestion.responsibleName]]) {
-    const cell = detail.getCell(address);
+  assert.deepEqual(Array.from({ length: 37 }, (_, index) => reportCell(detail, "Crédito", index + 2).value), items.map(item => item.numeroCreditoVisible));
+  for (const [header, expected] of [["Cliente", items[0].clienteNombre], ["Documento", items[0].clienteDocumento],
+    ["Teléfono del cliente", items[0].clienteTelefono], ["Teléfono referencia 1", items[0].referenciaFamiliar1Telefono],
+    ["Teléfono referencia 2", items[0].referenciaFamiliar2Telefono], ["Equipo", items[0].equipo], ["IMEI", items[0].imei],
+    ["Estado de gestión", "Prórroga"], ["Última gestión (resultado)", items[0].ultimaGestion.result], ["Responsable", items[0].ultimaGestion.responsibleName]]) {
+    const cell = reportCell(detail, header);
     assert.equal(cell.value, expected);
     assert.equal(cell.type, ExcelJS.ValueType.String);
     assert.equal(cell.numFmt, "@");
   }
-  for (const [address, expected, format] of [["H2", 21, "0"], ["I2", 1234.56, COP], ["J2", 9876.54, COP]]) {
-    const cell = detail.getCell(address);
+  for (const [header, expected, format] of [["Días de mora", 21, "0"], ["Cuotas vencidas", 3, "0"], ["Valor vencido (COP)", 1234.56, COP], ["Saldo pendiente (COP)", 9876.54, COP]]) {
+    const cell = reportCell(detail, header);
     assert.equal(cell.value, expected);
     assert.equal(cell.type, ExcelJS.ValueType.Number);
     assert.equal(cell.numFmt, format);
     assert.equal(cell.alignment.horizontal, "right");
   }
-  for (const address of ["K2", "O2", "P2"]) {
-    assert.equal(detail.getCell(address).type, ExcelJS.ValueType.Date);
-    assert.equal(detail.getCell(address).numFmt, "dd/mm/yyyy hh:mm:ss");
+  for (const header of ["Último pago (Bogotá)", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)"]) {
+    assert.equal(reportCell(detail, header).type, ExcelJS.ValueType.Date);
+    assert.equal(reportCell(detail, header).numFmt, "dd/mm/yyyy hh:mm:ss");
   }
-  for (const address of ["R2", "S2"]) {
-    assert.equal(detail.getCell(address).type, ExcelJS.ValueType.Date);
-    assert.equal(detail.getCell(address).numFmt, "dd/mm/yyyy");
+  for (const header of ["Prórroga hasta", "Fecha crédito"]) {
+    assert.equal(reportCell(detail, header).type, ExcelJS.ValueType.Date);
+    assert.equal(reportCell(detail, header).numFmt, "dd/mm/yyyy");
   }
-  assert.equal(detail.autoFilter, "A1:S38");
+  assert.equal(detail.autoFilter, "A1:V38");
   assert.equal(detail.views[0].state, "frozen");
   assert.equal(detail.views[0].ySplit, 1);
   assert.equal(detail.views[0].showGridLines, false);
   assert.equal(detail.getCell("A1").fill.fgColor.argb, "FF151A21");
   assert.equal(detail.getCell("A2").border.bottom.color.argb, "FFD8DEE5");
-  assert(detail.getColumn(7).width >= 23);
+  assert(detail.getColumn(reportCell(detail, "IMEI").col).width >= 23);
   const summary = summaryValues(workbook);
   assert.equal(summary.get("Créditos exportados").value, 37);
   assert.equal(summary.get("Total valor vencido (COP)").value, 45678.72);
@@ -115,12 +123,13 @@ test("identidades y resultados con prefijos de fórmula permanecen texto sin enl
     "000123456789012345678901234567890", "__proto__", "Niña Ñandú — Bogotá 😀"];
   const items = literals.map((value, index) => ({ ...fixture(index + 1), numeroCreditoVisible: value,
     clienteNombre: value, clienteDocumento: value, clienteTelefono: value, aliadoNombre: value, equipo: value,
+    referenciaFamiliar1Telefono: value, referenciaFamiliar2Telefono: value,
     imei: value, estadoGestion: value, ultimaGestion: { ...fixture().ultimaGestion, result: value, responsibleName: value } }));
   const workbook = await roundTrip(items, { generatedAt, filters: { q: '=HYPERLINK("https://example.test")' } });
   const detail = workbook.getWorksheet("Cartera en mora");
   literals.forEach((value, index) => {
-    for (const column of [1, 2, 3, 4, 5, 6, 7, 12, 13, 14]) {
-      const cell = detail.getRow(index + 2).getCell(column);
+    for (const header of ["Crédito", "Cliente", "Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2", "Aliado", "Equipo", "IMEI", "Estado de gestión", "Última gestión (resultado)", "Responsable"]) {
+      const cell = reportCell(detail, header, index + 2);
       assert.equal(cell.value, value);
       assert.equal(cell.type, ExcelJS.ValueType.String);
       assert.equal(cell.formula, undefined);
@@ -134,37 +143,38 @@ test("identidades y resultados con prefijos de fórmula permanecen texto sin enl
 });
 
 test("ceros permanecen números y ausencias no se convierten en saldos o gestiones inventados", async () => {
-  const item = { ...fixture(), clienteDocumento: null, clienteTelefono: undefined, imei: null, diasMora: 0,
+  const item = { ...fixture(), clienteDocumento: null, clienteTelefono: undefined, imei: null, diasMora: 0, cuotasVencidas: 0,
+    referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: undefined,
     valorVencido: 0, saldoPendiente: 0, ultimoPago: null, ultimaGestion: null, prorrogaActiva: null, estadoGestion: "PENDIENTE" };
   const workbook = await roundTrip([item]);
   const detail = workbook.getWorksheet("Cartera en mora");
-  for (const address of ["H2", "I2", "J2"]) assert.equal(detail.getCell(address).value, 0);
-  for (const address of ["C2", "D2", "G2", "M2", "N2"]) assert.equal(detail.getCell(address).value, "");
-  for (const address of ["K2", "O2", "P2", "R2"]) assert.equal(detail.getCell(address).value, null);
-  assert.equal(detail.getCell("Q2").value, "No");
-  assert.equal(detail.getCell("L2").value, "Pendiente");
+  for (const header of ["Días de mora", "Cuotas vencidas", "Valor vencido (COP)", "Saldo pendiente (COP)"]) assert.equal(reportCell(detail, header).value, 0);
+  for (const header of ["Documento", "Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2", "IMEI", "Última gestión (resultado)", "Responsable"]) assert.equal(reportCell(detail, header).value, "");
+  for (const header of ["Último pago (Bogotá)", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)", "Prórroga hasta"]) assert.equal(reportCell(detail, header).value, null);
+  assert.equal(reportCell(detail, "Prórroga activa").value, "No");
+  assert.equal(reportCell(detail, "Estado de gestión").value, "Pendiente");
   const missing = await roundTrip([{ ...item, valorVencido: null, saldoPendiente: undefined }, { ...item, id: 2, saldoPendiente: Infinity }]);
   const values = summaryValues(missing);
   assert.equal(values.get("Total valor vencido (COP)").value, null);
   assert.equal(values.get("Total saldo pendiente (COP)").value, null);
   assert(values.has("Importes no disponibles"));
-  assert.equal(missing.getWorksheet("Cartera en mora").getCell("I2").value, null);
-  assert.equal(missing.getWorksheet("Cartera en mora").getCell("J3").value, null);
+  assert.equal(reportCell(missing.getWorksheet("Cartera en mora"), "Valor vencido (COP)").value, null);
+  assert.equal(reportCell(missing.getWorksheet("Cartera en mora"), "Saldo pendiente (COP)", 3).value, null);
 });
 
 test("fechas se interpretan en Bogotá con límites de día y fechas calendario sin desplazamientos", async () => {
   const item = fixture();
   const workbook = await roundTrip([item, { ...fixture(2), fechaCredito: "2024-02-29", ultimoPago: "2026-10-28T00:00:00-05:00" }]);
   const detail = workbook.getWorksheet("Cartera en mora");
-  assert.equal(detail.getCell("K2").value.toISOString(), "2026-10-27T23:59:59.000Z");
-  assert.equal(detail.getCell("O2").value.toISOString(), "2026-10-28T00:00:00.000Z");
-  assert.equal(detail.getCell("P2").value.toISOString(), "2026-10-28T23:30:00.000Z");
-  assert.equal(detail.getCell("R2").value.toISOString(), "2026-11-01T00:00:00.000Z");
-  assert.equal(detail.getCell("S2").value.toISOString(), "2026-10-01T00:00:00.000Z");
-  assert.equal(detail.getCell("S3").value.toISOString(), "2024-02-29T00:00:00.000Z");
-  assert.equal(detail.getCell("K3").value.toISOString(), "2026-10-28T00:00:00.000Z");
+  assert.equal(reportCell(detail, "Último pago (Bogotá)").value.toISOString(), "2026-10-27T23:59:59.000Z");
+  assert.equal(reportCell(detail, "Fecha última gestión (Bogotá)").value.toISOString(), "2026-10-28T00:00:00.000Z");
+  assert.equal(reportCell(detail, "Próxima gestión (Bogotá)").value.toISOString(), "2026-10-28T23:30:00.000Z");
+  assert.equal(reportCell(detail, "Prórroga hasta").value.toISOString(), "2026-11-01T00:00:00.000Z");
+  assert.equal(reportCell(detail, "Fecha crédito").value.toISOString(), "2026-10-01T00:00:00.000Z");
+  assert.equal(reportCell(detail, "Fecha crédito", 3).value.toISOString(), "2024-02-29T00:00:00.000Z");
+  assert.equal(reportCell(detail, "Último pago (Bogotá)", 3).value.toISOString(), "2026-10-28T00:00:00.000Z");
   const previousDay = await roundTrip([{ ...item, fechaCredito: "2026-10-01T04:59:59Z" }]);
-  assert.equal(previousDay.getWorksheet("Cartera en mora").getCell("S2").value.toISOString(), "2026-09-30T00:00:00.000Z");
+  assert.equal(reportCell(previousDay.getWorksheet("Cartera en mora"), "Fecha crédito").value.toISOString(), "2026-09-30T00:00:00.000Z");
 });
 
 test("fechas inválidas o sin zona no se normalizan ni usan implícitamente la zona del servidor", async () => {
@@ -175,24 +185,27 @@ test("fechas inválidas o sin zona no se normalizan ni usan implícitamente la z
     prorrogaActiva: { ...fixture().prorrogaActiva, expiresOn: "2026-02-30" } }));
   const detail = (await roundTrip(items)).getWorksheet("Cartera en mora");
   invalid.forEach((_, index) => {
-    for (const column of [11, 15, 16, 18, 19]) assert.equal(detail.getRow(index + 2).getCell(column).value, null);
+    for (const header of ["Último pago (Bogotá)", "Fecha última gestión (Bogotá)", "Próxima gestión (Bogotá)", "Prórroga hasta", "Fecha crédito"]) assert.equal(reportCell(detail, header, index + 2).value, null);
   });
   assert.throws(() => buildMoraPortfolioWorkbook([], { generatedAt: new Date(NaN) }), /fecha de generación/);
 });
 
-test("prórroga depende de la autorización actual y el exportador excluye contactos familiares y secretos", async () => {
+test("prórroga depende de la autorización actual y solo exporta los teléfonos de referencia autorizados", async () => {
   const item = { ...fixture(), estadoGestion: "SEGUIMIENTO", prorrogaActiva: null,
     ultimaGestion: { ...fixture().ultimaGestion, result: "Prórroga aprobada 4 días", resultCode: "PRORROGA_APROBADA" },
-    contratoSnapshot: { secret: "PRIVATE-SNAPSHOT" }, referenciaFamiliar1Telefono: "PRIVATE-FAMILY-ONE",
-    referenciaFamiliar2Telefono: "PRIVATE-FAMILY-TWO", claveHash: "PRIVATE-PASSWORD-HASH", deviceUid: "PRIVATE-DEVICE-TOKEN" };
+    contratoSnapshot: { secret: "PRIVATE-SNAPSHOT", referenciaTelefono: "PRIVATE-NESTED-PHONE" }, referenciaFamiliar1Telefono: "003001234568",
+    referenciaFamiliar2Telefono: "+573101234568", referenciaFamiliar1Nombre: "PRIVATE-REFERENCE-NAME",
+    referenciaFamiliar1Direccion: "PRIVATE-REFERENCE-ADDRESS", claveHash: "PRIVATE-PASSWORD-HASH", deviceUid: "PRIVATE-DEVICE-TOKEN" };
   const workbook = await roundTrip([item, { ...fixture(2), prorrogaActiva: { ...fixture().prorrogaActiva, expiresOn: null } }]);
   const detail = workbook.getWorksheet("Cartera en mora");
-  assert.equal(detail.getCell("Q2").value, "No", "una mención de prórroga no es una autorización activa");
-  assert.equal(detail.getCell("R2").value, null);
-  assert.equal(detail.getCell("Q3").value, "Sí");
-  assert.equal(detail.getCell("R3").value, null, "vigencia abierta no inventa un vencimiento");
+  assert.equal(reportCell(detail, "Prórroga activa").value, "No", "una mención de prórroga no es una autorización activa");
+  assert.equal(reportCell(detail, "Prórroga hasta").value, null);
+  assert.equal(reportCell(detail, "Prórroga activa", 3).value, "Sí");
+  assert.equal(reportCell(detail, "Prórroga hasta", 3).value, null, "vigencia abierta no inventa un vencimiento");
+  assert.equal(reportCell(detail, "Teléfono referencia 1").value, item.referenciaFamiliar1Telefono);
+  assert.equal(reportCell(detail, "Teléfono referencia 2").value, item.referenciaFamiliar2Telefono);
   const serialized = JSON.stringify(workbook.model);
-  for (const secret of ["PRIVATE-SNAPSHOT", "PRIVATE-FAMILY-ONE", "PRIVATE-FAMILY-TWO", "PRIVATE-PASSWORD-HASH",
+  for (const secret of ["PRIVATE-SNAPSHOT", "PRIVATE-NESTED-PHONE", "PRIVATE-REFERENCE-NAME", "PRIVATE-REFERENCE-ADDRESS", "PRIVATE-PASSWORD-HASH",
     "PRIVATE-DEVICE-TOKEN", "PRIVATE-IDEMPOTENCY", "PRIVATE-EXTENSION-REASON", "PRIVATE-APPROVER", "INTERNAL-COMMENT-NOT-EXPORTED", "INTERNAL-ACTOR-NOT-EXPORTED"]) {
     assert(!serialized.includes(secret), `${secret} no pertenece a las columnas autorizadas`);
   }
@@ -202,7 +215,7 @@ test("exportación vacía conserva encabezados, filtros y totales cero sin filas
   const workbook = await roundTrip([]);
   const detail = workbook.getWorksheet("Cartera en mora");
   assert.equal(detail.rowCount, 1);
-  assert.equal(detail.autoFilter, "A1:S1");
+  assert.equal(detail.autoFilter, "A1:V1");
   const values = summaryValues(workbook);
   assert.equal(values.get("Créditos exportados").value, 0);
   assert.equal(values.get("Total valor vencido (COP)").value, 0);
@@ -218,7 +231,7 @@ test("gestión de cartera exporta todos los estados con su historial y conserva 
   const items = Array.from({ length: 37 }, (_, index) => ({
     ...fixture(index + 1), estadoCartera: states[index % states.length],
     estadoGestion: "SEGUIMIENTO", prorrogaActiva: null,
-    diasMora: index % 4 === 0 ? 21 : 0, valorVencido: index % 4 === 0 ? 1234.56 : 0,
+    diasMora: index % 4 === 0 ? 21 : 0, cuotasVencidas: index % 4 === 0 ? 3 : 0, valorVencido: index % 4 === 0 ? 1234.56 : 0,
     saldoPendiente: index % 4 < 2 ? 9876.54 : 0,
   }));
   const workbook = await roundTrip(items, { generatedAt, scope: "all" });
@@ -227,24 +240,26 @@ test("gestión de cartera exporta todos los estados con su historial y conserva 
   assert.deepEqual(workbook.worksheets.map(sheet => sheet.name), ["Resumen", "Gestión de cartera"]);
   const detail = workbook.getWorksheet("Gestión de cartera");
   assert.equal(detail.rowCount, 38, "todos los resultados incluyen los que están fuera de la primera página");
-  assert.equal(detail.columnCount, 20);
-  assert.deepEqual(detail.getRow(1).values.slice(1), [...headers.slice(0, 7), "Estado de cartera", ...headers.slice(7)]);
-  assert.equal(detail.autoFilter, "A1:T38");
+  assert.equal(detail.columnCount, 23);
+  assert.deepEqual(detail.getRow(1).values.slice(1), [...headers.slice(0, 9), "Estado de cartera", ...headers.slice(9)]);
+  assert.equal(detail.autoFilter, "A1:W38");
   assert.equal(detail.views[0].state, "frozen");
   const labels = ["En mora", "Al día", "Pagado", "Anulado"];
   items.forEach((item, index) => {
-    const row = detail.getRow(index + 2);
-    assert.equal(row.getCell(1).value, item.numeroCreditoVisible);
-    assert.equal(row.getCell(3).value, item.clienteDocumento);
-    assert.equal(row.getCell(7).value, item.imei);
-    assert.equal(row.getCell(8).value, labels[index % 4]);
-    assert.equal(row.getCell(8).type, ExcelJS.ValueType.String);
-    assert.equal(row.getCell(9).value, item.diasMora);
-    assert.equal(row.getCell(10).value, item.valorVencido);
-    assert.equal(row.getCell(10).type, ExcelJS.ValueType.Number);
-    assert.equal(row.getCell(10).numFmt, COP);
-    assert.equal(row.getCell(14).value, item.ultimaGestion.result, "el historial sigue disponible al estar al día, pagado o anulado");
-    assert.equal(row.getCell(16).value.toISOString(), "2026-10-28T00:00:00.000Z");
+    const row = index + 2;
+    assert.equal(reportCell(detail, "Crédito", row).value, item.numeroCreditoVisible);
+    assert.equal(reportCell(detail, "Documento", row).value, item.clienteDocumento);
+    assert.equal(reportCell(detail, "IMEI", row).value, item.imei);
+    assert.equal(reportCell(detail, "Estado de cartera", row).value, labels[index % 4]);
+    assert.equal(reportCell(detail, "Estado de cartera", row).type, ExcelJS.ValueType.String);
+    assert.equal(reportCell(detail, "Días de mora", row).value, item.diasMora);
+    assert.equal(reportCell(detail, "Cuotas vencidas", row).value, item.cuotasVencidas);
+    assert.equal(reportCell(detail, "Cuotas vencidas", row).type, ExcelJS.ValueType.Number);
+    assert.equal(reportCell(detail, "Valor vencido (COP)", row).value, item.valorVencido);
+    assert.equal(reportCell(detail, "Valor vencido (COP)", row).type, ExcelJS.ValueType.Number);
+    assert.equal(reportCell(detail, "Valor vencido (COP)", row).numFmt, COP);
+    assert.equal(reportCell(detail, "Última gestión (resultado)", row).value, item.ultimaGestion.result, "el historial sigue disponible al estar al día, pagado o anulado");
+    assert.equal(reportCell(detail, "Fecha última gestión (Bogotá)", row).value.toISOString(), "2026-10-28T00:00:00.000Z");
   });
   const summary = summaryValues(workbook);
   assert.equal(summary.get("Reporte").value, "Gestión de cartera · FINSER PAY");
@@ -265,7 +280,7 @@ test("resumen general conserva la selección financiera y el grupo de seguimient
       assert.equal(summary.get("Búsqueda").value, "000001");
       assert.equal(summary.get("Créditos exportados").value, 0);
       assert.equal(workbook.getWorksheet("Gestión de cartera").rowCount, 1);
-      assert.equal(workbook.getWorksheet("Gestión de cartera").autoFilter, "A1:T1");
+      assert.equal(workbook.getWorksheet("Gestión de cartera").autoFilter, "A1:W1");
       assert(!JSON.stringify(workbook.model).includes("PRIVATE-FILTER-TOKEN"));
     }
   }
@@ -276,21 +291,53 @@ test("resumen general conserva la selección financiera y el grupo de seguimient
 
 test("alcance general conserva prórrogas activas, identificadores y texto literal sin crear fórmulas", async () => {
   const item = { ...fixture(), estadoCartera: "EN_MORA", clienteNombre: '=HYPERLINK("https://example.test")',
-    estadoGestion: "PRORROGA", saldoPendiente: 0, valorVencido: 0, diasMora: 0 };
+    estadoGestion: "PRORROGA", saldoPendiente: 0, valorVencido: 0, diasMora: 0, cuotasVencidas: 0 };
   const workbook = await roundTrip([item], { generatedAt, scope: "all", filters: { status: "PRORROGA" } });
   const detail = workbook.getWorksheet("Gestión de cartera");
-  assert.equal(detail.getCell("B2").value, item.clienteNombre);
-  assert.equal(detail.getCell("C2").value, item.clienteDocumento);
-  assert.equal(detail.getCell("G2").value, item.imei);
-  assert.equal(detail.getCell("H2").value, "En mora");
-  assert.equal(detail.getCell("M2").value, "Prórroga");
-  assert.equal(detail.getCell("R2").value, "Sí");
-  assert.equal(detail.getCell("S2").value.toISOString(), "2026-11-01T00:00:00.000Z");
-  for (const address of ["I2", "J2", "K2"]) assert.equal(detail.getCell(address).value, 0);
+  assert.equal(reportCell(detail, "Cliente").value, item.clienteNombre);
+  assert.equal(reportCell(detail, "Documento").value, item.clienteDocumento);
+  assert.equal(reportCell(detail, "IMEI").value, item.imei);
+  assert.equal(reportCell(detail, "Estado de cartera").value, "En mora");
+  assert.equal(reportCell(detail, "Estado de gestión").value, "Prórroga");
+  assert.equal(reportCell(detail, "Prórroga activa").value, "Sí");
+  assert.equal(reportCell(detail, "Prórroga hasta").value.toISOString(), "2026-11-01T00:00:00.000Z");
+  for (const header of ["Días de mora", "Cuotas vencidas", "Valor vencido (COP)", "Saldo pendiente (COP)"]) assert.equal(reportCell(detail, header).value, 0);
   for (const sheet of workbook.worksheets) sheet.eachRow(row => row.eachCell(cell => {
     assert.equal(cell.formula, undefined);
     assert.equal(cell.hyperlink, undefined);
   }));
   assert(!JSON.stringify(workbook.model).includes("PRIVATE-IDEMPOTENCY"));
   assert(!JSON.stringify(workbook.model).includes("INTERNAL-COMMENT-NOT-EXPORTED"));
+});
+
+test("ambos reportes incluyen el teléfono del cliente, referencias disponibles y cuotas vencidas exactas", async () => {
+  const items = [
+    fixture(),
+    { ...fixture(2), referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: "0001234567890", cuotasVencidas: 1 },
+    { ...fixture(3), referenciaFamiliar1Telefono: null, referenciaFamiliar2Telefono: undefined, cuotasVencidas: 0, diasMora: 0, valorVencido: 0 },
+    { ...fixture(4), clienteTelefono: "+573001234569", referenciaFamiliar1Telefono: '=HYPERLINK("https://example.test")',
+      referenciaFamiliar2Telefono: "@SUM(A1:A2)", cuotasVencidas: 7, valorVencido: 1 },
+  ];
+  for (const scope of ["overdue", "all"]) {
+    const workbook = await roundTrip(items, { generatedAt, scope });
+    const detail = workbook.getWorksheet(scope === "all" ? "Gestión de cartera" : "Cartera en mora");
+    assert.equal(detail.columnCount, scope === "all" ? 23 : 22);
+    const exportedHeaders = detail.getRow(1).values.slice(1);
+    assert.deepEqual(exportedHeaders.slice(3, 6), ["Teléfono del cliente", "Teléfono referencia 1", "Teléfono referencia 2"]);
+    assert.equal(exportedHeaders[exportedHeaders.indexOf("Días de mora") + 1], "Cuotas vencidas");
+    items.forEach((item, index) => {
+      for (const [header, value] of [["Teléfono del cliente", item.clienteTelefono], ["Teléfono referencia 1", item.referenciaFamiliar1Telefono], ["Teléfono referencia 2", item.referenciaFamiliar2Telefono]]) {
+        const cell = reportCell(detail, header, index + 2);
+        assert.equal(cell.value, value ?? "");
+        assert.equal(cell.type, ExcelJS.ValueType.String);
+        assert.equal(cell.numFmt, "@");
+        assert.equal(cell.formula, undefined);
+        assert.equal(cell.hyperlink, undefined);
+      }
+      const count = reportCell(detail, "Cuotas vencidas", index + 2);
+      assert.equal(count.value, item.cuotasVencidas, "el conteo se recibe del plan: no se divide el valor vencido ni los días");
+      assert.equal(count.type, ExcelJS.ValueType.Number);
+      assert.equal(count.numFmt, "0");
+    });
+  }
 });
