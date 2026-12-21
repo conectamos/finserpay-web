@@ -218,7 +218,7 @@ export async function resumeAutomaticSurname(
     // A named recheck can resume an ordinary approval after delayed evidence.
     // Never synthesize a surname override or accept identity here. The ordinary
     // transition must read the same invitation twice before reserving a folio.
-    let approvedAt = result.partialApprovedAt;
+    let approvedAt = "partialApprovedAt" in result ? result.partialApprovedAt : undefined;
     if (approvedAt === undefined) {
       if (!recheckedBy) return null;
       const face = await result.api.getFace(result.query);
