@@ -84,7 +84,7 @@ function harness({ scope = "overdue", total = 51, exportResponse = () => excel('
   };
 }
 
-test("la exportación sólo existe en mora y espera una cartera cargada con resultados", async () => {
+test("la exportación está disponible en ambos módulos y espera resultados cargados", async () => {
   const h = harness();
   assert.equal(h.button("Exportar Excel").props.disabled, true);
   h.button("Exportar Excel").props.onClick(); assert.equal(h.exports().length, 0);
@@ -93,8 +93,57 @@ test("la exportación sólo existe en mora y espera una cartera cargada con resu
   assert.equal(empty.button("Exportar Excel").props.disabled, true);
   empty.button("Exportar Excel").props.onClick(); assert.equal(empty.exports().length, 0);
   const all = harness({ scope: "all" }); await all.flush();
-  assert.equal(all.button("Exportar Excel"), undefined);
-  assert.equal(String(all.find("PageHeader").props.description ?? "").includes("Excel"), false);
+  assert.equal(all.button("Exportar Excel").props.disabled, false);
+  assert.equal(String(all.find("PageHeader").props.description ?? "").includes("Excel"), true);
+});
+
+test("Gestión de cartera exporta todos, cada estado financiero y prórrogas sin paginación", async () => {
+  const h = harness({ scope: "all" }); await h.flush();
+  h.find("button", props => text(props.children) === "Todos los créditos").props.onClick(); await h.flush();
+  for (const [label, financialStatus] of [["Todos", ""], ["En mora", "EN_MORA"], ["Al día", "AL_DIA"], ["Pagados", "PAGADO"], ["Anulados", "ANULADO"]]) {
+    h.find("button", props => text(props.children) === label).props.onClick();
+    if (financialStatus) {
+      assert.equal(h.button("Exportar Excel").props.disabled, true);
+      const previous = h.exports().length;
+      h.button("Exportar Excel").props.onClick(); assert.equal(h.exports().length, previous);
+    }
+    await h.flush();
+    h.button("Siguiente").props.onClick(); await h.flush();
+    h.button("Exportar Excel").props.onClick(); await tick();
+    const url = new URL(h.exports().at(-1).url, "http://localhost");
+    assert.equal(url.pathname, "/api/aprobaciones/gestion-cartera/export");
+    assert.deepEqual(Object.fromEntries(url.searchParams), financialStatus ? { financialStatus } : {});
+  }
+  h.find("button", props => text(props.children) === "Prórrogas activas").props.onClick(); await h.flush();
+  h.button("Exportar Excel").props.onClick(); await tick();
+  assert.deepEqual(Object.fromEntries(new URL(h.exports().at(-1).url, "http://localhost").searchParams), { status: "PRORROGA" });
+  assert.equal(h.downloads.length, 6);
+});
+
+test("exporta la cola de seguimientos vigente y omite filtros financieros que esa vista no usa", async () => {
+  const h = harness({ scope: "all", exportResponse: () => excel() }); await h.flush();
+  h.find("button", props => text(props.children) === "Todos los créditos").props.onClick(); await h.flush();
+  h.find("button", props => text(props.children) === "En mora").props.onClick(); await h.flush();
+  h.find("Input", props => props.type === "date").props.onChange({ target: { value: "2026-11-01" } });
+  h.find("Input", props => props.maxLength === 100).props.onChange({ target: { value: " Cliente " } });
+  h.find("form").props.onSubmit({ preventDefault() {} }); await h.flush();
+  h.find("button", props => text(props.children) === "Seguimientos").props.onClick(); await h.flush();
+  for (const followup of ["overdue", "today", "scheduled"]) {
+    h.find("FollowupTabs").props.onChange(followup); await h.flush();
+    h.button("Exportar Excel").props.onClick(); await tick();
+    assert.deepEqual(Object.fromEntries(new URL(h.exports().at(-1).url, "http://localhost").searchParams), { followup, q: "Cliente" });
+  }
+  assert.equal(h.downloads[0].filename, "gestion-cartera.xlsx");
+});
+
+test("muestra el fallo de exportación en Gestión de cartera y permite reintentar", async () => {
+  const h = harness({ scope: "all", exportResponse: () => Response.json({ error: "Intenta de nuevo" }, { status: 503 }) }); await h.flush();
+  h.button("Exportar Excel").props.onClick(); await tick();
+  assert.ok(h.find("div", props => props.role === "alert" && text(props.children) === "Intenta de nuevo"));
+  assert.equal(h.downloads.length, 0);
+  assert.equal(h.button("Exportar Excel").props.disabled, false);
+  h.button("Exportar Excel").props.onClick(); await tick();
+  assert.equal(h.exports().length, 2);
 });
 
 test("usa todos los filtros aplicados y omite la página aunque el listado esté paginado y haya borradores", async () => {
