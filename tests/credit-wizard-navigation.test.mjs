@@ -180,7 +180,10 @@ test("el estado de AUCO se recupera tras una lectura fallida sin reemplazar otra
   const model = {};
   runInNewContext(compile(summary), { exports: model });
   let cache = { id: 7, process: null, unavailable: true };
-  const hooks = { useState: () => [cache, updater => { cache = updater(cache); }],
+  const refs = [];
+  let nextRef = 0;
+  const hooks = { useState: () => [cache, updater => { cache = typeof updater === "function" ? updater(cache) : updater; }],
+    useRef: initial => (refs[nextRef++] ??= { current: initial }),
     useEffect: () => {}, useCallback: fn => fn };
   const api = {};
   runInNewContext(compile(hook), { exports: api, require(name) {
@@ -191,7 +194,7 @@ test("el estado de AUCO se recupera tras una lectura fallida sin reemplazar otra
   const verified = { provider: "AUCO", state: "SIGNED", revision: 4,
     processUuid: "11111111-1111-4111-8111-111111111111", identityApproved: true,
     signed: true, remission: {}, financialTermsChecksum: "a".repeat(64), mobileActive: false, verifying: false };
-  const view = () => api.useAucoProcess(7, true);
+  const view = () => { nextRef = 0; return api.useAucoProcess(7, true); };
   assert.equal(view().waiting, true);
   view().update(verified);
   assert.equal(view().waiting, false);
@@ -200,6 +203,7 @@ test("el estado de AUCO se recupera tras una lectura fallida sin reemplazar otra
   view().update({ ...verified, processUuid: "22222222-2222-4222-8222-222222222222" });
   assert.equal(view().process, verified);
   cache = { id: 7, process: null, unavailable: false };
+  refs[0].current = cache; // Simulate the hook publishing a successful legacy lookup.
   view().update(verified);
   assert.equal(view().process, null);
   assert.equal(view().waiting, false);

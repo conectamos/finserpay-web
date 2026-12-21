@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { canConsultAucoStatus, isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
 
 export async function readProvider(draftId:number,signal?:AbortSignal):Promise<AucoSummary|null> {
@@ -18,19 +18,21 @@ export async function readProvider(draftId:number,signal?:AbortSignal):Promise<A
 type Status={id:number;process:AucoSummary|null;unavailable:boolean};
 export function useAucoProcess(id:number|null,watch:boolean) {
   const [status,setStatus]=useState<Status|null>(null);
+  const latest=useRef<Status|null>(null);
+  const refreshAttempt=useRef<{key:string;at:number;count:number}|null>(null);
+  const publish=useCallback((next:Status)=>{latest.current=next;setStatus(next)},[]);
   const selected=status?.id===id?status:null;
   const rejected=selected?.process?.identityRejected===true;
   const update=useCallback((process:AucoSummary)=>{
     if(!id||!isAucoSummary(process))return;
-    setStatus(old=>{
-      if (old?.id === id) {
-        if (!old.process && !old.unavailable) return old;
-        if (old.process?.identityRejected) return old;
-        if (old.process && (old.process.processUuid !== process.processUuid || old.process.revision > process.revision)) return old;
-      }
-      return {id,process,unavailable:false};
-    });
-  },[id]);
+    const old=latest.current;
+    if (old?.id === id) {
+      if (!old.process && !old.unavailable) return;
+      if (old.process?.identityRejected) return;
+      if (old.process && (old.process.processUuid !== process.processUuid || old.process.revision > process.revision)) return;
+    }
+    publish({id,process,unavailable:false});
+  },[id,publish]);
   useEffect(()=>{
     if(!id||rejected)return;
     let cancelled=false;
@@ -40,28 +42,57 @@ export function useAucoProcess(id:number|null,watch:boolean) {
     async function check(current:number){
       let again=true;
       try {
-        const process=await readProvider(current,controller.signal);
+        let process=await readProvider(current,controller.signal);
         if(cancelled)return;
         // A new capture or signature may resume the same WhatsApp process.
         // Only accept a changed decision from a newer, matching revision.
         if (review && (!process || process.channel !== "whatsapp" || process.processUuid !== review.processUuid ||
             process.revision < review.revision || (process.revision === review.revision &&
-              (process.state !== review.state || !canConsultAucoStatus(process))) ||
+              (process.state !== review.state || (!canConsultAucoStatus(process) && !review.manualRedirectPending))) ||
             ["READY","SHARED","FACE_RESERVED"].includes(process.state))) {
           throw Error("No se pudo confirmar el estado de la revisión.");
         }
-        review=process && canConsultAucoStatus(process) ? process : null;
+        review=process && (canConsultAucoStatus(process) || process.manualRedirectPending) ? process : null;
+        const old=latest.current?.id===current ? latest.current : null;
         if(process) update(process);
-        else setStatus(old=>old?.id===current && old.process?{...old,unavailable:true}:{id:current,process:null,unavailable:false});
+        else publish(old?.process?{...old,unavailable:true}:{id:current,process:null,unavailable:false});
+        if (watch && process?.manualRedirectPending===true && latest.current?.id===current &&
+            latest.current.process===process && (!old?.process?.channel || old.process.channel===process.channel) &&
+            (!old?.process || old.process.revision!==process.revision || old.process.state===process.state)) {
+          const key=`${current}:${process.processUuid}:${process.revision}`;
+          const previous=refreshAttempt.current?.key===key ? refreshAttempt.current : null;
+          const now=Date.now();
+          if (!previous || (previous.count<3 && now-previous.at>=30000)) {
+            refreshAttempt.current={key,at:now,count:(previous?.count??0)+1};
+            const res=await fetch(`/api/creditos/borradores/${current}/auco`,{
+              method:"POST",cache:"no-store",mode:"same-origin",credentials:"same-origin",redirect:"error",
+              headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"refresh"}),
+              signal:AbortSignal.any([controller.signal,AbortSignal.timeout(100000)]),
+            });
+            if(cancelled)return;
+            if (!res.ok) throw Error("No se pudo actualizar la solicitud de AUCO.");
+            const result=await res.json();
+            if(cancelled)return;
+            if (!isAucoSummary(result) || result.processUuid!==process.processUuid || result.channel!=="whatsapp" ||
+                result.revision<process.revision || (result.revision===process.revision && result.state!==process.state)) {
+              throw Error("No se pudo confirmar el estado de la revisión.");
+            }
+            if (result.revision>process.revision && latest.current?.process===process) {
+              process=result;
+              review=canConsultAucoStatus(result) ? result : null;
+              update(result);
+            }
+          }
+        }
         again=Boolean(watch && process && (review || !["SIGNED","BLOCKED","REVIEW"].includes(process.state)));
       } catch {
         if(cancelled)return;
-        setStatus(old=>({id:current,process:old?.id===current?old.process:null,unavailable:true}));
+        publish({id:current,process:latest.current?.id===current?latest.current.process:null,unavailable:true});
       }
       if(!cancelled&&again)timeout=window.setTimeout(()=>void check(current),5000);
     }
     void check(id);
     return ()=>{cancelled=true;controller.abort();window.clearTimeout(timeout)};
-  },[id,watch,update,rejected]);
+  },[id,watch,update,rejected,publish]);
   return {process:selected?.process??null,waiting:Boolean(id&&(!selected||selected.unavailable)),update};
 }

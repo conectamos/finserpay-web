@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
 import type { AucoCreditClient } from "./client";
+import { hasAlerts, lockAucoNotices } from "./evidence";
 import type { Prepared } from "./flow";
 import { captureBlockKey, manualFaceKey } from "./production-webhook";
 import { digest, fingerprint, matchesManualFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
@@ -53,6 +54,24 @@ function validHistory(row: Row, receipt: Receipt, states: string[]) {
   if (!Array.isArray(states) || states.length !== row.revision || states.at(-1) !== row.state) return false;
   const history = states.slice();
   if (row.state === "REVIEW" || row.state === "BLOCKED") history.pop();
+  const redirect = receipt.folioRedirect;
+  if (redirect) {
+    // The sealed source folio is checked separately. Only the new invitation
+    // after the cancellation can supply the manual decision.
+    const sourceRevision = redirect.sourceRevision;
+    return redirect.status === "CANCELLED" && row.docHash === null &&
+      Number.isSafeInteger(sourceRevision) && sourceRevision > 1 &&
+      history.length === sourceRevision + 3 && history[sourceRevision - 1] === "SIGN_PENDING" &&
+      history[sourceRevision] === "REVIEW" && history[sourceRevision + 1] === "FACE_RESERVED" &&
+      history[sourceRevision + 2] === "FACE_PENDING" &&
+      /^[a-f\d]{64}$/.test(redirect.sourceFaceHash) && /^[a-f\d]{64}$/.test(redirect.sourceDocHash) &&
+      redirect.sourceFaceHash !== row.faceHash && digest("veriface:" + receipt.face) === row.faceHash &&
+      receipt.destination?.reference === redirect.reference && receipt.destination?.phone === redirect.phone &&
+      receipt.actorId === redirect.actorId && Number.isSafeInteger(redirect.cancelledAt) &&
+      Number.isSafeInteger(redirect.at) && receipt.startedAt === redirect.cancelledAt &&
+      receipt.contactAuthorizedAt === redirect.cancelledAt && receipt.startedAt >= redirect.at &&
+      !!redirect.sourceSealed;
+  }
   if (row.docHash) {
     if (history.at(-1) !== "SIGN_PENDING") return false;
     while (history.at(-1) === "SIGN_PENDING") history.pop();
@@ -83,6 +102,8 @@ export async function resumeManualFace(
   if ((eventKey !== undefined && eventKey !== key) || (eventKey === undefined && recheckedBy === undefined) ||
       (recheckedBy !== undefined && (!Number.isSafeInteger(recheckedBy) || recheckedBy <= 0))) return null;
   const existing = row.docHash !== null;
+  const redirect = receipt.folioRedirect;
+  if (redirect && (redirect.status !== "CANCELLED" || existing)) return null;
   if (existing ? !["SIGN_PENDING", "REVIEW"].includes(row.state) :
       !["FACE_PENDING", "REVIEW", "BLOCKED"].includes(row.state)) return null;
 
@@ -115,6 +136,10 @@ export async function resumeManualFace(
   const [candidate] = await prisma.$queryRawUnsafe<Candidate[]>(eligible, ...args);
   if (!candidate || candidate.clienteDocumento !== receipt.documentNumber || fingerprint(candidate) !== receipt.fingerprint ||
       !validHistory(row, receipt, candidate.history)) return null;
+  // The current manual notice is still unresolved. The SQL above checks
+  // current notices; here only check the previous invitations and folio.
+  const historical = { ...row, faceHash: null };
+  if (redirect && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
   const proof = await api.inspectManualFace({ reference, code: receipt.face, channel: "whatsapp", phone,
     documentNumber: receipt.documentNumber, name: receipt.fullName });
   if (!proof) return null;
@@ -131,10 +156,9 @@ export async function resumeManualFace(
   return prisma.$transaction(async tx => {
     // Serialize with the inbox on both active hashes. Re-read on a fresh
     // snapshot after locking, without holding a transaction over network I/O.
-    for (const hash of [row.faceHash, row.docHash].filter(Boolean).sort()) {
-      await tx.$queryRawUnsafe(`
-        SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('auco:notice:' || $1::text, 0))`, hash);
-    }
+    await lockAucoNotices(tx, [row.faceHash, row.docHash, redirect?.sourceFaceHash, redirect?.sourceDocHash,
+      redirect ? receipt.faceRestart?.previousFaceHash : null]);
+    if (redirect && await hasAlerts(tx, historical, receipt.faceRestart, redirect)) return null;
     const [live] = await tx.$queryRawUnsafe<Candidate[]>(eligible + " FOR UPDATE OF d,p,v", ...args);
     if (!live || !isDeepStrictEqual(live, candidate) || Date.now() >= deadline) return null;
     const [saved] = await tx.$queryRawUnsafe<Row[]>(`

@@ -86,24 +86,64 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   const docHash = digest("document:" + signature.code);
   const source = Buffer.from("%PDF-six-unsigned");
   const signed = Buffer.from("%PDF-six-with-certificate");
+  const redirectFace = "C".repeat(16);
+  const redirectPhone = "+573100000017";
+  const factoryOrigin = "https://fabrica.example";
+  const originalSignature = { code: "E".repeat(10), signerId: "BB" };
+  const originalFolio = { name: "folio-original.pdf", folio: receipt.snapshot.aucoFolio,
+    sha: digest(source), bytes: source.toString("base64") };
   const decision = { digest: digest("manual-test"), firstAttemptAt: receipt.startedAt + 1000,
     lastAttemptAt: receipt.startedAt + 3000 };
   let locked = false, sends, reads, verified, finished, invalidPdf, lost, changed, concurrent, trail;
+  let redirectSession, advisorChecks;
+  const destinationPhone = () => redirectSession ? redirectPhone : receipt.phone;
   const alert = status => db.query(`
     INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
     VALUES ($1,'veriface',$2,$3,true,true)`, [digest("alert:" + status), faceHash, status]);
   const api = {
-    createFace: () => assert.fail("No se debe crear otra validación"),
+    async createFace(input) {
+      assert.ok(redirectSession?.creating, "La aprobación manual no debe crear otra validación");
+      assert.equal(input.phone, redirectPhone);
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.channel, "whatsapp");
+      redirectSession.reference = input.reference;
+      redirectSession.creating = false;
+      return { code: redirectFace };
+    },
+    async inspectUnsignedCancellationTarget(input) {
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.code, originalSignature.code);
+      assert.equal(input.signerId, originalSignature.signerId);
+      return true;
+    },
+    async cancelUnsignedDocument(input) {
+      assert.ok(redirectSession?.creating);
+      assert.equal((await current()).state, "REVIEW");
+      return api.inspectUnsignedCancellationTarget(input);
+    },
+    async confirmCancellation(input) {
+      assert.ok(locked);
+      assert.equal(input.originalSha256, originalFolio.sha);
+      await api.inspectUnsignedCancellationTarget(input);
+      const duringAuthorization = redirectSession.duringAuthorization;
+      redirectSession.duringAuthorization = undefined;
+      await duringAuthorization?.();
+      return true;
+    },
     async inspectManualFace(input) {
       assert.ok(locked);
-      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.phone, destinationPhone());
       assert.equal(input.channel, "whatsapp");
-      assert.equal(input.code, receipt.face);
-      assert.equal(input.reference, (await current()).processUuid);
+      assert.equal(input.code, redirectSession ? redirectFace : receipt.face);
+      assert.equal(input.reference, redirectSession?.reference ?? (await current()).processUuid);
       assert.equal(input.name, receipt.fullName);
       assert.equal(input.documentNumber, receipt.documentNumber);
       reads++;
       if (concurrent && reads === 1) await concurrent();
+      if (redirectSession) {
+        const contactAt = openReceipt(await current()).contactAuthorizedAt;
+        return { digest: digest("manual-redirect-test"), firstAttemptAt: contactAt, lastAttemptAt: contactAt };
+      }
       return changed ? changed(reads) : decision;
     },
     async getFace() { return { status: "REVIEW" }; },
@@ -111,15 +151,19 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
       sends++;
       assert.ok(locked);
       assert.equal((await current()).state, "SIGN_RESERVED");
-      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.phone, destinationPhone());
       assert.equal(input.channel, "whatsapp");
       assert.equal(input.documentNumber, receipt.documentNumber);
       assert.deepEqual(input.pdf, source);
+      if (redirectSession) {
+        assert.equal(input.reference, redirectSession.reference);
+        assert.equal(input.documentName, originalFolio.name);
+      }
       if (lost) throw Error("Se perdió la respuesta");
       return { ...signature };
     },
     async getDocument(input) {
-      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.phone, destinationPhone());
       assert.equal(input.code, signature.code);
       assert.equal(input.originalSha256, digest(source));
       return finished ? { status: "FINISH", signerStatus: "FINISH", url: "mock" }
@@ -134,6 +178,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     RAILWAY_SERVICE_NAME: "finserpay-web", AUCO_PRODUCTION_ENABLED: "true",
     AUCO_PRODUCTION_WEBHOOKS_ENABLED: "true", AUCO_PRODUCTION_WEBHOOK_SECRET: secret,
     AUCO_PRODUCTION_WEBHOOK_URL: hooks.AUCO_WEBHOOK_URL,
+    AUCO_PRODUCTION_STORAGE_KEY: process.env.AUCO_PRODUCTION_STORAGE_KEY,
   };
   const after = [];
   const modules = {
@@ -147,15 +192,28 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     } },
     "./record": record, "./production-webhook": hooks, "@/lib/auco/production-webhook": hooks, "./flow": flow,
     "./client": { createAucoCreditClient: () => api },
-    "./config": { productionAucoEnabled: () => true, webhook: hooks.AUCO_WEBHOOK_URL,
+    "./config": { productionAucoEnabled: () => true, webhook: hooks.AUCO_WEBHOOK_URL, origin: factoryOrigin,
       productionKeys: () => ({ whatsapp: true, company: digest("synthetic") }) },
-    "./evidence": { ...evidence, getAucoEvidenceForDraft: id => evidence.getAucoEvidenceForDraft(id, prisma) },
-    "./draft": { prepare: async () => ({
+    "./evidence": { ...evidence, aucoPhase: id => evidence.aucoPhase(id, prisma),
+      getAucoEvidenceForDraft: id => evidence.getAucoEvidenceForDraft(id, prisma) },
+    "./draft": { authorizeAdvisor: async requestedId => {
+      assert.equal(requestedId, id);
+      advisorChecks++;
+      return draft.usuarioId;
+    }, prepare: async () => ({
       snapshot: receipt.snapshot, fingerprint: receipt.fingerprint,
       signer: { phone: receipt.phone, identification: receipt.documentNumber, name: receipt.fullName, email: receipt.email },
-      render: async () => ({ folio: receipt.snapshot.aucoFolio, bytes: source,
-        sha256: digest(source), fileName: "test.pdf", position: [] }),
+      render: async () => {
+        assert.equal(redirectSession, undefined, "Se debe recuperar el PDF de origen");
+        return { folio: receipt.snapshot.aucoFolio, bytes: source,
+          sha256: digest(source), fileName: "test.pdf", position: [] };
+      },
     }) },
+    "./folio": { signatureLayout: async (bytes, name) => {
+      assert.deepEqual(bytes, source);
+      assert.equal(name, receipt.fullName);
+      return { pages: 6, position: [] };
+    } },
     "./verify": { verifyAucoPdf: async (url, original, code, policy) => {
       assert.equal(url, "mock");
       assert.deepEqual(original, source);
@@ -187,10 +245,11 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   }
   const server = compile("lib/auco/server");
   modules["./server"] = modules["@/lib/auco/server"] = server;
-  for (const name of ["manual-face", "identity-rejection", "document-recovery"]) {
+  for (const name of ["manual-face", "identity-rejection", "document-recovery", "folio-redirect"]) {
     modules["./" + name] = compile("lib/auco/" + name);
   }
   const route = compile("app/api/auco/webhook/route");
+  const factory = compile("app/api/creditos/borradores/[id]/auco/route");
   const manual = { type: "veriface", code: receipt.face, finish: true, status: "VALIDATED" };
   async function post(body, wake = true) {
     const result = await route.POST(new Request(hooks.AUCO_WEBHOOK_URL, {
@@ -201,9 +260,10 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     for (const fn of after.splice(0)) if (wake) await fn();
   }
   async function setup(state = "REVIEW", change = {}) {
-    reads = sends = verified = 0;
+    reads = sends = verified = advisorChecks = 0;
     finished = invalidPdf = lost = false;
     changed = concurrent = trail = null;
+    redirectSession = undefined;
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
@@ -215,8 +275,181 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     await post({ ...manual, status: "BLOCKED", message: "ERROR_MULTIPLE_FACES" }, false);
     return evidence.writeReceipt(prisma, row, state, value);
   }
+  const newManual = { ...manual, code: redirectFace };
+  const newHash = digest("veriface:" + redirectFace);
+  const newManualKey = hooks.manualFaceKey(newHash);
+  async function setupRedirect(state = "FACE_PENDING") {
+    let row = await setup("FACE_PENDING");
+    const identity = { ...receipt, identityAt: decision.lastAttemptAt };
+    await post({ ...manual, status: "APPROVED" }, false);
+    row = await evidence.writeReceipt(prisma, row, "FACE_APPROVED", identity);
+    const folioSource = { ...identity, original: originalFolio };
+    row = await evidence.writeReceipt(prisma, row, "SIGN_RESERVED", folioSource);
+    const original = await evidence.writeReceipt(prisma, row, "SIGN_PENDING", { ...folioSource, signature: originalSignature });
+    redirectSession = { creating: true };
+    const redirect = modules["./folio-redirect"];
+    const offer = await redirect.inspectAucoFolioRedirect(id, actor);
+    assert.equal(offer.available, true);
+    assert.equal((await redirect.redirectAucoFolio(id, actor, offer.proof, redirectPhone.slice(3))).state, "FACE_PENDING");
+    row = await current();
+    if (state !== "FACE_PENDING") {
+      await post({ ...newManual, status: "BLOCKED", message: "ERROR_MULTIPLE_FACES" }, false);
+      row = await evidence.writeReceipt(prisma, row, state, openReceipt(row));
+    }
+    return { original, row };
+  }
+  async function changeRedirectedReceipt(change) {
+    const row = await current();
+    const receipt = openReceipt(row);
+    await db.query('UPDATE "AucoFactoryProcess" SET sealed=$1', [record.sealReceipt(row, change(receipt))]);
+  }
   const recheck = () => server.recheckAucoReview(id, actor);
   const verifiedDraft = () => evidence.getAucoEvidenceForDraft(id, prisma);
+
+  await t.test("la actualización autenticada de fábrica recupera un aviso pendiente solo tras cambiar el WhatsApp", async () => {
+    async function readFactory() {
+      const response = await factory.GET(new Request(`${factoryOrigin}/api/creditos/borradores/${id}/auco`),
+        { params: Promise.resolve({ id: String(id) }) });
+      assert.equal(response.status, 200);
+      return response.json();
+    }
+    async function refreshFactory() {
+      const response = await factory.POST(new Request(`${factoryOrigin}/api/creditos/borradores/${id}/auco`, {
+        method: "POST", headers: { origin: factoryOrigin, "content-type": "application/json", "sec-fetch-site": "same-origin" },
+        body: JSON.stringify({ action: "refresh" }),
+      }), { params: Promise.resolve({ id: String(id) }) });
+      assert.equal(response.status, 200);
+      assert.ok(advisorChecks > 0);
+      return response.json();
+    }
+
+    await setupRedirect("REVIEW");
+    await post(newManual, false);
+    assert.equal((await readFactory()).manualRedirectPending, true);
+    assert.equal((await current()).state, "REVIEW");
+    assert.equal(reads, 0);
+    assert.equal(sends, 0);
+    assert.equal((await refreshFactory()).state, "SIGN_PENDING");
+    assert.equal(openReceipt(await current()).manualFace.eventKey, newManualKey);
+    assert.equal(sends, 1);
+
+    await setup();
+    await post(manual, false);
+    assert.equal((await readFactory()).manualRedirectPending, undefined);
+    assert.equal((await refreshFactory()).state, "REVIEW");
+    assert.equal(openReceipt(await current()).manualFace, undefined);
+    assert.equal(reads, 0);
+    assert.equal(sends, 0);
+  });
+
+  await t.test("la validación manual del nuevo WhatsApp envía una vez el mismo folio y verifica la firma", async () => {
+    for (const state of ["FACE_PENDING", "REVIEW", "BLOCKED"]) {
+      const { original, row } = await setupRedirect(state);
+      const before = openReceipt(row);
+      assert.equal(row.faceHash, newHash);
+      assert.notEqual(row.faceHash, original.faceHash);
+      assert.equal(before.folioRedirect.status, "CANCELLED");
+      assert.equal(before.folioRedirect.sourceRevision, original.revision);
+      assert.equal(before.folioRedirect.sourceSealed, original.sealed);
+      assert.equal(before.folioRedirect.actorId, actor);
+      assert.equal(before.actorId, actor);
+      assert.equal(before.destination.phone, redirectPhone);
+      assert.equal(before.destination.reference, redirectSession.reference);
+      assert.equal(before.contactAuthorizedAt, before.folioRedirect.cancelledAt);
+      const audit = (await db.query('SELECT revision,state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+      assert.deepEqual(audit.slice(original.revision - 1).map(item => item.state), [
+        "SIGN_PENDING", "REVIEW", "FACE_RESERVED", "FACE_PENDING", ...(state === "FACE_PENDING" ? [] : [state]),
+      ]);
+
+      await post(newManual);
+      const pending = await current();
+      const saved = openReceipt(pending);
+      assert.equal(pending.state, "SIGN_PENDING", state);
+      assert.equal(pending.faceHash, newHash);
+      assert.equal(pending.docHash, docHash);
+      assert.equal(sends, 1);
+      assert.ok(reads >= 2);
+      assert.equal(saved.manualFace.eventKey, newManualKey);
+      assert.equal(saved.manualFace.sourceRevision, row.revision);
+      assert.equal(saved.recheckedBy, undefined);
+      assert.equal(saved.identityAt, saved.manualFace.validatedAt);
+      assert.ok(saved.identityAt >= before.contactAuthorizedAt);
+      assert.deepEqual(saved.original, originalFolio);
+      assert.deepEqual(saved.folioRedirect, before.folioRedirect);
+      assert.equal((await verifiedDraft()).signed, false);
+
+      await post(newManual);
+      assert.equal(sends, 1);
+      finished = true;
+      await post({ code: signature.code, status: "FINISH" });
+      assert.equal((await current()).state, "SIGNED");
+      assert.equal((await verifiedDraft()).signedHash, digest(signed));
+      assert.equal(verified, 1);
+      assert.equal(sends, 1);
+    }
+  });
+
+  await t.test("la validación anterior y una llave de aviso de otro proceso no aprueban el nuevo WhatsApp", async () => {
+    const { row } = await setupRedirect();
+    await post(manual);
+    await post(newManual, false);
+    await server.reconcileAuco(newHash, "veriface", false, manualKey);
+    assert.deepEqual(await current(), row);
+    assert.equal(reads, 0);
+    assert.equal(sends, 0);
+    const notices = (await db.query('SELECT "eventKey","needsReview" FROM "AucoWebhookInbox" WHERE status=$1', ["VALIDATED"])).rows;
+    assert.equal(notices.length, 2);
+    assert.ok(notices.every(notice => notice.needsReview));
+  });
+
+  await t.test("un FINISH anterior o una invalidación conserva el bloqueo aunque llegue dentro de la autorización", async () => {
+    for (const event of [
+      { code: originalSignature.code, status: "FINISH" },
+      { ...manual, status: "INVALIDATED" },
+      { ...newManual, status: "INVALIDATED" },
+    ]) {
+      for (const during of [false, true]) {
+        const { row } = await setupRedirect("REVIEW");
+        if (during) redirectSession.duringAuthorization = () => post(event, false);
+        else await post(event, false);
+        await post(newManual);
+        if (during) {
+          assert.ok(reads > 0);
+          assert.equal(redirectSession.duringAuthorization, undefined);
+        }
+        assert.equal(sends, 0);
+        assert.deepEqual(await current(), row);
+        const [notice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [newManualKey])).rows;
+        assert.equal(notice.needsReview, true);
+      }
+    }
+  });
+
+  await t.test("el aviso manual exige la cancelación sellada y la misma autorización y cronología del nuevo destino", async () => {
+    const patches = [
+      value => ({ ...value, destination: { ...value.destination, phone: "+573100000018" } }),
+      value => ({ ...value, destination: { ...value.destination, reference: "other-test-reference" } }),
+      value => ({ ...value, actorId: actor + 1 }),
+      value => ({ ...value, startedAt: value.startedAt - 1, contactAuthorizedAt: value.contactAuthorizedAt - 1 }),
+      value => ({ ...value, folioRedirect: { ...value.folioRedirect, status: "RESERVED" } }),
+    ];
+    for (const change of patches) {
+      await setupRedirect("REVIEW");
+      await changeRedirectedReceipt(change);
+      const prior = await current();
+      await post(newManual);
+      assert.equal(sends, 0);
+      assert.equal(reads, 0);
+      assert.deepEqual(await current(), prior);
+    }
+
+    const { original, row } = await setupRedirect("REVIEW");
+    await db.query('UPDATE "AucoFactoryAudit" SET state=$1 WHERE revision=$2', ["FACE_APPROVED", original.revision]);
+    await post(newManual);
+    assert.equal(sends, 0);
+    assert.equal(reads, 0);
+    assert.deepEqual(await current(), row);
+  });
 
   await t.test("un aviso nuevo retoma una única firma, preserva el historial y exige el PDF antes de la entrega", async () => {
     for (const state of ["FACE_PENDING", "BLOCKED", "REVIEW"]) {

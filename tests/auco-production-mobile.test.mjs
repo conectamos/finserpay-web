@@ -212,7 +212,7 @@ const confirm = ui => find(ui, "@/app/_components/finser-confirm-dialog")[0];
 const chat = { ...ready, state: "FACE_PENDING", revision: 1, channel: "whatsapp", whatsappAvailable: false,
   qrAvailable: false, destinationProof: undefined };
 
-// Exercise the factory's own read-only hook independently of the advisor's
+// Exercise the factory's polling independently of the advisor's
 // explicit controls and provider reconciliation. No real timers or network.
 const waitingReview = { ...chat, state: "REVIEW", revision: 3 };
 const awaitingSignature = { ...chat, state: "SIGN_PENDING", revision: 7, identityApproved: true };
@@ -287,7 +287,7 @@ test("el asesor solo puede leer un cierre por rechazo vigente, propio y sin cré
   for (let id = 3; id <= 11; id++) await assert.rejects(authorizeAdvisor(id, true), /AUCO_FORBIDDEN/);
 });
 
-function factoryWatch(replies) {
+function factoryWatch(replies, allowRecoveryPosts = false) {
   const calls = [], timers = new Map();
   let serial = 0, cleanup = [], props;
   const hook = harness("dashboard/creditos/use-auco-process.ts", {
@@ -311,9 +311,14 @@ function factoryWatch(replies) {
     await settle();
     for (const { url, init } of calls) {
       assert.equal(url, "/api/creditos/borradores/71/auco");
-      assert.equal(init.method, "GET");
       assert.equal(init.cache, "no-store");
-      assert.equal(init.body, undefined);
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.redirect, "error");
+      if (allowRecoveryPosts && init.method === "POST") assert.deepEqual(JSON.parse(init.body), { action: "refresh" });
+      else {
+        assert.equal(init.method, "GET");
+        assert.equal(init.body, undefined);
+      }
     }
     return hook.render(props);
   }
@@ -334,6 +339,51 @@ function factoryWatch(replies) {
   }
   return { calls, timers, mount, unmount, tick, observe };
 }
+
+test("el sondeo solo activa la recuperación autorizada y limita los reintentos para la misma revisión", async () => {
+  for (const state of ["REVIEW", "BLOCKED"]) {
+    const flagged = { ...waitingReview, state, manualRedirectPending: true };
+    const monitor = factoryWatch([flagged, flagged, flagged, verifiedSignature], true);
+    assert.equal((await monitor.mount()).process, flagged);
+    assert.deepEqual(monitor.calls.map(call => call.init.method), ["GET", "POST"]);
+    assert.equal((await monitor.tick()).process, flagged);
+    assert.deepEqual(monitor.calls.map(call => call.init.method), ["GET", "POST", "GET"]);
+    assert.equal((await monitor.tick()).process, verifiedSignature);
+    monitor.unmount();
+  }
+  const inactive = factoryWatch([{ ...waitingReview, manualRedirectPending: true }]);
+  await inactive.mount(false);
+  assert.deepEqual(inactive.calls.map(call => call.init.method), ["GET"]);
+  inactive.unmount();
+});
+
+test("el sondeo descarta una autorización obsoleta o de otro proceso y aplica solo la respuesta de su expediente", async () => {
+  const flagged = { ...waitingReview, manualRedirectPending: true };
+  const monitor = factoryWatch([waitingReview,
+    { ...flagged, revision: flagged.revision - 1 },
+    { ...flagged, processUuid: "aaaaaaaa-bbbb-cccc-dddd-000000000001" },
+    { ...flagged, channel: "web" }, flagged, awaitingSignature], true);
+  await monitor.mount();
+  for (let i = 0; i < 3; i++) assert.equal((await monitor.tick()).process, waitingReview);
+  assert.deepEqual(monitor.calls.map(call => call.init.method), Array(4).fill("GET"));
+  assert.equal((await monitor.tick()).process, awaitingSignature);
+  assert.deepEqual(monitor.calls.map(call => call.init.method), [...Array(5).fill("GET"), "POST"]);
+  monitor.unmount();
+});
+
+test("salir del paso aborta la recuperación sin aplicar una respuesta tardía", async () => {
+  let release;
+  const flagged = { ...waitingReview, manualRedirectPending: true };
+  const monitor = factoryWatch([flagged, new Promise(resolve => { release = resolve; })], true);
+  assert.equal((await monitor.mount()).process, flagged);
+  assert.deepEqual(monitor.calls.map(call => call.init.method), ["GET", "POST"]);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+  assert.equal(monitor.calls.at(-1).init.signal.aborted, true);
+  release(awaitingSignature);
+  assert.equal((await monitor.observe()).process, flagged);
+  assert.equal(monitor.timers.size, 0);
+});
 
 for (const intermediate of [[], [waitingReview, awaitingSignature]]) {
   test("la fábrica detecta la firma desde revisión de WhatsApp " +
