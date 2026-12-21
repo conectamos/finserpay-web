@@ -4,6 +4,11 @@ type CallEvidence = Pick<WelcomeVoiceCallView, "status" | "resultCode"> & {
   communicationOutcome?: string | null;
   disconnectionReason?: string | null;
 };
+export type WelcomeVoiceArchive = {
+  creditId: number;
+  eventId: string;
+  importedAt: string;
+};
 export type WelcomeVoicePresentation = {
   label: string;
   tone: "neutral" | "positive" | "warning" | "danger";
