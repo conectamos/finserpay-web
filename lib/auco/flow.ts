@@ -79,7 +79,8 @@ export async function transition(input:{
   const deadline=receipt.startedAt+86400000;
   const mobile=action==="redeem"||action==="continue";
   if(mobile&&!matchesGrant(token,action==="redeem"?receipt.ticket:receipt.mobile)) throw Error("AUCO_ACCESS");
-  if(row.creditoId!==null || ["SIGNED","BLOCKED","REVIEW","SIGN_RESERVED","FACE_RESERVED"].includes(row.state)) return current();
+  if(row.creditoId!==null || receipt.folioRedirect?.status==="RESERVED" ||
+      ["SIGNED","BLOCKED","REVIEW","SIGN_RESERVED","FACE_RESERVED"].includes(row.state)) return current();
   if(receipt.fingerprint!==draft.fingerprint || receipt.documentNumber!==draft.signer.identification ||
       receipt.fullName!==draft.signer.name || receipt.phone!==draft.signer.phone || receipt.email!==draft.signer.email ||
       await ports.alerted(row)) return move("REVIEW");
@@ -241,6 +242,10 @@ export async function transition(input:{
       receipt.signature=await ports.api.uploadDocument({...person,phone,email:receipt.email,
         pdf:folio.bytes,documentName:folio.fileName,position:folio.position});
     } catch {return move("REVIEW")}
+    if (receipt.folioRedirect?.sourceDocHash===digest("document:"+receipt.signature.code)) {
+      delete receipt.signature;
+      return move("REVIEW");
+    }
     if(receipt.signature.signerId.length!==2 && !(whatsapp && receipt.signature.signerId===""))return move("REVIEW");
     await move("SIGN_PENDING");
     return frame();

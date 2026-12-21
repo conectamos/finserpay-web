@@ -79,7 +79,26 @@ export async function lockAucoNotices(db:Db,hashes:readonly (string|null|undefin
   }
 }
 
-export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"]) {
+export async function oldFolioHasFinish(db:Db,docHash:string) {
+  if (!/^[a-f0-9]{64}$/.test(docHash)) return true;
+  const [row]=await db.$queryRawUnsafe<{found:boolean}[]>(`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$1
+      AND kind='document' AND status='FINISH') AS found`,docHash);
+  return row?.found!==false;
+}
+
+export async function previousIdentityHasAlert(db:Db,faceHash:string) {
+  if (!/^[a-f0-9]{64}$/.test(faceHash)) return true;
+  const [row]=await db.$queryRawUnsafe<{found:boolean}[]>(`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$1
+      AND kind='veriface' AND ("needsReview" OR status='INVALIDATED')) AS found`,faceHash);
+  return row?.found!==false;
+}
+
+export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"]) {
+  if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
+      await oldFolioHasFinish(db,redirect.sourceDocHash) ||
+      await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
   if (restart?.technicalBlockKey !== undefined) {
     const {previousFaceHash, technicalBlockKey}=restart;
     if (restart.ocrManualKey || !/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
@@ -117,6 +136,10 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
+  if (lock && receipt.folioRedirect) {
+    await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect.sourceDocHash,
+      receipt.folioRedirect.sourceFaceHash,receipt.faceRestart?.previousFaceHash]);
+  }
   const {signed,identityAt,original,documentNumber,fullName,snapshot}=receipt;
   const terms=readFinancingTermsSeal(snapshot.financialTermsSeal);
   if(!receipt.face||!identityAt||!receipt.signature||!original||!signed||!terms||
@@ -124,7 +147,8 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     terms.snapshot.folio!==original.folio||terms.snapshot.documento!==documentNumber||
     snapshot.clienteDocumento!==documentNumber||snapshot.clienteNombre!==fullName||
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
-    digest(Buffer.from(original.bytes,"base64"))!==original.sha||await hasAlerts(db,row,receipt.faceRestart)) return empty;
+    digest(Buffer.from(original.bytes,"base64"))!==original.sha||
+    await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
       SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"

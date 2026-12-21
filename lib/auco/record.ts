@@ -62,6 +62,18 @@ export type Receipt = {
        { method: "DATACREDITO"; originalProof: string });
   original?: { folio: string; name: string; bytes: string; sha: string };
   signature?: { code: string; signerId: string };
+  folioRedirect?: {
+    status: "RESERVED" | "CANCELLED";
+    actorId: number;
+    at: number;
+    phone: string;
+    reference: string;
+    sourceDocHash: string;
+    sourceFaceHash: string;
+    sourceRevision: number;
+    sourceSealed: string;
+    cancelledAt?: number;
+  };
   signatureReminder?: {
     actorId: number;
     at: number;

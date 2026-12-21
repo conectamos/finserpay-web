@@ -97,7 +97,8 @@ function mock() {
       const body = init.body && JSON.parse(init.body);
       calls.push({ ...init, body, url: address.href });
       if (endpoint === "POST /document/upload") document.custom = body.custom;
-      const response = replies[endpoint];
+      const reply = replies[endpoint];
+      const response = typeof reply === "function" ? reply(body) : reply;
       if (response instanceof Error) throw response;
       return response instanceof Response ? response : Response.json(response);
     },
@@ -105,6 +106,96 @@ function mock() {
   const make = exports.createAucoCreditClient;
   return { make, client: make(keys), env, calls, data, replies, document, roadmap };
 }
+
+async function cancellationFixture() {
+  const fixture = mock();
+  await fixture.client.uploadDocument(whatsappUpload);
+  fixture.calls.length = 0;
+  const { document, roadmap } = fixture;
+  document.status = "CREATED";
+  document.signProfile[0].status = "NOTIFICATION";
+  document.data = { code: doc.code, signFinish: false };
+  roadmap.participants[0].phone = contact.phone;
+  const notice = { action: "NOTIFICATION_SIGN", participant: doc.signerId, platform: "WHATSAPP",
+    by: contact.phone, timestamp: new Date(Date.now() - 60000).toISOString() };
+  roadmap.activityLog = [notice];
+  const cancelEvent = () => ({ action: "CANCEL_SIGN", platform: "ARCHIVE", participant: "ARCHIVE",
+    by: keys.creator, timestamp: new Date().toISOString() });
+  fixture.replies["POST /document/cancel"] = () => {
+    document.status = "REJECTED";
+    roadmap.activityLog.push(cancelEvent());
+    return { success: 1, errors: { cant: 0 } };
+  };
+  return { ...fixture, notice, cancelEvent };
+}
+
+test("cancela un solo folio pendiente con llave privada y exige confirmación de AUCO antes de devolver éxito", async () => {
+  const { client, document, calls, roadmap } = await cancellationFixture();
+  assert.equal(await client.inspectUnsignedCancellationTarget(whatsappDoc), true);
+  assert.equal(await client.confirmCancellation(whatsappDoc), false);
+  assert.equal(await client.cancelUnsignedDocument(whatsappDoc), true);
+  const writes = calls.filter(call => call.method === "POST");
+  assert.equal(writes.length, 1);
+  const [write] = writes;
+  assert.equal(write.url, api + "/document/cancel");
+  assert.equal(write.headers.Authorization, keys.prk);
+  assert.equal(write.redirect, "error");
+  assert.deepEqual(write.body.codes, [doc.code]);
+  assert.equal(write.body.email, keys.creator);
+  assert.equal(typeof write.body.message, "string");
+  assert.deepEqual(Object.keys(write.body).sort(), ["codes", "email", "message"]);
+  for (const read of calls.filter(call => call.method === "GET")) {
+    assert.equal(new URL(read.url).searchParams.get("code"), doc.code);
+    assert.equal(read.headers.Authorization, keys.puk);
+  }
+  assert.equal(await client.confirmCancellation(whatsappDoc), true);
+  assert.equal(await client.confirmCancellation(whatsappDoc, Date.now() + 1000), false);
+  await assert.rejects(client.cancelUnsignedDocument(whatsappDoc), /AUCO_CANCEL_CONFLICT/);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
+  document.status = "CREATED";
+  assert.equal(await client.confirmCancellation(whatsappDoc), false);
+  document.status = "REJECTED";
+  roadmap.activityLog.push({ ...roadmap.activityLog.at(-1), action: "REACTIVATION_SIGN" });
+  assert.equal(await client.confirmCancellation(whatsappDoc), false);
+});
+
+test("no cancela firmas hechas o rechazadas, historiales ambiguos ni un folio de otro contacto", async () => {
+  for (const action of ["PARTICIPANT_SIGN", "PARTICIPANT_REJECT", "CANCEL_SIGN",
+    "REACTIVATION_SIGN", "UNKNOWN_EVENT"]) {
+    const { client, calls, roadmap, notice } = await cancellationFixture();
+    roadmap.activityLog.push({ ...notice, action });
+    assert.equal(await client.inspectUnsignedCancellationTarget(whatsappDoc), false);
+    await assert.rejects(client.cancelUnsignedDocument(whatsappDoc), /AUCO_CANCEL_CONFLICT/);
+    assert.equal(calls.filter(call => call.method === "POST").length, 0);
+  }
+  const { client, calls, document } = await cancellationFixture();
+  await assert.rejects(client.cancelUnsignedDocument({ ...whatsappDoc, phone: "+573000000003" }), /AUCO_MISMATCH/);
+  document.data.signFinish = true;
+  assert.equal(await client.inspectUnsignedCancellationTarget(whatsappDoc), false);
+  assert.equal(calls.filter(call => call.method === "POST").length, 0);
+});
+
+test("una cancelación ambigua no ocasiona un segundo POST y se puede comprobar por lectura", async () => {
+  const fixtures = [
+    ({ document }) => { document.status = "REJECTED"; return { success: 1, errors: { cant: 0 } }; },
+    () => ({ success: 0, errors: { cant: 1, documents: [doc.code] } }),
+    () => { throw Error("Timeout simulado"); },
+  ];
+  for (const response of fixtures) {
+    const fixture = await cancellationFixture();
+    const { client, calls, replies, document, roadmap, cancelEvent } = fixture;
+    replies["POST /document/cancel"] = () => response(fixture);
+    await assert.rejects(client.cancelUnsignedDocument(whatsappDoc), /AUCO_(CANCEL_UNCERTAIN|UNAVAILABLE)/);
+    assert.equal(calls.filter(call => call.method === "POST").length, 1);
+    assert.equal(await client.confirmCancellation(whatsappDoc), false);
+    document.status = "REJECTED";
+    roadmap.activityLog.push({ ...cancelEvent(), by: "other@demo.local" });
+    assert.equal(await client.confirmCancellation(whatsappDoc), false);
+    roadmap.activityLog[roadmap.activityLog.length - 1] = cancelEvent();
+    assert.equal(await client.confirmCancellation(whatsappDoc), true);
+    assert.equal(calls.filter(call => call.method === "POST").length, 1);
+  }
+});
 
 test("un rechazo previo solo admite lectura y firma inequívocas posteriores del mismo WhatsApp", async()=>{
   const { client, roadmap }=mock();

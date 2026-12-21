@@ -51,7 +51,8 @@ async function inspect(id: number) {
     WHERE p."draftId"=$1 AND ${openDraft} AND ${pending}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
-  if (receipt.faceRestart?.technicalBlockKey !== undefined && await hasAlerts(prisma, row, receipt.faceRestart)) return invalid;
+  if ((receipt.faceRestart?.technicalBlockKey || receipt.folioRedirect) &&
+      await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect)) return invalid;
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
   const phone = receipt.destination?.phone ?? receipt.phone;
@@ -161,8 +162,10 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
       SELECT "draftId","revision","state" FROM reserved
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed, row.revision,
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
-  const [saved] = await (technicalBlockKey ? prisma.$transaction(async tx => {
-    await lockAucoNotices(tx, [previousFaceHash, row.faceHash, row.docHash]);
+  const redirect = receipt.folioRedirect;
+  const [saved] = await (technicalBlockKey || redirect ? prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [previousFaceHash, redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
+    if (redirect && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
     return update(tx);
   }) : update(prisma));
   if (!saved || saved.revision !== row.revision + 1) throw changed();
@@ -181,6 +184,10 @@ export async function sendAucoSignatureReminder(id: number, actorId: number, pro
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
     const { receipt, recipient, api, keys } = current;
     await confirmOrganization(keys);
+    if (receipt.folioRedirect) {
+      const { verifyPriorFolioCancellation }=await import("./folio-redirect");
+      if (!await verifyPriorFolioCancellation(current.row,receipt,api)) throw changed();
+    }
     const at = Date.now();
     if (at >= expiresAt) throw changed();
     receipt.signature = { code: recipient.code, signerId: recipient.signerId };
