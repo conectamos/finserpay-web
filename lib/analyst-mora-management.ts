@@ -106,11 +106,14 @@ export async function exportCreditPortfolio(search: URLSearchParams, now = new D
 export type MoraPortfolioExportItem = Awaited<ReturnType<typeof exportMoraPortfolio>>["items"][number];
 
 async function enrichPortfolioExportContacts(items: Awaited<ReturnType<typeof readPortfolio>>["items"]) {
-  if (!items.length) return items;
-  const phones = await readMoraCreditReferencePhones(items.map(item => item.id));
+  const references = items.length ? await readMoraCreditReferencePhones(items.map(item => item.id)) : null;
   return items.map(item => ({ ...item,
-    referenciaFamiliar1Telefono: phones.get(item.id)?.referenciaFamiliar1Telefono ?? null,
-    referenciaFamiliar2Telefono: phones.get(item.id)?.referenciaFamiliar2Telefono ?? null,
+    referenciaFamiliar1Telefono: references?.get(item.id)?.referenciaFamiliar1Telefono ?? null,
+    referenciaFamiliar2Telefono: references?.get(item.id)?.referenciaFamiliar2Telefono ?? null,
+    referenciaFamiliar1Nombre: references?.get(item.id)?.referenciaFamiliar1Nombre ?? null,
+    referenciaFamiliar1Parentesco: references?.get(item.id)?.referenciaFamiliar1Parentesco ?? null,
+    referenciaFamiliar2Nombre: references?.get(item.id)?.referenciaFamiliar2Nombre ?? null,
+    referenciaFamiliar2Parentesco: references?.get(item.id)?.referenciaFamiliar2Parentesco ?? null,
   }));
 }
 
