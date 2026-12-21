@@ -212,3 +212,85 @@ test("exportación vacía conserva encabezados, filtros y totales cero sin filas
   assert.equal(values.get("Estado de gestión").value, "Todos");
   assert.equal(values.get("Fecha próxima gestión").value, "Cualquier fecha");
 });
+
+test("gestión de cartera exporta todos los estados con su historial y conserva tipos en un XLSX real", async () => {
+  const states = ["EN_MORA", "AL_DIA", "PAGADO", "ANULADO"];
+  const items = Array.from({ length: 37 }, (_, index) => ({
+    ...fixture(index + 1), estadoCartera: states[index % states.length],
+    estadoGestion: "SEGUIMIENTO", prorrogaActiva: null,
+    diasMora: index % 4 === 0 ? 21 : 0, valorVencido: index % 4 === 0 ? 1234.56 : 0,
+    saldoPendiente: index % 4 < 2 ? 9876.54 : 0,
+  }));
+  const workbook = await roundTrip(items, { generatedAt, scope: "all" });
+  assert.equal(workbook.title, "Gestión de cartera");
+  assert.equal(workbook.subject, "Todos los créditos y seguimiento del analista");
+  assert.deepEqual(workbook.worksheets.map(sheet => sheet.name), ["Resumen", "Gestión de cartera"]);
+  const detail = workbook.getWorksheet("Gestión de cartera");
+  assert.equal(detail.rowCount, 38, "todos los resultados incluyen los que están fuera de la primera página");
+  assert.equal(detail.columnCount, 20);
+  assert.deepEqual(detail.getRow(1).values.slice(1), [...headers.slice(0, 7), "Estado de cartera", ...headers.slice(7)]);
+  assert.equal(detail.autoFilter, "A1:T38");
+  assert.equal(detail.views[0].state, "frozen");
+  const labels = ["En mora", "Al día", "Pagado", "Anulado"];
+  items.forEach((item, index) => {
+    const row = detail.getRow(index + 2);
+    assert.equal(row.getCell(1).value, item.numeroCreditoVisible);
+    assert.equal(row.getCell(3).value, item.clienteDocumento);
+    assert.equal(row.getCell(7).value, item.imei);
+    assert.equal(row.getCell(8).value, labels[index % 4]);
+    assert.equal(row.getCell(8).type, ExcelJS.ValueType.String);
+    assert.equal(row.getCell(9).value, item.diasMora);
+    assert.equal(row.getCell(10).value, item.valorVencido);
+    assert.equal(row.getCell(10).type, ExcelJS.ValueType.Number);
+    assert.equal(row.getCell(10).numFmt, COP);
+    assert.equal(row.getCell(14).value, item.ultimaGestion.result, "el historial sigue disponible al estar al día, pagado o anulado");
+    assert.equal(row.getCell(16).value.toISOString(), "2026-10-28T00:00:00.000Z");
+  });
+  const summary = summaryValues(workbook);
+  assert.equal(summary.get("Reporte").value, "Gestión de cartera · FINSER PAY");
+  assert.equal(summary.get("Estado de cartera").value, "Todos");
+  assert.equal(summary.get("Créditos exportados").value, 37);
+});
+
+test("resumen general conserva la selección financiera y el grupo de seguimiento incluso sin resultados", async () => {
+  for (const [state, label] of [["EN_MORA", "En mora"], ["AL_DIA", "Al día"], ["PAGADO", "Pagado"], ["ANULADO", "Anulado"]]) {
+    for (const [followup, group] of [["overdue", "Vencidos"], ["today", "Hoy"], ["scheduled", "Programados"]]) {
+      const workbook = await roundTrip([], { generatedAt, scope: "all", filters: {
+        financialStatus: state, followup, status: "PRORROGA", q: "000001", token: "PRIVATE-FILTER-TOKEN",
+      } });
+      const summary = summaryValues(workbook);
+      assert.equal(summary.get("Estado de cartera").value, label);
+      assert.equal(summary.get("Seguimientos").value, group);
+      assert.equal(summary.get("Estado de gestión").value, "Prórroga");
+      assert.equal(summary.get("Búsqueda").value, "000001");
+      assert.equal(summary.get("Créditos exportados").value, 0);
+      assert.equal(workbook.getWorksheet("Gestión de cartera").rowCount, 1);
+      assert.equal(workbook.getWorksheet("Gestión de cartera").autoFilter, "A1:T1");
+      assert(!JSON.stringify(workbook.model).includes("PRIVATE-FILTER-TOKEN"));
+    }
+  }
+  const overdue = summaryValues(await roundTrip([], { generatedAt, filters: { financialStatus: "AL_DIA", followup: "today" } }));
+  assert.equal(overdue.has("Estado de cartera"), false, "el reporte existente de mora mantiene su alcance por defecto");
+  assert.equal(overdue.has("Seguimientos"), false);
+});
+
+test("alcance general conserva prórrogas activas, identificadores y texto literal sin crear fórmulas", async () => {
+  const item = { ...fixture(), estadoCartera: "EN_MORA", clienteNombre: '=HYPERLINK("https://example.test")',
+    estadoGestion: "PRORROGA", saldoPendiente: 0, valorVencido: 0, diasMora: 0 };
+  const workbook = await roundTrip([item], { generatedAt, scope: "all", filters: { status: "PRORROGA" } });
+  const detail = workbook.getWorksheet("Gestión de cartera");
+  assert.equal(detail.getCell("B2").value, item.clienteNombre);
+  assert.equal(detail.getCell("C2").value, item.clienteDocumento);
+  assert.equal(detail.getCell("G2").value, item.imei);
+  assert.equal(detail.getCell("H2").value, "En mora");
+  assert.equal(detail.getCell("M2").value, "Prórroga");
+  assert.equal(detail.getCell("R2").value, "Sí");
+  assert.equal(detail.getCell("S2").value.toISOString(), "2026-11-01T00:00:00.000Z");
+  for (const address of ["I2", "J2", "K2"]) assert.equal(detail.getCell(address).value, 0);
+  for (const sheet of workbook.worksheets) sheet.eachRow(row => row.eachCell(cell => {
+    assert.equal(cell.formula, undefined);
+    assert.equal(cell.hyperlink, undefined);
+  }));
+  assert(!JSON.stringify(workbook.model).includes("PRIVATE-IDEMPOTENCY"));
+  assert(!JSON.stringify(workbook.model).includes("INTERNAL-COMMENT-NOT-EXPORTED"));
+});

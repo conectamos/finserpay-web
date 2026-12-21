@@ -112,8 +112,7 @@ const emptyFilters: Filters = {
 const xlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 class MoraExportError extends Error {}
 
-function exportFileName(contentDisposition: string | null) {
-  const fallback = "cartera-mora.xlsx";
+function exportFileName(contentDisposition: string | null, fallback = "cartera-mora.xlsx") {
   const encoded = contentDisposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const plain = contentDisposition?.match(/filename="([^"]+)"/i)?.[1]
     ?? contentDisposition?.match(/filename=([^;]+)/i)?.[1];
@@ -456,16 +455,14 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
   }
 
   async function exportExcel() {
-    if (allCredits || exportFlight.current || loading || saving || submitting.current || extensionBusy
-      || extensionFlight.current || listError || !portfolio || portfolio.total === 0) return;
+    if (exportFlight.current || queueLoading || saving || submitting.current || extensionBusy
+      || extensionFlight.current || listError || !visiblePortfolio || visiblePortfolio.total === 0) return;
     exportFlight.current = true;
     setExporting(true);
     setExportError("");
     try {
-      const params = new URLSearchParams();
-      for (const [key, value] of Object.entries(filters)) {
-        if (value.trim()) params.set(key, value.trim());
-      }
+      const params = new URLSearchParams(listUrl.split("?")[1]);
+      params.delete("page");
       const response = await fetch(`${apiBase}/export?${params}`, { cache: "no-store" });
       if (!response.ok) {
         const payload = await response.json().catch(() => null) as { error?: unknown } | null;
@@ -477,7 +474,7 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = exportFileName(response.headers.get("Content-Disposition"));
+      link.download = exportFileName(response.headers.get("Content-Disposition"), allCredits ? "gestion-cartera.xlsx" : "cartera-mora.xlsx");
       link.style.display = "none";
       try {
         document.body.appendChild(link);
@@ -667,8 +664,8 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
           <PageHeader
             eyebrow="Aprobaciones"
             title={allCredits ? "Gestión de cartera" : "Cartera en mora"}
-            description={allCredits ? undefined : "Organiza el seguimiento, consulta las prórrogas vigentes y conserva cada gestión. El Excel incluye todos los resultados filtrados, con una fila por crédito."}
-            actions={<><Button variant="secondary" disabled={loading || saving || extensionBusy} onClick={refreshPortfolio}><RefreshCw className="h-4 w-4" aria-hidden="true" />Actualizar</Button>{!allCredits ? <Button variant="secondary" disabled={loading || saving || extensionBusy || exporting || !portfolio || portfolio.total === 0 || Boolean(listError)} aria-busy={exporting} onClick={() => void exportExcel()}><Download className="h-4 w-4" aria-hidden="true" />{exporting ? "Exportando..." : "Exportar Excel"}</Button> : null}</>}
+            description={allCredits ? "El Excel incluye todos los resultados de la vista y los filtros aplicados, con una fila por crédito." : "Organiza el seguimiento, consulta las prórrogas vigentes y conserva cada gestión. El Excel incluye todos los resultados filtrados, con una fila por crédito."}
+            actions={<><Button variant="secondary" disabled={loading || saving || extensionBusy} onClick={refreshPortfolio}><RefreshCw className="h-4 w-4" aria-hidden="true" />Actualizar</Button><Button variant="secondary" disabled={queueLoading || saving || extensionBusy || exporting || !visiblePortfolio || visiblePortfolio.total === 0 || Boolean(listError)} aria-busy={exporting} onClick={() => void exportExcel()}><Download className="h-4 w-4" aria-hidden="true" />{exporting ? "Exportando..." : "Exportar Excel"}</Button></>}
           />
 
           {allCredits && <nav className={`${styles.views} ${styles.primaryViews}`} aria-label="Gestión de cartera">
@@ -715,7 +712,7 @@ export default function MoraPortfolioClient({ scope = "overdue", initialCreditId
         </div>
 
         {!showFollowups && listError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{listError}</div> : null}
-        {!allCredits && exportError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{exportError}</div> : null}
+        {exportError ? <div role="alert" className="rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-4 py-3 text-sm">{exportError}</div> : null}
         {!showFollowups && queueLoading && !visiblePortfolio ? <LoadingState label={allCredits ? "Cargando todos los créditos..." : "Cargando cartera en mora..."} /> : null}
 
         <div className={styles.results}>

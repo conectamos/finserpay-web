@@ -1,8 +1,8 @@
 import ExcelJS from "exceljs";
 import type { MoraPortfolioExportItem } from "@/lib/analyst-mora-management";
 
-type FilterKey = "q" | "ally" | "responsible" | "minDays" | "maxDays" | "status" | "followUp";
-type ExportOptions = { generatedAt: Date; filters?: Partial<Record<FilterKey, string>> };
+type FilterKey = "q" | "ally" | "responsible" | "minDays" | "maxDays" | "status" | "followUp" | "financialStatus" | "followup";
+type ExportOptions = { generatedAt: Date; scope?: "overdue" | "all"; filters?: Partial<Record<FilterKey, string>> };
 type Value = string | number | Date | null;
 type Column = { header: string; width: number; format?: string; value: (item: MoraPortfolioExportItem) => Value };
 
@@ -18,9 +18,16 @@ const statuses: Record<string, string> = {
   PROMESA_PAGO: "Promesa de pago", ACUERDO_PAGO: "Acuerdo de pago", SOPORTE_RECIBIDO: "Soporte recibido",
   ESCALADO: "Escalado", CERRADO: "Cerrado", SOLUCIONADO: "Solucionado", SEGUIMIENTO: "Seguimiento", PRORROGA: "Prórroga",
 };
+const financialStatuses: Record<string, string> = {
+  EN_MORA: "En mora", AL_DIA: "Al día", PAGADO: "Pagado", ANULADO: "Anulado",
+};
+const followupGroups: Record<string, string> = {
+  overdue: "Vencidos", today: "Hoy", scheduled: "Programados",
+};
 const text = (value: unknown) => value == null ? "" : String(value);
 const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
 const statusLabel = (value: string) => Object.hasOwn(statuses, value) ? statuses[value] : text(value);
+const financialStatusLabel = (value: string | undefined) => value && Object.hasOwn(financialStatuses, value) ? financialStatuses[value] : text(value);
 
 function calendarDate(value: string | null | undefined) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
@@ -116,11 +123,13 @@ function total(items: readonly MoraPortfolioExportItem[], field: "valorVencido" 
 export function buildMoraPortfolioWorkbook(items: readonly MoraPortfolioExportItem[], options: ExportOptions) {
   const generatedAt = colombiaTimestamp(options.generatedAt);
   if (!generatedAt) throw new RangeError("La fecha de generación del reporte no es válida.");
+  const allCredits = options.scope === "all";
+  const title = allCredits ? "Gestión de cartera" : "Cartera en mora";
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "FINSER PAY";
   workbook.lastModifiedBy = "FINSER PAY";
-  workbook.title = "Cartera en mora";
-  workbook.subject = "Cartera en mora y seguimiento del analista";
+  workbook.title = title;
+  workbook.subject = allCredits ? "Todos los créditos y seguimiento del analista" : "Cartera en mora y seguimiento del analista";
   workbook.created = new Date(options.generatedAt);
   workbook.modified = new Date(options.generatedAt);
 
@@ -130,7 +139,7 @@ export function buildMoraPortfolioWorkbook(items: readonly MoraPortfolioExportIt
     cell.numFmt = format;
     cell.alignment = { vertical: "middle", wrapText: true, horizontal: format === COP || format === "0" ? "right" : "left" };
   };
-  entry("Reporte", "Cartera en mora · FINSER PAY");
+  entry("Reporte", `${title} · FINSER PAY`);
   entry("Generado el (Bogotá)", generatedAt, DATETIME);
   entry("Zona horaria", "America/Bogota (UTC-05:00)");
   entry("Alcance", "Todos los créditos que cumplen los filtros aplicados.");
@@ -151,12 +160,21 @@ export function buildMoraPortfolioWorkbook(items: readonly MoraPortfolioExportIt
   entry("Días de mora hasta", text(filters.maxDays) || "Sin límite");
   entry("Estado de gestión", filters.status ? statusLabel(filters.status) : "Todos");
   entry("Fecha próxima gestión", filters.followUp ? calendarDate(filters.followUp) : "Cualquier fecha", filters.followUp ? DATE : "@");
+  if (allCredits) {
+    entry("Estado de cartera", filters.financialStatus ? financialStatusLabel(filters.financialStatus) : "Todos");
+    if (filters.followup) entry("Seguimientos", Object.hasOwn(followupGroups, filters.followup) ? followupGroups[filters.followup] : text(filters.followup));
+  }
 
-  const detail = createSheet(workbook, "Cartera en mora", columns);
+  const detailColumns: Column[] = allCredits ? [
+    ...columns.slice(0, 7),
+    { header: "Estado de cartera", width: 22, value: item => financialStatusLabel(item.estadoCartera) },
+    ...columns.slice(7),
+  ] : columns;
+  const detail = createSheet(workbook, title, detailColumns);
   for (const item of items) {
     // ExcelJS string values are literal XLSX cells, including =, +, @ and
     // identifiers with leading zeros. Never construct formula/hyperlink objects.
-    detail.addRow(columns.map(column => column.value(item)));
+    detail.addRow(detailColumns.map(column => column.value(item)));
   }
   finish(summary);
   finish(detail, true);
