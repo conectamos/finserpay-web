@@ -123,7 +123,8 @@ function photo(page, label) {
     // The vertical offset and displayed size change together across AUCO's
     // Letter layouts. Match a complete layout, never independent wide ranges.
     const letterPortrait = (near(y,186.5,4) && near(w,96,2.5) && near(h,170.5,4.5)) ||
-      (near(y,178,2) && near(w,91,1.5) && near(h,161,2) && near(w/h,9/16,0.01));
+      (near(y,178,2) && near(w,91,1.5) && near(h,161,2) && near(w/h,9/16,0.01)) ||
+      (near(y,181.35,1) && near(w,92.94,0.9) && near(h,164.97,1.4) && near(w/h,9/16,0.01));
     const full = near(width,612,0.5) && near(height,792,0.5) && near(x,63.4,2) &&
       letterPortrait && near(w/h,9/16,0.02) &&
       near(iw/ih,9/16,0.015) && Math.min(iw,ih) >= 96 &&
