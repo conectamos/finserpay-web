@@ -23,7 +23,7 @@ const compiled = ts.transpileModule(source, { compilerOptions: {
 
 function fixture() {
   const { row, credit } = aucoFolioFixture();
-  row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = "ANA BEATRIZ DE PRUEBA";
+  row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = "ANA BEATRIZ VEGA PRUEBA";
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei, currentStep: 4 };
   const financialTermsSeal = contract.createFinancingTermsSeal({
@@ -73,23 +73,24 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
   const { initial, draft, credit } = fixture();
   const id = draft.id;
   const actor = 72;
-  const candidate = { registeredSurname: "DE PRUEBA", readSurname: "DE PRUEBO", approvedAt: initial.startedAt + 1000,
+  const candidate = { registeredSurname: "VEGA PRUEBA", readSurname: "VEGA PRUEBO", approvedAt: initial.startedAt + 1000,
     digest: record.digest("VINCULO-SINTETICO") };
   const nameCandidate = { ...candidate, readSurname: candidate.registeredSurname,
     digest: record.digest("NOMBRE-SINTETICO"), reason: "GIVEN_NAME_OCR" };
   let locked = false, pushes, reads, invalid, lost, stale, conflict, directReads, directAnswers, nextReference;
-  let nameReview, candidateRequests;
-  async function setup(change = {}, pending = false) {
+  let nameReview, candidateRequests, directQueries;
+  async function setup(change = {}, pending = false, payload = draft.payload) {
     pushes = reads = 0;
     directReads = 0;
     directAnswers = [];
     nextReference = undefined;
     nameReview = null;
     candidateRequests = [];
+    directQueries = [];
     invalid = lost = stale = conflict = false;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
-      VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
+      VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
     for (const phase of pending ? ["FACE_RESERVED","FACE_PENDING"] : ["FACE_RESERVED","FACE_PENDING","REVIEW"]) {
@@ -116,6 +117,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     async getFace(input) {
       if (!input.surnameReviewDigest) {
         directReads++;
+        directQueries.push(input);
         assert.equal(input.channel, "whatsapp");
         assert.equal(input.phone, initial.phone);
         assert.equal(input.reference, nextReference ?? (await processRow()).processUuid);
@@ -253,6 +255,62 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       await assert.rejects(approve(body));
       assert.equal(pushes, interrupted ? 1 : 0);
     }
+  });
+
+  await t.test("la revalidación parcial puede retomar la misma invitación con el aviso aprobado", async () => {
+    const nameFields = { clientePrimerNombre: "ANA BEATRIZ", clientePrimerApellido: "VEGA", clienteSegundoApellido: "PRUEBA" };
+    const payload = { ...draft.payload, ...nameFields };
+    const snapshot = { ...initial.snapshot, ...nameFields };
+    const fingerprint = record.fingerprint({ ...draft, payload });
+    const preparedDraft = { ...prepared, fingerprint, snapshot };
+    const partial = {
+      status: "APPROVED",
+      approvedAt: candidate.approvedAt,
+      partialNameDigest: record.digest("COINCIDENCIA-PARCIAL-SINTETICA"),
+    };
+    const noDataCredito = async () => assert.fail("El cruce parcial no consulta DataCrédito");
+    const resume = row => service.resumeAutomaticSurname(row, preparedDraft, noDataCredito, actor);
+    const start = async () => {
+      await setup({ fingerprint, snapshot }, false, payload);
+      invalid = true;
+      directAnswers = [partial];
+      return processRow();
+    };
+
+    const reviewed = await start();
+    const resumed = await resume(reviewed);
+    assert.equal(resumed.row.state, "FACE_PENDING");
+    assert.equal(resumed.row.revision, reviewed.revision + 1);
+    assert.equal(resumed.row.faceHash, reviewed.faceHash);
+    assert.equal(resumed.row.docHash, null);
+    const receipt = record.openReceipt(await processRow());
+    assert.equal(receipt.face, initial.face);
+    assert.equal(receipt.recheckedBy, actor);
+    assert.equal(receipt.identityAt, undefined);
+    assert.equal(receipt.surnameReview, undefined);
+    assert.equal(receipt.signature, undefined);
+    assert.equal(pushes, 0);
+    assert.equal(directQueries.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(directQueries[0].partialNameParts)), {
+      given: ["ANA", "BEATRIZ"], surnames: ["VEGA", "PRUEBA"],
+    });
+    assert.deepEqual(candidateRequests, []);
+    const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+    assert.deepEqual(audit.map(row => row.state), ["FACE_RESERVED", "FACE_PENDING", "REVIEW", "FACE_PENDING"]);
+
+    for (const change of ['DELETE FROM "AucoWebhookInbox"', 'UPDATE "AucoWebhookInbox" SET "needsReview"=true']) {
+      const row = await start();
+      await db.exec(change);
+      assert.equal(await resume(row), null);
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal(directReads, 0);
+      assert.equal(pushes, 0);
+    }
+    const row = await start();
+    conflict = () => db.exec('UPDATE "AucoWebhookInbox" SET "needsReview"=true');
+    assert.equal(await resume(row), null);
+    assert.equal((await processRow()).state, "REVIEW");
+    assert.equal(pushes, 0);
   });
 
   await t.test("cruce automático bajo el bloqueo de la fábrica, sin suplir al analista ni crear otra biometría", async t => {
@@ -501,8 +559,8 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
         await start(false);
         nameReview = { evidence: nameCandidate };
         if (situation === "sin-evidencia") answers = [null];
-        if (situation === "otro-nombre") originalName = "ANA DE PRUEBA";
-        if (situation === "otro-apellido") nameReview.evidence = { ...nameCandidate, readSurname: "DE PRUEBO" };
+        if (situation === "otro-nombre") originalName = "ANA VEGA PRUEBA";
+        if (situation === "otro-apellido") nameReview.evidence = { ...nameCandidate, readSurname: "VEGA PRUEBO" };
         if (situation === "fuente-cambió") answers = [original, record.digest("otra-fuente")];
         assert.equal((await recheck()).state, "REVIEW", situation);
         assert.equal(pushes, 0, situation);

@@ -10,8 +10,13 @@ const jiti = createJiti(import.meta.url, {
 });
 const { calculateFrenchAmortization } = await jiti.import("../lib/credit-amortization.ts");
 const { createFinancingTermsSeal } = await jiti.import("../lib/credit-amortization-contract.ts");
-function fixture() {
+function fixture(identity) {
   const { row, credit } = aucoFolioFixture();
+  if (identity) {
+    Object.assign(row.payload, identity);
+    Object.assign(credit, identity);
+    row.clienteNombre = identity.clienteNombre;
+  }
   const draft = { ...row, imei: row.payload.imei };
   const financialTermsSeal = createFinancingTermsSeal({
     folio: credit.folio, documento: row.clienteDocumento,
@@ -42,8 +47,8 @@ const { digest,fingerprint }=await jiti.import("../lib/auco/record.ts");
 const { isAucoSummary }=await jiti.import("../lib/auco/summary.ts");
 const { productionKeys }=await jiti.import("../lib/auco/config.ts");
 const created={code:"DOC1234567",signerId:"AA"};
-function trial() {
-  const {initial,credit,draft}=fixture();
+function trial(identity) {
+  const {initial,credit,draft}=fixture(identity);
   const state={row:{state:"READY",revision:0,draftId:draft.id,processUuid:randomUUID(),creditoId:null},actorId:42,
     draft:{signer:{name:initial.fullName,email:initial.email,phone:initial.phone,identification:initial.documentNumber},
       fingerprint:initial.fingerprint,snapshot:initial.snapshot,render:()=>buildAucoFolio(draft,credit)}};
@@ -299,6 +304,121 @@ test("Cambiar el teléfono registrado al del nuevo destino exige revisión antes
   assert.equal(state.receipt.original,undefined);
   assert.equal(events.includes("GET_ID"),false);
   assert.equal(events.includes("POST_SIGN"),false);
+});
+
+const partialIdentity = {
+  clienteNombre: "ANA MARÍA PEÑA DUARTE",
+  clientePrimerNombre: "ANA MARÍA",
+  clientePrimerApellido: "PEÑA",
+  clienteSegundoApellido: "DUARTE",
+};
+const partialNameParts = { given: ["ANA", "MARÍA"], surnames: ["PEÑA", "DUARTE"] };
+const partialNameDigest = digest("synthetic matching OCR");
+
+async function partialFaceTrial(identity = partialIdentity) {
+  const f = trial(identity);
+  const { ports, state, run, events } = f;
+  ports.whatsapp = true;
+  delete ports.sdk;
+  ports.api.createFace = async () => ({ code: "ABCDEF1234567890" });
+  const save = ports.save;
+  ports.save = (row, phase, data) => save({
+    ...row,
+    faceHash: data.face ? digest("veriface:" + data.face) : null,
+    docHash: data.signature ? digest("document:" + data.signature.code) : null,
+  }, phase, data);
+  assert.equal((await run("whatsapp")).state, "FACE_PENDING");
+  const approvedAt = state.receipt.contactAuthorizedAt;
+  const reads = [];
+  const approved = { status: "APPROVED", approvedAt, partialNameDigest };
+  ports.api.getFace = async input => {
+    reads.push(input);
+    events.push("GET_ID");
+    return approved;
+  };
+  return { ...f, reads, approved };
+}
+
+test("El cruce OCR parcial conserva una prueba sellada para el mismo folio", async () => {
+  const { ports, state, reads, approved, events, run } = await partialFaceTrial();
+  const expectedProof = { digest: partialNameDigest, approvedAt: approved.approvedAt };
+  const send = ports.api.uploadDocument;
+  ports.api.uploadDocument = async input => {
+    assert.equal(input.name, partialIdentity.clienteNombre);
+    assert.deepEqual(state.receipt.partialFace, expectedProof);
+    return send(input);
+  };
+  const sent = await run("refresh");
+  assert.equal(sent.state, "SIGN_PENDING");
+  assert.equal(reads.length, 2, "la identidad se comprueba de nuevo antes de reservar");
+  assert.deepEqual(state.receipt.partialFace, expectedProof);
+  assert.equal((await run("refresh")).signed, true);
+  assert.equal(reads.length, 3, "la misma prueba se revalida antes de aceptar el PDF");
+  assert.deepEqual(state.receipt.partialFace, expectedProof);
+  for (const input of reads) assert.deepEqual(input.partialNameParts, partialNameParts);
+  assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
+  assert.equal(events.filter(event => event === "CHECK_PDF").length, 1);
+  assert.equal(JSON.stringify(sent).includes(partialNameDigest), false);
+});
+
+test("Si AUCO cambia o deja de devolver la prueba parcial, conserva la revisión", async () => {
+  for (const phase of ["antes de enviar", "antes de verificar PDF"]) {
+    for (const proof of [digest("different OCR"), undefined]) {
+      const { ports, state, approved, events, run } = await partialFaceTrial();
+      if (phase === "antes de verificar PDF") {
+        assert.equal((await run("refresh")).state, "SIGN_PENDING");
+      }
+      let readCount = 0;
+      ports.api.getFace = async input => {
+        assert.deepEqual(input.partialNameParts, partialNameParts);
+        if (++readCount === 1 && phase === "antes de enviar") return approved;
+        const { status, approvedAt } = approved;
+        return { status, approvedAt, ...(proof ? { partialNameDigest: proof } : {}) };
+      };
+      assert.equal((await run("refresh")).state, "REVIEW", phase);
+      assert.equal(state.receipt.signed, undefined, phase);
+      assert.equal(events.includes("CHECK_PDF"), false, phase);
+      assert.equal(events.filter(event => event === "POST_SIGN").length, phase === "antes de enviar" ? 0 : 1);
+    }
+  }
+});
+
+test("El flujo bloquea una prueba parcial sin los dos nombres y dos apellidos registrados", async () => {
+  for (const identity of [
+    { clienteNombre: partialIdentity.clienteNombre },
+    { ...partialIdentity, clienteSegundoApellido: "OTRO" },
+  ]) {
+    const { state, reads, events, run } = await partialFaceTrial(identity);
+    assert.equal((await run("refresh")).state, "REVIEW");
+    assert.equal(state.receipt.partialFace, undefined);
+    assert.equal(reads.length, 1);
+    assert.ok(reads.every(input => input.partialNameParts === undefined));
+    assert.equal(events.includes("POST_SIGN"), false);
+  }
+});
+
+test("Una aprobación por coincidencia exacta no cambia después a evidencia parcial", async () => {
+  const { ports, state, approved, events, run } = await partialFaceTrial();
+  let reads = 0;
+  ports.api.getFace = async () => {
+    const { status, approvedAt } = approved;
+    return ++reads === 1 ? { status, approvedAt } : approved;
+  };
+  assert.equal((await run("refresh")).state, "REVIEW");
+  assert.equal(reads, 2);
+  assert.equal(state.receipt.identityAt, approved.approvedAt);
+  assert.equal(state.receipt.partialFace, undefined);
+  assert.equal(events.includes("POST_SIGN"), false);
+  assert.equal(events.includes("CHECK_PDF"), false);
+});
+
+test("El flujo de reemisión conserva la exigencia de coincidencia exacta", async () => {
+  const { ports, state, reads, events, run } = await partialFaceTrial();
+  ports.exactFaceName = true;
+  assert.equal((await run("refresh")).state, "REVIEW");
+  assert.equal(state.receipt.partialFace, undefined);
+  assert.equal(reads[0].partialNameParts, undefined);
+  assert.equal(events.includes("POST_SIGN"), false);
 });
 
 test("La firma por WhatsApp no se inicia ante rechazo o si ya se entregó el QR",async()=>{

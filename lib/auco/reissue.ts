@@ -144,7 +144,7 @@ async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Rece
     row:{...operation,creditoId:null},actorId:operation.requestedByUserId,receipt,
     action:start?"whatsapp":"refresh",draft,
   },{
-    api:createAucoCreditClient(keys),whatsapp:true,
+    api:createAucoCreditClient(keys),whatsapp:true,exactFaceName:true,
     authorize:async()=>{ if(!start) await confirmOrganization(keys); },
     save:async(target,state,data)=>{
       if(state==="SIGNED")return finishReissue(ctx,target,data);

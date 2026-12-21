@@ -11,6 +11,10 @@ type Delivery = { channel?: "web" | "whatsapp" };
 type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
 type FaceQuery = Person & WithPhone & { code: string };
+export type AucoNameParts = {
+  given: readonly [string, string];
+  surnames: readonly [string, string];
+};
 export type AucoSurnameReview = {
   reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR";
   registeredSurname: string;
@@ -44,6 +48,7 @@ const docCode = /^[a-zA-Z0-9_-]{10}$/;
 const signerCode = /^[a-zA-Z0-9_-]{2}$/;
 const mail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const placeholder = /@(?:[^@]+\.)?(?:example\.(?:com|net|org)|invalid|example|test|localhost)$/i;
+const nameParticles = new Set(["DE", "DEL", "LA", "LAS", "LOS", "EL", "Y", "SAN", "SANTA"]);
 
 function matches(value: unknown, pattern: RegExp): value is string {
   return typeof value === "string" && pattern.test(value);
@@ -198,6 +203,15 @@ function hasFaceImage(value: unknown) {
   if (typeof value !== "string" || value.length > 8192 || !URL.canParse(value)) return false;
   const url = new URL(value);
   return url.protocol === "https:" && !url.username && !url.password && !url.hash && url.pathname !== "/";
+}
+
+function splitTwoNames(value: unknown): readonly [string, string] | null {
+  if (typeof value !== "string") return null;
+  const words = canonicalName(value).split(" ");
+  if (words.length !== 2 || !words.every(word =>
+    /^\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*$/u.test(word) &&
+    /^[\p{Script=Latin}\p{M}'-]+$/u.test(word))) return null;
+  return [words[0], words[1]];
 }
 
 // The standard and analyst paths share the entire verification up to the OCR name.
@@ -438,6 +452,62 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return null;
   }
 
+  function partialNameEvidence(data: Json, input: FaceQuery, nameParts: AucoNameParts) {
+    if (input.channel !== "whatsapp" || (data.finish ?? data.finished) !== true ||
+        (data.finish !== undefined && data.finish !== true) ||
+        (data.finished !== undefined && data.finished !== true)) return null;
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
+    const given = splitTwoNames(nameParts.given.join(" "));
+    const surnames = splitTwoNames(nameParts.surnames.join(" "));
+    if (!given || !surnames || !matchesName([...given, ...surnames].join(" "), input.name) ||
+        !quiet(data) || !empty(data.errorMessages)) return null;
+    const evidence = faceEvidence(data, input.documentNumber);
+    if (typeof evidence === "string") return null;
+    const attempts = (data.attempts as Json[]).slice().sort((a, b) => attemptTime(a.date) - attemptTime(b.date));
+    const approved = attempts.at(-1);
+    if (!approved || approved.successful !== true || !quiet(approved)) return null;
+    const refs = [approved.identificationCardFront, approved.identificationCardBack, approved.photo].map(value => {
+      // The common evidence check already confirmed all three URLs. Ignore rotating credentials.
+      const url = new URL(String(value));
+      return url.origin + url.pathname;
+    });
+    if (new Set(refs).size !== 3) return null;
+    for (const attempt of attempts.slice(0, -1)) {
+      const errors = attempt.errorMessages;
+      if (!quiet(attempt) || !Array.isArray(errors) || !errors.length ||
+          !errors.every(error => quiet(object(error)) && captureError(error))) return null;
+      for (const value of [attempt.identificationCardData, attempt.ocrData]) {
+        if (value == null) continue;
+        const reading = object(value);
+        if (!quiet(reading) || (reading.documentNumber != null &&
+            !matchesOcrNumber(reading.documentNumber, input.documentNumber))) return null;
+      }
+    }
+    const [global] = evidence.readings;
+    const readGiven = splitTwoNames(global.givenNames);
+    const readSurnames = splitTwoNames(global.surname);
+    const hasName = (registered: readonly string[], read: readonly string[]) =>
+      registered.some(name => name.length > 1 && !nameParticles.has(name) && read.includes(name));
+    if (!readGiven || !readSurnames ||
+        !hasName(given, readGiven) || !hasName(surnames, readSurnames)) return null;
+    const ocrName = [...readGiven, ...readSurnames].join(" ");
+    const ocrSurnameFirst = [...readSurnames, ...readGiven].join(" ");
+    for (const reading of [...evidence.readings, ...(approved.ocrData == null ? [] : [object(approved.ocrData)])]) {
+      if (!quiet(reading) || !matchesOcrNumber(reading.documentNumber, input.documentNumber) ||
+          !matchesName(reading.givenNames, readGiven.join(" ")) || !matchesName(reading.surname, readSurnames.join(" ")) ||
+          !matchesName(reading.name, ocrName) ||
+          (!matchesName(reading.fullName, ocrName) && !matchesName(reading.fullName, ocrSurnameFirst))) return null;
+    }
+
+    const digest = createHash("sha256").update(JSON.stringify([
+      "finser.auco.partial-name.v1", data.email, input.reference, input.code, input.phone,
+      input.documentNumber, given, surnames, data.hash, evidence.approvedAt, readGiven, readSurnames, refs,
+      attempts.slice(0, -1).map(attempt => [attemptTime(attempt.date), (attempt.errorMessages as Json[]).map(e => [e.key, e.error])]),
+    ])).digest("hex");
+    return { status: "APPROVED" as const, approvedAt: evidence.approvedAt, partialNameDigest: digest };
+  }
+
   // A manual review is a separate decision. The caller must also check its
   // authenticated notice, the active invitation and the time window.
   async function inspectManualFace(input: FaceQuery) {
@@ -655,7 +725,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       [data.ocrData, identificationCardData].every(matchesFullReading);
   }
 
-  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean }) {
+  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean;
+    partialNameParts?: AucoNameParts }) {
     const { documentNumber, name, surnameReviewDigest, givenNameOcr, selfieRetry } = input;
     const data = await readFace(input);
     if (givenNameOcr && (selfieRetry || surnameReviewDigest === undefined)) return { status: "REVIEW" } as const;
@@ -668,6 +739,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       return { status: "APPROVED", approvedAt: candidate.approvedAt } as const;
     }
     const status = faceStatus(data, documentNumber, name);
+    if (status === "REVIEW" && input.partialNameParts) {
+      const partial = partialNameEvidence(data, input, input.partialNameParts);
+      if (partial) return partial;
+    }
     // The analyst may replace only an untouched invitation. Missing evidence is not consent to restart.
     if (status === "INPROGRESS" && input.channel === "whatsapp") {
       const unused = Array.isArray(data.attempts) && data.attempts.length === 0 &&

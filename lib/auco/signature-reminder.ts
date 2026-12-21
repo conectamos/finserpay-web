@@ -9,7 +9,7 @@ import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
-import { digest, fingerprint, matchesManualFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, matchesManualFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
@@ -99,9 +99,15 @@ async function inspect(id: number) {
   if (receipt.manualFace) {
     if (!matchesManualFace(row, receipt, await api.inspectManualFace({ ...person, code: face }))) return invalid;
   } else {
+    const parts = receipt.partialFace && !surnameReview ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
+    if (receipt.partialFace && (!parts || receipt.partialFace.approvedAt !== identityAt ||
+        !/^[a-f0-9]{64}$/.test(receipt.partialFace.digest))) return invalid;
     const identity = await api.getFace({ ...person, code: face, surnameReviewDigest: surnameReview?.digest,
-      selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR" });
+      selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR",
+      ...(parts ? { partialNameParts: parts } : {}) });
     if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
+    const proof = "partialNameDigest" in identity ? identity.partialNameDigest : undefined;
+    if (proof !== receipt.partialFace?.digest) return invalid;
   }
   const doc = await api.getDocument({ ...person, ...signature, originalSha256: original.sha,
     email: receipt.email, forReminder: true });

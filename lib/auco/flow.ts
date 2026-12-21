@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, matchesGrant, matchesManualFace, newGrant, type Receipt, type Row, type Phase } from "./record";
+import { digest, matchesGrant, matchesManualFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -16,6 +16,7 @@ export type Prepared={
 };
 type Port={
   api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
+  exactFaceName?:boolean;
   originalIdentity?:typeof originalIdentityProof;
   finishConfirmed?:(row:Row)=>Promise<boolean>;
   recheckedBy?:number;
@@ -167,10 +168,13 @@ export async function transition(input:{
       await move("REVIEW");
       return false;
     }
+    const parts = whatsapp && !decision && !ports.exactFaceName
+      ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
     const face=await readProvider(ports.api.getFace({
       ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest,
         ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}),
         ...(decision.reason==="GIVEN_NAME_OCR"?{givenNameOcr:true}:{}) } : {}),
+      ...(parts ? { partialNameParts: parts } : {}),
     }));
     if(!face) return false;
     if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;
@@ -184,8 +188,17 @@ export async function transition(input:{
       await move("REVIEW");
       return false;
     }
+    const proof = "partialNameDigest" in face ? face.partialNameDigest : undefined;
+    const previousPartial = receipt.partialFace;
+    if (previousPartial ? !parts || previousPartial.digest !== proof || previousPartial.approvedAt !== at ||
+        receipt.identityAt !== at || !proof || !/^[a-f0-9]{64}$/.test(proof)
+      : proof !== undefined && (!parts || !!receipt.identityAt || !/^[a-f0-9]{64}$/.test(proof))) {
+      await move("REVIEW");
+      return false;
+    }
     if(!receipt.identityAt) {
       receipt.identityAt=at;
+      if (proof) receipt.partialFace={digest:proof,approvedAt:at};
       await move("FACE_APPROVED");
     }
     return true;
