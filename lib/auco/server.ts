@@ -7,7 +7,6 @@ import { productionAucoEnabled, productionKeys, webhook, origin } from "./config
 import { authorizeAdvisor, prepare } from "./draft";
 import { aucoPhase, getAucoEvidenceForDraft, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
-import { manualFaceKey } from "./production-webhook";
 import { digest, openReceipt, matchesGrant, type Row } from "./record";
 import { verifyAucoPdf } from "./verify";
 
@@ -130,7 +129,7 @@ async function pendingRedirectReview(row:Row,receipt:Parameters<typeof summary>[
       receipt.manualFace || receipt.identityRejection || Date.now()>=receipt.startedAt+86400000) return false;
   const [notice]=await prisma.$queryRaw<{pending:boolean}[]>`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox"
-      WHERE "processHash"=${row.faceHash} AND "eventKey"=${manualFaceKey(row.faceHash)}
+      WHERE "processHash"=${row.faceHash} AND "eventKey"=${digest("finser.auco.manual-face.v1:"+row.faceHash)}
         AND kind='veriface' AND status='VALIDATED' AND finished IS TRUE AND "needsReview") AS pending`;
   return notice?.pending===true;
 }
@@ -224,7 +223,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       const [notice]=await prisma.$queryRaw<{eventKey:string}[]>`
         SELECT "eventKey" FROM public."AucoWebhookInbox"
         WHERE "processHash"=${row.faceHash} AND kind='veriface' AND status='VALIDATED' AND finished AND "needsReview"
-          AND "eventKey"=${manualEventKey ?? manualFaceKey(row.faceHash)}`;
+          AND "eventKey"=${manualEventKey ?? digest("finser.auco.manual-face.v1:"+row.faceHash)}`;
       if (notice) {
         const { resumeManualFace }=await import("./manual-face");
         const proofNotice=retryManualNotice?notice.eventKey:manualEventKey;
@@ -260,7 +259,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
 export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false,manualEventKey?:string) {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
   if (manualEventKey!==undefined && (kind!=="veriface" || invalidationOnly ||
-      manualEventKey!==manualFaceKey(hash))) return;
+      manualEventKey!==digest("finser.auco.manual-face.v1:"+hash))) return;
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
