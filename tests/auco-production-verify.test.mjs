@@ -48,6 +48,10 @@ async function specimen(variant) {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
     } else if (variant === "letter-short") {
       doc.image(png, 63.3, 178, { width: 90.6, height: 161 });
+    } else if (variant === "letter-mid-size") {
+      doc.image(png, 63.2, 181.35, { width: 92.94, height: 164.97 });
+    } else if (variant === "letter-mid-size-shifted") {
+      doc.image(png, 63.2, 177, { width: 92.94, height: 164.97 });
     } else if (variant === "letter-wrong-position") {
       doc.image(png, 63.3, 186.5, { width: 90.6, height: 161 });
     } else if (variant === "letter-wrong-ratio") {
@@ -104,6 +108,15 @@ test("el retrato corto de AUCO solo corresponde a su posición y proporción en 
   for (const variant of ["letter-wrong-position", "letter-wrong-ratio"]) {
     await assert.rejects(verifyVisible(original, await specimen(variant), signer), /REVIEW/);
   }
+});
+
+test("el retrato intermedio conserva la posición bajo Autenticidad y las seis firmas", async () => {
+  const original = await specimen();
+  const result = await verifyVisible(original, await specimen("letter-mid-size"), signer);
+  assert.equal(result.certificatePhoto, true);
+  assert.equal(result.markedPages, 6);
+  assert.equal(result.stampedPages, 6);
+  await assert.rejects(verifyVisible(original, await specimen("letter-mid-size-shifted"), signer), /REVIEW/);
 });
 
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{
