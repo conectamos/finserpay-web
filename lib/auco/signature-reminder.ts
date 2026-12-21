@@ -7,7 +7,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { writeReceipt } from "./evidence";
+import { hasAlerts, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
 import { digest, fingerprint, matchesManualFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
@@ -51,6 +51,7 @@ async function inspect(id: number) {
     WHERE p."draftId"=$1 AND ${openDraft} AND ${pending}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
+  if (receipt.faceRestart?.technicalBlockKey !== undefined && await hasAlerts(prisma, row, receipt.faceRestart)) return invalid;
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
   const phone = receipt.destination?.phone ?? receipt.phone;
@@ -141,7 +142,9 @@ export async function inspectAucoSignatureReminder(id: number, actorId: number) 
 
 async function reserve({ row, receipt }: Eligible, expiresAt: number) {
   const sealed = sealReceipt({ ...row, revision: row.revision + 1 }, receipt);
-  const [saved] = await prisma.$queryRawUnsafe<Row[]>(`
+  const technicalBlockKey = receipt.faceRestart?.technicalBlockKey ?? null;
+  const previousFaceHash = technicalBlockKey ? receipt.faceRestart?.previousFaceHash : null;
+  const update = (db: Pick<typeof prisma, "$queryRawUnsafe">) => db.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
       WHERE d.id=$1 AND d.xmin::text=$2 AND ${openDraft} FOR UPDATE
@@ -151,12 +154,17 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
       WHERE p."draftId" IN (SELECT id FROM locked) AND p."revision"=$4
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."docHash"=$7 AND p."sealed"=$8
         AND clock_timestamp()<to_timestamp($9::double precision / 1000) AND ${pending}
+        AND ($10::text IS NULL OR ${onlyTechnicalCaptureBlockSql("$10", "$11")})
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM reserved
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed, row.revision,
-    row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt);
+    row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
+  const [saved] = await (technicalBlockKey ? prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [previousFaceHash, row.faceHash, row.docHash]);
+    return update(tx);
+  }) : update(prisma));
   if (!saved || saved.revision !== row.revision + 1) throw changed();
   return saved;
 }

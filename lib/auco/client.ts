@@ -616,11 +616,16 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     input: FaceQuery,
     source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY" | "OCR_RECAPTURE",
     reportOcrMismatch = false,
+    requireFinalBlock = false,
   ): Promise<boolean> {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
+    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
     const manualDecision = data.emailValidated != null && data.emailValidated !== "";
+    if (requireFinalBlock && (source !== "CAPTURE_BLOCK" || data.status !== "BLOCKED" ||
+        (data.finish ?? data.finished) !== true || (data.finish !== undefined && data.finish !== true) ||
+        (data.finished !== undefined && data.finished !== true) || manualDecision || !quiet(data))) return false;
     if (manualDecision && ((source !== "CAPTURE_HISTORY" && source !== "OCR_RECAPTURE") || data.status !== "VALIDATED" ||
         !matches(data.emailValidated, mail) || data.emailValidated.length > 254)) return false;
     if (!Array.isArray(data.attempts) || !empty(data.errorMessages)) return false;
@@ -660,6 +665,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     }
     if (data.attempts.length < 1 || data.attempts.length > 3) return false;
     const attempts = data.attempts.map(object);
+    if (requireFinalBlock && new Set(attempts.map(attempt => attemptTime(attempt.date))).size !== attempts.length) return false;
     const matchesFullReading = (value: unknown) => {
       const ocr = object(value);
       if (reportOcrMismatch && typeof ocr.documentNumber === "string" &&
@@ -678,6 +684,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (attempt.successful !== false || !Number.isFinite(attemptTime(attempt.date)) ||
           !Array.isArray(errors) || !errors.length) return null;
       if (attempt.identificationCardData != null && !matchesFullReading(attempt.identificationCardData)) return null;
+      if (requireFinalBlock && (!quiet(attempt) ||
+          (attempt.ocrData != null && (!quiet(object(attempt.ocrData)) || !matchesFullReading(attempt.ocrData))) ||
+          (attempt.identificationCardData != null && !quiet(object(attempt.identificationCardData))) ||
+          !errors.every(error => quiet(object(error))))) return null;
       const fields = errors.map(captureError);
       return fields.every(Boolean) ? fields : null;
     };
@@ -691,6 +701,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       const eligibleStatus = source === "CAPTURE_BLOCK" ? data.status === "BLOCKED" : closedCaptureHistory;
       return eligibleStatus && empty(data.signals) &&
         (data.ocrData == null || matchesFullReading(data.ocrData)) &&
+        (!requireFinalBlock || ((data.ocrData == null || quiet(object(data.ocrData))) &&
+          (data.identificationCardData == null ||
+            (quiet(object(data.identificationCardData)) && matchesFullReading(data.identificationCardData))))) &&
         attempts.every(attempt => empty(attempt.signals) && captureFailures(attempt));
     }
     const captureFailure = (attempt: Json) => {

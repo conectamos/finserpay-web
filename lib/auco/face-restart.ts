@@ -7,7 +7,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, writeReceipt } from "./evidence";
+import { hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
@@ -53,6 +53,8 @@ const ocrManualKey = `(SELECT CASE WHEN p.state='REVIEW' AND count(*)=2
     AND max("receivedAt") FILTER (WHERE capture_block AND finished IS TRUE)
       < min("receivedAt") FILTER (WHERE manual_face OR legacy_manual)
     THEN max("eventKey") FILTER (WHERE manual_face OR legacy_manual) END FROM ${notices})`;
+const technicalBlockKey = `(SELECT CASE WHEN p.state IN ('BLOCKED','REVIEW') AND count(*)=1
+    AND bool_and(capture_block AND finished IS TRUE) THEN max("eventKey") END FROM ${notices})`;
 const reasons = {
   FACE_PENDING: "AUCO aún no registra capturas. Puedes enviar una invitación nueva al mismo WhatsApp.",
   BLOCKED: "La invitación venció sin capturas. Puedes enviar una nueva al mismo WhatsApp.",
@@ -63,7 +65,7 @@ const reasons = {
 };
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
   draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE"> | null;
-  ocrManualKey: string | null; eligible: boolean;
+  ocrManualKey: string | null; technicalBlockKey: string | null; eligible: boolean;
 };
 const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
   ({ available: false as const, reason });
@@ -77,7 +79,7 @@ async function inspect(id: number) {
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
       d.payload, d.xmin::text AS "draftVersion", (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source,
-      ${ocrManualKey} AS "ocrManualKey"
+      ${ocrManualKey} AS "ocrManualKey", ${technicalBlockKey} AS "technicalBlockKey"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
       AND p."state" IN ('FACE_PENDING','BLOCKED','REVIEW')`, id);
@@ -112,8 +114,12 @@ async function inspect(id: number) {
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
     code: prior.face, channel: "whatsapp" as const, phone };
   let recovery: keyof typeof reasons = source;
+  let allowAlternatePhone = false;
   try {
-    if (!await api.inspectFaceRestart(input, source, true)) {
+    if (source === "CAPTURE_BLOCK" && row.technicalBlockKey) {
+      allowAlternatePhone = await api.inspectFaceRestart(input, source, true, true);
+    }
+    if (!allowAlternatePhone && !await api.inspectFaceRestart(input, source, true)) {
       if ((source === "BLOCKED" || source === "FACE_PENDING" || source === "CAPTURE_BLOCK") &&
           await api.inspectFaceRestart(input, "CAPTURE_HISTORY", true)) {
         recovery = "CAPTURE_HISTORY";
@@ -131,18 +137,19 @@ async function inspect(id: number) {
     }
     recovery = "OCR_RECAPTURE";
   }
-  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery };
+  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone };
 }
 
 type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
 
-function makeProof({ row, prior, phone, recovery }: Eligible, actorId: number, expiresAt: number) {
+function makeProof({ row, prior, phone, recovery, allowAlternatePhone }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
     .update(JSON.stringify(["finser.auco.face-restart.v1", actorId, row.draftId, row.processUuid, row.revision,
       row.faceHash, row.state, row.source, recovery, row.draftVersion, prior.fingerprint, phone, expiresAt,
-      ...(recovery === "OCR_RECAPTURE" ? [row.ocrManualKey] : [])])).digest("hex");
+      ...(recovery === "OCR_RECAPTURE" ? [row.ocrManualKey] : []),
+      ...(allowAlternatePhone ? ["alternate-phone", row.technicalBlockKey] : [])])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
 
@@ -153,6 +160,7 @@ export async function inspectAucoFaceRestart(id: number, actorId: number) {
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return unavailable();
   return { available: true, reason: reasons[current.recovery], suffix: current.phone.slice(-4),
+    ...(current.allowAlternatePhone ? { allowAlternatePhone: true as const } : {}),
     proof: makeProof(current, actorId, expiresAt) };
 }
 
@@ -160,8 +168,7 @@ async function reserve({ row }: Eligible, next: Receipt, expiresAt: number) {
   const sealed = sealReceipt({ ...row, state: "FACE_RESERVED", revision: row.revision + 1 }, next);
   const saved = await prisma.$transaction(async tx => {
     // Match the webhook receiver's lock and start the reservation with a fresh view of the inbox.
-    await tx.$queryRawUnsafe(`
-      SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('auco:notice:' || $1::text, 0))`, row.faceHash);
+    await lockAucoNotices(tx, [row.faceHash]);
     const [result] = await tx.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
@@ -174,20 +181,23 @@ async function reserve({ row }: Eligible, next: Receipt, expiresAt: number) {
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."sealed"=$7
         AND clock_timestamp()<to_timestamp($8::double precision / 1000) AND ${eligibleProcess}
         AND ${sourceForRestart}=$9 AND ($10::text IS NULL OR ${ocrManualKey}=$10)
+        AND ($11::text IS NULL OR ${technicalBlockKey}=$11)
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM reserved
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed,
-      row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source, next.faceRestart?.ocrManualKey ?? null);
+      row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source,
+      next.faceRestart?.ocrManualKey ?? null, next.faceRestart?.technicalBlockKey ?? null);
     return result;
   });
   if (!saved || saved.revision !== row.revision + 1) throw changed();
   return saved;
 }
 
-export async function restartAucoFace(id: number, actorId: number, proof: string) {
+export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0 || !/^\d{13}\.[a-f0-9]{64}$/.test(proof)) throw changed();
+  if (alternatePhone !== undefined && !/^3\d{9}$/.test(alternatePhone)) throw changed();
   const expiresAt = Number(proof.slice(0, 13));
   if (expiresAt <= Date.now() || expiresAt > Date.now() + proofWindow) throw changed();
   const lock = await tryAcquireSolicitudOperationLock(id);
@@ -197,6 +207,10 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     if (!current.available || expiresAt > current.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
     const { row, prior, phone, reference, keys, api } = current;
+    const nextPhone = alternatePhone === undefined ? phone : "+57" + alternatePhone;
+    if (alternatePhone !== undefined && (!current.allowAlternatePhone || !row.technicalBlockKey || nextPhone === phone)) {
+      throw changed();
+    }
     if (!row.sealed || !row.faceHash || (!["CAPTURE_BLOCK", "CAPTURE_HISTORY"].includes(current.source) &&
         await hasAlerts(prisma, row))) throw changed();
     await confirmOrganization(keys);
@@ -204,6 +218,11 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     if (at >= expiresAt) throw changed();
 
     const nextReference = randomUUID();
+    const alternatives = prior.destination?.changes ?? [];
+    const changes = alternatePhone === undefined ? alternatives : [...alternatives, {
+      at, analystId: actorId, previousPhone: phone, previousReference: reference,
+      previousActorId: prior.actorId, previousContactAt: prior.contactAuthorizedAt, previousFaceHash: row.faceHash,
+    }];
     const next: Receipt = {
       actorId: prior.actorId,
       channel: "whatsapp",
@@ -215,9 +234,10 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       email: prior.email,
       fullName: prior.fullName,
       documentNumber: prior.documentNumber,
-      destination: { reference: nextReference, phone, changes: prior.destination?.changes ?? [] },
+      destination: { reference: nextReference, phone: nextPhone, changes },
       faceRestart: {
         ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
+        ...(current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),
         actorId, at, previousFaceHash: row.faceHash, previousReference: reference,
         previousRevision: row.revision, previousSealed: row.sealed,
       },
@@ -225,7 +245,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     const reserved = await reserve(current, next, expiresAt);
     try {
       const { code } = await api.createFace({ reference: nextReference, name: next.fullName,
-        documentNumber: next.documentNumber, phone, channel: "whatsapp" });
+        documentNumber: next.documentNumber, phone: nextPhone, channel: "whatsapp" });
       const nextHash = digest("veriface:" + code);
       if (nextHash === row.faceHash || next.destination?.changes.some(change => change.previousFaceHash === nextHash)) {
         throw Error("AUCO_REPLAY");

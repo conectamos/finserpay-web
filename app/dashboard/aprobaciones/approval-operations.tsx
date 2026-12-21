@@ -121,7 +121,7 @@ function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
   return "Cuando AUCO confirme la identidad del cliente, podrá firmar el folio de seis páginas.";
 }
 
-type FaceRestartOffer = { suffix: string; proof: string; signal: AbortSignal };
+type FaceRestartOffer = { suffix: string; proof: string; signal: AbortSignal; url: string; allowAlternatePhone: boolean };
 type FaceRestartProps = {
   draftId: number;
   signature?: boolean;
@@ -139,13 +139,19 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   const url = `/api/aprobaciones/centro/auco/${draftId}/nuevo-intento` + (signature ? "?etapa=firma" : "");
   const title = signature ? "Enviar recordatorio de firma" : "Nuevo intento de validación";
   const [attempt, setAttempt] = useState(0);
-  const [offer, setOffer] = useState<FaceRestartOffer | null>(null);
-  const [phase, setPhase] = useState<"idle" | "confirm" | "sending" | "consulting" | "check" | "checked">("idle");
+  const [lastOffer, setOffer] = useState<FaceRestartOffer | null>(null);
+  const [phase, setPhase] = useState<"idle" | "destination" | "confirm" | "sending" | "consulting" | "check" | "checked">("idle");
+  const [useAlternate, setUseAlternate] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [sameCustomer, setSameCustomer] = useState(false);
   const [message, setMessage] = useState("");
   const active = useRef<AbortController | null>(null);
   const submitted = useRef(false);
   const updating = useRef(false);
-  const busy = phase === "confirm" || phase === "sending" || phase === "consulting";
+  const offer = lastOffer?.url === url && !lastOffer.signal.aborted ? lastOffer : null;
+  const validPhone = /^3[0-9]{9}$/.test(phone);
+  const alternateReady = offer?.allowAlternatePhone && validPhone && sameCustomer;
+  const busy = phase === "destination" || phase === "confirm" || phase === "sending" || phase === "consulting";
 
   useEffect(() => {
     if (!Number.isSafeInteger(draftId) || draftId <= 0 || draftId > 2147483647) return;
@@ -171,7 +177,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
             typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
             Number(data.proof.slice(0, 13)) <= Date.now()) throw new Error();
         setMessage(faceRestartMessage(data.reason));
-        setOffer({ suffix: data.suffix, proof: data.proof, signal: request.signal });
+        setOffer({
+          suffix: data.suffix, proof: data.proof, signal: request.signal, url,
+          allowAlternatePhone: !signature && data.allowAlternatePhone === true,
+        });
       } catch {
         if (!request.signal.aborted) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
       }
@@ -184,6 +193,24 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     onBusyChange?.(true);
     return () => onBusyChange?.(false);
   }, [busy, onBusyChange]);
+
+  function clearDestination() {
+    setUseAlternate(false);
+    setPhone("");
+    setSameCustomer(false);
+  }
+
+  function start() {
+    if (disabled || !offer || offer.signal.aborted || phase !== "idle" || submitted.current) return;
+    clearDestination();
+    setPhase(offer.allowAlternatePhone ? "destination" : "confirm");
+  }
+
+  function cancel() {
+    if (submitted.current) return;
+    clearDestination();
+    setPhase("idle");
+  }
 
   async function consult() {
     const signal = active.current?.signal;
@@ -207,6 +234,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     if (disabled || busy || updating.current) return;
     active.current?.abort();
     submitted.current = false;
+    clearDestination();
     setOffer(null);
     setMessage("");
     setPhase("idle");
@@ -216,7 +244,9 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   async function send() {
     const signal = active.current?.signal;
     if (disabled || !offer || phase !== "confirm" || !signal || offer.signal !== signal || signal.aborted || submitted.current) return;
+    if (useAlternate && !alternateReady) return;
     if (Number(offer.proof.slice(0, 13)) <= Date.now()) {
+      clearDestination();
       setPhase("check");
       setMessage("La autorización de envío venció. Consulta la solicitud y actualiza las opciones.");
       return;
@@ -227,7 +257,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
       const response = await fetch(url, {
         method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ proof: offer.proof, confirm: true }),
+        body: JSON.stringify({
+          proof: offer.proof, confirm: true,
+          ...(useAlternate && { alternatePhone: phone, sameCustomer: true }),
+        }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
       });
       const data = await response.json();
@@ -245,7 +278,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     } catch {
       if (!signal.aborted) setMessage("No se pudo confirmar el envío. Consulta la solicitud antes de solicitar otro intento.");
     } finally {
-      if (!signal.aborted) setPhase("check");
+      if (!signal.aborted) {
+        clearDestination();
+        setPhase("check");
+      }
     }
   }
 
@@ -255,9 +291,42 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   </div>;
   return <div className="mt-4 space-y-2">
     {message && <p role="status">{message}</p>}
-    {phase === "idle" && <Button variant="secondary" disabled={disabled} onClick={() => setPhase("confirm")}>
+    {phase === "idle" && <Button variant="secondary" disabled={disabled} onClick={start}>
       {title}
     </Button>}
+    {phase === "destination" && offer.allowAlternatePhone && <fieldset className="space-y-2" disabled={disabled}>
+      <legend>¿A qué WhatsApp enviamos la nueva validación?</legend>
+      <label className="flex items-center gap-2">
+        <input type="radio" name="auco-restart-destination" value="current" checked={!useAlternate}
+          onChange={clearDestination} />
+        WhatsApp actual terminado en {offer.suffix}
+      </label>
+      <label className="flex items-center gap-2">
+        <input type="radio" name="auco-restart-destination" value="alternate" checked={useAlternate}
+          onChange={() => setUseAlternate(true)} />
+        Otro WhatsApp del mismo cliente
+      </label>
+      {useAlternate && <div className="space-y-2">
+        <label className="block space-y-1">
+          <span>Nuevo WhatsApp</span>
+          <Input type="tel" inputMode="numeric" pattern="3[0-9]{9}" autoComplete="off" required value={phone}
+            aria-describedby="auco-restart-phone-help" aria-invalid={!!phone && !validPhone}
+            onChange={event => { setPhone(event.currentTarget.value); setSameCustomer(false); }} />
+          <span id="auco-restart-phone-help" className="block">Escribe 10 dígitos que empiecen por 3, sin +57.</span>
+        </label>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" required disabled={!validPhone} checked={sameCustomer}
+            onChange={event => setSameCustomer(event.currentTarget.checked)} />
+          <span>Confirmo que este número pertenece al mismo cliente y que autorizó recibir la validación y la firma por WhatsApp.</span>
+        </label>
+      </div>}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="secondary" onClick={cancel}>Cancelar</Button>
+        <Button disabled={disabled || (useAlternate && !alternateReady)} onClick={() => {
+          if (!disabled && (!useAlternate || alternateReady)) setPhase("confirm");
+        }}>Continuar</Button>
+      </div>
+    </fieldset>}
     {(phase === "check" || phase === "consulting") && <Button variant="secondary"
       disabled={disabled || phase === "consulting"} onClick={() => void consult()}>Consultar solicitud</Button>}
     {phase === "checked" && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
@@ -265,10 +334,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
       title={title}
       description={signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
-        : `AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. La firma del folio se habilitará después de verificar la identidad.`}
+        : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`}
       confirmLabel="Confirmar y enviar"
       busy={phase === "sending" || disabled}
-      onCancel={() => { if (!submitted.current) setPhase("idle"); }}
+      onCancel={cancel}
       onConfirm={() => void send()} />}
   </div>;
 }

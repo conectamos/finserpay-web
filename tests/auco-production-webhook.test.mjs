@@ -67,7 +67,8 @@ test("separa avisos de identidad, firma individual y cierre sin permitir un dict
     [{...signed,status:"EXPIRED"},true],[{...signed,status:"REJECT"},true],
     [{status:"BLOCKED"},true],[{status:"REJECTED"},true],
     [{...signed,signals:[{severity:"ALERT"}]},true],[{...face,signals:[{severity:"REPORT"}]},true],
-    [{...face,signals:[{severity:"INFO"}]},false],[{...face,signals:"unexpected"},true]
+    [{...face,signals:[{severity:"INFO"}]},false],[{...face,signals:"unexpected"},true],
+    [{...face,alert:{code:"ALERT_FACE"}},true],[{...face,alerts:[{code:"ALERT_FACE"}]},true]
   ];
   for(const [input,flag] of cases){
     const {event}=await send({...input,canAdvance:true,approved:true});
@@ -88,9 +89,19 @@ test("un bloqueo técnico no oculta una alerta posterior de GUARDIAN ni un motiv
     const { event } = await send(capture);
     assert.equal(event.needsReview, true);
     assert.equal(event.eventKey, hooks.captureBlockKey(event.processHash, finish));
+    for (const errorMessages of [[], [{ key: "FACE", error: "error_photo_not_face" }],
+      [{ key: "ID_BACK", error: "error_identification_not_document" }]]) {
+      const compatible = (await send({ ...capture, alerts: [], alert: null, errorMessages })).event;
+      assert.equal(compatible.eventKey, event.eventKey);
+    }
     for (const patch of [
       { message: "IDENTITY_GUARD_BLOCKED" }, { message: undefined },
       { signals: [{ severity: "ALERT", code: "ALERT_FACE" }] }, { signals: "unexpected" },
+      { alert: { code: "ALERT_FACE" } }, { alerts: [{ code: "ALERT_FACE" }] }, { alerts: "unexpected" },
+      { errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+      { errorMessages: [{ key: "ID_BACK", error: "error_multiple_faces" }] },
+      { errorMessages: [{ key: "FACE", error: "error_photo_not_face", alert: "ALERT_FACE" }] },
+      { errorMessages: "unexpected" },
     ]) {
       const other = (await send({ ...capture, ...patch })).event;
       assert.notEqual(other.eventKey, event.eventKey);
@@ -106,6 +117,7 @@ test("el aviso de validación manual conserva cualquier alerta concurrente", asy
   assert.equal(event.needsReview,true);
   assert.equal(event.eventKey,hooks.manualFaceKey(event.processHash));
   for(const diff of [{ signals:[{severity:"ALERT"}] }, { signals:[{severity:"INFO"}] }, {finish:false},
+    {alert:{code:"ALERT_FACE"}}, {alerts:[{code:"ALERT_FACE"}]}, {alerts:"unexpected"},
     {message:"IDENTITY_GUARD_BLOCKED"}, {errorMessages:[{key:"FACE",error:"error_face_mismatch"}]}]) {
     const {event:other}=await send({...manual,...diff});
     assert.notEqual(other.eventKey,event.eventKey);
