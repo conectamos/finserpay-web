@@ -987,7 +987,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     });
     const errors = object(reply.errors);
     if (reply.success !== 1 || errors.cant !== 0 ||
-        (errors.documents !== undefined && (!Array.isArray(errors.documents) || errors.documents.length !== 0)) ||
+        (errors.documents != null && (!Array.isArray(errors.documents) || errors.documents.length !== 0)) ||
         !await confirmCancellation(input, requestedAt, true)) throw Error("AUCO_CANCEL_UNCERTAIN");
     return true;
   }
