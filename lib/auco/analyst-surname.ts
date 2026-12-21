@@ -9,7 +9,7 @@ import { prepare } from "./draft";
 import { hasAlerts, writeReceipt } from "./evidence";
 import { transition, type Prepared } from "./flow";
 import type { originalIdentityProof } from "./original-identity";
-import { fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { fingerprint, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 import { verifyAucoPdf } from "./verify";
 
@@ -102,7 +102,7 @@ async function inspectEvidence(id: number, automatic = false) {
   if (receipt.channel !== "whatsapp" || !receipt.contactAuthorizedAt || !receipt.face || receipt.identityRejection ||
       !Number.isSafeInteger(receipt.contactAuthorizedAt) || receipt.contactAuthorizedAt < receipt.startedAt ||
       receipt.contactAuthorizedAt > Date.now() ||
-      receipt.identityAt || receipt.surnameReview || receipt.original || receipt.signature ||
+      receipt.identityAt || receipt.surnameReview || receipt.partialFace || receipt.original || receipt.signature ||
       receipt.signed || receipt.verifyingSince || receipt.ticket || receipt.mobile ||
       !Number.isSafeInteger(receipt.startedAt) || Date.now() >= receipt.startedAt + windowMs ||
       receipt.fingerprint !== fingerprint(row) || receipt.documentNumber !== row.clienteDocumento ||
@@ -115,9 +115,17 @@ async function inspectEvidence(id: number, automatic = false) {
     reference: receipt.destination?.reference ?? row.processUuid, code: receipt.face,
     name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp" as const, phone,
   };
-  // Name OCR differences always require the independent DataCrédito comparison.
-  const candidate = await api.inspectSurname(query, automatic, automatic);
   const context = { row, receipt, phone, keys, api, query, checksum: terms.checksum };
+  const parts = automatic ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
+  if (parts) {
+    const face = await api.getFace({ ...query, partialNameParts: parts });
+    if (face.status === "APPROVED" && "partialNameDigest" in face &&
+        typeof face.partialNameDigest === "string" && /^[a-f0-9]{64}$/.test(face.partialNameDigest)) {
+      return { ...context, candidate: null, partialApprovedAt: face.approvedAt };
+    }
+  }
+  // The legacy OCR correction paths retain their separate evidence and authorization.
+  const candidate = await api.inspectSurname(query, automatic, automatic);
   if (candidate === null) return { ...context, candidate };
   if (row.history.at(-4) === "REVIEW") return null;
   if (candidate.reason === "GIVEN_NAME_OCR" &&
@@ -210,14 +218,18 @@ export async function resumeAutomaticSurname(
     // A named recheck can resume an ordinary approval after delayed evidence.
     // Never synthesize a surname override or accept identity here. The ordinary
     // transition must read the same invitation twice before reserving a folio.
-    if (!recheckedBy) return null;
-    const face = await result.api.getFace(result.query);
-    if (face.status !== "APPROVED" || !Number.isSafeInteger(face.approvedAt) ||
-        face.approvedAt < receipt.startedAt || face.approvedAt >= expiresAt ||
-        face.approvedAt > Date.now() + 60000) return null;
+    let approvedAt = result.partialApprovedAt;
+    if (approvedAt === undefined) {
+      if (!recheckedBy) return null;
+      const face = await result.api.getFace(result.query);
+      if (face.status !== "APPROVED") return null;
+      approvedAt = face.approvedAt;
+    }
+    if (!Number.isSafeInteger(approvedAt) || approvedAt < receipt.startedAt ||
+        approvedAt >= expiresAt || approvedAt > Date.now() + 60000) return null;
     await confirmOrganization(keys);
     if (Date.now() >= expiresAt || await hasAlerts(prisma, row)) return null;
-    receipt.recheckedBy = recheckedBy;
+    if (recheckedBy) receipt.recheckedBy = recheckedBy;
     return { row: await resume(row, receipt, expiresAt), receipt };
   }
   const assessmentId = receipt.snapshot.dataCreditoAssessmentId;

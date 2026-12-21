@@ -448,6 +448,152 @@ function givenNameOcrFixture({
   return { ...f, query, reading, attempt };
 }
 
+function partialNameFixture(first = ["ANA LUCIA", "RIVAS DUARTE"]) {
+  const fixture = mock();
+  const registered = { given: ["ANA", "MARIA"], surnames: ["PEÑA", "DUARTE"] };
+  const query = { ...whatsappFace, name: "ANA MARIA PEÑA DUARTE" };
+  const partialQuery = { ...query, partialNameParts: registered };
+  const reading = (givenNames, surname, documentNumber = person.documentNumber, surnamesFirst = true) => ({
+    givenNames, surname, documentNumber, name: givenNames + " " + surname,
+    fullName: surnamesFirst ? surname + " " + givenNames : givenNames + " " + surname,
+  });
+  const ocrData = reading(...first);
+  const successful = { ...whatsappAttempt, identificationCardData: { ...ocrData } };
+  Object.assign(fixture.data, {
+    status: "APPROVED", finish: true, name: query.name, platform: "whatsapp", phone: query.phone,
+    code: query.code, validationTypes: undefined, attempts: [successful], ocrData,
+  });
+  return { ...fixture, query, partialQuery, successful, reading };
+}
+
+test("la cédula y coincidencias exactas por grupo admiten la aprobación automática de AUCO", async () => {
+  for (const names of [
+    ["ANA LUCIA", "RIVAS DUARTE"], ["IRENE MARIA", "PEÑA RIVAS"],
+    ["LUCIA ANA", "DUARTE RIVAS"], ["ANA MARIA", "PEÑA LUNA"],
+    ["IRENE MARIA", "PEÑA DUARTE"],
+  ]) {
+    const { client, query, partialQuery, data, calls, reading, successful } = partialNameFixture(names);
+    data.ocrData = reading(...names, "123.456.789", false);
+    successful.identificationCardData = reading(...names);
+    assert.equal((await client.getFace(query)).status, "REVIEW", names.join(" / "));
+    const first = await client.getFace(partialQuery);
+    assert.equal(first.status, "APPROVED", names.join(" / "));
+    assert.equal(first.approvedAt, Date.parse(ok.date));
+    assert.match(first.partialNameDigest, /^[a-f0-9]{64}$/);
+    successful.photo = "https://evidence.invalid/photo?rotated";
+    data.ocrData = reading(...names, "123 456 789");
+    successful.identificationCardData = reading(...names, person.documentNumber, false);
+    assert.equal((await client.getFace(partialQuery)).partialNameDigest, first.partialNameDigest);
+    delete data.finish;
+    data.finished = true;
+    assert.equal((await client.getFace(partialQuery)).partialNameDigest, first.partialNameDigest);
+    successful.photo = "https://evidence.invalid/other-photo";
+    const otherPhoto = await client.getFace(partialQuery);
+    assert.equal(otherPhoto.status, "APPROVED");
+    assert.match(otherPhoto.partialNameDigest, /^[a-f0-9]{64}$/);
+    assert.notEqual(otherPhoto.partialNameDigest, first.partialNameDigest);
+    data.hash = "new-proof";
+    const updated = await client.getFace(partialQuery);
+    assert.equal(updated.status, "APPROVED");
+    assert.match(updated.partialNameDigest, /^[a-f0-9]{64}$/);
+    assert.notEqual(updated.partialNameDigest, otherPhoto.partialNameDigest);
+    assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code));
+  }
+});
+
+test("el cruce parcial descarta grupos inconsistentes, cédula distinta y evidencia incompleta", async () => {
+  const { client, partialQuery, data, reading, successful, replies } = partialNameFixture();
+  const wrongParts = { given: ["ANA", "PEÑA"], surnames: ["MARIA", "DUARTE"] };
+  const mismatched = await client.getFace({ ...partialQuery, partialNameParts: wrongParts });
+  assert.equal(mismatched.status, "REVIEW");
+  assert.equal(mismatched.partialNameDigest, undefined);
+  const approved = patch => ({ attempts: [{ ...successful, ...patch }] });
+  const alterReading = (...fields) => {
+    const modified = reading(...fields);
+    return { ocrData: modified, ...approved({ identificationCardData: { ...modified } }) };
+  };
+  const equal = await client.getFace(partialQuery);
+  const changed = alterReading("ANA INES", "RIVAS DUARTE");
+  replies["GET /veriface"] = { ...data, ...changed };
+  const second = await client.getFace(partialQuery);
+  assert.equal(second.status, "APPROVED");
+  assert.match(second.partialNameDigest, /^[a-f0-9]{64}$/);
+  assert.notEqual(second.partialNameDigest, equal.partialNameDigest);
+  for (const patch of [
+    { finish: false }, { finish: undefined }, { finished: false }, { emailValidated: keys.creator },
+    { errorMessages: ["UNKNOWN"] }, { signals: [{ severity: "WARN" }] }, { alerts: [{}] },
+    { ocrData: null }, { ocrData: { ...data.ocrData, documentNumber: "123456780" } },
+    { ocrData: reading("ANA INES", "RIVAS DUARTE") },
+    { ocrData: { ...data.ocrData, fullName: "ANA LUCIA RIVAS LUNA" } },
+    approved({ identificationCardData: { ...data.ocrData, documentNumber: "123456780" } }),
+    approved({ identificationCardData: null }),
+    approved({ signals: [{ severity: "ALERT" }] }), approved({ alerts: [{}] }),
+    approved({ identificationCardFront: null }), approved({ identificationCardBack: null }),
+    approved({ photo: null }), approved({ photo: "https://evidence.invalid/back?rotated" }),
+    alterReading("ANA MARIA", "LUNA RIVAS"), alterReading("IRENE LUCIA", "PEÑA DUARTE"),
+    alterReading("PEÑA DUARTE", "ANA MARIA"), alterReading("ANA", "RIVAS DUARTE"),
+    alterReading("ANA LUCIA TERCERA", "RIVAS DUARTE"),
+    alterReading("ANA LUCIA", "RIVAS DUARTE", "123.45.6789"),
+    alterReading("АNA LUCIA", "RIVAS DUARTE"), // Cyrillic А
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    const result = await client.getFace(partialQuery);
+    assert.equal(result.status, "REVIEW", JSON.stringify(patch));
+    assert.equal(result.partialNameDigest, undefined);
+  }
+  for (const status of ["INPROGRESS", "INVALIDATED", "BLOCKED", "EXPIRED", "VALIDATED"]) {
+    replies["GET /veriface"] = { ...data, status };
+    const result = await client.getFace(partialQuery);
+    assert.notEqual(result.status, "APPROVED", status);
+    assert.equal(result.partialNameDigest, undefined);
+  }
+  for (const patch of [
+    { custom: {} }, { code: "T".repeat(16) }, { email: "otro@demo.local" },
+    { phone: "+573000000009" }, { identificationNumber: "123456780" },
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    await assert.rejects(client.getFace(partialQuery), /AUCO_MISMATCH/);
+  }
+});
+
+test("una partícula aislada no cuenta como el apellido coincidente", async () => {
+  const { client, data, query, partialQuery } = partialNameFixture(["ANA LUCIA", "DE RIVAS"]);
+  const name = "ANA MARIA DE DUARTE";
+  data.name = name;
+  const result = await client.getFace({ ...query, name,
+    partialNameParts: { ...partialQuery.partialNameParts, surnames: ["DE", "DUARTE"] } });
+  assert.equal(result.status, "REVIEW");
+  assert.equal(result.partialNameDigest, undefined);
+});
+
+test("el cruce parcial permite errores de captura previos y vincula la evidencia al único éxito", async () => {
+  const { client, partialQuery, data, reading, successful, replies } = partialNameFixture();
+  const previous = {
+    ...successful, successful: false, date: "2026-01-01T10:25:00Z",
+    photo: "https://evidence.invalid/previous-photo?temporary",
+    errorMessages: [{ key: "FACE", error: "error_photo_not_face" }],
+  };
+  replies["GET /veriface"] = { ...data, attempts: [previous, successful] };
+  const result = await client.getFace(partialQuery);
+  assert.equal(result.status, "APPROVED");
+  assert.match(result.partialNameDigest, /^[a-f0-9]{64}$/);
+  replies["GET /veriface"] = { ...data, attempts: [successful, previous] };
+  assert.equal((await client.getFace(partialQuery)).partialNameDigest, result.partialNameDigest);
+  for (const prior of [
+    { ...previous, successful: true },
+    { ...previous, date: successful.date },
+    { ...previous, date: "2026-01-01T10:31:00Z" },
+    { ...previous, signals: [{ severity: "ALERT" }] },
+    { ...previous, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] },
+    { ...previous, identificationCardData: reading("ANA LUCIA", "RIVAS DUARTE", "123456780") },
+  ]) {
+    replies["GET /veriface"] = { ...data, attempts: [prior, successful] };
+    assert.equal((await client.getFace(partialQuery)).status, "REVIEW", JSON.stringify(prior));
+  }
+  replies["GET /veriface"] = { ...data, attempts: [previous, { ...successful, photo: null }] };
+  assert.equal((await client.getFace(partialQuery)).status, "REVIEW");
+});
+
 test("una sola discrepancia de nombre exige el intento aprobado y la prueba de revisión", async () => {
   for (const settings of [
     {},

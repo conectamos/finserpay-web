@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { DELIVERY_EVIDENCE_DRAFT_FIELDS } from "../delivery-evidence-draft";
+import type { AucoNameParts } from "./client";
 
 export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FACE_APPROVED" |
   "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
@@ -38,6 +39,7 @@ export type Receipt = {
     previousSealed: string;
   };
   identityAt?: number;
+  partialFace?: { digest: string; approvedAt: number };
   identityRejection?: { at: number; reason: "INVALIDATED" };
   // A final manual AUCO decision is distinct from an automatic biometric match.
   // No raw OCR, reviewer email or temporary photo URL is stored here.
@@ -79,12 +81,23 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export function partialNameParts(snapshot: Record<string, unknown>, fullName: string): AucoNameParts | undefined {
+  const canonical = (value: unknown) => typeof value === "string"
+    ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";
+  const given = [snapshot.clientePrimerNombre, snapshot.clienteSegundoNombre].map(canonical)
+    .filter(Boolean).join(" ").split(" ");
+  const surnames = [snapshot.clientePrimerApellido, snapshot.clienteSegundoApellido].map(canonical);
+  if (given.length !== 2 || ![...given, ...surnames].every(word => word && !word.includes(" ")) ||
+      [...given, ...surnames].join(" ") !== canonical(fullName)) return undefined;
+  return { given: [given[0], given[1]], surnames: [surnames[0], surnames[1]] };
+}
+
 export function matchesManualFace(row: Row, receipt: Receipt, proof: {
   digest: string; firstAttemptAt: number; lastAttemptAt: number;
 } | null) {
   const decision = receipt.manualFace;
   if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection ||
-      receipt.surnameReview || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
+      receipt.surnameReview || receipt.partialFace || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
       receipt.contactAuthorizedAt < receipt.startedAt || !Number.isSafeInteger(decision.sourceRevision) ||
       decision.sourceRevision < 1 || decision.sourceRevision >= row.revision ||
       decision.eventKey !== digest("finser.auco.manual-face.v1:" + row.faceHash) ||
