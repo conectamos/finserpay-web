@@ -112,24 +112,56 @@ function imageBoxes({ fnArray, argsArray }, height) {
   return boxes;
 }
 
-function photo(page, label) {
+function authenticityRows(page, start) {
+  const rows = [];
+  const sorted = page.text.filter(item => page.height - item.transform[5] > start)
+    .sort((a,b) => b.transform[5] - a.transform[5]);
+  for (const item of sorted) {
+    const y = page.height - item.transform[5];
+    const previous = rows.at(-1);
+    if (previous && y - previous.y <= 2) previous.items.push(item);
+    else rows.push({ y, items:[item] });
+  }
+  for (const row of rows) row.items.sort((a,b) => a.transform[4] - b.transform[4]);
+  return rows;
+}
+
+function photo(page, label, names) {
   const { width, height } = page;
+  const start = height - label.transform[5];
+  const rows = authenticityRows(page,start);
+  const documentDetails = rows.find(row =>
+    /\b(?:INTEGRIDAD DEL DOCUMENTO|N[ÚU]MERO DE DOCUMENTO|HASH DEL DOCUMENTO)\b/.test(lines(row.items)));
+  accept(documentDetails);
+  const sectionBottom = documentDetails.y - Math.max(...documentDetails.items.map(item => item.height));
+  const photoMethod = /\b(?:FOTO(?:GRAF[IÍ]A(?:S)?)?|SELFIE|BIOM[EÉ]TR(?:IC[OA]S?|[IÍ]A)|RECONOCIMIENTO FACIAL)\b/;
+  const leftRail = label.transform[4];
   const candidates = imageBoxes(page.ops, height).filter(({ x,y,w,h,iw,ih }) => {
-    if (Math.min(iw,ih) < 36 || Math.max(iw,ih) > 8192 || !near(label.transform[4],x,0.03*width) ||
-        !within(y-(height-label.transform[5]), 0, 0.075*height)) return false;
+    const right = x+w, bottom = y+h;
+    if (!Number.isFinite(right) || !Number.isFinite(bottom) || x < 0 || right > width ||
+        !Number.isSafeInteger(iw) || !Number.isSafeInteger(ih) ||
+        bottom > sectionBottom || Math.min(iw,ih) < 36 || Math.max(iw,ih) > 8192 ||
+        !near(leftRail,x,0.03*width) || !within(y-start,0,0.075*height)) return false;
+    const nameColumns = names.filter(name => right <= name.transform[4] &&
+      within(height-name.transform[5],y-name.height,bottom));
+    if (!nameColumns.length) return false;
+
+    // Some compact certificates have no separate label for the photograph.
+    // Keep their narrow bounds and require the same position in Autenticidad.
     const compact = within(x/width,0.075,0.135) && within(y/height,0.18,0.27) &&
       within(w/width,0.05,0.12) && within(h/height,0.075,0.17) && within(w/h,0.35,1.2);
-    // AUCO uses slightly different portrait dimensions in the same Letter certificate.
-    // The vertical offset and displayed size change together across AUCO's
-    // Letter layouts. Match a complete layout, never independent wide ranges.
-    const letterPortrait = (near(y,186.5,4) && near(w,96,2.5) && near(h,170.5,4.5)) ||
-      (near(y,178,2) && near(w,91,1.5) && near(h,161,2) && near(w/h,9/16,0.01)) ||
-      (near(y,181.35,1) && near(w,92.94,0.9) && near(h,164.97,1.4) && near(w/h,9/16,0.01));
-    const full = near(width,612,0.5) && near(height,792,0.5) && near(x,63.4,2) &&
-      letterPortrait && near(w/h,9/16,0.02) &&
-      near(iw/ih,9/16,0.015) && Math.min(iw,ih) >= 96 &&
-      /\b(?:FOTO|SELFIE|BIOM[EÉ]TR|RECONOCIMIENTO FACIAL)/.test(lines(page.text));
-    return compact || full;
+    if (compact) return true;
+
+    // The full portrait occupies the left column and retains its native proportions.
+    // Its size may vary with the certificate layout and the source photograph.
+    const nativeRatio = iw/ih;
+    if (Math.min(iw,ih) < 96 || !within(nativeRatio,0.4,0.85) ||
+        !near(w/h,nativeRatio,0.025*nativeRatio) ||
+        !within(w/width,0.05,0.2) || !within(h/height,0.075,0.3)) return false;
+    return nameColumns.some(name =>
+      rows.some(row => within(row.y,y,bottom+name.height) && row.y < sectionBottom &&
+        photoMethod.test(lines(row.items.filter(item =>
+          item.transform[4] >= right && item.transform[4] >= name.transform[4]-0.025*width)))));
   });
   accept(candidates.length === 1);
   const { x,y,w,h } = candidates[0];
@@ -167,11 +199,12 @@ function certificate(page, signer) {
   // Compare the full name as printed in the certificate's authenticity block.
   const y = labels[0].transform[5];
   const block = page.text.filter(t => t.transform[5] < y && t.transform[5] >= y-130);
-  accept(block.some(t => normalize(t.str) === normalize(signer.name)));
+  const names = block.filter(t => normalize(t.str) === normalize(signer.name));
+  accept(names.length > 0);
   for (const hit of lines(block).matchAll(/(?:C[ÉE]DULA|IDENTIFICACI[ÓO]N|C\.?C\.?)\s*:?\s*([\d.]{6,14})\b/g)) {
     accept(hit[1].replaceAll(".", "") === signer.identification);
   }
-  photo(page, labels[0]);
+  photo(page, labels[0], names);
   return hashes[0][1].toLowerCase();
 }
 
