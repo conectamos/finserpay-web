@@ -613,6 +613,46 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
   }
 
+  async function inspectIncompleteApprovedFace(input: FaceQuery, contactAt: number, approvedNoticeAt: number): Promise<boolean> {
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+        !Number.isSafeInteger(approvedNoticeAt) || approvedNoticeAt < contactAt ||
+        approvedNoticeAt > Date.now() + 60_000) return false;
+    const data = await readFace(input);
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
+    if (data.status !== "APPROVED" || (data.finish ?? data.finished) !== true ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        (data.emailValidated != null && data.emailValidated !== "") || !quiet(data) || !empty(data.errorMessages) ||
+        typeof data.hash !== "string" || !data.hash.trim() || !Array.isArray(data.attempts) || data.attempts.length !== 2) return false;
+
+    const [failed, approved] = data.attempts.map(object).sort((a, b) => attemptTime(a.date) - attemptTime(b.date));
+    const failedAt = attemptTime(failed.date);
+    const approvedAt = attemptTime(approved.date);
+    const errors = failed.errorMessages;
+    if (failed.successful !== false || approved.successful !== true || !quiet(failed) || !quiet(approved) ||
+        !Number.isSafeInteger(failedAt) || !Number.isSafeInteger(approvedAt) ||
+        failedAt < contactAt || approvedAt <= failedAt || approvedAt > approvedNoticeAt + 60_000 ||
+        !Array.isArray(errors) || !errors.length || !errors.every(error => quiet(object(error)) && captureError(error)) ||
+        !empty(approved.errorMessages)) return false;
+
+    if (!hasFaceImage(approved.identificationCardFront) || approved.identificationCardBack != null || approved.photo != null ||
+        ![failed.identificationCardFront, failed.identificationCardBack, failed.photo].every(hasFaceImage)) return false;
+
+    const exactReading = (value: unknown) => {
+      if (value == null) return false;
+      const reading = object(value);
+      return quiet(reading) && matchesOcrNumber(reading.documentNumber, input.documentNumber) &&
+        matchesName(reading.name, input.name) &&
+        [reading.givenNames, reading.surname, reading.fullName].every(field => typeof field === "string" && field.trim()) &&
+        matchesOcrName(reading, input.name, input.documentNumber, data.name);
+    };
+    // References are checked for shape only. This result can authorize a
+    // new capture, never approve identity using the earlier attempt.
+    return exactReading(data.ocrData) && exactReading(approved.identificationCardData) &&
+      [data.identificationCardData, failed.identificationCardData, failed.ocrData, approved.ocrData]
+        .every(reading => reading == null || exactReading(reading));
+  }
+
   async function inspectFaceRestart(
     input: FaceQuery,
     source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY" | "OCR_RECAPTURE",
@@ -992,7 +1032,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return true;
   }
 
-  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectManualFace,
+  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
     uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }

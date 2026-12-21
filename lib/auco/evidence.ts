@@ -117,6 +117,17 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
       digest("finser.auco.capture-block.v1:"+restart.previousFaceHash+":1"),restart.ocrManualKey);
     if (prior?.ok!==true) return true;
   }
+  const additional=restart?.additionalCapture;
+  if (additional) {
+    if (!restart?.ocrManualKey || restart.technicalBlockKey ||
+        !/^[a-f\d]{64}$/.test(additional.previousFaceHash) || !/^[a-f\d]{64}$/.test(additional.approvedEventKey) ||
+        additional.previousFaceHash===restart.previousFaceHash || additional.previousFaceHash===row.faceHash) return true;
+    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+      SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='APPROVED'
+        AND finished IS TRUE AND NOT "needsReview" AND "eventKey"=$2)=1 AS ok
+      FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,additional.previousFaceHash,additional.approvedEventKey);
+    if (prior?.ok!==true) return true;
+  }
   const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
       AND "processHash" IN ($1::text,$2::text)) AS alert`,row.faceHash,row.docHash);
@@ -136,9 +147,10 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && receipt.folioRedirect) {
-    await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect.sourceDocHash,
-      receipt.folioRedirect.sourceFaceHash,receipt.faceRestart?.previousFaceHash]);
+  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture)) {
+    await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
+      receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
+      receipt.faceRestart?.additionalCapture?.previousFaceHash]);
   }
   const {signed,identityAt,original,documentNumber,fullName,snapshot}=receipt;
   const terms=readFinancingTermsSeal(snapshot.financialTermsSeal);

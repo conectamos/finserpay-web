@@ -38,6 +38,15 @@ export type Receipt = {
     previousReference: string;
     previousRevision: number;
     previousSealed: string;
+    additionalCapture?: {
+      actorId: number;
+      at: number;
+      previousFaceHash: string;
+      previousReference: string;
+      previousRevision: number;
+      previousSealed: string;
+      approvedEventKey: string;
+    };
   };
   identityAt?: number;
   partialFace?: { digest: string; approvedAt: number };

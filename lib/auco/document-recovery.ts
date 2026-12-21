@@ -2,7 +2,7 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
-import { lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert } from "./evidence";
+import { hasAlerts, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
 import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
@@ -110,10 +110,13 @@ export async function recoverSignedDocument(
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM changed
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
-  const [updated] = folioRedirect ? await prisma.$transaction(async tx => {
-    await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect.sourceDocHash, folioRedirect.sourceFaceHash]);
-    if (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
-        await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash)) return [];
+  const restart=receipt.faceRestart;
+  const [updated] = folioRedirect || restart?.additionalCapture ? await prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
+      restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);
+    if (folioRedirect && (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
+        await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash))) return [];
+    if (restart?.additionalCapture && await hasAlerts(tx,row,restart)) return [];
     return commit(tx);
   }) : await commit(prisma);
   return updated ? summary(updated, completed) : null;
