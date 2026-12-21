@@ -2,6 +2,7 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
+import { lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
 import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
@@ -41,7 +42,7 @@ async function forbidden(): Promise<never> {
 export async function recoverSignedDocument(
   row: Row, receipt: Receipt, draft: Prepared, ports: Parameters<typeof transition>[1],
 ): Promise<Awaited<ReturnType<typeof transition>> | null> {
-  const { original, signature, identityAt, startedAt } = receipt;
+  const { original, signature, identityAt, startedAt, folioRedirect } = receipt;
   const deadline = startedAt + 86_400_000;
   const analystCheck = row.state === "BLOCKED" && Number.isSafeInteger(ports.recheckedBy) && Number(ports.recheckedBy) > 0;
   if (!ports.whatsapp || (row.state !== "REVIEW" && !analystCheck) || !row.sealed || !row.faceHash || !row.docHash ||
@@ -51,6 +52,9 @@ export async function recoverSignedDocument(
       receipt.signed || receipt.ticket || receipt.mobile || !original || !signature ||
       !/^[\w-]{2}$/.test(signature.signerId) || receipt.fingerprint !== draft.fingerprint ||
       !isDeepStrictEqual(receipt, openReceipt(row))) return null;
+  if (folioRedirect && (folioRedirect.status !== "CANCELLED" || folioRedirect.sourceDocHash === row.docHash ||
+      await oldFolioHasFinish(prisma, folioRedirect.sourceDocHash) ||
+      await previousIdentityHasAlert(prisma, folioRedirect.sourceFaceHash))) return null;
 
   const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
   if (!seal || seal.checksum !== readFinancingTermsSeal(draft.snapshot.financialTermsSeal)?.checksum ||
@@ -91,7 +95,8 @@ export async function recoverSignedDocument(
   }
 
   const sealed = sealReceipt({ ...row, state: "SIGNED", revision: row.revision + 1 }, completed);
-  const [updated] = await prisma.$queryRawUnsafe<Row[]>(`
+  const completedAt = new Date(completed.signed.at);
+  const commit = (db: Pick<typeof prisma, "$queryRawUnsafe">) => db.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
       WHERE d.id=$1 AND d.xmin::text=$8 AND ${openDraft} FOR UPDATE
@@ -104,6 +109,12 @@ export async function recoverSignedDocument(
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM changed
-    ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, new Date(completed.signed.at));
+    ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
+  const [updated] = folioRedirect ? await prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect.sourceDocHash, folioRedirect.sourceFaceHash]);
+    if (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
+        await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash)) return [];
+    return commit(tx);
+  }) : await commit(prisma);
   return updated ? summary(updated, completed) : null;
 }

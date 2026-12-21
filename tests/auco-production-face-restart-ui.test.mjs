@@ -10,6 +10,7 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
 const endpoint = "/api/aprobaciones/centro/auco/42/nuevo-intento";
+const folioRedirectEndpoint = "/api/aprobaciones/centro/auco/42/cambiar-destino-folio";
 const now = 1797690000000;
 const offer = { available: true, suffix: "0054", proof: (now + 300000) + "." + "a".repeat(64) };
 const sent = { state: "FACE_PENDING", message: "AUCO aceptó el nuevo intento por WhatsApp." };
@@ -86,6 +87,72 @@ function mount(props = {}) {
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
   assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue\} draftId=\{detail.id\}/);
+});
+
+test("Aprobaciones ofrece el cambio de WhatsApp solo en el borrador AUCO con firma pendiente", () => {
+  assert.match(source, /const offerFolioRedirect = showAucoDraft && detail.signature.status === "PENDING" &&\s*detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue/);
+  assert.match(source, /\{offerFolioRedirect && <AnalystAucoFaceRestart[^>]+redirectFolio disabled=\{Boolean\(aucoBusy \|\| faceRestartBusy/);
+  assert.match(source, /const busy = aucoBusy \|\| faceRestartBusy \|\| folioRedirectBusy/);
+});
+
+test("el cambio de WhatsApp requiere oferta, otro destino autorizado y una confirmación que explica sus efectos", async () => {
+  const title = "Cambiar WhatsApp del folio";
+  const ui = mount({ redirectFolio: true });
+  assert.equal(ui.requests[0].url, folioRedirectEndpoint);
+  await ui.reply({ available: false, reason: "La firma ya se inició en AUCO." });
+  assert.equal(ui.button(title), undefined);
+  assert.match(ui.snapshot(), /La firma ya se inició en AUCO/);
+  ui.click("Actualizar opciones");
+  await ui.reply(offer);
+  ui.click(title);
+  assert.equal(ui.busy.at(-1), true);
+  assert.equal(ui.radio("current"), undefined);
+  assert.equal(ui.dialog(), undefined);
+  assert.equal(ui.button("Continuar").disabled, true);
+  assert.match(ui.snapshot(), /El enlace anterior dejará de funcionar/);
+
+  const phone = "3100000017";
+  ui.phone().onChange({ currentTarget: { value: phone } });
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, true);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  ui.click("Continuar");
+  assert.match(ui.dialog().description, /anulará el enlace de firma .*0054.*folio original.*nueva validación facial .*0017.*enviará el folio para firma a ese chat/);
+  assert.ok(!ui.snapshot().includes(phone));
+  assert.ok(!ui.snapshot().includes(offer.proof));
+  assert.equal(ui.requests.length, 2);
+
+  const confirm = ui.dialog().onConfirm;
+  confirm();
+  confirm();
+  ui.render();
+  assert.deepEqual(ui.requests.map(request => [request.url, request.options.method]), [
+    [folioRedirectEndpoint, "GET"], [folioRedirectEndpoint, "GET"], [folioRedirectEndpoint, "POST"],
+  ]);
+  assert.deepEqual(JSON.parse(ui.requests[2].options.body), { proof: offer.proof, phone, sameCustomer: true, confirm: true });
+  await ui.reply(sent);
+  assert.deepEqual(ui.updates, [sent.message]);
+  assert.equal(ui.busy.at(-1), false);
+  assert.equal(ui.button(title), undefined);
+});
+
+test("si AUCO no confirma la cancelación, la ficha conserva el motivo y pide consultar", async () => {
+  const title = "Cambiar WhatsApp del folio";
+  const ui = mount({ redirectFolio: true });
+  await ui.reply(offer);
+  ui.click(title);
+  ui.phone().onChange({ currentTarget: { value: "3100000017" } });
+  ui.render();
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  ui.click("Continuar");
+  ui.dialog().onConfirm();
+  await ui.reply({ error: "AUCO no confirmó la cancelación. El folio quedó en revisión. No repitas el envío." }, 502);
+  assert.match(ui.snapshot(), /AUCO no confirmó la cancelación/);
+  assert.equal(ui.button(title), undefined);
+  assert.ok(ui.button("Consultar solicitud"));
+  assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "POST"]);
 });
 
 test("el recordatorio confirma el mismo folio, no muestra la prueba y solo envía una petición", async () => {

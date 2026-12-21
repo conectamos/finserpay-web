@@ -362,7 +362,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   if (!matches(puk, /^puk_[a-zA-Z0-9_-]{16,400}$/) || !matches(prk, /^prk_[a-zA-Z0-9_-]{16,400}$/) ||
       !matches(creator, mail) || creator.length > 254) throw Error("AUCO_KEY");
 
-  async function request(path: "/veriface" | "/document/upload" | "/document" | "/document/roadmap" | "/document/reminder", input: string | Json) {
+  async function request(path: "/veriface" | "/document/upload" | "/document" | "/document/roadmap" |
+    "/document/reminder" | "/document/cancel", input: string | Json) {
     requireProduction();
     const url = new URL(base + path);
     const read = typeof input === "string";
@@ -795,7 +796,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { code: data.document, signerId: signer.id };
   }
 
-  async function getDocument(input: DocumentQuery & { forReminder?: boolean }): Promise<DocumentResult> {
+  async function readBoundDocument(input: DocumentQuery, requireWhatsappPhone = false) {
     const { reference, documentNumber, name, email, phone, code, signerId, originalSha256, channel } = input;
     requireName(name);
     const whatsapp = isWhatsApp(channel, phone);
@@ -808,7 +809,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const custom = object(data.custom);
     const pending = awaitingId && data.status === "CREATED";
     const signer = checkSigner(data.signProfile, expectedSigner, undefined, pending);
-    if (input.forReminder && (!whatsapp || !matchesPhone(only(data.signProfile).phone, phone))) {
+    if (requireWhatsappPhone && (!whatsapp || !matchesPhone(only(data.signProfile).phone, phone))) {
       throw Error("AUCO_MISMATCH");
     }
     if (data.code !== code || (!awaitingId && signer.id !== signerId) ||
@@ -816,8 +817,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         (!signer.id && signer.status !== "PENDING" && signer.status !== "NOTIFICATION")) {
       throw Error("AUCO_MISMATCH");
     }
-    if (data.data !== undefined) {
-      const nested = object(data.data);
+    const nested = data.data === undefined ? undefined : object(data.data);
+    if (nested) {
       if (nested.code !== undefined && nested.code !== code) throw Error("AUCO_MISMATCH");
       if (nested.signProfile !== undefined) {
         const copy = checkSigner(nested.signProfile, expectedSigner, signer.id, pending);
@@ -826,6 +827,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         }
       }
     }
+    return { data, nested, signer, whatsapp };
+  }
+
+  async function getDocument(input: DocumentQuery & { forReminder?: boolean }): Promise<DocumentResult> {
+    const { data, signer, whatsapp } = await readBoundDocument(input, input.forReminder);
     const status = data.status, participant = signer.status;
     const result: DocumentResult = {
       status: status === "CREATED" || status === "FINISH" || status === "REJECTED" || status === "EXPIRED" ? status : "REVIEW",
@@ -841,16 +847,20 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return result;
   }
 
-  async function getRoadmap({ code, signerId, channel, phone, identityAt }: DocumentRef & WithPhone & {identityAt?:number}) {
-    requireDocument(code, signerId);
-    const whatsapp = isWhatsApp(channel, phone);
+  async function readDocumentRoadmap(code: string) {
     const data = await request("/document/roadmap", code);
     if (data.documentCode !== code) throw Error("AUCO_MISMATCH");
     const author = data.author == null ? undefined : object(data.author);
     if (author?.email !== undefined && author.email !== creator) throw Error("AUCO_MISMATCH");
     const signer = only(data.participants);
     if (!Array.isArray(data.activityLog)) throw Error("AUCO_SCHEMA");
-    const events = data.activityLog.map(object);
+    return { data, signer, events: data.activityLog.map(object) };
+  }
+
+  async function getRoadmap({ code, signerId, channel, phone, identityAt }: DocumentRef & WithPhone & {identityAt?:number}) {
+    requireDocument(code, signerId);
+    const whatsapp = isWhatsApp(channel, phone);
+    const { data, signer, events } = await readDocumentRoadmap(code);
     if (signer.id === undefined && !events.length && signerRole(signer.role)) return { signed: false, review: false };
     if (signer.id !== signerId || !signerRole(signer.role)) throw Error("AUCO_MISMATCH");
     const signatures = events.filter(e => e.action === "PARTICIPANT_SIGN");
@@ -916,8 +926,75 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (reply.message !== "OK" || Object.keys(reply).length !== 1) throw Error("AUCO_REMINDER_UNCERTAIN");
   }
 
+  async function checkCancellation(input: DocumentQuery, cancelled: boolean, requestedAt?: number, authenticatedAck = false) {
+    if (!isWhatsApp(input.channel, input.phone)) return false;
+    const { data, nested, signer } = await readBoundDocument(input, true);
+    const status = cancelled ? "REJECTED" : "CREATED";
+    const pendingSigner = (value: unknown) => value === "NOTIFICATION" || value === "PENDING";
+    const unsignedSigner = (value: unknown) => pendingSigner(value) || (cancelled && value === "REJECT");
+    if (data.status !== status || !signer.id || !unsignedSigner(signer.status) ||
+        (nested?.status != null && nested.status !== status) ||
+        (data.signFinish != null && data.signFinish !== false) ||
+        (nested?.signFinish != null && nested.signFinish !== false)) return false;
+
+    const trail = await readDocumentRoadmap(input.code);
+    if (trail.signer.id !== signer.id || !signerRole(trail.signer.role) ||
+        (trail.signer.phone !== undefined && !matchesPhone(trail.signer.phone, input.phone)) ||
+        (trail.signer.status != null && !unsignedSigner(trail.signer.status)) ||
+        (trail.data.status != null && trail.data.status !== status)) return false;
+    const allowed = new Set(["NOTIFICATION_SIGN", "NOTIFICATION_FAILED_SIGN", "REMINDER_SIGN",
+      "PARTICIPANT_READ", "READ_PARTICIPANT"]);
+    const lastEvent = trail.events.at(-1);
+    const terminal = cancelled && lastEvent?.action === "CANCEL_SIGN" ? lastEvent : undefined;
+    const activity = terminal ? trail.events.slice(0, -1) : trail.events;
+    const now = Date.now();
+    let previous = 0;
+    for (const event of activity) {
+      const time = attemptTime(event.timestamp);
+      if (typeof event.action !== "string" || !allowed.has(event.action) || event.participant !== signer.id ||
+          event.platform !== "WHATSAPP" || (event.by !== undefined && !matchesPhone(event.by, input.phone)) ||
+          !Number.isSafeInteger(time) || time < previous || time > now + 60000) return false;
+      previous = time;
+    }
+    if (!cancelled) return true;
+    // The API can acknowledge cancellation without adding an Archive event.
+    // Reuse this evidence only when the caller has the authenticated write acknowledgment.
+    if (!terminal) return authenticatedAck === true && requestedAt !== undefined && signer.status === "NOTIFICATION" &&
+      (trail.signer.status == null || trail.signer.status === "NOTIFICATION");
+    const cancelledAt = attemptTime(terminal?.timestamp);
+    return terminal?.action === "CANCEL_SIGN" && terminal.platform === "ARCHIVE" &&
+      terminal.participant === "ARCHIVE" && terminal.by === creator && Number.isSafeInteger(cancelledAt) &&
+      cancelledAt >= Math.max(previous, requestedAt ?? 0) && cancelledAt <= now + 60000;
+  }
+
+  async function inspectUnsignedCancellationTarget(input: DocumentQuery): Promise<boolean> {
+    return checkCancellation(input, false);
+  }
+
+  async function confirmCancellation(input: DocumentQuery, requestedAt?: number, authenticatedAck = false): Promise<boolean> {
+    if (requestedAt !== undefined && (!Number.isSafeInteger(requestedAt) || requestedAt <= 0)) throw Error("AUCO_INPUT");
+    if (requestedAt !== undefined && requestedAt > Date.now()) return false;
+    return checkCancellation(input, true, requestedAt, authenticatedAck);
+  }
+
+  async function cancelUnsignedDocument(input: DocumentQuery): Promise<true> {
+    if (!await inspectUnsignedCancellationTarget(input)) throw Error("AUCO_CANCEL_CONFLICT");
+    const requestedAt = Date.now();
+    const reply = await request("/document/cancel", {
+      codes: [input.code],
+      email: creator,
+      message: "FINSER PAY canceló esta solicitud de firma. Usa únicamente el nuevo enlace cuando lo recibas.",
+    });
+    const errors = object(reply.errors);
+    if (reply.success !== 1 || errors.cant !== 0 ||
+        (errors.documents != null && (!Array.isArray(errors.documents) || errors.documents.length !== 0)) ||
+        !await confirmCancellation(input, requestedAt, true)) throw Error("AUCO_CANCEL_UNCERTAIN");
+    return true;
+  }
+
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectManualFace,
-    uploadDocument, getDocument, getRoadmap, remindDocument };
+    uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

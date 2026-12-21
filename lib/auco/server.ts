@@ -149,6 +149,14 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
     if(!actorId)throw Error("AUCO_FORBIDDEN");
+    if (receipt?.folioRedirect?.status==="RESERVED") {
+      if (action==="refresh" && (recheckedBy || system?.kind==="document")) {
+        const { reconcileReservedFolio }=await import("./folio-redirect");
+        const restored=await reconcileReservedFolio(row,receipt,createAucoCreditClient(keys));
+        if (restored) return summary(restored.row,restored.receipt);
+      }
+      return summary(row,receipt);
+    }
     if (action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" && row.faceHash && !row.docHash &&
         ["FACE_PENDING","REVIEW","BLOCKED"].includes(row.state) && await hasAlerts(prisma,row)) {
       const { rejectInvalidatedIdentity }=await import("./identity-rejection");
@@ -163,27 +171,38 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     }
     if (action==="whatsapp" && (!keys.whatsapp || receipt || row.state!=="READY" || !token)) throw Error("AUCO_CONFLICT");
     const draft=await prepare(id,receipt);
+    const redirect=receipt?.folioRedirect;
+    const api=createAucoCreditClient(keys);
+    const redirected=receipt && redirect?.status==="CANCELLED" ? await import("./folio-redirect") : undefined;
+    if (receipt && redirected) draft.render=()=>redirected.renderRedirectedFolio(row,receipt,draft);
     if(action==="whatsapp" && (!token ||
         !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
     const ports={
-      api:createAucoCreditClient(keys),sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:()=>confirmOrganization(keys),
-      save:(target,state,data)=>{
+      api,sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:async()=>{
+        await confirmOrganization(keys);
+        if (receipt && redirected && !await redirected.verifyPriorFolioCancellation(row,receipt,api)) throw Error("AUCO_CONFLICT");
+      },
+      save:async(target,state,data)=>{
         const restart=data.faceRestart;
-        if (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey) return writeReceipt(prisma,target,state,data);
+        const transfer=data.folioRedirect;
+        const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
+        if (state==="SIGNED" && guardTransfer &&
+            (!redirected || !await redirected.verifyPriorFolioCancellation(target,data,api))) throw Error("AUCO_CONFLICT");
+        if (!guardTransfer && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey)) return writeReceipt(prisma,target,state,data);
         return prisma.$transaction(async tx=>{
-          await lockAucoNotices(tx,[restart.previousFaceHash,target.faceHash]);
-          if (await hasAlerts(tx,target,restart)) throw Error("AUCO_CONFLICT");
+          await lockAucoNotices(tx,[restart?.previousFaceHash,transfer?.sourceDocHash,transfer?.sourceFaceHash,target.faceHash,target.docHash]);
+          if (await hasAlerts(tx,target,restart,transfer)) throw Error("AUCO_CONFLICT");
           return writeReceipt(tx,target,state,data);
         });
       },
-      alerted:target=>hasAlerts(prisma,target,receipt?.faceRestart),verify:verifyAucoPdf,
+      alerted:target=>hasAlerts(prisma,target,receipt?.faceRestart,redirect),verify:verifyAucoPdf,
       finishConfirmed:target=>finishConfirmed(target,receipt?.manualFace?.eventKey),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
     // A fresh manual notice or a named analyst recheck can resolve a hold.
     // Never start this path on an advisor refresh or a document callback.
     const manualEventKey=system?.kind==="veriface"?system.manualEventKey:undefined;
-    if ((manualEventKey || recheckedBy) && action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
+    if (!redirect && (manualEventKey || recheckedBy) && action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
         row.faceHash && !receipt.manualFace && !receipt.identityRejection &&
         ["FACE_PENDING","REVIEW","BLOCKED","SIGN_PENDING"].includes(row.state)) {
       const [notice]=await prisma.$queryRaw<{eventKey:string}[]>`
@@ -200,13 +219,14 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     }
     if((row.state==="REVIEW" || (row.state==="BLOCKED" && recheckedBy)) && receipt?.channel==="whatsapp" && receipt.signature &&
        action==="refresh" && (recheckedBy || system?.kind==="document")) {
+      if (redirected && !await redirected.verifyPriorFolioCancellation(row,receipt,api)) return summary(row,receipt);
       const { recoverSignedDocument }=await import("./document-recovery");
       return await recoverSignedDocument(row,receipt,draft,ports) ?? summary(row,receipt);
     }
     const status=await transition({row,receipt,draft,action,actorId,token},ports);
     // Only a fresh face review or its matching webhook can start a comparison.
     // A GET, an old advisor refresh and a document callback cannot authorize it.
-    if (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
+    if (redirect || action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
         status.state!=="REVIEW" || receipt.identityAt || receipt.signature || receipt.surnameReview ||
         !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && (system?.kind==="veriface" || recheckedBy)))) return status;
     const { resumeAutomaticSurname }=await import("./analyst-surname");

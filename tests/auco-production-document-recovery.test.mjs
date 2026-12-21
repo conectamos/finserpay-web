@@ -67,14 +67,15 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
   for (const file of ["setup-auco-webhook.sql","setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
   }
-  const prisma = { async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; } };
+  const sqlClient = client => ({ async $queryRawUnsafe(sql, ...values) { return (await client.query(sql, values)).rows; } });
+  const prisma = { ...sqlClient(db), $transaction: callback => db.transaction(tx => callback(sqlClient(tx))) };
   const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
   const { initial, draft, credit } = fixture();
   const id = draft.id;
   const dependencies = {
     "server-only": {}, "node:util": await import("node:util"),
     "@/lib/credit-amortization-contract": contract, "@/lib/prisma": { default: prisma },
-    "./flow": flow, "./record": record,
+    "./flow": flow, "./record": record, "./evidence": evidence,
   };
   const api = {};
   runInNewContext(compiled, {
@@ -298,6 +299,46 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
       assert.deepEqual(calls, ["document","roadmap","face"]);
       await assertNoWrite(await processRow());
     }
+  });
+
+  await t.test("una cancelación reservada o una firma del folio anterior deja el reemplazo en revisión", async () => {
+    const sourceDocHash = record.digest("documento anterior");
+    const folioRedirect = {
+      status: "CANCELLED", actorId: 27, at: initial.startedAt - 1500, cancelledAt: initial.startedAt - 1000,
+      phone: initial.phone, reference: "12345678-aaaa-42cd-b001-123456789abc",
+      sourceDocHash, sourceFaceHash: record.digest("validación anterior"), sourceRevision: 5, sourceSealed: "sintético",
+    };
+    const addFinish = () => db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview")
+      VALUES ($1,'document',$2,'FINISH',NULL,false)`, [record.digest("firma del folio anterior"), sourceDocHash]);
+
+    const reserved = await setup({ folioRedirect: { ...folioRedirect, status: "RESERVED", cancelledAt: undefined } });
+    assert.equal(await run(reserved), null);
+    assert.deepEqual(calls, []);
+    await assertNoWrite(reserved);
+
+    const alreadyFinished = await setup({ folioRedirect });
+    await addFinish();
+    assert.equal(await run(alreadyFinished), null);
+    assert.deepEqual(calls, []);
+    await assertNoWrite(alreadyFinished);
+
+    const lateFinish = await setup({ folioRedirect });
+    const result = await run(lateFinish, {
+      alerted: async () => false,
+      verify: async (...args) => {
+        const verified = await ports.verify(...args);
+        await addFinish();
+        return verified;
+      },
+    });
+    assert.equal(result, null);
+    assert.deepEqual(calls, ["document", "roadmap", "face", "pdf"]);
+    await assertNoWrite(lateFinish);
+
+    const cleanReplacement = await setup({ folioRedirect });
+    assert.equal((await run(cleanReplacement))?.state, "SIGNED");
+    assert.deepEqual(record.openReceipt(await processRow()).folioRedirect, folioRedirect);
   });
 
   await t.test("la carrera entre dos conciliaciones no duplica ni el cierre ni la auditoría", async () => {

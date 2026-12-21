@@ -125,6 +125,7 @@ type FaceRestartOffer = { suffix: string; proof: string; signal: AbortSignal; ur
 type FaceRestartProps = {
   draftId: number;
   signature?: boolean;
+  redirectFolio?: boolean;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onUpdated: (signal: AbortSignal, message?: string) => Promise<void>;
@@ -135,9 +136,10 @@ function faceRestartMessage(value: unknown) {
     !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value.trim() : "";
 }
 
-export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyChange, onUpdated }: FaceRestartProps) {
-  const url = `/api/aprobaciones/centro/auco/${draftId}/nuevo-intento` + (signature ? "?etapa=firma" : "");
-  const title = signature ? "Enviar recordatorio de firma" : "Nuevo intento de validación";
+export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, disabled, onBusyChange, onUpdated }: FaceRestartProps) {
+  const path = redirectFolio ? "cambiar-destino-folio" : signature ? "nuevo-intento?etapa=firma" : "nuevo-intento";
+  const url = `/api/aprobaciones/centro/auco/${draftId}/${path}`;
+  const title = redirectFolio ? "Cambiar WhatsApp del folio" : signature ? "Enviar recordatorio de firma" : "Nuevo intento de validación";
   const [attempt, setAttempt] = useState(0);
   const [lastOffer, setOffer] = useState<FaceRestartOffer | null>(null);
   const [phase, setPhase] = useState<"idle" | "destination" | "confirm" | "sending" | "consulting" | "check" | "checked">("idle");
@@ -149,8 +151,9 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   const submitted = useRef(false);
   const updating = useRef(false);
   const offer = lastOffer?.url === url && !lastOffer.signal.aborted ? lastOffer : null;
+  const editingNumber = Boolean(redirectFolio || useAlternate);
   const validPhone = /^3[0-9]{9}$/.test(phone);
-  const alternateReady = offer?.allowAlternatePhone && validPhone && sameCustomer;
+  const destinationReady = (redirectFolio || offer?.allowAlternatePhone) && validPhone && sameCustomer;
   const busy = phase === "destination" || phase === "confirm" || phase === "sending" || phase === "consulting";
 
   useEffect(() => {
@@ -167,7 +170,9 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
         const data = await response.json();
         if (request.signal.aborted) return;
         if (data?.available === false) {
-          setMessage(faceRestartMessage(data.reason) || (signature
+          setMessage(faceRestartMessage(data.reason) || (redirectFolio
+            ? "El cambio de WhatsApp del folio aún no está disponible."
+            : signature
             ? "El recordatorio no está disponible. Consulta el estado de la firma en AUCO."
             : "La validación sigue en revisión. Actualiza las opciones si cambia el resultado en AUCO."));
           return;
@@ -179,14 +184,14 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
         setMessage(faceRestartMessage(data.reason));
         setOffer({
           suffix: data.suffix, proof: data.proof, signal: request.signal, url,
-          allowAlternatePhone: !signature && data.allowAlternatePhone === true,
+          allowAlternatePhone: !signature && !redirectFolio && data.allowAlternatePhone === true,
         });
       } catch {
         if (!request.signal.aborted) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
       }
     })();
     return () => request.abort();
-  }, [draftId, url, attempt, signature]);
+  }, [draftId, url, attempt, signature, redirectFolio]);
 
   useEffect(() => {
     if (!busy) return;
@@ -203,7 +208,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   function start() {
     if (disabled || !offer || offer.signal.aborted || phase !== "idle" || submitted.current) return;
     clearDestination();
-    setPhase(offer.allowAlternatePhone ? "destination" : "confirm");
+    setPhase(redirectFolio || offer.allowAlternatePhone ? "destination" : "confirm");
   }
 
   function cancel() {
@@ -244,7 +249,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
   async function send() {
     const signal = active.current?.signal;
     if (disabled || !offer || phase !== "confirm" || !signal || offer.signal !== signal || signal.aborted || submitted.current) return;
-    if (useAlternate && !alternateReady) return;
+    if (editingNumber && !destinationReady) return;
     if (Number(offer.proof.slice(0, 13)) <= Date.now()) {
       clearDestination();
       setPhase("check");
@@ -253,30 +258,36 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     }
     submitted.current = true;
     setPhase("sending");
+    const body = redirectFolio ? { proof: offer.proof, phone, sameCustomer: true, confirm: true } : {
+      proof: offer.proof, confirm: true,
+      ...(useAlternate && { alternatePhone: phone, sameCustomer: true }),
+    };
     try {
       const response = await fetch(url, {
         method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          proof: offer.proof, confirm: true,
-          ...(useAlternate && { alternatePhone: phone, sameCustomer: true }),
-        }),
+        body: JSON.stringify(body),
         signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
       });
       const data = await response.json();
       if (signal.aborted) return;
-      if (response.status === 409) {
-        setMessage(faceRestartMessage(data?.error) || "La solicitud cambió. Consulta el expediente antes de continuar.");
+      if (response.status === 409 || (redirectFolio && response.status === 502)) {
+        const fallback = response.status === 409 ? "La solicitud cambió. Consulta el expediente antes de continuar."
+          : "AUCO no confirmó el cambio de WhatsApp. Consulta la solicitud antes de continuar.";
+        setMessage(faceRestartMessage(data?.error) || fallback);
         return;
       }
-      if (!response.ok || data?.state !== (signature ? "SIGN_PENDING" : "FACE_PENDING")) throw new Error();
-      const sent = faceRestartMessage(data.message) || (signature ? "AUCO aceptó el recordatorio de firma."
-        : "AUCO aceptó el nuevo envío de validación facial por WhatsApp.");
+      if (!response.ok || data?.state !== (signature && !redirectFolio ? "SIGN_PENDING" : "FACE_PENDING")) throw new Error();
+      const sent = faceRestartMessage(data.message) || (redirectFolio
+        ? "AUCO aceptó la nueva validación para el WhatsApp autorizado."
+        : signature ? "AUCO aceptó el recordatorio de firma." : "AUCO aceptó el nuevo envío de validación facial por WhatsApp.");
       setMessage(sent);
       try { await onUpdated(signal, sent); }
       catch { if (!signal.aborted) setMessage(sent + " Consulta la solicitud para verificar el estado."); }
     } catch {
-      if (!signal.aborted) setMessage("No se pudo confirmar el envío. Consulta la solicitud antes de solicitar otro intento.");
+      if (!signal.aborted) setMessage(redirectFolio
+        ? "No se pudo confirmar el cambio de WhatsApp. Consulta la solicitud antes de intentar otro envío."
+        : "No se pudo confirmar el envío. Consulta la solicitud antes de solicitar otro intento.");
     } finally {
       if (!signal.aborted) {
         clearDestination();
@@ -294,19 +305,21 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     {phase === "idle" && <Button variant="secondary" disabled={disabled} onClick={start}>
       {title}
     </Button>}
-    {phase === "destination" && offer.allowAlternatePhone && <fieldset className="space-y-2" disabled={disabled}>
+    {phase === "destination" && (redirectFolio || offer.allowAlternatePhone) && <fieldset className="space-y-2" disabled={disabled}>
       <legend>¿A qué WhatsApp enviamos la nueva validación?</legend>
-      <label className="flex items-center gap-2">
-        <input type="radio" name="auco-restart-destination" value="current" checked={!useAlternate}
-          onChange={clearDestination} />
-        WhatsApp actual terminado en {offer.suffix}
-      </label>
-      <label className="flex items-center gap-2">
-        <input type="radio" name="auco-restart-destination" value="alternate" checked={useAlternate}
-          onChange={() => setUseAlternate(true)} />
-        Otro WhatsApp del mismo cliente
-      </label>
-      {useAlternate && <div className="space-y-2">
+      {redirectFolio ? <p>El enlace anterior dejará de funcionar. El folio original se conservará en el expediente.</p> : <>
+        <label className="flex items-center gap-2">
+          <input type="radio" name="auco-restart-destination" value="current" checked={!useAlternate}
+            onChange={clearDestination} />
+          WhatsApp actual terminado en {offer.suffix}
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="radio" name="auco-restart-destination" value="alternate" checked={useAlternate}
+            onChange={() => setUseAlternate(true)} />
+          Otro WhatsApp del mismo cliente
+        </label>
+      </>}
+      {editingNumber && <div className="space-y-2">
         <label className="block space-y-1">
           <span>Nuevo WhatsApp</span>
           <Input type="tel" inputMode="numeric" pattern="3[0-9]{9}" autoComplete="off" required value={phone}
@@ -322,8 +335,8 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
       </div>}
       <div className="flex flex-wrap gap-2">
         <Button variant="secondary" onClick={cancel}>Cancelar</Button>
-        <Button disabled={disabled || (useAlternate && !alternateReady)} onClick={() => {
-          if (!disabled && (!useAlternate || alternateReady)) setPhase("confirm");
+        <Button disabled={disabled || (editingNumber && !destinationReady)} onClick={() => {
+          if (!disabled && (!editingNumber || destinationReady)) setPhase("confirm");
         }}>Continuar</Button>
       </div>
     </fieldset>}
@@ -332,7 +345,9 @@ export function AnalystAucoFaceRestart({ draftId, signature, disabled, onBusyCha
     {phase === "checked" && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
     {(phase === "confirm" || phase === "sending") && <ConfirmDialog open
       title={title}
-      description={signature
+      description={redirectFolio
+        ? `AUCO anulará el enlace de firma del WhatsApp terminado en ${offer.suffix}. El folio original quedará en el expediente. El cliente recibirá una nueva validación facial en el WhatsApp terminado en ${phone.slice(-4)} y deberá tomar nuevas fotos. Después de verificar la identidad, AUCO enviará el folio para firma a ese chat. La nueva validación y el envío pueden consumir procesos adicionales.`
+        : signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
         : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`}
       confirmLabel="Confirmar y enviar"
@@ -530,9 +545,10 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const identityRequest = useRef<{ key: string; fingerprint: string } | null>(null);
   const [aucoBusy, setAucoBusy] = useState(false);
   const [faceRestartBusy, setFaceRestartBusy] = useState(false);
+  const [folioRedirectBusy, setFolioRedirectBusy] = useState(false);
   const [aucoRecheck, setAucoRecheck] = useState<{ id: number; signal: AbortSignal; uncertain: boolean } | null>(null);
   const [manualFaceChecked, setManualFaceChecked] = useState<{ id: number; signal: AbortSignal } | null>(null);
-  const busy = aucoBusy || faceRestartBusy ? "auco" : operation;
+  const busy = aucoBusy || faceRestartBusy || folioRedirectBusy ? "auco" : operation;
   const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW";
   const canRecheckAuco = showAucoDraft && ["REVIEW", "BLOCKED", "FACE_PENDING", "FACE_APPROVED", "SIGN_PENDING"]
     .includes(detail.signature.rawStatus ?? "");
@@ -542,6 +558,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     ? detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue
     : detail.signature.rawStatus !== "FACE_APPROVED" && !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? "") &&
       (!manualFace || (manualFaceChecked?.id === detail.id && !manualFaceChecked.signal.aborted)));
+  const offerFolioRedirect = showAucoDraft && detail.signature.status === "PENDING" &&
+    detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue;
   const currentRecheck = canRecheckAuco && aucoRecheck?.id === detail.id && !aucoRecheck.signal.aborted ? aucoRecheck : null;
 
   useEffect(() => () => {
@@ -1541,9 +1559,15 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               {offerAucoAction && <AnalystAucoFaceRestart
                 key={detail.id + "-" + detail.signature.rawStatus + "-" + detail.signature.aucoIssue} draftId={detail.id}
                 signature={aucoDocument}
-                disabled={Boolean(aucoBusy || operation || confirmation || currentRecheck)}
+                disabled={Boolean(aucoBusy || folioRedirectBusy || operation || confirmation || currentRecheck)}
                 onBusyChange={setFaceRestartBusy}
                 onUpdated={async (signal, message) => {
+                  await refreshDetail(selected, signal);
+                  if (!signal.aborted && message) setNotice(message);
+                }} />}
+              {offerFolioRedirect && <AnalystAucoFaceRestart key={`${detail.id}-folio-destination`} draftId={detail.id}
+                redirectFolio disabled={Boolean(aucoBusy || faceRestartBusy || operation || confirmation || currentRecheck)}
+                onBusyChange={setFolioRedirectBusy} onUpdated={async (signal, message) => {
                   await refreshDetail(selected, signal);
                   if (!signal.aborted && message) setNotice(message);
                 }} />}

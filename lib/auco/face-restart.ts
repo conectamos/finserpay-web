@@ -85,7 +85,7 @@ async function inspect(id: number) {
       AND p."state" IN ('FACE_PENDING','BLOCKED','REVIEW')`, id);
   if (!row?.sealed) return unavailable();
   const prior = openReceipt(row);
-  if (prior.faceRestart) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
+  if (prior.faceRestart || prior.folioRedirect) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
   if (!row.eligible || !row.faceHash) return unavailable();
   const source = row.source;
   if (!source) return unavailable("El resultado requiere revisión en AUCO antes de continuar.");
