@@ -664,6 +664,36 @@ test("a newly terminal polled result refreshes the work evidence once without ma
 });
 
 
+test("history polling reports the latest private recording for the active credit only after it is archived", async () => {
+  const imports = [], requests = [];
+  const importedAt = "2026-12-21T18:19:20Z";
+  const recordingArchive = { importedAt };
+  let items = [call({ id: eventId, recordingArchive })];
+  let status = 200;
+  const f = fixture({
+    props: { onArchiveChange: (creditId, archive) => imports.push([creditId, archive && { ...archive }]) },
+    fetch: async (url, options) => {
+      requests.push({ url, method: options.method });
+      return { ok: status === 200, status, json: async () => ({ ok: status === 200, items }) };
+    },
+  });
+  f.render(); await f.read();
+  assert.deepEqual(imports.at(-1), [72, null], "Dapta-only playback does not count as saved");
+
+  items = [
+    call({ id: secondRequestId, creditId: 99, audioStorage: "FINSERPAY_PRIVATE", recordingArchive, createdAt: "2026-12-21T19:00:00Z" }),
+    call({ id: "invalid-event", audioStorage: "FINSERPAY_PRIVATE", recordingArchive, createdAt: "2026-12-21T18:40:00Z" }),
+    call({ id: secondRequestId, audioStorage: "FINSERPAY_PRIVATE", recordingArchive: { importedAt: "invalid" }, createdAt: "2026-12-21T18:30:00Z" }),
+    call({ id: eventId, audioStorage: "FINSERPAY_PRIVATE", recordingArchive, createdAt: "2026-12-21T18:17:00Z" }),
+  ];
+  f.render(); await f.read();
+  assert.deepEqual(imports.at(-1), [72, { creditId: 72, eventId, importedAt }]);
+
+  status = 403; f.render(); await f.read();
+  assert.deepEqual(imports.at(-1), [72, null], "An unauthorized response removes the previous preview");
+  assert.ok(requests.every(request => request.url === "/api/creditos/72/bienvenida-voz" && request.method !== "POST"));
+});
+
 test("archived welcome playback uses only the contextual private route and never loads audio in compact history", () => {
   for (const props of [{}, { endpoint: "/api/atencion/solicitudes/work-example/bienvenida/voz", readOnly: true }]) {
     const f = fixture({ props, items: [call({ id: eventId, recordingArchive: { importedAt: "2026-12-17T15:00:00Z" }, audioStorage: "FINSERPAY_PRIVATE" })] });
