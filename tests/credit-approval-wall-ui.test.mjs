@@ -432,6 +432,67 @@ test("el panel de llamada permite cargar una grabación opcional sin presentarla
   } finally { h.unmount(); }
 });
 
+test("el archivo automático se reproduce en Llamada al cliente y conserva la carga manual", async () => {
+  const automaticRecording = { creditId: 81, eventId: "00000000-0000-4000-8000-000000000081", importedAt: "2026-12-21T18:19:20Z" };
+  const base = { ...detail(81), clienteTelefono: "3000000081" };
+  const exempt = { ...base, callRecording: { ...base.callRecording, required: false, recording: null } };
+  const h = mount("app/dashboard/aprobaciones/approval-call-recording.tsx", { "./approval-client": {} },
+    { detail: exempt, automaticRecording, disabled: false, compact: true, onUpdated: async () => {}, onBusyChange: () => {} });
+  try {
+    await h.flush();
+    assert.equal(h.find(node => node.type === ui.Badge).props.children, "Guardada desde Dapta");
+    const player = () => h.find(node => node.type === "audio" && node.props["aria-label"] === "Grabación de bienvenida de Dapta");
+    const first = player();
+    assert.equal(first.props.src, "/api/creditos/81/bienvenida-voz/00000000-0000-4000-8000-000000000081/grabacion");
+    assert.equal(first.props.preload, "none");
+    assert.equal(h.find(node => node.type === "label").props.children, "Subir grabación manual (opcional)");
+    first.props.onError(); await h.flush();
+    assert.match(String(h.find(node => node.props?.role === "alert").props.children), /audio de Dapta/);
+    h.find(node => node.type === ui.Button && node.props.children === "Reintentar audio de Dapta").props.onClick(); await h.flush();
+    assert.notEqual(player().key, first.key);
+    assert.equal(player().props.src, first.props.src);
+
+    const required = { ...base, callRecording: { ...base.callRecording, recording: null } };
+    h.update({ detail: required, automaticRecording, disabled: false, compact: true, onUpdated: async () => {}, onBusyChange: () => {} });
+    await h.flush();
+    assert.equal(h.find(node => node.type === ui.Badge).props.children, "Grabación manual pendiente");
+    assert.equal(h.find(node => node.type === "label").props.children, "Subir grabación manual de la revisión");
+    assert.equal(player().props.src, first.props.src);
+
+    h.update({ detail: base, automaticRecording, disabled: false, readOnly: true, onUpdated: async () => {}, onBusyChange: () => {} });
+    await h.flush();
+    assert.equal(h.all(node => node.type === "audio").length, 2);
+    assert.equal(h.all(node => node.type === "input").length, 0);
+    h.update({ detail: detail(82), automaticRecording, disabled: false, context: "welcome", onUpdated: async () => {}, onBusyChange: () => {} });
+    await h.flush();
+    assert.equal(h.all(node => node.type === "audio" && node.props["aria-label"] === "Grabación de bienvenida de Dapta").length, 0);
+  } finally { h.unmount(); }
+});
+
+test("Gestión muestra el audio automático del expediente activo aunque llegue después de abrir el panel", async () => {
+  const h = wall({}, { redesigned: true });
+  const workspace = () => h.find(node => node.type === parts.SharedApprovalWorkspace).props;
+  const cards = () => workspace().callPanel.props.children.map(node => node.props);
+  const archive = { creditId: 81, eventId: "00000000-0000-4000-8000-000000000081", importedAt: "2026-12-21T18:19:20Z" };
+  try {
+    await h.flush(); workspace().onSelect(81); await h.flush();
+    const report = cards()[1].onArchiveChange;
+    assert.equal(cards()[0].automaticRecording, null);
+    report(81, archive); await h.flush();
+    assert.equal(cards()[0].automaticRecording, archive);
+    assert.equal(cards()[0].detail.callRecording.recording.id, "call-1");
+
+    workspace().onSelect(82); await h.flush();
+    assert.equal(cards()[0].automaticRecording, null);
+    report(81, archive); await h.flush();
+    assert.equal(cards()[0].automaticRecording, null, "No se reutiliza una respuesta del expediente anterior");
+
+    h.update({ redesigned: true, shared: true }); await h.flush();
+    assert.equal(workspace().callPanel?.props.children[1] ?? null, null);
+    assert.equal(workspace().callPanel?.props.children[0].props.automaticRecording ?? null, null);
+  } finally { h.unmount(); }
+});
+
 test("una grabación en preparación bloquea pestañas, novedades y OK", async () => {
   const h = wall();
   try {

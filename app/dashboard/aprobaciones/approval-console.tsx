@@ -2,6 +2,7 @@
 
 import { creditDisplayNumber } from "@/lib/credit-display-number";
 import { isWelcomeChatWorkId } from "@/lib/atencion-work-links";
+import type { WelcomeVoiceArchive } from "@/lib/credit-welcome-voice-presentation";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Expand, FileText, ImageOff, ListChecks, RefreshCw, ShieldCheck } from "lucide-react";
@@ -99,6 +100,7 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
   const loadedPages = useRef(1);
   const [view, setView] = useState<ApprovalView>("pending");
   const [callBusy, setCallBusy] = useState(false);
+  const [welcomeArchive, setWelcomeArchive] = useState<WelcomeVoiceArchive | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
   const [items, setItems] = useState<ApprovalQueueItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -138,6 +140,12 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
     latestQueueFilters.current = queueFilters;
     busyNow.current = busy;
   }, [scope, queueFilters, busy]);
+  const currentWelcomeArchive = !shared && welcomeArchive && welcomeArchive.creditId === detail?.id ? welcomeArchive : null;
+  const updateWelcomeArchive = useCallback((creditId: number, archive: WelcomeVoiceArchive | null) => {
+    if (shared || activeCreditId.current !== creditId) return;
+    setWelcomeArchive(current => current?.creditId === archive?.creditId && current?.eventId === archive?.eventId
+      && current?.importedAt === archive?.importedAt ? current : archive);
+  }, [shared]);
   const isPinnedWelcomeCredit = useCallback((id: number) => !shared && isWelcomeChatWorkId(welcomeChatWorkId)
     && welcomeChatCreditId === focusCreditId && welcomeChatCreditId === selectedId && welcomeChatCreditId === id,
   [shared, welcomeChatWorkId, welcomeChatCreditId, focusCreditId, selectedId]);
@@ -483,7 +491,12 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
       onUpdated: reloadAfterCorrection, onCorrectionBusy: setCorrectionBusy, onOpenSadmin,
       documentRecoveryPanel: detail && detail.document.provider !== "AUCO" ? <ApprovalSignedDocumentRecovery key={`approval-document:${detail.id}:${detail.document.processUuid}`} detail={detail}
         disabled={busy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setDocumentBusy} /> : null,
-      callPanel: detail ? <><ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} compact readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />{!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} /> : null}</> : null,
+      callPanel: detail ? <>
+        <ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} automaticRecording={currentWelcomeArchive}
+          compact readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)}
+          onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />
+        {!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} onArchiveChange={updateWelcomeArchive} /> : null}
+      </> : null,
       noveltyPanel: detail ? <ApprovalNoveltyPanel key={`approval-novelty:${detail.id}`} detail={detail} compact readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setNoveltyBusy} /> : null,
       signaturePanel: detail?.document.provider === "AUCO"
         ? analystDesk && !shared && detail.id === selectedId
@@ -610,8 +623,8 @@ export default function ApprovalConsole({ shared = false, redesigned = false, an
             </Card>
 
             {detail.review.required ? <aside aria-label="Acciones de revisión" className="min-w-0 space-y-6">
-              {!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} /> : null}
-              <ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />
+              {!shared ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} disabled={chatBusy} onArchiveChange={updateWelcomeArchive} /> : null}
+              <ApprovalCallRecording key={`approval-call:${detail.id}`} detail={detail} automaticRecording={currentWelcomeArchive} readOnly={view === "approved"} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || noveltyBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setCallBusy} />
               {view === "pending" ? <ApprovalNoveltyPanel key={`approval-novelty:${detail.id}`} detail={detail} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || signatureBusy || documentBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setNoveltyBusy} /> : null}
               {view === "pending" && detail.document.provider !== "AUCO" ? <ApprovalSignatureReissue key={`approval-signature:${detail.id}`} detail={detail} disabled={chatBusy || saving || Boolean(confirmation) || correctionBusy || documentBusy || noveltyBusy || callBusy || loadingDetail || searching || Boolean(detailError)} onUpdated={reloadAfterCorrection} onBusyChange={setSignatureBusy} /> : null}
             </aside> : null}

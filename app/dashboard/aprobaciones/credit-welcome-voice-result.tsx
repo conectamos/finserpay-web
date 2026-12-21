@@ -6,7 +6,7 @@ import { Badge, Button, Card, EmptyState, Input, LoadingState } from "@/app/_com
 import type { WelcomeVoiceCallView } from "@/lib/credit-welcome-voice-http";
 import { normalizeManualVoicePhone } from "@/lib/credit-welcome-voice-phone";
 import { formatWelcomeVoiceCallDate as dateLabel, formatWelcomeVoiceCallDuration as durationLabel,
-  orderedWelcomeVoiceCalls, welcomeVoiceHistoryPage, welcomeVoicePresentation } from "@/lib/credit-welcome-voice-presentation";
+  orderedWelcomeVoiceCalls, welcomeVoiceHistoryPage, welcomeVoicePresentation, type WelcomeVoiceArchive } from "@/lib/credit-welcome-voice-presentation";
 import styles from "./credit-welcome-voice-result.module.css";
 
 const states: Record<string, string> = {
@@ -67,13 +67,14 @@ function requestMessage(status: string) {
   return `Resultado del intento: ${states[status] || "Por confirmar"}.`;
 }
 
-export default function CreditWelcomeVoiceResult({ creditId, endpoint, scopeVersion, contextHash, disabled = false, readOnly = false, onBusyChange, onUpdated }: {
+export default function CreditWelcomeVoiceResult({ creditId, endpoint, scopeVersion, contextHash, disabled = false, readOnly = false, onBusyChange, onUpdated, onArchiveChange }: {
   creditId: number; endpoint?: string; scopeVersion?: number; contextHash?: string; disabled?: boolean; readOnly?: boolean;
   onBusyChange?: (busy: boolean) => void; onUpdated?: () => Promise<void> | void;
+  onArchiveChange?: (creditId: number, archive: WelcomeVoiceArchive | null) => void;
 }) {
   const apiEndpoint = endpoint || `/api/creditos/${creditId}/bienvenida-voz`;
   const storageScope = endpoint || "";
-  const callbacks = useRef({ onBusyChange, onUpdated }); callbacks.current = { onBusyChange, onUpdated };
+  const callbacks = useRef({ onBusyChange, onUpdated, onArchiveChange }); callbacks.current = { onBusyChange, onUpdated, onArchiveChange };
   const [read, setRead] = useState<{ creditId: number; revision: number; items: WelcomeVoiceCallView[]; error: string; manualCall?: ManualCall; workVersion?: number; contextHash?: string } | null>(null);
   const [revision, setRevision] = useState(0);
   const [request, setRequest] = useState<CallRequest | null>(null);
@@ -115,6 +116,12 @@ export default function CreditWelcomeVoiceResult({ creditId, endpoint, scopeVers
         if (!response.ok || !body?.ok || !Array.isArray(body.items)) throw new Error("No se pudo consultar la bienvenida por voz.");
         if (controller.signal.aborted) return;
         const items = body.items.filter(item => item.creditId === creditId);
+        if (callbacks.current.onArchiveChange) {
+          const archive = orderedWelcomeVoiceCalls(items, creditId).find(call => call.audioStorage === "FINSERPAY_PRIVATE"
+            && uuid.test(call.id) && Number.isFinite(Date.parse(call.recordingArchive?.importedAt ?? "")));
+          const importedAt = archive?.recordingArchive?.importedAt;
+          callbacks.current.onArchiveChange(creditId, archive && importedAt ? { creditId, eventId: archive.id, importedAt } : null);
+        }
         const signature = JSON.stringify(items.filter(item => closedStates.has(item.status)).map(item =>
           [item.id, item.status, item.communicationOutcome, item.completedAt]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
         const previousResults = observedResults.current;
@@ -166,7 +173,11 @@ export default function CreditWelcomeVoiceResult({ creditId, endpoint, scopeVers
             error: false, message: requestMessage(lookup.status) });
         }
       })
-      .catch(() => { if (!controller.signal.aborted) setRead({ creditId, revision, items: [], error: "No se pudo consultar la bienvenida por voz. Intenta actualizarla." }); });
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        callbacks.current.onArchiveChange?.(creditId, null);
+        setRead({ creditId, revision, items: [], error: "No se pudo consultar la bienvenida por voz. Intenta actualizarla." });
+      });
     return () => controller.abort();
   }, [creditId, revision, apiEndpoint, storageScope]);
   useEffect(() => { callbacks.current.onBusyChange?.(busy || Boolean(currentRequest?.pending && !currentRequest.eventId)); }, [busy, currentRequest?.pending, currentRequest?.eventId]);
