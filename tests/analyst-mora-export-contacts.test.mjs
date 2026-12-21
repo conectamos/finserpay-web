@@ -113,6 +113,8 @@ test("cuotas vencidas cuenta el plan real incluso con abonos parciales y no divi
     [{ abonos: [{ valor: 50000, fechaAbono: now }] }, 2, 150000],
     [{ abonos: [{ valor: 150000, fechaAbono: now }] }, 1, 50000],
     [{ abonos: [{ valor: 200000, fechaAbono: now }] }, 0, 0],
+    [{ fechaProximoPago: new Date("2026-10-17T00:00:00Z") }, 1, 100000],
+    [{ abonos: [{ valor: 150000, fechaAbono: now }], fechaProximoPago: new Date("2026-10-17T00:00:00Z") }, 0, 0],
     [{ abonos: [{ valor: 1000000, fechaAbono: now }] }, 0, 0],
     [{ pazYSalvoEmitidoAt: now }, 0, 0],
     [{ estado: "CANCELADO" }, 0, 0],
@@ -125,6 +127,8 @@ test("cuotas vencidas cuenta el plan real incluso con abonos parciales y no divi
     assert.equal(result.valorVencido, amount, JSON.stringify(patch));
     assert.deepEqual(source, before);
   }
+  assert.equal(api.moraCreditSummary(credit(), new Date("2026-09-17T16:00:00Z")).cuotasVencidas, 0, "una cuota que vence hoy aún no está en mora");
+  assert.equal(api.moraCreditSummary(credit(), new Date("2026-09-18T16:00:00Z")).cuotasVencidas, 1);
 });
 
 test("ambas exportaciones enriquecen en lote solo la selección filtrada y la lista ordinaria nunca lee contactos", async () => {
