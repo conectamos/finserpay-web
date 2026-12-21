@@ -107,8 +107,8 @@ function mock() {
   return { make, client: make(keys), env, calls, data, replies, document, roadmap };
 }
 
-test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
-  const { client, data, calls, replies } = mock();
+function incompleteFaceFixture() {
+  const fixture = mock();
   const contactAt = Date.now() - 25 * 60 * 60_000;
   const approvedNoticeAt = contactAt + 50_000;
   const exactOcr = { ...ocr, name: person.name, surname: "PEÑA" };
@@ -120,8 +120,13 @@ test("una aprobación incompleta solo acredita que se puede solicitar una captur
     ...ok, date: contactAt + 2000, identificationCardData: exactOcr,
     identificationCardFront: "https://evidence.invalid/final-front?temporary",
   };
-  const incomplete = { ...data, code: face.code, platform: "whatsapp", phone: contact.phone,
+  const incomplete = { ...fixture.data, code: face.code, platform: "whatsapp", phone: contact.phone,
     finish: true, ocrData: exactOcr, attempts: [failed, approved] };
+  return { ...fixture, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete };
+}
+
+test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
+  const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete } = incompleteFaceFixture();
   const inspect = () => client.inspectIncompleteApprovedFace(whatsappFace, contactAt, approvedNoticeAt);
   replies["GET /veriface"] = incomplete;
   assert.equal(await inspect(), true);
@@ -164,6 +169,61 @@ test("una aprobación incompleta solo acredita que se puede solicitar una captur
   }
   replies["GET /veriface"] = incomplete;
   await assert.rejects(client.inspectIncompleteApprovedFace({ ...whatsappFace, phone: "+573000000001" },
+    contactAt, approvedNoticeAt), /AUCO_MISMATCH/);
+  assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code &&
+    call.headers.Authorization === keys.puk));
+});
+
+test("la evidencia para revisión del portal fija el frente nuevo, reverso y selfie con procedencia estable", async () => {
+  const fixture = incompleteFaceFixture();
+  const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved } = fixture;
+  const frontError = { key: "ID_FRONT", error: "error_identification_not_document" };
+  const first = { ...failed, similarity: 91, errorMessages: [frontError] };
+  const incomplete = { ...fixture.incomplete, attempts: [first, approved] };
+  const inspect = () => client.inspectPortalApprovedFace(whatsappFace, contactAt, approvedNoticeAt);
+  replies["GET /veriface"] = incomplete;
+  const proof = await inspect();
+  assert.match(proof.digest, /^[a-f0-9]{64}$/);
+  assert.equal(proof.firstAttemptAt, first.date);
+  assert.equal(proof.lastAttemptAt, approved.date);
+  assert.deepEqual(Object.keys(proof).sort(), ["digest", "firstAttemptAt", "lastAttemptAt"]);
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+
+  replies["GET /veriface"] = { ...incomplete, attempts: [
+    { ...approved, identificationCardFront: approved.identificationCardFront.replace("?temporary", "?rotated") },
+    { ...first, photo: first.photo.replace("?temporary", "?renewed") },
+  ] };
+  assert.equal((await inspect()).digest, proof.digest);
+  for (const changed of [
+    { hash: "other-authenticated-validation" },
+    { attempts: [{ ...first, date: first.date + 1 }, approved] },
+    { attempts: [{ ...first, photo: "https://evidence.invalid/other-photo" }, approved] },
+    { attempts: [{ ...first, errorMessages: [{ ...frontError, error: "error_identification_not_identification" }] }, approved] },
+  ]) {
+    replies["GET /veriface"] = { ...incomplete, ...changed };
+    assert.notEqual((await inspect()).digest, proof.digest);
+  }
+
+  for (const changed of [
+    { status: "INVALIDATED" }, { emailValidated: keys.creator }, { alerts: [{ code: "GUARDIAN" }] },
+    { attempts: [failed, approved] },
+    { attempts: [{ ...first, errorMessages: [{ ...frontError, key: "ID_BACK" }] }, approved] },
+    { attempts: [{ ...first, errorMessages: [frontError, frontError] }, approved] },
+    { attempts: [{ ...first, identificationCardData: null }, approved] },
+    { attempts: [{ ...first, identificationCardData: { ...exactOcr, documentNumber: "200.000.000" } }, approved] },
+    { attempts: [{ ...first, identificationCardData: { ...exactOcr, name: "ANA PÉREZ" } }, approved] },
+    { attempts: [{ ...first, identificationCardBack: null }, approved] },
+    { attempts: [{ ...first, photo: null }, approved] },
+    { attempts: [{ ...first, photo: first.identificationCardBack.replace("?temporary", "?different") }, approved] },
+    { attempts: [first, { ...approved, identificationCardFront: first.identificationCardFront }] },
+    { attempts: [first, { ...approved, date: first.date - 1 }] },
+  ]) {
+    replies["GET /veriface"] = { ...incomplete, ...changed };
+    assert.equal(await inspect(), null);
+  }
+  replies["GET /veriface"] = incomplete;
+  assert.equal(await client.inspectPortalApprovedFace(whatsappFace, contactAt + 1001, approvedNoticeAt), null);
+  await assert.rejects(client.inspectPortalApprovedFace({ ...whatsappFace, phone: "+573000000001" },
     contactAt, approvedNoticeAt), /AUCO_MISMATCH/);
   assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code &&
     call.headers.Authorization === keys.puk));

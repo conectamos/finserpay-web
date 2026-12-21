@@ -1009,6 +1009,99 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     }
   });
 
+  await t.test("la revisión del portal deja constancia nominal y reserva un solo folio", async () => {
+    const { incomplete } = await setupAdditionalCapture();
+    await restart((await inspect()).proof);
+    const pending = await processRow();
+    const captured = record.openReceipt(pending);
+    const at = Date.now();
+    const eventKey = await addCleanApproval(pending, at);
+    const held = await evidence.writeReceipt(prisma, pending, "REVIEW", captured);
+    const providerProof = { digest: record.digest("prueba del portal"), firstAttemptAt: captured.contactAuthorizedAt,
+      lastAttemptAt: Math.max(captured.contactAuthorizedAt + 1, at) };
+    let evidenceNow = providerProof;
+    let alertBeforeApproval = false;
+    let sends = 0;
+    const pdf = Buffer.from("%PDF-TEST");
+    const { transition } = await load("auco/flow");
+    const api = {
+      inspectPortalApprovedFace: async (input, contactAt, noticeAt) => {
+        assert.equal(input.code, captured.face);
+        assert.equal(input.reference, captured.destination.reference);
+        assert.equal(input.phone, captured.destination.phone);
+        assert.equal(contactAt, captured.contactAuthorizedAt);
+        assert.equal(noticeAt, at);
+        return evidenceNow;
+      },
+      uploadDocument: async input => {
+        assert.equal((await processRow()).state, "SIGN_RESERVED");
+        assert.equal(input.phone, captured.destination.phone);
+        assert.deepEqual(input.pdf, pdf);
+        sends++;
+        return { code: "E".repeat(10), signerId: "11" };
+      },
+    };
+    const portal = compile("portal-evidence", {
+      "server-only": {}, "node:crypto": crypto, "node:util": await import("node:util"),
+      "@/lib/prisma": { default: prisma }, "@/lib/credit-amortization-contract": contract,
+      "@/lib/credit-approval-errors": errors,
+      "@/lib/firmaseguro-storage": { tryAcquireSolicitudOperationLock: async () => {
+        if (locked) return null;
+        locked = true;
+        return { release: async () => { locked = false; } };
+      } },
+      "./client": { createAucoCreditClient: () => api },
+      "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
+      "./draft": { prepare: async () => ({ ...currentPrepared, fingerprint: record.fingerprint(await draftRow()) }) },
+      "./evidence": evidence, "./record": record,
+      "./server": { confirmOrganization: async () => {
+        if (alertBeforeApproval) await addHistoricalInvalidation(incomplete.faceHash);
+      }, recheckAucoReview: async (draftId, reviewer) => {
+        assert.equal(draftId, id);
+        assert.equal(reviewer, actor);
+        const row = await processRow();
+        const approved = record.openReceipt(row);
+        assert.equal(row.state, "FACE_APPROVED");
+        assert.equal(approved.portalFace.actorId, actor);
+        assert.equal(approved.portalFace.eventKey, eventKey);
+        assert.equal(approved.portalFace.sourceRevision, held.revision);
+        assert.equal(approved.portalFace.approvedNoticeAt, at);
+        assert.deepEqual(approved.faceRestart, captured.faceRestart);
+        assert.equal(await evidence.hasPortalFaceNotice(prisma,row,approved.portalFace),true);
+        return transition({ row, receipt: approved, actorId: actor, action: "refresh",
+          draft: { ...currentPrepared, fingerprint: record.fingerprint(await draftRow()), render: async () => ({
+            bytes: pdf, sha256: record.digest(pdf), fileName: "folio.pdf", folio: currentPrepared.snapshot.aucoFolio, position: [],
+          }) } }, {
+          api, whatsapp: true, authorize: async () => {},
+          save: (item, state, data) => evidence.writeReceipt(prisma,item,state,data),
+          alerted: item => evidence.hasAlerts(prisma,item,approved.faceRestart),
+          verify: async () => assert.fail("Todavía no existe firma"),
+        });
+      } },
+    }, { process, Error, Date });
+    const offer = await portal.inspectAucoPortalEvidence(id,actor);
+    assert.equal(offer.available,true);
+    assert.equal(offer.suffix, captured.destination.phone.slice(-4));
+    await assert.rejects(portal.confirmAucoPortalEvidence(id,actor,offer.proof,oldFace), /código o la evidencia/);
+    await assert.rejects(portal.confirmAucoPortalEvidence(id,actor+1,offer.proof,captured.face), /código o la evidencia/);
+    evidenceNow={ ...providerProof,digest:record.digest("cambio posterior") };
+    await assert.rejects(portal.confirmAucoPortalEvidence(id,actor,offer.proof,captured.face), /código o la evidencia/);
+    evidenceNow=providerProof;
+    alertBeforeApproval=true;
+    await assert.rejects(portal.confirmAucoPortalEvidence(id,actor,offer.proof,captured.face), /código o la evidencia/);
+    assert.equal((await processRow()).state,"REVIEW");
+    assert.equal(sends,0);
+    await db.query(`DELETE FROM "AucoWebhookInbox" WHERE status='INVALIDATED' AND "processHash"=$1`,[incomplete.faceHash]);
+    alertBeforeApproval=false;
+    const fresh=await portal.inspectAucoPortalEvidence(id,actor);
+    const result=await portal.confirmAucoPortalEvidence(id,actor,fresh.proof,captured.face);
+    assert.equal(result.state,"SIGN_PENDING");
+    assert.equal(sends,1);
+    await assert.rejects(portal.confirmAucoPortalEvidence(id,actor,fresh.proof,captured.face));
+    assert.equal(sends,1);
+    assert.equal((await portal.inspectAucoPortalEvidence(id,actor)).available,false);
+  });
+
   await t.test("la invitación sin capturas y la vencida admiten un único envío con la misma solicitud", async () => {
     for (const phase of ["FACE_PENDING", "BLOCKED"]) {
       await setup({}, phase);

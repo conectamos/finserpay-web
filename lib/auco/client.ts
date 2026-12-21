@@ -613,17 +613,17 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return retry ? { ...retry, readSurname: retry.registeredSurname, reason: "SELFIE_RETRY" } : null;
   }
 
-  async function inspectIncompleteApprovedFace(input: FaceQuery, contactAt: number, approvedNoticeAt: number): Promise<boolean> {
+  async function readIncompleteApprovedFace(input: FaceQuery, contactAt: number, approvedNoticeAt: number) {
     if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
         !Number.isSafeInteger(approvedNoticeAt) || approvedNoticeAt < contactAt ||
-        approvedNoticeAt > Date.now() + 60_000) return false;
+        approvedNoticeAt > Date.now() + 60_000) return null;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
     const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
     if (data.status !== "APPROVED" || (data.finish ?? data.finished) !== true ||
         (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
         (data.emailValidated != null && data.emailValidated !== "") || !quiet(data) || !empty(data.errorMessages) ||
-        typeof data.hash !== "string" || !data.hash.trim() || !Array.isArray(data.attempts) || data.attempts.length !== 2) return false;
+        typeof data.hash !== "string" || !data.hash.trim() || !Array.isArray(data.attempts) || data.attempts.length !== 2) return null;
 
     const [failed, approved] = data.attempts.map(object).sort((a, b) => attemptTime(a.date) - attemptTime(b.date));
     const failedAt = attemptTime(failed.date);
@@ -633,10 +633,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         !Number.isSafeInteger(failedAt) || !Number.isSafeInteger(approvedAt) ||
         failedAt < contactAt || approvedAt <= failedAt || approvedAt > approvedNoticeAt + 60_000 ||
         !Array.isArray(errors) || !errors.length || !errors.every(error => quiet(object(error)) && captureError(error)) ||
-        !empty(approved.errorMessages)) return false;
+        !empty(approved.errorMessages)) return null;
 
     if (!hasFaceImage(approved.identificationCardFront) || approved.identificationCardBack != null || approved.photo != null ||
-        ![failed.identificationCardFront, failed.identificationCardBack, failed.photo].every(hasFaceImage)) return false;
+        ![failed.identificationCardBack, failed.photo].every(hasFaceImage) ||
+        (failed.identificationCardFront != null && !hasFaceImage(failed.identificationCardFront))) return null;
 
     const exactReading = (value: unknown) => {
       if (value == null) return false;
@@ -646,11 +647,42 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         [reading.givenNames, reading.surname, reading.fullName].every(field => typeof field === "string" && field.trim()) &&
         matchesOcrName(reading, input.name, input.documentNumber, data.name);
     };
-    // References are checked for shape only. This result can authorize a
-    // new capture, never approve identity using the earlier attempt.
-    return exactReading(data.ocrData) && exactReading(approved.identificationCardData) &&
-      [data.identificationCardData, failed.identificationCardData, failed.ocrData, approved.ocrData]
-        .every(reading => reading == null || exactReading(reading));
+    if (!exactReading(data.ocrData) || !exactReading(approved.identificationCardData) ||
+        ![data.identificationCardData, failed.identificationCardData, failed.ocrData, approved.ocrData]
+          .every(reading => reading == null || exactReading(reading))) return null;
+    return { hash: data.hash, failed, approved, failedAt, approvedAt, errors };
+  }
+
+  async function inspectIncompleteApprovedFace(input: FaceQuery, contactAt: number, approvedNoticeAt: number): Promise<boolean> {
+    const result = await readIncompleteApprovedFace(input, contactAt, approvedNoticeAt);
+    // This result can only authorize a new capture.
+    return !!result && hasFaceImage(result.failed.identificationCardFront);
+  }
+
+  async function inspectPortalApprovedFace(input: FaceQuery, contactAt: number, approvedNoticeAt: number):
+    Promise<{ digest: string; firstAttemptAt: number; lastAttemptAt: number } | null> {
+    const result = await readIncompleteApprovedFace(input, contactAt, approvedNoticeAt);
+    if (!result) return null;
+    const { hash, failed, approved, failedAt, approvedAt, errors } = result;
+    if (errors.length !== 1 || captureError(errors[0]) !== "ID_FRONT" ||
+        (failed.identificationCardData == null && failed.ocrData == null)) return null;
+    const paths = [failed.identificationCardFront, failed.identificationCardBack, failed.photo, approved.identificationCardFront]
+      .map(value => {
+        if (value == null) return null;
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      });
+    const present = paths.filter(path => path !== null);
+    if (new Set(present).size !== present.length) return null;
+
+    // This fingerprint identifies the provider's evidence for the reviewer.
+    // The API does not confirm whether AUCO accepted photos across attempts.
+    const digest = createHash("sha256").update(JSON.stringify([
+      "finser.auco.portal-approved-face.v1", creator, input.reference, input.code, input.phone,
+      input.documentNumber, canonicalName(input.name), hash, contactAt, approvedNoticeAt,
+      [failedAt, object(errors[0]).error, ...paths.slice(0, 3)], [approvedAt, paths[3]],
+    ])).digest("hex");
+    return { digest, firstAttemptAt: failedAt, lastAttemptAt: approvedAt };
   }
 
   async function inspectFaceRestart(
@@ -1033,7 +1065,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
-    uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectPortalApprovedFace, uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

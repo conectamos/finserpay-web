@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, matchesGrant, matchesManualFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
+import { digest, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -146,6 +146,14 @@ export async function transition(input:{
   };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
+    if (receipt.portalFace) {
+      const proof = receipt.contactAuthorizedAt ? await readProvider(ports.api.inspectPortalApprovedFace(
+        { ...person, code: receipt.face }, receipt.contactAuthorizedAt, receipt.portalFace.approvedNoticeAt,
+      )) : null;
+      if (matchesPortalFace(row, receipt, proof)) return true;
+      if (row.state !== "REVIEW") await move("REVIEW");
+      return false;
+    }
     if (receipt.manualFace) {
       // A resolved webhook alone cannot authorize either dispatch or delivery.
       // Re-read the same manual decision and bind its proof to the sealed receipt.

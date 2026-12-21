@@ -5,6 +5,7 @@ import type { AucoNameParts } from "./client";
 export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FACE_APPROVED" |
   "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
 type Grant = { hash: string; expires: number };
+export type PortalFaceProof = { digest: string; firstAttemptAt: number; lastAttemptAt: number };
 export type Receipt = {
   fingerprint: string;
   startedAt: number;
@@ -57,6 +58,10 @@ export type Receipt = {
   manualFace?: {
     eventKey: string; digest: string; sourceRevision: number; validatedAt: number;
     priorIdentityAt?: number;
+  };
+  // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
+  portalFace?: PortalFaceProof & {
+    actorId: number; sourceRevision: number; reviewedAt: number; eventKey: string; approvedNoticeAt: number;
   };
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.
@@ -134,6 +139,36 @@ export function matchesManualFace(row: Row, receipt: Receipt, proof: {
       proof.lastAttemptAt !== decision.priorIdentityAt || decision.priorIdentityAt > decision.validatedAt)) return false;
   return receipt.identityAt === (decision.priorIdentityAt ?? decision.validatedAt);
 }
+
+export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceProof | null) {
+  const decision = receipt.portalFace;
+  const restart = receipt.faceRestart;
+  const capture = restart?.additionalCapture;
+  const contactAt = receipt.contactAuthorizedAt;
+  if (!decision || !proof || !capture || !restart?.ocrManualKey || restart.technicalBlockKey ||
+      receipt.channel !== "whatsapp" || !receipt.destination || !receipt.face || !row.faceHash ||
+      receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || receipt.folioRedirect ||
+      digest("veriface:" + receipt.face) !== row.faceHash || capture.previousFaceHash === row.faceHash ||
+      restart.previousFaceHash === row.faceHash || restart.previousFaceHash === capture.previousFaceHash ||
+      restart.previousReference === receipt.destination.reference || capture.previousReference === receipt.destination.reference ||
+      !contactAt || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+      contactAt !== receipt.startedAt || contactAt !== capture.at) return false;
+
+  const { actorId, sourceRevision, reviewedAt, approvedNoticeAt, firstAttemptAt, lastAttemptAt } = decision;
+  const eventKey = digest(JSON.stringify(["auco-v1", "veriface", row.faceHash, "APPROVED", true, "", false]));
+  if (!Number.isSafeInteger(actorId) || actorId <= 0 || !Number.isSafeInteger(sourceRevision) ||
+      !Number.isSafeInteger(capture.previousRevision) || sourceRevision !== capture.previousRevision + 3 ||
+      sourceRevision >= row.revision || decision.eventKey !== eventKey ||
+      ![reviewedAt, approvedNoticeAt, firstAttemptAt, lastAttemptAt].every(Number.isSafeInteger) ||
+      approvedNoticeAt < contactAt || reviewedAt < approvedNoticeAt || reviewedAt > Date.now() + 60_000 ||
+      reviewedAt >= contactAt + 86_400_000 || firstAttemptAt < contactAt || firstAttemptAt >= lastAttemptAt ||
+      lastAttemptAt > approvedNoticeAt + 60_000 || lastAttemptAt > reviewedAt + 60_000 ||
+      receipt.identityAt !== lastAttemptAt) return false;
+
+  return /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest &&
+    proof.firstAttemptAt === firstAttemptAt && proof.lastAttemptAt === lastAttemptAt;
+}
+
 export function newGrant(ms: number, deadline: number) {
   const token = randomBytes(32).toString("base64url");
   return { token, grant: { hash:digest(token), expires:Math.min(Date.now()+ms, deadline) } };

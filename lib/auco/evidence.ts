@@ -95,6 +95,18 @@ export async function previousIdentityHasAlert(db:Db,faceHash:string) {
   return row?.found!==false;
 }
 
+export async function hasPortalFaceNotice(db:Db, row:Row, decision:NonNullable<Receipt["portalFace"]>) {
+  if (!row.faceHash || !/^[a-f0-9]{64}$/.test(decision.eventKey) ||
+      !Number.isSafeInteger(decision.approvedNoticeAt)) return false;
+  const [notice]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='APPROVED'
+      AND finished IS TRUE AND NOT "needsReview" AND "eventKey"=$2
+      AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AS ok
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,
+    row.faceHash,decision.eventKey,new Date(decision.approvedNoticeAt));
+  return notice?.ok===true;
+}
+
 export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"]) {
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
@@ -160,6 +172,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     snapshot.clienteDocumento!==documentNumber||snapshot.clienteNombre!==fullName||
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
+    (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`

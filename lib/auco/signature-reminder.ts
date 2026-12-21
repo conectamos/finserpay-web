@@ -7,9 +7,9 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
+import { hasAlerts, hasPortalFaceNotice, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
-import { digest, fingerprint, matchesManualFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, matchesManualFace, matchesPortalFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
@@ -98,7 +98,11 @@ async function inspect(id: number) {
   }
   const api = createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
-  if (receipt.manualFace) {
+  if (receipt.portalFace) {
+    if (!await hasPortalFaceNotice(prisma, row, receipt.portalFace)) return invalid;
+    const proof = await api.inspectPortalApprovedFace({ ...person, code: face }, contactAuthorizedAt, receipt.portalFace.approvedNoticeAt);
+    if (!matchesPortalFace(row, receipt, proof)) return invalid;
+  } else if (receipt.manualFace) {
     if (!matchesManualFace(row, receipt, await api.inspectManualFace({ ...person, code: face }))) return invalid;
   } else {
     const parts = receipt.partialFace && !surnameReview ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
@@ -168,6 +172,7 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, added ? receipt.faceRestart?.previousFaceHash : undefined,
       redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
     if ((redirect || added) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
+    if (receipt.portalFace && !await hasPortalFaceNotice(tx, row, receipt.portalFace)) throw changed();
     return update(tx);
   }) : update(prisma));
   if (!saved || saved.revision !== row.revision + 1) throw changed();
