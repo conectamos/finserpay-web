@@ -88,7 +88,7 @@ export async function verifyPriorFolioCancellation(row: Row, receipt: Receipt, a
   if (transfer?.status !== "CANCELLED") return false;
   const { originalRow, source } = restoreFolioRedirectSource(row, receipt);
   const input = providerInput(originalRow, source);
-  return !!input && await api.confirmCancellation(input, transfer.at);
+  return !!input && await api.confirmCancellation(input, transfer.at, true);
 }
 
 async function inspect(id: number) {

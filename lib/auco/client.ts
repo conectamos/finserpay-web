@@ -926,7 +926,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (reply.message !== "OK" || Object.keys(reply).length !== 1) throw Error("AUCO_REMINDER_UNCERTAIN");
   }
 
-  async function checkCancellation(input: DocumentQuery, cancelled: boolean, requestedAt?: number) {
+  async function checkCancellation(input: DocumentQuery, cancelled: boolean, requestedAt?: number, authenticatedAck = false) {
     if (!isWhatsApp(input.channel, input.phone)) return false;
     const { data, nested, signer } = await readBoundDocument(input, true);
     const status = cancelled ? "REJECTED" : "CREATED";
@@ -944,8 +944,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         (trail.data.status != null && trail.data.status !== status)) return false;
     const allowed = new Set(["NOTIFICATION_SIGN", "NOTIFICATION_FAILED_SIGN", "REMINDER_SIGN",
       "PARTICIPANT_READ", "READ_PARTICIPANT"]);
-    const terminal = cancelled ? trail.events.at(-1) : undefined;
-    const activity = cancelled ? trail.events.slice(0, -1) : trail.events;
+    const lastEvent = trail.events.at(-1);
+    const terminal = cancelled && lastEvent?.action === "CANCEL_SIGN" ? lastEvent : undefined;
+    const activity = terminal ? trail.events.slice(0, -1) : trail.events;
     const now = Date.now();
     let previous = 0;
     for (const event of activity) {
@@ -956,6 +957,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       previous = time;
     }
     if (!cancelled) return true;
+    // The API can acknowledge cancellation without adding an Archive event.
+    // Reuse this evidence only when the caller has the authenticated write acknowledgment.
+    if (!terminal) return authenticatedAck === true && requestedAt !== undefined && signer.status === "NOTIFICATION" &&
+      (trail.signer.status == null || trail.signer.status === "NOTIFICATION");
     const cancelledAt = attemptTime(terminal?.timestamp);
     return terminal?.action === "CANCEL_SIGN" && terminal.platform === "ARCHIVE" &&
       terminal.participant === "ARCHIVE" && terminal.by === creator && Number.isSafeInteger(cancelledAt) &&
@@ -966,9 +971,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return checkCancellation(input, false);
   }
 
-  async function confirmCancellation(input: DocumentQuery, requestedAt?: number): Promise<boolean> {
+  async function confirmCancellation(input: DocumentQuery, requestedAt?: number, authenticatedAck = false): Promise<boolean> {
     if (requestedAt !== undefined && (!Number.isSafeInteger(requestedAt) || requestedAt <= 0)) throw Error("AUCO_INPUT");
-    return checkCancellation(input, true, requestedAt);
+    if (requestedAt !== undefined && requestedAt > Date.now()) return false;
+    return checkCancellation(input, true, requestedAt, authenticatedAck);
   }
 
   async function cancelUnsignedDocument(input: DocumentQuery): Promise<true> {
@@ -982,7 +988,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const errors = object(reply.errors);
     if (reply.success !== 1 || errors.cant !== 0 ||
         (errors.documents !== undefined && (!Array.isArray(errors.documents) || errors.documents.length !== 0)) ||
-        !await confirmCancellation(input, requestedAt)) throw Error("AUCO_CANCEL_UNCERTAIN");
+        !await confirmCancellation(input, requestedAt, true)) throw Error("AUCO_CANCEL_UNCERTAIN");
     return true;
   }
 

@@ -177,7 +177,7 @@ test("no cancela firmas hechas o rechazadas, historiales ambiguos ni un folio de
 
 test("una cancelación ambigua no ocasiona un segundo POST y se puede comprobar por lectura", async () => {
   const fixtures = [
-    ({ document }) => { document.status = "REJECTED"; return { success: 1, errors: { cant: 0 } }; },
+    ({ document }) => { document.status = "REJECTED"; return { success: 1, errors: { cant: 0, documents: [doc.code] } }; },
     () => ({ success: 0, errors: { cant: 1, documents: [doc.code] } }),
     () => { throw Error("Timeout simulado"); },
   ];
@@ -195,6 +195,35 @@ test("una cancelación ambigua no ocasiona un segundo POST y se puede comprobar 
     assert.equal(await client.confirmCancellation(whatsappDoc), true);
     assert.equal(calls.filter(call => call.method === "POST").length, 1);
   }
+});
+
+test("acepta la respuesta de Stage sin CANCEL_SIGN solo después de un ACK autenticado", async () => {
+  const { client, replies, document, roadmap, calls, notice, cancelEvent } = await cancellationFixture();
+  delete roadmap.participants[0].phone;
+  delete document.signProfile[0].role;
+  roadmap.activityLog = [];
+  const requestedAt = Date.now();
+  replies["POST /document/cancel"] = () => {
+    document.status = "REJECTED";
+    return { success: 1, errors: { cant: 0, documents: [] } };
+  };
+  assert.equal(await client.cancelUnsignedDocument(whatsappDoc), true);
+  assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt), false);
+  assert.equal(await client.confirmCancellation(whatsappDoc, undefined, true), false);
+  assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt, true), true);
+  assert.equal(await client.confirmCancellation(whatsappDoc, Date.now() + 5000, true), false);
+  roadmap.activityLog = [notice];
+  assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt, true), true);
+  for (const action of ["PARTICIPANT_SIGN", "PARTICIPANT_REJECT", "REACTIVATION_SIGN"]) {
+    roadmap.activityLog = [notice, { ...notice, action }];
+    assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt, true), false);
+  }
+  roadmap.activityLog = [];
+  document.signProfile[0].status = "REJECT";
+  assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt, true), false);
+  roadmap.activityLog = [notice, cancelEvent()];
+  assert.equal(await client.confirmCancellation(whatsappDoc, requestedAt), true);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
 });
 
 test("un rechazo previo solo admite lectura y firma inequívocas posteriores del mismo WhatsApp", async()=>{

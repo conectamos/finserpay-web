@@ -33,7 +33,7 @@ function compileService(dependencies) {
   });
   const exports = {};
   runInNewContext(outputText, {
-    exports, Buffer, process,
+    exports, Buffer, Error, process,
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), "Dependencia inesperada " + name);
       return dependencies[name];
@@ -114,14 +114,20 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
   const { draft, receipt, prepared } = draftFixture();
   const { id } = draft;
   const calls = [];
+  const readbacks = [];
   let locked = false, beforeReserve, duringCancel, cancellationConfirmed, newInvitation;
+  let preflightConflict, documentResult, signatureTrail;
   async function setup() {
     calls.length = 0;
+    readbacks.length = 0;
     transactionQueries.length = 0;
     beforeReserve = undefined;
     duringCancel = undefined;
     cancellationConfirmed = true;
     newInvitation = true;
+    preflightConflict = false;
+    documentResult = { status: "CREATED", signerStatus: "PENDING", signerId: receipt.signature.signerId };
+    signatureTrail = { signed: false, review: false, priorRejection: false };
     assert.equal(locked, false);
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
@@ -138,16 +144,39 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
       assert.equal(input.originalSha256, receipt.original.sha);
       assert.equal(input.signerId, receipt.signature.signerId);
       assert.equal(input.phone, previousPhone);
-      return true;
+      return documentResult.status !== "FINISH";
     },
     async cancelUnsignedDocument(input) {
-      calls.push("cancelar");
       assert.equal(input.code, folioCode);
       assert.equal(locked, true);
       assert.equal((await processRow()).state, "REVIEW");
       assert.equal((await current()).folioRedirect.status, "RESERVED");
+      if (preflightConflict) throw Error("AUCO_CANCEL_CONFLICT");
+      calls.push("cancelar");
       await duringCancel?.();
       return cancellationConfirmed;
+    },
+    async getDocument(input) {
+      readbacks.push("folio");
+      assert.equal(input.code, folioCode);
+      assert.equal(input.signerId, receipt.signature.signerId);
+      assert.equal(input.originalSha256, receipt.original.sha);
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.name, receipt.fullName);
+      assert.equal(input.reference, reference);
+      assert.equal(input.phone, previousPhone);
+      assert.equal(input.email, receipt.email);
+      assert.equal(input.channel, "whatsapp");
+      return documentResult;
+    },
+    async getRoadmap(input) {
+      readbacks.push("historial");
+      assert.equal(input.code, folioCode);
+      assert.equal(input.signerId, receipt.signature.signerId);
+      assert.equal(input.identityAt, receipt.identityAt);
+      assert.equal(input.phone, previousPhone);
+      assert.equal(input.channel, "whatsapp");
+      return signatureTrail;
     },
     async confirmCancellation(input, at) {
       assert.equal(input.code, folioCode);
@@ -193,6 +222,19 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
   });
   const inspect = () => service.inspectAucoFolioRedirect(id, actor);
   const send = (proof, analyst = actor) => service.redirectAucoFolio(id, analyst, proof, newPhone);
+
+  async function assertRestoredSignature(original) {
+    const row = await processRow();
+    assert.equal(row.state, "SIGN_PENDING");
+    assert.equal(row.revision, original.revision + 2);
+    assert.equal(row.processUuid, original.processUuid);
+    assert.equal(row.docHash, original.docHash);
+    assert.equal(row.faceHash, original.faceHash);
+    assert.equal(row.completedAt, null);
+    assert.deepEqual(record.openReceipt(row), receipt);
+    const audit = (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows;
+    assert.deepEqual(audit.map(entry => entry.state), ["SIGN_PENDING", "REVIEW", "SIGN_PENDING"]);
+  }
 
   await t.test("solo una confirmación simultánea cancela el folio y pide otra validación", async () => {
     const original = await setup();
@@ -262,6 +304,56 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
     assert.equal((await inspect()).available, false);
     await assert.rejects(send(offer.proof), error => error.status === 409);
     assert.deepEqual(calls, ["cancelar"]);
+    assert.deepEqual(readbacks, ["folio"]);
+  });
+
+  await t.test("si AUCO confirma que el cliente firmó durante la cancelación, restaura el folio para verificar la firma existente", async () => {
+    for (const transportError of [false, true]) {
+      const original = await setup();
+      cancellationConfirmed = false;
+      const offer = await inspect();
+      duringCancel = () => {
+        documentResult = { ...documentResult, status: "FINISH", signerStatus: "FINISH" };
+        signatureTrail = { ...signatureTrail, signed: true };
+        if (transportError) throw Error("Conexión interrumpida");
+      };
+
+      await assert.rejects(send(offer.proof), error => error.status === 409 && /Verifica la firma existente/.test(error.message));
+      await assertRestoredSignature(original);
+      assert.equal((await inspect()).available, false);
+      await assert.rejects(send(offer.proof), error => error.status === 409);
+      assert.deepEqual(calls, ["cancelar"]);
+      assert.deepEqual(readbacks, ["folio", "historial"]);
+    }
+  });
+
+  await t.test("una firma con un firmante distinto o un historial que requiere revisión no restaura el folio", async () => {
+    for (const differentSigner of [false, true]) {
+      await setup();
+      const offer = await inspect();
+      cancellationConfirmed = false;
+      duringCancel = () => {
+        documentResult = { status: "FINISH", signerStatus: "FINISH", signerId: differentSigner ? "02" : receipt.signature.signerId };
+        signatureTrail = { ...signatureTrail, signed: true, review: true };
+      };
+
+      await assert.rejects(send(offer.proof), error => error.status === 502);
+      assert.equal((await processRow()).state, "REVIEW");
+      assert.equal((await current()).folioRedirect.status, "RESERVED");
+      assert.deepEqual(calls, ["cancelar"]);
+      assert.deepEqual(readbacks, differentSigner ? ["folio"] : ["folio", "historial"]);
+    }
+  });
+
+  await t.test("el conflicto detectado antes de cancelar devuelve el folio al trámite de firma", async () => {
+    const original = await setup();
+    const offer = await inspect();
+    preflightConflict = true;
+    await assert.rejects(send(offer.proof), error => error.status === 409);
+    await assertRestoredSignature(original);
+    await assert.rejects(send(offer.proof), error => error.status === 409);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(readbacks, []);
   });
 
   await t.test("si el proveedor no confirma la nueva validación, conserva la cancelación sin reenviar", async () => {
