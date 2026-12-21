@@ -78,6 +78,22 @@ function validHistory(row: Row, receipt: Receipt, states: string[]) {
     if (history.pop() !== "SIGN_RESERVED" || history.pop() !== "FACE_APPROVED") return false;
   }
   const restart = receipt.faceRestart;
+  if (restart?.additionalCapture) {
+    const additional=restart.additionalCapture;
+    const prefix=history.slice(0,restart.previousRevision-1);
+    const suffix=history.slice(restart.previousRevision-1);
+    const expected=["REVIEW","FACE_RESERVED","FACE_PENDING","REVIEW","FACE_RESERVED","FACE_PENDING"];
+    return !!restart.ocrManualKey && !restart.technicalBlockKey &&
+      Number.isSafeInteger(restart.previousRevision) && restart.previousRevision>=3 &&
+      additional.previousRevision===restart.previousRevision+3 &&
+      Number.isSafeInteger(additional.actorId) && additional.actorId>0 && additional.at===receipt.startedAt &&
+      additional.at===receipt.contactAuthorizedAt &&
+      !!receipt.destination && additional.previousReference!==receipt.destination.reference &&
+      restart.previousReference!==receipt.destination.reference && restart.previousFaceHash!==row.faceHash &&
+      additional.previousFaceHash!==row.faceHash && !!restart.previousSealed && !!additional.previousSealed &&
+      prefix.length%2===0 && prefix.every((state,index)=>state===(index%2===0?"FACE_RESERVED":"FACE_PENDING")) &&
+      suffix.length===expected.length && suffix.every((state,index)=>state===expected[index]);
+  }
   if (restart) {
     const index = restart.previousRevision - 1;
     if (!Number.isSafeInteger(index) || index < 1 || history[index + 1] !== "FACE_RESERVED" ||
@@ -103,6 +119,7 @@ export async function resumeManualFace(
       (recheckedBy !== undefined && (!Number.isSafeInteger(recheckedBy) || recheckedBy <= 0))) return null;
   const existing = row.docHash !== null;
   const redirect = receipt.folioRedirect;
+  const additional=receipt.faceRestart?.additionalCapture;
   if (redirect && (redirect.status !== "CANCELLED" || existing)) return null;
   if (existing ? !["SIGN_PENDING", "REVIEW"].includes(row.state) :
       !["FACE_PENDING", "REVIEW", "BLOCKED"].includes(row.state)) return null;
@@ -139,7 +156,7 @@ export async function resumeManualFace(
   // The current manual notice is still unresolved. The SQL above checks
   // current notices; here only check the previous invitations and folio.
   const historical = { ...row, faceHash: null };
-  if (redirect && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
+  if ((redirect || additional) && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
   const proof = await api.inspectManualFace({ reference, code: receipt.face, channel: "whatsapp", phone,
     documentNumber: receipt.documentNumber, name: receipt.fullName });
   if (!proof) return null;
@@ -157,8 +174,8 @@ export async function resumeManualFace(
     // Serialize with the inbox on both active hashes. Re-read on a fresh
     // snapshot after locking, without holding a transaction over network I/O.
     await lockAucoNotices(tx, [row.faceHash, row.docHash, redirect?.sourceFaceHash, redirect?.sourceDocHash,
-      redirect ? receipt.faceRestart?.previousFaceHash : null]);
-    if (redirect && await hasAlerts(tx, historical, receipt.faceRestart, redirect)) return null;
+      redirect || additional ? receipt.faceRestart?.previousFaceHash : null, additional?.previousFaceHash]);
+    if ((redirect || additional) && await hasAlerts(tx, historical, receipt.faceRestart, redirect)) return null;
     const [live] = await tx.$queryRawUnsafe<Candidate[]>(eligible + " FOR UPDATE OF d,p,v", ...args);
     if (!live || !isDeepStrictEqual(live, candidate) || Date.now() >= deadline) return null;
     const [saved] = await tx.$queryRawUnsafe<Row[]>(`

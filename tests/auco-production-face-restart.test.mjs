@@ -525,7 +525,11 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     CREATE TABLE "Credito" (id integer PRIMARY KEY);
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, "estado" text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
-      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz);
+      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz,
+      "closedAt" timestamptz, "closedReason" text);
+    CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
+    CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);
+    CREATE TABLE "FirmaSeguroDraftDispatch" ("draftId" integer);
   `);
   for (const file of ["setup-auco-webhook.sql", "setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
@@ -552,6 +556,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let finalProviderReady = true;
   let expectedPhone = receipt.phone;
   let finalBlockChecks = 0;
+  let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
   async function setup(change = {}, phase = "REVIEW") {
     calls.length = 0;
     locked = providerFailure = closeBeforeReservation = alertBeforeReservation = false;
@@ -565,6 +570,10 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     finalProviderReady = true;
     expectedPhone = receipt.phone;
     finalBlockChecks = 0;
+    expectedIncomplete = undefined;
+    incompleteReady = true;
+    duringAuthorization = undefined;
+    clockOffset = 0;
     await db.exec('TRUNCATE "CreditoBorrador", "AucoFactoryAudit", "AucoFactoryProcess", "AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","estado","currentStep","clienteDocumento","imei","payload")
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
@@ -587,6 +596,18 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     return key;
   }
   const api = {
+    async inspectIncompleteApprovedFace(input, contactAt, approvedNoticeAt) {
+      assert.ok(expectedIncomplete, "La verificación adicional solo consulta la captura aprobada incompleta");
+      assert.equal(input.code, expectedIncomplete.face);
+      assert.equal(input.phone, expectedIncomplete.destination.phone);
+      assert.equal(input.reference, expectedIncomplete.destination.reference);
+      assert.equal(input.channel, "whatsapp");
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.name, receipt.fullName);
+      assert.equal(contactAt, expectedIncomplete.contactAuthorizedAt);
+      assert.equal(approvedNoticeAt, expectedIncomplete.approvedNoticeAt);
+      return incompleteReady;
+    },
     async inspectFaceRestart(input, source, reportOcrMismatch, requireFinalBlock) {
       assert.ok(source === expectedSource || (historyFallback && source === "CAPTURE_HISTORY") ||
         (ocrMismatch && source === "OCR_RECAPTURE"), source);
@@ -631,17 +652,208 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     "./config": { productionAucoEnabled: () => true, productionKeys: () => ({ whatsapp: true }) },
     "./draft": { prepare: async () => prepared },
     "./server": { confirmOrganization: async () => {
+      await duringAuthorization?.();
       if (closeBeforeReservation) await db.query('UPDATE "CreditoBorrador" SET "estado"=$1', ["CERRADO"]);
       if (removeNoticesBeforeReservation) await db.exec('DELETE FROM "AucoWebhookInbox"');
       if (alertBeforeReservation) await db.query(`INSERT INTO "AucoWebhookInbox"
         ("eventKey","kind","processHash","status","finished","needsReview")
         VALUES ($1,'veriface',$2,'BLOCKED',true,true)`, [record.digest("alerta tardía"), (await processRow()).faceHash]);
     } },
-  }, { process, Error });
+  }, { process, Error, Date: class extends Date { static now() { return Date.now() + clockOffset; } } });
   const inspect = () => service.inspectAucoFaceRestart(id, actor);
   const restart = (proof, user = actor) => service.restartAucoFace(id, user, proof);
   const restartAlternate = (proof, options = {}) =>
     service.restartAucoFace(id, options.actor ?? actor, proof, options.phone ?? alternatePhone);
+
+  async function addCleanApproval(row, approvedAt = Date.now()) {
+    const key = record.digest(JSON.stringify(["auco-v1", "veriface", row.faceHash, "APPROVED", true, "", false]));
+    await db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+      VALUES ($1,'veriface',$2,'APPROVED',true,false,$3)`, [key, row.faceHash, new Date(approvedAt)]);
+    return key;
+  }
+
+  const addHistoricalInvalidation = hash => db.query(`INSERT INTO "AucoWebhookInbox"
+    ("eventKey","kind","processHash","status","finished","needsReview")
+    VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("invalidación tardía:" + hash), hash]);
+
+  async function setupAdditionalCapture() {
+    const first = await setup();
+    expectedSource = "CAPTURE_HISTORY";
+    ocrMismatch = true;
+    await db.exec('DELETE FROM "AucoWebhookInbox"');
+    const technical = record.digest("finser.auco.capture-block.v1:" + first.faceHash + ":1");
+    const manual = record.digest("finser.auco.manual-face.v1:" + first.faceHash);
+    await db.query(`INSERT INTO "AucoWebhookInbox"
+      ("eventKey","kind","processHash","status","finished","needsReview","receivedAt") VALUES
+      ($1,'veriface',$3,'BLOCKED',true,true,now()-interval '2 seconds'),
+      ($2,'veriface',$3,'VALIDATED',true,true,now()-interval '1 second')`, [technical, manual, first.faceHash]);
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    assert.equal((await restart(offer.proof)).state, "FACE_PENDING");
+    assert.equal(calls.length, 1);
+    const pending = await processRow();
+    const prior = record.openReceipt(pending);
+    assert.equal(prior.faceRestart.ocrManualKey, manual);
+    const approvedAt = Date.now();
+    const approvedKey = await addCleanApproval(pending, approvedAt);
+    const incomplete = await evidence.writeReceipt(prisma, pending, "REVIEW", prior);
+    expectedIncomplete = { ...prior, approvedNoticeAt: approvedAt };
+    providerCode = "D".repeat(16);
+    calls.length = 0;
+    return { first, incomplete, prior, approvedKey, technical, manual };
+  }
+
+  await t.test("una captura aprobada incompleta admite un solo intento adicional después del recobro por OCR", async () => {
+    const { first, incomplete, prior, approvedKey, technical, manual } = await setupAdditionalCapture();
+    clockOffset = 25 * 60 * 60 * 1000;
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    assert.equal(offer.suffix, prior.destination.phone.slice(-4));
+    assert.equal(offer.allowAlternatePhone, undefined);
+    await assert.rejects(restartAlternate(offer.proof), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+
+    const attempts = await Promise.allSettled([restart(offer.proof), restart(offer.proof)]);
+    assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(attempts.find(result => result.status === "fulfilled").value.state, "FACE_PENDING");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phone, prior.destination.phone);
+    assert.notEqual(calls[0].reference, prior.destination.reference);
+    const latest = await processRow();
+    const captured = record.openReceipt(latest);
+    assert.equal(latest.state, "FACE_PENDING");
+    assert.equal(latest.docHash, null);
+    assert.equal(latest.processUuid, first.processUuid);
+    assert.equal(captured.identityAt, undefined);
+    assert.equal(captured.signature, undefined);
+    assert.deepEqual(captured.snapshot, prior.snapshot);
+    const { additionalCapture, ...previousRestart } = captured.faceRestart;
+    assert.deepEqual(previousRestart, prior.faceRestart);
+    assert.equal(additionalCapture.previousFaceHash, incomplete.faceHash);
+    assert.equal(additionalCapture.previousReference, prior.destination.reference);
+    assert.equal(additionalCapture.previousRevision, incomplete.revision);
+    assert.equal(additionalCapture.previousSealed, incomplete.sealed);
+    assert.equal(additionalCapture.approvedEventKey, approvedKey);
+    assert.equal(additionalCapture.actorId, actor);
+    assert.equal(additionalCapture.at, captured.contactAuthorizedAt);
+    const notices = await db.query(`SELECT "eventKey" FROM "AucoWebhookInbox" ORDER BY "receivedAt"`);
+    assert.deepEqual(notices.rows.map(row => row.eventKey), [technical, manual, approvedKey]);
+    assert.equal(await evidence.hasAlerts(prisma, latest, captured.faceRestart), false);
+
+    await addCleanApproval(latest, captured.contactAuthorizedAt + 1);
+    await evidence.writeReceipt(prisma, latest, "REVIEW", captured);
+    assert.equal((await inspect()).available, false);
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    assert.equal(calls.length, 1);
+    await addHistoricalInvalidation(incomplete.faceHash);
+    assert.equal(await evidence.hasAlerts(prisma, latest, captured.faceRestart), true);
+  });
+
+  await t.test("la captura adicional conserva los bloqueos por evidencia, borrador alterado y avisos concurrentes", async () => {
+    for (const [label, change] of [
+      ["respuesta sin evidencia suficiente", () => { incompleteReady = false; }],
+      ["aprobación con alerta", () => db.exec(`UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE status='APPROVED'`)],
+      ["aprobaciones duplicadas", () => db.query(`INSERT INTO "AucoWebhookInbox"
+        ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+        SELECT $1,kind,"processHash",status,finished,"needsReview","receivedAt"
+        FROM "AucoWebhookInbox" WHERE status='APPROVED'`, [record.digest("aprobación duplicada")])],
+      ["borrador modificado", () => db.exec(`UPDATE "CreditoBorrador" SET "payload"="payload" || '{"clienteTelefono":"3100000008"}'::jsonb`)],
+      ["borrador vencido", () => db.exec(`UPDATE "CreditoBorrador" SET "expiresAt"=now()-interval '1 minute'`)],
+      ["WhatsApp de captura cambiado", async () => {
+        const row = await processRow();
+        const previous = record.openReceipt(row);
+        const sealed = record.sealReceipt(row, { ...previous, destination: { ...previous.destination, phone: "+573100000008" } });
+        await db.query('UPDATE "AucoFactoryProcess" SET sealed=$1', [sealed]);
+      }],
+    ]) {
+      await setupAdditionalCapture();
+      const offer = await inspect();
+      assert.equal(offer.available, true);
+      await change();
+      const prior = await processRow();
+      assert.equal((await inspect()).available, false, label);
+      await assert.rejects(restart(offer.proof), /solicitud cambió/, label);
+      assert.equal(calls.length, 0);
+      assert.deepEqual(await processRow(), prior);
+    }
+
+    const { incomplete } = await setupAdditionalCapture();
+    const offer = await inspect();
+    await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1 WHERE status='APPROVED'`, [record.digest("aviso diferente")]);
+    await assert.rejects(restart(offer.proof), /solicitud cambió/, "la prueba anterior está ligada al aviso de aprobación original");
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), incomplete);
+
+    for (const source of ["first", "incomplete"]) {
+      const rows = await setupAdditionalCapture();
+      const offer = await inspect();
+      assert.equal(offer.available, true);
+      duringAuthorization = () => addHistoricalInvalidation(rows[source].faceHash);
+      await assert.rejects(restart(offer.proof), /solicitud cambió/);
+      assert.equal(calls.length, 0);
+      assert.deepEqual(await processRow(), rows.incomplete);
+      assert.equal((await inspect()).available, false);
+    }
+  });
+
+  await t.test("el intento adicional no acepta un código reutilizado de ninguna de las dos capturas previas", async () => {
+    for (const previousCode of [oldFace, newFace]) {
+      await setupAdditionalCapture();
+      const { proof } = await inspect();
+      providerCode = previousCode;
+      await assert.rejects(restart(proof), error => error.code === "AUCO_FACE_RESTART_UNCERTAIN");
+      const row = await processRow();
+      assert.equal(row.state, "REVIEW");
+      assert.equal(row.faceHash, null);
+      assert.equal(row.docHash, null);
+      assert.equal((await inspect()).available, false);
+      assert.equal(calls.length, 1);
+    }
+  });
+
+  await t.test("la decisión manual del nuevo intento exige ambas capturas anteriores sin alertas nuevas", async () => {
+    const hooks = await load("auco/production-webhook");
+    const { resumeManualFace } = compile("manual-face", {
+      "server-only": {}, "node:util": await import("node:util"), "@/lib/prisma": { default: prisma },
+      "@/lib/credit-amortization-contract": contract,
+      "./record": record, "./evidence": evidence, "./production-webhook": hooks,
+    });
+    for (const withAlert of [false, true]) {
+      const { incomplete } = await setupAdditionalCapture();
+      const { proof } = await inspect();
+      assert.equal((await restart(proof)).state, "FACE_PENDING");
+      const row = await processRow();
+      const value = record.openReceipt(row);
+      const key = hooks.manualFaceKey(row.faceHash);
+      await db.query(`INSERT INTO "AucoWebhookInbox"
+        ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'veriface',$2,'VALIDATED',true,true)`, [key, row.faceHash]);
+      const decision = { digest: record.digest("validación manual de la tercera captura"),
+        firstAttemptAt: value.contactAuthorizedAt, lastAttemptAt: value.contactAuthorizedAt };
+      const result = await resumeManualFace(row, value, prepared, {
+        inspectManualFace: async input => {
+          assert.equal(input.code, value.face);
+          assert.equal(input.reference, value.destination.reference);
+          assert.equal(input.phone, value.destination.phone);
+          return decision;
+        },
+      }, async () => { if (withAlert) await addHistoricalInvalidation(incomplete.faceHash); }, key);
+      const [notice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [key])).rows;
+      if (withAlert) {
+        assert.equal(result, null);
+        assert.deepEqual(await processRow(), row);
+        assert.equal(notice.needsReview, true);
+      } else {
+        assert.equal(result.row.state, "FACE_APPROVED");
+        assert.equal(result.receipt.manualFace.eventKey, key);
+        assert.equal(result.receipt.manualFace.digest, decision.digest);
+        assert.deepEqual(result.receipt.faceRestart, value.faceRestart);
+        assert.equal(notice.needsReview, false);
+      }
+      assert.equal(calls.length, 1);
+    }
+  });
 
   await t.test("la invitación sin capturas y la vencida admiten un único envío con la misma solicitud", async () => {
     for (const phase of ["FACE_PENDING", "BLOCKED"]) {

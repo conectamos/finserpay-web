@@ -51,7 +51,7 @@ async function inspect(id: number) {
     WHERE p."draftId"=$1 AND ${openDraft} AND ${pending}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
-  if ((receipt.faceRestart?.technicalBlockKey || receipt.folioRedirect) &&
+  if ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.folioRedirect) &&
       await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect)) return invalid;
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
@@ -163,9 +163,11 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     ) SELECT * FROM reserved`, row.draftId, row.draftVersion, sealed, row.revision,
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
   const redirect = receipt.folioRedirect;
-  const [saved] = await (technicalBlockKey || redirect ? prisma.$transaction(async tx => {
-    await lockAucoNotices(tx, [previousFaceHash, redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
-    if (redirect && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
+  const added = receipt.faceRestart?.additionalCapture;
+  const [saved] = await (technicalBlockKey || redirect || added ? prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, added ? receipt.faceRestart?.previousFaceHash : undefined,
+      redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
+    if ((redirect || added) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
     return update(tx);
   }) : update(prisma));
   if (!saved || saved.revision !== row.revision + 1) throw changed();

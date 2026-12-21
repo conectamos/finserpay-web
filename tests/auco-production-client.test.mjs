@@ -107,6 +107,68 @@ function mock() {
   return { make, client: make(keys), env, calls, data, replies, document, roadmap };
 }
 
+test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
+  const { client, data, calls, replies } = mock();
+  const contactAt = Date.now() - 25 * 60 * 60_000;
+  const approvedNoticeAt = contactAt + 50_000;
+  const exactOcr = { ...ocr, name: person.name, surname: "PEÑA" };
+  const failed = {
+    ...whatsappAttempt, successful: false, date: contactAt + 1000, identificationCardData: exactOcr,
+    errorMessages: [{ key: "FACE", error: "error_photo_not_face" }],
+  };
+  const approved = {
+    ...ok, date: contactAt + 2000, identificationCardData: exactOcr,
+    identificationCardFront: "https://evidence.invalid/final-front?temporary",
+  };
+  const incomplete = { ...data, code: face.code, platform: "whatsapp", phone: contact.phone,
+    finish: true, ocrData: exactOcr, attempts: [failed, approved] };
+  const inspect = () => client.inspectIncompleteApprovedFace(whatsappFace, contactAt, approvedNoticeAt);
+  replies["GET /veriface"] = incomplete;
+  assert.equal(await inspect(), true);
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  replies["GET /veriface"] = { ...incomplete, attempts: [approved, failed] };
+  assert.equal(await inspect(), true);
+  assert.equal(await client.inspectIncompleteApprovedFace(whatsappFace, contactAt, contactAt - 1), false);
+  assert.equal(await client.inspectIncompleteApprovedFace(face, contactAt, approvedNoticeAt), false);
+
+  for (const patch of [
+    { status: "INVALIDATED" }, { status: "BLOCKED" }, { finish: false }, { finished: false },
+    { emailValidated: keys.creator }, { alert: { code: "GUARDIAN" } }, { alerts: ["UNEXPECTED"] },
+    { signals: [{ severity: "ALERT" }] }, { errorMessages: [{ key: "FACE", error: "alert_fraud" }] },
+    { ocrData: null }, { ocrData: { ...exactOcr, documentNumber: "200.000.000" } },
+    { identificationCardData: { ...exactOcr, surname: "PÉREZ" } },
+  ]) {
+    replies["GET /veriface"] = { ...incomplete, ...patch };
+    assert.equal(await inspect(), false, JSON.stringify(patch));
+  }
+
+  for (const attempts of [
+    [failed, approved, approved], [failed], [{ ...failed, successful: true }, approved],
+    [{ ...failed, date: contactAt - 1 }, approved], [failed, { ...approved, date: failed.date }],
+    [failed, { ...approved, date: failed.date - 1 }],
+    [failed, { ...approved, date: approvedNoticeAt + 60_001 }],
+    [{ ...failed, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }, approved],
+    [{ ...failed, errorMessages: [{ ...failed.errorMessages[0], alert: "GUARDIAN" }] }, approved],
+    [{ ...failed, ocrData: { ...exactOcr, documentNumber: "200.000.000" } }, approved],
+    [failed, { ...approved, alert: { code: "GUARDIAN" } }],
+    [failed, { ...approved, errorMessages: failed.errorMessages }],
+    [failed, { ...approved, identificationCardData: null }],
+    [failed, { ...approved, identificationCardData: { ...exactOcr, name: "ANA PÉREZ" } }],
+    [failed, { ...approved, ocrData: { ...exactOcr, documentNumber: "200.000.000" } }],
+    [failed, { ...approved, identificationCardFront: "http://evidence.invalid/unsafe-front" }],
+    [failed, { ...approved, identificationCardBack: whatsappAttempt.identificationCardBack }],
+    [failed, { ...approved, photo: whatsappAttempt.photo }],
+  ]) {
+    replies["GET /veriface"] = { ...incomplete, attempts };
+    assert.equal(await inspect(), false, JSON.stringify(attempts));
+  }
+  replies["GET /veriface"] = incomplete;
+  await assert.rejects(client.inspectIncompleteApprovedFace({ ...whatsappFace, phone: "+573000000001" },
+    contactAt, approvedNoticeAt), /AUCO_MISMATCH/);
+  assert.ok(calls.every(call => call.method === "GET" && call.url === api + "/veriface?code=" + face.code &&
+    call.headers.Authorization === keys.puk));
+});
+
 async function cancellationFixture() {
   const fixture = mock();
   await fixture.client.uploadDocument(whatsappUpload);

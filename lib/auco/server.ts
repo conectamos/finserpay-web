@@ -197,11 +197,14 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         const restart=data.faceRestart;
         const transfer=data.folioRedirect;
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
+        const guardAdditional=restart?.additionalCapture && (state==="SIGN_RESERVED" || state==="SIGNED");
         if (state==="SIGNED" && guardTransfer &&
             (!redirected || !await redirected.verifyPriorFolioCancellation(target,data,api))) throw Error("AUCO_CONFLICT");
-        if (!guardTransfer && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey)) return writeReceipt(prisma,target,state,data);
+        if (!guardTransfer && !guardAdditional && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey))
+          return writeReceipt(prisma,target,state,data);
         return prisma.$transaction(async tx=>{
-          await lockAucoNotices(tx,[restart?.previousFaceHash,transfer?.sourceDocHash,transfer?.sourceFaceHash,target.faceHash,target.docHash]);
+          await lockAucoNotices(tx,[restart?.previousFaceHash,restart?.additionalCapture?.previousFaceHash,
+            transfer?.sourceDocHash,transfer?.sourceFaceHash,target.faceHash,target.docHash]);
           if (await hasAlerts(tx,target,restart,transfer)) throw Error("AUCO_CONFLICT");
           return writeReceipt(tx,target,state,data);
         });
