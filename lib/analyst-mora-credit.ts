@@ -24,6 +24,12 @@ type MoraReferencePhones = {
   referenciaFamiliar1Telefono: string | null;
   referenciaFamiliar2Telefono: string | null;
 };
+type MoraReferenceContacts = MoraReferencePhones & {
+  referenciaFamiliar1Nombre: string | null;
+  referenciaFamiliar1Parentesco: string | null;
+  referenciaFamiliar2Nombre: string | null;
+  referenciaFamiliar2Parentesco: string | null;
+};
 
 type MoraCreditSummarySource = Prisma.CreditoGetPayload<{ select: typeof moraCreditSelect }> & Partial<MoraReferencePhones> & {
   producto?: MoraCreditProduct;
@@ -74,28 +80,40 @@ export async function readMoraCredit(id: number, includeInactive = false) {
   return { ...detail, ...references, producto: resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca) };
 }
 
-/** Reads only two contact scalars for the already-filtered export, never full snapshots. */
+/** Reads reference contact scalars for the filtered export, never full snapshots. */
 export async function readMoraCreditReferencePhones(creditIds: number[]) {
   const ids = [...new Set(creditIds.filter(id => Number.isSafeInteger(id) && id > 0))];
-  if (!ids.length) return new Map<number, MoraReferencePhones>();
-  const snapshotPhone = (index: 0 | 1) => `CASE
+  if (!ids.length) return new Map<number, MoraReferenceContacts>();
+  const referenceFields = ([0, 1] as const).flatMap(index => ([
+    { index, field: "telefono", key: `referenciaFamiliar${index + 1}Telefono` },
+    { index, field: "nombre", key: `referenciaFamiliar${index + 1}Nombre` },
+    { index, field: "parentesco", key: `referenciaFamiliar${index + 1}Parentesco` },
+  ]));
+  const trimmed = (value: string) => `NULLIF(BTRIM(${value},$2::text),'')`;
+  const snapshotValue = (index: 0 | 1, field: string) => trimmed(`CASE
     WHEN jsonb_typeof(credit."contratoSnapshot")='object'
       AND jsonb_typeof(credit."contratoSnapshot"->'cliente')='object'
       AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares}')='array'
       AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares,${index}}')='object'
-      AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares,${index},telefono}')='string'
-    THEN credit."contratoSnapshot"#>>'{cliente,referenciasFamiliares,${index},telefono}' END`;
-  const rows = await prisma.$queryRawUnsafe<Array<MoraReferencePhones & { id: number }>>(`SELECT credit."id",
-    COALESCE(NULLIF(BTRIM(${snapshotPhone(0)},$2::text),''),
-      NULLIF(BTRIM(draft."referenciaFamiliar1Telefono",$2::text),'')) AS "referenciaFamiliar1Telefono",
-    COALESCE(NULLIF(BTRIM(${snapshotPhone(1)},$2::text),''),
-      NULLIF(BTRIM(draft."referenciaFamiliar2Telefono",$2::text),'')) AS "referenciaFamiliar2Telefono"
+      AND jsonb_typeof(credit."contratoSnapshot"#>'{cliente,referenciasFamiliares,${index},${field}}')='string'
+    THEN credit."contratoSnapshot"#>>'{cliente,referenciasFamiliares,${index},${field}}' END`);
+  // Metadata follows the contact that supplied the phone. If neither source has
+  // a phone, retain a recorded snapshot contact before the latest draft contact.
+  const useSnapshot = (index: 0 | 1) => `(snapshot."referenciaFamiliar${index + 1}Telefono" IS NOT NULL
+    OR (draft."referenciaFamiliar${index + 1}Telefono" IS NULL
+      AND (snapshot."referenciaFamiliar${index + 1}Nombre" IS NOT NULL
+        OR snapshot."referenciaFamiliar${index + 1}Parentesco" IS NOT NULL)))`;
+  const resultColumns = referenceFields.map(({ index, field, key }) => field === "telefono"
+    ? `COALESCE(snapshot."${key}",draft."${key}") AS "${key}"`
+    : `CASE WHEN ${useSnapshot(index)} THEN snapshot."${key}" ELSE draft."${key}" END AS "${key}"`);
+  const rows = await prisma.$queryRawUnsafe<Array<MoraReferenceContacts & { id: number }>>(`SELECT credit."id",
+    ${resultColumns.join(",\n    ")}
     FROM "Credito" credit
     LEFT JOIN LATERAL (
-      SELECT CASE WHEN jsonb_typeof("payload"->'referenciaFamiliar1Telefono')='string'
-          THEN "payload"->>'referenciaFamiliar1Telefono' END AS "referenciaFamiliar1Telefono",
-        CASE WHEN jsonb_typeof("payload"->'referenciaFamiliar2Telefono')='string'
-          THEN "payload"->>'referenciaFamiliar2Telefono' END AS "referenciaFamiliar2Telefono"
+      SELECT ${referenceFields.map(({ index, field, key }) => `${snapshotValue(index, field)} AS "${key}"`).join(",\n        ")}
+    ) snapshot ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT ${referenceFields.map(({ key }) => `${trimmed(`CASE WHEN jsonb_typeof("payload"->'${key}')='string' THEN "payload"->>'${key}' END`)} AS "${key}"`).join(",\n        ")}
         FROM "CreditoBorrador" WHERE "creditoId"=credit."id"
         ORDER BY "updatedAt" DESC,"id" DESC LIMIT 1
     ) draft ON TRUE
@@ -103,6 +121,10 @@ export async function readMoraCreditReferencePhones(creditIds: number[]) {
   return new Map(rows.map(row => [row.id, {
     referenciaFamiliar1Telefono: referencePhone(row.referenciaFamiliar1Telefono),
     referenciaFamiliar2Telefono: referencePhone(row.referenciaFamiliar2Telefono),
+    referenciaFamiliar1Nombre: referencePhone(row.referenciaFamiliar1Nombre),
+    referenciaFamiliar1Parentesco: referencePhone(row.referenciaFamiliar1Parentesco),
+    referenciaFamiliar2Nombre: referencePhone(row.referenciaFamiliar2Nombre),
+    referenciaFamiliar2Parentesco: referencePhone(row.referenciaFamiliar2Parentesco),
   }]));
 }
 

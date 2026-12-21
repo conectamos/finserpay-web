@@ -11,6 +11,13 @@ const products = loadApprovalModule("lib/ally-payments-core.ts");
 const numbers = loadApprovalModule("lib/credit-display-number.ts");
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)) } });
 const paymentPlan = await jiti.import("../lib/credit-payment-plan.ts");
+function listComparable(items) {
+  return items.map(item => {
+    const row = { ...item };
+    for (const key of ["referenciaFamiliar1Nombre", "referenciaFamiliar1Parentesco", "referenciaFamiliar2Nombre", "referenciaFamiliar2Parentesco"]) delete row[key];
+    return row;
+  });
+}
 
 function source(id, patch = {}) {
   return {
@@ -118,7 +125,7 @@ test("cada estado financiero y prórrogas activas exportan exactamente todas las
     ["financialStatus=PAGADO", 2], ["financialStatus=ANULADO", 1], ["status=PRORROGA", 30]]) {
     const result = await f.service.exportCreditPortfolio(new URLSearchParams(`${query}&page=999`), now);
     assert.equal(result.items.length, count, query);
-    assert.deepEqual(plain(result.items), plain(await allPages(f.service, query)), query);
+    assert.deepEqual(plain(listComparable(result.items)), plain(await allPages(f.service, query)), query);
   }
   const overdue = await f.service.exportMoraPortfolio(new URLSearchParams(), now);
   assert.equal(overdue.items.length, 60, "la exportación previa conserva su alcance solo mora");
@@ -129,9 +136,9 @@ test("combina todos los filtros aplicados y conserva selecciones vacías sin amp
   const query = "q=CLIENTE%20SINTÉTICO&ally=2&responsible=7&minDays=19&maxDays=19&status=PRORROGA&followUp=2026-10-07&financialStatus=EN_MORA";
   const result = await f.service.exportCreditPortfolio(new URLSearchParams(query), now);
   assert.equal(result.items.length, 30);
-  assert.deepEqual(plain(result.items), plain(await allPages(f.service, query)));
+  assert.deepEqual(plain(listComparable(result.items)), plain(await allPages(f.service, query)));
   for (const search of ["q=0000061&financialStatus=AL_DIA", "q=0000061&financialStatus=EN_MORA", "ally=99", "responsible=99", "minDays=100", "status=PENDIENTE", "followUp=2026-10-09"]) {
-    assert.deepEqual(plain((await f.service.exportCreditPortfolio(new URLSearchParams(search), now)).items), plain(await allPages(f.service, search)), search);
+    assert.deepEqual(plain(listComparable((await f.service.exportCreditPortfolio(new URLSearchParams(search), now)).items)), plain(await allPages(f.service, search)), search);
   }
 });
 
@@ -147,7 +154,7 @@ test("las colas exportadas respetan grupos, acuerdos vencidos, estado financiero
     const exported = await f.service.exportCreditPortfolio(new URLSearchParams(query), now);
     assert.equal(exported.items.length, count, group);
     assert.ok(exported.items.every(item => item.estadoCartera === "EN_MORA"));
-    assert.deepEqual(plain(exported.items), plain(await allPages(f.service, query)), group);
+    assert.deepEqual(plain(listComparable(exported.items)), plain(await allPages(f.service, query)), group);
   }
   assert.equal((await f.service.exportCreditPortfolio(new URLSearchParams("followup=today&financialStatus=AL_DIA"), now)).items.length, 0);
   assert.equal((await f.service.exportCreditPortfolio(new URLSearchParams("followup=today&ally=2"), now)).items.length, 0);
