@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { join } from "node:path";
+import type { PdfReview } from "./record";
 
 const MB = 1024 * 1024;
 const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
@@ -83,8 +84,9 @@ function check(program: "auco-pki.py" | "auco-visible.mjs", inputs: Buffer[]) {
 
 export async function verifyAucoPdf(
   url: string, original: Buffer, code: string,
-  policy?: typeof POLICY, signer?: Signer,
+  policy?: typeof POLICY, signer?: Signer, onReview?: (reason: PdfReview) => void,
 ): Promise<Buffer | null> {
+  let review: PdfReview | undefined = "INTEGRITY";
   try {
     if (policy !== POLICY || !signer || !/^[1-9]\d{5,9}$/.test(signer.identification) ||
         !signer.name.trim() || signer.name.length > 200 || !/^[a-zA-Z0-9_-]{9,10}$/.test(code) ||
@@ -94,7 +96,9 @@ export async function verifyAucoPdf(
     const location = new URL(url);
     if (location.origin !== "https://documents.auco.ai" || location.protocol !== "https:" ||
         location.username || location.password || location.hash) return null;
+    review = "DOWNLOAD";
     const signed = await download(location, 24 * MB);
+    review = "INTEGRITY";
     if (!signed.subarray(0, 5).equals(Buffer.from("%PDF-"))) return null;
     const trust = await Promise.all(trustUrls.map(async address => {
       const bytes = await download(new URL(address), 5 * MB);
@@ -107,12 +111,17 @@ export async function verifyAucoPdf(
         proof.signedSha256 !== hash(signed)) return null;
 
     // Validate layout and identity only after establishing the signed envelope.
+    review = "CERTIFICATE_LAYOUT";
     const metadata = Buffer.from(JSON.stringify({ code, name: signer.name, identification: signer.identification }));
     const marks = await check("auco-visible.mjs", [original, signed, metadata]);
-    return marks?.policy === POLICY && marks.markedPages === 6 && marks.stampedPages === 6 &&
+    if (!(marks?.policy === POLICY && marks.markedPages === 6 && marks.stampedPages === 6 &&
       marks.certificatePages === 1 && marks.certificatePhoto === true && marks.signerMatched === true &&
-      marks.originalSha256 === proof.originalSha256 && marks.signedSha256 === proof.signedSha256 ? signed : null;
+      marks.originalSha256 === proof.originalSha256 && marks.signedSha256 === proof.signedSha256)) return null;
+    review = undefined;
+    return signed;
   } catch {
     return null;
+  } finally {
+    if (review) onReview?.(review);
   }
 }

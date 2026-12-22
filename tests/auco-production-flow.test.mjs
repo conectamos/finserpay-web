@@ -146,14 +146,20 @@ test("Ninguna señal parcial, alteración del titular o decisión dudosa genera 
   }
 });
 test("Fallar la integridad final impide avanzar y un QR nuevo revoca la sesión anterior",async()=>{
-  const {ports,run,start,share}=trial();
+  const {ports,run,start,share,state}=trial();
   const old=await start();
   const replacement=await share();
   await assert.rejects(run("continue",old),/AUCO_ACCESS/);
   const {session}=await run("redeem",replacement);
   await run("continue",session.token);
-  ports.verify=async()=>null;
-  assert.equal((await run("continue",session.token)).state,"REVIEW");
+  ports.verify=async(_url,_original,_code,_policy,_signer,onReview)=>{
+    onReview("CERTIFICATE_LAYOUT");
+    return null;
+  };
+  const failed=await run("continue",session.token);
+  assert.equal(failed.state,"REVIEW");
+  assert.equal(failed.pdfReview,"CERTIFICATE_LAYOUT");
+  assert.equal(state.receipt.pdfReview,"CERTIFICATE_LAYOUT");
   assert.equal((await run("refresh")).signed,false);
 });
 test("Un fallo temporal permite consultar de nuevo. La identidad contradictoria exige revisión y revoca el enlace",async()=>{

@@ -12,6 +12,28 @@ export async function hasAucoRequests(db: Reader) {
   return row?.installed === true;
 }
 
+export type AucoInboxIssue = "INVALIDATION" | "ALERT" | "SIGN_REJECT" | "SIGN_EXPIRED" | "MANUAL_FACE" | "CAPTURE_BLOCK" | "VERIFY_PDF";
+
+// This projection uses the same event keys as the authenticated receiver.
+// Unknown or adverse notices take precedence over a recoverable capture.
+export const aucoInboxIssueSql = `
+  (SELECT CASE min(CASE
+    WHEN w.kind='veriface' AND w.status='INVALIDATED' AND w.finished IS TRUE THEN 1
+    WHEN w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE AND w."needsReview"
+      AND w."eventKey"=encode(sha256(convert_to('finser.auco.manual-face.v1:'||w."processHash",'UTF8')),'hex') THEN 5
+    WHEN w.kind='veriface' AND w.status='BLOCKED' AND w.finished IS NOT NULL AND w."needsReview"
+      AND w."eventKey"=encode(sha256(convert_to('finser.auco.capture-block.v1:'||w."processHash"||':'||
+        CASE WHEN w.finished THEN '1' ELSE '0' END,'UTF8')),'hex') THEN 6
+    WHEN w.kind='document' AND w.status IN ('REJECT','REJECTED') THEN 3
+    WHEN w.kind='document' AND w.status='EXPIRED' THEN 4
+    WHEN w."needsReview" THEN 2
+    WHEN w.kind='document' AND w.status IN ('NOTIFICATION','FINISH') THEN 7
+    END)
+    WHEN 1 THEN 'INVALIDATION' WHEN 2 THEN 'ALERT' WHEN 3 THEN 'SIGN_REJECT'
+    WHEN 4 THEN 'SIGN_EXPIRED' WHEN 5 THEN 'MANUAL_FACE' WHEN 6 THEN 'CAPTURE_BLOCK'
+    WHEN 7 THEN 'VERIFY_PDF' END
+  FROM public."AucoWebhookInbox" w WHERE w."processHash" IN (p."faceHash",p."docHash"))`;
+
 // A single row per request. Only project state and dates, never receipts or identifiers.
 // This is for display and filtering only. Opening the PDF requires verified evidence.
 export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", analystDetail = false) {
@@ -21,19 +43,7 @@ export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", 
   // Only the analyst detail needs the reason. Never expose an event payload or provider code.
   const detail = !analystDetail || alias !== "draft" ? "" : `
       p."docHash" IS NOT NULL AS "hasDocument",
-      (SELECT CASE
-         WHEN w.kind='veriface' AND w.status='INVALIDATED' THEN 'INVALIDATION'
-         WHEN w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE THEN 'MANUAL_FACE'
-         WHEN w.kind='veriface' AND w.status='BLOCKED' THEN 'CAPTURE_BLOCK'
-         WHEN w.kind='document' AND w.status IN ('REJECT','REJECTED') THEN 'SIGN_REJECT'
-         WHEN w.kind='document' AND w.status='EXPIRED' THEN 'SIGN_EXPIRED'
-         WHEN w."needsReview" THEN 'ALERT'
-         ELSE 'VERIFY_PDF' END
-       FROM public."AucoWebhookInbox" w
-       WHERE w."processHash" IN (p."faceHash",p."docHash")
-         AND (w."needsReview" OR (w.kind='document' AND w.status IN ('NOTIFICATION','FINISH')))
-       ORDER BY w."needsReview" DESC, (w.status='INVALIDATED') DESC NULLS LAST,
-         (w.status='VALIDATED' AND w.finished IS TRUE) DESC NULLS LAST, w.status LIMIT 1) AS issue,`;
+      ${aucoInboxIssueSql} AS issue,`;
   return `LEFT JOIN (
     SELECT p."${key}", p."updatedAt", p."completedAt",${detail}
       CASE WHEN EXISTS (

@@ -86,6 +86,7 @@ test("la corrección de identidad exige evidencia, conserva el apellido verifica
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result" || name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };

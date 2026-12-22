@@ -57,6 +57,10 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     window: { setInterval: fn => {poll=fn;return 1;}, clearInterval() {poll=undefined;} },
     document: { get hidden(){ return !missing; }, addEventListener() {}, removeEventListener() {} },
     fetch: async (url, options = {}) => {
+      if (url.endsWith("/diagnostico")) {
+        assert.equal(options.method, "GET");
+        return response({}, false);
+      }
       requests.push({ url, method: options.method || "GET", ...options });
       if (url.endsWith("/firma/actualizar")) return sync({ url, options });
       if (url.endsWith("/revalidar")) return sync({ url, options, items });
@@ -72,6 +76,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: "ConfirmDialog" };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview" };

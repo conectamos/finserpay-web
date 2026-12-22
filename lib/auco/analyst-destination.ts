@@ -42,7 +42,8 @@ function canReplace(row: Selected, receipt?: Receipt) {
   if (row.creditoId != null || row.completedAt || row.ticketHash || row.mobileHash || row.docHash) return false;
   if (row.state === "READY") return !receipt && !row.faceHash;
   return row.state === "FACE_PENDING" && receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
-    !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey && !receipt.faceRestart?.technicalBlockKey && !receipt.identityAt &&
+    !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey &&
+    !receipt.faceRestart?.technicalBlockKey && !receipt.faceRestart?.expiredRenewal && !receipt.identityAt &&
     !receipt.signature && !receipt.verifyingSince && !receipt.original &&
     !receipt.signed && receipt.fingerprint === fingerprint(row) && Date.now() < receipt.startedAt + 86400000;
 }

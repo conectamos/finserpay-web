@@ -7,7 +7,7 @@ import { productionAucoEnabled, productionKeys, webhook, origin } from "./config
 import { authorizeAdvisor, prepare } from "./draft";
 import { aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
-import { digest, openReceipt, matchesGrant, type Row } from "./record";
+import { digest, openReceipt, matchesGrant, type Row, type PdfReview } from "./record";
 import { verifyAucoPdf } from "./verify";
 
 const sessionName="__Host-finser-auco";
@@ -197,11 +197,12 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         const restart=data.faceRestart;
         const transfer=data.folioRedirect;
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
-        const guardAdditional=restart?.additionalCapture && (state==="SIGN_RESERVED" || state==="SIGNED");
+        const guardRestart=(restart?.additionalCapture || restart?.expiredRenewal) &&
+          (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardFinal=data.finalFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         if (state==="SIGNED" && guardTransfer &&
             (!redirected || !await redirected.verifyPriorFolioCancellation(target,data,api))) throw Error("AUCO_CONFLICT");
-        if (!guardTransfer && !guardAdditional && !guardFinal && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey))
+        if (!guardTransfer && !guardRestart && !guardFinal && (state!=="SIGN_RESERVED" || !restart?.technicalBlockKey))
           return writeReceipt(prisma,target,state,data);
         return prisma.$transaction(async tx=>{
           await lockAucoNotices(tx,[restart?.previousFaceHash,restart?.additionalCapture?.previousFaceHash,
@@ -291,6 +292,12 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface",inval
   }
 }
 
+const aucoPdfReviewMessage: Record<PdfReview, string> = {
+  DOWNLOAD: "No se pudo descargar el PDF firmado de AUCO. Vuelve a verificar el mismo folio.",
+  INTEGRITY: "No se pudo comprobar la integridad o el sellado del PDF. Escala el folio existente si persiste.",
+  CERTIFICATE_LAYOUT: "No se pudieron comprobar las seis firmas o la evidencia visible del certificado. Escala el folio existente si persiste.",
+};
+
 export async function recheckAucoReview(id:number,actor:number) {
   if(!productionAucoEnabled() || !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(actor) || actor<=0)
     throw Error("AUCO_FORBIDDEN");
@@ -301,6 +308,7 @@ export async function recheckAucoReview(id:number,actor:number) {
     : result.state==="FACE_PENDING" ? "La validación facial sigue pendiente en AUCO."
     : result.verifying ? "AUCO está preparando el PDF. Espera la verificación antes de continuar."
     : result.state==="SIGN_PENDING" ? "AUCO recibió el folio para firma por WhatsApp. No repitas el envío."
+    : result.pdfReview ? aucoPdfReviewMessage[result.pdfReview]
     : result.state==="BLOCKED" && result.folio ? "El folio está bloqueado y no se pudo verificar el cierre. Revisa la trazabilidad en AUCO antes de continuar."
     : result.state==="BLOCKED" ? "El proceso está bloqueado en AUCO. Revisa las opciones disponibles para esta etapa."
     : result.state==="REVIEW" && result.folio ? "El folio sigue en revisión. Verifica el estado en AUCO antes de continuar."

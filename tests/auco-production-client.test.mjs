@@ -631,6 +631,48 @@ test("AucoFace por WhatsApp exige tres imágenes del mismo intento exitoso y OCR
   assert.ok(calls.slice(1).every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code));
 });
 
+test("renueva una invitación vencida solo si AUCO confirma que está sin uso", async () => {
+  const { client, calls, replies, data } = mock();
+  const contactAt = Date.parse("2026-01-01T10:20:00Z");
+  const expired = { ...data, platform: "whatsapp", phone: contact.phone, status: "EXPIRED", attempts: [], ocrData: null };
+  replies["GET /veriface"] = expired;
+  assert.equal(await client.inspectExpiredFaceRestart(whatsappFace, "UNUSED", contactAt), true);
+  for (const patch of [{ status: "INPROGRESS" }, { status: "INVALIDATED" }, { attempts: [ok] }, { ocrData: ocr },
+    { photo: whatsappAttempt.photo }, { alerts: ["FRAUD"] }, { signals: [{ code: "NOTE", severity: "INFO" }] }]) {
+    replies["GET /veriface"] = { ...expired, ...patch };
+    assert.equal(await client.inspectExpiredFaceRestart(whatsappFace, "UNUSED", contactAt), false);
+  }
+  replies["GET /veriface"] = { ...expired, phone: "+573000000001" };
+  await assert.rejects(client.inspectExpiredFaceRestart(whatsappFace, "UNUSED", contactAt), /AUCO_MISMATCH/);
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
+test("las invitaciones aprobadas con evidencia incompleta solo admiten otra captura ligada al aviso", async () => {
+  const { client, calls, replies, data } = mock();
+  const contactAt = Date.parse("2026-01-01T10:20:00Z");
+  const noticeAt = Date.parse("2026-01-01T10:32:00Z");
+  const first = { successful: false, date: "2026-01-01T10:22:00Z",
+    errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_identification" }] };
+  const approved = { ...whatsappAttempt, identificationCardBack: undefined, photo: undefined };
+  const incomplete = { ...data, platform: "whatsapp", phone: contact.phone, attempts: [approved, first],
+    signals: [{ code: "NOTE", severity: "INFO" }] };
+  const inspect = (patch = {}) => {
+    replies["GET /veriface"] = { ...incomplete, ...patch };
+    return client.inspectExpiredFaceRestart(whatsappFace, "INCOMPLETE", contactAt, noticeAt);
+  };
+  assert.equal(await inspect(), true);
+  for (const patch of [
+    { status: "VALIDATED" },
+    { attempts: [whatsappAttempt, first] },
+    { attempts: [approved, { ...first, date: "2026-01-01T10:19:00Z" }] },
+    { attempts: [approved, { ...first, ocrData: { ...ocr, documentNumber: "123456780" } }] },
+    { attempts: [{ ...approved, date: "2026-01-01T10:34:00Z" }, first] },
+    { signals: [{ code: "FRAUD", severity: "WARNING" }] },
+  ]) assert.equal(await inspect(patch), false);
+  assert.equal(await client.inspectExpiredFaceRestart(whatsappFace, "INCOMPLETE", contactAt), false);
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
 test("una lectura intermedia contradictoria solo permite repetir las fotos tras tres fallos técnicos de documento", async () => {
   const { client, calls, replies, data } = mock();
   const correct = { ...ocr, name: person.name, surname: "PEÑA", documentNumber: person.documentNumber };

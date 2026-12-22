@@ -108,6 +108,7 @@ for (const panel of ["imei", "signature"]) test(`el enlace contextual de ${panel
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: () => null };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
@@ -312,6 +313,7 @@ test("las gestiones se abren bajo demanda y la remisión firmada requiere revisi
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
@@ -496,6 +498,7 @@ test("FirmaSeguro permite corregir contacto y enviar una firma inicial sin antic
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
@@ -643,6 +646,7 @@ for (const platform of ["IPHONE", "ANDROID"]) for (const scenario of ["network",
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };

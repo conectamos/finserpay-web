@@ -21,15 +21,15 @@ function find(tree, type) {
   return [...(tree.type === type ? [tree.props] : []), ...find(tree.props.children, type)];
 }
 
-function mount(props = {}) {
-  const values = [], effects = [], requests = [], updates = [], busy = [];
+function mount(props = {}, renderComponent = (exports, input) => exports.AnalystAucoFaceRestart(input)) {
+  const values = [], effects = [], requests = [], updates = [], busy = [], copies = [];
   let cursor = 0, mapIndex = 0, view, clock = now;
   const jsx = (type, props) => ({ type, props });
   const react = {
     useState(initial) {
       const i = cursor++;
       if (!(i in values)) values[i] = initial;
-      return [values[i], next => { values[i] = next; }];
+      return [values[i], next => { values[i] = typeof next === "function" ? next(values[i]) : next; }];
     },
     useRef(initial) { return values[cursor++] ??= { current: initial }; },
     useEffect(effect, dependencies) {
@@ -44,12 +44,14 @@ function mount(props = {}) {
     react, "react/jsx-runtime": { jsx, jsxs: jsx }, "lucide-react": {},
     "@/app/_components/finser-ui": { Button: "Button", Input: "Input" },
     "@/app/_components/finser-confirm-dialog": { default: "ConfirmDialog" },
-    "./approval-operations.module.css": {}, "./auco-credit-reissue": {},
+    "@/app/_components/finser-support-link": { default: "SupportLink" },
+    "./approval-operations.module.css": { default: {} }, "./auco-credit-reissue": {},
     "./credit-welcome-voice-result": {}, "./centro/analyst-center": {},
   };
   const exports = {};
   runInNewContext(compiled, {
-    exports, AbortController, AbortSignal, Date: { now: () => clock }, Intl,
+    exports, AbortController, AbortSignal, Date: class extends Date { static now() { return clock; } }, Intl,
+    navigator: { clipboard: { async writeText(text) { copies.push(text); } } },
     require(name) {
       assert.ok(Object.hasOwn(deps, name), `Dependencia no registrada ${name}`);
       return deps[name];
@@ -65,7 +67,7 @@ function mount(props = {}) {
   function render() {
     cursor = 0;
     mapIndex = 0;
-    view = exports.AnalystAucoFaceRestart(input);
+    view = renderComponent(exports, input);
   }
   const button = text => find(view, "Button").find(node => node.children === text);
   const dialog = () => find(view, "ConfirmDialog")[0];
@@ -75,7 +77,9 @@ function mount(props = {}) {
   async function settle() { await setImmediate(); render(); }
   render();
   return {
-    requests, updates, busy, button, dialog, radio, phone, consent, render, settle,
+    requests, updates, busy, copies, button, dialog, radio, phone, consent, render, settle,
+    current: () => view,
+    setProps(next) { Object.assign(input, next); render(); },
     setTime: value => { clock = value; },
     reply: async (result, status = 200) => { requests.at(-1).reply(result, status); await settle(); },
     click(label) { button(label).onClick(); render(); },
@@ -83,6 +87,74 @@ function mount(props = {}) {
     unmount: () => effects.forEach(effect => effect.cleanup?.()),
   };
 }
+
+const diagnosis = { code: "FINAL_APPROVAL", title: "AUCO informó una aprobación",
+  detail: "Consulta la validación vinculada al expediente.", action: "revalidate" };
+
+test("la consulta de diagnóstico usa GET, descarta una respuesta de otro expediente y recarga el caso vigente", async () => {
+  const ui = mount({ scope: "D-42/estado" }, (exports, input) => exports.useAucoDiagnostic(input.draftId, input.scope));
+  assert.equal(ui.current().loading, true);
+  assert.equal(ui.requests[0].url, "/api/aprobaciones/centro/auco/42/diagnostico");
+  ui.setProps({ draftId: 43, scope: "D-43/estado" });
+  assert.equal(ui.requests[0].options.signal.aborted, true);
+  ui.requests[0].reply(diagnosis, 200);
+  await ui.settle();
+  assert.equal(ui.current().data, null);
+  await ui.reply({ ...diagnosis, title: "Diagnóstico del expediente vigente" });
+  assert.equal(ui.current().data.title, "Diagnóstico del expediente vigente");
+  ui.current().reload();
+  ui.render();
+  assert.equal(ui.current().data, null);
+  await ui.reply({ ...diagnosis, detail: "El proveedor devolvió el código 123456" });
+  assert.equal(ui.current().data, null);
+  assert.equal(ui.current().loading, false);
+  assert.deepEqual(ui.requests.map(({ url, options }) => [url, options.method, options.body]), [
+    ["/api/aprobaciones/centro/auco/42/diagnostico", "GET", undefined],
+    ["/api/aprobaciones/centro/auco/43/diagnostico", "GET", undefined],
+    ["/api/aprobaciones/centro/auco/43/diagnostico", "GET", undefined],
+  ]);
+
+  const reopened = mount({ scope: "D-42/estado" }, (exports, input) => exports.useAucoDiagnostic(input.draftId, input.scope));
+  await reopened.reply(diagnosis);
+  reopened.setProps({ draftId: null, scope: null });
+  reopened.setProps({ draftId: 42, scope: "D-42/estado" });
+  assert.equal(reopened.current().data, null);
+  assert.equal(reopened.current().loading, true);
+});
+
+test("el diagnóstico separa la incertidumbre de la ayuda y solo copia la referencia de la solicitud", async () => {
+  let refreshed = 0;
+  const support = { ...diagnosis, code: "UNCLEAR_EVIDENCE", action: "support" };
+  const ui = mount({ data: support, loading: false, onRefresh: () => { refreshed++; } },
+    (exports, input) => exports.AucoCaseDiagnostic(input));
+  assert.equal(find(ui.current(), "SupportLink")[0].supportMessage, undefined);
+  await ui.button("Copiar resumen").onClick();
+  ui.render();
+  assert.deepEqual(ui.copies, ["Solicitud D-42 · AUCO · UNCLEAR_EVIDENCE"]);
+  ui.setProps({ uncertain: true });
+  assert.equal(ui.button("Copiar resumen"), undefined);
+  assert.equal(find(ui.current(), "SupportLink").length, 0);
+  assert.doesNotMatch(ui.snapshot(), /informó una aprobación/);
+  assert.match(ui.snapshot(), /Resultado pendiente de confirmar/);
+  ui.click("Consultar solicitud");
+  assert.equal(refreshed, 1);
+  assert.equal(ui.requests.length, 0);
+});
+
+test("la recomendación destaca una captura ofrecida sin saltarse la confirmación de fecha", async () => {
+  const ui = mount({ recommended: true });
+  const title = "Nuevo intento de validación";
+  await ui.reply({ available: false });
+  assert.equal(ui.button(title), undefined);
+  ui.click("Actualizar opciones");
+  await ui.reply({ ...offer, firstPaymentChange: { previous: "2027-01-02", next: "2027-01-17" } });
+  assert.equal(ui.button(title).variant, "primary");
+  ui.click(title);
+  assert.match(ui.dialog().description, /2 de enero de 2027.*17 de enero de 2027.*cliente aceptó/);
+  assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "GET"]);
+  ui.dialog().onConfirm();
+  assert.deepEqual(JSON.parse(ui.requests.at(-1).options.body), { proof: offer.proof, confirm: true, confirmedFirstPaymentDate: "2027-01-17" });
+});
 
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);

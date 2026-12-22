@@ -120,6 +120,7 @@ export async function resumeManualFace(
   const existing = row.docHash !== null;
   const redirect = receipt.folioRedirect;
   const additional=receipt.faceRestart?.additionalCapture;
+  const historicalRestart=redirect || additional || receipt.faceRestart?.expiredRenewal;
   if (redirect && (redirect.status !== "CANCELLED" || existing)) return null;
   if (existing ? !["SIGN_PENDING", "REVIEW"].includes(row.state) :
       !["FACE_PENDING", "REVIEW", "BLOCKED"].includes(row.state)) return null;
@@ -156,7 +157,7 @@ export async function resumeManualFace(
   // The current manual notice is still unresolved. The SQL above checks
   // current notices; here only check the previous invitations and folio.
   const historical = { ...row, faceHash: null };
-  if ((redirect || additional) && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
+  if (historicalRestart && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
   const proof = await api.inspectManualFace({ reference, code: receipt.face, channel: "whatsapp", phone,
     documentNumber: receipt.documentNumber, name: receipt.fullName });
   if (!proof) return null;
@@ -174,8 +175,8 @@ export async function resumeManualFace(
     // Serialize with the inbox on both active hashes. Re-read on a fresh
     // snapshot after locking, without holding a transaction over network I/O.
     await lockAucoNotices(tx, [row.faceHash, row.docHash, redirect?.sourceFaceHash, redirect?.sourceDocHash,
-      redirect || additional ? receipt.faceRestart?.previousFaceHash : null, additional?.previousFaceHash]);
-    if ((redirect || additional) && await hasAlerts(tx, historical, receipt.faceRestart, redirect)) return null;
+      historicalRestart ? receipt.faceRestart?.previousFaceHash : null, additional?.previousFaceHash]);
+    if (historicalRestart && await hasAlerts(tx, historical, receipt.faceRestart, redirect)) return null;
     const [live] = await tx.$queryRawUnsafe<Candidate[]>(eligible + " FOR UPDATE OF d,p,v", ...args);
     if (!live || !isDeepStrictEqual(live, candidate) || Date.now() >= deadline) return null;
     const [saved] = await tx.$queryRawUnsafe<Row[]>(`

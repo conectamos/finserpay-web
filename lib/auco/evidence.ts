@@ -121,6 +121,29 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
+  if (restart?.expiredRenewal) {
+    const { previousFaceHash, expiredRenewal } = restart;
+    const { reason, eventKey, noticeAt } = expiredRenewal;
+    if (!/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
+        restart.ocrManualKey || restart.technicalBlockKey || restart.additionalCapture) return true;
+    if (reason==="TECHNICAL_BLOCK") {
+      if (noticeAt===undefined || !Number.isSafeInteger(noticeAt) ||
+          eventKey!==digest("finser.auco.capture-block.v1:"+previousFaceHash+":1")) return true;
+      const [past]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+        SELECT ${onlyTechnicalCaptureBlockSql("$1","$2")} AND EXISTS (
+          SELECT 1 FROM public."AucoWebhookInbox" WHERE "eventKey"=$2
+            AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz) AS ok`,previousFaceHash,eventKey,new Date(noticeAt));
+      if (past?.ok!==true) return true;
+    } else if (reason==="INCOMPLETE") {
+      if (!Number.isSafeInteger(noticeAt) ||
+          eventKey!==digest(JSON.stringify(["auco-v1","veriface",previousFaceHash,"APPROVED",true,"",false])) ||
+          await finalFaceNoticeAt(db,{...row,faceHash:previousFaceHash})!==noticeAt) return true;
+    } else if (reason==="UNUSED" && eventKey===undefined && noticeAt===undefined) {
+      const [past]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+        SELECT NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$1) AS ok`,previousFaceHash);
+      if (past?.ok!==true) return true;
+    } else return true;
+  }
   if (restart?.technicalBlockKey !== undefined) {
     const {previousFaceHash, technicalBlockKey}=restart;
     if (restart.ocrManualKey || !/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
@@ -169,7 +192,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.finalFace)) {
+  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);

@@ -805,6 +805,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY" | "OCR_RECAPTURE",
     reportOcrMismatch = false,
     requireFinalBlock = false,
+    captureWindow?: { contactAt: number; noticeAt: number },
   ): Promise<boolean> {
     if (input.channel !== "whatsapp") return false;
     const data = await readFace(input);
@@ -854,6 +855,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (data.attempts.length < 1 || data.attempts.length > 3) return false;
     const attempts = data.attempts.map(object);
     if (requireFinalBlock && new Set(attempts.map(attempt => attemptTime(attempt.date))).size !== attempts.length) return false;
+    if (captureWindow && attempts.some(attempt => {
+      const at = attemptTime(attempt.date);
+      return !Number.isSafeInteger(at) || at < captureWindow.contactAt || at > captureWindow.noticeAt + 60_000;
+    })) return false;
     const matchesFullReading = (value: unknown) => {
       const ocr = object(value);
       if (reportOcrMismatch && typeof ocr.documentNumber === "string" &&
@@ -924,6 +929,53 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const photos = [identificationCardFront, identificationCardBack, photo].filter(value => value != null);
     return photos.length > 0 && photos.length < 3 && photos.every(hasFaceImage) &&
       [data.ocrData, identificationCardData].every(matchesFullReading);
+  }
+
+  async function inspectExpiredFaceRestart(
+    input: FaceQuery, reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE", contactAt: number, noticeAt?: number,
+  ) {
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0) return false;
+    if (reason !== "UNUSED" && (noticeAt === undefined || !Number.isSafeInteger(noticeAt) ||
+        noticeAt < contactAt || noticeAt >= contactAt + 86_400_000 || noticeAt > Date.now() + 60_000)) return false;
+    if (reason === "TECHNICAL_BLOCK" && noticeAt !== undefined) {
+      return inspectFaceRestart(input,"CAPTURE_BLOCK",false,true,{ contactAt, noticeAt });
+    }
+
+    const data = await readFace(input);
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
+    const quiet = (value: Json) => value.alert == null && empty(value.alerts) &&
+      (value.signals == null || (Array.isArray(value.signals) && value.signals.every(signal => {
+        const { code, severity, alert, alerts } = object(signal);
+        return typeof code === "string" && !!code && code.trim() === code && severity === "INFO" &&
+          alert == null && empty(alerts);
+      })));
+    if (!quiet(data) || !empty(data.errorMessages) ||
+        (data.emailValidated != null && data.emailValidated !== "") || !Array.isArray(data.attempts) ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true)) return false;
+    if (reason === "UNUSED") {
+      return data.status === "EXPIRED" && data.attempts.length === 0 &&
+        data.ocrData == null && data.identificationCardData == null && empty(data.signals) &&
+        data.identificationCardFront == null && data.identificationCardBack == null && data.photo == null;
+    }
+    if (noticeAt === undefined || data.status !== "APPROVED" || typeof data.hash !== "string" || !data.hash.trim() ||
+        data.attempts.length < 1 || data.attempts.length > 3) return false;
+    const attempts = data.attempts.map(object).sort((a,b) => attemptTime(a.date) - attemptTime(b.date));
+    const approved = attempts.at(-1)!;
+    const exactDocument = (value: unknown) => value != null && quiet(object(value)) &&
+      matchesOcrNumber(object(value).documentNumber,input.documentNumber);
+    if (approved.successful !== true || !empty(approved.errorMessages) ||
+        !exactDocument(data.ocrData) || !exactDocument(approved.identificationCardData) ||
+        (data.identificationCardData != null && !exactDocument(data.identificationCardData)) ||
+        attempts.some((attempt,index) => {
+          const at = attemptTime(attempt.date);
+          return !quiet(attempt) || !Number.isSafeInteger(at) || at < contactAt || at > noticeAt + 60_000 ||
+            (index > 0 && at <= attemptTime(attempts[index-1].date)) ||
+            [attempt.identificationCardData, attempt.ocrData].some(reading => reading != null && !exactDocument(reading));
+        })) return false;
+    if (attempts.slice(0,-1).some(attempt => attempt.successful !== false || !Array.isArray(attempt.errorMessages) ||
+        !attempt.errorMessages.length || !attempt.errorMessages.every(error => quiet(object(error)) && captureError(error)))) return false;
+    const photos = [approved.identificationCardFront,approved.identificationCardBack,approved.photo].filter(value => value != null);
+    return photos.length > 0 && photos.length < 3 && photos.every(hasFaceImage);
   }
 
   async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean;
@@ -1180,7 +1232,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
-    inspectPortalApprovedFace, inspectFinalFaceApproval, uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectExpiredFaceRestart, uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

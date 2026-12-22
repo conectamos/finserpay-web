@@ -6,6 +6,7 @@ export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FAC
   "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
 type Grant = { hash: string; expires: number };
 export type PortalFaceProof = { digest: string; firstAttemptAt: number; lastAttemptAt: number };
+export type PdfReview = "DOWNLOAD" | "INTEGRITY" | "CERTIFICATE_LAYOUT";
 export type Receipt = {
   fingerprint: string;
   startedAt: number;
@@ -39,6 +40,12 @@ export type Receipt = {
     previousReference: string;
     previousRevision: number;
     previousSealed: string;
+    expiredRenewal?: {
+      reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
+      eventKey?: string;
+      noticeAt?: number;
+      firstPaymentChange?: { previous: string; next: string; priorChecksum: string; newChecksum: string };
+    };
     additionalCapture?: {
       actorId: number;
       at: number;
@@ -79,6 +86,7 @@ export type Receipt = {
        { method: "DATACREDITO"; originalProof: string });
   original?: { folio: string; name: string; bytes: string; sha: string };
   signature?: { code: string; signerId: string };
+  pdfReview?: PdfReview;
   folioRedirect?: {
     status: "RESERVED" | "CANCELLED";
     actorId: number;

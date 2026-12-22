@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, finalFaceNameParts, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase } from "./record";
+import { digest, finalFaceNameParts, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -24,7 +24,7 @@ type Port={
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
-  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer)=>Promise<Buffer|null>;
+  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer,onReview?:(reason:PdfReview)=>void)=>Promise<Buffer|null>;
 };
 
 export function summary(row:Row,receipt?:Receipt):AucoSummary {
@@ -41,6 +41,7 @@ export function summary(row:Row,receipt?:Receipt):AucoSummary {
     ticketActive:!!receipt?.ticket && receipt.ticket.expires>Date.now(),
     verifying:state==="SIGN_PENDING" && !!receipt?.verifyingSince,
     folio:receipt?.original?.folio,
+    ...(state==="REVIEW" && receipt?.pdfReview ? {pdfReview:receipt.pdfReview} : {}),
     ...(signed && seal?{financialTermsChecksum:seal.checksum,remission:creditRemissionFromSignedSnapshot(seal.snapshot)}:{}),
   };
 }
@@ -324,8 +325,11 @@ export async function transition(input:{
   if(!await checkFace())return current();
   const source=Buffer.from(original.bytes,"base64");
   if(digest(source)!==original.sha)return move("REVIEW");
-  const pdf=await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer);
+  delete receipt.pdfReview;
+  const pdf=await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer,
+    reason=>{ receipt.pdfReview=reason; });
   if(!pdf || !await originalMatches() || await ports.alerted(row))return move("REVIEW");
+  delete receipt.pdfReview;
   receipt.signed={bytes:pdf.toString("base64"),sha:digest(pdf),at:Date.now()};
   delete receipt.ticket;
   delete receipt.verifyingSince;

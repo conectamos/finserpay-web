@@ -570,6 +570,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let expectedPhone = receipt.phone;
   let finalBlockChecks = 0;
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
+  let expectedExpired, expiredProviderReady, expiredReads;
   let finalFaceProof;
   let currentPrepared = prepared;
   let reservationDate;
@@ -588,6 +589,9 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     finalBlockChecks = 0;
     expectedIncomplete = undefined;
     incompleteReady = true;
+    expectedExpired = undefined;
+    expiredProviderReady = true;
+    expiredReads = 0;
     finalFaceProof = null;
     duringAuthorization = undefined;
     clockOffset = 0;
@@ -616,6 +620,20 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   }
   const api = {
     async inspectFinalFaceApproval() { return finalFaceProof; },
+    async inspectExpiredFaceRestart(input, reason, contactAt, noticeAt) {
+      if (!expectedExpired) return false;
+      assert.equal(reason, expectedExpired.reason);
+      assert.equal(input.code, oldFace);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.reference, expectedExpired.reference);
+      assert.equal(input.channel, "whatsapp");
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.name, receipt.fullName);
+      assert.equal(contactAt, expectedExpired.contactAt);
+      assert.equal(noticeAt, expectedExpired.noticeAt);
+      expiredReads++;
+      return expiredProviderReady;
+    },
     async inspectIncompleteApprovedFace(input, contactAt, approvedNoticeAt) {
       assert.ok(expectedIncomplete, "La verificación adicional solo consulta la captura aprobada incompleta");
       assert.equal(input.code, expectedIncomplete.face);
@@ -701,6 +719,100 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const addHistoricalInvalidation = hash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
     VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("invalidación tardía:" + hash), hash]);
+
+  async function setupExpired(reason = "UNUSED") {
+    const contactAt = Date.now() - 25 * 60 * 60 * 1000;
+    const row = await setup({startedAt:contactAt,contactAuthorizedAt:contactAt},
+      reason==="INCOMPLETE" ? "REVIEW" : "BLOCKED");
+    let eventKey;
+    let noticeAt;
+    if (reason==="TECHNICAL_BLOCK") {
+      eventKey = await block();
+      noticeAt = contactAt + 1200;
+      await db.query('UPDATE "AucoWebhookInbox" SET "receivedAt"=$1 WHERE "eventKey"=$2',[new Date(noticeAt),eventKey]);
+    }
+    if (reason==="INCOMPLETE") {
+      await db.exec('DELETE FROM "AucoWebhookInbox"');
+      noticeAt = contactAt + 1200;
+      eventKey = await addCleanApproval(row,noticeAt);
+    }
+    expectedExpired = { reason, reference:row.processUuid, contactAt, noticeAt };
+    return { row, eventKey, noticeAt };
+  }
+
+  await t.test("la primera invitación vencida admite una sola recaptura para el mismo destinatario", async () => {
+    for (const reason of ["UNUSED", "TECHNICAL_BLOCK", "INCOMPLETE"]) {
+      const { row:before,eventKey,noticeAt } = await setupExpired(reason);
+      const offer = await inspect();
+      assert.equal(offer.available,true,reason);
+      assert.equal(offer.allowAlternatePhone,undefined);
+      assert.equal(offer.suffix,receipt.phone.slice(-4));
+      await assert.rejects(restartAlternate(offer.proof), /solicitud cambió/);
+      assert.equal(calls.length,0);
+      const results = await Promise.allSettled([restart(offer.proof),restart(offer.proof)]);
+      assert.equal(results.filter(result=>result.status==="fulfilled").length,1);
+      assert.equal(calls.length,1);
+      assert.equal(calls[0].phone,receipt.phone);
+      assert.notEqual(calls[0].reference,before.processUuid);
+      const row = await processRow();
+      const updated = record.openReceipt(row);
+      assert.equal(row.state,"FACE_PENDING");
+      assert.equal(row.docHash,null);
+      assert.equal(row.processUuid,before.processUuid);
+      assert.equal(updated.identityAt,undefined);
+      assert.deepEqual(updated.snapshot,receipt.snapshot);
+      assert.equal(updated.faceRestart.previousSealed,before.sealed);
+      assert.deepEqual(updated.faceRestart.expiredRenewal, {reason,...(eventKey?{eventKey}:{}),
+        ...(noticeAt?{noticeAt}:{})});
+      assert.equal((await inspect()).available,false);
+      assert.equal(await evidence.hasAlerts(prisma,row,updated.faceRestart),false);
+      await addHistoricalInvalidation(before.faceHash);
+      assert.equal(await evidence.hasAlerts(prisma,row,updated.faceRestart),true);
+      assert.ok(expiredReads>=3);
+    }
+  });
+
+  await t.test("las alertas, la falta de evidencia y una reserva anterior impiden renovar un intento vencido", async () => {
+    for (const scenario of ["provider", "late", "closed", "prior folio", "missing history"]) {
+      const {row} = await setupExpired();
+      const offer = await inspect();
+      assert.equal(offer.available,true);
+      if (scenario==="provider") expiredProviderReady = false;
+      if (scenario==="late") duringAuthorization = () => addHistoricalInvalidation(row.faceHash);
+      if (scenario==="closed") await db.exec('UPDATE "CreditoBorrador" SET "closedReason"=\'ANULADA\', "closedAt"=now()');
+      if (scenario==="prior folio") await db.exec('UPDATE "AucoFactoryAudit" SET state=\'SIGN_RESERVED\' WHERE revision=1');
+      if (scenario==="missing history") await db.exec('DELETE FROM "AucoFactoryAudit" WHERE revision=1');
+      await assert.rejects(restart(offer.proof), /solicitud cambió/, scenario);
+      assert.deepEqual(await processRow(),row);
+      assert.equal(calls.length,0);
+    }
+  });
+
+  await t.test("la renovación confirma únicamente la nueva fecha de pago si el sello cambió", async () => {
+    const {row:before} = await setupExpired();
+    const draftBefore = await draftRow();
+    const previous = receipt.snapshot.fechaPrimerPago;
+    recomputeTerms(1, {valorVenta:draft.payload.valorEquipoTotal + 1000});
+    assert.equal((await inspect()).available,false);
+    const next = recomputeTerms(1);
+    const offer = await inspect();
+    assert.equal(offer.available,true);
+    assert.deepEqual({...offer.firstPaymentChange},{previous,next});
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    await assert.rejects(restartWithDate(offer.proof,previous), /solicitud cambió/);
+    assert.deepEqual(await processRow(),before);
+    assert.equal(calls.length,0);
+    assert.equal((await restartWithDate(offer.proof,next)).state,"FACE_PENDING");
+    const renewed = record.openReceipt(await processRow());
+    const updatedDraft = await draftRow();
+    assert.deepEqual(updatedDraft.payload,{...draftBefore.payload,fechaPrimerPago:next});
+    assert.equal(renewed.fingerprint,record.fingerprint(updatedDraft));
+    assert.equal(renewed.faceRestart.previousSealed,before.sealed);
+    assert.deepEqual(renewed.faceRestart.expiredRenewal.firstPaymentChange,{previous,next,
+      priorChecksum:receipt.snapshot.financialTermsSeal.checksum,
+      newChecksum:currentPrepared.snapshot.financialTermsSeal.checksum});
+    assert.equal(calls.length,1);
+  });
 
   await t.test("la aprobación final recupera una revisión previa al folio tras una lectura de AUCO", async t => {
     const { resumeFinalFaceReview } = compile("final-face-recovery", {

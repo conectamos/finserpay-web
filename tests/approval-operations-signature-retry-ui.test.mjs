@@ -74,6 +74,7 @@ function harness(firstOutcome, { refreshFails = false } = {}) {
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
+      if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };

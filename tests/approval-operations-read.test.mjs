@@ -135,7 +135,8 @@ test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta
         "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz, "expiresAt" timestamptz);
       CREATE TABLE "AucoFactoryProcess" ("draftId" int, "state" text, "faceHash" text, "docHash" text,
         "updatedAt" timestamptz, "completedAt" timestamptz);
-      CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text, kind text, status text, finished boolean);
+      CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text, kind text, status text,
+        finished boolean, "eventKey" text);
       INSERT INTO "CreditoBorrador" ("id","estado","currentStep") VALUES (72,'ABIERTO',4);
       INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash") VALUES (72,'FACE_PENDING','face-test');
       INSERT INTO "AucoWebhookInbox" VALUES (true,'unrelated'), (false,'face-test');
@@ -153,7 +154,10 @@ test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta
     assert.equal(item.signature.aucoStage, "FACE");
     assert.equal(item.signature.aucoIssue, "ALERT");
     await local.exec(`UPDATE "AucoWebhookInbox" SET kind='veriface',status='BLOCKED' WHERE "needsReview";
-      INSERT INTO "AucoWebhookInbox" VALUES (true,'face-test','veriface','VALIDATED',true)`);
+      INSERT INTO "AucoWebhookInbox" VALUES (true,'face-test','veriface','VALIDATED',true,
+        encode(sha256(convert_to('finser.auco.manual-face.v1:face-test','UTF8')),'hex'))`);
+    assert.equal((await read.getOperationalCase("DRAFT", 72, db)).signature.aucoIssue, "ALERT");
+    await local.exec(`DELETE FROM "AucoWebhookInbox" WHERE status='BLOCKED'`);
     assert.equal((await read.getOperationalCase("DRAFT", 72, db)).signature.aucoIssue, "MANUAL_FACE");
     await local.exec(`UPDATE "AucoWebhookInbox" SET kind='veriface',status='INVALIDATED' WHERE "needsReview"`);
     assert.equal((await read.getOperationalCase("DRAFT", 72, db)).signature.aucoIssue, "INVALIDATION");

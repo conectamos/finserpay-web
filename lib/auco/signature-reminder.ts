@@ -51,7 +51,8 @@ async function inspect(id: number) {
     WHERE p."draftId"=$1 AND ${openDraft} AND ${pending}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
-  if ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.folioRedirect) &&
+  if ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
+      receipt.faceRestart?.expiredRenewal || receipt.folioRedirect) &&
       await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect)) return invalid;
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
@@ -174,10 +175,11 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
   const redirect = receipt.folioRedirect;
   const added = receipt.faceRestart?.additionalCapture;
-  const [saved] = await (technicalBlockKey || redirect || added || receipt.finalFace ? prisma.$transaction(async tx => {
-    await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, added ? receipt.faceRestart?.previousFaceHash : undefined,
+  const historicalRestart = added || receipt.faceRestart?.expiredRenewal;
+  const [saved] = await (technicalBlockKey || redirect || historicalRestart || receipt.finalFace ? prisma.$transaction(async tx => {
+    await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, historicalRestart ? receipt.faceRestart?.previousFaceHash : undefined,
       redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
-    if ((redirect || added) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
+    if ((redirect || historicalRestart) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
     if (receipt.portalFace && !await hasPortalFaceNotice(tx, row, receipt.portalFace)) throw changed();
     if (receipt.finalFace && await finalFaceNoticeAt(tx,row) !== receipt.finalFace.noticeAt) throw changed();
     return update(tx);

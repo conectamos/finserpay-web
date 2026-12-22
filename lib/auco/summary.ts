@@ -1,5 +1,5 @@
 import type { CreditRemissionClosureData } from "@/lib/credit-remission";
-import type { Phase } from "./record";
+import type { PdfReview, Phase } from "./record";
 
 export type AucoSummary = {
   provider:"AUCO"; state:Phase; processUuid:string; revision:number;
@@ -9,6 +9,7 @@ export type AucoSummary = {
   identityRejected?:true; canResume?:true;
   manualRedirectPending?:true;
   folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
+  pdfReview?: PdfReview;
 };
 export function hasStartedAucoProcess(process: AucoSummary | null | undefined) {
   return Boolean(process && (process.state !== "READY" || process.ticketActive));
