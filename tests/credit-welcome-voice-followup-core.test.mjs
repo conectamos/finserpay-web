@@ -8,42 +8,67 @@ const iso = "2026-10-20T15:00:00.000Z";
 const input = patch => ({ now: new Date(iso), phase: "FAST", fastAttempts: 0, lastEvent: null, ...patch });
 const safe = value => JSON.parse(JSON.stringify(value));
 
-test("automatic creation window uses Colombia time including the exact 19:00 boundary", () => {
-  const now = new Date("2026-11-28T00:01:00Z"); // November 27, 19:01 Colombia.
-  assert.equal(automaticBlock("2026-11-27T23:59:59.999Z", now, "19"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
-  assert.equal(automaticBlock("2026-11-28T00:00:00Z", now, "19"), null);
-  assert.equal(automaticBlock("2026-11-27T19:00:00-05:00", now, "19"), null);
-  assert.equal(automaticBlock(new Date("2026-11-28T00:00:00Z"), now, "19"), null);
-  assert.equal(automaticBlock("2026-11-27T19:30:00Z", now, "19"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
+test("automatic creation starts at exactly 18:00 Colombia and ends before 19:00", () => {
+  const start = new Date("2026-11-27T23:00:00Z"); // Friday, exactly 18:00 in Colombia.
+  assert.equal(automaticBlock("2026-11-27T22:59:59.999Z", start, "18"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
+  assert.equal(automaticBlock("2026-11-27T23:00:00Z", start, "18"), null);
+  assert.equal(automaticBlock("2026-11-27T18:00:00-05:00", start, "18"), null);
+  assert.equal(automaticBlock(start, start, "18"), null);
+
+  const lastAllowed = new Date("2026-11-27T23:59:59.999Z");
+  assert.equal(automaticBlock(lastAllowed, lastAllowed, "18"), null);
+  const close = new Date("2026-11-28T00:00:00Z");
+  assert.equal(automaticBlock(close, close, "18"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
+  assert.equal(automaticBlock(start, close, "18"), "AUTOMATIC_WINDOW_CLOSED");
+  assert.ok(automaticBlock(close, close, "19"), "The old start time cannot bypass provider closing");
 });
 
 test("daytime credits stay manual even when the evening window opens", () => {
-  for (const now of ["2026-11-27T23:59:00Z", "2026-11-28T00:00:00Z", "2026-11-28T04:59:59Z"]) {
-    assert.equal(automaticBlock("2026-11-27T16:00:00Z", new Date(now), "19"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
+  for (const now of ["2026-11-27T22:59:00Z", "2026-11-27T23:00:00Z", "2026-11-27T23:59:59Z"]) {
+    assert.equal(automaticBlock("2026-11-27T16:00:00Z", new Date(now), "18"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
   }
 });
 
-test("an evening credit can dispatch that night but never the next day or a later evening", () => {
-  const created = "2026-11-28T00:00:00Z";
-  assert.equal(automaticBlock(created, new Date("2026-11-28T04:59:59.999Z"), "19"), null);
-  for (const now of ["2026-11-28T05:00:00Z", "2026-11-28T16:00:00Z", "2026-11-29T00:00:00Z"]) {
-    assert.equal(automaticBlock(created, new Date(now), "19"), "AUTOMATIC_WINDOW_CLOSED");
+test("an evening credit can dispatch that evening but never on a later day", () => {
+  const created = "2026-11-27T23:00:00Z";
+  assert.equal(automaticBlock(created, new Date("2026-11-27T23:59:59.999Z"), "18"), null);
+  for (const now of ["2026-11-28T05:00:00Z", "2026-11-28T23:00:00Z", "2026-11-30T23:00:00Z"]) {
+    assert.equal(automaticBlock(created, new Date(now), "18"), "AUTOMATIC_WINDOW_CLOSED");
   }
+});
+
+test("the provider calendar excludes Saturday evenings, Sundays and Colombian holidays", () => {
+  for (const date of [
+    "2026-11-28T23:00:00Z", // Saturday at 18:00.
+    "2026-11-29T23:00:00Z", // Sunday at 18:00.
+    "2026-12-25T23:00:00Z", // Christmas, a Friday.
+    "2026-11-16T23:00:00Z", // Observed Colombian holiday, a Monday.
+  ]) {
+    const time = new Date(date);
+    assert.ok(automaticBlock(time, time, "18"), date);
+  }
+
+  // An earlier configured start still obeys the provider's Saturday closing time.
+  const saturday = new Date("2026-11-28T19:00:00Z"); // Saturday at 14:00.
+  assert.equal(automaticBlock(saturday, new Date("2026-11-28T19:59:59.999Z"), "14"), null);
+  assert.equal(automaticBlock(saturday, new Date("2026-11-28T20:00:00Z"), "14"), "AUTOMATIC_WINDOW_CLOSED");
+  const sunday = new Date("2026-11-29T19:00:00Z");
+  assert.ok(automaticBlock(sunday, sunday, "14"), "Sunday is closed even at an otherwise allowed hour");
 });
 
 test("active automatic scheduling fails closed for missing, invalid or future creation evidence", () => {
-  const now = new Date("2026-11-28T01:00:00Z");
-  for (const created of [undefined, null, "", "2026-11-27", "2026-02-30T20:00:00-05:00", new Date("invalid"), "2026-11-28T01:00:01Z"]) {
-    assert.equal(automaticBlock(created, now, "19"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
+  const now = new Date("2026-11-27T23:15:00Z");
+  for (const created of [undefined, null, "", "2026-11-27", "2026-02-30T18:00:00-05:00", new Date("invalid"), "2026-11-27T23:15:01Z"]) {
+    assert.equal(automaticBlock(created, now, "18"), "AUTOMATIC_CREATION_OUTSIDE_WINDOW");
   }
-  assert.equal(automaticBlock("2026-11-28T00:00:00Z", new Date("invalid"), "19"), "AUTOMATIC_WINDOW_CLOSED");
+  assert.equal(automaticBlock("2026-11-27T23:00:00Z", new Date("invalid"), "18"), "AUTOMATIC_WINDOW_CLOSED");
 });
 
 test("unset schedule is backward compatible but malformed active configuration never authorizes a call", () => {
-  const now = new Date("2026-11-28T01:00:00Z");
+  const now = new Date("2026-11-27T23:15:00Z");
   assert.equal(automaticBlock(undefined, now, undefined), null);
-  for (const hour of ["", "7", "19:00", "24", "-1", " 19", "19 ", "19\n", "false", "NaN"]) {
-    assert.equal(automaticBlock("2026-11-28T00:00:00Z", now, hour), "AUTOMATIC_SCHEDULE_INVALID");
+  for (const hour of ["", "7", "18:00", "24", "-1", " 18", "18 ", "18\n", "false", "NaN"]) {
+    assert.equal(automaticBlock("2026-11-27T23:00:00Z", now, hour), "AUTOMATIC_SCHEDULE_INVALID");
   }
 });
 

@@ -104,11 +104,11 @@ test("credit cancelled or contact changed after claim never reaches Dapta", asyn
 });
 
 test("an automatic window closing after prepare resolves prevents the real outbound boundary", async () => {
-  let time = new Date("2026-11-28T04:59:59.999Z");
+  let time = new Date("2026-11-27T23:59:59.999Z");
   const f = fixture({ now: () => time, prepare: async () => {
     // Simulate commit returning after the last in-transaction schedule check.
-    time = new Date("2026-11-28T05:00:00Z");
-    return { ...claim, automaticWindowExpiresAt: "2026-11-28T05:00:00Z" };
+    time = new Date("2026-11-28T00:00:00Z");
+    return { ...claim, automaticWindowExpiresAt: "2026-11-28T00:00:00Z" };
   } });
   const result = await dispatch.dispatchCreditWelcomeVoice({}, f.deps);
   assert.equal(result.skipped, 1); assert.equal(result.accepted, 0); assert.equal(result.unknown, 0);
@@ -117,14 +117,14 @@ test("an automatic window closing after prepare resolves prevents the real outbo
 });
 
 test("invalid automatic deadlines fail closed and an open night never sends the internal deadline to Dapta", async () => {
-  for (const expiry of ["", "invalid", "2026-11-28T04:59:59Z"]) {
-    const f = fixture({ now: () => new Date("2026-11-28T05:00:00Z"),
+  for (const expiry of ["", "invalid", "2026-11-27T23:59:59Z"]) {
+    const f = fixture({ now: () => new Date("2026-11-28T00:00:00Z"),
       prepare: async () => ({ ...claim, automaticWindowExpiresAt: expiry }) });
     assert.equal((await dispatch.dispatchCreditWelcomeVoice({}, f.deps)).skipped, 1);
     assert.equal(f.received.length, 0);
   }
-  const night = fixture({ now: () => new Date("2026-11-28T04:59:59.999Z"),
-    prepare: async () => ({ ...claim, automaticWindowExpiresAt: "2026-11-28T05:00:00Z" }) });
+  const night = fixture({ now: () => new Date("2026-11-27T23:59:59.999Z"),
+    prepare: async () => ({ ...claim, automaticWindowExpiresAt: "2026-11-28T00:00:00Z" }) });
   assert.equal((await dispatch.dispatchCreditWelcomeVoice({}, night.deps)).accepted, 1);
   assert.equal("automaticWindowExpiresAt" in night.received[0].body, false);
 });
