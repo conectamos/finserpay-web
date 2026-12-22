@@ -14,6 +14,7 @@ type FaceQuery = Person & WithPhone & { code: string };
 export type AucoNameParts = {
   given: readonly [string, string];
   surnames: readonly [string, string];
+  inferredFromFullName?: true;
 };
 export type AucoSurnameReview = {
   reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR";
@@ -235,7 +236,9 @@ function matchesFinalApprovalName(ocr: { value?: string; given?: string; surname
   const registeredSurnames = nameParts.surnames.map(canonicalName);
   const simple = (word: string) => Array.from(word).length > 1 && !nameParticles.has(word) &&
     /^[\p{Script=Latin}\p{M}]+$/u.test(word);
-  if (given.length > 2 || surnames.length > 2 || !matchesName([...registeredGiven, ...registeredSurnames].join(" "), name) ||
+  if (given.length > 2 || surnames.length > 2 ||
+      (nameParts.inferredFromFullName && (given.length !== 2 || surnames.length !== 2)) ||
+      !matchesName([...registeredGiven, ...registeredSurnames].join(" "), name) ||
       ![...given, ...surnames, ...registeredGiven, ...registeredSurnames].every(simple)) return false;
   const matched = new Set([
     ...registeredGiven.filter(word => given.includes(word)),
@@ -499,7 +502,14 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         !Number.isSafeInteger(noticeAt) || noticeAt < contactAt || noticeAt > latest) return null;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
-    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
+    const informational = (value: unknown) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      const { severity, code, alert, alerts } = object(value);
+      return severity === "INFO" && typeof code === "string" && !!code && code.trim() === code &&
+        alert == null && empty(alerts);
+    };
+    const quiet = (value: Json) => empty(value.alerts) && value.alert == null &&
+      (value.signals == null || (Array.isArray(value.signals) && value.signals.every(informational)));
     if (data.status !== "APPROVED" || (data.finish !== undefined && data.finish !== true) ||
         (data.finished !== undefined && data.finished !== true) ||
         (data.emailValidated != null && data.emailValidated !== "") || !quiet(data) || !empty(data.errorMessages) ||

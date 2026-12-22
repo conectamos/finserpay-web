@@ -383,8 +383,12 @@ test("Si AUCO cambia o deja de devolver la prueba parcial, conserva la revisión
   }
 });
 
-async function finalFaceTrial() {
-  const f = await partialFaceTrial({ ...partialIdentity, clientePrimerNombre: "ANA", clienteSegundoNombre: "MARÍA" });
+const structuredFinalIdentity = { ...partialIdentity, clientePrimerNombre: "ANA", clienteSegundoNombre: "MARÍA" };
+const fullNameOnlyIdentity = { clienteNombre: partialIdentity.clienteNombre };
+const inferredFinalParts = { ...partialNameParts, inferredFromFullName: true };
+
+async function finalFaceTrial(identity = structuredFinalIdentity, expectedParts = partialNameParts) {
+  const f = await partialFaceTrial(identity);
   const approval = { digest: digest("synthetic final approval"), approvedAt: f.approved.approvedAt };
   const noticeAt = approval.approvedAt;
   const finalReads = [];
@@ -397,7 +401,7 @@ async function finalFaceTrial() {
     assert.equal(input.phone, f.state.receipt.phone);
     assert.equal(contactAt, f.state.receipt.contactAuthorizedAt);
     assert.equal(approvedNoticeAt, noticeAt);
-    assert.deepEqual(parts, partialNameParts);
+    assert.deepEqual(parts, expectedParts);
     finalReads.push(input);
     return approval;
   };
@@ -422,6 +426,23 @@ test("La aprobación final con aviso autenticado autoriza un folio y se vuelve a
   assert.equal(events.filter(event => event === "CHECK_PDF").length, 1);
 });
 
+test("Un nombre completo de cuatro componentes se verifica en AUCO antes de enviar y aceptar el mismo folio", async () => {
+  const { ports, state, reads, approval, noticeAt, finalReads, events, run } =
+    await finalFaceTrial(fullNameOnlyIdentity, inferredFinalParts);
+  ports.api.createFace = async () => assert.fail("Debe conservarse la invitación original");
+  const sent = await run("refresh");
+  assert.equal(sent.state, "SIGN_PENDING");
+  assert.equal(finalReads.length, 2);
+  assert.deepEqual(state.receipt.finalFace, { ...approval, noticeAt });
+  assert.equal((await run("refresh")).signed, true);
+  assert.equal(finalReads.length, 3);
+  assert.equal(reads.length, 0);
+  assert.equal(state.receipt.snapshot.clienteNombre, fullNameOnlyIdentity.clienteNombre);
+  assert.equal(state.receipt.snapshot.clientePrimerNombre, undefined);
+  assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
+  assert.equal(events.filter(event => event === "CHECK_PDF").length, 1);
+});
+
 test("Una aprobación final inválida queda en revisión aunque el método anterior apruebe", async () => {
   const { ports, state, reads, events, run } = await finalFaceTrial();
   ports.api.inspectFinalFaceApproval = async () => null;
@@ -431,21 +452,33 @@ test("Una aprobación final inválida queda en revisión aunque el método anter
   assert.equal(events.includes("POST_SIGN"), false);
 });
 
-test("La comparación de dos componentes exige cuatro campos separados en la solicitud", async () => {
-  const { ports, state, reads, events, approved, run } = await partialFaceTrial();
-  ports.finalFaceNoticeAt = async () => approved.approvedAt;
-  ports.api.inspectFinalFaceApproval = async (_input, _contactAt, _noticeAt, parts) => {
-    assert.equal(parts, undefined);
-    return null;
-  };
-  assert.equal((await run("refresh")).state, "REVIEW");
-  assert.equal(state.receipt.finalFace, undefined);
-  assert.equal(reads.length, 0);
-  assert.equal(events.includes("POST_SIGN"), false);
+test("Los componentes parciales, los nombres ambiguos y un nombre de registro distinto impiden inferir los campos", async () => {
+  for (const { identity, sealedName } of [
+    { identity: partialIdentity },
+    { identity: { ...fullNameOnlyIdentity, clienteSegundoApellido: "DUARTE" } },
+    { identity: { ...structuredFinalIdentity, clienteSegundoApellido: "OTRO" } },
+    { identity: { ...fullNameOnlyIdentity, clientePrimerNombre: false } },
+    { identity: { clienteNombre: "ANA MARÍA PEÑA" } },
+    { identity: { clienteNombre: "ANA MARÍA DE LA PEÑA" } },
+    { identity: fullNameOnlyIdentity, sealedName: "ANA MARÍA DUARTE PEÑA" },
+  ]) {
+    const { ports, state, reads, events, approved, run } = await partialFaceTrial(identity);
+    if (sealedName) state.receipt.snapshot.clienteNombre = sealedName;
+    ports.finalFaceNoticeAt = async () => approved.approvedAt;
+    ports.api.inspectFinalFaceApproval = async (_input, _contactAt, _noticeAt, parts) => {
+      assert.equal(parts, undefined);
+      return null;
+    };
+    assert.equal((await run("refresh")).state, "REVIEW");
+    assert.equal(state.receipt.finalFace, undefined);
+    assert.equal(reads.length, 0);
+    assert.equal(events.includes("POST_SIGN"), false);
+  }
 });
 
 test("Una aprobación final ya sellada se retoma con la misma prueba después de un fallo temporal", async () => {
-  const { ports, state, reads, approval, noticeAt, events, run } = await finalFaceTrial();
+  const { ports, state, reads, approval, noticeAt, events, run } =
+    await finalFaceTrial(fullNameOnlyIdentity, inferredFinalParts);
   const inspect = ports.api.inspectFinalFaceApproval;
   let attempts = 0;
   ports.api.inspectFinalFaceApproval = async (...args) => {

@@ -124,13 +124,23 @@ export function partialNameParts(snapshot: Record<string, unknown>, fullName: st
 }
 
 export function finalFaceNameParts(snapshot: Record<string, unknown>, fullName: string): AucoNameParts | undefined {
-  const fields = [
+  const registered = canonicalNamePart(fullName);
+  const source = [
     snapshot.clientePrimerNombre, snapshot.clienteSegundoNombre,
     snapshot.clientePrimerApellido, snapshot.clienteSegundoApellido,
-  ].map(canonicalNamePart);
-  if (!fields.every(word => word && !word.includes(" ")) ||
-      fields.join(" ") !== canonicalNamePart(fullName)) return undefined;
-  return { given: [fields[0], fields[1]], surnames: [fields[2], fields[3]] };
+  ];
+  const fields = source.map(canonicalNamePart);
+  if (fields.every(word => word && !word.includes(" ")) && fields.join(" ") === registered) {
+    return { given: [fields[0], fields[1]], surnames: [fields[2], fields[3]] };
+  }
+  if (source.some(value => value != null && (typeof value !== "string" || value.trim())) ||
+      canonicalNamePart(snapshot.clienteNombre) !== registered) return undefined;
+
+  // Older drafts can store only the bound full name. Use the name-then-surname
+  // order only when it contains four simple words and AUCO can corroborate both groups.
+  const words = registered.split(" ");
+  if (words.length !== 4 || !words.every(word => /^[\p{Script=Latin}\p{M}]+$/u.test(word))) return undefined;
+  return { given: [words[0], words[1]], surnames: [words[2], words[3]], inferredFromFullName: true };
 }
 
 export function matchesManualFace(row: Row, receipt: Receipt, proof: {

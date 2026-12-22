@@ -212,15 +212,22 @@ test("la aprobación final usa dos componentes exactos del OCR sin depender de f
   ]) {
     replies["GET /veriface"] = response(ocr);
     assert.ok(await inspect(), JSON.stringify(ocr));
+    assert.equal(await inspect({ ...parts, inferredFromFullName: true }), null);
   }
 
   const baseline = response(reading("ANA MARIA", "ORTEGA RUIZ"));
   replies["GET /veriface"] = baseline;
   const proof = await inspect();
+  assert.equal((await inspect({ ...parts, inferredFromFullName: true })).digest, proof.digest);
   const [failed, approved] = baseline.attempts;
   replies["GET /veriface"] = { ...baseline, attempts: [
     { ...approved, identificationCardFront: "https://evidence.invalid/unread", photo: null }, failed,
   ] };
+  assert.equal((await inspect()).digest, proof.digest);
+  const info = { code: "ALERT_PHONE_CHANGED", severity: "INFO" };
+  replies["GET /veriface"] = { ...baseline, attempts: [failed, { ...approved, signals: [info] }] };
+  assert.equal((await inspect()).digest, proof.digest);
+  replies["GET /veriface"] = { ...baseline, signals: [info], attempts: [failed, { ...approved, signals: [info] }] };
   assert.equal((await inspect()).digest, proof.digest);
   assert.equal(await client.inspectFinalFaceApproval(input, contactAt, approvedNoticeAt), null);
   replies["GET /veriface"] = { ...baseline, ocrData: { givenNames: "ANA MARIA", documentNumber: person.documentNumber } };
@@ -264,7 +271,11 @@ test("la aprobación final usa dos componentes exactos del OCR sin depender de f
     { attempts: [{ ...failed, ocrData: { ...baseline.ocrData, alert: "GUARDIAN" } }, approved] },
     { attempts: [{ ...failed, signals: [{ severity: "INFO" }] }, approved] },
     { attempts: [{ ...failed, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }, approved] },
-    { attempts: [failed, { ...approved, alerts: [{ code: "GUARDIAN" }] }] },
+    { attempts: [failed, { ...approved, signals: [info], alerts: [{ code: "GUARDIAN" }] }] },
+    ...[
+      [{ ...info, severity: "ALERT" }], [{ ...info, severity: "REPORT" }], [{ ...info, severity: "UNKNOWN" }],
+      [{ ...info, code: "" }], [null], info, [{ ...info, alert: "GUARDIAN" }],
+    ].map(signals => ({ attempts: [failed, { ...approved, signals }] })),
     { attempts: [{ ...failed, date: contactAt - 1 }, approved] },
     { attempts: [failed, { ...approved, date: approvedNoticeAt + 60_001 }] },
     { attempts: [failed, { ...approved, date: failed.date }] },
