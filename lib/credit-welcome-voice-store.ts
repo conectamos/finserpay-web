@@ -14,6 +14,7 @@ import { classifyVoiceCampaignResult, getVoiceReviewCampaignSlot } from "@/lib/c
 import { isWelcomeVoiceDocumentFragment, parseWelcomeVoiceDocumentDictation } from "@/lib/credit-welcome-voice-document";
 import { getCreditWelcomeVoiceAutomaticBlock, planCreditWelcomeVoiceFollowup, WELCOME_VOICE_AUTOMATIC_LIMIT_REASON, type WelcomeVoiceFollowupPhase as CreditWelcomeVoiceFollowupPhase } from "@/lib/credit-welcome-voice-followup-core";
 import { hasSavedCreditApprovalCallRecording, readSavedHumanWelcomeOutcome, stopAutomaticCreditWelcomeCallsForRecording } from "@/lib/credit-welcome-voice-recording";
+import { colombiaCallingWindowEndsAt } from "@/lib/collection-voice-policy";
 
 export type CreditWelcomeVoiceSource = "NORMAL" | "INDIVIDUAL_IMPORT" | "CONTROLLED_TEST" | "SCHEDULED_CAMPAIGN" | "AUTOMATIC_RETRY" | "OPERATOR_REQUEST";
 export type CreditWelcomeVoiceStatus = "PENDING" | "DISPATCHING" | "ACCEPTED" | "COMPLETED" |
@@ -394,8 +395,8 @@ export function createCreditWelcomeVoiceStore(deps: { database?: StoreDatabase; 
     return rows.length > 0;
   }
   const automaticSources = ["NORMAL", "INDIVIDUAL_IMPORT", "AUTOMATIC_RETRY", "SCHEDULED_CAMPAIGN"];
-  const automaticWindowBlock = (credit: Credit | null) => getCreditWelcomeVoiceAutomaticBlock(
-    credit?.createdAt, now(), env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR,
+  const automaticWindowBlock = (credit: Credit | null, time = now()) => getCreditWelcomeVoiceAutomaticBlock(
+    credit?.createdAt, time, env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR,
   );
   async function stopAutomaticDispatch(db: WelcomeVoiceTransaction, event: EventRow, followup: FollowupRow | null,
     reason = WELCOME_VOICE_AUTOMATIC_LIMIT_REASON) {
@@ -411,13 +412,15 @@ export function createCreditWelcomeVoiceStore(deps: { database?: StoreDatabase; 
     Promise<{ expiresAt?: string } | null> {
     if (env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR === undefined) return {};
     const credit = await readCredit(db, event.creditoId);
-    const reason = automaticWindowBlock(credit);
-    if (reason) { await stopAutomaticDispatch(db, event, followup, reason); return null; }
-    // This exclusive deadline also travels through the commit to the provider
-    // boundary; its day comes from the credit, never from a later outbox claim.
-    const created = credit!.createdAt;
-    const day = colombiaMinute(created instanceof Date ? created : new Date(created))!.slice(0, 10);
-    return { expiresAt: new Date(Date.parse(`${day}T00:00:00-05:00`) + 86_400_000).toISOString() };
+    const time = now();
+    const reason = automaticWindowBlock(credit, time);
+    const expiresAt = colombiaCallingWindowEndsAt(time);
+    if (reason || !expiresAt) {
+      await stopAutomaticDispatch(db, event, followup, reason ?? "AUTOMATIC_WINDOW_CLOSED");
+      return null;
+    }
+    // The dispatcher checks the same exclusive cutoff immediately before calling Dapta.
+    return { expiresAt };
   }
   async function operatorCallBlock(db: Pick<WelcomeVoiceTransaction, "$queryRawUnsafe">, creditId: number,
     currentEventId: string | null = null, ignoreUnsentAutomatic = false) {

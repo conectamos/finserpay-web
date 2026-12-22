@@ -95,24 +95,35 @@ test("a human work result stops an unsent automatic welcome and opt-out also blo
 });
 
 test("the evening rule uses credit creation time for both normal and individual imports, without creating daytime events", async t => {
-  const f = await fixture(t, { count: 8, env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "19" } });
-  f.time("2026-11-28T00:00:00Z"); // November 27, exactly 19:00 in Colombia.
-  const created = ["2026-11-27T23:59:59.999Z", "2026-11-27T23:59:59.999Z",
-    "2026-11-28T00:00:00Z", "2026-11-28T00:00:00Z", null, "invalid", "2026-11-28T00:00:01Z", "2026-11-27T04:00:00Z"];
+  const f = await fixture(t, { count: 8, env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "18" } });
+  f.time("2026-11-27T23:00:00Z"); // Friday, exactly 18:00 in Colombia.
+  const created = ["2026-11-27T22:59:59.999Z", "2026-11-27T22:59:59.999Z",
+    "2026-11-27T23:00:00Z", "2026-11-27T23:00:00Z", null, "invalid", "2026-11-27T23:00:01Z", "2026-11-27T04:00:00Z"];
   for (let id = 1; id <= 8; id++) await f.update(id, { createdAt: created[id - 1] });
   // Imported business dates and outbox timestamps cannot make a daytime
   // creation eligible or disqualify a credit actually created this evening.
-  await f.update(1, { fechaCredito: "2026-11-28T00:00:00Z" });
+  await f.update(1, { fechaCredito: "2026-11-27T23:00:00Z" });
   await f.update(3, { fechaCredito: "2020-01-01T12:00:00Z" });
   for (let id = 1; id <= 8; id++) assert.equal(!!await f.enqueue(id, id % 2 ? "NORMAL" : "INDIVIDUAL_IMPORT"), id === 3 || id === 4);
   assert.deepEqual((await f.events()).map(event => event.creditoId), [3, 4]);
   assert.deepEqual(Array.from(await f.store.claimPendingCreditWelcomeVoice(), event => event.creditId), [3, 4]);
   for (const event of await f.events()) {
     const prepared = await f.store.prepareCreditWelcomeVoiceDispatch(event.id);
-    assert.equal(prepared.automaticWindowExpiresAt, "2026-11-28T05:00:00.000Z");
+    assert.equal(prepared.automaticWindowExpiresAt, "2026-11-28T00:00:00.000Z");
   }
   const snapshot = (await f.events())[0].snapshot;
   assert.equal(Object.hasOwn(snapshot, "createdAt"), false, "The policy timestamp is not a financial snapshot field");
+});
+
+test("a Saturday afternoon configuration still prepares an exclusive 15:00 deadline", async t => {
+  const f = await fixture(t, { env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "14" } });
+  await f.update(1, { createdAt: "2026-11-28T19:00:00Z" });
+  f.time("2026-11-28T19:59:59.999Z");
+  assert.ok(await f.enqueue());
+  const [claim] = await f.store.claimPendingCreditWelcomeVoice();
+  assert.equal(claim.creditId, 1);
+  const prepared = await f.store.prepareCreditWelcomeVoiceDispatch(claim.eventId);
+  assert.equal(prepared.automaticWindowExpiresAt, "2026-11-28T20:00:00.000Z");
 });
 
 test("invalid evening configuration blocks automatic enqueue but not explicit calls or controlled tests", async t => {
@@ -129,7 +140,7 @@ test("old daytime pending queues are stopped, and a defined evening policy never
   const f = await fixture(t, { count: 3 });
   await f.enqueue(1); await f.enqueue(2, "INDIVIDUAL_IMPORT"); await f.enqueue(3);
   await f.db.exec('DELETE FROM "CreditWelcomeVoiceFollowup" WHERE "creditoId"=3');
-  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "19";
+  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "18";
   f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_START_AT = "2026-10-09T13:59:00.000Z";
   assert.equal((await f.store.claimPendingCreditWelcomeVoice()).length, 0);
   assert.equal((await f.followups()).length, 2, "Legacy events are not adopted under the new creation policy");
@@ -142,12 +153,12 @@ test("old daytime pending queues are stopped, and a defined evening policy never
   assert.equal((await f.store.claimPendingCreditWelcomeVoice()).length, 0);
 });
 
-test("midnight between claim and prepare cancels the known-unsent call before any provider request", async t => {
-  const f = await fixture(t, { env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "19" } });
-  await f.update(1, { createdAt: "2026-11-28T00:00:00Z" });
-  f.time("2026-11-28T04:59:59.999Z"); await f.enqueue();
+test("provider closing between claim and prepare cancels the known-unsent call before any request", async t => {
+  const f = await fixture(t, { env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "18" } });
+  await f.update(1, { createdAt: "2026-11-27T23:00:00Z" });
+  f.time("2026-11-27T23:59:59.999Z"); await f.enqueue();
   const claims = await f.store.claimPendingCreditWelcomeVoice(); assert.equal(claims.length, 1);
-  f.time("2026-11-28T05:00:00Z");
+  f.time("2026-11-28T00:00:00Z");
   let requests = 0;
   const report = await dispatcher.dispatchCreditWelcomeVoice({}, {
     config: { webhookUrl: "https://api.dapta.ai/synthetic-window-test", secret: "synthetic-window-test-secret-at-least-32-characters",
@@ -163,20 +174,42 @@ test("midnight between claim and prepare cancels the known-unsent call before an
   assert.equal((await f.followups())[0].phase, "STOPPED");
 });
 
+test("provider closing cancels queued work and keeps results receivable for a call already in flight", async t => {
+  const f = await fixture(t, { count: 2, env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "18" } });
+  f.time("2026-11-27T23:59:00Z");
+  for (const id of [1, 2]) await f.update(id, { createdAt: "2026-11-27T23:00:00Z" });
+  assert.ok(await f.enqueue(2));
+  const [inFlight] = await f.store.claimPendingCreditWelcomeVoice();
+  assert.equal(inFlight.creditId, 2);
+  assert.ok(await f.store.prepareCreditWelcomeVoiceDispatch(inFlight.eventId));
+  await f.accepted(inFlight);
+  assert.ok(await f.enqueue(1));
+
+  f.time("2026-11-28T00:00:00Z");
+  assert.equal((await f.store.claimPendingCreditWelcomeVoice()).length, 0);
+  const [pending, accepted] = await f.events();
+  assert.equal(pending.status, "CANCELLED");
+  assert.equal(pending.resultCode, "AUTOMATIC_WINDOW_CLOSED");
+  assert.equal(accepted.status, "ACCEPTED");
+  await f.result(inFlight);
+  assert.equal((await f.events())[1].status, "COMPLETED");
+  assert.equal((await f.store.claimPendingCreditWelcomeVoice()).length, 0);
+});
+
 test("prepare checks the actual clock again after asynchronous financial and cross-call checks", async t => {
-  const f = await fixture(t, { env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "19" } });
-  await f.update(1, { createdAt: "2026-11-28T00:00:00Z" });
-  f.time("2026-11-28T04:59:59.999Z"); await f.enqueue();
+  const f = await fixture(t, { env: { DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR: "18" } });
+  await f.update(1, { createdAt: "2026-11-27T23:00:00Z" });
+  f.time("2026-11-27T23:59:59.999Z"); await f.enqueue();
   const [claim] = await f.store.claimPendingCreditWelcomeVoice();
   let reads = 0;
-  f.onCreditRead(() => { if (++reads === 3) f.time("2026-11-28T05:00:00Z"); });
+  f.onCreditRead(() => { if (++reads === 3) f.time("2026-11-28T00:00:00Z"); });
   assert.equal(await f.store.prepareCreditWelcomeVoiceDispatch(claim.eventId), null);
   assert.equal(reads, 3); assert.equal((await f.events())[0].resultCode, "AUTOMATIC_WINDOW_CLOSED");
 });
 
 test("a manual daytime request cancels only invalid known-unsent automatic pending work", async t => {
   const f = await fixture(t); await f.enqueue();
-  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "19";
+  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "18";
   const history = await f.events(), beforeRead = f.queries();
   assert.equal((await f.store.getCreditWelcomeVoiceOperatorAvailability(1)).canCall, true);
   assert.ok(f.queries() > beforeRead); assert.deepEqual(await f.events(), history, "Availability stays read-only");
@@ -197,7 +230,7 @@ test("the daytime manual exception never ignores dispatching, accepted, unknown,
     WHEN 1 THEN 'DISPATCHING' WHEN 2 THEN 'ACCEPTED' WHEN 3 THEN 'UNKNOWN' ELSE 'PENDING' END;
     UPDATE "CreditWelcomeVoiceEvent" SET "dispatchedAt"='2026-10-09T14:00:00Z' WHERE "creditoId"=4;
     UPDATE "CreditWelcomeVoiceEvent" SET "communicationOutcome"='OPT_OUT' WHERE "creditoId"=5;`);
-  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "19";
+  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "18";
   const history = await f.events();
   for (let id = 1; id <= 5; id++) {
     assert.equal((await f.store.getCreditWelcomeVoiceOperatorAvailability(id)).canCall, false);
@@ -214,7 +247,7 @@ test("scheduled campaigns cannot use their daytime lane or an old claim to bypas
   f.time("2026-10-09T15:00:00Z");
   const [legacy] = await f.store.claimVoiceReviewCampaign({ campaignId: "window-campaign", slot: "2026-10-09T10:00", limit: 1 });
   assert.ok(legacy);
-  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "19";
+  f.env.DAPTA_WELCOME_VOICE_AUTOMATIC_FROM_HOUR = "18";
   assert.equal((await f.store.claimVoiceReviewCampaign({ campaignId: "window-campaign", slot: "2026-10-09T10:00" })).length, 0);
   assert.equal(await f.store.prepareVoiceReviewCampaign(legacy.eventId), null);
   const members = (await f.db.query('SELECT "state","stopReason" FROM "VoiceReviewCampaignMember" ORDER BY "creditoId"')).rows;

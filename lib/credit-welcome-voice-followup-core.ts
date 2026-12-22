@@ -1,3 +1,5 @@
+import { colombiaCallingWindowEndsAt } from "@/lib/collection-voice-policy";
+
 export type WelcomeVoiceFollowupPhase = "FAST" | "PENDING" | "CONTACTED" | "STOPPED" | "HELD";
 export type WelcomeVoiceFollowupEvent = {
   source: string;
@@ -63,10 +65,13 @@ export function getCreditWelcomeVoiceAutomaticBlock(
   if (created === null || created > time) return "AUTOMATIC_CREATION_OUTSIDE_WINDOW";
   const from = Number(startHour);
   const creationHour = new Date(created - 5 * 60 * 60_000).getUTCHours();
-  if (creationHour < from) return "AUTOMATIC_CREATION_OUTSIDE_WINDOW";
+  if (creationHour < from || !colombiaCallingWindowEndsAt(new Date(created))) {
+    return "AUTOMATIC_CREATION_OUTSIDE_WINDOW";
+  }
   const currentHour = new Date(time - 5 * 60 * 60_000).getUTCHours();
   // Never turn an earlier day or a midnight delay into the next day's batch.
-  if (currentHour < from || colombiaDay(created) !== colombiaDay(time)) return "AUTOMATIC_WINDOW_CLOSED";
+  if (currentHour < from || colombiaDay(created) !== colombiaDay(time) ||
+    !colombiaCallingWindowEndsAt(now)) return "AUTOMATIC_WINDOW_CLOSED";
   return null;
 }
 

@@ -13,6 +13,9 @@ export function loadReissueModule(path, dependencies = {}, globals = {}) {
     require: name => {
       if (name === "server-only") return {};
       if (name === "node:crypto") return crypto;
+      if (name === "@/lib/collection-voice-policy" && !(name in dependencies)) {
+        return loadReissueModule("lib/collection-voice-policy.ts");
+      }
       if (name === "@/lib/datacredito/risk-exception-display-sql" && !(name in dependencies)) {
         return loadReissueModule("lib/datacredito/risk-exception-display-sql.ts");
       }

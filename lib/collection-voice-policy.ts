@@ -42,11 +42,18 @@ export function colombiaHolidays(year: number) {
   for(const delta of [39,60,68]) holidays.push(monday(new Date(+sunday+delta*DAY)));
   return new Set(holidays.map(key));
 }
+export function colombiaCallingWindowEndsAt(now: Date): string | null {
+  if (!Number.isFinite(+now)) return null;
+  const { day, weekday, hour } = colombiaClock(now);
+  const opensAt = weekday === 6 ? 8 : 7;
+  const closesAt = weekday === 6 ? 15 : 19;
+  if (weekday === 0 || colombiaHolidays(Number(day.slice(0, 4))).has(day) ||
+    hour < opensAt || hour >= closesAt) return null;
+  return new Date(`${day}T${closesAt}:00:00-05:00`).toISOString();
+}
+
 export function collectionCallingAllowed(now: Date) {
-  if (!Number.isFinite(+now)) return false;
-  const c=colombiaClock(now);
-  return c.weekday!==0 && !colombiaHolidays(Number(c.day.slice(0,4))).has(c.day)
-    && c.hour >= (c.weekday===6?8:7) && c.hour < (c.weekday===6?15:19);
+  return colombiaCallingWindowEndsAt(now) !== null;
 }
 export function collectionSlot(now: Date, immediate=false) {
   if(!collectionCallingAllowed(now)) return null;
