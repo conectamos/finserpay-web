@@ -78,7 +78,7 @@ const reasons = {
   REVIEW: "AUCO devolvió una captura incompleta. El cliente debe repetir las fotos de la cédula y la selfie.",
   ADDITIONAL_CAPTURE: "La última aprobación de AUCO quedó con fotos faltantes. El cliente debe fotografiar ambas caras de su cédula y tomarse una selfie nueva en el mismo WhatsApp.",
   EXPIRED_RENEWAL: "Venció el plazo de la primera validación. Puedes enviar una sola invitación nueva al mismo WhatsApp.",
-  MANUAL_MISMATCH: "La revisión anterior conserva fallos de coincidencia facial. Puedes solicitar una sola captura completa al mismo WhatsApp. Para enviar el folio será necesaria una nueva aprobación automática de AUCO.",
+  MANUAL_MISMATCH: "La revisión anterior conserva fallos de coincidencia facial. Puedes solicitar una sola captura completa. Si cambias el WhatsApp, confirma que pertenece al mismo cliente. El folio requiere una nueva aprobación automática de AUCO.",
 };
 type ExpiredRenewal = NonNullable<NonNullable<Receipt["faceRestart"]>["expiredRenewal"]>;
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
@@ -229,7 +229,7 @@ async function inspect(id: number, centralAdmin = false) {
     const proof = await api.inspectManualMismatchRestart(input,prior.contactAuthorizedAt);
     if (proof) {
       return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
-        recovery:"MANUAL_MISMATCH" as const,allowAlternatePhone:false,additional:null,expiredRenewal:null,refreshedTerms:null,
+        recovery:"MANUAL_MISMATCH" as const,allowAlternatePhone:true,additional:null,expiredRenewal:null,refreshedTerms:null,
         manualMismatch:{digest:proof}};
     }
   }
@@ -351,7 +351,8 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     const { row, prior, phone, reference, keys, api, additional, expiredRenewal, refreshedTerms, manualMismatch } = current;
     if (confirmedFirstPaymentDate !== refreshedTerms?.change.next) throw changed();
     const nextPhone = alternatePhone === undefined ? phone : "+57" + alternatePhone;
-    if (alternatePhone !== undefined && (!current.allowAlternatePhone || !row.technicalBlockKey || nextPhone === phone)) {
+    if (alternatePhone !== undefined &&
+        (!current.allowAlternatePhone || (!row.technicalBlockKey && !manualMismatch) || nextPhone === phone)) {
       throw changed();
     }
     if (!row.sealed || !row.faceHash || (!["CAPTURE_BLOCK", "CAPTURE_HISTORY"].includes(current.source) &&
@@ -385,7 +386,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
           ...(refreshedTerms ? { firstPaymentChange: refreshedTerms.change } : {})},
       } : {
         ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
-        ...(current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),
+        ...(!manualMismatch && current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),
         ...(manualMismatch ? { manualMismatch } : {}),
         ...(expiredRenewal ? { expiredRenewal: { ...expiredRenewal,
           ...(refreshedTerms ? { firstPaymentChange: refreshedTerms.change } : {}) } } : {}),
