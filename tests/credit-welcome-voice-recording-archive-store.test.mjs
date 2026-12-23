@@ -9,6 +9,7 @@ import { installCreditWelcomeRecordingArchiveSchema } from "../scripts/credit-we
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{fsCache:false,alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createCreditWelcomeRecordingArchiveStore,listCreditWelcomeRecordingArchives,loadCreditWelcomeRecordingArchive}=await jiti.import("../lib/credit-welcome-recording-archive-store.ts");
+const { runCreditWelcomeRecordingImport } = await jiti.import("../lib/credit-welcome-recording-import.ts");
 const START=new Date("2099-01-01T10:00:00.000Z");
 const hash=value=>createHash("sha256").update(value).digest("hex");
 function wav(){
@@ -49,7 +50,7 @@ async function fixture(t,{install=true}={}){
 test("claims preserve event scope and admit exact cutoff only; missing or invalid data never imports",async t=>{
   const f=await fixture(t);
   for(const patch of [{source:"CONTROLLED_TEST"},{status:"ACCEPTED"},{status:"UNKNOWN"},{identityVerifiedAt:null},{resultHash:null},
-    {providerCallId:null},{resultCode:null},{resultCode:"VOICEMAIL"},{resultCode:"CUSTOMER_DISCREPANCY"},{resultCode:"CUSTOMER_QUESTIONS"},
+    {providerCallId:null},{resultCode:null},{resultCode:"VOICEMAIL"},{resultCode:"CUSTOMER_DISCREPANCY"},
     {communicationOutcome:"OPT_OUT"},{communicationOutcome:"NO_ANSWER"},{snapshot:null},{createdAt:new Date(+START-1)},{createdAt:new Date(+f.now()+1)}])await f.add(patch);
   assert.equal(await f.claim(),null);
   for(const startAt of [undefined,null,"", "2099-01-01", "2099-02-31T10:00:00Z","2099-01-01T10:00:00+00:00",new Date(NaN)]){
@@ -58,6 +59,49 @@ test("claims preserve event scope and admit exact cutoff only; missing or invali
   const event=await f.add({communicationOutcome:"UNCERTAIN"});const claim=await f.claim();
   assert.equal(claim.eventId,event.id);assert.equal(claim.sourceResultHash,event.resultHash);assert.equal(claim.creditId,1);
   assert.equal(+claim.createdAt,+START);assert.equal(claim.attempts,1);
+});
+
+test("a completed call with customer questions is archived only after Dapta approves it", async t => {
+  const f = await fixture(t);
+  const event = await f.add({ resultCode: "CUSTOMER_QUESTIONS", source: "OPERATOR_REQUEST" });
+  const agentId = randomUUID();
+  let status = "not_approved";
+  const operations = [];
+  const provider = {
+    status: () => ({ configured: true }),
+    async readCall({ providerCallId }) {
+      assert.equal(providerCallId, event.providerCallId);
+      operations.push("read");
+      return { status };
+    },
+    async download({ providerCallId }) {
+      assert.equal(providerCallId, event.providerCallId);
+      operations.push("download");
+      return wav();
+    },
+  };
+  const run = () => runCreditWelcomeRecordingImport({
+    env: {
+      DAPTA_WELCOME_RECORDINGS_ENABLED: "true",
+      DAPTA_WELCOME_RECORDINGS_START_AT: START.toISOString(),
+      DAPTA_WELCOME_VOICE_AGENT_ID: agentId,
+    },
+    now: f.now,
+    provider,
+    store: f.store,
+  });
+
+  assert.equal(await run(), "deferred");
+  assert.deepEqual(operations, ["read"]);
+  assert.equal((await f.read(event.id)).reason, "GOAL_NOT_APPROVED");
+  assert.equal((await f.read(event.id)).bytes, null);
+
+  f.advance(5 * 60_000);
+  status = "approved";
+  assert.equal(await run(), "archived");
+  assert.deepEqual(operations, ["read", "read", "download", "read"]);
+  const archived = await loadCreditWelcomeRecordingArchive(f.database, event.creditoId, event.id);
+  assert.deepEqual(archived.bytes, wav().bytes);
 });
 
 test("global minute fence survives separate runners and restart without holding locks over network",async t=>{
