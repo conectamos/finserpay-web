@@ -174,6 +174,67 @@ test("una aprobación incompleta solo acredita que se puede solicitar una captur
     call.headers.Authorization === keys.puk));
 });
 
+test("tres fallos de similitud facial con VALIDATED solo identifican un resultado para archivar", async () => {
+  const { client, calls, replies, data } = mock();
+  const contactAt = Date.now() - 60_000;
+  const reading = { ...ocr, name: person.name, surname: "PEÑA" };
+  const failed = (index, error) => ({
+    successful: false, similarity: 25 + index, date: contactAt + 1000 + index * 1000,
+    photo: "https://evidence.invalid/photo/" + index + "?token=old",
+    errorMessages: [{ key: "FACE", error }],
+  });
+  const first = {
+    ...failed(0, "error_not_similarity"), identificationCardData: reading,
+    identificationCardFront: whatsappAttempt.identificationCardFront,
+    identificationCardBack: whatsappAttempt.identificationCardBack,
+  };
+  const second = failed(1, "error_not_similarity");
+  const third = failed(2, "flow_error_not_similarity");
+  const terminal = {
+    ...data, status: "VALIDATED", finish: true, platform: "whatsapp", phone: contact.phone,
+    createdAt: contactAt, ocrData: reading, attempts: [first, second, third],
+  };
+  const inspect = (patch = {}) => {
+    replies["GET /veriface"] = { ...terminal, ...patch };
+    return client.inspectManualMismatchRestart(whatsappFace, contactAt);
+  };
+
+  const digest = await inspect();
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  assert.equal(await inspect({ attempts: [third, second, { ...first, photo: first.photo.replace("old", "latest") }] }), digest);
+  assert.notEqual(await inspect({ hash: "replacement-evidence" }), digest);
+  assert.notEqual(await inspect({ attempts: [first, second, { ...third, similarity: 19 }] }), digest);
+  for (const patch of [
+    { status: "APPROVED" }, { status: "BLOCKED" }, { status: "INVALIDATED" },
+    { finish: false, finished: true }, { finished: false }, { hash: "" },
+    { emailValidated: keys.creator }, { alerts: ["GUARDIAN"] }, { signals: [{ severity: "INFO" }] },
+    { errorMessages: [{ key: "FACE", error: "IDENTITY_CONFLICT" }] },
+    { createdAt: contactAt + 2000 }, { createdAt: null }, { createdAt: contactAt - 61_000 },
+    { ocrData: null }, { ocrData: { ...reading, documentNumber: "987654321" } },
+    { ocrData: { ...reading, name: "ANA PEREZ" } },
+    { identificationCardData: { ...reading, documentNumber: "987654321" } },
+  ]) assert.equal(await inspect(patch), null);
+  for (const attempts of [
+    [first, second], [first, second, second],
+    [{ ...first, identificationCardData: null }, second, third],
+    [{ ...first, identificationCardData: { ...reading, documentNumber: "987654321" } }, second, third],
+    [first, { ...second, date: contactAt - 1 }, third],
+    [first, { ...second, successful: true }, third],
+    [first, { ...second, similarity: 101 }, third],
+    [first, { ...second, ocrData: { ...reading, documentNumber: "987654321" } }, third],
+    [first, { ...second, alert: "GUARDIAN" }, third],
+    [first, { ...second, errorMessages: [{ ...second.errorMessages[0], alerts: ["GUARDIAN"] }] }, third],
+    [first, second, { ...third, errorMessages: [{ key: "FACE", error: "error_not_similarity" }] }],
+    [first, second, { ...third, photo: "http://evidence.invalid/unsafe-photo" }],
+  ]) assert.equal(await inspect({ attempts }), null);
+  await assert.rejects(inspect({ phone: "+573000000001" }), /AUCO_MISMATCH/);
+  replies["GET /veriface"] = terminal;
+  assert.equal(await client.inspectFaceRestart(whatsappFace, "CAPTURE_HISTORY"), false);
+  assert.equal(await client.inspectManualFace(whatsappFace), null);
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  assert.ok(calls.every(call => call.method === "GET" && call.headers.Authorization === keys.puk));
+});
+
 test("la aprobación final usa dos componentes exactos del OCR sin depender de fotos", async () => {
   const { client, calls, replies, contactAt, approvedNoticeAt, incomplete } = incompleteFaceFixture();
   const input = { ...whatsappFace, name: "ANA MARIA LOPEZ PEREZ" };

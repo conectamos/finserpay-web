@@ -147,6 +147,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
       return changed ? changed(reads) : decision;
     },
     async getFace() { return { status: "REVIEW" }; },
+    async inspectFinalFaceApproval() { return null; },
     async uploadDocument(input) {
       sends++;
       assert.ok(locked);
@@ -507,6 +508,55 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     assert.equal((await current()).state, "REVIEW");
     assert.equal((await recheck()).state, "SIGN_PENDING");
     assert.equal(openReceipt(await current()).recheckedBy, actor);
+    assert.equal(sends, 1);
+  });
+
+  await t.test("la captura nueva tras fallos de coincidencia exige su propia aprobación automática", async t => {
+    async function setupMismatch() {
+      const oldPending = await setup("FACE_PENDING");
+      const oldBlocked = await evidence.writeReceipt(prisma, oldPending, "BLOCKED", receipt);
+      const at = Date.now() - 10;
+      const renewed = { ...receipt, face: undefined, startedAt: at, contactAuthorizedAt: at,
+        destination: { reference: crypto.randomUUID(), phone: receipt.phone, changes: [] },
+        faceRestart: { manualMismatch: { digest: digest("synthetic-provider-proof") },
+          actorId: actor, at, previousFaceHash: oldBlocked.faceHash, previousReference: oldBlocked.processUuid,
+          previousRevision: oldBlocked.revision, previousSealed: oldBlocked.sealed } };
+      const reservation = { ...oldBlocked, state: "FACE_RESERVED", revision: oldBlocked.revision + 1 };
+      await db.query('UPDATE "AucoFactoryProcess" SET state=$1,revision=$2,"faceHash"=NULL,sealed=$3',
+        [reservation.state, reservation.revision, record.sealReceipt(reservation, renewed)]);
+      await db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)',
+        [id, reservation.revision, reservation.state]);
+      await evidence.writeReceipt(prisma, await current(), "FACE_PENDING", { ...renewed, face: redirectFace });
+      await post(manual);
+      assert.equal((await current()).state, "FACE_PENDING");
+      assert.equal(sends, 0);
+      return renewed;
+    }
+
+    await setupMismatch();
+    await post(newManual);
+    assert.equal((await recheck()).state, "REVIEW");
+    assert.equal(reads, 0);
+    assert.equal(sends, 0);
+    assert.equal(openReceipt(await current()).manualFace, undefined);
+
+    const renewed = await setupMismatch();
+    const proof = { digest: digest("synthetic-automatic-proof"), approvedAt: renewed.contactAuthorizedAt };
+    const automatic = t.mock.method(api, "inspectFinalFaceApproval", async (input, contactAt) => {
+      assert.equal(input.code, redirectFace);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.reference, renewed.destination.reference);
+      assert.equal(contactAt, renewed.contactAuthorizedAt);
+      return proof;
+    });
+    await post({ ...newManual, status: "APPROVED" });
+    const signing = await current();
+    assert.equal(signing.state, "SIGN_PENDING");
+    assert.equal(openReceipt(signing).finalFace.digest, proof.digest);
+    assert.equal(sends, 1);
+    assert.equal(reads, 0);
+    assert.equal(automatic.mock.callCount(), 2);
+    await post({ ...newManual, status: "APPROVED" });
     assert.equal(sends, 1);
   });
 

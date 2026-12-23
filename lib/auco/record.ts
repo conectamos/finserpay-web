@@ -40,6 +40,7 @@ export type Receipt = {
     previousReference: string;
     previousRevision: number;
     previousSealed: string;
+    manualMismatch?: { digest: string };
     expiredRenewal?: {
       reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
       eventKey?: string;

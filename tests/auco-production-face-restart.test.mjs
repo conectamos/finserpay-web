@@ -394,7 +394,9 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
     "@/lib/approval-operations-read": { OperationalCaseReadError: class extends Error {} },
   });
   const route = compile("../../app/api/aprobaciones/centro/auco/[id]/nuevo-intento/route", {
+    "@/lib/aliados": { isFinserPayCentralAlly: codigo => codigo === "CENTRAL" },
     "@/lib/analyst-center-http": http,
+    "@/lib/auth": { getNominalApprovalWorkspaceSessionUser: async () => nominal },
     "@/lib/auco/config": { origin: site },
     "@/lib/auco/face-restart": {
       inspectAucoFaceRestart: async (...args) => {
@@ -417,6 +419,7 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
       },
     },
     "@/lib/credit-approval-errors": errors,
+    "@/lib/roles": { isAdminRole: rol => rol === "ADMIN" },
   }, { Response });
   const confirmed = JSON.stringify({ proof, confirm: true });
   const confirmedAlternate = { proof, confirm: true, alternatePhone, sameCustomer: true };
@@ -481,8 +484,16 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
   assert.deepEqual(await (await request("POST")).json(), { state: "FACE_PENDING" });
   assert.deepEqual(await (await request("POST", { body: alternateBody })).json(), { state: "FACE_PENDING" });
   assert.deepEqual(await (await request("POST", { body: dateBody })).json(), { state: "FACE_PENDING" });
-  assert.deepEqual(calls, [["inspect", 71, 17], ["restart", 71, 17, proof], ["restart", 71, 17, proof, alternatePhone],
-    ["restart", 71, 17, proof, undefined, firstPayment]]);
+  assert.deepEqual(calls, [["inspect", 71, 17, false], ["restart", 71, 17, proof, undefined, undefined, false],
+    ["restart", 71, 17, proof, alternatePhone, undefined, false], ["restart", 71, 17, proof, undefined, firstPayment, false]]);
+  calls.length = 0;
+  nominal = { id: 17, nombre: "Administrador", rolNombre: "ADMIN", aliadoAccesoCodigo: "ALIADO" };
+  assert.equal((await request("GET")).status, 200);
+  nominal = { ...nominal, aliadoAccesoCodigo: "CENTRAL" };
+  assert.equal((await request("GET")).status, 200);
+  assert.equal((await request("POST")).status, 200);
+  assert.deepEqual(calls, [["inspect", 71, 17, false], ["inspect", 71, 17, true],
+    ["restart", 71, 17, proof, undefined, undefined, true]]);
   calls.length = 0;
   assert.deepEqual(await (await request("GET", { suffix: signature })).json(), { available: true, suffix: "0001", proof });
   assert.deepEqual(await (await request("POST", { suffix: signature })).json(), { state: "SIGN_PENDING" });
@@ -571,6 +582,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let finalBlockChecks = 0;
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
   let expectedExpired, expiredProviderReady, expiredReads;
+  let mismatchProof;
   let finalFaceProof;
   let currentPrepared = prepared;
   let reservationDate;
@@ -592,6 +604,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     expectedExpired = undefined;
     expiredProviderReady = true;
     expiredReads = 0;
+    mismatchProof = null;
     finalFaceProof = null;
     duringAuthorization = undefined;
     clockOffset = 0;
@@ -620,6 +633,14 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   }
   const api = {
     async inspectFinalFaceApproval() { return finalFaceProof; },
+    async inspectManualMismatchRestart(input, contactAt) {
+      assert.equal(input.code, oldFace);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.channel, "whatsapp");
+      assert.equal(contactAt, receipt.contactAuthorizedAt);
+      return mismatchProof;
+    },
     async inspectExpiredFaceRestart(input, reason, contactAt, noticeAt) {
       if (!expectedExpired) return false;
       assert.equal(reason, expectedExpired.reason);
@@ -719,6 +740,63 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const addHistoricalInvalidation = hash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
     VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`, [record.digest("invalidación tardía:" + hash), hash]);
+
+  const addManualNotice = hash => db.query(`INSERT INTO "AucoWebhookInbox"
+    ("eventKey","kind","processHash","status","finished","needsReview")
+    VALUES ($1,'veriface',$2,'VALIDATED',true,true)`, [record.digest("finser.auco.manual-face.v1:" + hash), hash]);
+
+  await t.test("Administración Central puede reemplazar una primera validación manual con fallos de coincidencia", async () => {
+    const before = await setup({}, "BLOCKED");
+    providerReady = false;
+    historyFallback = true;
+    mismatchProof = record.digest("consulta final anterior");
+    const centralInspect = () => service.inspectAucoFaceRestart(id, actor, true);
+    const centralRestart = (proof, phone) => service.restartAucoFace(id, actor, proof, phone, undefined, true);
+    assert.equal((await inspect()).available, false);
+    const offer = await centralInspect();
+    assert.equal(offer.available, true);
+    assert.equal(offer.suffix, receipt.phone.slice(-4));
+    assert.equal(offer.allowAlternatePhone, undefined);
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    await assert.rejects(centralRestart(offer.proof, alternatePhone), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+    const results = await Promise.allSettled([centralRestart(offer.proof),centralRestart(offer.proof)]);
+    assert.equal(results.filter(result=>result.status==="fulfilled").length,1);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].phone, receipt.phone);
+    const after = await processRow();
+    const value = record.openReceipt(after);
+    assert.equal(after.state, "FACE_PENDING");
+    assert.equal(after.docHash, null);
+    assert.equal(after.processUuid, before.processUuid);
+    assert.equal(value.identityAt, undefined);
+    assert.equal(value.faceRestart.previousFaceHash, before.faceHash);
+    assert.equal(value.faceRestart.previousSealed, before.sealed);
+    assert.deepEqual(value.faceRestart.manualMismatch, {digest:mismatchProof});
+    assert.equal(await evidence.hasAlerts(prisma, after, value.faceRestart), false);
+    await addManualNotice(before.faceHash);
+    assert.equal(await evidence.hasAlerts(prisma, after, value.faceRestart), false);
+    await addHistoricalInvalidation(before.faceHash);
+    assert.equal(await evidence.hasAlerts(prisma, after, value.faceRestart), true);
+    assert.equal((await centralInspect()).available, false);
+  });
+
+  await t.test("la reposición por coincidencia rechaza cambios de la prueba y del historial antes del envío", async () => {
+    for (const scenario of ["provider changed","late invalidation","prior signature","wrong reviewer"]) {
+      const before = await setup({}, "BLOCKED");
+      providerReady = false;
+      mismatchProof = record.digest("consulta final anterior");
+      const offer = await service.inspectAucoFaceRestart(id, actor, true);
+      assert.equal(offer.available, true);
+      if (scenario==="provider changed") mismatchProof = record.digest("consulta posterior");
+      if (scenario==="late invalidation") duringAuthorization = () => addHistoricalInvalidation(before.faceHash);
+      if (scenario==="prior signature") await db.exec('UPDATE "AucoFactoryAudit" SET state=\'SIGN_RESERVED\' WHERE revision=1');
+      const sender = scenario==="wrong reviewer" ? actor+1 : actor;
+      await assert.rejects(service.restartAucoFace(id,sender,offer.proof,undefined,undefined,true), /solicitud cambió/, scenario);
+      assert.equal(calls.length,0);
+      assert.deepEqual(await processRow(),before);
+    }
+  });
 
   async function setupExpired(reason = "UNUSED") {
     const contactAt = Date.now() - 25 * 60 * 60 * 1000;

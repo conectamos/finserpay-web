@@ -1,11 +1,14 @@
+import { isFinserPayCentralAlly } from "@/lib/aliados";
 import {
   analystCenterErrorResponse,
   analystCenterPrivateHeaders,
   requireAnalystCenterActor,
 } from "@/lib/analyst-center-http";
+import { getNominalApprovalWorkspaceSessionUser } from "@/lib/auth";
 import { origin } from "@/lib/auco/config";
 import { inspectAucoFaceRestart, restartAucoFace } from "@/lib/auco/face-restart";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
+import { isAdminRole } from "@/lib/roles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +17,11 @@ const json = (value: unknown) => Response.json(value, { headers: analystCenterPr
 const invalid = () => new CreditApprovalError(
   "INVALID_REQUEST", "Confirma la solicitud y el destino antes de enviar otro intento.", 400,
 );
+
+async function isCentralAdmin(actorId: number) {
+  const user = await getNominalApprovalWorkspaceSessionUser();
+  return !!user && user.id === actorId && isAdminRole(user.rolNombre) && isFinserPayCentralAlly(user.aliadoAccesoCodigo);
+}
 
 async function requestTarget(request: Request, context: Context) {
   const url = new URL(request.url);
@@ -69,7 +77,7 @@ export async function GET(request: Request, context: Context) {
       const { inspectAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await inspectAucoSignatureReminder(id, actor.id));
     }
-    return json(await inspectAucoFaceRestart(id, actor.id));
+    return json(await inspectAucoFaceRestart(id, actor.id, await isCentralAdmin(actor.id)));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }
@@ -87,12 +95,7 @@ export async function POST(request: Request, context: Context) {
       const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await sendAucoSignatureReminder(id, actor.id, proof));
     }
-    if (confirmedFirstPaymentDate) {
-      return json(await restartAucoFace(id, actor.id, proof, undefined, confirmedFirstPaymentDate));
-    }
-    return json(await (alternatePhone
-      ? restartAucoFace(id, actor.id, proof, alternatePhone)
-      : restartAucoFace(id, actor.id, proof)));
+    return json(await restartAucoFace(id, actor.id, proof, alternatePhone, confirmedFirstPaymentDate, await isCentralAdmin(actor.id)));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }

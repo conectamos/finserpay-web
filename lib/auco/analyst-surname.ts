@@ -57,6 +57,7 @@ async function validHistory(row: Selected, receipt: Receipt) {
   if (!Array.isArray(row.history) || row.history.at(-1) !== "REVIEW") return false;
   const restart = receipt.faceRestart;
   if (!restart) return onlyCaptures(row.history.slice(0, -1));
+  if (restart.manualMismatch) return false;
   const previous = row.history.at(-4);
   if ((previous !== "REVIEW" && previous !== "FACE_PENDING") ||
       restart.previousRevision !== row.revision - 3 || row.history.at(-3) !== "FACE_RESERVED" ||

@@ -978,6 +978,65 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return photos.length > 0 && photos.length < 3 && photos.every(hasFaceImage);
   }
 
+  // A finished facial mismatch can only be archived for a new capture.
+  // This digest identifies the retired result and is never an approval.
+  async function inspectManualMismatchRestart(input: FaceQuery, contactAt: number): Promise<string | null> {
+    const latest = Math.min(Date.now() + 60_000, contactAt + 86_400_000);
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 || contactAt > Date.now()) return null;
+    const data = await readFace(input);
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
+    const quiet = (value: Json) => value.alert == null && empty(value.alerts) && empty(value.signals);
+    if (data.status !== "VALIDATED" || (data.finish ?? data.finished) !== true ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        (data.emailValidated != null && data.emailValidated !== "") || typeof data.hash !== "string" ||
+        !data.hash.trim() || !quiet(data) || !empty(data.errorMessages) ||
+        !Array.isArray(data.attempts) || data.attempts.length !== 3) return null;
+
+    const reading = (value: unknown) => {
+      if (value == null) return null;
+      const ocr = object(value);
+      if (!quiet(ocr) || !matchesOcrNumber(ocr.documentNumber, input.documentNumber) ||
+          !matchesOcrName(ocr, input.name, input.documentNumber, data.name)) return false;
+      return [ocr.documentNumber, ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
+    };
+    const rootOcr = reading(data.ocrData);
+    const rootCard = reading(data.identificationCardData);
+    const createdAt = attemptTime(data.createdAt);
+    if (!rootOcr || rootCard === false || !Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000) return null;
+
+    const attempts = [];
+    const ordered = data.attempts.map(object).sort((a, b) => attemptTime(a.date) - attemptTime(b.date));
+    const expectedErrors = ["error_not_similarity", "error_not_similarity", "flow_error_not_similarity"];
+    let previousAt = contactAt - 1;
+    for (const [index, attempt] of ordered.entries()) {
+      const at = attemptTime(attempt.date);
+      const errors = attempt.errorMessages;
+      const similarity = attempt.similarity;
+      if (!Number.isSafeInteger(at) || at < createdAt || at <= previousAt || at >= latest ||
+          typeof similarity !== "number" || !Number.isFinite(similarity) || similarity < 0 || similarity > 100 ||
+          attempt.successful !== false || !quiet(attempt) || !Array.isArray(errors) || errors.length !== 1) return null;
+      const error = object(errors[0]);
+      if (!quiet(error) || error.key !== "FACE" || error.error !== expectedErrors[index]) return null;
+      const ocr = reading(attempt.ocrData);
+      const card = reading(attempt.identificationCardData);
+      if (ocr === false || card === false || !hasFaceImage(attempt.photo) ||
+          (index === 0 && (!card || !hasFaceImage(attempt.identificationCardFront) || !hasFaceImage(attempt.identificationCardBack)))) return null;
+      const images = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo].filter(value => value != null);
+      if (!images.every(hasFaceImage)) return null;
+      const paths = images.map(value => {
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      });
+      if (new Set(paths).size !== paths.length) return null;
+      attempts.push([at, error.error, similarity, ocr, card, paths]);
+      previousAt = at;
+    }
+    return createHash("sha256").update(JSON.stringify([
+      "finser.auco.manual-mismatch-restart.v1", creator, input.reference, input.code, input.phone,
+      input.documentNumber, canonicalName(input.name), data.hash, contactAt, createdAt, rootOcr, rootCard, attempts,
+    ])).digest("hex");
+  }
+
   async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean;
     partialNameParts?: AucoNameParts }) {
     const { documentNumber, name, surnameReviewDigest, givenNameOcr, selfieRetry } = input;
@@ -1232,7 +1291,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
-    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectExpiredFaceRestart, uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectExpiredFaceRestart, inspectManualMismatchRestart, uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

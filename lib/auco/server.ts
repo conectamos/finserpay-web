@@ -197,7 +197,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
         const restart=data.faceRestart;
         const transfer=data.folioRedirect;
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
-        const guardRestart=(restart?.additionalCapture || restart?.expiredRenewal) &&
+        const guardRestart=(restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch) &&
           (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardFinal=data.finalFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         if (state==="SIGNED" && guardTransfer &&
@@ -227,7 +227,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     const retryManualNotice=manualRedirect && !system;
     if ((!redirect || manualRedirect) && (manualEventKey || recheckedBy || retryManualNotice) &&
         action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
-        row.faceHash && !receipt.manualFace && !receipt.identityRejection &&
+        row.faceHash && !receipt.faceRestart?.manualMismatch && !receipt.manualFace && !receipt.identityRejection &&
         ["FACE_PENDING","REVIEW","BLOCKED","SIGN_PENDING"].includes(row.state)) {
       const [notice]=await prisma.$queryRaw<{eventKey:string}[]>`
         SELECT "eventKey" FROM public."AucoWebhookInbox"
@@ -259,7 +259,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     // Only a fresh face review or its matching webhook can start a comparison.
     // A GET, an old advisor refresh and a document callback cannot authorize it.
     if (redirect || action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
-        status.state!=="REVIEW" || receipt.identityAt || receipt.signature || receipt.surnameReview ||
+        status.state!=="REVIEW" || receipt.faceRestart?.manualMismatch || receipt.identityAt || receipt.signature || receipt.surnameReview ||
         !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && (system?.kind==="veriface" || recheckedBy)))) return status;
     if (await finalFaceNoticeAt(prisma,row)!==null) return status;
     const { resumeAutomaticSurname }=await import("./analyst-surname");

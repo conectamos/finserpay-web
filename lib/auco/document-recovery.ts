@@ -121,7 +121,7 @@ export async function recoverSignedDocument(
       SELECT "draftId","revision","state" FROM changed
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
-  const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal;
+  const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch;
   const [updated] = folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);

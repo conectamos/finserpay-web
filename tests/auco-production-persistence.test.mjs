@@ -196,6 +196,36 @@ test("AUCO conserva la reserva, protege las evidencias y vincula una única vez 
     await alert("document", "OTHER00001", "REJECTED");
     await alert("veriface", pending.face, "APPROVED", false);
     assert.equal(await hasAlerts(adapter, signed), false);
+    await t.test("la nueva captura conserva el aviso manual antiguo sin reutilizarlo y bloquea avisos adversos tardíos", async () => {
+      const retiredFace = "OLDFACE000000001";
+      const previousFaceHash = digest("veriface:" + retiredFace);
+      const manualKey = digest("finser.auco.manual-face.v1:" + previousFaceHash);
+      const restart = { manualMismatch: { digest: digest("synthetic-provider-proof") },
+        actorId: 42, at: initial.startedAt, previousFaceHash, previousReference: randomUUID(),
+        previousRevision: 3, previousSealed: reserved.sealed };
+      const insertRetired = (key, status, finished, needsReview) => db.query(`
+        INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+        VALUES ($1,'veriface',$2,$3,$4,$5)`, [key, previousFaceHash, status, finished, needsReview]);
+      assert.equal(await hasAlerts(adapter, signed, restart), false);
+      await insertRetired(manualKey, "VALIDATED", true, true);
+      assert.equal(await hasAlerts(adapter, signed, restart), false);
+      for (const change of [
+        { previousFaceHash: signed.faceHash }, { previousRevision: 4 }, { manualMismatch: { digest: "wrong" } },
+        { expiredRenewal: { reason: "UNUSED" } }, { technicalBlockKey: manualKey }, { ocrManualKey: manualKey },
+      ]) assert.equal(await hasAlerts(adapter, signed, { ...restart, ...change }), true);
+      for (const [status, finished, needsReview] of [
+        ["INVALIDATED", true, true], ["VALIDATED", false, true], ["VALIDATED", true, true], ["APPROVED", true, false],
+      ]) {
+        const eventKey = digest(random());
+        await insertRetired(eventKey, status, finished, needsReview);
+        assert.equal(await hasAlerts(adapter, signed, restart), true, status);
+        await db.query('DELETE FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [eventKey]);
+      }
+      await db.query('DELETE FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [manualKey]);
+      await insertRetired(manualKey, "VALIDATED", true, false);
+      assert.equal(await hasAlerts(adapter, signed, restart), true);
+      await db.query('DELETE FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [manualKey]);
+    });
     const check = () => getAucoEvidenceForDraft(draft.id, adapter);
     const evidence = await check();
     assert.equal(evidence.signed, true);

@@ -121,6 +121,21 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
+  if (restart?.manualMismatch) {
+    const { previousFaceHash, previousRevision, manualMismatch }=restart;
+    if (!/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
+        !/^[a-f0-9]{64}$/.test(manualMismatch.digest) || previousRevision!==3 || !restart.previousSealed ||
+        !Number.isSafeInteger(restart.actorId) || restart.actorId<=0 || !Number.isSafeInteger(restart.at) || restart.at<=0 ||
+        restart.ocrManualKey!==undefined || restart.technicalBlockKey!==undefined ||
+        restart.expiredRenewal || restart.additionalCapture || redirect) return true;
+    // A replay of the previous manual decision cannot approve the new invitation.
+    // Keep every other notice from the retired hash in scope as a blocking event.
+    const [past]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+      SELECT NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$1
+        AND (kind='veriface' AND status='VALIDATED' AND finished IS TRUE AND "needsReview" AND "eventKey"=$2)
+          IS NOT TRUE) AS ok`,previousFaceHash,digest("finser.auco.manual-face.v1:"+previousFaceHash));
+    if (past?.ok!==true) return true;
+  }
   if (restart?.expiredRenewal) {
     const { previousFaceHash, expiredRenewal } = restart;
     const { reason, eventKey, noticeAt } = expiredRenewal;
@@ -192,7 +207,8 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal || receipt.finalFace)) {
+  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
+      receipt.faceRestart?.manualMismatch || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);
@@ -205,6 +221,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     snapshot.clienteDocumento!==documentNumber||snapshot.clienteNombre!==fullName||
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
+    (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect)) return empty;

@@ -78,13 +78,14 @@ const reasons = {
   REVIEW: "AUCO devolvió una captura incompleta. El cliente debe repetir las fotos de la cédula y la selfie.",
   ADDITIONAL_CAPTURE: "La última aprobación de AUCO quedó con fotos faltantes. El cliente debe fotografiar ambas caras de su cédula y tomarse una selfie nueva en el mismo WhatsApp.",
   EXPIRED_RENEWAL: "Venció el plazo de la primera validación. Puedes enviar una sola invitación nueva al mismo WhatsApp.",
+  MANUAL_MISMATCH: "La revisión anterior conserva fallos de coincidencia facial. Puedes solicitar una sola captura completa al mismo WhatsApp. Para enviar el folio será necesaria una nueva aprobación automática de AUCO.",
 };
 type ExpiredRenewal = NonNullable<NonNullable<Receipt["faceRestart"]>["expiredRenewal"]>;
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
-  draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE" | "ADDITIONAL_CAPTURE" | "EXPIRED_RENEWAL"> | null;
+  draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE" | "ADDITIONAL_CAPTURE" | "EXPIRED_RENEWAL" | "MANUAL_MISMATCH"> | null;
   ocrManualKey: string | null; technicalBlockKey: string | null; technicalBlockAt: Date | null; eligible: boolean;
   eligibleAdditional: boolean; incompleteApprovalKey: string | null; incompleteApprovedAt: Date | null;
-  firstInvitation: boolean; noNotices: boolean;
+  firstInvitation: boolean; noNotices: boolean; onlyManualNotices: boolean;
 };
 const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
   ({ available: false as const, reason });
@@ -124,7 +125,7 @@ function firstPaymentChangeForRestart(prior: FinancingTermsSeal, current: Financ
   return { previous, next, priorChecksum: prior.checksum, newChecksum: current.checksum };
 }
 
-async function inspect(id: number) {
+async function inspect(id: number, centralAdmin = false) {
   if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
   if (!keys.whatsapp) return unavailable();
@@ -136,6 +137,7 @@ async function inspect(id: number) {
       (${eligibleAdditional}) AS "eligibleAdditional", ${incompleteApprovalKey} AS "incompleteApprovalKey",
       (${firstInvitation} AND d."closedAt" IS NULL AND d."closedReason" IS NULL) AS "firstInvitation",
       (SELECT count(*)=0 FROM ${notices}) AS "noNotices",
+      (SELECT COALESCE(bool_and(manual_face),true) FROM ${notices}) AS "onlyManualNotices",
       (SELECT max("receivedAt") FILTER (WHERE approved) FROM ${notices}) AS "incompleteApprovedAt"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
@@ -210,7 +212,7 @@ async function inspect(id: number) {
       return unavailable("AUCO no confirmó una validación vencida o recuperable. Revisa el resultado en AUCO.");
     }
     return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
-      recovery:"EXPIRED_RENEWAL" as const,allowAlternatePhone:false,additional:null,expiredRenewal,refreshedTerms};
+      recovery:"EXPIRED_RENEWAL" as const,allowAlternatePhone:false,additional:null,expiredRenewal,refreshedTerms,manualMismatch:null};
   }
   if (noticeAt!==null && !await hasAlerts(prisma,row,prior.faceRestart) &&
       await api.inspectFinalFaceApproval(input,prior.contactAuthorizedAt,noticeAt,finalFaceNameParts(prior.snapshot,prior.fullName))) {
@@ -220,7 +222,16 @@ async function inspect(id: number) {
     if (await hasAlerts(prisma,row,additional.firstRestart) ||
         !await api.inspectIncompleteApprovedFace(input,additional.contactAt,additional.approvedAt)) return unavailable();
     return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
-      recovery:"ADDITIONAL_CAPTURE" as const,allowAlternatePhone:false,additional,expiredRenewal:null,refreshedTerms};
+      recovery:"ADDITIONAL_CAPTURE" as const,allowAlternatePhone:false,additional,expiredRenewal:null,refreshedTerms,manualMismatch:null};
+  }
+  if (centralAdmin && row.state==="BLOCKED" && row.firstInvitation && row.onlyManualNotices &&
+      !prior.destination?.changes.some(change=>change.previousFaceHash) && digest("veriface:"+prior.face)===row.faceHash) {
+    const proof = await api.inspectManualMismatchRestart(input,prior.contactAuthorizedAt);
+    if (proof) {
+      return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
+        recovery:"MANUAL_MISMATCH" as const,allowAlternatePhone:false,additional:null,expiredRenewal:null,refreshedTerms:null,
+        manualMismatch:{digest:proof}};
+    }
   }
   let recovery: keyof typeof reasons = source;
   let allowAlternatePhone = false;
@@ -247,12 +258,12 @@ async function inspect(id: number) {
     recovery = "OCR_RECAPTURE";
   }
   return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone,
-    additional:null, expiredRenewal:null, refreshedTerms:null };
+    additional:null, expiredRenewal:null, refreshedTerms:null, manualMismatch:null };
 }
 
 type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
 
-function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional, expiredRenewal, refreshedTerms }: Eligible, actorId: number, expiresAt: number) {
+function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional, expiredRenewal, refreshedTerms, manualMismatch }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
@@ -261,14 +272,15 @@ function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additiona
       ...(recovery === "OCR_RECAPTURE" ? [row.ocrManualKey] : []),
       ...(additional ? [additional.eventKey,additional.firstRestart.ocrManualKey,additional.firstRestart.previousFaceHash] : []),
       ...(expiredRenewal ? [expiredRenewal.reason,expiredRenewal.eventKey ?? null,expiredRenewal.noticeAt ?? null] : []),
+      ...(manualMismatch ? [manualMismatch.digest] : []),
       ...(refreshedTerms ? [refreshedTerms.change] : []),
       ...(allowAlternatePhone ? ["alternate-phone", row.technicalBlockKey] : [])])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
 
-export async function inspectAucoFaceRestart(id: number, actorId: number) {
+export async function inspectAucoFaceRestart(id: number, actorId: number, centralAdmin = false) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw changed();
-  const current = await inspect(id);
+  const current = await inspect(id, centralAdmin);
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return unavailable();
@@ -279,12 +291,12 @@ export async function inspectAucoFaceRestart(id: number, actorId: number) {
     proof: makeProof(current, actorId, expiresAt) };
 }
 
-async function reserve({ row, additional, expiredRenewal, refreshedTerms }: Eligible, next: Receipt, expiresAt: number) {
+async function reserve({ row, additional, expiredRenewal, refreshedTerms, manualMismatch }: Eligible, next: Receipt, expiresAt: number) {
   const sealed = sealReceipt({ ...row, state: "FACE_RESERVED", revision: row.revision + 1 }, next);
   const saved = await prisma.$transaction(async tx => {
     // Match the webhook receiver's lock and start the reservation with a fresh view of the inbox.
     await lockAucoNotices(tx, [row.faceHash,additional?.firstRestart.previousFaceHash]);
-    if ((additional || expiredRenewal) && await hasAlerts(tx,{...row,faceHash:null},next.faceRestart)) throw changed();
+    if ((additional || expiredRenewal || manualMismatch) && await hasAlerts(tx,{...row,faceHash:null},next.faceRestart)) throw changed();
     if (refreshedTerms && resolveActivationFirstPaymentDate({frequency:refreshedTerms.frequency}).dateKey !==
         refreshedTerms.change.next) throw changed();
     const [result] = await tx.$queryRawUnsafe<Row[]>(`
@@ -316,14 +328,16 @@ async function reserve({ row, additional, expiredRenewal, refreshedTerms }: Elig
     ) SELECT * FROM reserved WHERE $13::text IS NULL OR EXISTS (SELECT 1 FROM updated_date)`, row.draftId, row.draftVersion, sealed,
       row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source,
       additional ? null : next.faceRestart?.ocrManualKey ?? null,
-      next.faceRestart?.technicalBlockKey ?? null, additional?.eventKey ?? null, refreshedTerms?.change.next ?? null, !!expiredRenewal);
+      next.faceRestart?.technicalBlockKey ?? null, additional?.eventKey ?? null, refreshedTerms?.change.next ?? null,
+      !!(expiredRenewal || manualMismatch));
     if (!result || result.revision !== row.revision + 1) throw changed();
     return result;
   });
   return saved;
 }
 
-export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string, confirmedFirstPaymentDate?: string) {
+export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string, confirmedFirstPaymentDate?: string,
+  centralAdmin = false) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0 || !/^\d{13}\.[a-f0-9]{64}$/.test(proof)) throw changed();
   if (alternatePhone !== undefined && !/^3\d{9}$/.test(alternatePhone)) throw changed();
   const expiresAt = Number(proof.slice(0, 13));
@@ -331,10 +345,10 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
   const lock = await tryAcquireSolicitudOperationLock(id);
   if (!lock) throw changed();
   try {
-    const current = await inspect(id);
+    const current = await inspect(id, centralAdmin);
     if (!current.available || expiresAt > current.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
-    const { row, prior, phone, reference, keys, api, additional, expiredRenewal, refreshedTerms } = current;
+    const { row, prior, phone, reference, keys, api, additional, expiredRenewal, refreshedTerms, manualMismatch } = current;
     if (confirmedFirstPaymentDate !== refreshedTerms?.change.next) throw changed();
     const nextPhone = alternatePhone === undefined ? phone : "+57" + alternatePhone;
     if (alternatePhone !== undefined && (!current.allowAlternatePhone || !row.technicalBlockKey || nextPhone === phone)) {
@@ -372,6 +386,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       } : {
         ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
         ...(current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),
+        ...(manualMismatch ? { manualMismatch } : {}),
         ...(expiredRenewal ? { expiredRenewal: { ...expiredRenewal,
           ...(refreshedTerms ? { firstPaymentChange: refreshedTerms.change } : {}) } } : {}),
         actorId, at, previousFaceHash: row.faceHash, previousReference: reference,
@@ -380,7 +395,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     };
     const reserved = await reserve(current, next, expiresAt);
     try {
-      if (expiredRenewal && await hasAlerts(prisma,reserved,next.faceRestart)) throw changed();
+      if ((expiredRenewal || manualMismatch) && await hasAlerts(prisma,reserved,next.faceRestart)) throw changed();
       const { code } = await api.createFace({ reference: nextReference, name: next.fullName,
         documentNumber: next.documentNumber, phone: nextPhone, channel: "whatsapp" });
       const nextHash = digest("veriface:" + code);

@@ -112,7 +112,8 @@ export async function resumeManualFace(
   row: Row, receipt: Receipt, draft: Prepared, api: AucoCreditClient, authorize: () => Promise<void>,
   eventKey?: string, recheckedBy?: number,
 ): Promise<{ row: Row; receipt: Receipt } | null> {
-  if (!row.faceHash || !row.sealed || row.creditoId !== null || row.completedAt || row.ticketHash || row.mobileHash ||
+  if (receipt.faceRestart?.manualMismatch ||
+      !row.faceHash || !row.sealed || row.creditoId !== null || row.completedAt || row.ticketHash || row.mobileHash ||
       !Number.isSafeInteger(row.revision) || row.revision < 2) return null;
   const key = manualFaceKey(row.faceHash);
   if ((eventKey !== undefined && eventKey !== key) || (eventKey === undefined && recheckedBy === undefined) ||
