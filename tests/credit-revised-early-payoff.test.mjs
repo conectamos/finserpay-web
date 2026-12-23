@@ -150,6 +150,25 @@ test("arrears retain the exact revised principal but cannot be liquidated from t
   assert.equal(payoff.saldoObligacion, 5051999);
 });
 
+
+test("una liquidación autorizada en mora conserva el importe exacto del plan revisado tras un abono parcial", () => {
+  const input = { ...makeRevisedCredit(), today: "2026-11-03" };
+  input.abonos.push({ id: 4, valor: 100000 });
+  const before = structuredClone(input);
+  const ordinary = calculateCreditEarlyPayoff(input);
+  assert.equal(ordinary.estadoPago, "MORA");
+  assert.equal(ordinary.eligible, false);
+
+  const authorized = calculateCreditEarlyPayoff({ ...input, allowOverdue: true });
+  assert.deepEqual(authorized, { ...ordinary, eligible: true, reason: null });
+  assert.equal(authorized.planRevision, 1);
+  assert.equal(authorized.totalAbonado, 1250000);
+  assert.equal(authorized.capitalPendiente, 2630399);
+  assert.equal(authorized.saldoObligacion, 4951999);
+  assert.equal(authorized.interesFianzaCondonado, 2321600);
+  assert.deepEqual(input, before);
+});
+
 test("the due day itself remains current for a valid revised payoff", () => {
   const payoff = calculateCreditEarlyPayoff({ ...makeRevisedCredit(), today: "2026-11-02" });
   assert.equal(payoff.estadoPago, "AL_DIA");
@@ -168,6 +187,7 @@ test("ordinary full payment of the revised obligation cannot offer another liqui
   assert.equal(payoff.capitalPendiente, 0);
   assert.equal(payoff.saldoObligacion, 0);
   assert.equal(payoff.interesFianzaCondonado, 0);
+  assert.deepEqual(calculateCreditEarlyPayoff({ ...input, today: "2030-01-01", allowOverdue: true }), payoff);
 });
 
 test("an issued settlement closes revised balances while preserving its audited snapshot and actual cash", () => {

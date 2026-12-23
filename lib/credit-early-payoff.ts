@@ -7,6 +7,7 @@ import { WOMPI_EARLY_PAYOFF_TYPE } from "@/lib/wompi-early-payoff-intent";
 export const EARLY_PAYOFF_PAYMENT_TYPE = WOMPI_EARLY_PAYOFF_TYPE;
 
 export type CreditEarlyPayoffInput = {
+  allowOverdue?: boolean;
   contratoSnapshot?: unknown;
   planCapitalVigente?: unknown;
   settled?: boolean;
@@ -150,7 +151,7 @@ export function calculateCreditEarlyPayoff(
 
   if (estadoPago === "PAGADO" || saldoObligacion <= 0) {
     reason = "El credito ya esta pagado.";
-  } else if (estadoPago !== "AL_DIA") {
+  } else if (estadoPago !== "AL_DIA" && !(estadoPago === "MORA" && input.allowOverdue === true)) {
     reason = "La liquidacion anticipada solo aplica cuando el credito esta al dia.";
   } else if (capitalPendiente <= 0) {
     reason = "No hay capital pendiente para liquidar.";
