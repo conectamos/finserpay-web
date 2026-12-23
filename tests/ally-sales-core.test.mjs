@@ -200,6 +200,7 @@ test("desistimiento ejecuta SQL real: titular usuario, vendedor nulo, aliado y a
       "usuarioId" INTEGER,"vendedorId" INTEGER,"sedeId" INTEGER,"clienteDocumento" TEXT,
       "dataCreditoAssessmentId" UUID,"payload" JSONB DEFAULT '{"solicitudOrigen":"DATACREDITO"}',
       "createdAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      "expiresAt" TIMESTAMPTZ DEFAULT (CURRENT_TIMESTAMP + INTERVAL '15 days'),
       "closedAt" TIMESTAMPTZ,"closedReason" TEXT,"desistedByUserId" INTEGER,"desistedBySellerId" INTEGER);
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY);
     CREATE TABLE "Credito" ("id" INTEGER,"estado" TEXT,"clienteDocumento" TEXT,"createdAt" TIMESTAMPTZ,"montoCredito" FLOAT8,
