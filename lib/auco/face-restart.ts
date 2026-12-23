@@ -14,7 +14,7 @@ import { confirmOrganization } from "./server";
 
 const reviewWindow = 24 * 60 * 60 * 1000;
 const proofWindow = 5 * 60 * 1000;
-const openDraft = `d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+const openDraft = `d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND COALESCE(d."expiresAt", d."createdAt"+interval '15 days')>clock_timestamp()`;
 const pendingCapture = `p."creditoId" IS NULL AND p."completedAt" IS NULL AND p."faceHash" IS NOT NULL
   AND p."docHash" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL`;

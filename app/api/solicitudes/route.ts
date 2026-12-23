@@ -4,13 +4,21 @@ import { isFinserPayCentralAlly } from "@/lib/aliados";
 import { isAdminRole } from "@/lib/roles";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import { canActAsAllySalesAdmin } from "@/lib/solicitud-operation-access";
-import { normalizeSolicitudFilters, type SolicitudViewer } from "@/lib/solicitudes";
+import {
+  isSolicitudWithdrawalAction,
+  normalizeSolicitudFilters,
+  SOLICITUD_WITHDRAWAL_REASON_MAX,
+  type SolicitudViewer,
+} from "@/lib/solicitudes";
 import {
   desistSolicitud,
   desistSolicitudAsApprovalAnalyst,
   desistSolicitudAsCentralAdmin,
+  desistProtectedSolicitudAsCentralAdmin,
   getSolicitudDetail,
   listSolicitudes,
+  requestProtectedSolicitudWithdrawal,
+  SolicitudWithdrawalError,
 } from "@/lib/solicitudes-storage";
 
 export const runtime = "nodejs";
@@ -104,19 +112,64 @@ export async function PATCH(req: Request) {
     if (!access.viewer) {
       return response({ error: "Acción no autorizada" }, { status: 403 });
     }
-    const body = (await req.json().catch(() => ({}))) as {
+    const payload: unknown = await req.json().catch(() => null);
+    if (!payload || typeof payload !== "object") {
+      return response({ error: "Acción inválida" }, { status: 400 });
+    }
+    const body = payload as {
       id?: unknown;
       action?: unknown;
+      reason?: unknown;
     };
-    const action = String(body.action || "").trim().toUpperCase();
-    const match = /^D-(\d+)$/.exec(String(body.id || "").trim().toUpperCase());
+    const action = typeof body.action === "string" ? body.action.trim().toUpperCase() : "";
+    const match = /^D-(\d+)$/.exec(typeof body.id === "string" ? body.id.trim().toUpperCase() : "");
     const solicitudId = match ? Number(match[1]) : 0;
-    if (action !== "DESISTIR" || !Number.isSafeInteger(solicitudId) || solicitudId <= 0) {
+    if (!isSolicitudWithdrawalAction(action) || !Number.isSafeInteger(solicitudId) || solicitudId <= 0) {
       return response({ error: "Acción inválida" }, { status: 400 });
     }
 
+    if (action === "SOLICITAR_DESISTIMIENTO") {
+      if (
+        access.viewer.kind === "CENTRAL_ADMIN" ||
+        (access.viewer.kind === "ALLY_ADMIN" && !canActAsAllySalesAdmin(access.user))
+      ) {
+        return response({ error: "Acción no autorizada" }, { status: 403 });
+      }
+      const result = await requestProtectedSolicitudWithdrawal({
+        solicitudId,
+        userId: access.user.id,
+        viewer: access.viewer,
+      });
+      if (!result.changed) {
+        return response(
+          { error: "La solicitud ya no está disponible para solicitar el desistimiento" },
+          { status: 409 }
+        );
+      }
+      return response({ ok: true, id: body.id, withdrawalPending: true });
+    }
+
     let result = { changed: false, identityReleased: false };
-    if (access.viewer.kind === "APPROVAL_ANALYST") {
+    if (action === "DESISTIR_EXCEPCIONAL") {
+      if (access.viewer.kind !== "CENTRAL_ADMIN") {
+        return response(
+          { error: "Solo Administración Central puede autorizar este desistimiento" },
+          { status: 403 }
+        );
+      }
+      const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+      if (!reason || reason.length > SOLICITUD_WITHDRAWAL_REASON_MAX) {
+        return response(
+          { error: `Registra un motivo de hasta ${SOLICITUD_WITHDRAWAL_REASON_MAX} caracteres` },
+          { status: 400 }
+        );
+      }
+      result = await desistProtectedSolicitudAsCentralAdmin({
+        solicitudId,
+        userId: access.user.id,
+        reason,
+      });
+    } else if (access.viewer.kind === "APPROVAL_ANALYST") {
       result = await desistSolicitudAsApprovalAnalyst({
         solicitudId,
         userId: access.user.id,
@@ -163,6 +216,9 @@ export async function PATCH(req: Request) {
       identityReleased: result.identityReleased,
     });
   } catch (error) {
+    if (error instanceof SolicitudWithdrawalError) {
+      return response({ error: error.message, code: error.code }, { status: error.status });
+    }
     console.error("ERROR DESISTIENDO SOLICITUD:", error);
     return response({ error: "No se pudo desistir la solicitud" }, { status: 500 });
   }

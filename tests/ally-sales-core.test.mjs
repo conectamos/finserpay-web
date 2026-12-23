@@ -8,6 +8,7 @@ import * as access from "../lib/solicitud-operation-access.ts";
 import { getSolicitudActions } from "../lib/solicitudes.ts";
 import { loadStore } from "./second-credit-authorization-fixture.mjs";
 import { secondCreditAuthorizationSchemaStatements } from "../scripts/second-credit-authorization-schema.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 
 const read = file => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 function declaration(file, name) {
@@ -195,6 +196,7 @@ test("desistimiento ejecuta SQL real: titular usuario, vendedor nulo, aliado y a
     INSERT INTO "Sede" VALUES (31,12),(32,12),(33,13);
     CREATE TABLE "CreditoBorrador" (
       "id" INTEGER PRIMARY KEY, "estado" TEXT DEFAULT 'ABIERTO', "creditoId" INTEGER,
+      "currentStep" INTEGER NOT NULL DEFAULT 1,
       "usuarioId" INTEGER,"vendedorId" INTEGER,"sedeId" INTEGER,"clienteDocumento" TEXT,
       "dataCreditoAssessmentId" UUID,"payload" JSONB DEFAULT '{"solicitudOrigen":"DATACREDITO"}',
       "createdAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
@@ -207,12 +209,14 @@ test("desistimiento ejecuta SQL real: titular usuario, vendedor nulo, aliado y a
       (90,7,NULL,31,'001234567'),(91,7,NULL,32,'001234567'),
       (92,8,NULL,31,'001234567'),(93,7,7,31,'001234567'),(94,7,NULL,33,'001234567');
   `);
+  for (const statement of solicitudWithdrawalSchemaStatements) await pg.exec(statement);
   const locks = [];
   const adapter = db => ({ $queryRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).rows,
     $executeRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).affectedRows });
   const prisma = { $transaction: callback => pg.transaction(db => callback(adapter(db))) };
   const functions = load([
     declaration("lib/solicitudes-storage.ts", "findBlockingSolicitudByDocument"),
+    declaration("lib/solicitudes-storage.ts", "assertOrdinaryWithdrawalUnprotected"),
     declaration("lib/solicitudes-storage.ts", "desistSolicitud"),
   ].join("\n"), {
     prisma, ...loadStore(prisma, secondCreditAuthorizationSchemaStatements),
@@ -220,19 +224,26 @@ test("desistimiento ejecuta SQL real: titular usuario, vendedor nulo, aliado y a
     normalizeDigits: value => String(value || "").replace(/\D/g, ""),
     lockSolicitudOperationsInOrder: async (_db, ids) => locks.push(Array.from(ids)),
     lockIdentity: async () => {},
+    protectedWithdrawalConflict: () => Object.assign(new Error("Solicitud protegida"), { code: "SOLICITUD_DESISTIMIENTO_RESTRINGIDO" }),
   });
   const run = solicitudId => functions.desistSolicitud({ solicitudId, userId: 7, sellerId: null, aliadoId: 12 });
   for (const id of [92, 93, 94]) assert.equal((await run(id)).changed, false, String(id));
+  await pg.query(`UPDATE "CreditoBorrador" SET "currentStep" = 4 WHERE "id" = 91`);
+  await pg.query(`UPDATE "CreditoBorrador" SET "currentStep" = 2 WHERE "id" = 91`);
+  await assert.rejects(run(91), { code: "SOLICITUD_DESISTIMIENTO_RESTRINGIDO" });
+  await assert.rejects(run(90), { code: "SOLICITUD_DESISTIMIENTO_RESTRINGIDO" });
+  assert.equal((await pg.query('SELECT estado FROM "CreditoBorrador" WHERE id=90')).rows[0].estado, "ABIERTO");
+  await pg.query(`UPDATE "CreditoBorrador" SET "clienteDocumento" = '76543210' WHERE "id" = 91`);
   const result = await run(90); assert.equal(result.changed, true); assert.equal(result.identityReleased, false);
   const rows = (await pg.query('SELECT * FROM "CreditoBorrador" ORDER BY "id"')).rows;
   assert.equal(rows.length, 5, "all records remain stored");
   for (const row of rows) {
-    assert.equal(row.estado, [90,91].includes(row.id) ? "CERRADO" : "ABIERTO", String(row.id));
-    if ([90,91].includes(row.id)) {
+    assert.equal(row.estado, row.id === 90 ? "CERRADO" : "ABIERTO", String(row.id));
+    if (row.id === 90) {
       assert.equal(row.closedReason, "DESISTIDA"); assert.equal(row.desistedByUserId, 7);
       assert.equal(row.desistedBySellerId, null); assert.ok(row.closedAt);
     }
   }
-  assert.deepEqual(locks, [[90,91]]);
+  assert.deepEqual(locks, [[90,91],[90]]);
   assert.equal((await run(90)).changed, false, "retry does not change prior audit");
 });

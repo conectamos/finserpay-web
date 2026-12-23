@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { secondCreditAuthorizationSchemaStatements } from "../scripts/second-credit-authorization-schema.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 import { clientCorrectionCase, clone, core, load, seals, statuses } from "./firmaseguro-client-correction-fixture.mjs";
 import { loadStore } from "./second-credit-authorization-fixture.mjs";
 
@@ -28,7 +29,8 @@ async function fixture(t, aucoState = null) {
     "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,"closedAt" TIMESTAMPTZ,
     "expiresAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP + INTERVAL '15 days',"desistedByUserId" INTEGER,"desistedBySellerId" INTEGER);
     CREATE TABLE "FirmaSeguroProcess"("id" INTEGER,"processUuid" TEXT PRIMARY KEY,"draftId" INTEGER,"status" TEXT,
-      "supersededAt" TIMESTAMPTZ,"completedAt" TIMESTAMPTZ,"signedDocumentBase64" TEXT,"lastError" TEXT,"draftPayload" JSONB);
+      "supersededAt" TIMESTAMPTZ,"completedAt" TIMESTAMPTZ,"signedDocumentBase64" TEXT,"lastError" TEXT,"draftPayload" JSONB,
+      "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE "VeriffIdentityValidation"("id" INTEGER,"draftId" INTEGER,"creditoId" INTEGER,"status" TEXT,
       "veriffSessionId" TEXT,"attemptId" TEXT,"createPayload" JSONB,"mediaPayload" JSONB,"submitPayload" JSONB,
       "decisionPayload" JSONB,"webhookPayload" JSONB,"submittedAt" TIMESTAMPTZ,"decidedAt" TIMESTAMPTZ,
@@ -39,6 +41,7 @@ async function fixture(t, aucoState = null) {
     CREATE TABLE "Credito"("id" INTEGER PRIMARY KEY,"folio" TEXT,"clienteDocumento" TEXT,
       "estado" TEXT,"montoCredito" FLOAT8,"cuotaInicial" FLOAT8);
     CREATE TABLE "CreditoAbono"("creditoId" INTEGER,"valor" FLOAT8,"estado" TEXT);`);
+  for (const statement of solicitudWithdrawalSchemaStatements) await database.exec(statement);
   const state = clientCorrectionCase({ signed: true });
   const assessment = randomUUID();
   for (const payload of [state.original, state.updatedPayload, state.process.draftPayload]) {
@@ -65,6 +68,7 @@ async function fixture(t, aucoState = null) {
   const firmaStorage = { ensureFirmaSeguroSchema: async () => {},
     lockSolicitudOperationMutation: async () => { calls.operationLocks++; }, SOLICITUD_OPERATION_LOCK_NAMESPACE: 9001 };
   const storage = load("lib/solicitudes-storage.ts", {
+    "@/scripts/solicitud-withdrawal-schema.mjs": { solicitudWithdrawalSchemaStatements },
     "@/lib/auco/solicitud-state": load("lib/auco/solicitud-state.ts", {}),
     "@/lib/auco/evidence": {
       aucoPhase: async (id, tx) => {
@@ -99,9 +103,13 @@ async function fixture(t, aucoState = null) {
     "@/lib/firmaseguro-status": statuses,
   });
   async function reset({ payload = state.updatedPayload, signed = false } = {}) {
-    await database.exec('TRUNCATE TABLE "CreditoBorrador", "FirmaSeguroProcess"');
+    await database.exec('TRUNCATE TABLE "FirmaSeguroProcess"');
     await database.query(`INSERT INTO "CreditoBorrador"("id","usuarioId","sedeId","clienteNombre","clienteDocumento",
-      "clienteTelefono","imei","plataforma","dataCreditoAssessmentId","payload") VALUES($1,11,1,$2,$3,$4,$5,'IPHONE',$6,$7::jsonb)`,
+      "clienteTelefono","imei","plataforma","dataCreditoAssessmentId","payload")
+      VALUES($1,11,1,$2,$3,$4,$5,'IPHONE',$6,$7::jsonb)
+      ON CONFLICT (id) DO UPDATE SET "clienteNombre"=EXCLUDED."clienteNombre",
+        "clienteDocumento"=EXCLUDED."clienteDocumento", "clienteTelefono"=EXCLUDED."clienteTelefono",
+        "imei"=EXCLUDED."imei", "payload"=EXCLUDED."payload", "currentStep"=4`,
       [state.draft.id, payload.clienteNombre, payload.clienteDocumento, payload.clienteTelefono, payload.imei, assessment, JSON.stringify(payload)]);
     await database.query(`INSERT INTO "FirmaSeguroProcess" VALUES($1,$2,$3,$4,NULL,$5,$6,NULL,$7::jsonb)`,
       [state.process.id, state.process.processUuid, state.draft.id, signed ? "COMPLETED" : "CREATED",

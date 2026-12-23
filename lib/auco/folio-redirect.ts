@@ -13,7 +13,7 @@ import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row }
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
-const openDraft = `d.estado='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+const openDraft = `d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND d."closedAt" IS NULL AND d."closedReason" IS NULL
   AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()
   AND NOT EXISTS(SELECT 1 FROM public."VeriffIdentityValidation" x WHERE x."draftId"=d.id)

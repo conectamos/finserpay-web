@@ -34,7 +34,7 @@ const query = `
     AND w.status='APPROVED' AND w.finished IS TRUE AND NOT w."needsReview"
   WHERE p."draftId"=$1 AND p.state='REVIEW' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
     AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."mobileHash" IS NULL AND p."ticketHash" IS NULL
-    AND d.estado='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL AND d."closedAt" IS NULL
+    AND d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL AND d."closedAt" IS NULL
     AND d."closedReason" IS NULL AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()
     AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" n
       WHERE n."processHash"=p."faceHash" AND n."eventKey"<>w."eventKey")`;

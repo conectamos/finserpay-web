@@ -13,7 +13,7 @@ export type AucoOperationsDiagnosis = {
 };
 
 type Database = Pick<typeof prisma, "$queryRawUnsafe">;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { issue: AucoInboxIssue | null; step: number };
+type Selected = Row & Parameters<typeof fingerprint>[0] & { issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean };
 const diagnosis = (code: string, title: string, detail: string, action: AucoOperationsDiagnosis["action"]): AucoOperationsDiagnosis =>
   ({ code, title, detail, action });
 const notFound = () => new OperationalCaseReadError("CASE_NOT_FOUND", "Expediente AUCO no encontrado.", 404);
@@ -71,11 +71,13 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
   if (item.signature.provider !== "AUCO") throw notFound();
   const [row] = await db.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d."currentStep" AS step, ${aucoInboxIssueSql} AS issue
+      d.payload, d."currentStep" AS step, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending", ${aucoInboxIssueSql} AS issue
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND p."creditoId" IS NULL AND d."creditoId" IS NULL AND d.estado='ABIERTO'
       AND d."currentStep" IN (3,4,5) AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
   if (!row) throw notFound();
+  if (row.withdrawalPending) return diagnosis("WITHDRAWAL_PENDING", "Solicitud pausada por desistimiento",
+    "Administración Central debe atender la solicitud. La validación, la firma y la entrega están bloqueadas.", "none");
 
   let receipt: Receipt | undefined;
   try {

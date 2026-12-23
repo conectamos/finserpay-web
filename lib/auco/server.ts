@@ -11,6 +11,7 @@ import { digest, openReceipt, matchesGrant, type Row, type PdfReview } from "./r
 import { verifyAucoPdf } from "./verify";
 
 const sessionName="__Host-finser-auco";
+const withdrawalMessage = "La solicitud está pausada por desistimiento y requiere atención de Administración Central.";
 const headers={"Cache-Control":"private, no-store, max-age=0","Referrer-Policy":"no-referrer",
   "X-Content-Type-Options":"nosniff","X-Robots-Tag":"noindex, nofollow, noarchive"};
 function failure(status:number) {
@@ -71,7 +72,10 @@ export async function confirmOrganization({puk,company}:ReturnType<typeof produc
 }
 
 async function byDraft(id:number) {
-  const [row]=await prisma.$queryRaw<Row[]>`SELECT * FROM public."AucoFactoryProcess" WHERE "draftId"=${id}`;
+  const [row]=await prisma.$queryRaw<(Row & {withdrawalPending:boolean})[]>`
+    SELECT p.*, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending"
+    FROM public."AucoFactoryProcess" p
+    JOIN public."CreditoBorrador" d ON d.id=p."draftId" WHERE p."draftId"=${id}`;
   if(!row||row.creditoId!==null) throw Error("AUCO_ACCESS");
   return row;
 }
@@ -134,6 +138,10 @@ async function pendingRedirectReview(row:Row,receipt:Parameters<typeof summary>[
   return notice?.pending===true;
 }
 
+function paused(row:Row,receipt?:ReturnType<typeof openReceipt>) {
+  return {...summary(row,receipt),withdrawalPending:true as const,mobileActive:false,ticketActive:false,verifying:false,canResume:undefined};
+}
+
 async function mutate(id:number,action:Action,token?:string,system?:Wake): Promise<Awaited<ReturnType<typeof transition>>> {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
@@ -152,14 +160,17 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     const row=await byDraft(id);
     if (system && system.kind!=="recheck" &&
         (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
+    if (row.withdrawalPending && system && system.kind!=="recheck") return paused(row);
     const receipt=row.sealed?openReceipt(row):undefined;
     const recheckedBy=system?.kind==="recheck"?system.actor:undefined;
+    if (row.withdrawalPending && recheckedBy) return paused(row,receipt);
     if (system?.kind==="recheck" && (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
         !["FACE_PENDING","FACE_APPROVED","SIGN_PENDING","REVIEW","BLOCKED"].includes(row.state) ||
         !Number.isSafeInteger(system.actor) || system.actor<=0)) throw Error("AUCO_CONFLICT");
     if(mobile&&!matchesGrant(token,action==="redeem"?receipt?.ticket:receipt?.mobile)) throw Error("AUCO_ACCESS");
     const actorId=mobile||system?receipt?.actorId:await authorizeAdvisor(id);
     if(!actorId)throw Error("AUCO_FORBIDDEN");
+    if(row.withdrawalPending)throw Error("AUCO_WITHDRAWAL_PENDING");
     if (receipt?.folioRedirect?.status==="RESERVED") {
       if (action==="refresh" && (recheckedBy || system?.kind==="document")) {
         const { reconcileReservedFolio }=await import("./folio-redirect");
@@ -302,6 +313,7 @@ export async function recheckAucoReview(id:number,actor:number) {
   if(!productionAucoEnabled() || !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(actor) || actor<=0)
     throw Error("AUCO_FORBIDDEN");
   const result=await mutate(id,"refresh",undefined,{kind:"recheck",actor});
+  if(result.withdrawalPending) return {state:result.state,withdrawalPending:true,message:withdrawalMessage};
   if(result.identityRejected) return {state:result.state,identityRejected:true,
     message:"AUCO confirmó la invalidación definitiva de identidad. La solicitud quedó rechazada."};
   const message=result.state==="SIGNED" ? "PDF firmado y verificado. La fábrica ya puede continuar a entrega."
@@ -338,6 +350,9 @@ export async function handleAuco(request:Request,id?:number) {
         if(query)return new Response(new Uint8Array(Buffer.from(signed.signedDocumentBase64,"base64")),{headers:{
           ...headers,"Content-Type":"application/pdf","Content-Disposition":'attachment; filename="folio-firmado.pdf"'}});
       }
+      if (row.withdrawalPending) return Response.json({
+        ...paused(row,receipt),qrAvailable:false,whatsappAvailable:false,
+      },{headers});
       const manualRedirectPending=await pendingRedirectReview(row,receipt);
       return Response.json({...summary(row,receipt),...await delivery(row,receipt),
         ...(manualRedirectPending?{manualRedirectPending:true}:{})},{headers});
@@ -367,6 +382,9 @@ export async function handleAuco(request:Request,id?:number) {
     if(reason==="AUCO_ACCESS")return failure(410);
     if(reason==="AUCO_FORBIDDEN")return failure(403);
     if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
+    if(reason==="AUCO_WITHDRAWAL_PENDING")return Response.json({
+      code:reason,error:withdrawalMessage,
+    },{status:409,headers});
     if(["AUCO_CONFLICT","AUCO_DRAFT","AUCO_EVIDENCE"].includes(reason))return failure(409);
     return failure(503);
   }

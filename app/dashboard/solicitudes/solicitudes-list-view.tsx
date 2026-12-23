@@ -3,7 +3,12 @@
 import Link from "next/link";
 import { ArrowRight, Ban, ChevronLeft, ChevronRight, Home, MoreHorizontal, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { SOLICITUD_FILTER_STATES, SOLICITUD_STATE_LABELS } from "@/lib/solicitudes";
+import {
+  SOLICITUD_FILTER_STATES,
+  SOLICITUD_STATE_LABELS,
+  SOLICITUD_WITHDRAWAL_LABELS,
+  solicitudWithdrawalAction,
+} from "@/lib/solicitudes";
 import type { FormFilters, ListResponse, SolicitudItem, FilterOption } from "./solicitudes-wall-client";
 import styles from "./solicitudes-list-view.module.css";
 
@@ -40,6 +45,7 @@ function State({ item }: { item: SolicitudItem }) {
     <span className={`${styles.state} ${tone}`}>{item.estado === "PROCESO" ? "En proceso" : SOLICITUD_STATE_LABELS[item.estado]}</span>
     {item.processStage && <small>{SOLICITUD_STATE_LABELS[item.processStage]}</small>}
     {item.deliveryStage && <small>{SOLICITUD_STATE_LABELS[item.deliveryStage]}</small>}
+    {item.withdrawalPending && <small className={styles.warning}>Desistimiento solicitado</small>}
   </div>;
 }
 function RowMenu({ name, children }: { name: string; children: ReactNode }) {
@@ -77,6 +83,7 @@ export default function SolicitudesListView(props: Props) {
     const analyst = Boolean(props.requestHref);
     const openingRequest = analyst && item.actions.includes("ABRIR_SOLICITUD");
     const continuing = !analyst && item.source === "DRAFT" && item.actions.includes("ABRIR_FABRICA");
+    const withdrawalAction = solicitudWithdrawalAction(item.actions);
     return <div className={styles.actions}>
       {openingRequest ? <Link href={props.requestHref!(item)} prefetch={false} className={item.estado === "PROCESO" ? styles.primary : styles.secondary}>{item.estado === "PROCESO" ? "Ingresar" : "Ver detalle"}{item.estado === "PROCESO" && <ArrowRight aria-hidden="true" />}</Link> : continuing ? <Link href={props.factoryHref(item)} className={styles.primary}>Continuar<ArrowRight aria-hidden="true" /></Link> : item.actions.includes("VER_DETALLE") ? <button type="button" className={styles.secondary} onClick={() => props.openDetail(item)}>Ver detalle</button> : null}
       <RowMenu name={props.displayNumber(item)}>
@@ -84,7 +91,7 @@ export default function SolicitudesListView(props: Props) {
         {continuing && item.actions.includes("VER_DETALLE") && <button type="button" onClick={() => props.openDetail(item)}>Ver detalle</button>}
         {!analyst && !continuing && item.actions.includes("ABRIR_FABRICA") && <Link href={props.factoryHref(item)}>Abrir fábrica</Link>}
         {!analyst && item.actions.includes("CAMBIO_GARANTIA") && <Link href={props.replacementHref(item)}>Cambio por garantía</Link>}
-        {item.actions.includes("DESISTIR") && <button type="button" className={styles.desist} onClick={() => props.desist(item)}><Ban aria-hidden="true" />Desistir solicitud</button>}
+        {withdrawalAction && <button type="button" className={withdrawalAction === "SOLICITAR_DESISTIMIENTO" ? undefined : styles.desist} onClick={() => props.desist(item)}><Ban aria-hidden="true" />{SOLICITUD_WITHDRAWAL_LABELS[withdrawalAction]}</button>}
         {!item.actions.length && <span>Sin acciones disponibles</span>}
         {!continuing && item.actions.includes("VER_DETALLE") && item.actions.length === 1 && <button type="button" onClick={() => props.openDetail(item)}>Ver detalle</button>}
       </RowMenu>

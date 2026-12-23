@@ -40,7 +40,7 @@ async function selected(id: number) {
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND p."state"='REVIEW' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
       AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
-      AND d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+      AND d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
       AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
       AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
         AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
@@ -167,7 +167,7 @@ async function resume(row: Selected, receipt: Receipt, expiresAt: number) {
   const [updated] = await prisma.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d WHERE d.id=$1 AND d.xmin::text=$2
-        AND d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+        AND d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
         AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now() FOR UPDATE
     ), resumed AS (
       UPDATE public."AucoFactoryProcess" p

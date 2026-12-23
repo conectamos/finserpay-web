@@ -93,7 +93,7 @@ test("AUCO conserva la reserva, protege las evidencias y vincula una única vez 
       CREATE TABLE "CreditoBorrador" (
         "id" integer PRIMARY KEY, "usuarioId" integer NOT NULL, "vendedorId" integer, "sedeId" integer NOT NULL,
         "estado" text NOT NULL DEFAULT 'ABIERTO', "creditoId" integer, "clienteDocumento" text,
-        "imei" text, "payload" jsonb NOT NULL, "createdAt" timestamptz NOT NULL DEFAULT now(), "expiresAt" timestamptz
+        "imei" text, "payload" jsonb NOT NULL, "createdAt" timestamptz NOT NULL DEFAULT now(), "expiresAt" timestamptz, "withdrawalRequestedAt" timestamptz
       );
       CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
       CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);

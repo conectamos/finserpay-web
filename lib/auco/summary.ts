@@ -7,7 +7,7 @@ export type AucoSummary = {
   destinationProof?:string;
   identityApproved:boolean; signed:boolean; mobileActive:boolean; ticketActive?:boolean; verifying:boolean;
   identityRejected?:true; canResume?:true;
-  manualRedirectPending?:true;
+  manualRedirectPending?:true; withdrawalPending?:true;
   folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
   pdfReview?: PdfReview;
 };
@@ -16,7 +16,7 @@ export function hasStartedAucoProcess(process: AucoSummary | null | undefined) {
 }
 
 export function canConsultAucoStatus(process: AucoSummary) {
-  return process.channel === "whatsapp" && !process.identityRejected &&
+  return process.channel === "whatsapp" && !process.identityRejected && !process.withdrawalPending &&
     (process.state === "REVIEW" || (process.state === "BLOCKED" && process.canResume === true));
 }
 
@@ -27,6 +27,8 @@ export function isAucoSummary(value:unknown):value is AucoSummary {
     (x.channel===undefined || x.channel==="web" || x.channel==="whatsapp") &&
     (x.phoneSuffix===undefined || typeof x.phoneSuffix==="string" && /^\d{4}$/.test(x.phoneSuffix)) &&
     (x.channel!=="whatsapp" || (!x.mobileActive && !x.ticketActive && !x.qrAvailable)) &&
+    (x.withdrawalPending === undefined || (x.withdrawalPending === true && !x.mobileActive && !x.ticketActive &&
+      !x.qrAvailable && !x.whatsappAvailable && !x.destinationProof && !x.canResume && !x.verifying)) &&
     (x.identityRejected === undefined || (x.identityRejected === true && x.state === "BLOCKED" &&
       !x.identityApproved && !x.mobileActive && !x.ticketActive && !x.verifying && !x.folio)) &&
     (x.canResume === undefined || (x.canResume === true && x.state === "BLOCKED" &&

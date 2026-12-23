@@ -10,7 +10,7 @@ type DraftVersion = Parameters<typeof fingerprint>[0] & { version: string };
 const draftQuery = `
   SELECT d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload, d.xmin::text AS version
   FROM public."CreditoBorrador" d
-  WHERE d.id=$1 AND d.estado='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+  WHERE d.id=$1 AND d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
     AND d."closedReason" IS NULL AND d."closedAt" IS NULL
     AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()`;
 

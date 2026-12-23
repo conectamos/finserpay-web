@@ -4,6 +4,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { createJiti } from "jiti";
 import { loadReissueModule } from "./credit-approval-reissue-fixture.mjs";
 import { EXPORT_FIXTURE_SQL } from "./helpers/solicitudes-export-fixture.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 
 const jiti = createJiti(import.meta.url);
 const { normalizeExportFilters } = await jiti.import("../lib/solicitudes-export-core.ts");
@@ -49,7 +50,7 @@ before(async () => {
       ADD COLUMN "dataCreditoStatus" text, ADD COLUMN "dataCreditoErrorCode" text,
       ADD COLUMN "desistedByUserId" integer, ADD COLUMN "desistedBySellerId" integer;
     ALTER TABLE "VeriffIdentityValidation" ADD COLUMN "creditoId" integer;
-    ALTER TABLE "FirmaSeguroProcess" ADD COLUMN "creditoId" integer, ADD COLUMN "supersededAt" timestamptz;
+    ALTER TABLE "FirmaSeguroProcess" ADD COLUMN "creditoId" integer, ADD COLUMN "supersededAt" timestamptz, ADD COLUMN "createdAt" timestamp;
     -- Tests use one connection; no lock contention is simulated.
     CREATE FUNCTION pg_try_advisory_xact_lock(integer,integer) RETURNS boolean LANGUAGE sql AS 'SELECT true';
     INSERT INTO "Credito" (id,"sedeId","vendedorId",folio,"createdAt","fechaCredito",estado,"clienteNombre","clienteDocumento") VALUES
@@ -68,9 +69,11 @@ before(async () => {
       (203,10,100,null,'2026-10-17 14:00:00+00','ABIERTO',null,'2099-01-01',1,'Consulta actual','20003','PENDING');
     SET TIME ZONE 'America/Los_Angeles';
   `);
+  for (const statement of solicitudWithdrawalSchemaStatements) await pg.exec(statement);
   const noSchemaChange = async () => {};
   storage = loadReissueModule("lib/solicitudes-storage.ts", {
     "@/lib/second-credit-authorization": {},
+    "@/scripts/solicitud-withdrawal-schema.mjs": { solicitudWithdrawalSchemaStatements },
     "@/lib/auco/evidence": { assignNewDraft: () => assert.fail("lectura sin asignación"), aucoPhase: () => assert.fail("el muro consulta en lote") },
     "@/lib/auco/solicitud-state": loadReissueModule("lib/auco/solicitud-state.ts"),
     "@/lib/datacredito/percentage-control-storage": {},
@@ -136,7 +139,7 @@ test("una aprobación sin crédito conserva la fecha de consulta; ediciones o re
   assert.equal(pending.timeline.some((event) => event.key === "CREDITO"), false);
   const beforeIds = ids((await list("2026-10-17")).items);
   await pg.exec(`UPDATE "Credito" SET "updatedAt"='2026-12-01' WHERE id=101;
-    UPDATE "CreditoBorrador" SET "closedAt"='2026-12-01', "updatedAt"='2026-12-01' WHERE id=201;`);
+    UPDATE "CreditoBorrador" SET "updatedAt"='2026-12-01' WHERE id=201;`);
   const after = await list("2026-10-17");
   assert.deepEqual(ids(after.items), beforeIds);
   assert.equal(after.items.find((item) => item.id === "C-101").operationAt, "2026-10-18T00:17:39.000Z");
@@ -195,7 +198,7 @@ test("exportación y conteo usan el mismo día Bogotá de la lista y conservan c
 test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso con alertas", async () => {
   await pg.exec(`CREATE TABLE "AucoFactoryProcess" ("draftId" integer PRIMARY KEY, "creditoId" integer UNIQUE,
     "state" text, "updatedAt" timestamptz DEFAULT now(), "completedAt" timestamptz, "faceHash" text, "docHash" text);
-    CREATE TABLE "AucoWebhookInbox" ("processHash" text, "needsReview" boolean);
+    CREATE TABLE "AucoWebhookInbox" ("processHash" text, "needsReview" boolean, "kind" text, "status" text, "finished" boolean);
     INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash","docHash") VALUES (202,'FACE_PENDING','test-face','test-sign');
     INSERT INTO "AucoFactoryProcess" ("draftId","creditoId","state","completedAt") VALUES (201,101,'SIGNED',now())`);
   try {
@@ -213,21 +216,21 @@ test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso 
       assert.equal(rows.find(r=>r.entityId===202)?.processStage,expected,phase);
       assert.doesNotMatch(JSON.stringify([draft,rows]), /test-face|test-sign|faceHash|docHash|sealed/);
     }
-    await pg.exec(`INSERT INTO "AucoWebhookInbox" VALUES ('test-sign',true)`);
+    await pg.exec(`INSERT INTO "AucoWebhookInbox" VALUES ('test-sign',true,'document','NOTIFICATION',false)`);
     const pending=(await list("2026-10-13")).items.find(r=>r.id==="D-202");
     assert.equal(pending.estado,"ERROR_TECNICO");
     assert.equal(pending.timeline.some(e=>e.status==="SIGNED"),false);
     assert.equal((await exported("2026-10-13",central,{estado:"LISTA_PARA_ENTREGA"})).some(r=>r.entityId===202),false);
     const credit=(await list("2026-10-17")).items.find(r=>r.id==="C-101");
     assert.equal(credit.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"SIGNED");
-    await pg.exec(`UPDATE "AucoFactoryProcess" SET "state"='BLOCKED',"docHash"=NULL,"completedAt"=NULL WHERE "draftId"=202;
+    await pg.exec(`INSERT INTO "AucoWebhookInbox" VALUES ('test-face',true,'veriface','INVALIDATED',true);
+      UPDATE "AucoFactoryProcess" SET "state"='BLOCKED',"docHash"=NULL,"completedAt"=NULL WHERE "draftId"=202;
       UPDATE "CreditoBorrador" SET "estado"='CERRADO',"closedReason"='RECHAZADA' WHERE id=202`);
     const rejected = (await list("2026-10-13")).items.find(r=>r.id==="D-202");
     assert.equal(rejected.estado,"RECHAZADA");
     assert.equal(rejected.timeline.find(e=>e.key==="AUCO_FACE").status,"Rechazada");
     assert.equal(rejected.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"No enviada");
   } finally {
-    await pg.exec(`UPDATE "CreditoBorrador" SET "estado"='ABIERTO',"closedReason"=NULL WHERE id=202`);
     await pg.exec('DROP TABLE "AucoFactoryProcess","AucoWebhookInbox"');
   }
 });

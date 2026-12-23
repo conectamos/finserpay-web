@@ -73,7 +73,16 @@ export default function AucoMobile() {
           setMessage(invalid);
           return;
         }
-        if (response.status === 409 && mode !== "start" && attempt < 2) continue;
+        if (response.status === 409) {
+          const conflict = await response.json().catch(() => null);
+          if (cancelled.current) return;
+          if (conflict?.code === "AUCO_WITHDRAWAL_PENDING") {
+            setStep("closed");
+            setMessage("Tu solicitud está pausada. Comunícate con tu asesor.");
+            return;
+          }
+          if (mode !== "start" && attempt < 2) continue;
+        }
         if (!response.ok) throw Error("AUCO_STATUS");
         const result = await response.json();
         if (cancelled.current) return;

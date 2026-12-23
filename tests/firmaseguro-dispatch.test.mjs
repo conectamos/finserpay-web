@@ -114,7 +114,7 @@ test("el envío admite UUID generados y explícitos y rechaza formatos inválido
       },
     }
   );
-  const send = (body) => requestSignature(1, {}, { id: 7, nombre: "Prueba" }, body, "commercial");
+  const send = (body) => requestSignature(1, { row: {} }, { id: 7, nombre: "Prueba" }, body, "commercial");
   await assert.rejects(send({}), (error) => error === reachedLedger);
   assert.equal(observedKey.length, 36);
   for (const key of [randomUUID(), randomUUID().toUpperCase()]) {

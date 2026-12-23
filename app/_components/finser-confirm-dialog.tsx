@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Button } from "@/app/_components/finser-ui";
 
 type ConfirmDialogProps = {
@@ -8,6 +8,8 @@ type ConfirmDialogProps = {
   title: string;
   description: string;
   confirmLabel: string;
+  confirmDisabled?: boolean;
+  children?: ReactNode;
   busy?: boolean;
   danger?: boolean;
   onCancel: () => void;
@@ -19,6 +21,8 @@ export default function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  confirmDisabled = false,
+  children,
   busy = false,
   danger = false,
   onCancel,
@@ -117,11 +121,12 @@ export default function ConfirmDialog({
       >
         <h2 id="fp-confirm-title">{title}</h2>
         <p id="fp-confirm-description">{description}</p>
+        {children}
         <div>
           <Button variant="secondary" onClick={onCancel} disabled={busy} autoFocus>
             Volver
           </Button>
-          <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} disabled={busy}>
+          <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} disabled={busy || confirmDisabled}>
             {busy ? "Procesando..." : confirmLabel}
           </Button>
         </div>

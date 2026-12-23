@@ -45,7 +45,8 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   await pg.exec(`
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, "clienteDocumento" text, imei text, payload jsonb, estado text,
-      "currentStep" integer, "creditoId" integer, "expiresAt" timestamptz, "createdAt" timestamptz DEFAULT now());
+      "currentStep" integer, "creditoId" integer, "expiresAt" timestamptz, "createdAt" timestamptz DEFAULT now(), "withdrawalRequestedAt" timestamptz
+      );
     CREATE TABLE "AucoFactoryProcess" ("draftId" integer PRIMARY KEY, "processUuid" uuid, "creditoId" integer,
       state text, revision integer, sealed text, "completedAt" timestamptz,
       "ticketHash" text, "mobileHash" text, "faceHash" text, "docHash" text);
@@ -149,6 +150,9 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   await expect("VERIFY_EXISTING_PDF", "verify");
   await notice("FINISH", { kind: "document", hash: docHash, finished: null, advisory: false });
   await expect("VERIFY_EXISTING_PDF", "verify");
+  await pg.query('UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now() WHERE id=$1', [id]);
+  await expect("WITHDRAWAL_PENDING", "none");
+  await pg.query('UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=NULL WHERE id=$1', [id]);
   await notice("REJECTED", { kind: "document", hash: docHash, finished: null });
   await expect("SIGN_REJECTED", "verify");
   await set({ row: { state: "SIGN_PENDING", docHash }, receipt: { original, signature } });

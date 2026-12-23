@@ -58,7 +58,7 @@ export async function prepare(id:number, previous?:Receipt):Promise<Prepared> {
     LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
     JOIN "Sede" s ON s."id" = d."sedeId"
     JOIN "Aliado" a ON a."id" = s."aliadoId"
-    WHERE d."id"=${id} AND d."currentStep"=4 AND d."estado"='ABIERTO' AND d."creditoId" IS NULL
+    WHERE d."id"=${id} AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."estado"='ABIERTO' AND d."creditoId" IS NULL
       AND s."activa" AND a."activo" AND u."activo"
       AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
       AND NOT EXISTS(SELECT 1 FROM "VeriffIdentityValidation" WHERE "draftId"=d."id")

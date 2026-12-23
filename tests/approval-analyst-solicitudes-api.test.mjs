@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as operationAccess from "../lib/solicitud-operation-access.ts";
+import { isSolicitudWithdrawalAction, SOLICITUD_WITHDRAWAL_REASON_MAX } from "../lib/solicitudes.ts";
 
 function load(path, dependencies) {
   const loadedModule = { exports: {} };
@@ -33,7 +34,12 @@ const analyst = {
   aliadoAccesoCodigo: "FINSERPAY",
 };
 
-function fixture({ nominal = analyst, user = null, changed = true } = {}) {
+class WithdrawalError extends Error {
+  code = "SOLICITUD_DESISTIMIENTO_RESTRINGIDO";
+  status = 409;
+}
+
+function fixture({ nominal = analyst, user = null, changed = true, lastStepProtected = false } = {}) {
   const calls = [];
   const route = load("app/api/solicitudes/route.ts", {
     "next/server": {
@@ -49,8 +55,11 @@ function fixture({ nominal = analyst, user = null, changed = true } = {}) {
     "@/lib/solicitud-operation-access": operationAccess,
     "@/lib/solicitudes": {
       normalizeSolicitudFilters: params => ({ id: params.get("id") }),
+      isSolicitudWithdrawalAction,
+      SOLICITUD_WITHDRAWAL_REASON_MAX,
     },
     "@/lib/solicitudes-storage": {
+      SolicitudWithdrawalError: WithdrawalError,
       listSolicitudes: async input => {
         calls.push({ name: "list", input });
         return { items: [], total: 0, page: 1, pageSize: 25 };
@@ -65,11 +74,20 @@ function fixture({ nominal = analyst, user = null, changed = true } = {}) {
       },
       desistSolicitudAsApprovalAnalyst: async input => {
         calls.push({ name: "desist-analyst", input });
+        if (lastStepProtected) throw new WithdrawalError("La solicitud alcanzó Validación y firma");
         return { changed, identityReleased: changed };
       },
       desistSolicitudAsCentralAdmin: async input => {
         calls.push({ name: "desist-admin", input });
         return { changed: true, identityReleased: true };
+      },
+      requestProtectedSolicitudWithdrawal: async input => {
+        calls.push({ name: "pause-for-central", input });
+        return { changed, identityReleased: false };
+      },
+      desistProtectedSolicitudAsCentralAdmin: async input => {
+        calls.push({ name: "desist-exception", input });
+        return { changed, identityReleased: changed };
       },
     },
   });
@@ -144,4 +162,42 @@ test("un acceso sin cuenta nominal no consulta solicitudes", async () => {
   const response = await f.route.GET(new Request("https://finser.test/api/solicitudes"));
   assert.equal(response.status, 401);
   assert.equal(f.calls.length, 0);
+});
+
+test("el control duradero de desistimiento responde con conflicto incluso desde una vista anterior", async () => {
+  const f = fixture({ lastStepProtected: true });
+  const response = await f.route.PATCH(desistRequest({ id: "D-7", action: "DESISTIR", currentStep: 2 }));
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "SOLICITUD_DESISTIMIENTO_RESTRINGIDO");
+});
+
+test("el analista solicita una pausa para Central y conserva el expediente abierto", async () => {
+  const f = fixture();
+  const response = await f.route.PATCH(desistRequest({ id: "D-7", action: "SOLICITAR_DESISTIMIENTO" }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, id: "D-7", withdrawalPending: true });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].name, "pause-for-central");
+  assert.equal(f.calls[0].input.solicitudId, 7);
+  assert.equal(f.calls[0].input.userId, analyst.id);
+  assert.equal(f.calls[0].input.viewer.kind, "APPROVAL_ANALYST");
+});
+
+test("el desistimiento excepcional exige Administración Central y un motivo de auditoría válido", async () => {
+  const base = { id: "D-7", action: "DESISTIR_EXCEPCIONAL" };
+  const f = fixture();
+  assert.equal((await f.route.PATCH(desistRequest({ ...base, reason: "El cliente solicitó el cierre" }))).status, 403);
+  assert.equal(f.calls.length, 0);
+
+  const central = fixture({ nominal: null, user: { id: 1, rolNombre: "ADMIN", aliadoAccesoCodigo: "FINSERPAY" } });
+  for (const reason of [undefined, " ", 1, "a".repeat(SOLICITUD_WITHDRAWAL_REASON_MAX + 1)]) {
+    assert.equal((await central.route.PATCH(desistRequest({ ...base, reason }))).status, 400);
+  }
+  assert.equal(central.calls.length, 0);
+  const response = await central.route.PATCH(desistRequest({ ...base, reason: "  El cliente solicitó el cierre.  ", userId: 999 }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).estado, "CANCELADA");
+  assert.equal(central.calls[0].name, "desist-exception");
+  assert.equal(central.calls[0].input.userId, 1);
+  assert.equal(central.calls[0].input.reason, "El cliente solicitó el cierre.");
 });

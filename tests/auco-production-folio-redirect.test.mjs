@@ -91,7 +91,8 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, estado text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
       imei text, payload jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz,
-      "closedAt" timestamptz, "closedReason" text);
+      "closedAt" timestamptz, "closedReason" text, "withdrawalRequestedAt" timestamptz
+      );
     CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
     CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);
     CREATE TABLE "FirmaSeguroDraftDispatch" ("draftId" integer);

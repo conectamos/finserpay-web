@@ -6,7 +6,7 @@ import { fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from ".
 
 type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
 
-const openDraft = `d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+const openDraft = `d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND d."closedReason" IS NULL AND d."closedAt" IS NULL
   AND NOT EXISTS (SELECT 1 FROM public."VeriffIdentityValidation" v WHERE v."draftId"=d.id)
   AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroProcess" f WHERE f."draftId"=d.id)

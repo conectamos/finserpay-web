@@ -615,6 +615,37 @@ test("la fabrica del borrador permite al vendedor o supervisor titular y rechaza
   );
 });
 
+test("el muro respeta el bloqueo de desistimiento antes del QR y tras volver a pasos anteriores", () => {
+  const protectedDraft = {
+    ownership: ownSolicitud,
+    source: "DRAFT",
+    state: "PROCESO",
+    draftState: "ABIERTO",
+    withdrawalProtected: true,
+  };
+  assert.deepEqual(getSolicitudActions({ viewer: seller, ...protectedDraft }), [
+    "VER_DETALLE", "ABRIR_FABRICA", "SOLICITAR_DESISTIMIENTO",
+  ]);
+  assert.deepEqual(getSolicitudActions({ viewer: approvalAnalyst, ...protectedDraft }), [
+    "VER_DETALLE", "ABRIR_SOLICITUD", "SOLICITAR_DESISTIMIENTO",
+  ]);
+  assert.deepEqual(getSolicitudActions({ viewer: allyAdmin, ...protectedDraft }), ["VER_DETALLE"]);
+  assert.deepEqual(getSolicitudActions({ viewer: centralAdmin, ...protectedDraft }), [
+    "VER_DETALLE", "DESISTIR_EXCEPCIONAL", "ABRIR_FABRICA",
+  ]);
+
+  for (const viewer of [seller, approvalAnalyst, allyAdmin]) {
+    assert.deepEqual(
+      getSolicitudActions({ viewer, ...protectedDraft, withdrawalPending: true }),
+      ["VER_DETALLE"],
+    );
+  }
+  assert.deepEqual(
+    getSolicitudActions({ viewer: centralAdmin, ...protectedDraft, withdrawalPending: true }),
+    ["VER_DETALLE", "DESISTIR_EXCEPCIONAL"],
+  );
+});
+
 test("solo central abre en fabrica un credito aprobado", () => {
   assert.deepEqual(
     getSolicitudActions({
@@ -1292,7 +1323,7 @@ test("el perfil comercial retoma y desiste solo sus borradores por vendedor y al
   );
   const actionPolicy = sourceBlock(
     policy,
-    "export function getSolicitudActions",
+    "function ownsSolicitud",
     "export function maskDocument"
   );
   const readScope = sourceBlock(

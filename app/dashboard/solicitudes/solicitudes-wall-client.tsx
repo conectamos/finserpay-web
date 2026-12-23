@@ -39,9 +39,13 @@ import {
 import {
   SOLICITUD_FILTER_STATES,
   SOLICITUD_STATE_LABELS,
+  SOLICITUD_WITHDRAWAL_LABELS,
+  SOLICITUD_WITHDRAWAL_REASON_MAX,
+  solicitudWithdrawalAction,
   type SolicitudAction,
   type SolicitudStage,
   type SolicitudState,
+  type SolicitudWithdrawalAuditEntry,
 } from "@/lib/solicitudes";
 
 type ViewerRole = "ADMIN" | "ANALYST" | "SUPERVISOR" | "SELLER";
@@ -72,6 +76,9 @@ export type SolicitudItem = {
   fechaActualizacion?: string | null;
   fechaVencimiento?: string | null;
   currentStep?: number | null;
+  withdrawalProtected?: boolean;
+  withdrawalPending?: boolean;
+  withdrawalAudit?: SolicitudWithdrawalAuditEntry[];
   closedReason?: string | null;
   technicalError?: boolean;
   technicalErrorCode?: string | null;
@@ -159,6 +166,12 @@ function displayDate(value?: string | null) {
   }).format(parsed);
 }
 
+const billableConsumptionLabels: Record<SolicitudWithdrawalAuditEntry["billableConsumption"], string> = {
+  NO_KNOWN_CREATION: "Sin proceso facturable conocido",
+  PROVIDER_PROCESS_EXISTS: "Proceso creado en AUCO",
+  PENDING_RECONCILIATION: "Consumo por confirmar",
+};
+
 function stateTone(state: SolicitudState) {
   if (["APROBADA", "LISTA_PARA_ENTREGA", "ENTREGADA"].includes(state)) {
     return "positive" as const;
@@ -185,7 +198,27 @@ function StateBadges({ item }: { item: SolicitudItem }) {
           {SOLICITUD_STATE_LABELS[item.deliveryStage]}
         </Badge>
       ) : null}
+      {item.withdrawalPending ? <Badge tone="warning">Desistimiento solicitado</Badge> : null}
     </div>
+  );
+}
+
+function WithdrawalButton({
+  item,
+  onClick,
+  className,
+}: {
+  item: SolicitudItem;
+  onClick: () => void;
+  className?: string;
+}) {
+  const action = solicitudWithdrawalAction(item.actions);
+  if (!action) return null;
+  return (
+    <Button variant={action === "SOLICITAR_DESISTIMIENTO" ? "secondary" : "danger"} className={className} onClick={onClick}>
+      <Ban className="h-4 w-4" aria-hidden="true" />
+      {SOLICITUD_WITHDRAWAL_LABELS[action]}
+    </Button>
   );
 }
 
@@ -303,7 +336,12 @@ export default function SolicitudesWallClient({
   const [reloadToken, setReloadToken] = useState(0);
   const [desistTarget, setDesistTarget] = useState<SolicitudItem | null>(null);
   const [desisting, setDesisting] = useState(false);
+  const [withdrawalReason, setWithdrawalReason] = useState("");
+  const [withdrawalError, setWithdrawalError] = useState("");
   const [notice, setNotice] = useState("");
+  const withdrawalAction = desistTarget ? solicitudWithdrawalAction(desistTarget.actions) : undefined;
+  const requestingWithdrawal = withdrawalAction === "SOLICITAR_DESISTIMIENTO";
+  const exceptionalWithdrawal = withdrawalAction === "DESISTIR_EXCEPCIONAL";
 
   useEffect(() => {
     setFormFilters(readFilters(new URLSearchParams(paramsKey)));
@@ -472,35 +510,57 @@ export default function SolicitudesWallClient({
     });
   }
 
+  function openWithdrawal(item: SolicitudItem) {
+    setWithdrawalError("");
+    setWithdrawalReason("");
+    setDesistTarget(item);
+  }
+
   async function confirmDesist() {
-    if (!desistTarget || desisting) return;
+    if (!desistTarget || !withdrawalAction || desisting || (exceptionalWithdrawal && !withdrawalReason.trim())) return;
     setDesisting(true);
-    setNotice("");
+    setWithdrawalError("");
     try {
       const response = await fetch("/api/solicitudes", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: desistTarget.id, action: "DESISTIR" }),
+        body: JSON.stringify({
+          id: desistTarget.id,
+          action: withdrawalAction,
+          ...(exceptionalWithdrawal ? { reason: withdrawalReason.trim() } : {}),
+        }),
       });
       const payload = (await response.json().catch(() => null)) as
         | { error?: string; identityReleased?: boolean }
         | null;
       if (!response.ok) {
-        throw new Error(payload?.error || "No fue posible desistir la solicitud.");
+        if (response.status === 409) setReloadToken((value) => value + 1);
+        throw new Error(payload?.error || "No fue posible registrar el desistimiento.");
       }
       setDesistTarget(null);
-      setNotice(
-        payload?.identityReleased
-          ? "La solicitud fue desistida. Esto no cancela las consultas ya enviadas a DataCrédito; una consulta pendiente requiere revisión."
-          : "La solicitud fue desistida, pero existen otros expedientes para esta cédula. Es necesario gestionarlos antes de iniciar otra venta."
-      );
-      updateUrl((params) => params.delete("id"));
+      if (requestingWithdrawal) {
+        const markPending = (item: SolicitudItem): SolicitudItem => item.id === desistTarget.id
+          ? { ...item, withdrawalPending: true, actions: ["VER_DETALLE"] }
+          : item;
+        setList((current) => current && { ...current, items: current.items.map(markPending) });
+        setDetail((current) => current && markPending(current));
+        setNotice("La solicitud quedó en pausa y pendiente de revisión por Administración Central.");
+      } else if (exceptionalWithdrawal) {
+        setNotice("Se registró el desistimiento y se conservó el historial de la solicitud.");
+      } else {
+        setNotice(
+          payload?.identityReleased
+            ? "La solicitud fue desistida. Esto no cancela las consultas ya enviadas a DataCrédito; una consulta pendiente requiere revisión."
+            : "La solicitud fue desistida, pero existen otros expedientes para esta cédula. Es necesario gestionarlos antes de iniciar otra venta."
+        );
+      }
+      if (!requestingWithdrawal) updateUrl((params) => params.delete("id"));
       setReloadToken((value) => value + 1);
     } catch (requestError) {
-      setNotice(
+      setWithdrawalError(
         requestError instanceof Error
           ? requestError.message
-          : "No fue posible desistir la solicitud."
+          : "No fue posible registrar el desistimiento."
       );
     } finally {
       setDesisting(false);
@@ -526,7 +586,7 @@ export default function SolicitudesWallClient({
         applyFilters={applyFilters} clearFilters={clearFilters}
         refresh={() => setReloadToken(value => value + 1)} dismissNotice={() => setNotice("")}
         goToPage={goToPage} setPageSize={size => updateUrl(params => {params.set("pageSize",String(size));params.delete("page");params.delete("id");})}
-        openDetail={openDetail} desist={setDesistTarget}
+        openDetail={openDetail} desist={openWithdrawal}
         factoryHref={item => factoryHref(item, viewerRole, wallReturnHref)}
         replacementHref={item => replacementHref(item, wallReturnHref)}
         displayNumber={solicitudDisplayNumber}
@@ -807,16 +867,7 @@ export default function SolicitudesWallClient({
                         </td>
                         <td className="w-[21rem] px-4 py-4">
                           <div className="grid grid-cols-[184px_112px] justify-end gap-2">
-                            {item.actions.includes("DESISTIR") ? (
-                              <Button
-                                variant="danger"
-                                className="w-full justify-center whitespace-nowrap"
-                                onClick={() => setDesistTarget(item)}
-                              >
-                                <Ban className="h-4 w-4" aria-hidden="true" />
-                                Desistir
-                              </Button>
-                            ) : null}
+                            <WithdrawalButton item={item} className="w-full justify-center whitespace-nowrap" onClick={() => openWithdrawal(item)} />
                             {item.actions.includes("CAMBIO_GARANTIA") ? (
                               <Link
                                 href={replacementHref(item, wallReturnHref)}
@@ -893,12 +944,7 @@ export default function SolicitudesWallClient({
                     </div>
                   </dl>
                   <div className="mt-3 flex flex-wrap justify-end gap-2">
-                    {item.actions.includes("DESISTIR") ? (
-                      <Button variant="danger" onClick={() => setDesistTarget(item)}>
-                        <Ban className="h-4 w-4" aria-hidden="true" />
-                        Desistir
-                      </Button>
-                    ) : null}
+                    <WithdrawalButton item={item} onClick={() => openWithdrawal(item)} />
                     {item.actions.includes("CAMBIO_GARANTIA") ? (
                       <Link
                         href={replacementHref(item, wallReturnHref)}
@@ -1018,9 +1064,14 @@ export default function SolicitudesWallClient({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <StateBadges item={detail} />
                     <Badge tone="neutral">
-                      {rejected ? "Solicitud cerrada" : detail.source === "DRAFT" ? "Solicitud en proceso" : "Crédito finalizado"}
+                      {detail.withdrawalPending ? "Solicitud en pausa" : rejected || detail.estado === "CANCELADA" ? "Solicitud cerrada" : detail.source === "DRAFT" ? "Solicitud en proceso" : "Crédito finalizado"}
                     </Badge>
                   </div>
+                  {detail.withdrawalPending ? (
+                    <p className="mt-3 text-sm leading-6 text-[var(--fp-muted)]">
+                      El cliente solicitó desistir. La firma y la entrega están en pausa mientras revisa Administración Central.
+                    </p>
+                  ) : null}
 
                   <section className="mt-5" aria-labelledby="detail-client-title">
                     <div className="flex items-center gap-2">
@@ -1057,18 +1108,36 @@ export default function SolicitudesWallClient({
                       <DetailLine label={detail.source === "CREDIT" ? "Fecha del crédito" : "Fecha de solicitud"} value={displayDate(detail.operationAt)} />
                       {detail.source === "CREDIT" ? <DetailLine label="Fecha de solicitud" value={displayDate(detail.createdAt || detail.fechaCreacion)} /> : null}
                       <DetailLine label="Última actualización" value={displayDate(detail.updatedAt || detail.fechaActualizacion)} />
-                      {!rejected && (detail.expiresAt || detail.fechaVencimiento) ? (
+                      {!rejected && !detail.withdrawalProtected && (detail.expiresAt || detail.fechaVencimiento) ? (
                         <DetailLine label="Desistimiento automático" value={displayDate(detail.expiresAt || detail.fechaVencimiento)} />
                       ) : null}
                     </dl>
                   </section>
+
+                  {detail.withdrawalAudit?.length ? (
+                    <section className="mt-6" aria-labelledby="detail-withdrawal-audit-title">
+                      <h3 id="detail-withdrawal-audit-title" className="text-sm font-black">Historial del desistimiento</h3>
+                      {detail.withdrawalAudit.map(entry => (
+                        <div key={entry.action} className="mt-3 border-b border-[var(--fp-border)] pb-2">
+                          <h4 className="text-sm font-semibold">{entry.action === "REQUESTED" ? "Pausa solicitada" : "Desistimiento autorizado"}</h4>
+                          <dl className="mt-2">
+                            <DetailLine label="Usuario" value={entry.actorName ?? `Usuario ${entry.actorId}`} />
+                            <DetailLine label="Fecha y hora" value={displayDate(entry.createdAt)} />
+                            <DetailLine label="Motivo" value={entry.reason} />
+                            <DetailLine label="Estado de AUCO" value={entry.aucoState} />
+                            <DetailLine label="Consumo de AUCO" value={billableConsumptionLabels[entry.billableConsumption]} />
+                          </dl>
+                        </div>
+                      ))}
+                    </section>
+                  ) : null}
 
                   {detail.technicalError ? (
                     <div className="mt-6 rounded-[var(--fp-radius-md)] border border-[#f3b7b2] bg-[var(--fp-danger-soft)] p-4 text-sm text-[var(--fp-danger)]" role="alert">
                       <strong className="block">Error técnico registrado</strong>
                       <span className="mt-1 block">
                         {detail.technicalErrorCode ||
-                          "La integración reportó un error. El asesor puede retomar o desistir según las acciones disponibles."}
+                          "La integración reportó un error. Consulta las acciones disponibles para gestionar la solicitud."}
                       </span>
                     </div>
                   ) : null}
@@ -1105,15 +1174,9 @@ export default function SolicitudesWallClient({
                     </Link>
                   ) : null}
                 </div>
-                {detail.actions.includes("DESISTIR") ? (
+                {solicitudWithdrawalAction(detail.actions) ? (
                   <div className="mt-4 border-t border-[var(--fp-border)] pt-4">
-                    <Button variant="danger" onClick={() => setDesistTarget(detail)}>
-                      <Ban className="h-4 w-4" aria-hidden="true" />
-                      Desistir solicitud
-                    </Button>
-                    <p className="mt-2 text-xs leading-5 text-[var(--fp-muted)]">
-                      Esta acción libera el documento para una nueva venta y no elimina el historial.
-                    </p>
+                    <WithdrawalButton item={detail} onClick={() => openWithdrawal(detail)} />
                   </div>
                 ) : null}
               </footer>
@@ -1123,17 +1186,35 @@ export default function SolicitudesWallClient({
       ) : null}
 
       <ConfirmDialog
-        open={Boolean(desistTarget)}
-        title="Desistir esta solicitud"
-        description={`La solicitud ${desistTarget ? solicitudDisplayNumber(desistTarget) : "seleccionada"} se cerrará y conservará su historial. Si existen otros expedientes para la misma cédula, será necesario gestionarlos antes de iniciar otra venta.`}
-        confirmLabel="Sí, desistir"
-        danger
+        open={Boolean(withdrawalAction)}
+        title={withdrawalAction ? SOLICITUD_WITHDRAWAL_LABELS[withdrawalAction] : ""}
+        description={requestingWithdrawal
+          ? "Si el cliente pidió detener el trámite, confirma para pausar su solicitud y remitirla a Administración Central."
+          : `La solicitud ${desistTarget ? solicitudDisplayNumber(desistTarget) : "seleccionada"} se cerrará y conservará su historial. Si existen otros expedientes para la misma cédula, será necesario gestionarlos antes de iniciar otra venta.`}
+        confirmLabel={requestingWithdrawal ? "Pausar y solicitar" : "Sí, desistir"}
+        confirmDisabled={exceptionalWithdrawal && !withdrawalReason.trim()}
+        danger={!requestingWithdrawal}
         busy={desisting}
         onCancel={() => {
           if (!desisting) setDesistTarget(null);
         }}
         onConfirm={confirmDesist}
-      />
+      >
+        {exceptionalWithdrawal ? (
+          <label className="mb-4 block text-sm font-bold">
+            Motivo del desistimiento
+            <textarea
+              className="fp-ui-input mt-1 min-h-20 w-full resize-y"
+              value={withdrawalReason}
+              onChange={(event) => setWithdrawalReason(event.target.value)}
+              maxLength={SOLICITUD_WITHDRAWAL_REASON_MAX}
+              required
+              disabled={desisting}
+            />
+          </label>
+        ) : null}
+        {withdrawalError ? <p role="alert">{withdrawalError}</p> : null}
+      </ConfirmDialog>
     </>
   );
 }

@@ -39,7 +39,7 @@ function fixture(overrides = {}) {
   const requests = []; const timers = new Map(); let nextTimer = 0;
   const payload = { clienteNombre: "WILMER GIOVANNY DÍAZ RUBIO", clientePrimerNombre: "", clientePrimerApellido: "", clienteSegundoApellido: "", clienteDocumento: "1110477922", clienteTipoDocumento: "CEDULA_DE_CIUDADANIA", clienteTelefono: "3001234567", clienteCorreo: "cliente@example.invalid", dataCreditoAssessmentId: "approved-test", wizardStep: 1 };
   const context = {
-    Error, AbortController, JSON, draftId: 2887, wizardStep: 1, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
+    Error, AbortController, JSON, draftId: 2887, wizardStep: 1, auco: null, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
     factoryDraftPayload: payload, currentIphoneClosureFingerprint: "closure", canAdminMoveFreelyInFactory: false, nextFactoryStep: { id: 2 },
     draftSaveConflictFingerprintRef: { current: null }, draftSaveTimerRef: { current: null }, draftSaveGenerationRef: { current: 0 }, draftExplicitSaveGenerationRef: { current: 0 }, draftSaveAbortControllerRef: { current: null },
     wizardStepTransitionInFlightRef: { current: false }, wizardStepTransitioning: false, activeSolicitudRedirectingRef: { current: false }, enrollmentRequestBusy: false,
@@ -448,6 +448,15 @@ test("la corrección reconfirma el IMEI sin reconstruir términos históricos ni
   assert.equal(f.requests[0].url, "/api/creditos/borradores/2887/confirmar-imei");
   assert.equal(f.context.wizardStep, 4);
   assert.equal(await f.functions.persistWizardStep(5), false);
+});
+
+test("una pausa de desistimiento bloquea el avance por el botón o por el selector de pasos", async () => {
+  const f = fixture({ wizardStep: 4, auco: { withdrawalPending: true } });
+  await f.functions.advanceToStep(5);
+  await f.functions.goToStep(5);
+  assert.equal(f.context.wizardStep, 4);
+  assert.equal(f.requests.length, 0);
+  assert.match(f.context.notice.text, /pausada por desistimiento/);
 });
 
 test("la inspección central guarda el avance real y conserva el paso inspeccionado sólo en pantalla", async () => {

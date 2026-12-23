@@ -56,7 +56,7 @@ function fixture({ storedStep = 1, signed = false, verifiedFullName, identityAva
     saveSolicitudDraft: async (input) => { saves.push(input); return { id: 11 }; },
     readDrafts: async () => [{ id: 11, payload: saves.at(-1).payload }], serializeDraft: (row) => row,
     documentBlacklistErrorResponse: () => null,
-    ActiveSolicitudConflictError: class extends Error {}, SolicitudCanonicalMutationError: class extends Error {},
+    ActiveSolicitudConflictError: class extends Error {}, SolicitudCanonicalMutationError: class extends Error {}, SolicitudWithdrawalError: class extends Error {},
     DRAFT_REQUIRES_DATACREDITO_CODE: "SOLICITUD_REQUIERE_CONSULTA_DATACREDITO",
   };
   const { POST } = load(post, {

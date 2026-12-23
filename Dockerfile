@@ -66,6 +66,7 @@ COPY --from=builder \
   /app/scripts/ensure-credit-principal-payment-schema.mjs \
   /app/scripts/credit-principal-payment-schema.mjs \
   /app/scripts/ensure-solicitudes-schema.mjs \
+  /app/scripts/solicitud-withdrawal-schema.mjs \
   /app/scripts/ensure-paid-credit-case-authorization-schema.mjs \
   /app/scripts/setup-paid-credit-case-authorization.sql \
   /app/scripts/ensure-manual-sale-authorization-schema.mjs \

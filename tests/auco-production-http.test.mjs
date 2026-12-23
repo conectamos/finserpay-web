@@ -87,7 +87,7 @@ for (const redirected of [false,true]) test(redirected
         "currentStep" integer NOT NULL DEFAULT 4,
         "id" integer PRIMARY KEY, "usuarioId" integer NOT NULL, "vendedorId" integer, "sedeId" integer NOT NULL,
         "estado" text NOT NULL DEFAULT 'ABIERTO', "creditoId" integer, "clienteDocumento" text,
-        "imei" text, "payload" jsonb NOT NULL, "createdAt" timestamptz NOT NULL DEFAULT now(), "expiresAt" timestamptz
+        "imei" text, "payload" jsonb NOT NULL, "createdAt" timestamptz NOT NULL DEFAULT now(), "expiresAt" timestamptz, "withdrawalRequestedAt" timestamptz
       );
       CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
       CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);
@@ -107,7 +107,7 @@ for (const redirected of [false,true]) test(redirected
     }};
     const events=[];
     let destination=initial.phone, unused=true;
-    let identity, signed=false, approved=false, advisor=true;
+    let identity, signed=false, approved=false, advisor=true, faceReads=0, documentReads=0;
     const api={
       createFace:async input=>{
         if(events.length) {
@@ -120,6 +120,7 @@ for (const redirected of [false,true]) test(redirected
         return {code:events.length===1?"FACE123456789000":"FACE123456789001"};
       },
       getFace:async input=>{
+        faceReads++;
         assert.equal(input.phone,destination);
         if(!approved)return {status:"INPROGRESS",unused};
         identity??=Date.now();
@@ -132,8 +133,11 @@ for (const redirected of [false,true]) test(redirected
         events.push("sign");
         return {code:"DOC1234567",signerId:""};
       },
-      getDocument:async()=>({status:signed?"FINISH":"CREATED",signerStatus:signed?"FINISH":"PENDING",
-        signerId:"AA",url:signed?"https://example.invalid/fixture":undefined}),
+      getDocument:async()=>{
+        documentReads++;
+        return {status:signed?"FINISH":"CREATED",signerStatus:signed?"FINISH":"PENDING",
+          signerId:"AA",url:signed?"https://example.invalid/fixture":undefined};
+      },
       getRoadmap:async()=>({signed,review:false}),
     };
     const modules={
@@ -168,6 +172,9 @@ for (const redirected of [false,true]) test(redirected
         body?{method:"POST",headers:{origin,"content-type":"application/json"},body:JSON.stringify(body)}:{}),
       mobile?undefined:draft.id);
     const refresh={action:"refresh"};
+    const setWithdrawal = held => db.query(
+      'UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=CASE WHEN $2::boolean THEN now() END WHERE id=$1',
+      [draft.id,held]);
     const first=await (await call()).json();
     assert.equal(first.whatsappAvailable,true);
     assert.equal(first.qrAvailable,false);
@@ -182,6 +189,16 @@ for (const redirected of [false,true]) test(redirected
     assert.equal((await call(request)).status,403);
     advisor=true;
     assert.deepEqual(events,[]);
+    await setWithdrawal(true);
+    const pausedBeforeDispatch=await (await call()).json();
+    assert.equal(pausedBeforeDispatch.withdrawalPending,true);
+    assert.equal(pausedBeforeDispatch.whatsappAvailable,false);
+    assert.equal(pausedBeforeDispatch.qrAvailable,false);
+    const blocked=await call(request);
+    assert.equal(blocked.status,409);
+    assert.equal((await blocked.json()).code,"AUCO_WITHDRAWAL_PENDING");
+    assert.deepEqual(events,[],"La pausa también bloquea un envío autorizado antes de registrarla");
+    await setWithdrawal(false);
     const result=await (await call(request)).json();
     assert.equal(result.state,"FACE_PENDING");
     assert.equal(result.channel,"whatsapp");
@@ -191,6 +208,17 @@ for (const redirected of [false,true]) test(redirected
     assert.equal((await call(undefined,false,base,"?pdf=1")).status,409);
     await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
     assert.deepEqual(events,["identity"]);
+    await setWithdrawal(true);
+    approved=true;
+    const readsBefore=faceReads;
+    await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
+    assert.equal(faceReads,readsBefore,"El aviso de aprobación no concilia ni genera otro envío durante la pausa");
+    assert.deepEqual(events,["identity"]);
+    assert.equal((await call(refresh)).status,409);
+    assert.equal((await exports.recheckAucoReview(draft.id,23)).withdrawalPending,true);
+    assert.equal((await (await call()).json()).state,"FACE_PENDING");
+    approved=false;
+    await setWithdrawal(false);
     if (redirected) {
       const modulesAU = {...modules, "./server": exports, "@/lib/auco/config":config};
       const evaluateFile = path=>{
@@ -246,6 +274,11 @@ for (const redirected of [false,true]) test(redirected
       identity=undefined;
       unused=true;
       assert.deepEqual(events,["identity"]);
+      await setWithdrawal(true);
+      assert.equal((await manage(edit)).status,409);
+      assert.equal((await (await manage()).json()).available,false);
+      assert.deepEqual(events,["identity"]);
+      await setWithdrawal(false);
       const send=await manage(edit);
       assert.equal(send.status,200);
       assert.deepEqual(await send.json(),{sent:true,suffix:"0002"});
@@ -270,7 +303,16 @@ for (const redirected of [false,true]) test(redirected
       assert.equal((await (await manage()).json()).canSend,false);
       assert.equal((await manage(edit)).status,409);
       signed=true;
+      await setWithdrawal(true);
+      const documentReadsBefore=documentReads;
       await exports.reconcileAuco(digest("document:DOC1234567"),"document");
+      assert.equal(documentReads,documentReadsBefore);
+      assert.equal((await (await call()).json()).state,"SIGN_PENDING");
+      await setWithdrawal(false);
+      await exports.reconcileAuco(digest("document:DOC1234567"),"document");
+      await setWithdrawal(true);
+      assert.equal(await (await call(undefined,false,base,"?pdf=1")).text(),"%PDF-synthetic-checked");
+      await setWithdrawal(false);
       assert.equal((await (await call()).json()).signed,true);
       assert.equal((await (await manage()).json()).available,false);
       assert.equal((await manage(edit)).status,409);

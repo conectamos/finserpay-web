@@ -25,7 +25,7 @@ async function access(context: Context) {
     ? central || (user.aliadoId !== null && user.aliadoId === owner.aliadoId)
     : canOperateSolicitud({ central: false, seller, viewerAllyId: user.aliadoId, owner }));
   if (!authorized) return { response: NextResponse.json({ ok: false, error: "Solicitud no encontrada" }, { status: 404 }) };
-  return { draftId, actor: { id: user.id, nombre: user.nombre, admin, central, aliadoId: user.aliadoId } };
+  return { draftId, withdrawalPending: owner.withdrawalPending, actor: { id: user.id, nombre: user.nombre, admin, central, aliadoId: user.aliadoId } };
 }
 function errorResponse(error: unknown) {
   if (error instanceof FirmaSeguroIdentityReviewError || error instanceof FirmaSeguroFullNameIdentityError) {
@@ -47,6 +47,7 @@ export async function POST(request: Request, context: Context) {
   try {
     const allowed = await access(context);
     if (allowed.response) return allowed.response;
+    if (allowed.withdrawalPending) return NextResponse.json({ ok: false, code: "SOLICITUD_DESISTIMIENTO_PENDIENTE", error: "La solicitud está pausada por desistimiento." }, { status: 409 });
     if (!allowed.actor!.admin) return NextResponse.json({ ok: false, code: "FIRMASEGURO_REVIEW_FORBIDDEN", error: "Sólo un administrador puede completar los componentes del firmante." }, { status: 403 });
     const body: unknown = await request.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) return NextResponse.json({ ok: false, code: "FIRMASEGURO_REVIEW_INPUT_INVALID", error: "Revisa los datos enviados." }, { status: 400 });
