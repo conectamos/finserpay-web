@@ -528,7 +528,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     for (const { attempt, at } of attempts.slice(0, -1)) {
       const errors = attempt.errorMessages;
       if (attempt.successful !== false || !Array.isArray(errors) || !errors.length ||
-          !errors.every(error => quiet(object(error)) && captureError(error))) return null;
+          !errors.every(value => {
+            const error = object(value);
+            return quiet(error) && (captureError(error) !== null ||
+              (error.key === "FACE" && error.error === "error_face_not_found"));
+          })) return null;
       history.push([at, errors.map(value => {
         const error = object(value);
         return [error.key, error.error];
