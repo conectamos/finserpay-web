@@ -458,8 +458,9 @@ export async function reserveDraftDispatch(input: {
     if (unresolved.length) throw new DraftDispatchError("DRAFT_DISPATCH_UNRESOLVED",
       "Existe un envío de firma sin resultado confirmado. Revisa el estado antes de reenviar.");
     const drafts = await db.$queryRawUnsafe<Array<{ samePayload: boolean; currentStep: number }>>(
-      `SELECT "payload"=$2::jsonb AS "samePayload","currentStep" FROM "CreditoBorrador" WHERE "id"=$1
+      `SELECT "payload"=$2::jsonb AS "samePayload","currentStep" FROM "CreditoBorrador" d WHERE "id"=$1
         AND "estado"='ABIERTO' AND "creditoId" IS NULL
+        AND to_jsonb(d)->>'withdrawalRequestedAt' IS NULL
         AND COALESCE("expiresAt","createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
         FOR UPDATE`, input.draftId, json(input.sourcePayload));
     const clientCorrection = isDeferredClientCorrection(input);
@@ -833,6 +834,12 @@ export async function dispatchReservedDraft(id: string) {
   const row = await getDraftDispatch(id);
   if (!row) throw new DraftDispatchError("DRAFT_DISPATCH_NOT_FOUND", "Envío de firma no encontrado.", 404);
   if (row.status !== "PREPARING") return row;
+  const [draft] = await prisma.$queryRawUnsafe<Array<{ paused: boolean }>>(
+    `SELECT (to_jsonb(d)->>'withdrawalRequestedAt' IS NOT NULL) AS paused
+      FROM "CreditoBorrador" d WHERE d."id"=$1`, row.draftId);
+  if (draft?.paused) {
+    throw new DraftDispatchError("SOLICITUD_DESISTIMIENTO_PENDIENTE", "La solicitud está pausada por desistimiento.", 409);
+  }
   const document = Buffer.from(row.documentBase64, "base64");
   if (document.subarray(0, 5).toString() !== "%PDF-" || hash(document) !== row.documentHash) {
     await prisma.$executeRawUnsafe(`UPDATE "FirmaSeguroDraftDispatch"
@@ -931,8 +938,9 @@ export async function dispatchReservedDraft(id: string) {
     }>>(
       `SELECT "payload"=$2::jsonb AS "sameSourcePayload",
         "payload"=$3::jsonb AS "sameUpdatedPayload","currentStep","clienteTelefono"
-        FROM "CreditoBorrador"
+        FROM "CreditoBorrador" d
         WHERE "id"=$1 AND "estado"='ABIERTO' AND "creditoId" IS NULL
+        AND to_jsonb(d)->>'withdrawalRequestedAt' IS NULL
         AND COALESCE("expiresAt","createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP FOR UPDATE`,
       row.draftId, json(row.sourcePayload), json(row.updatedPayload));
     const deferredCorrection = frozenContactRedirect || frozenClientCorrection;

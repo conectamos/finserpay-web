@@ -7,6 +7,7 @@ import ts from "typescript";
 import { selectCanonicalSolicitudesByDocument } from "../lib/solicitudes.ts";
 import { loadStore } from "./second-credit-authorization-fixture.mjs";
 import { secondCreditAuthorizationSchemaStatements } from "../scripts/second-credit-authorization-schema.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 
 const source = readFileSync(new URL("../lib/solicitudes-storage.ts", import.meta.url), "utf8");
 const ast = ts.createSourceFile("solicitudes-storage.ts", source, ts.ScriptTarget.Latest, true);
@@ -44,9 +45,11 @@ test("un crédito pagado libera la cédula globalmente sin borrar el histórico 
       "dataCreditoAssessmentId" uuid, "payload" jsonb DEFAULT '{}', "percentageContext" jsonb,
       "createdAt" timestamptz DEFAULT CURRENT_TIMESTAMP,
       "expiresAt" timestamptz DEFAULT '2300-01-01',
-      "updatedAt" timestamptz DEFAULT CURRENT_TIMESTAMP, "closedReason" text
+      "updatedAt" timestamptz DEFAULT CURRENT_TIMESTAMP, "closedReason" text,
+      "closedAt" timestamptz, "desistedByUserId" integer, "desistedBySellerId" integer
     );
   `);
+  for (const statement of solicitudWithdrawalSchemaStatements) await pg.exec(statement);
   const locks = [];
   const assigned = [];
   const adapter = db => ({

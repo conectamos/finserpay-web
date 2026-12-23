@@ -31,7 +31,7 @@ const eligible = `
   WHERE p."draftId"=$1 AND p.revision=$2 AND p."processUuid"=$3::uuid
     AND p."faceHash"=$4 AND p.state=$5 AND p.sealed=$6 AND p."docHash" IS NOT DISTINCT FROM $7::text
     AND p."creditoId" IS NULL AND p."completedAt" IS NULL AND p."mobileHash" IS NULL AND p."ticketHash" IS NULL
-    AND d.estado='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+    AND d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
     AND d."closedReason" IS NULL AND d."closedAt" IS NULL
     AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()
     AND clock_timestamp()<to_timestamp($9::double precision / 1000)

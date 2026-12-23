@@ -62,6 +62,7 @@ type VeriffDraftAccessRow = {
   clienteDocumento: string | null;
   currentStep: number;
   payload: unknown;
+  withdrawalPending: boolean;
   plataforma: string | null;
 };
 
@@ -84,6 +85,7 @@ async function readVeriffDraftAccess(draftId: number) {
     `
       SELECT d."id", d."estado", d."usuarioId", d."vendedorId", d."sedeId",
         d."clienteDocumento", d."currentStep", d."payload", s."aliadoId",
+        (to_jsonb(d)->>'withdrawalRequestedAt' IS NOT NULL) AS "withdrawalPending",
         COALESCE(
           NULLIF(d."plataforma", ''),
           NULLIF(d."payload"->>'plataformaDispositivo', '')
@@ -326,6 +328,10 @@ export async function POST(request: Request) {
         },
         { status: 409 }
       );
+    }
+    if (draft.withdrawalPending) {
+      return NextResponse.json({ ok: false, code: "SOLICITUD_DESISTIMIENTO_PENDIENTE",
+        error: "La solicitud está pausada por desistimiento." }, { status: 409 });
     }
     const lockedPlatform = String(draft.plataforma || "").trim().toUpperCase();
     if (await (await import("@/lib/auco/evidence")).isAucoAssigned(draftId)) {

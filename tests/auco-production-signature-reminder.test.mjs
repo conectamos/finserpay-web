@@ -162,7 +162,8 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
     CREATE TABLE "Credito" (id integer PRIMARY KEY);
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, "estado" text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
-      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz);
+      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz, "withdrawalRequestedAt" timestamptz
+      );
   `);
   for (const file of ["setup-auco-webhook.sql", "setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));

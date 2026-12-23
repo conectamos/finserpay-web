@@ -6198,7 +6198,7 @@ export default function CreditFactoryConsole({
   const stepSignatureReady = createClientMode
     ? firmaSeguroProcessSigned
     : stepDocumentosReady;
-  const stepIdentityContractReady = stepContratoReady && stepSignatureReady;
+  const stepIdentityContractReady = !auco?.withdrawalPending && stepContratoReady && stepSignatureReady;
   const entregaSinVerificacionAutorizada = false;
   const iphoneSelfieWithDocumentReady = Boolean(iphoneSelfieCedulaDataUrl);
   const androidEnrollmentReady =
@@ -9322,6 +9322,10 @@ export default function CreditFactoryConsole({
   };
 
   const goToStep = async (targetStep: number) => {
+    if (auco?.withdrawalPending && targetStep > wizardStep) {
+      setNotice({ text: "La solicitud está pausada por desistimiento.", tone: "amber" });
+      return;
+    }
     if (
       signedContractEditLocked &&
       targetStep !== advisorSignedContractStep
@@ -9463,6 +9467,10 @@ export default function CreditFactoryConsole({
   };
 
   const advanceToStep = async (targetStep: number) => {
+    if (auco?.withdrawalPending && targetStep > wizardStep) {
+      setNotice({ text: "La solicitud está pausada por desistimiento.", tone: "amber" });
+      return;
+    }
     if (wizardStep === 1 && targetStep > 1 && !stepClienteReady && !canAdminMoveFreelyInFactory) {
       focusFirstInvalidClientField();
       setNotice({ text: "Completa los datos del cliente antes de avanzar al equipo.", tone: "amber" });
@@ -18930,7 +18938,9 @@ export default function CreditFactoryConsole({
                       aria-busy={wizardStepTransitioning}>{wizardStepTransitioning ? "Guardando…" : "Continuar a entrega"}<ArrowRight aria-hidden="true" /></button>
                     {aucoSignatureWorkspace && !stepIdentityContractReady && (
                       <p className={aucoSignatureStyles.pending} id="auco-entrega-pendiente">
-                        Disponible al completar la validación facial y la firma.
+                        {auco?.withdrawalPending
+                          ? "Pendiente de revisión por Administración Central."
+                          : "Disponible al completar la validación facial y la firma."}
                       </p>
                     )}
                   </div>

@@ -38,7 +38,8 @@ test("el rechazo por identidad exige una invalidación final de AUCO y conserva 
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, estado text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
       imei text, payload jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz,
-      "closedReason" text, "closedAt" timestamptz, "updatedAt" timestamptz DEFAULT now());
+      "closedReason" text, "closedAt" timestamptz, "updatedAt" timestamptz DEFAULT now(), "withdrawalRequestedAt" timestamptz
+      );
     CREATE TABLE "VeriffIdentityValidation" ("draftId" integer);
     CREATE TABLE "FirmaSeguroProcess" ("draftId" integer);
     CREATE TABLE "FirmaSeguroDraftDispatch" ("draftId" integer);

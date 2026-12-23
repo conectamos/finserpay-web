@@ -89,7 +89,38 @@ export type SolicitudAction =
   | "ABRIR_SOLICITUD"
   | "ABRIR_FABRICA"
   | "CAMBIO_GARANTIA"
-  | "DESISTIR";
+  | SolicitudWithdrawalAction;
+
+export type SolicitudWithdrawalAction =
+  | "DESISTIR"
+  | "SOLICITAR_DESISTIMIENTO"
+  | "DESISTIR_EXCEPCIONAL";
+
+export type SolicitudWithdrawalAuditEntry = {
+  action: "REQUESTED" | "WITHDRAWN";
+  actorId: number;
+  actorName: string | null;
+  reason: string;
+  createdAt: string | null;
+  aucoState: string;
+  billableConsumption: "NO_KNOWN_CREATION" | "PROVIDER_PROCESS_EXISTS" | "PENDING_RECONCILIATION";
+};
+
+export const SOLICITUD_WITHDRAWAL_REASON_MAX = 500;
+
+export const SOLICITUD_WITHDRAWAL_LABELS = {
+  DESISTIR: "Desistir solicitud",
+  SOLICITAR_DESISTIMIENTO: "Solicitar desistimiento",
+  DESISTIR_EXCEPCIONAL: "Desistir por excepción",
+} satisfies Record<SolicitudWithdrawalAction, string>;
+
+export function isSolicitudWithdrawalAction(action: string): action is SolicitudWithdrawalAction {
+  return Object.hasOwn(SOLICITUD_WITHDRAWAL_LABELS, action);
+}
+
+export function solicitudWithdrawalAction(actions: SolicitudAction[]) {
+  return actions.find(isSolicitudWithdrawalAction);
+}
 
 export type SolicitudFilters = {
   q: string;
@@ -616,6 +647,26 @@ export function resolveSolicitudDeliveryStage(input: {
   return null;
 }
 
+function ownsSolicitud(viewer: SolicitudViewer, ownership: SolicitudOwnership) {
+  return Boolean(
+    ((viewer.kind === "SELLER" || viewer.kind === "SUPERVISOR") &&
+      viewer.vendedorId &&
+      viewer.vendedorId === ownership.vendedorId) ||
+    (viewer.kind === "ALLY_ADMIN" &&
+      viewer.userId > 0 &&
+      viewer.userId === ownership.usuarioId &&
+      ownership.vendedorId === null)
+  );
+}
+
+export function canRequestProtectedSolicitudWithdrawal(
+  viewer: SolicitudViewer,
+  ownership: SolicitudOwnership
+) {
+  return canViewSolicitud(viewer, ownership) &&
+    (viewer.kind === "APPROVAL_ANALYST" || ownsSolicitud(viewer, ownership));
+}
+
 export function getSolicitudActions(input: {
   internallyClosed?: boolean;
   viewer: SolicitudViewer;
@@ -624,11 +675,31 @@ export function getSolicitudActions(input: {
   state: SolicitudState;
   draftState?: string | null;
   platform?: string | null;
+  withdrawalProtected?: boolean;
+  withdrawalPending?: boolean;
 }): SolicitudAction[] {
   if (!canViewSolicitud(input.viewer, input.ownership)) return [];
 
   const actions: SolicitudAction[] = ["VER_DETALLE"];
   if (input.internallyClosed) return actions;
+  const isOpen = normalized(input.draftState) === "ABIERTO";
+  const isActive = isOpen && !["RECHAZADA", "CANCELADA"].includes(input.state);
+  const isOwner = ownsSolicitud(input.viewer, input.ownership);
+  const isCentralAdmin = input.viewer.kind === "CENTRAL_ADMIN";
+  if (input.source === "DRAFT" && (input.withdrawalProtected || input.withdrawalPending)) {
+    if (!isOpen || input.state === "CANCELADA") return actions;
+    if (isCentralAdmin) actions.push("DESISTIR_EXCEPCIONAL");
+    if (input.withdrawalPending) return actions;
+    if (isActive && input.viewer.kind === "APPROVAL_ANALYST") {
+      actions.push("ABRIR_SOLICITUD");
+    } else if (isActive && (isCentralAdmin || isOwner)) {
+      actions.push("ABRIR_FABRICA");
+    }
+    if (canRequestProtectedSolicitudWithdrawal(input.viewer, input.ownership)) {
+      actions.push("SOLICITAR_DESISTIMIENTO");
+    }
+    return actions;
+  }
   if (input.viewer.kind === "APPROVAL_ANALYST") {
     actions.push("ABRIR_SOLICITUD");
     if (input.source === "DRAFT" && input.state !== "CANCELADA") {
@@ -646,24 +717,13 @@ export function getSolicitudActions(input: {
     return actions;
   }
 
-  const isOpen = normalized(input.draftState) === "ABIERTO";
-  const isOwner = Boolean(
-    (["SELLER", "SUPERVISOR"].includes(input.viewer.kind) &&
-      input.viewer.vendedorId &&
-      input.viewer.vendedorId === input.ownership.vendedorId) ||
-    (input.viewer.kind === "ALLY_ADMIN" &&
-      input.viewer.userId > 0 &&
-      input.viewer.userId === input.ownership.usuarioId &&
-      input.ownership.vendedorId === null)
-  );
-  const canOpenFactory = input.viewer.kind === "CENTRAL_ADMIN" || isOwner;
-  const isActive = isOpen && !["RECHAZADA", "CANCELADA"].includes(input.state);
+  const canOpenFactory = isCentralAdmin || isOwner;
   const canDesist = input.source === "DRAFT" && input.state !== "CANCELADA";
 
   if (isActive && canOpenFactory) {
     actions.push("ABRIR_FABRICA");
   }
-  if (canDesist && (isOwner || input.viewer.kind === "CENTRAL_ADMIN")) {
+  if (canDesist && (isOwner || isCentralAdmin)) {
     actions.push("DESISTIR");
   }
   return actions;

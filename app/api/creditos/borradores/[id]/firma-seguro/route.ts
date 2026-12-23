@@ -567,6 +567,9 @@ async function requestDraftSignatureCore(
   body: Record<string, unknown>,
   scope: "commercial" | "operational"
 ) {
+    if (authorized.row.withdrawalRequestedAt) {
+      throw new DraftDispatchError("SOLICITUD_DESISTIMIENTO_PENDIENTE", "La solicitud está pausada por desistimiento.", 409);
+    }
     if (body.actorUserId !== undefined && body.actorUserId !== actorUser.id) {
       return NextResponse.json({ ok: false, code: "DRAFT_DISPATCH_ACTOR_CHANGED",
         error: "La sesión cambió. Actualiza el caso antes de enviar." }, { status: 409 });
@@ -686,6 +689,9 @@ async function requestDraftSignatureCore(
         );
       }
 
+      if (lockedAuthorized.row.withdrawalRequestedAt) {
+        throw new DraftDispatchError("SOLICITUD_DESISTIMIENTO_PENDIENTE", "La solicitud está pausada por desistimiento.", 409);
+      }
       if (await getUnresolvedDraftDispatch(draftId)) {
         throw new DraftDispatchError("DRAFT_DISPATCH_UNRESOLVED",
           "Existe un envío de firma sin resultado confirmado. Requiere conciliación antes de reenviar.");

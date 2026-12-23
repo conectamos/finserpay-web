@@ -165,6 +165,7 @@ import {
   ensureSolicitudSchema,
   getActiveSolicitudCreditContext,
   reserveSolicitudForIdentity,
+  SolicitudWithdrawalError,
 } from "@/lib/solicitudes-storage";
 import {
   CreditDeviceReplacementError,
@@ -1171,6 +1172,13 @@ async function recoverDataCreditoCredit(
   return null;
 }
 
+function withdrawalPendingResponse() {
+  return NextResponse.json({
+    code: "SOLICITUD_DESISTIMIENTO_PENDIENTE",
+    error: "La solicitud está pausada mientras Administración Central revisa el desistimiento.",
+  }, { status: 409 });
+}
+
 export async function POST(req: Request) {
   let dataCreditoClaim: {
     assessmentId: string;
@@ -1616,6 +1624,9 @@ export async function POST(req: Request) {
           },
           { status: 409 }
         );
+      }
+      if (lockedSolicitud.withdrawalPending) {
+        return withdrawalPendingResponse();
       }
       if (!documentValuesMatch(lockedSolicitud.clienteDocumento, clienteDocumento)) {
         return NextResponse.json(
@@ -2708,6 +2719,9 @@ export async function POST(req: Request) {
           },
           { status: 409 }
         );
+      }
+      if (lockedReservation.withdrawalPending) {
+        return withdrawalPendingResponse();
       }
     }
     await requireDraftImeiConfirmation(solicitudReservation.id);
@@ -4211,7 +4225,7 @@ export async function POST(req: Request) {
         { status: error.status }
       );
     }
-    if (error instanceof ActiveSolicitudConflictError) {
+    if (error instanceof ActiveSolicitudConflictError || error instanceof SolicitudWithdrawalError) {
       return NextResponse.json(
         {
           code: error.code,

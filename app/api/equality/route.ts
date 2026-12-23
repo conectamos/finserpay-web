@@ -232,6 +232,10 @@ export async function POST(req: Request) {
           { status: 403 }
         );
       }
+      if (action !== "query" && draft.withdrawalPending) {
+        return NextResponse.json({ code: "SOLICITUD_DESISTIMIENTO_PENDIENTE",
+          error: "La solicitud está pausada por desistimiento." }, { status: 409 });
+      }
       if (String(draft.plataforma || "").trim().toUpperCase() !== "ANDROID") {
         return NextResponse.json(
           { error: "Equality solo puede operar solicitudes Android" },

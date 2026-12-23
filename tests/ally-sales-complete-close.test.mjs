@@ -146,6 +146,7 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
         assert.equal(input.sedeId, actor.sedeId); assert.equal(input.creditoId, 92);
         calls.push("finalize-own"); finalized = true; return 90;
       }, ActiveSolicitudConflictError: class extends Error {},
+      SolicitudWithdrawalError: class extends Error {},
     },
     "@/lib/firmaseguro-storage": {
       getFirmaSeguroProcessByUuid: async () => signature,
@@ -350,6 +351,18 @@ for (const platform of ["IPHONE", "ANDROID"]) test(`POST completo ${platform}: a
   assert.equal(f.calls.filter(item => item === "create").length, 1);
   if (platform === "ANDROID") for (const operation of ["equality-upload-mock", "equality-activate-mock", "equality-query-mock"])
     assert.ok(f.calls.includes(operation), operation);
+});
+
+test("la solicitud pausada conserva el expediente sin crear un crédito ni consumir la evaluación", async () => {
+  const f = fixture({ auco: true, ownerOverride: { withdrawalPending: true } });
+  const result = await f.send();
+
+  assert.equal(result.status, 409);
+  assert.equal(result.data.code, "SOLICITUD_DESISTIMIENTO_PENDIENTE");
+  assert.equal(f.credit, null);
+  assert.ok(f.calls.includes("request-lock"));
+  assert.ok(f.calls.includes("release-request-lock"));
+  assert.ok(!f.calls.includes("create") && !f.calls.includes("consume-assessment"));
 });
 
 test("el cierre completo revalida titular bajo lock y no crea tras reasignación", async () => {

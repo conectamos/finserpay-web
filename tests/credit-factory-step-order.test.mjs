@@ -87,7 +87,7 @@ test("el paso 2 no exige Veriff y el paso 3 exige Veriff más FirmaSeguro", asyn
 
   assert.match(
     source,
-    /const stepIdentityContractReady = stepContratoReady && stepSignatureReady;/
+    /const stepIdentityContractReady = !auco\?\.withdrawalPending && stepContratoReady && stepSignatureReady;/
   );
   const identityDialog = await readProjectFile("app/dashboard/creditos/veriff-identity-dialog.tsx");
   assert.match(source, /<VeriffIdentityDialog/);

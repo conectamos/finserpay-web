@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { assignNewDraft, aucoPhase } from "@/lib/auco/evidence";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
+import { solicitudWithdrawalSchemaStatements } from "@/scripts/solicitud-withdrawal-schema.mjs";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
 import {
   ensureSecondCreditAuthorizationSchema,
@@ -39,7 +40,9 @@ import { hasCurrentContractImeiConfirmation, ImeiConfirmationError, preserveCred
 import {
   SOLICITUD_FILTER_STATES,
   SOLICITUD_STATE_LABELS,
+  SOLICITUD_WITHDRAWAL_REASON_MAX,
   canonicalSolicitudDocumentKey,
+  canRequestProtectedSolicitudWithdrawal,
   canSeeSensitiveSolicitudData,
   getSolicitudActions,
   isSolicitudVisibleOnWall,
@@ -56,6 +59,7 @@ import {
   type SolicitudFilters,
   type SolicitudOwnership,
   type SolicitudViewer,
+  type SolicitudWithdrawalAuditEntry,
 } from "@/lib/solicitudes";
 
 import { aucoRequestJoin, hasAucoRequests } from "@/lib/auco/solicitud-state";
@@ -70,6 +74,8 @@ type SolicitudRow = {
   rawState: string;
   closedReason: string | null;
   currentStep: number | null;
+  withdrawalProtected?: boolean;
+  withdrawalPending?: boolean;
   usuarioId: number;
   vendedorId: number | null;
   sedeId: number;
@@ -211,6 +217,8 @@ export async function ensureSolicitudSchema() {
           "vendedorId",
           "sedeId",
           "currentStep",
+          "identitySigningReachedAt",
+          "withdrawalRequestedAt",
           "clienteNombre",
           "clienteDocumento",
           "clienteTelefono",
@@ -232,6 +240,15 @@ export async function ensureSolicitudSchema() {
         if (required.some((column) => !present.has(column))) {
           throw new Error("SOLICITUD_SCHEMA_NOT_READY");
         }
+        const policy = await prisma.$queryRawUnsafe<Array<{ ready: boolean }>>(`
+          SELECT to_regclass('public."SolicitudWithdrawalAudit"') IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM pg_trigger
+              WHERE tgrelid = 'public."CreditoBorrador"'::regclass
+                AND tgname = 'CreditoBorrador_withdrawal_guard' AND tgenabled IN ('O', 'A')
+            ) AS ready
+        `);
+        if (!policy[0]?.ready) throw new Error("SOLICITUD_SCHEMA_NOT_READY");
         return;
       }
 
@@ -352,6 +369,14 @@ export async function ensureSolicitudSchema() {
         ON "CreditoBorrador" ((regexp_replace(COALESCE("imei", ''), '[^0-9]', '', 'g')))
         WHERE "estado" = 'ABIERTO'
       `);
+      await prisma.$transaction(async (transaction) => {
+        await transaction.$executeRawUnsafe(
+          `SELECT pg_advisory_xact_lock(hashtext('finserpay-solicitudes-schema'))`
+        );
+        for (const statement of solicitudWithdrawalSchemaStatements) {
+          await transaction.$executeRawUnsafe(statement);
+        }
+      });
     })().catch((error) => {
       solicitudSchemaPromise = null;
       throw error;
@@ -368,6 +393,8 @@ async function expireStaleWith(database: Database) {
         FROM "CreditoBorrador"
         WHERE "estado" = 'ABIERTO'
           AND "creditoId" IS NULL
+          AND "identitySigningReachedAt" IS NULL
+          AND "withdrawalRequestedAt" IS NULL
           AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') <=
             CURRENT_TIMESTAMP
       ),
@@ -385,6 +412,8 @@ async function expireStaleWith(database: Database) {
       WHERE draft."id" = lockable."id"
         AND draft."estado" = 'ABIERTO'
         AND draft."creditoId" IS NULL
+        AND draft."identitySigningReachedAt" IS NULL
+        AND draft."withdrawalRequestedAt" IS NULL
         AND COALESCE(draft."expiresAt", draft."createdAt" + INTERVAL '15 days') <=
           CURRENT_TIMESTAMP
       RETURNING draft."id"
@@ -400,6 +429,7 @@ export async function expireStaleSolicitudes() {
 
 export type ActiveSolicitudCreditContext = {
   aucoAssigned?: boolean;
+  withdrawalPending?: boolean;
   percentageRejected?: boolean;
   percentageControlled?: boolean;
   id: number;
@@ -444,6 +474,7 @@ export async function getActiveSolicitudCreditContext(
   const rows = await prisma.$queryRawUnsafe<ActiveSolicitudCreditContext[]>(
     `
       SELECT d."id", d."currentStep", d."usuarioId", d."vendedorId", d."sedeId",
+        (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
         COALESCE(d."percentageContext"->>'active'='true',false) AS "percentageControlled",
         (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA' AND d."dataCreditoAssessmentId" IS NULL) AS "percentageRejected",
         s."aliadoId", d."clienteDocumento", d."imei",
@@ -460,7 +491,10 @@ export async function getActiveSolicitudCreditContext(
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
       WHERE d."id" = $1
         AND ${stateCondition}
-        AND COALESCE(d."expiresAt", d."createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+        AND (
+          d."withdrawalRequestedAt" IS NOT NULL
+          OR COALESCE(d."expiresAt", d."createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+        )
       LIMIT 1
     `,
     solicitudId
@@ -507,6 +541,7 @@ type ActiveDraftOwnerRow = {
   dataCreditoAssessmentId?: string | null;
   payload?: Record<string, unknown> | null;
   materialized?: boolean;
+  withdrawalPending?: boolean;
 };
 
 function compareActiveSolicitudDraftPriority(
@@ -556,6 +591,8 @@ async function supersedeLowerPrioritySameOwnerDrafts(
     AND duplicate_draft."id" <> target_draft."id"
     AND duplicate_draft."estado" = 'ABIERTO'
     AND duplicate_draft."creditoId" IS NULL
+    AND duplicate_draft."currentStep" < 4
+    AND duplicate_draft."identitySigningReachedAt" IS NULL
     AND COALESCE(
       duplicate_draft."expiresAt",
       duplicate_draft."createdAt" + INTERVAL '15 days'
@@ -935,7 +972,8 @@ async function findBlockingSolicitudByDocument(
           AND ($2::integer IS NULL OR draft."id" <> $2)
           AND draft."creditoId" IS NULL
           AND (
-            draft."dataCreditoAssessmentId" IS NOT NULL
+            (draft."estado" = 'ABIERTO' AND draft."identitySigningReachedAt" IS NOT NULL)
+            OR draft."dataCreditoAssessmentId" IS NOT NULL
             OR UPPER(COALESCE(draft."payload"->>'solicitudOrigen', '')) = 'DATACREDITO'
             OR NULLIF(draft."payload"->>'dataCreditoStatus', '') IS NOT NULL
             OR NULLIF(draft."payload"->>'dataCreditoAssessmentId', '') IS NOT NULL
@@ -985,6 +1023,7 @@ async function findActiveByIdentity(
     `
       SELECT "id", "usuarioId", "vendedorId", "sedeId", "currentStep", "createdAt",
         "clienteDocumento", "imei",
+        ("withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
         "dataCreditoAssessmentId"::text AS "dataCreditoAssessmentId",
         "payload",
         (
@@ -995,9 +1034,12 @@ async function findActiveByIdentity(
         ) AS "materialized"
       FROM "CreditoBorrador"
       WHERE "estado" = 'ABIERTO'
-        AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
         AND (
-          "dataCreditoAssessmentId" IS NOT NULL
+          "identitySigningReachedAt" IS NOT NULL
+          OR COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+        )
+        AND (
+          "identitySigningReachedAt" IS NOT NULL OR "dataCreditoAssessmentId" IS NOT NULL
           OR UPPER(COALESCE("payload"->>'solicitudOrigen', '')) = 'DATACREDITO'
           OR NULLIF("payload"->>'dataCreditoStatus', '') IS NOT NULL
           OR NULLIF("payload"->>'dataCreditoAssessmentId', '') IS NOT NULL
@@ -1059,11 +1101,15 @@ export async function reserveSolicitudForIdentity(input: {
       const selected = await transaction.$queryRawUnsafe<ActiveDraftOwnerRow[]>(
         `
           SELECT "id", "usuarioId", "vendedorId", "sedeId",
-            "clienteDocumento", "imei", "plataforma", "payload"
+            "clienteDocumento", "imei", "plataforma", "payload",
+            ("withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending"
           FROM "CreditoBorrador"
           WHERE "id" = $1
             AND "estado" = 'ABIERTO'
-            AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+            AND (
+              "withdrawalRequestedAt" IS NOT NULL
+              OR COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+            )
             AND regexp_replace(COALESCE("clienteDocumento", ''), '[^0-9]', '', 'g') = $2
           LIMIT 1
           FOR UPDATE
@@ -1074,6 +1120,7 @@ export async function reserveSolicitudForIdentity(input: {
       if (!selected[0] || !sameOwner(selected[0], input)) {
         throw new ActiveSolicitudConflictError();
       }
+      if (selected[0].withdrawalPending) throw pendingWithdrawalConflict();
       const storedImei = normalizeDigits(selected[0].imei);
       const storedPlatform = normalizePlatform(selected[0].plataforma);
       if (imei && isCompleteImei(storedImei) && storedImei !== imei) {
@@ -1224,7 +1271,10 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
             "payload"->'clienteDocumento' AS "blacklistPayloadDocument"
            FROM "CreditoBorrador"
            WHERE "id" = $1 AND "estado" = 'ABIERTO'
-             AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+             AND (
+               "withdrawalRequestedAt" IS NOT NULL
+               OR COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+             )
            LIMIT 1`,
           targetId,
         )
@@ -1263,6 +1313,7 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
         `
           SELECT "id", "usuarioId", "vendedorId", "sedeId", "currentStep", "createdAt",
             "clienteDocumento", "imei", "plataforma",
+            ("withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
             "dataCreditoAssessmentId"::text AS "dataCreditoAssessmentId",
             "payload",
             (
@@ -1273,12 +1324,16 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
             ) AS "materialized"
           FROM "CreditoBorrador"
           WHERE "id" = $1 AND "estado" = 'ABIERTO'
-            AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+            AND (
+              "withdrawalRequestedAt" IS NOT NULL
+              OR COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+            )
           LIMIT 1 FOR UPDATE
         `,
         targetId
       );
       if (!rows[0] || !sameOwner(rows[0], input)) throw new Error("SOLICITUD_NO_AUTORIZADA");
+      if (rows[0].withdrawalPending) throw pendingWithdrawalConflict();
       targetRow = rows[0];
       const targetDocument = normalizeDigits(rows[0].clienteDocumento);
       if (
@@ -1332,6 +1387,7 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
             canResumeConflict ? conflicting.id : null
           );
         }
+        if (conflicting.withdrawalPending) throw pendingWithdrawalConflict();
         // Client-corrected drafts must resume by id so the operation lock is
         // acquired before identity locks. This legacy no-id path cannot race
         // a signature dispatch or overwrite its exact payload snapshot.
@@ -1956,6 +2012,224 @@ export async function markSolicitudDataCreditoRecoverablePending(input: {
   return rows[0].id;
 }
 
+export class SolicitudWithdrawalError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 409
+  ) {
+    super(message);
+    this.name = "SolicitudWithdrawalError";
+  }
+}
+
+function protectedWithdrawalConflict() {
+  return new SolicitudWithdrawalError(
+    "SOLICITUD_DESISTIMIENTO_RESTRINGIDO",
+    "La solicitud ya llegó a Identidad y firma. Solo Administración Central puede autorizar el desistimiento excepcional."
+  );
+}
+
+function pendingWithdrawalConflict() {
+  return new SolicitudWithdrawalError(
+    "SOLICITUD_DESISTIMIENTO_PENDIENTE",
+    "La solicitud está detenida por desistimiento. Administración Central debe revisarla."
+  );
+}
+
+async function lockProtectedWithdrawalTarget(transaction: Prisma.TransactionClient, solicitudId: number) {
+  await lockSolicitudOperationMutation(transaction, solicitudId);
+  const [initial] = await transaction.$queryRawUnsafe<Array<{ document: string }>>(
+    `SELECT regexp_replace(COALESCE("clienteDocumento", ''), '[^0-9]', '', 'g') AS document
+       FROM "CreditoBorrador" WHERE "id" = $1`,
+    solicitudId
+  );
+  if (!initial) return null;
+  if (initial.document) await lockIdentity(transaction, "document", initial.document);
+  const [target] = await transaction.$queryRawUnsafe<Array<SolicitudOwnership & {
+    pending: boolean;
+    document: string;
+  }>>(
+    `
+      SELECT draft."usuarioId", draft."vendedorId", draft."sedeId", sede."aliadoId",
+        (draft."withdrawalRequestedAt" IS NOT NULL) AS pending,
+        regexp_replace(COALESCE(draft."clienteDocumento", ''), '[^0-9]', '', 'g') AS document
+      FROM "CreditoBorrador" draft
+      INNER JOIN "Sede" sede ON sede."id" = draft."sedeId"
+      WHERE draft."id" = $1 AND draft."estado" = 'ABIERTO' AND draft."creditoId" IS NULL
+        AND (draft."identitySigningReachedAt" IS NOT NULL OR draft."currentStep" >= 4)
+      FOR UPDATE OF draft
+    `,
+    solicitudId
+  );
+  return target?.document === initial.document ? target : null;
+}
+
+async function recordProtectedWithdrawal(
+  transaction: Prisma.TransactionClient,
+  input: { solicitudId: number; userId: number; action: "REQUESTED" | "WITHDRAWN"; reason: string }
+) {
+  const [schema] = await transaction.$queryRawUnsafe<Array<{ installed: boolean }>>(
+    `SELECT to_regclass('public."AucoFactoryProcess"') IS NOT NULL
+      AND to_regclass('public."AucoFactoryAudit"') IS NOT NULL AS installed`
+  );
+  const [auco] = schema?.installed
+    ? await transaction.$queryRawUnsafe<Array<{ state: string; consumption: string }>>(
+        `
+          SELECT process."state", CASE
+            WHEN process."state" IN ('FACE_RESERVED', 'SIGN_RESERVED') THEN 'PENDING_RECONCILIATION'
+            WHEN process."faceHash" IS NOT NULL OR process."docHash" IS NOT NULL OR EXISTS (
+              SELECT 1 FROM public."AucoFactoryAudit" audit
+              WHERE audit."draftId" = process."draftId"
+                AND audit."state" IN ('FACE_PENDING', 'FACE_APPROVED', 'SIGN_PENDING', 'SIGNED')
+            ) THEN 'PROVIDER_PROCESS_EXISTS'
+            WHEN process."state" IN ('READY', 'SHARED') AND NOT EXISTS (
+              SELECT 1 FROM public."AucoFactoryAudit" audit
+              WHERE audit."draftId" = process."draftId"
+                AND audit."state" NOT IN ('READY', 'SHARED')
+            ) THEN 'NO_KNOWN_CREATION'
+            ELSE 'PENDING_RECONCILIATION'
+          END AS consumption
+          FROM public."AucoFactoryProcess" process
+          WHERE process."draftId" = $1
+        `,
+        input.solicitudId
+      )
+    : [];
+  await transaction.$executeRawUnsafe(
+    `
+      INSERT INTO public."SolicitudWithdrawalAudit" (
+        "draftId", "action", "actorId", "reason", "aucoState", "billableConsumption"
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+    `,
+    input.solicitudId,
+    input.action,
+    input.userId,
+    input.reason,
+    auco?.state ?? (schema?.installed ? "UNASSIGNED" : "UNKNOWN"),
+    auco?.consumption ?? (schema?.installed ? "NO_KNOWN_CREATION" : "PENDING_RECONCILIATION")
+  );
+}
+
+async function assertProtectedClosureNotInFlight(transaction: Prisma.TransactionClient, solicitudId: number) {
+  const [schema] = await transaction.$queryRawUnsafe<Array<{ installed: boolean }>>(
+    `SELECT to_regclass('public."FirmaSeguroDraftDispatch"') IS NOT NULL AS installed`
+  );
+  if (!schema?.installed) return;
+  const [dispatch] = await transaction.$queryRawUnsafe<Array<{ pending: boolean }>>(
+    `SELECT EXISTS (
+      SELECT 1 FROM public."FirmaSeguroDraftDispatch"
+      WHERE "draftId" = $1 AND "status" = 'DISPATCHING'
+        AND "dispatchedAt" > clock_timestamp() - INTERVAL '30 seconds'
+    ) AS pending`,
+    solicitudId
+  );
+  if (dispatch?.pending) {
+    throw new SolicitudWithdrawalError(
+      "SOLICITUD_ENVIO_FIRMA_PENDIENTE",
+      "Hay un envío de firma en curso. Vuelve a intentar el cierre al terminar la operación."
+    );
+  }
+}
+
+export async function requestProtectedSolicitudWithdrawal(input: {
+  solicitudId: number;
+  userId: number;
+  viewer: SolicitudViewer;
+}) {
+  if (!Number.isSafeInteger(input.solicitudId) || input.solicitudId <= 0 ||
+      !Number.isSafeInteger(input.userId) || input.userId <= 0 || input.userId !== input.viewer.userId ||
+      input.viewer.kind === "CENTRAL_ADMIN") {
+    throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Acción no autorizada", 403);
+  }
+  await ensureSolicitudSchema();
+  return prisma.$transaction(async (transaction) => {
+    const target = await lockProtectedWithdrawalTarget(transaction, input.solicitudId);
+    if (!target || !canRequestProtectedSolicitudWithdrawal(input.viewer, target)) {
+      throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Solicitud no disponible para esta acción", 403);
+    }
+    if (target.pending) return { changed: false, identityReleased: false };
+    await recordProtectedWithdrawal(transaction, {
+      ...input, action: "REQUESTED", reason: "El cliente manifestó que no desea continuar con el crédito.",
+    });
+    await transaction.$executeRawUnsafe(
+      `
+        UPDATE "CreditoBorrador"
+        SET "withdrawalRequestedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = $1
+      `,
+      input.solicitudId
+    );
+    return { changed: true, identityReleased: false };
+  });
+}
+
+export async function desistProtectedSolicitudAsCentralAdmin(input: {
+  solicitudId: number;
+  userId: number;
+  reason: string;
+}) {
+  const reason = input.reason.trim();
+  if (!reason || reason.length > SOLICITUD_WITHDRAWAL_REASON_MAX) {
+    throw new SolicitudWithdrawalError(
+      "SOLICITUD_DESISTIMIENTO_MOTIVO_REQUERIDO",
+      `Registra un motivo de hasta ${SOLICITUD_WITHDRAWAL_REASON_MAX} caracteres`,
+      400
+    );
+  }
+  if (!Number.isSafeInteger(input.solicitudId) || input.solicitudId <= 0 ||
+      !Number.isSafeInteger(input.userId) || input.userId <= 0) {
+    throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Acción no autorizada", 403);
+  }
+  await Promise.all([ensureSolicitudSchema(), ensureSecondCreditAuthorizationSchema()]);
+  return prisma.$transaction(async (transaction) => {
+    const [actor] = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
+      `
+        SELECT usuario."id" FROM "Usuario" usuario
+        INNER JOIN "Rol" rol ON rol."id" = usuario."rolId"
+        INNER JOIN "Sede" sede ON sede."id" = usuario."sedeId"
+        INNER JOIN "Aliado" aliado ON aliado."id" = sede."aliadoId"
+        WHERE usuario."id" = $1 AND usuario."activo" = TRUE
+          AND sede."activa" = TRUE AND aliado."activo" = TRUE
+          AND upper(btrim(rol."nombre")) = 'ADMIN' AND upper(btrim(aliado."codigo")) = 'FINSERPAY'
+        FOR SHARE OF usuario, rol, sede, aliado
+      `,
+      input.userId
+    );
+    if (!actor) {
+      throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Solo Administración Central puede autorizar este desistimiento", 403);
+    }
+    const target = await lockProtectedWithdrawalTarget(transaction, input.solicitudId);
+    if (!target) return { changed: false, identityReleased: false };
+    await assertProtectedClosureNotInFlight(transaction, input.solicitudId);
+    await recordProtectedWithdrawal(transaction, { ...input, action: "WITHDRAWN", reason });
+    await transaction.$executeRawUnsafe(
+      `
+        UPDATE "CreditoBorrador"
+        SET "estado" = 'CERRADO', "closedReason" = 'DESISTIDA', "closedAt" = CURRENT_TIMESTAMP,
+            "updatedAt" = CURRENT_TIMESTAMP, "desistedByUserId" = $2, "desistedBySellerId" = NULL
+        WHERE "id" = $1
+      `,
+      input.solicitudId,
+      input.userId
+    );
+    const blocker = await findBlockingSolicitudByDocument(transaction, target.document);
+    return { changed: true, identityReleased: !blocker };
+  });
+}
+
+async function assertOrdinaryWithdrawalUnprotected(transaction: Prisma.TransactionClient, ids: number[]) {
+  if (!ids.length) return;
+  const [target] = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
+    `SELECT "id" FROM "CreditoBorrador"
+     WHERE "id" = ANY($1::integer[]) AND "creditoId" IS NULL
+       AND ("currentStep" >= 4 OR "identitySigningReachedAt" IS NOT NULL)
+     LIMIT 1`,
+    ids
+  );
+  if (target) throw protectedWithdrawalConflict();
+}
+
 export async function desistSolicitud(input: {
   solicitudId: number;
   userId: number;
@@ -1966,10 +2240,11 @@ export async function desistSolicitud(input: {
   await expireStaleSolicitudes();
   return prisma.$transaction(async (transaction) => {
     const target = await transaction.$queryRawUnsafe<
-      Array<{ id: number; clienteDocumento: string | null }>
+      Array<{ id: number; clienteDocumento: string | null; protected: boolean }>
     >(
       `
-        SELECT draft."id", draft."clienteDocumento"
+        SELECT draft."id", draft."clienteDocumento",
+          (draft."currentStep" >= 4 OR draft."identitySigningReachedAt" IS NOT NULL) AS protected
         FROM "CreditoBorrador" draft
         INNER JOIN "Sede" sede ON sede."id" = draft."sedeId"
         WHERE draft."id" = $1
@@ -1999,6 +2274,7 @@ export async function desistSolicitud(input: {
       input.userId
     );
     if (!target[0]) return { changed: false, identityReleased: false };
+    if (target[0].protected) throw protectedWithdrawalConflict();
 
     const document = normalizeDigits(target[0].clienteDocumento);
     const operationTargets = await transaction.$queryRawUnsafe<
@@ -2043,6 +2319,7 @@ export async function desistSolicitud(input: {
       operationTargets.map((row) => row.id)
     );
     if (document) await lockIdentity(transaction, "document", document);
+    await assertOrdinaryWithdrawalUnprotected(transaction, operationTargets.map(({ id }) => id));
     const rows = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
       `
         UPDATE "CreditoBorrador" draft
@@ -2050,6 +2327,8 @@ export async function desistSolicitud(input: {
             "closedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP,
             "desistedByUserId" = $2, "desistedBySellerId" = $3
         WHERE draft."creditoId" IS NULL
+          AND draft."id" = ANY($6::integer[])
+          AND draft."identitySigningReachedAt" IS NULL AND draft."currentStep" < 4
           AND (
             ($3::integer IS NOT NULL AND draft."vendedorId" = $3)
             OR ($3::integer IS NULL AND draft."vendedorId" IS NULL AND draft."usuarioId" = $2)
@@ -2063,6 +2342,7 @@ export async function desistSolicitud(input: {
             INNER JOIN "Sede" selected_sede ON selected_sede."id" = selected."sedeId"
             WHERE selected."id" = $1
               AND selected."creditoId" IS NULL
+              AND selected."identitySigningReachedAt" IS NULL AND selected."currentStep" < 4
               AND (
                 ($3::integer IS NOT NULL AND selected."vendedorId" = $3)
                 OR ($3::integer IS NULL AND selected."vendedorId" IS NULL AND selected."usuarioId" = $2)
@@ -2097,7 +2377,8 @@ export async function desistSolicitud(input: {
       input.userId,
       input.sellerId,
       input.aliadoId,
-      document
+      document,
+      operationTargets.map(({ id }) => id)
     );
     const changed = rows.length > 0;
     const blocker = changed
@@ -2115,10 +2396,11 @@ export async function desistSolicitudAsCentralAdmin(input: {
   await expireStaleSolicitudes();
   return prisma.$transaction(async (transaction) => {
     const target = await transaction.$queryRawUnsafe<
-      Array<{ id: number; clienteDocumento: string | null }>
+      Array<{ id: number; clienteDocumento: string | null; protected: boolean }>
     >(
       `
-        SELECT "id", "clienteDocumento"
+        SELECT "id", "clienteDocumento",
+          ("currentStep" >= 4 OR "identitySigningReachedAt" IS NOT NULL) AS protected
         FROM "CreditoBorrador"
         WHERE "id" = $1
           AND "creditoId" IS NULL
@@ -2139,6 +2421,7 @@ export async function desistSolicitudAsCentralAdmin(input: {
       input.solicitudId
     );
     if (!target[0]) return { changed: false, identityReleased: false };
+    if (target[0].protected) throw protectedWithdrawalConflict();
 
     const document = normalizeDigits(target[0].clienteDocumento);
     const operationTargets = await transaction.$queryRawUnsafe<
@@ -2174,6 +2457,7 @@ export async function desistSolicitudAsCentralAdmin(input: {
       operationTargets.map((row) => row.id)
     );
     if (document) await lockIdentity(transaction, "document", document);
+    await assertOrdinaryWithdrawalUnprotected(transaction, operationTargets.map(({ id }) => id));
     const rows = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
       `
         UPDATE "CreditoBorrador"
@@ -2181,11 +2465,14 @@ export async function desistSolicitudAsCentralAdmin(input: {
             "closedAt" = CURRENT_TIMESTAMP, "updatedAt" = CURRENT_TIMESTAMP,
             "desistedByUserId" = $2, "desistedBySellerId" = NULL
         WHERE "creditoId" IS NULL
+          AND "id" = ANY($4::integer[])
+          AND "identitySigningReachedAt" IS NULL AND "currentStep" < 4
           AND EXISTS (
             SELECT 1
             FROM "CreditoBorrador" selected
             WHERE selected."id" = $1
               AND selected."creditoId" IS NULL
+              AND selected."identitySigningReachedAt" IS NULL AND selected."currentStep" < 4
               AND NOT (
                 selected."estado" = 'CERRADO'
                 AND COALESCE(selected."closedReason", '') IN (
@@ -2213,7 +2500,8 @@ export async function desistSolicitudAsCentralAdmin(input: {
       `,
       input.solicitudId,
       input.userId,
-      document
+      document,
+      operationTargets.map(({ id }) => id)
     );
     const changed = rows.length > 0;
     const blocker = changed
@@ -2240,14 +2528,18 @@ export async function desistSolicitudAsApprovalAnalyst(input: {
     // de la misma cédula. Este bloqueo también serializa firma y conversión.
     await lockSolicitudOperationsInOrder(transaction, [input.solicitudId]);
     const target = await transaction.$queryRawUnsafe<
-      Array<{ id: number; clienteDocumento: string | null }>
+      Array<{ id: number; clienteDocumento: string | null; protected: boolean }>
     >(
       `
-        SELECT "id", "clienteDocumento"
+        SELECT "id", "clienteDocumento",
+          ("currentStep" >= 4 OR "identitySigningReachedAt" IS NOT NULL) AS protected
         FROM "CreditoBorrador"
         WHERE "id" = $1
           AND "creditoId" IS NULL
-          AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+          AND (
+            "identitySigningReachedAt" IS NOT NULL OR "currentStep" >= 4
+            OR COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
+          )
           AND (
             "dataCreditoAssessmentId" IS NOT NULL
             OR UPPER(COALESCE("payload"->>'solicitudOrigen', '')) = 'DATACREDITO'
@@ -2265,6 +2557,7 @@ export async function desistSolicitudAsApprovalAnalyst(input: {
       input.solicitudId
     );
     if (!target[0]) return { changed: false, identityReleased: false };
+    if (target[0].protected) throw protectedWithdrawalConflict();
 
     const document = normalizeDigits(target[0].clienteDocumento);
     if (document) await lockIdentity(transaction, "document", document);
@@ -2276,6 +2569,7 @@ export async function desistSolicitudAsApprovalAnalyst(input: {
             "desistedByUserId" = $2, "desistedBySellerId" = NULL
         WHERE "id" = $1
           AND "creditoId" IS NULL
+          AND "identitySigningReachedAt" IS NULL AND "currentStep" < 4
           AND regexp_replace(COALESCE("clienteDocumento", ''), '[^0-9]', '', 'g') = $3
           AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
           AND (
@@ -2332,6 +2626,7 @@ export async function completeSolicitudForCredit(
             "updatedAt" = CURRENT_TIMESTAMP
         WHERE "id" = $1
           AND "estado" = 'ABIERTO'
+          AND (to_jsonb("CreditoBorrador")->>'withdrawalRequestedAt') IS NULL
           AND ($2 = '' OR regexp_replace(COALESCE("clienteDocumento", ''), '[^0-9]', '', 'g') = $2)
           AND (
             $3::uuid IS NULL
@@ -2412,6 +2707,7 @@ export async function completeSolicitudForCredit(
           "updatedAt" = CURRENT_TIMESTAMP
       FROM candidate
       WHERE draft."id" = candidate."id"
+        AND (to_jsonb(draft)->>'withdrawalRequestedAt') IS NULL
       RETURNING draft."id"
     `,
     assessmentId,
@@ -2522,7 +2818,8 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
   where.conditions.unshift(`
     d."creditoId" IS NULL
     AND (
-      d."dataCreditoAssessmentId" IS NOT NULL
+      d."identitySigningReachedAt" IS NOT NULL
+      OR d."dataCreditoAssessmentId" IS NOT NULL
       OR NULLIF(d."dataCreditoStatus", '') IS NOT NULL
       OR (d."estado"='CERRADO' AND d."closedReason"='RECHAZADA'
         AND d."dataCreditoAssessmentId" IS NULL
@@ -2544,6 +2841,8 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
       SELECT 'DRAFT'::text AS "source", d."id" AS "entityId",
         ('SOL-' || LPAD(d."id"::text, 6, '0')) AS "numero",
         d."estado" AS "rawState", d."closedReason", d."currentStep",
+        (d."identitySigningReachedAt" IS NOT NULL OR d."currentStep" >= 4) AS "withdrawalProtected",
+        (d."withdrawalRequestedAt" IS NOT NULL AND d."estado" = 'ABIERTO') AS "withdrawalPending",
         d."usuarioId", d."vendedorId", d."sedeId", s."aliadoId",
         d."clienteNombre", d."clienteDocumento", d."imei", ${platform} AS "plataforma",
         d."createdAt", d."createdAt" AS "operationAt", NULL::timestamptz AS "finalizedAt",
@@ -2708,6 +3007,8 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     row.closedReason === "RECHAZADA" && !row.dataCreditoAssessmentId && !row.dataCreditoStatus;
   const actions = getSolicitudActions({
     internallyClosed,
+    withdrawalProtected: row.withdrawalProtected === true,
+    withdrawalPending: row.withdrawalPending === true,
     viewer,
     ownership,
     source: row.source,
@@ -2791,6 +3092,8 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     deliveryStageLabel: deliveryStage ? SOLICITUD_STATE_LABELS[deliveryStage] : null,
     rawState: row.rawState,
     currentStep: row.currentStep,
+    withdrawalProtected: row.withdrawalProtected === true,
+    withdrawalPending: row.withdrawalPending === true,
     creadoPor: row.vendedorNombre || row.usuarioNombre || "Usuario",
     usuario: { id: row.usuarioId, nombre: row.usuarioNombre || "Usuario" },
     asesor: row.vendedorId
@@ -2815,7 +3118,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
     technicalErrorCode: sensitive ? row.dataCreditoErrorCode : null,
     actions,
     retomarHref:
-      row.source === "DRAFT" && !internallyClosed
+      row.source === "DRAFT" && !internallyClosed && !row.withdrawalPending
         ? `/dashboard/creditos?draft=${row.entityId}&mode=create-client`
         : null,
     creditHref:
@@ -3010,7 +3313,11 @@ export async function listSolicitudes(input: {
           .map(solicitudRowGroupKey)
       )
     : null;
-  const all = selectCanonicalSolicitudesByDocument(rawRows)
+  const canonicalRows = selectCanonicalSolicitudesByDocument(rawRows);
+  const selectedRows = input.viewer.kind === "CENTRAL_ADMIN"
+    ? [...new Set([...canonicalRows, ...drafts.filter((row) => row.withdrawalPending)])]
+    : canonicalRows;
+  const all = selectedRows
     .map((row) => ({ row, item: serializeSolicitudRow(row, input.viewer) }))
     .filter(({ item }) =>
       isSolicitudVisibleOnWall(item.estado, input.filters.estado)
@@ -3020,6 +3327,9 @@ export async function listSolicitudes(input: {
     )
     .sort(
       (left, right) =>
+        (input.viewer.kind === "CENTRAL_ADMIN"
+          ? Number(right.item.withdrawalPending) - Number(left.item.withdrawalPending)
+          : 0) ||
         String(right.item.operationAt || "").localeCompare(
           String(left.item.operationAt || "")
         ) ||
@@ -3067,5 +3377,18 @@ export async function getSolicitudDetail(input: {
     compositeId.source === "DRAFT"
       ? await readDraftRows(input.viewer, detailFilters)
       : await readCreditRows(input.viewer, detailFilters);
-  return rows[0] ? serializeSolicitudRow(rows[0], input.viewer) : null;
+  const row = rows[0];
+  if (!row) return null;
+  const detail = serializeSolicitudRow(row, input.viewer);
+  if (input.viewer.kind !== "CENTRAL_ADMIN" || input.readOnly || row.source !== "DRAFT" || !row.withdrawalProtected) {
+    return detail;
+  }
+  const audit = await prisma.$queryRawUnsafe<Array<Omit<SolicitudWithdrawalAuditEntry, "createdAt"> & { createdAt: Date }>>(
+    `SELECT audit."action", audit."actorId", actor."nombre" AS "actorName", audit."reason",
+        audit."createdAt", audit."aucoState", audit."billableConsumption"
+       FROM public."SolicitudWithdrawalAudit" audit
+       LEFT JOIN public."Usuario" actor ON actor."id" = audit."actorId"
+       WHERE audit."draftId" = $1 ORDER BY audit."createdAt", audit."action"`, row.entityId
+  );
+  return { ...detail, withdrawalAudit: audit.map(entry => ({ ...entry, createdAt: toIso(entry.createdAt) })) };
 }

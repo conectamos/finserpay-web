@@ -1,4 +1,5 @@
 import pg from "pg";
+import { solicitudWithdrawalSchemaStatements } from "./solicitud-withdrawal-schema.mjs";
 
 const { Client } = pg;
 const connectionString = String(process.env.DATABASE_URL || "").trim();
@@ -140,9 +141,12 @@ const statements = [
     END
     $$
   `,
+  ...solicitudWithdrawalSchemaStatements,
 ];
 
 const expectedColumns = new Map([
+  ["identitySigningReachedAt", "timestamp with time zone"],
+  ["withdrawalRequestedAt", "timestamp with time zone"],
   ["plataforma", "text"],
   ["dataCreditoAssessmentId", "uuid"],
   ["dataCreditoStatus", "text"],

@@ -9,6 +9,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { createJiti } from "jiti";
 import ts from "typescript";
 import { loadReissueModule, seals } from "./credit-approval-reissue-fixture.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 
 // One persisted request crosses the production identity, wizard save, Veriff,
 // signature ledger/callback and closing-storage boundaries. External provider
@@ -91,7 +92,7 @@ async function fixture(t, providerType) {
       "clienteDocumento" TEXT, "clienteTelefono" TEXT, "imei" TEXT,
       "plataforma" TEXT DEFAULT 'IPHONE', "dataCreditoAssessmentId" UUID,
       "payload" JSONB, "estado" TEXT DEFAULT 'ABIERTO', "creditoId" INTEGER,
-      "closedReason" TEXT, "closedAt" TIMESTAMPTZ,
+      "closedReason" TEXT, "closedAt" TIMESTAMPTZ, "desistedByUserId" INTEGER, "desistedBySellerId" INTEGER,
       "createdAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
       "expiresAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP + INTERVAL '15 days'
@@ -113,6 +114,7 @@ async function fixture(t, providerType) {
     pg: { Client: class { constructor() { unexpectedNetwork(); } } },
   });
   await veriff.ensureVeriffSchema(); await firmaStorage.ensureFirmaSeguroSchema();
+  for (const statement of solicitudWithdrawalSchemaStatements) await db.exec(statement);
   const providerPayload = { content: { respuesta: { validacion: { datosBasicos: {
     conInformacion: true, nombreCompleto: fullName,
     numeroDocumento: Number(documentNumber), tipoDocumento: providerType,
@@ -296,7 +298,7 @@ function wizard(f, payload, step = 1) {
   const savedConfirmation = imeiConfirmation.readCreditImeiConfirmation(payload, imei);
   const confirmedBinding = savedConfirmation ? { draftId, imei: savedConfirmation.imei } : null;
   const context = {
-    Error, AbortController, JSON, draftId, wizardStep: step, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
+    Error, AbortController, JSON, draftId, wizardStep: step, auco: null, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
     enrollmentRequestBusy: false,
     factoryDraftPayload: payload, currentIphoneClosureFingerprint: "closure", canAdminMoveFreelyInFactory: false,
     imeiDigits: imei, equipmentImeiConfirmation: confirmedBinding,

@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
@@ -71,6 +72,17 @@ function readAccess(s: AucoSummary & Partial<Access>): Access {
 export default function AucoDraftPanel(props: Props) {
   if (!Number.isSafeInteger(props.draftId) || props.draftId < 1 || !consistent(props.summary)) {
     return <p role="alert">No se pudo comprobar la solicitud. Vuelve a abrir el borrador.</p>;
+  }
+  if (props.summary.withdrawalPending) {
+    return (
+      <section aria-label="Identidad y firma con AUCO" className={styles.panel}>
+        <div className={styles.card} role="status">
+          <h3>Solicitud pausada por desistimiento</h3>
+          <p>Administración Central debe resolver la solicitud para continuar.</p>
+          <Link className="fp-ui-button is-secondary" href={`/dashboard/solicitudes?id=D-${props.draftId}`}>Ver en Solicitudes</Link>
+        </div>
+      </section>
+    );
   }
   return <DraftAccess key={props.draftId + ":" + props.summary.processUuid} {...props} />;
 }
@@ -256,6 +268,12 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
           {pendingAction === "whatsapp" && <p className={styles.sendStatus} role="status">Enviando por WhatsApp…</p>}
           {error && error.action !== "refresh" && !signed && !stopped && <p role="alert" className={styles.error}>{error.message}</p>}
         </div>
+
+        {!rejected && !signed && (
+          <Link className="fp-ui-button is-ghost" href={`/dashboard/solicitudes?id=D-${draftId}`}>
+            Si el cliente desea desistir, abre la solicitud
+          </Link>
+        )}
 
         <div className={styles.timeline} aria-live="polite">
           <div className={styles.step}>

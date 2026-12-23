@@ -30,7 +30,7 @@ const eligible = `
     WHERE w."processHash" IN (p."faceHash",p."docHash") AND w."needsReview")`;
 
 const openDraft = `
-  d."estado"='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL
+  d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()`;
 
 async function forbidden(): Promise<never> {

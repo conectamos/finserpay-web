@@ -32,6 +32,7 @@ import {
   expireStaleSolicitudes,
   getActiveSolicitudCreditContext,
   saveSolicitudDraft,
+  SolicitudWithdrawalError,
 } from "@/lib/solicitudes-storage";
 
 export const runtime = "nodejs";
@@ -572,7 +573,8 @@ export async function POST(req: Request) {
     }
     if (
       error instanceof ActiveSolicitudConflictError ||
-      error instanceof SolicitudCanonicalMutationError
+      error instanceof SolicitudCanonicalMutationError ||
+      error instanceof SolicitudWithdrawalError
     ) {
       return NextResponse.json(
         {
@@ -672,6 +674,9 @@ export async function PATCH(req: Request) {
     );
   } catch (error) {
     if (error instanceof SecondCreditAuthorizationError) {
+      return NextResponse.json({ code: error.code, error: error.message }, { status: error.status });
+    }
+    if (error instanceof SolicitudWithdrawalError) {
       return NextResponse.json({ code: error.code, error: error.message }, { status: error.status });
     }
     console.error("ERROR ACTUALIZANDO BORRADOR:", error);

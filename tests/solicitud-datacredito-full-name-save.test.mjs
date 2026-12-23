@@ -11,6 +11,7 @@ import * as phones from "../lib/credit-contact-phones.ts";
 import * as deliveryEvidence from "../lib/delivery-evidence-draft.ts";
 import * as paidCreditCaseScope from "../lib/datacredito/paid-credit-case-scope.ts";
 import { imeiConfirmation, loadImeiConfirmationStorage } from "./credit-imei-confirmation-fixture.mjs";
+import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const storage = read("lib/solicitudes-storage.ts");
@@ -59,6 +60,8 @@ async function fixture(t, aucoState = null) {
       "clienteDocumento" TEXT, "clienteTelefono" TEXT, "imei" TEXT,
       "plataforma" TEXT DEFAULT 'IPHONE', "dataCreditoAssessmentId" UUID,
       "payload" JSONB, "estado" TEXT DEFAULT 'ABIERTO', "creditoId" INTEGER,
+      "closedReason" TEXT, "closedAt" TIMESTAMPTZ, "dataCreditoStatus" TEXT,
+      "desistedByUserId" INTEGER, "desistedBySellerId" INTEGER,
       "createdAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
       "expiresAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP + INTERVAL '15 days'
@@ -66,10 +69,12 @@ async function fixture(t, aucoState = null) {
     CREATE TABLE "FirmaSeguroProcess" (
       "id" SERIAL PRIMARY KEY, "draftId" INTEGER, "processUuid" TEXT,
       "status" TEXT, "completedAt" TIMESTAMPTZ, "signedDocumentBase64" TEXT,
-      "lastError" TEXT, "draftPayload" JSONB, "supersededAt" TIMESTAMPTZ
+      "lastError" TEXT, "draftPayload" JSONB, "supersededAt" TIMESTAMPTZ,
+      "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE "VeriffIdentityValidation" ("id" INTEGER, "draftId" INTEGER);
   `);
+  for (const statement of solicitudWithdrawalSchemaStatements) await db.exec(statement);
   const storedPayload = {
     solicitudOrigen: "DATACREDITO", dataCreditoAssessmentId: assessmentId,
     clienteDocumento: document, clienteTipoDocumento: "CEDULA_DE_CIUDADANIA",

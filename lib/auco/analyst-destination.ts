@@ -34,7 +34,7 @@ async function selected(id: number) {
            d."id", d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d."imei", d."payload"
     FROM public."AucoFactoryProcess" f JOIN public."CreditoBorrador" d ON d."id"=f."draftId"
     WHERE f."draftId"=$1 AND f."creditoId" IS NULL AND d."estado"='ABIERTO' AND d."creditoId" IS NULL
-      AND d."currentStep"=4 AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
+      AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
   return row;
 }
 

@@ -56,6 +56,7 @@ import type { CreditForFirmaSeguroPdf } from "@/lib/firmaseguro-credit-pdf";
 export type DraftPayload = Record<string, unknown>;
 
 export type DraftRow = {
+  withdrawalRequestedAt?: Date | null;
   id: number;
   clienteDocumento: string | null;
   estado: string;

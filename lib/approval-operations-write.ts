@@ -173,8 +173,9 @@ async function assertLegacyDraft(draftId: number) {
 }
 
 async function readDraft(db: Db, id: number, lock = false) {
-  const rows = await db.$queryRawUnsafe<Draft[]>(`SELECT draft."id",draft."estado",draft."creditoId",
+  const rows = await db.$queryRawUnsafe<Array<Draft & { withdrawalPending: boolean }>>(`SELECT draft."id",draft."estado",draft."creditoId",
       draft."currentStep",draft."imei",draft."plataforma",draft."clienteTelefono",draft."payload",draft."expiresAt",draft."createdAt",
+      (to_jsonb(draft)->>'withdrawalRequestedAt' IS NOT NULL) AS "withdrawalPending",
       creator."nombre" AS "usuarioNombre",creator."usuario" AS "usuarioLogin",
       seller."id" AS "vendedorId",seller."nombre" AS "vendedorNombre",
       seller."documento" AS "vendedorDocumento",seller."telefono" AS "vendedorTelefono",
@@ -189,6 +190,7 @@ async function readDraft(db: Db, id: number, lock = false) {
   if (!row || row.estado !== "ABIERTO" || row.creditoId !== null ||
       (row.expiresAt || new Date(new Date(row.createdAt).getTime() + 15 * 86400000)) <= new Date())
     throw new ApprovalOperationalError("DRAFT_NOT_AVAILABLE", "La solicitud ya no está abierta o venció.", 409);
+  if (row.withdrawalPending) throw new ApprovalOperationalError("SOLICITUD_DESISTIMIENTO_PENDIENTE", "La solicitud está pausada por desistimiento.", 409);
   return row;
 }
 async function currentProcess(db: Db, kind: OperationalKind, id: number) {

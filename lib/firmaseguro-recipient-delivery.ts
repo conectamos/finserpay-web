@@ -118,14 +118,16 @@ async function transition(id: string, from: FirmaSeguroRecipientDeliveryStatus[]
 }
 async function currentPendingProcess(draftId: number, processUuid: string) {
   const drafts = await prisma.$queryRawUnsafe<Array<{ id: number; estado: string; creditoId: number | null;
-    currentStep: number; expiresAt: Date | null; createdAt: Date; platform: string }>>(
+    currentStep: number; expiresAt: Date | null; createdAt: Date; platform: string; withdrawalPending: boolean }>>(
     `SELECT "id","estado","creditoId","currentStep","expiresAt","createdAt",
+      (to_jsonb(d)->>'withdrawalRequestedAt' IS NOT NULL) AS "withdrawalPending",
       COALESCE(NULLIF(BTRIM("plataforma"),''),"payload"->>'plataformaDispositivo','') AS "platform"
-      FROM "CreditoBorrador" WHERE "id"=$1`, draftId);
+      FROM "CreditoBorrador" d WHERE "id"=$1`, draftId);
   const draft = drafts[0];
   if (!draft || draft.estado !== "ABIERTO" || draft.creditoId !== null || draft.currentStep < 3 || draft.currentStep > 4
     || (draft.expiresAt || new Date(new Date(draft.createdAt).getTime() + 15 * 86400000)) <= new Date())
     throw new FirmaSeguroRecipientDeliveryError("DRAFT_NOT_AVAILABLE", "La solicitud ya no está abierta para reenviar su firma.");
+  if (draft.withdrawalPending) throw new FirmaSeguroRecipientDeliveryError("SOLICITUD_DESISTIMIENTO_PENDIENTE", "La solicitud está pausada por desistimiento.");
   if (!supportsPendingSignatureRecipientDelivery(draft.platform))
     throw new FirmaSeguroRecipientDeliveryError("PLATFORM_NOT_SUPPORTED", "La plataforma de esta solicitud no permite gestionar el destinatario de la firma.");
   if (await getUnresolvedDraftDispatch(draftId))
