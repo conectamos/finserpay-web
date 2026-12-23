@@ -352,6 +352,32 @@ test("la aprobación final usa dos componentes exactos del OCR sin depender de f
     call.headers.Authorization === keys.puk));
 });
 
+test("la aprobación final admite rostro no detectado en capturas anteriores sin alertas", async () => {
+  const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete } = incompleteFaceFixture();
+  const noFace = { key: "FACE", error: "error_face_not_found" };
+  const first = { ...failed, errorMessages: [noFace] };
+  const second = { ...first, date: contactAt + 2000, identificationCardBack: undefined };
+  const last = { ...approved, date: contactAt + 3000, identificationCardBack: undefined, photo: whatsappAttempt.photo };
+  const inspect = (attempts = [first, second, last]) => {
+    replies["GET /veriface"] = { ...incomplete, attempts };
+    return client.inspectFinalFaceApproval(whatsappFace, contactAt, approvedNoticeAt);
+  };
+
+  const proof = await inspect();
+  assert.equal(proof?.approvedAt, last.date);
+  assert.match(proof.digest, /^[a-f0-9]{64}$/);
+  assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
+  assert.equal(await client.inspectIncompleteApprovedFace(whatsappFace, contactAt, approvedNoticeAt), false);
+  for (const attempts of [
+    [{ ...first, errorMessages: [{ ...noFace, key: "ID_FRONT" }] }, second, last],
+    [{ ...first, errorMessages: [{ key: "FACE", error: "error_not_similarity" }] }, second, last],
+    [{ ...first, errorMessages: [{ ...noFace, alert: "GUARDIAN" }] }, second, last],
+    [{ ...first, identificationCardData: { ...exactOcr, documentNumber: "200000000" } }, second, last],
+    [first, second, { ...last, errorMessages: [noFace] }],
+  ]) assert.equal(await inspect(attempts), null);
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
 test("la evidencia para revisión del portal fija el frente nuevo, reverso y selfie con procedencia estable", async () => {
   const fixture = incompleteFaceFixture();
   const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved } = fixture;
