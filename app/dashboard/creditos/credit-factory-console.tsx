@@ -6419,6 +6419,9 @@ export default function CreditFactoryConsole({
   const paymentBlockedByAnnulment = isCreditAnnulled(
     paymentOverview?.estado || selectedCredit?.estado
   );
+  const earlyPayoffUnavailableReason = paymentBlockedByAnnulment
+    ? "Crédito anulado"
+    : earlyPayoffSummary?.motivo || "Liquidación no disponible";
   const selectedInstallmentSet = new Set(selectedInstallmentNumbers);
   const selectedInstallmentsData = payableInstallments.filter((item) =>
     selectedInstallmentSet.has(String(item.numero))
@@ -6516,9 +6519,7 @@ export default function CreditFactoryConsole({
   const selectEarlyPayoffPayment = () => {
     if (!earlyPayoffSummary?.disponible) {
       setNotice({
-        text:
-          earlyPayoffSummary?.motivo ||
-          "La liquidacion anticipada solo aplica cuando el credito esta al dia.",
+        text: earlyPayoffUnavailableReason,
         tone: "red",
       });
       return;
@@ -11422,9 +11423,7 @@ export default function CreditFactoryConsole({
 
     if (isEarlyPayoffMode && !earlyPayoffAvailable) {
       setNotice({
-        text:
-          earlyPayoffSummary?.motivo ||
-          "La liquidacion anticipada solo aplica cuando el credito esta al dia.",
+        text: earlyPayoffUnavailableReason,
         tone: "red",
       });
       return;
@@ -21581,7 +21580,25 @@ export default function CreditFactoryConsole({
                 <div className="fp-payment-operation-tabs" role="tablist" aria-label="Operación del pago">
                   <button type="button" role="tab" id="payment-installments-tab" aria-controls="payment-checkout-panel" aria-selected={paymentOperation==="installments"} disabled={registeringPayment||principalPaymentBusy} onClick={()=>{setPaymentOperation("installments");setPaymentRegisterMode("INSTALLMENTS");}}><FileText aria-hidden="true"/>Pago de cuotas</button>
                   <button type="button" role="tab" id="payment-principal-tab" aria-controls="payment-principal-panel" aria-selected={paymentOperation==="principal"} disabled={!canSeeInternalPricing||registeringPayment||principalPaymentBusy||loadingPayments||paymentBlockedByAnnulment} title={!canSeeInternalPricing?"Operación no habilitada para este perfil":undefined} onClick={()=>{setPaymentOperation("principal");setPaymentRegisterMode("INSTALLMENTS");}}><PieChart aria-hidden="true"/>Abono a capital</button>
-                  <button type="button" role="tab" id="payment-payoff-tab" aria-controls="payment-checkout-panel" aria-selected={paymentOperation==="payoff"} disabled={registeringPayment||principalPaymentBusy||loadingPayments||paymentBlockedByAnnulment||!earlyPayoffAvailable} onClick={()=>{setPaymentOperation("payoff");selectEarlyPayoffPayment();}}><LockKeyhole aria-hidden="true"/><span>Liquidación anticipada{!earlyPayoffAvailable&&<small>Disponible con el crédito al día</small>}</span></button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="payment-payoff-tab"
+                    aria-controls="payment-checkout-panel"
+                    aria-selected={paymentOperation === "payoff"}
+                    disabled={registeringPayment || principalPaymentBusy || loadingPayments || paymentBlockedByAnnulment || !earlyPayoffAvailable}
+                    onClick={() => {
+                      setPaymentOperation("payoff");
+                      selectEarlyPayoffPayment();
+                    }}
+                  >
+                    <LockKeyhole aria-hidden="true" />
+                    <span>
+                      Liquidación anticipada
+                      {(!earlyPayoffAvailable || paymentBlockedByAnnulment) &&
+                        <small>{loadingPayments ? "Consultando saldo…" : earlyPayoffUnavailableReason}</small>}
+                    </span>
+                  </button>
                 </div>
                 {paymentOperation === "principal" && canSeeInternalPricing && paymentSummary?.id === selectedCredit.id && (
                   <div id="payment-principal-panel" role="tabpanel" aria-labelledby="payment-principal-tab"><CreditPrincipalPaymentPanel

@@ -596,7 +596,8 @@ function resolveCommercialInstallment(item: CreditListItem) {
 
 function serializeCredit(
   item: CreditListItem,
-  paymentMap?: Map<number, PaymentAggregate>
+  paymentMap?: Map<number, PaymentAggregate>,
+  allowOverdue = false
 ) {
   const payment = paymentMap?.get(item.id) || {
     abonosCount: 0,
@@ -621,6 +622,7 @@ function serializeCredit(
     settled: Boolean(item.pazYSalvoEmitidoAt),
   });
   const earlyPayoff = calculateCreditEarlyPayoff({
+    allowOverdue,
     contratoSnapshot: item.contratoSnapshot,
     settled: Boolean(item.pazYSalvoEmitidoAt),
     planCapitalVigente: item.planCapitalVigente,
@@ -1021,8 +1023,12 @@ export async function GET(req: Request) {
           : "vendedor",
       search,
       items: items.map((item) => {
-        const serialized = { ...withCreditDisplayNumber(serializeCredit(item, paymentMap), displayNumbers), numeroSadmin: displayNumbers.get(item.id) || null };
-        if (informativeBalance && !/^(ANULAD[OA]|CANCELAD[OA])$/i.test(String(item.estado).trim())) {
+        const canCollect = !/^(ANULAD[OA]|CANCELAD[OA])$/i.test(String(item.estado).trim());
+        const serialized = {
+          ...withCreditDisplayNumber(serializeCredit(item, paymentMap, adminCentral && paymentsMode && canCollect), displayNumbers),
+          numeroSadmin: displayNumbers.get(item.id) || null,
+        };
+        if (informativeBalance && canCollect) {
           const totalPaid = paymentMap.get(item.id)?.totalAbonado || 0;
           const plan = buildCreditPaymentPlan({
             planCapitalVigente: item.planCapitalVigente,

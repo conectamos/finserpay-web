@@ -19,14 +19,18 @@ const output = ts.transpileModule(source, { compilerOptions: { target: ts.Script
 const clone = value => structuredClone(value);
 const json = value => JSON.parse(JSON.stringify(value));
 
-function fixture(marked = true) {
+const allyAdminSession = { id: 9, nombre: "Test admin", rolNombre: "ADMIN", aliadoAccesoCodigo: "ALLY", aliadoAccesoId: 4, sedeId: 10 };
+const centralAdminSession = { ...allyAdminSession, aliadoAccesoCodigo: "FINSERPAY" };
+const overdueDate = () => new Date("2020-09-17T12:00:00Z");
+
+function fixture(marked = true, overdue = false) {
   const marker = financial.calculateMassCreditComponents({ capital: 2800000, cuota: 119350, numeroCuotas: 48, fianzaPorcentaje: 75, seguroCuotaPorcentaje: 0.03 });
   const credit = {
     id: 7, folio: "TEST-MASS-7", clienteNombre: "Synthetic client", clienteDocumento: "12345678", clienteTelefono: "3001234567",
     sedeId: 10, usuarioId: 9, cuotaInicial: 0, estado: "GENERADO", equalityService: "IMPORTACION_MASIVA",
     montoCredito: marker.total, saldoBaseFinanciado: marker.capital, valorCuota: marker.cuota, plazoMeses: marker.numeroCuotas,
     valorInteres: marked ? marker.intereses : marker.total - marker.capital, valorFianza: marked ? marker.fianza : 0,
-    frecuenciaPago: "QUINCENAL", fechaPrimerPago: new Date("2030-09-17T12:00:00Z"), fechaProximoPago: null,
+    frecuenciaPago: "QUINCENAL", fechaPrimerPago: overdue ? overdueDate() : new Date("2030-09-17T12:00:00Z"), fechaProximoPago: null,
     planCapitalVigente: null, pazYSalvoEmitidoAt: null, observacionAdmin: "Original synthetic audit",
     contratoSnapshot: { origen: { tipo: "IMPORTACION_MASIVA", batchId: "SYNTHETIC_BATCH", audit: "keep" },
       evidencia: { privateDocument: "MUST_NOT_LEAK" },
@@ -37,12 +41,17 @@ function fixture(marked = true) {
   return { credit, payments };
 }
 
-function harness({ marked = true, session = { id: 9, nombre: "Test admin", rolNombre: "ADMIN", aliadoAccesoCodigo: "ALLY", aliadoAccesoId: 4, sedeId: 10 } } = {}) {
-  const initial = fixture(marked);
+function harness({ marked = true, overdue = false, session = allyAdminSession, sellerSession = null, onCreditLock } = {}) {
+  const initial = fixture(marked, overdue);
   const state = { ...clone(initial), queries: [], creditWrites: [], receipts: [], caja: [], locks: [], errors: [] };
   const relations = { usuario: { id: 9, nombre: "Test admin", usuario: "admin" }, vendedor: null, sede: { id: 10, nombre: "Test site" } };
   const tx = {
-    $queryRaw: async parts => { state.locks.push(parts.join("?")); return [{ id: 7 }]; },
+    $queryRaw: async parts => {
+      const query = parts.join("?");
+      state.locks.push(query);
+      if (query.includes("FOR UPDATE")) onCreditLock?.(state.credit);
+      return [{ id: 7 }];
+    },
     credito: {
       findFirst: async args => { state.queries.push(json(args)); return clone(state.credit); },
       findUnique: async args => { state.queries.push(json(args)); return clone(state.credit); },
@@ -72,7 +81,7 @@ function harness({ marked = true, session = { id: 9, nombre: "Test admin", rolNo
     "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async () => false },
     "@/lib/prisma": { default: prisma },
     "@/lib/auth": { getSessionUser: async () => session },
-    "@/lib/seller-auth": { getSellerSessionUser: async () => null },
+    "@/lib/seller-auth": { getSellerSessionUser: async () => sellerSession },
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async () => new Map([[7, "TEST-SADMIN-7"]]) },
     "@/lib/credit-abono-audit": { ensureCreditAbonoAuditColumns: async () => {} },
     "@/lib/device-unlock-queue": { enqueueUnlockForCurrentCredit: async () => ({ id: 1, status: "CONFIRMED" }), processDeviceUnlockCommand: async () => ({ confirmed: true }) },
@@ -87,9 +96,9 @@ function harness({ marked = true, session = { id: 9, nombre: "Test admin", rolNo
   });
   return { state, initial,
     get: () => loaded.exports.GET(new Request("https://test.invalid/api/creditos/7/abonos"), { params: Promise.resolve({ id: "7" }) }),
-    post: () => loaded.exports.POST(new Request("https://test.invalid/api/creditos/7/abonos", {
+    post: (fields = {}) => loaded.exports.POST(new Request("https://test.invalid/api/creditos/7/abonos", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ liquidacionAnticipada: true, valor: 1, metodoPago: "EFECTIVO", observacion: "Authorized synthetic close" }),
+      body: JSON.stringify({ liquidacionAnticipada: true, valor: 1, metodoPago: "EFECTIVO", observacion: "Authorized synthetic close", ...fields }),
     }), { params: Promise.resolve({ id: "7" }) }),
   };
 }
@@ -118,6 +127,98 @@ test("manual close computes server principal and persists a matching insured mar
   assert.ok(flow.state.credit.pazYSalvoEmitidoAt);
   assert.ok(flow.state.locks.some(query => query.includes('FROM "Credito"')));
   assert.doesNotMatch(JSON.stringify(data), /MUST_NOT_LEAK|contratoSnapshot/);
+});
+
+test("el administrador central cotiza y registra la liquidación de un crédito en mora", async () => {
+  const flow = harness({ overdue: true, session: centralAdminSession });
+  const input = { ...flow.initial.credit, abonos: flow.initial.payments };
+  const previousQuote = early.calculateCreditEarlyPayoff(input);
+  assert.equal(previousQuote.estadoPago, "MORA");
+  assert.equal(previousQuote.eligible, false);
+
+  const response = await flow.get();
+  assert.equal(response.status, 200, flow.state.errors.join("\n"));
+  const { credito } = await response.json();
+  assert.equal(credito.estadoPago, "MORA");
+  assert.ok(credito.overdueCount > 0);
+  assert.deepEqual(credito.liquidacionAnticipada, {
+    disponible: true,
+    motivo: null,
+    capitalPendiente: previousQuote.capitalPendiente,
+    condonacion: previousQuote.interesFianzaCondonado,
+    saldoObligacion: previousQuote.saldoObligacion,
+  });
+  assert.deepEqual(flow.state.credit, flow.initial.credit);
+  assert.deepEqual(flow.state.payments, flow.initial.payments);
+
+  const paid = await flow.post({
+    valor: Math.round(previousQuote.capitalPendiente),
+    totalAbonadoEsperado: previousQuote.totalAbonado,
+  });
+  assert.equal(paid.status, 200, flow.state.errors.join("\n"));
+  assert.equal(flow.state.receipts.length, 1);
+  assert.equal(flow.state.receipts[0].valor, previousQuote.capitalPendiente);
+  assert.equal(flow.state.caja[0].data.valor, previousQuote.capitalPendiente);
+  assert.equal(flow.state.credit.montoCredito, previousQuote.montoCreditoLiquidado);
+  assert.equal(flow.state.credit.valorCuota, flow.initial.credit.valorCuota);
+  assert.equal(flow.state.credit.plazoMeses, flow.initial.credit.plazoMeses);
+  assert.deepEqual(flow.state.payments[0], flow.initial.payments[0]);
+  assert.ok(flow.state.credit.pazYSalvoEmitidoAt);
+  assert.ok(flow.state.locks.some(query => query.includes("FOR UPDATE")));
+});
+
+test("el administrador central no puede liquidar un crédito en mora anulado", async () => {
+  const flow = harness({ overdue: true, session: centralAdminSession });
+  flow.state.credit.estado = "ANULADO";
+  const quote = await flow.get();
+  assert.equal(quote.status, 200);
+  assert.equal((await quote.json()).credito.liquidacionAnticipada.disponible, false);
+  const rejected = await flow.post();
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error, /anulado/i);
+  assert.equal(flow.state.receipts.length, 0);
+  assert.equal(flow.state.caja.length, 0);
+});
+
+for (const { name, session, sellerSession } of [
+  { name: "un administrador de aliado", session: allyAdminSession },
+  {
+    name: "un supervisor",
+    session: { ...centralAdminSession, rolNombre: "VENDEDOR" },
+    sellerSession: { tipoPerfil: "SUPERVISOR", sedeId: 10 },
+  },
+]) {
+  test(`la mora bloquea la liquidación para ${name} aunque el cuerpo pida la excepción`, async () => {
+    const flow = harness({ overdue: true, session, sellerSession });
+    const response = await flow.get();
+    assert.equal(response.status, 200, flow.state.errors.join("\n"));
+    const { credito } = await response.json();
+    assert.equal(credito.estadoPago, "MORA");
+    assert.equal(credito.liquidacionAnticipada.disponible, false);
+    assert.match(credito.liquidacionAnticipada.motivo, /al dia/i);
+
+    const rejected = await flow.post({ allowOverdue: true });
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error, /al dia/i);
+    assert.equal(flow.state.receipts.length, 0);
+    assert.equal(flow.state.caja.length, 0);
+    assert.deepEqual(flow.state.credit, flow.initial.credit);
+  });
+}
+
+test("el aliado pierde elegibilidad si el crédito está en mora al tomar el bloqueo", async () => {
+  const flow = harness({ onCreditLock: credit => { credit.fechaPrimerPago = overdueDate(); } });
+  const response = await flow.get();
+  assert.equal(response.status, 200, flow.state.errors.join("\n"));
+  assert.equal((await response.json()).credito.liquidacionAnticipada.disponible, true);
+
+  const rejected = await flow.post({ allowOverdue: true });
+  assert.equal(rejected.status, 409, flow.state.errors.join("\n"));
+  assert.match((await rejected.json()).error, /al dia/i);
+  assert.ok(flow.state.locks.some(query => query.includes("FOR UPDATE")));
+  assert.equal(flow.state.receipts.length, 0);
+  assert.equal(flow.state.caja.length, 0);
+  assert.equal(flow.state.creditWrites.length, 0);
 });
 
 for (const marked of [true, false]) {

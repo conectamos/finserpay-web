@@ -503,6 +503,7 @@ export async function GET(
     );
     const plan = await loadPaymentPlan(credit);
     const earlyPayoff = calculateCreditEarlyPayoff({
+      allowOverdue: adminCentral && !isAnnulledCreditState(credit.estado),
       contratoSnapshot: credit.contratoSnapshot,
       settled: Boolean(credit.pazYSalvoEmitidoAt),
       planCapitalVigente: credit.planCapitalVigente,
@@ -667,6 +668,7 @@ export async function POST(
         },
       });
       earlyPayoff = calculateCreditEarlyPayoff({
+        allowOverdue: adminCentral,
         contratoSnapshot: credit.contratoSnapshot,
         settled: Boolean(credit.pazYSalvoEmitidoAt),
         planCapitalVigente: credit.planCapitalVigente,
@@ -855,6 +857,7 @@ export async function POST(
 
       const earlyPayoffInTx = earlyPayoffRequested
         ? calculateCreditEarlyPayoff({
+            allowOverdue: adminCentral,
             contratoSnapshot: lockedCredit.contratoSnapshot,
             settled: Boolean(lockedCredit.pazYSalvoEmitidoAt),
             planCapitalVigente: lockedCredit.planCapitalVigente,
