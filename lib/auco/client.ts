@@ -557,11 +557,16 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     };
     if (![...finalReadings, data.identificationCardData, success.attempt.ocrData].every(corroboratesFinal)) return null;
     for (const { attempt } of attempts.slice(0, -1)) {
-      for (const value of [attempt.identificationCardData, attempt.ocrData]) {
+      const errors = attempt.errorMessages;
+      const failedCapture = Array.isArray(errors) && errors.length === 1 ? object(errors[0]) : null;
+      for (const field of ["identificationCardData", "ocrData"] as const) {
+        const value = attempt[field];
         if (value == null) continue;
         // Names read during a failed capture cannot qualify the final result.
         const reading = object(value);
-        if (!quiet(reading) || !matchesOcrNumber(reading.documentNumber, input.documentNumber)) return null;
+        const unreadFront = field === "identificationCardData" && reading.documentNumber == null &&
+          failedCapture?.key === "ID_FRONT" && failedCapture.error === "error_identification_not_document";
+        if (!quiet(reading) || (!unreadFront && !matchesOcrNumber(reading.documentNumber, input.documentNumber))) return null;
       }
     }
 

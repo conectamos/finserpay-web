@@ -378,6 +378,42 @@ test("la aprobación final admite rostro no detectado en capturas anteriores sin
   assert.ok(calls.every(call => call.method === "GET"));
 });
 
+test("la aprobación final distingue una cédula ausente en un frente rechazado de una contradicción", async () => {
+  const { client, calls, replies, contactAt, approvedNoticeAt, failed, approved, incomplete } = incompleteFaceFixture();
+  const input = { ...whatsappFace, name: "ANA MARIA LOPEZ PEREZ" };
+  const parts = { given: ["ANA", "MARIA"], surnames: ["LOPEZ", "PEREZ"], inferredFromFullName: true };
+  const frontFailed = { key: "ID_FRONT", error: "error_identification_not_document" };
+  const reading = {
+    givenNames: "ANA MARIA", surname: "LOPEZ RUIZ", name: "ANA MARIA LOPEZ RUIZ",
+    fullName: "LOPEZ RUIZ ANA MARIA", documentNumber: person.documentNumber,
+  };
+  const first = { ...failed, identificationCardData: {}, errorMessages: [frontFailed] };
+  const last = { ...approved, identificationCardData: reading };
+  const inspect = (attempt = first, final = last, ocrData = reading) => {
+    replies["GET /veriface"] = { ...incomplete, name: input.name, ocrData, attempts: [attempt, final] };
+    return client.inspectFinalFaceApproval(input, contactAt, approvedNoticeAt, parts);
+  };
+
+  const proof = await inspect();
+  assert.equal(proof?.approvedAt, last.date);
+  assert.equal((await inspect({ ...first, identificationCardData: { documentNumber: null } }))?.digest, proof.digest);
+  for (const number of ["200000000", "", "INVALIDO", 123456789]) {
+    assert.equal(await inspect({ ...first, identificationCardData: { documentNumber: number } }), null);
+  }
+  for (const attempt of [
+    { ...first, identificationCardData: { alert: "GUARDIAN" } },
+    { ...first, errorMessages: [{ ...frontFailed, key: "ID_BACK" }] },
+    { ...first, errorMessages: [{ key: "FACE", error: "error_face_not_found" }] },
+    { ...first, errorMessages: [frontFailed, { key: "FACE", error: "error_face_not_found" }] },
+    { ...first, ocrData: {} },
+    { ...first, ocrData: { documentNumber: "200000000" } },
+  ]) assert.equal(await inspect(attempt), null);
+  const noDocument = { ...reading, documentNumber: undefined };
+  assert.equal(await inspect(first, { ...last, identificationCardData: noDocument }), null);
+  assert.equal(await inspect(first, last, noDocument), null);
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
 test("la evidencia para revisión del portal fija el frente nuevo, reverso y selfie con procedencia estable", async () => {
   const fixture = incompleteFaceFixture();
   const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved } = fixture;
