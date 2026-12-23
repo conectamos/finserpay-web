@@ -103,6 +103,8 @@ El resultado recibido por el callback selecciona la llamada exacta del expedient
 
 La descarga usa un enlace privado temporal. Se verifica el tamaño, el SHA-256 y el formato de audio antes de conservar el archivo en el expediente. El enlace de reproducción requiere una sesión autorizada de Aprobaciones de FINSERPAY central. El archivo es evidencia de la llamada y se conserva separado de las grabaciones cargadas por un asesor. Cuando se guarda, se aplica la regla que detiene las llamadas automáticas de bienvenida pendientes para ese crédito.
 
+Las preguntas del cliente pueden quedar registradas en una llamada aprobada. En esos casos se aplica la misma verificación de aprobación en Dapta antes de archivar el audio.
+
 La activación requiere una prueba autenticada con la clave del workspace y una grabación privada elegible. Configuración en el servicio de FINSERPAY:
 
 - `DAPTA_VOICE_RECORDINGS_API_KEY` guarda la clave de servicio en variables privadas.

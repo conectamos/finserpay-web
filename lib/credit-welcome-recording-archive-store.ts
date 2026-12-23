@@ -37,6 +37,8 @@ type Event = {
 };
 const TX = { isolationLevel: "ReadCommitted" as const, timeout: 15000, maxWait: 10000 };
 const WINDOW = 48 * 60 * 60 * 1000, LEASE = 120000, MAX_ATTEMPTS = 12;
+// Questions from the customer can coexist with an approved outcome in Dapta.
+const ELIGIBLE_RESULT_CODES = ["CALL_COMPLETED", "TERMS_REVIEWED", "CUSTOMER_QUESTIONS"];
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const HASH = /^[a-f0-9]{64}$/;
 const validCredit = (id: number) => Number.isSafeInteger(id) && id > 0 && id <= 2147483647;
@@ -65,7 +67,7 @@ function eligible(event: Event, startAt: Date, at: Date) {
   return event.status === "COMPLETED" && event.source !== "CONTROLLED_TEST" && !!event.identityVerifiedAt
     && !!event.resultHash && HASH.test(event.resultHash) && !!event.providerCallId
     && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(event.providerCallId)
-    && ["CALL_COMPLETED", "TERMS_REVIEWED"].includes(event.resultCode || "")
+    && ELIGIBLE_RESULT_CODES.includes(event.resultCode || "")
     && !["OPT_OUT", "NO_ANSWER"].includes(event.communicationOutcome || "")
     && instant(event.createdAt) >= +startAt && instant(event.createdAt) <= +at && +at < instant(event.createdAt) + WINDOW;
 }
@@ -109,10 +111,10 @@ export function createCreditWelcomeRecordingArchiveStore(database: CreditWelcome
             AND e."providerCallId" ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$' AND e."resultHash" ~ '^[a-f0-9]{64}$'
             AND NOT EXISTS (SELECT 1 FROM "CreditWelcomeRecordingArchive" owner
               WHERE owner."providerCallId"=e."providerCallId" AND owner."eventId"<>e.id)
-            AND e."resultCode" IN ('CALL_COMPLETED','TERMS_REVIEWED') AND COALESCE(e."communicationOutcome",'') NOT IN ('OPT_OUT','NO_ANSWER')
+            AND e."resultCode"=ANY($3::text[]) AND COALESCE(e."communicationOutcome",'') NOT IN ('OPT_OUT','NO_ANSWER')
             AND jsonb_typeof(e.snapshot)='object' AND e."createdAt">=$1 AND e."createdAt"<=$2 AND e."createdAt"+interval '48 hours'>$2
             AND (a."eventId" IS NULL OR (a.attempts<12 AND (a.status='PENDING' AND a."nextAttemptAt"<=$2 OR a.status='FETCHING' AND a."leaseUntil"<=$2)))
-          ORDER BY COALESCE(a."nextAttemptAt",e."createdAt"),e.id LIMIT 20`, startAt, at);
+          ORDER BY COALESCE(a."nextAttemptAt",e."createdAt"),e.id LIMIT 20`, startAt, at, ELIGIBLE_RESULT_CODES);
         for (const event of candidates) {
           if (!eligible(event, startAt, at)) continue;
           const sourceSnapshotHash = snapshotHash(event.snapshot);
