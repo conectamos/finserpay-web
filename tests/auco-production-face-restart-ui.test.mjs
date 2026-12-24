@@ -258,6 +258,36 @@ test("una oferta administrativa inválida o cancelada no inicia otra captura", a
   assert.equal(ui.dialog().confirmDisabled, true);
 });
 
+test("una alerta solo muestra la captura administrativa explícitamente ofrecida por el servidor", async () => {
+  for (const data of [
+    { available: false, reason: "Revisión de alertas pendiente." },
+    { ...offer },
+    { ...offer, requiresCentralReason: false },
+    { ...offer, requiresCentralReason: "true" },
+    { ...offer, requiresCentralReason: true, allowAlternatePhone: true },
+  ]) {
+    const ui = mount({ centralReviewOnly: true });
+    assert.equal(ui.current(), null);
+    await ui.reply(data);
+    assert.equal(ui.current(), null);
+    assert.deepEqual(ui.requests.map(request => request.options.method), ["GET"]);
+  }
+  const ui = mount({ centralReviewOnly: true });
+  await ui.reply({ ...offer, requiresCentralReason: true });
+  ui.click("Nuevo intento de validación");
+  assert.equal(ui.dialog().confirmDisabled, true);
+  ui.phone().onChange({ currentTarget: { value: "Cliente autorizó otra captura." } });
+  ui.render();
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  ui.dialog().onConfirm();
+  ui.render();
+  assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "POST"]);
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), {
+    proof: offer.proof, confirm: true, reason: "Cliente autorizó otra captura.",
+  });
+});
+
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
   assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue \+ "-" \+ aucoOfferRevision\} draftId=\{detail.id\}/);

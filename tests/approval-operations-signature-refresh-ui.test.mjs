@@ -375,6 +375,30 @@ test("una invalidación confirmada retira las acciones de reenvío y cierra el p
   } finally { ui.dispose(); }
 });
 
+test("Gestionar firma comprueba solo la oferta administrativa en alertas faciales sin folio", async () => {
+  const withIssue = (id, rawStatus, aucoIssue, aucoStage = "FACE") => {
+    const item = aucoDraft(id, rawStatus);
+    Object.assign(item.signature, { aucoStage, aucoIssue });
+    return item;
+  };
+  const ui = await workspace({ item: withIssue(18, "REVIEW", "ALERT"), openLegacy: false });
+  const retry = () => nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart");
+  try {
+    assert.equal(retry().props.centralReviewOnly, true);
+    assert.equal(retry().props.signature, false);
+    await ui.select(withIssue(19, "BLOCKED", "ALERT"));
+    assert.equal(retry().props.centralReviewOnly, true);
+    assert.equal(retry().props.draftId, 19);
+    await ui.select(withIssue(20, "REVIEW", "INVALIDATION"));
+    assert.equal(retry(), undefined);
+    await ui.select(withIssue(21, "REVIEW", "ALERT", "SIGNATURE"));
+    assert.equal(retry(), undefined);
+    await ui.select(withIssue(22, "REVIEW", "CAPTURE_BLOCK"));
+    assert.equal(retry().props.centralReviewOnly, false);
+    assert.equal(posts(ui).length, 0);
+  } finally { ui.dispose(); }
+});
+
 for (const state of ["SIGN_PENDING", "SIGNED", "REVIEW"]) test("AUCO revalida una sola vez y vuelve a leer " + state, async () => {
   let release;
   const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: ({ items }) => {
