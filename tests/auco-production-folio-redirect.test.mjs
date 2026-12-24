@@ -118,7 +118,7 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
   const readbacks = [];
   let locked = false, beforeReserve, duringCancel, cancellationConfirmed, newInvitation;
   let preflightConflict, documentResult, signatureTrail;
-  async function setup(used = 0) {
+  async function setup(used = 0, change = {}) {
     calls.length = 0;
     readbacks.length = 0;
     transactionQueries.length = 0;
@@ -141,7 +141,7 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
       row = await evidence.writeReceipt(prisma, row, "FACE_PENDING",
         { ...capture, face: index === used - 1 ? receipt.face : "Q".repeat(16) });
     }
-    return evidence.writeReceipt(prisma, row, "SIGN_PENDING", receipt);
+    return evidence.writeReceipt(prisma, row, "SIGN_PENDING", { ...receipt, ...change });
   }
   const finish = docHash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
@@ -230,6 +230,16 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
   });
   const inspect = () => service.inspectAucoFolioRedirect(id, actor);
   const send = (proof, analyst = actor) => service.redirectAucoFolio(id, analyst, proof, newPhone);
+
+  await t.test("el correo de firma autorizado no permite cancelar y cambiar el WhatsApp del folio", async () => {
+    const original = await setup(0, { signatureDelivery: { channel: "email" } });
+    const offer = await inspect();
+    assert.equal(offer.available, false);
+    assert.match(offer.reason, /correo electrónico registrado/);
+    await assert.rejects(send(`${Date.now()+60000}.${"a".repeat(64)}`));
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), original);
+  });
 
   async function assertRestoredSignature(original) {
     const row = await processRow();

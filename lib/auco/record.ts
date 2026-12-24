@@ -1,6 +1,6 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DELIVERY_EVIDENCE_DRAFT_FIELDS } from "../delivery-evidence-draft";
-import type { AucoNameParts, HistoricalEmailSignatureProof } from "./client";
+import type { AucoNameParts, HistoricalEmailSignatureProof, EmailSignatureProof } from "./client";
 
 export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FACE_APPROVED" |
   "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
@@ -25,6 +25,10 @@ export type Receipt = {
   actorId: number;
   channel?: "web" | "whatsapp";
   contactAuthorizedAt?: number;
+  signatureDelivery?: {
+    channel: "email"; actorId: number; authorizedAt: number; sourceRevision: number;
+    email: string; registeredPhone: string; proof: string;
+  };
   // Kept inside the encrypted receipt. phone and snapshot always describe the original sale.
   destination?: {
     phone: string; reference: string;
@@ -139,6 +143,7 @@ export type Receipt = {
   signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };
   signatureReactivation?: SignatureReactivation;
   historicalEmailSignature?: HistoricalEmailSignatureReview;
+  emailSignature?: EmailSignatureProof & { finishNoticeAt: number|null; directVerifiedAt?:number };
   signed?: { bytes: string; sha: string; at: number };
   verifyingSince?: number;
   polledAt?: number;
@@ -150,6 +155,56 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export function validSignatureEmail(value:unknown):value is string {
+  return typeof value==="string" && value.length<=254 && /^[\x21-\x7e]+$/.test(value) &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) &&
+    !/@(?:[^@]+\.)?(?:example\.(?:com|net|org)|invalid|example|test|localhost)$/i.test(value);
+}
+
+export function emailSignatureOfferProof(row:Pick<Row,"processUuid"|"draftId"|"revision">,phone:string,email:string) {
+  if (!/^\+573\d{9}$/.test(phone) || !validSignatureEmail(email)) throw Error("AUCO_INPUT");
+  return createHmac("sha256",encryptionKey()).update(JSON.stringify(
+    ["finser.auco.email-signature-consent.v1",row.processUuid,row.draftId,row.revision,phone,email])).digest("hex");
+}
+
+export function matchesEmailSignatureDelivery(row:Row,receipt:Receipt) {
+  const choice=receipt.signatureDelivery;
+  if (!choice || choice.channel!=="email" || receipt.channel!=="whatsapp" || receipt.folioRedirect ||
+      !Number.isSafeInteger(choice.actorId) || choice.actorId<=0 || !Number.isSafeInteger(choice.sourceRevision) ||
+      choice.sourceRevision<0 || choice.sourceRevision>=row.revision || !Number.isSafeInteger(choice.authorizedAt) ||
+      choice.authorizedAt<=0 || !receipt.contactAuthorizedAt || choice.authorizedAt>receipt.contactAuthorizedAt ||
+      choice.email!==receipt.email || choice.registeredPhone!==receipt.phone || !validSignatureEmail(choice.email) ||
+      !/^\+573\d{9}$/.test(choice.registeredPhone) || !/^[a-f0-9]{64}$/.test(choice.proof)) return false;
+  return timingSafeEqual(Buffer.from(choice.proof),Buffer.from(emailSignatureOfferProof(
+    {...row,revision:choice.sourceRevision},choice.registeredPhone,choice.email)));
+}
+
+export function emailSignatureEvidenceDigest(row:Row,receipt:Receipt,proof:Omit<EmailSignatureProof,"digest">) {
+  return digest(JSON.stringify(["finser.auco.email-signature.v1",receipt.destination?.reference??row.processUuid,
+    receipt.signature?.code,receipt.signature?.signerId,receipt.documentNumber,receipt.fullName,receipt.email,
+    receipt.destination?.phone??receipt.phone,receipt.original?.sha,receipt.identityAt,receipt.signatureDelivery?.proof,
+    proof.notifiedAt,proof.readAt,proof.signedAt]));
+}
+
+export function matchesEmailSignature(row:Row,receipt:Receipt) {
+  const proof=receipt.emailSignature;
+  if (!proof || !matchesEmailSignatureDelivery(row,receipt) || !receipt.signed || !receipt.identityAt ||
+      !receipt.original || !receipt.signature || !row.docHash || digest("document:"+receipt.signature.code)!==row.docHash ||
+      !/^[\w-]{2}$/.test(receipt.signature.signerId) || receipt.historicalEmailSignature ||
+      receipt.signatureReactivation || receipt.priorRejection || receipt.signatureTimeline || receipt.identityRejection ||
+      ![proof.notifiedAt,proof.readAt,proof.signedAt].every(Number.isSafeInteger) ||
+      emailSignatureEvidenceDigest(row,receipt,proof)!==proof.digest) return false;
+  const confirmedAt=proof.finishNoticeAt===null ? proof.directVerifiedAt:proof.finishNoticeAt;
+  return receipt.identityAt<proof.notifiedAt && proof.notifiedAt<proof.readAt && proof.readAt<proof.signedAt &&
+    typeof confirmedAt==="number" && Number.isSafeInteger(confirmedAt) && proof.signedAt<=confirmedAt+60_000 &&
+    confirmedAt<=receipt.signed.at && (proof.finishNoticeAt===null || proof.directVerifiedAt===undefined);
+}
+
+export function emailSignatureNoticeMatches(proof:NonNullable<Receipt["emailSignature"]>,notice:number|null|false) {
+  if (notice===false) return false;
+  if (proof.finishNoticeAt!==null) return notice===proof.finishNoticeAt;
+  return notice===null || notice>=proof.signedAt-60_000;
+}
 export function isReactivationRejectNotice(row:Row, receipt:Receipt, notice:ReactivationRejectNotice) {
   const signature=receipt.signature;
   return !!signature && !!row.docHash && digest("document:"+signature.code)===row.docHash &&
@@ -192,7 +247,7 @@ export function historicalEmailProofDigest(row:Row,receipt:Receipt,proof:Histori
 export function matchesHistoricalEmailSignature(row:Row,receipt:Receipt) {
   const proof=receipt.historicalEmailSignature;
   if (!proof || !receipt.signed || !receipt.finalFace || !receipt.identityAt || !receipt.signature || !receipt.original ||
-      receipt.channel!=="whatsapp" || receipt.identityRejection || receipt.signatureReactivation || receipt.priorRejection ||
+      receipt.channel!=="whatsapp" || receipt.signatureDelivery || receipt.identityRejection || receipt.signatureReactivation || receipt.priorRejection ||
       receipt.signatureTimeline || receipt.folioRedirect || !row.docHash ||
       digest("document:"+receipt.signature.code)!==row.docHash || !/^[\w-]{2}$/.test(receipt.signature.signerId) ||
       !Number.isSafeInteger(proof.actorId) || proof.actorId<=0 || !Number.isSafeInteger(proof.sourceRevision) ||
@@ -376,6 +431,7 @@ export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
       mixed.noticeAt>=prior.contactAuthorizedAt&&restart.at<prior.startedAt+86_400_000&&
       prior.actorId===receipt.actorId&&prior.fingerprint===receipt.fingerprint&&prior.documentNumber===receipt.documentNumber&&
       prior.fullName===receipt.fullName&&prior.email===receipt.email&&prior.phone===receipt.phone&&
+      JSON.stringify(prior.signatureDelivery)===JSON.stringify(receipt.signatureDelivery)&&
       (prior.destination?.reference??row.processUuid)===restart.previousReference&&
       (prior.destination?.phone??prior.phone)===destination.phone&&
       JSON.stringify(prior.snapshot)===JSON.stringify(receipt.snapshot)&&
@@ -409,6 +465,7 @@ function matchesApprovedContactReconciliation(row: Row, receipt: Receipt) {
       prior.face === receipt.face && prior.actorId === receipt.actorId && prior.startedAt === receipt.startedAt &&
       prior.contactAuthorizedAt === receipt.contactAuthorizedAt && prior.fingerprint === receipt.fingerprint &&
       prior.documentNumber === receipt.documentNumber && prior.fullName === receipt.fullName && prior.email === receipt.email &&
+      JSON.stringify(prior.signatureDelivery) === JSON.stringify(receipt.signatureDelivery) &&
       JSON.stringify(prior.snapshot) === JSON.stringify(receipt.snapshot) &&
       JSON.stringify(prior.destination?.initialAuthorization) === JSON.stringify(destination.initialAuthorization);
   } catch { return false; }

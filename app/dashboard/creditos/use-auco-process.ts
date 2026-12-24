@@ -81,6 +81,16 @@ export async function readProvider(draftId:number,signal?:AbortSignal):Promise<A
 }
 
 type Status={id:number;process:AucoSummary|null;unavailable:boolean;error?:string};
+
+export function preservesSignatureChannel(previous: AucoSummary | null | undefined, next: AucoSummary) {
+  if (previous?.channel !== "whatsapp" || next.withdrawalPending === true || next.identityRejected === true ||
+      (previous.signatureChannel ?? "whatsapp") === (next.signatureChannel ?? "whatsapp")) return true;
+  return (previous.signatureChannel ?? "whatsapp") === "whatsapp" && next.signatureChannel === "email" &&
+    next.signatureChannelReconciled === true && next.processUuid === previous.processUuid && next.revision > previous.revision &&
+    next.state === "SIGNED" && next.signed && next.identityApproved && !!next.remission &&
+    typeof next.financialTermsChecksum === "string" && /^[a-f0-9]{64}$/.test(next.financialTermsChecksum);
+}
+
 export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id:number) => Promise<boolean>,paused=false) {
   const [status,setStatus]=useState<Status|null>(null);
   const [retryKey,setRetryKey]=useState(0);
@@ -96,7 +106,8 @@ export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id
       if (old.error && !fromRead) return;
       if (!old.process && !old.unavailable) return;
       if (old.process?.identityRejected || old.process?.withdrawalPending) return;
-      if (old.process && (old.process.processUuid !== process.processUuid || old.process.revision > process.revision)) return;
+      if (old.process && (old.process.processUuid !== process.processUuid || old.process.revision > process.revision ||
+          !preservesSignatureChannel(old.process,process))) return;
     }
     publish({id,process,unavailable:false});
   },[id,publish]);
@@ -121,6 +132,9 @@ export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id
         });
         if(cancelled)return;
         sessionRecoveryAttempted=false;
+        const old=latest.current?.id===current ? latest.current : null;
+        if (process && old?.process && old.process.processUuid === process.processUuid &&
+            !preservesSignatureChannel(old.process,process)) throw Error("No se pudo confirmar el canal de firma de AUCO.");
         // A new capture or signature may resume the same WhatsApp process.
         // Only accept a changed decision from a newer, matching revision.
         if (review && !process?.withdrawalPending && (!process || process.channel !== "whatsapp" || process.processUuid !== review.processUuid ||
@@ -130,7 +144,6 @@ export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id
           throw Error("No se pudo confirmar el estado de la revisión.");
         }
         review=process && (canConsultAucoStatus(process) || process.manualRedirectPending) ? process : null;
-        const old=latest.current?.id===current ? latest.current : null;
         if(process) update(process,true);
         else if(old?.process) throw Error("No se pudo confirmar el proveedor de la solicitud.");
         else publish({id:current,process:null,unavailable:false});
@@ -152,6 +165,7 @@ export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id
             const result=await res.json();
             if(cancelled)return;
             if (!isAucoSummary(result) || result.processUuid!==process.processUuid || result.channel!=="whatsapp" ||
+                !preservesSignatureChannel(process,result) ||
                 result.revision<process.revision || (result.revision===process.revision && result.state!==process.state)) {
               throw Error("No se pudo confirmar el estado de la revisión.");
             }

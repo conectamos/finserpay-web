@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { areReactivationRejectNotices, digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
+import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -184,6 +184,17 @@ export async function historicalEmailFinishNoticeAt(db:Db,row:Row,receipt:Receip
   return notice?.ok===true && notice.finishAt ? notice.finishAt.getTime():null;
 }
 
+export async function emailFinishNoticeAt(db:Db,row:Row):Promise<number|null|false> {
+  if (!row.docHash) return false;
+  const key=digest(JSON.stringify(["auco-v1","document",row.docHash,"FINISH",null,"",false]));
+  const [notice]=await db.$queryRawUnsafe<{total:number;ok:boolean;finishAt:Date|null}[]>(`
+    SELECT count(*)::int AS total,count(*)=1 AND count(*) FILTER (WHERE finished IS NULL AND NOT "needsReview" AND "eventKey"=$2)=1 AS ok,
+      date_trunc('milliseconds',max("receivedAt")) AS "finishAt"
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1 AND kind='document' AND status='FINISH'`,row.docHash,key);
+  if (notice?.total===0) return null;
+  return notice?.ok===true && notice.finishAt ? notice.finishAt.getTime():false;
+}
+
 export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"],
   administrativeFace?:Receipt["administrativeFace"],reactivation?:ReactivationRejectNotice[]) {
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
@@ -306,7 +317,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
+  if (lock && (receipt.signatureDelivery || receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
       receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
@@ -330,6 +341,9 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
       !await hasReactivationFinish(db,row,receipt.signatureReactivation))) ||
     (receipt.historicalEmailSignature && (!matchesHistoricalEmailSignature(row,receipt) ||
       await historicalEmailFinishNoticeAt(db,row,receipt)!==receipt.historicalEmailSignature.finishNoticeAt)) ||
+    (!!receipt.signatureDelivery!==!!receipt.emailSignature) ||
+    (receipt.signatureDelivery && (!matchesEmailSignature(row,receipt) || !receipt.emailSignature ||
+      !emailSignatureNoticeMatches(receipt.emailSignature,await emailFinishNoticeAt(db,row)))) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`

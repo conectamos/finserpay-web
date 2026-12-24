@@ -509,6 +509,7 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
 
 function draftFixture() {
   const { row, credit } = aucoFolioFixture();
+  row.payload.clienteCorreo = credit.clienteCorreo = "cliente@demo.local";
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei };
   const sealFor = (fechaPrimerPago, changes = {}) => contract.createFinancingTermsSeal({
@@ -625,10 +626,11 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
+    const initialChange = typeof change === "function" ? change(row) : change;
     const steps = ["FACE_RESERVED", "FACE_PENDING"];
     if (phase !== "FACE_PENDING") steps.push(phase);
     for (const step of steps) {
-      row = await evidence.writeReceipt(prisma, row, step, { ...receipt, ...change });
+      row = await evidence.writeReceipt(prisma, row, step, { ...receipt, ...initialChange });
     }
     if (phase === "REVIEW") await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
       VALUES ($1,'veriface',$2,'APPROVED',true,false)`, [record.digest("aviso original"), row.faceHash]);
@@ -747,6 +749,25 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const restartWithDate = (proof, date) => service.restartAucoFace(id, actor, proof, undefined, date);
   const restartAlternate = (proof, options = {}) =>
     service.restartAucoFace(id, options.actor ?? actor, proof, options.phone ?? alternatePhone);
+
+  await t.test("la segunda captura conserva la autorización original de firma por correo", async () => {
+    const before = await setup(row => ({ signatureDelivery: {
+      channel: "email", actorId: receipt.actorId, authorizedAt: receipt.contactAuthorizedAt,
+      sourceRevision: row.revision, email: receipt.email, registeredPhone: receipt.phone,
+      proof: record.emailSignatureOfferProof(row,receipt.phone,receipt.email),
+    } }), "FACE_PENDING");
+    const prior = record.openReceipt(before);
+    assert.equal(record.matchesEmailSignatureDelivery(before,prior), true);
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    await restart(offer.proof);
+    const row = await processRow(), next = record.openReceipt(row);
+    assert.equal(row.state, "FACE_PENDING");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].channel, "whatsapp");
+    assert.deepEqual(next.signatureDelivery, prior.signatureDelivery);
+    assert.equal(record.matchesEmailSignatureDelivery(row,next), true);
+  });
 
   async function addCleanApproval(row, approvedAt = Date.now()) {
     const key = record.digest(JSON.stringify(["auco-v1", "veriface", row.faceHash, "APPROVED", true, "", false]));

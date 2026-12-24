@@ -16955,7 +16955,7 @@ export default function CreditFactoryConsole({
               {wizardStep === 4 && !provider.waiting && auco && draftId && (
                 <div className={aucoSignatureStyles.content}>
                   <h1 className={aucoSignatureStyles.title}>Identidad y firma</h1>
-                  <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} onChange={provider.update} />
+                  <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} registeredEmail={clienteCorreo} onChange={provider.update} />
                 </div>
               )}
               {wizardStep === 4 && legacyAllowed && (

@@ -201,6 +201,8 @@ test("rechaza enlaces alterados y no sirve la página si no está habilitada", a
 
 const summaryModule = harness("../lib/auco/summary.ts").exports;
 const destinationProof = "ab09".repeat(16);
+const signatureEmail = "cliente@demo.local";
+const emailSignatureProof = "cd45".repeat(16);
 const ready = { provider: "AUCO", state: "READY", processUuid: "12345678-aaaa-bbbb-cccc-123456789abc", revision: 0,
   whatsappAvailable: true, qrAvailable: true, phoneSuffix: "1234", destinationProof,
   mobileActive: false, ticketActive: false, signed: false, identityApproved: false, verifying: false };
@@ -211,6 +213,8 @@ const button = (ui, label) => find(ui, "Button").find(item => item.children.incl
 const confirm = ui => find(ui, "@/app/_components/finser-confirm-dialog")[0];
 const chat = { ...ready, state: "FACE_PENDING", revision: 1, channel: "whatsapp", whatsappAvailable: false,
   qrAvailable: false, destinationProof: undefined };
+const emailReady = { ...ready, emailSignatureAvailable: true, signatureEmailMasked: "c***@demo.local", emailSignatureProof };
+const emailChat = { ...chat, signatureChannel: "email" };
 
 // Exercise the factory's polling independently of the advisor's
 // explicit controls and provider reconciliation. No real timers or network.
@@ -478,6 +482,43 @@ test("una falla temporal de lectura conserva la revisión y permite recuperar el
   monitor.unmount();
 });
 
+test("el sondeo conserva el canal de firma por correo durante la validación y el cierre", async () => {
+  const pending = { ...awaitingSignature, signatureChannel: "email" };
+  const signedEmail = { ...verifiedSignature, signatureChannel: "email" };
+  const monitor = factoryWatch([emailChat, pending, verifiedSignature, signedEmail]);
+  assert.equal((await monitor.mount()).process, emailChat);
+  assert.equal((await monitor.tick()).process, pending);
+  const wrongChannel = await monitor.tick();
+  assert.equal(wrongChannel.process, pending);
+  assert.equal(wrongChannel.waiting, true);
+  assert.equal((await monitor.tick()).process, signedEmail);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+});
+
+test("el canal histórico cambia a correo solo con una revisión final de Administración Central confirmada por el servidor", async () => {
+  const changed = { ...verifiedSignature, signatureChannel: "email" };
+  const reconciled = { ...changed, signatureChannelReconciled: true };
+  assert.equal(summaryModule.isAucoSummary(reconciled), true);
+  assert.equal(summaryModule.isAucoSummary({ ...awaitingSignature, signatureChannel: "email", signatureChannelReconciled: true }), false);
+  assert.equal(summaryModule.isAucoSummary({ ...verifiedSignature, signatureChannelReconciled: true }), false);
+  const monitor = factoryWatch([waitingReview, changed, reconciled]);
+  assert.equal((await monitor.mount()).process, waitingReview);
+  assert.equal((await monitor.tick()).process, waitingReview);
+  assert.equal((await monitor.tick()).process, reconciled);
+  assert.equal(monitor.timers.size, 0);
+  monitor.unmount();
+
+  const direct = advisor(waitingReview, [reconciled]);
+  await button(direct.view(), "Consultar estado").onClick();
+  assert.equal(direct.calls.length, 1);
+  assert.equal(direct.calls[0].init.method, "GET");
+  assert.equal(direct.updates[0].signatureChannel, "email");
+  assert.equal(direct.updates[0].signatureChannelReconciled, true);
+  assert.equal(direct.updates[0].signed, true);
+  assert.match(JSON.stringify(direct.view()), /Firma por.*correo electrónico/);
+});
+
 test("el sondeo restaura el perfil comercial y consulta otra vez el mismo expediente por GET", async () => {
   for (const auth of [{ httpStatus: 401, body: { code: "AUTH_REQUIRED" } },
     { httpStatus: 403, body: { code: "SELLER_SESSION_REQUIRED" } }]) {
@@ -588,11 +629,11 @@ test("desmontar la fábrica aborta la consulta y descarta una respuesta tardía 
   assert.equal(monitor.timers.size, 0);
 });
 
-function advisor(initial, replies = []) {
+function advisor(initial, replies = [], registeredEmail) {
   const calls = [], chats = [], updates = [];
   const timers = new Map();
   let timerId = 0;
-  const props = { draftId: 71, summary: initial, onChange: s => {
+  const props = { draftId: 71, summary: initial, registeredEmail, onChange: s => {
     updates.push(s);
     props.summary = s;
   }};
@@ -732,6 +773,90 @@ test("el envío inicial a otro WhatsApp exige número colombiano y autorización
   assert.equal(updates[0].phoneSuffix, "5678");
   assert.doesNotMatch(JSON.stringify([view(), updates]), /3120005678|sameCustomer|alternatePhone/);
   assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+});
+
+test("el canal de firma se elige antes de enviar la validación, con WhatsApp por defecto", async () => {
+  const normal = advisor(emailReady, [chat], signatureEmail);
+  button(normal.view(), "Enviar por WhatsApp").onClick();
+  assert.equal(find(normal.view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "whatsapp").checked, true);
+  assert.equal(confirm(normal.view()).confirmDisabled, false);
+  await confirm(normal.view()).onConfirm();
+  assert.deepEqual(JSON.parse(normal.calls[0].init.body), { action: "whatsapp", destinationProof });
+
+  const { view, calls, updates } = advisor(emailReady, [emailChat], signatureEmail);
+  button(view(), "Enviar por WhatsApp").onClick();
+  find(view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "email").onChange();
+  assert.equal(confirm(view()).confirmDisabled, true);
+  assert.match(JSON.stringify(view()), /cliente@demo\.local/);
+  assert.match(JSON.stringify(view()), /primero la validación facial por WhatsApp/);
+  const checkbox = find(view(), "input").find(item => item.type === "checkbox");
+  checkbox.onChange({ currentTarget: { checked: true } });
+  assert.equal(confirm(view()).confirmDisabled, false);
+  const send = confirm(view()).onConfirm;
+  await Promise.all([send(), send()]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: "whatsapp", destinationProof, signatureChannel: "email",
+    sameEmailCustomer: true, signatureEmail, emailSignatureProof });
+  assert.equal(updates[0].channel, "whatsapp");
+  assert.equal(updates[0].signatureChannel, "email");
+  assert.match(JSON.stringify(view()), /Firma por.*correo electrónico/);
+  assert.match(JSON.stringify(view()), /validación facial desde el mensaje de AUCO.*correo electrónico/);
+  assert.doesNotMatch(JSON.stringify([view(), updates]), /cliente@demo\.local|emailSignatureProof|sameEmailCustomer/);
+  assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+});
+
+test("el correo registrado requiere la oferta vigente, y el servidor debe conservar el canal seleccionado", async () => {
+  for (const initial of [{ ...emailReady, emailSignatureProof: "invalid" }, { ...emailReady, signatureEmailMasked: "x***@demo.local" },
+    { ...emailReady, emailSignatureAvailable: false }]) {
+    const invalid = advisor(initial, [], signatureEmail);
+    button(invalid.view(), "Enviar por WhatsApp")?.onClick();
+    assert.equal(find(invalid.view(), "input").find(item => item.name === "auco-signature-channel"), undefined);
+    assert.equal(invalid.calls.length, 0);
+  }
+
+  const changed = advisor(emailReady, [], signatureEmail);
+  button(changed.view(), "Enviar por WhatsApp").onClick();
+  find(changed.view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "email").onChange();
+  find(changed.view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  const stale = confirm(changed.view()).onConfirm;
+  changed.props.summary = { ...emailReady, emailSignatureProof: "ef01".repeat(16) };
+  const stop = changed.mount();
+  assert.equal(confirm(changed.view()), undefined);
+  await stale();
+  assert.equal(changed.calls.length, 0);
+  stop();
+
+  const mismatch = advisor(emailReady, [chat], signatureEmail);
+  button(mismatch.view(), "Enviar por WhatsApp").onClick();
+  find(mismatch.view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "email").onChange();
+  find(mismatch.view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  await confirm(mismatch.view()).onConfirm();
+  assert.equal(mismatch.calls.length, 1);
+  assert.equal(mismatch.updates.length, 0);
+  assert.ok(find(mismatch.view(), "p").some(item => item.role === "alert"));
+  assert.equal(button(mismatch.view(), "Enviar por WhatsApp"), undefined);
+});
+
+test("una validación a otro WhatsApp y firma por correo requieren las dos autorizaciones", async () => {
+  const alternatePhone = "3120005678";
+  const { view, calls, updates } = advisor(emailReady, [{ ...emailChat, phoneSuffix: "5678" }], signatureEmail);
+  button(view(), "Enviar por WhatsApp").onClick();
+  find(view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "email").onChange();
+  find(view(), "input").find(item => item.name === "auco-initial-destination" && item.value === "alternate").onChange();
+  find(view(), "Input")[0].onChange({ currentTarget: { value: alternatePhone } });
+  const checkboxes = () => find(view(), "input").filter(item => item.type === "checkbox");
+  assert.equal(checkboxes().length, 2);
+  assert.equal(confirm(view()).confirmDisabled, true);
+  checkboxes()[0].onChange({ currentTarget: { checked: true } });
+  assert.equal(confirm(view()).confirmDisabled, true);
+  checkboxes()[1].onChange({ currentTarget: { checked: true } });
+  assert.equal(confirm(view()).confirmDisabled, false);
+  await confirm(view()).onConfirm();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: "whatsapp", destinationProof, alternatePhone, sameCustomer: true,
+    signatureChannel: "email", signatureEmail, emailSignatureProof, sameEmailCustomer: true });
+  assert.equal(updates[0].phoneSuffix, "5678");
+  assert.equal(updates[0].signatureChannel, "email");
 });
 
 test("cambiar de opción o cancelar invalida la confirmación previa y nunca envía al destino anterior", async () => {

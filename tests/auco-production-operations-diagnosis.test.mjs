@@ -146,6 +146,9 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
 
   await set({ row: { state: "SIGN_PENDING", docHash }, receipt: { original, signature } });
   await expect("SIGN_PENDING", "remind");
+  await set({ row: { state: "SIGN_PENDING", docHash }, receipt: { original, signature, signatureDelivery: { channel: "email" } } });
+  await expect("SIGN_PENDING", "verify");
+  assert.match((await readAucoOperationsDiagnosis(id)).detail, /correo electrónico registrado/);
   await notice("NOTIFICATION", { kind: "document", hash: docHash, finished: null, advisory: false });
   await expect("VERIFY_EXISTING_PDF", "verify");
   await notice("FINISH", { kind: "document", hash: docHash, finished: null, advisory: false });

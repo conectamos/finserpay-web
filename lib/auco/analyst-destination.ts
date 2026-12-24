@@ -6,7 +6,7 @@ import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, hasAlerts, writeReceipt } from "./evidence";
-import { digest, fingerprint, openReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, matchesEmailSignatureDelivery, openReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 type Selected = Row & Parameters<typeof fingerprint>[0] & { faceReservations: number };
@@ -43,6 +43,7 @@ function canReplace(row: Selected, receipt?: Receipt) {
   if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT || row.creditoId != null || row.completedAt || row.ticketHash || row.mobileHash || row.docHash) return false;
   if (row.state === "READY") return !receipt && !row.faceHash;
   return row.state === "FACE_PENDING" && receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
+    (!receipt.signatureDelivery || matchesEmailSignatureDelivery(row,receipt)) &&
     !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey &&
     !receipt.faceRestart?.technicalBlockKey && !receipt.faceRestart?.expiredRenewal &&
     !receipt.faceRestart?.manualMismatch && !receipt.faceRestart?.mixedCapture && !receipt.identityAt &&
@@ -113,6 +114,7 @@ export async function sendAnalystDestination(id: number, actor: number, edit: Ed
       fingerprint: draft.fingerprint, snapshot: prior?.snapshot ?? snapshot, phone: signer.phone,
       email: signer.email, fullName: signer.name, documentNumber: signer.identification,
       destination: { ...prior?.destination, phone, reference, changes },
+      ...(prior?.signatureDelivery ? { signatureDelivery: prior.signatureDelivery } : {}),
       ...(prior?.faceRestart ? { faceRestart: prior.faceRestart } : {}) };
     const reserved = await writeReceipt(prisma, row, "FACE_RESERVED", receipt);
     try {

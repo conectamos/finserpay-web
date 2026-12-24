@@ -130,6 +130,8 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
   }
   if (hasDocument) {
     if (row.state === "SIGN_PENDING" && !receipt?.verifyingSince) {
+      if (receipt?.signatureDelivery) return diagnosis("SIGN_PENDING", "El folio está pendiente de firma por correo",
+        "El cliente puede completar la firma desde el correo electrónico registrado. Si ya firmó, verifica el PDF del mismo folio.", "verify");
       return diagnosis("SIGN_PENDING", "El folio está pendiente de firma",
         "Puedes consultar si el folio admite un recordatorio al mismo WhatsApp. Si el cliente ya firmó, verifica el PDF.", "remind");
     }

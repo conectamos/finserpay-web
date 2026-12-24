@@ -55,6 +55,7 @@ async function inspect(id: number) {
     WHERE p."draftId"=$1 AND ${openDraft} AND ${pending(true)}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
+  if (receipt.signatureDelivery) return unavailable("El cliente debe completar la firma desde el correo electrónico registrado. Consulta el estado del mismo folio.");
   if (row.pendingManualFaceNotice && !receipt.administrativeFace) return invalid;
   if ((receipt.administrativeFace || receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
       receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.folioRedirect) &&

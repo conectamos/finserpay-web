@@ -31,7 +31,7 @@ export class FolioRedirectError extends Error {
 
 function providerInput(row: Row, receipt: Receipt) {
   const { signature, original } = receipt;
-  if (!signature || !original || !/^[A-Za-z0-9_-]{2}$/.test(signature.signerId) ||
+  if (receipt.signatureDelivery || !signature || !original || !/^[A-Za-z0-9_-]{2}$/.test(signature.signerId) ||
       row.docHash !== digest("document:" + signature.code)) return null;
   return { ...signature, originalSha256: original.sha, documentNumber: receipt.documentNumber,
     reference: receipt.destination?.reference ?? row.processUuid, name: receipt.fullName,
@@ -105,6 +105,7 @@ async function inspect(id: number) {
   if (!row?.sealed || !row.faceHash || !row.docHash) return unavailable();
   if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT) return unavailable(aucoFaceLimitMessage);
   const receipt = openReceipt(row);
+  if (receipt.signatureDelivery) return unavailable("El folio está asignado al correo electrónico registrado. Consulta el expediente para gestionar su firma.");
   const input = providerInput(row, receipt);
   const deadline = receipt.startedAt + 86_400_000;
   if (!input || !receipt.face || receipt.folioRedirect || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.channel !== "whatsapp" ||

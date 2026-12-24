@@ -24,10 +24,11 @@ export type AucoSurnameReview = {
   approvedAt: number;
 };
 type Contact = { email: string; phone: string };
+type DocumentDelivery = Delivery & { signatureChannel?: "email" };
 type DocumentRef = { code: string; signerId: string };
-type DocumentQuery = Person & Contact & Delivery & DocumentRef & { originalSha256: string };
+type DocumentQuery = Person & Contact & DocumentDelivery & DocumentRef & { originalSha256: string };
 type Position = { page: number; x: number; y: number; w: number; h: number };
-type Upload = Person & Contact & Delivery & {
+type Upload = Person & Contact & DocumentDelivery & {
   documentName: string;
   pdf: Uint8Array;
   position: readonly Position[];
@@ -44,6 +45,9 @@ type DocumentResult = {
 export type HistoricalEmailSignatureProof = {
   digest: string; notifiedAt: number; whatsappReadAt: number; remindedAt: number;
   updatedAt: number; signerUpdatedAt: number; readAt: number; signedAt: number;
+};
+export type EmailSignatureProof = {
+  digest: string; notifiedAt: number; readAt: number; signedAt: number;
 };
 
 const base = "https://api.auco.ai/v1.5/ext";
@@ -456,13 +460,15 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   // Bind the exact source bytes and the signer to this production request.
   // The provider echoes custom untouched. The binding does not certify a signed PDF.
-  function binding(reference: string, documentNumber: string, name: string, email: string, phone: string, originalSha256: string, whatsapp: boolean) {
+  function binding(reference: string, documentNumber: string, name: string, email: string, phone: string, originalSha256: string, whatsapp: boolean,
+    emailSignature=false) {
     requirePerson(reference, documentNumber);
     if (!matches(originalSha256, /^[a-f0-9]{64}$/) || !matches(email, mail) || email.length > 254 ||
         placeholder.test(email) || !matches(phone, /^\+573\d{9}$/)) {
       throw Error("AUCO_INPUT");
     }
-    const context = whatsapp ? "finser.auco.production.six-photo.whatsapp-phone-otp.v1" : "finser.auco.production.six-photo.v1";
+    const context = emailSignature ? "finser.auco.production.six-photo.email-otp.v1" :
+      whatsapp ? "finser.auco.production.six-photo.whatsapp-phone-otp.v1" : "finser.auco.production.six-photo.v1";
     return createHmac("sha256", prk)
       .update(JSON.stringify([context, creator, reference,
         documentNumber, canonicalName(name), email, phone, originalSha256]))
@@ -1187,9 +1193,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { status, approvedAt: attemptTime(successful.date) } as const;
   }
 
-  async function uploadDocument({ reference, documentNumber, email, phone, name, documentName, pdf, position, channel }: Upload) {
+  async function uploadDocument({ reference, documentNumber, email, phone, name, documentName, pdf, position, channel,signatureChannel }: Upload) {
     requireName(name);
     const whatsapp = isWhatsApp(channel, phone);
+    const emailSignature=signatureChannel==="email";
+    if (signatureChannel!==undefined && (!emailSignature || !whatsapp)) throw Error("AUCO_INPUT");
     if (typeof documentName !== "string" || !documentName.trim() || documentName.length > 200 ||
         !(pdf instanceof Uint8Array) || pdf.byteLength > 10 * 1024 * 1024 ||
         !Buffer.from(pdf.subarray(0, 5)).equals(Buffer.from("%PDF-")) ||
@@ -1197,9 +1205,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const marks = Array.from(position, signaturePosition);
     if (marks.some((p, index) => p.page !== index + 1)) throw Error("AUCO_INPUT");
     const source = Buffer.from(pdf);
-    const signerBinding = binding(reference, documentNumber, name, email, phone, createHash("sha256").update(source).digest("hex"), whatsapp);
+    const signerBinding = binding(reference, documentNumber, name, email, phone, createHash("sha256").update(source).digest("hex"), whatsapp,emailSignature);
     // Individual options override global options in full. AUCO handles the OTP.
-    const options = whatsapp ? { camera: "photo", whatsapp: true, both: false, otpCode: "phone" } : { camera: "photo" };
+    const options = whatsapp ? { camera: "photo", whatsapp: !emailSignature, both: false, otpCode: emailSignature?"email":"phone" } : { camera: "photo" };
     const data = await request("/document/upload", {
       email: creator, name: documentName, file: source.toString("base64"),
       notification: whatsapp, custom: { reference, signerBinding },
@@ -1210,24 +1218,30 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (whatsapp && (data.signProfile === undefined || (Array.isArray(data.signProfile) && !data.signProfile.length))) {
       return { code: data.document, signerId: "" };
     }
-    const signer = checkSigner(data.signProfile, { reference, name, email, phone, documentNumber, channel }, undefined, whatsapp);
+    const signer = checkSigner(data.signProfile, { reference, name, email, phone, documentNumber, channel }, undefined, whatsapp,emailSignature);
     return { code: data.document, signerId: signer.id };
   }
 
   async function readBoundDocument(input: DocumentQuery, requireWhatsappPhone = false, historicalEmail = false) {
-    const { reference, documentNumber, name, email, phone, code, signerId, originalSha256, channel } = input;
+    const { reference, documentNumber, name, email, phone, code, signerId, originalSha256, channel,signatureChannel } = input;
     requireName(name);
     const whatsapp = isWhatsApp(channel, phone);
+    const emailSignature=signatureChannel==="email";
+    if (signatureChannel!==undefined && (!emailSignature || !whatsapp || historicalEmail)) throw Error("AUCO_INPUT");
     const awaitingId = whatsapp && signerId === "";
     if (!awaitingId) requireDocument(code, signerId);
     else if (!matches(code, docCode)) throw Error("AUCO_INPUT");
     const expectedSigner = { reference, documentNumber, email, phone, name, channel };
-    const expected = binding(reference, documentNumber, name, email, phone, originalSha256, whatsapp);
+    const expected = binding(reference, documentNumber, name, email, phone, originalSha256, whatsapp,emailSignature);
     const data = await request("/document", code);
     const custom = object(data.custom);
     const pending = awaitingId && data.status === "CREATED";
-    const signer = checkSigner(data.signProfile, expectedSigner, undefined, pending, historicalEmail);
-    if (requireWhatsappPhone && (!whatsapp || !matchesPhone(only(data.signProfile).phone, phone))) {
+    const unassigned=emailSignature && pending &&
+      (data.signProfile===undefined || Array.isArray(data.signProfile) && data.signProfile.length===0);
+    const signer = unassigned ? {id:"",status:"PENDING"} :
+      checkSigner(data.signProfile, expectedSigner, undefined, pending, historicalEmail||emailSignature);
+    if ((requireWhatsappPhone || emailSignature) && !unassigned &&
+        (!whatsapp || !matchesPhone(only(data.signProfile).phone, phone))) {
       throw Error("AUCO_MISMATCH");
     }
     if (data.code !== code || (!awaitingId && signer.id !== signerId) ||
@@ -1238,8 +1252,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const nested = data.data === undefined ? undefined : object(data.data);
     if (nested) {
       if (nested.code !== undefined && nested.code !== code) throw Error("AUCO_MISMATCH");
-      if (nested.signProfile !== undefined) {
-        const copy = checkSigner(nested.signProfile, expectedSigner, signer.id, pending, historicalEmail);
+      if (nested.signProfile !== undefined && !(unassigned && Array.isArray(nested.signProfile) && !nested.signProfile.length)) {
+        const copy = checkSigner(nested.signProfile, expectedSigner, signer.id, pending, historicalEmail||emailSignature);
         if (copy.id !== signer.id || (copy.status !== undefined && copy.status !== signer.status)) {
           throw Error("AUCO_MISMATCH");
         }
@@ -1255,10 +1269,12 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   async function getDocument(input: DocumentQuery & { forReminder?: boolean; forReactivation?: boolean }): Promise<DocumentResult> {
     const { data, nested, signer, whatsapp } = await readBoundDocument(input, input.forReminder || input.forReactivation);
     const status = data.status, participant = signer.status;
-    if (input.forReactivation) {
-      if (!whatsapp || !quietReactivationEvidence(data) || !quietReactivationEvidence(only(data.signProfile)) ||
+    if (input.forReactivation || input.signatureChannel==="email") {
+      const emailSignature=input.signatureChannel==="email";
+      if (!whatsapp || (emailSignature && input.forReactivation) || !quietReactivationEvidence(data) ||
+          (signer.id && !quietReactivationEvidence(only(data.signProfile))) ||
           (nested && (!quietReactivationEvidence(nested) || (nested.status != null && nested.status!==status) ||
-            (nested.signProfile !== undefined && !quietReactivationEvidence(only(nested.signProfile))))) ||
+            (nested.signProfile !== undefined && signer.id && !quietReactivationEvidence(only(nested.signProfile))))) ||
           (data.hash != null && !matches(data.hash,/^[a-zA-Z0-9_+/=-]{1,256}$/))) {
         throw Error("AUCO_MISMATCH");
       }
@@ -1324,12 +1340,34 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       updatedAt:times[3],signerUpdatedAt:times[4],readAt:times[5],signedAt:times[6],url};
   }
 
-  async function getRoadmap({ code, signerId, channel, phone, identityAt }: DocumentRef & WithPhone & {identityAt?:number}) {
+  async function getRoadmap({ code, signerId, channel, phone, identityAt,signatureChannel,email }:
+      DocumentRef & WithPhone & {identityAt?:number;signatureChannel?:"email";email?:string}) {
     requireDocument(code, signerId);
     const whatsapp = isWhatsApp(channel, phone);
+    if (signatureChannel!==undefined && (signatureChannel!=="email" || !whatsapp || !matches(email,mail) ||
+        placeholder.test(email) || !identityAt || !Number.isSafeInteger(identityAt))) throw Error("AUCO_INPUT");
     const { data, signer, events } = await readDocumentRoadmap(code);
     if (signer.id === undefined && !events.length && signerRole(signer.role)) return { signed: false, review: false };
     if (signer.id !== signerId || !signerRole(signer.role)) throw Error("AUCO_MISMATCH");
+    if (signatureChannel==="email" && email && identityAt) {
+      const sequence=["NOTIFICATION_SIGN","PARTICIPANT_READ","PARTICIPANT_SIGN","NOTIFICATION_FINISH"];
+      const times=events.map(event=>attemptTime(event.timestamp));
+      const signed=events.length>=3;
+      const statuses=signed?["FINISH"]:["CREATED","PENDING","NOTIFICATION"];
+      if ((signer.phone!==undefined && (!phone || !matchesPhone(signer.phone,phone))) ||
+          (signer.email!==undefined && !matchesSignerEmail(signer.email,email,true)) ||
+          (data.status!=null && data.status!==(signed?"FINISH":"CREATED")) ||
+          (signer.status!=null && !statuses.includes(String(signer.status))) ||
+          !quietReactivationEvidence(data) || !quietReactivationEvidence(signer) || events.length>sequence.length ||
+          events.some((event,i)=>(event.action!==sequence[i] && !(i===1 && event.action==="READ_PARTICIPANT")) ||
+            event.platform!=="EMAIL" || event.participant!==signerId ||
+            !matchesSignerEmail(event.by,email,true) || !quietReactivationEvidence(event) ||
+            !Number.isSafeInteger(times[i]) || times[i]<=(i?times[i-1]:identityAt) || times[i]>Date.now()+60_000)) {
+        return {signed:false,review:true};
+      }
+      return signed ? {signed:true,review:false,emailSignature:{notifiedAt:times[0],readAt:times[1],signedAt:times[2]}} :
+        {signed:false,review:false};
+    }
     const signatures = events.filter(e => e.action === "PARTICIPANT_SIGN");
     // A rejection alone is final for this check. A later, affirmative signature
     // must follow a fresh read by this same signer on this exact document.
