@@ -72,14 +72,15 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     },
     require(name) {
       if (name === "react") return hooks;
-      if (name === "react/jsx-runtime") return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: "fragment" };
+      if (name === "react/jsx-runtime") return { jsx: (type, props, key) => ({ type, props, key }), jsxs: (type, props, key) => ({ type, props, key }), Fragment: "fragment" };
       if (name === "lucide-react") return new Proxy({}, { get: () => () => null });
       if (name === "@/app/_components/finser-ui") return components;
       if (name === "@/app/_components/finser-confirm-dialog") return { default: "ConfirmDialog" };
       if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
-      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview" };
+      if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview",
+        AnalystAucoPortalEvidence: "AnalystAucoPortalEvidence", AnalystAucoAdministrativeReview: "AnalystAucoAdministrativeReview" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);
     },
@@ -308,6 +309,35 @@ test("la revalidación manual sin evidencias suficientes conserva las opciones d
     assert.equal(retry(), undefined);
     await ui.select(item);
     assert.equal(retry(), undefined);
+    assert.equal(posts(ui).length, 1);
+  } finally { ui.dispose(); }
+});
+
+test("una aprobación con WhatsApp distinto muestra el diagnóstico accionable y renueva las ofertas de solo lectura", async () => {
+  const message = "AUCO reporta un WhatsApp distinto al autorizado. Administración Central debe confirmar el contacto aprobado.";
+  const ui = await workspace({ item: aucoDraft(), openLegacy: false, sync: () => response({
+    state: "REVIEW", code: "AUCO_FACE_CONTACT_MISMATCH", message,
+  }) });
+  const contact = () => nodes(ui.tree()).find(n => n.type === "AnalystAucoAdministrativeReview" && n.props.approvedContact);
+  const diagnosis = () => nodes(ui.tree()).find(n => n.type?.name === "AucoCaseDiagnostic");
+  try {
+    assert.ok(contact());
+    const keyBefore = contact().key;
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    assert.equal(posts(ui).length, 1);
+    assert.equal(contact().props.draftId, 18);
+    assert.notEqual(contact().key, keyBefore);
+    assert.equal(diagnosis().props.data.code, "AUCO_FACE_CONTACT_MISMATCH");
+    assert.equal(diagnosis().props.data.action, "support");
+    assert.equal(diagnosis().props.data.detail, message);
+    assert.match(text(ui.tree()), /Administración Central debe confirmar el contacto aprobado/);
+    assert.equal(recheck(ui).props.variant, "secondary");
+    await ui.select(aucoDraft(19));
+    assert.equal(diagnosis().props.data, null);
+    assert.equal(contact().props.draftId, 19);
     assert.equal(posts(ui).length, 1);
   } finally { ui.dispose(); }
 });

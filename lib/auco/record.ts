@@ -20,6 +20,11 @@ export type Receipt = {
       actorId: number; at: number; registeredPhone: string; authorizedPhone: string;
       sameCustomer: true; destinationProof: string;
     };
+    approvedReconciliation?: {
+      actorId: number; at: number; reason: string; sameCustomer: true;
+      previousPhone: string; confirmedPhone: string; sourceRevision: number; faceHash: string;
+      noticeAt: number; evidenceDigest: string; previousSealed: string;
+    };
     changes: Array<{
       at: number; analystId: number; previousPhone: string; previousReference: string;
       previousActorId?: number; previousContactAt?: number; previousFaceHash?: string;
@@ -271,7 +276,38 @@ export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: st
     noticeAt >= contactAt && noticeAt < deadline && noticeAt <= latest &&
     approvedAt >= contactAt && approvedAt < deadline && approvedAt <= Math.min(latest, noticeAt + 60_000) &&
     receipt.identityAt === approvedAt && proof.approvedAt === approvedAt &&
-    /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest;
+    /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest &&
+    (!receipt.destination?.approvedReconciliation || matchesApprovedContactReconciliation(row,receipt));
+}
+
+function matchesApprovedContactReconciliation(row: Row, receipt: Receipt) {
+  const destination = receipt.destination, decision = receipt.finalFace, approval = destination?.approvedReconciliation;
+  if (!destination || !decision || !approval || !receipt.contactAuthorizedAt || receipt.faceRestart || receipt.folioRedirect ||
+      approval.sameCustomer !== true || !Number.isSafeInteger(approval.actorId) || approval.actorId <= 0 ||
+      approval.sourceRevision !== 3 || approval.sourceRevision >= row.revision || approval.faceHash !== row.faceHash ||
+      approval.evidenceDigest !== decision.digest || approval.noticeAt !== decision.noticeAt ||
+      !Number.isSafeInteger(approval.at) || approval.at < Math.max(decision.approvedAt,decision.noticeAt) ||
+      approval.at >= receipt.startedAt + 86_400_000 || approval.at > Date.now() ||
+      typeof approval.reason !== "string" || approval.reason.trim() !== approval.reason ||
+      approval.reason.length < 8 || approval.reason.length > 500 ||
+      !/^\+573\d{9}$/.test(approval.previousPhone) || !/^\+573\d{9}$/.test(approval.confirmedPhone) ||
+      approval.previousPhone === approval.confirmedPhone || approval.confirmedPhone !== destination.phone ||
+      destination.reference !== row.processUuid || !Array.isArray(destination.changes) || destination.changes.length !== 0 ||
+      !approval.previousSealed) return false;
+  try {
+    // The original receipt remains sealed with its original authorization.
+    const prior = openReceipt({ ...row, state:"REVIEW", revision:approval.sourceRevision,
+      sealed:approval.previousSealed,docHash:null,ticketHash:null,mobileHash:null });
+    return prior.channel==="whatsapp" && isInitialWhatsappContact(row,prior) && !prior.destination?.approvedReconciliation && !prior.faceRestart &&
+      !prior.identityAt && !prior.identityRejection && !prior.finalFace && !prior.manualFace && !prior.administrativeFace &&
+      !prior.surnameReview && !prior.portalFace && !prior.partialFace && !prior.signature && !prior.original && !prior.signed &&
+      (prior.destination?.phone ?? prior.phone) === approval.previousPhone && prior.phone === receipt.phone &&
+      prior.face === receipt.face && prior.actorId === receipt.actorId && prior.startedAt === receipt.startedAt &&
+      prior.contactAuthorizedAt === receipt.contactAuthorizedAt && prior.fingerprint === receipt.fingerprint &&
+      prior.documentNumber === receipt.documentNumber && prior.fullName === receipt.fullName && prior.email === receipt.email &&
+      JSON.stringify(prior.snapshot) === JSON.stringify(receipt.snapshot) &&
+      JSON.stringify(prior.destination?.initialAuthorization) === JSON.stringify(destination.initialAuthorization);
+  } catch { return false; }
 }
 
 export function newGrant(ms: number, deadline: number) {

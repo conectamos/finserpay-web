@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -257,6 +257,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
     (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
     (receipt.administrativeFace && !matchesAdministrativeFace(row,receipt,receipt.administrativeFace.digest)) ||
+    (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace)) return empty;

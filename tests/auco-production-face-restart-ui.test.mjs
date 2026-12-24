@@ -183,7 +183,7 @@ test("el límite de dos procesos impide otra validación o cambio de destino y n
 
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
-  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue\} draftId=\{detail.id\}/);
+  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue \+ "-" \+ aucoOfferRevision\} draftId=\{detail.id\}/);
 });
 
 test("Aprobaciones ofrece el cambio de WhatsApp solo en el borrador AUCO con firma pendiente", () => {
