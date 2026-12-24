@@ -233,6 +233,16 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
   const inspect = () => service.inspectAucoSignatureReminder(id, actor);
   const send = (proof, user = actor) => service.sendAucoSignatureReminder(id, user, proof);
 
+  await t.test("un folio asignado al correo no ofrece recordatorio por WhatsApp", async () => {
+    const before = await setup({ signatureDelivery: { channel: "email" } });
+    const offer = await inspect();
+    assert.equal(offer.available, false);
+    assert.match(offer.reason, /correo electrónico registrado/);
+    await assert.rejects(send(`${Date.now()+60000}.${"a".repeat(64)}`));
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), before);
+  });
+
   await t.test("reserva antes del POST, rechaza la repetición, limita a tres y espera cinco minutos", async () => {
     const start = await setup();
     const view = await inspect();

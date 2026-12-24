@@ -53,7 +53,7 @@ async function inspect(id:number) {
     documentNumber:receipt.documentNumber,phone,channel:"whatsapp" as const};
   if (!original || !signature || !finalFace || !identityAt || !contactAuthorizedAt ||
       receipt.channel!=="whatsapp" || !receipt.face || !validEmail(receipt.email) || !/^\+573\d{9}$/.test(phone) ||
-      receipt.signed || receipt.historicalEmailSignature || receipt.priorRejection || receipt.signatureTimeline ||
+      receipt.signed || receipt.signatureDelivery || receipt.historicalEmailSignature || receipt.priorRejection || receipt.signatureTimeline ||
       receipt.signatureReactivation || receipt.folioRedirect || receipt.identityRejection || receipt.ticket || receipt.mobile ||
       !/^[\w-]{2}$/.test(signature.signerId) || digest("veriface:"+receipt.face)!==row.faceHash ||
       digest("document:"+signature.code)!==row.docHash || digest(Buffer.from(original.bytes,"base64"))!==original.sha ||

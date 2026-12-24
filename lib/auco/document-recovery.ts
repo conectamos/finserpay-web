@@ -2,9 +2,9 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
-import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, hasReactivationFinish, historicalEmailFinishNoticeAt, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, reactivationRejectNotices } from "./evidence";
+import { emailFinishNoticeAt, finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, hasReactivationFinish, historicalEmailFinishNoticeAt, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, reactivationRejectNotices } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
-import { digest, fingerprint, matchesAdministrativeFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, emailSignatureNoticeMatches, fingerprint, matchesAdministrativeFace, matchesEmailSignature, matchesEmailSignatureDelivery, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
 type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
 
@@ -24,8 +24,8 @@ const eligible = `
     AND w."processHash"=p."faceHash" AND w.finished AND NOT w."needsReview"
     AND ((w."status"='APPROVED' AND $7::text IS NULL)
       OR (w."status"='VALIDATED' AND w."eventKey"=$7::text))))
-  AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='document'
-    AND w."processHash"=p."docHash" AND w."status"='FINISH' AND NOT w."needsReview")
+  AND ($10::boolean OR EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='document'
+    AND w."processHash"=p."docHash" AND w."status"='FINISH' AND NOT w."needsReview"))
   AND ($9::jsonb='[]'::jsonb OR EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w
     WHERE w."processHash"=p."docHash" AND w.kind='document' AND w.status='FINISH' AND w.finished IS NULL
       AND NOT w."needsReview" AND w."eventKey"=encode(sha256(convert_to(
@@ -64,11 +64,13 @@ export async function recoverSignedDocument(
       row.creditoId !== null || row.completedAt || receipt.channel !== "whatsapp" ||
       !receipt.contactAuthorizedAt || !receipt.face || !identityAt || !Number.isSafeInteger(identityAt) ||
       !Number.isSafeInteger(startedAt) || identityAt < startedAt || Date.now() >= deadline ||
-      receipt.signed || receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.ticket || receipt.mobile || !original || !signature ||
+      receipt.signed || receipt.emailSignature || receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.ticket || receipt.mobile || !original || !signature ||
       !/^[\w-]{2}$/.test(signature.signerId) || receipt.fingerprint !== draft.fingerprint ||
       !isDeepStrictEqual(receipt, openReceipt(row))) return null;
   const reactivation=await reactivationRejectNotices(prisma,row,receipt);
   const emailReview=ports.historicalEmailAuthorization;
+  const emailDelivery=receipt.signatureDelivery;
+  if (emailDelivery && (reactivation || emailReview || !matchesEmailSignatureDelivery(row,receipt))) return null;
   if (emailReview && (row.state!=="REVIEW" || reactivation || !finalFace ||
       await historicalEmailFinishNoticeAt(prisma,row,receipt)!==emailReview.finishNoticeAt ||
       await hasAlerts(prisma,row,receipt.faceRestart,folioRedirect,administrativeFace))) return null;
@@ -94,12 +96,12 @@ export async function recoverSignedDocument(
   const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.docHash, deadline,
     receipt.manualFace?.eventKey ?? null,
     administrativeFace ? digest("finser.auco.manual-face.v1:" + row.faceHash) : null,
-    JSON.stringify((reactivation??[]).map(notice=>({...notice,noticeAt:new Date(notice.noticeAt)})))];
+    JSON.stringify((reactivation??[]).map(notice=>({...notice,noticeAt:new Date(notice.noticeAt)}))),!!emailDelivery];
   const [current] = await prisma.$queryRawUnsafe<VersionedDraft[]>(`
     SELECT d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload,
            d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
-    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$10`, ...args, row.sealed);
+    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$11`, ...args, row.sealed);
   if (!current || fingerprint(current) !== receipt.fingerprint) return null;
 
   // Use the ordinary checks for the same signer, WhatsApp trail, original
@@ -111,6 +113,7 @@ export async function recoverSignedDocument(
     draft: { ...draft, render: forbidden },
   }, {
     ...ports, authorize: forbidden,
+    ...(emailDelivery?{emailFinishNoticeAt:(target:Row)=>emailFinishNoticeAt(prisma,target)}:{}),
     ...(reactivation ? {
       reactivationNotices:reactivation,
       alerted:async(target:Row)=>await hasAlerts(prisma,target,receipt.faceRestart,folioRedirect,administrativeFace,reactivation) ||
@@ -140,6 +143,9 @@ export async function recoverSignedDocument(
       (emailReview && (!isDeepStrictEqual(completed.historicalEmailSignature,emailReview) ||
         !matchesHistoricalEmailSignature({...row,revision:row.revision+1},completed) ||
         await historicalEmailFinishNoticeAt(prisma,row,receipt)!==emailReview.finishNoticeAt)) ||
+      (emailDelivery && (!isDeepStrictEqual(completed.signatureDelivery,emailDelivery) ||
+        !matchesEmailSignature({...row,revision:row.revision+1},completed) ||
+        !completed.emailSignature || !emailSignatureNoticeMatches(completed.emailSignature,await emailFinishNoticeAt(prisma,row)))) ||
       (reactivation && (!matchesSignatureReactivation({...row,revision:row.revision+1},completed) ||
         !completed.signatureReactivation || !await hasReactivationFinish(prisma,row,completed.signatureReactivation)))) return null;
   if (ports.recheckedBy !== undefined) {
@@ -152,12 +158,12 @@ export async function recoverSignedDocument(
   const commit = (db: Pick<typeof prisma, "$queryRawUnsafe">) => db.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
-      WHERE d.id=$1 AND d.xmin::text=$10 AND ${openDraft} FOR UPDATE
+      WHERE d.id=$1 AND d.xmin::text=$11 AND ${openDraft} FOR UPDATE
     ), changed AS (
       UPDATE public."AucoFactoryProcess" p
-      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$12,
-          "completedAt"=$13::timestamptz, "updatedAt"=now()
-      WHERE ${eligible} AND p.xmin::text=$11 AND p."draftId" IN (SELECT id FROM locked)
+      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$13,
+          "completedAt"=$14::timestamptz, "updatedAt"=now()
+      WHERE ${eligible} AND p.xmin::text=$12 AND p."draftId" IN (SELECT id FROM locked)
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
@@ -165,14 +171,16 @@ export async function recoverSignedDocument(
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
   const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture || administrativeFace;
-  const [updated] = emailReview || reactivation || folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
+  const [updated] = emailDelivery || emailReview || reactivation || folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);
     if (folioRedirect && (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
         await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash))) return [];
-    if ((historicalRestart || reactivation || emailReview) && await hasAlerts(tx,row,restart,folioRedirect,administrativeFace,reactivation??undefined)) return [];
+    if ((historicalRestart || reactivation || emailReview || emailDelivery) && await hasAlerts(tx,row,restart,folioRedirect,administrativeFace,reactivation??undefined)) return [];
     if (reactivation && (!completed.signatureReactivation || !await hasReactivationFinish(tx,row,completed.signatureReactivation))) return [];
     if (emailReview && await historicalEmailFinishNoticeAt(tx,row,receipt)!==emailReview.finishNoticeAt) return [];
+    if (emailDelivery && (!completed.emailSignature ||
+        !emailSignatureNoticeMatches(completed.emailSignature,await emailFinishNoticeAt(tx,row)))) return [];
     if (portalFace && !await hasPortalFaceNotice(tx,row,portalFace)) return [];
     if (finalFace && await finalFaceNoticeAt(tx,row) !== finalFace.noticeAt) return [];
     return commit(tx);

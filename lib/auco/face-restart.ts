@@ -9,7 +9,7 @@ import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
-import { digest, finalFaceNameParts, fingerprint, isInitialWhatsappContact, mixedCaptureBlockKey, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, finalFaceNameParts, fingerprint, isInitialWhatsappContact, matchesEmailSignatureDelivery, mixedCaptureBlockKey, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const reviewWindow = 24 * 60 * 60 * 1000;
@@ -153,6 +153,7 @@ async function inspect(id: number, centralAdmin = false) {
   if (!row?.sealed) return unavailable();
   if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT) return unavailable(aucoFaceLimitMessage);
   const prior = openReceipt(row);
+  if (prior.signatureDelivery && !matchesEmailSignatureDelivery(row,prior)) return unavailable();
   if (prior.folioRedirect) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
   const additional=prior.faceRestart ? additionalCaptureSource(row,prior) : null;
   if (prior.faceRestart && !additional) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
@@ -405,6 +406,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       email: prior.email,
       fullName: prior.fullName,
       documentNumber: prior.documentNumber,
+      ...(prior.signatureDelivery ? { signatureDelivery: prior.signatureDelivery } : {}),
       destination: { ...prior.destination, reference: nextReference, phone: nextPhone, changes },
       faceRestart: additional ? {
         ...additional.firstRestart,

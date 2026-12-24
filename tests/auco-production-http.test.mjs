@@ -33,8 +33,9 @@ function transaction(client) {
   };
 }
 
-function fixture() {
+function fixture(emailSelected=false) {
   const { row, credit } = aucoFolioFixture();
+  if(emailSelected) row.payload.clienteCorreo=credit.clienteCorreo="FIRMANTE@demo.local";
   const draft = { ...row, imei: row.payload.imei };
   const financialTermsSeal = createFinancingTermsSeal({
     folio: credit.folio, documento: row.clienteDocumento,
@@ -58,14 +59,19 @@ function fixture() {
   return { draft, credit, initial };
 }
 
-for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[false,true,false],[true,true,false],[false,false,true]]) test(redirected
+for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhook] of [
+  [false,false,false],[false,true,false],[true,true,false],[false,false,true],
+  [false,true,false,true],[false,false,false,true,true],
+]) test(emailSelected
+  ? emailWithWebhook?"El aviso FINISH confirma automáticamente el folio por correo y OTP":"La firma por correo se verifica también si el aviso FINISH se retrasa"
+  : redirected
   ? "El analista reemplaza el WhatsApp inicial autorizado, conserva la venta y descarta el aviso anterior"
   : initialAlternate ? "El asesor inicia validación y firma en un WhatsApp alternativo autorizado sin cambiar el folio"
     : sameNumber ? "El número registrado escrito nuevamente se usa una sola vez sin distinguirlo como cambio"
     : "La fábrica confirma el destino, rechaza códigos del navegador y concilia por WhatsApp en PostgreSQL aislado", async t => {
   const db = new PGlite();
   const adapter = transaction(db);
-  const { draft, credit, initial } = fixture();
+  const { draft, credit, initial } = fixture(emailSelected);
   const insert = async (client, id) => client.query(`
     INSERT INTO "CreditoBorrador" ("id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload")
     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`, [id, draft.usuarioId, draft.vendedorId, draft.sedeId,
@@ -103,7 +109,7 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
       await insert(tx,draft.id);
       await evidence.assignNewDraft(transaction(tx),draft.id);
     });
-    const prisma = {...adapter, $queryRaw: (segments,...values) => {
+    const prisma = {...adapter,$transaction:callback=>db.transaction(tx=>callback(transaction(tx))), $queryRaw: (segments,...values) => {
       const query = segments.map((s,i) => i ? "$"+i+s : s).join("");
       return adapter.$queryRawUnsafe(query,...values);
     }};
@@ -123,6 +129,13 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
           assert.equal(reserved.state,"FACE_RESERVED");
           assert.equal(value.phone,initial.phone);
           assert.equal(value.snapshot.clienteTelefono,draft.payload.clienteTelefono);
+          if(emailSelected) {
+            assert.equal(value.signatureDelivery.channel,"email");
+            assert.equal(value.signatureDelivery.email,initial.email);
+            assert.equal(value.signatureDelivery.actorId,23);
+            assert.equal(value.signatureDelivery.authorizedAt,value.contactAuthorizedAt);
+            assert.equal(record.matchesEmailSignatureDelivery(reserved,value),true);
+          } else assert.equal(value.signatureDelivery,undefined);
           if (initialAlternate) {
             assert.equal(value.destination.phone,initialWa);
             assert.equal(value.destination.reference,reserved.processUuid);
@@ -150,19 +163,26 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
       uploadDocument:async input=>{
         assert.equal(input.phone,destination);
         assert.equal(input.channel,"whatsapp");
+        assert.equal(input.signatureChannel,emailSelected?"email":undefined);
+        assert.equal(input.email,initial.email);
         assert.equal(input.position.length,6);
         events.push("sign");
         return {code:"DOC1234567",signerId:""};
       },
       getDocument:async input=>{
         assert.equal(input.phone,destination);
+        assert.equal(input.signatureChannel,emailSelected?"email":undefined);
         documentReads++;
         return {status:signed?"FINISH":"CREATED",signerStatus:signed?"FINISH":"PENDING",
           signerId:"AA",url:signed?"https://example.invalid/fixture":undefined};
       },
       getRoadmap:async input=>{
         assert.equal(input.phone,destination);
-        return {signed,review:false};
+        assert.equal(input.signatureChannel,emailSelected?"email":undefined);
+        if(emailSelected) assert.equal(input.email,initial.email);
+        return {signed,review:false,...(emailSelected&&signed?{
+          emailSignature:{notifiedAt:identity+1,readAt:identity+2,signedAt:identity+3}
+        }:{})};
       },
     };
     const modules={
@@ -172,9 +192,10 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
       "./client":{createAucoCreditClient:()=>api},"./config":config,"./flow":flow,"./record":record,
       "./evidence":{...evidence,aucoPhase:id=>evidence.aucoPhase(id,adapter),
         getAucoEvidenceForDraft:id=>evidence.getAucoEvidenceForDraft(id,adapter)},
-      "./verify":{verifyAucoPdf:async(_url,_original,_code,_policy,signer)=>{
+      "./verify":{verifyAucoPdf:async(_url,_original,_code,_policy,signer,_onReview,expectedEmail)=>{
         assert.equal(signer.identification,initial.documentNumber);
         assert.equal(signer.phone,initial.phone);
+        assert.equal(expectedEmail,emailSelected?initial.email:undefined);
         return Buffer.from("%PDF-synthetic-checked");
       }},
       "./draft":{
@@ -210,7 +231,19 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
     assert.equal(first.phoneSuffix,initial.phone.slice(-4));
     assert.match(first.destinationProof,/^[a-f0-9]{64}$/);
     const registeredRequest={action:"whatsapp",destinationProof:first.destinationProof};
-    const request=initialAlternate||sameNumber?{...registeredRequest,alternatePhone:initialWa.slice(3),sameCustomer:true}:registeredRequest;
+    const chosenRequest=initialAlternate||sameNumber?{...registeredRequest,alternatePhone:initialWa.slice(3),sameCustomer:true}:registeredRequest;
+    const request=emailSelected?{...chosenRequest,signatureChannel:"email",sameEmailCustomer:true,
+      signatureEmail:initial.email,emailSignatureProof:first.emailSignatureProof}:chosenRequest;
+    if(emailSelected) {
+      assert.equal(first.emailSignatureAvailable,true);
+      assert.match(first.emailSignatureProof,/^[a-f0-9]{64}$/);
+      assert.equal(first.signatureEmailMasked,"F***@demo.local");
+      assert.ok(!JSON.stringify(first).includes(initial.email));
+      for(const invalid of [{...request,sameEmailCustomer:false},{...request,signatureEmail:"otro@demo.local"},
+        {...request,emailSignatureProof:"0".repeat(64)},{...request,signatureChannel:"whatsapp"}]) {
+        assert.ok([400,409].includes((await call(invalid)).status));
+      }
+    }
     for (const invalid of [{...registeredRequest,alternatePhone:"3000000003"},
       {...registeredRequest,alternatePhone:"3000000003",sameCustomer:false},
       {...registeredRequest,alternatePhone:"+573000000003",sameCustomer:true},
@@ -254,6 +287,7 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
     const result=await attempts.find(response=>response.status===200).json();
     assert.equal(result.state,"FACE_PENDING");
     assert.equal(result.channel,"whatsapp");
+    assert.equal(result.signatureChannel,emailSelected?"email":undefined);
     assert.equal(result.phoneSuffix,initialWa.slice(-4));
     assert.equal(result.qrAvailable,false);
     assert.doesNotMatch(JSON.stringify(result),/puk_|FACE1234|destinationProof|mobileLink|mobilePhone/);
@@ -262,6 +296,7 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
     assert.equal((await (await call()).json()).phoneSuffix,initialWa.slice(-4));
     const [initialRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
     const authorized=record.openReceipt(initialRow);
+    if(emailSelected) assert.equal(authorized.signatureDelivery.proof,first.emailSignatureProof);
     if (initialAlternate) assert.equal(authorized.destination.initialAuthorization.destinationProof,first.destinationProof);
     assert.equal((await call(request)).status,409);
     assert.equal((await call(undefined,false,base,"?pdf=1")).status,409);
@@ -552,15 +587,38 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
     assert.equal((await (await call(refresh)).json()).state,"SIGN_PENDING");
     assert.deepEqual(events,["identity","sign"]);
     signed=true;
+    if(emailSelected) {
+      if(!emailWithWebhook) {
+        const direct=await (await call(refresh)).json();
+        assert.equal(direct.signed,true,"Las lecturas Auto verificadas permiten conciliar aunque FINISH se retrase");
+        const [local]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+        const directReceipt=record.openReceipt(local);
+        assert.equal(directReceipt.emailSignature.finishNoticeAt,null);
+        assert.ok(directReceipt.emailSignature.directVerifiedAt);
+      }
+      const docHash=digest("document:DOC1234567");
+      const eventKey=digest(JSON.stringify(["auco-v1","document",docHash,"FINISH",null,"",false]));
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+        VALUES ($1,'document',$2,'FINISH',NULL,false)`,[eventKey,docHash]);
+    }
     await exports.reconcileAuco(digest("document:DOC1234567"),"document");
     await exports.reconcileAuco(digest("document:DOC1234567"),"document");
     const completed=await (await call()).json();
     assert.equal(completed.signed,true);
     assert.equal(completed.identityApproved,true);
     assert.equal(completed.state,"SIGNED");
+    assert.equal(completed.signatureChannel,emailSelected?"email":undefined);
     assert.equal(completed.phoneSuffix,initialWa.slice(-4));
     const [finalRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
     const signedReceipt=record.openReceipt(finalRow);
+    if(emailSelected) {
+      assert.deepEqual(signedReceipt.signatureDelivery,authorized.signatureDelivery);
+      assert.equal(record.matchesEmailSignature(finalRow,signedReceipt),true);
+      assert.equal(signedReceipt.email,initial.email);
+      assert.equal(signedReceipt.channel,"whatsapp");
+      assert.equal(signedReceipt.emailSignature.finishNoticeAt===null,!emailWithWebhook);
+      assert.equal(!!signedReceipt.emailSignature.directVerifiedAt,!emailWithWebhook);
+    }
     assert.equal(signedReceipt.phone,initial.phone);
     assert.deepEqual(signedReceipt.snapshot,authorized.snapshot);
     assert.deepEqual(signedReceipt.destination,authorized.destination);
@@ -570,6 +628,13 @@ for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[fal
     assert.equal(pdf.headers.get("content-type"),"application/pdf");
     assert.equal(await pdf.text(),"%PDF-synthetic-checked");
     assert.deepEqual(events,["identity","sign"]);
+    if(emailSelected) {
+      const docHash=digest("document:DOC1234567");
+      const conflict=digest(JSON.stringify(["auco-v1","document",docHash,"FINISH",null,"BB",false]));
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+        VALUES ($1,'document',$2,'FINISH',NULL,false)`,[conflict,docHash]);
+      assert.equal((await call(undefined,false,base,"?pdf=1")).status,409);
+    }
   } finally {
     process.env=old;
     await db.close();

@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
-import { digest, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, type Row } from "./record";
-import { hasAlerts, historicalEmailFinishNoticeAt } from "./evidence";
+import { digest, emailSignatureNoticeMatches, matchesEmailSignature, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, type Row } from "./record";
+import { emailFinishNoticeAt, hasAlerts, historicalEmailFinishNoticeAt } from "./evidence";
 import type { readInitialAucoCreditDocument } from "./credit-close";
 
 type Db = Pick<Prisma.TransactionClient, "$queryRawUnsafe">;
@@ -23,11 +23,14 @@ export async function originalSource(db: Db, creditId: number, initial: Initial)
   if (!receipt.original || digest(Buffer.from(receipt.original.bytes, "base64")) !== receipt.original.sha ||
       !receipt.signed || receipt.signed.bytes !== initial.signedDocumentBase64 ||
       !receipt.face || !receipt.identityAt || !receipt.signature ||
+      (!!receipt.signatureDelivery!==!!receipt.emailSignature) ||
+      (receipt.signatureDelivery && (!matchesEmailSignature(row,receipt) ||
+        !receipt.emailSignature || !emailSignatureNoticeMatches(receipt.emailSignature,await emailFinishNoticeAt(db,row)))) ||
       (receipt.signatureReactivation && !matchesSignatureReactivation(row,receipt)) ||
       (receipt.historicalEmailSignature && (!matchesHistoricalEmailSignature(row,receipt) ||
         await historicalEmailFinishNoticeAt(db,row,receipt)!==receipt.historicalEmailSignature.finishNoticeAt)) ||
       ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture ||
-        receipt.folioRedirect || receipt.signatureReactivation || receipt.historicalEmailSignature) &&
+        receipt.folioRedirect || receipt.signatureReactivation || receipt.historicalEmailSignature || receipt.signatureDelivery) &&
         await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices))) throw Error("AUCO_SOURCE");
   return { row, receipt, original: receipt.original };
 }

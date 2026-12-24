@@ -1561,6 +1561,155 @@ test("WhatsApp concilia id diferido y rechaza cambios de contacto, canal, OTP y 
   await assert.rejects(client.getDocument(whatsappDoc), /AUCO_MISMATCH/);
 });
 
+function emailSignatureParticipant(email = contact.email, status = "FINISH") {
+  return { ...participant, email, status, role: "SIGNER", identification: person.documentNumber,
+    notification: true, camera: true, otpCode: true,
+    options: { camera: "photo", whatsapp: false, both: false, otpCode: "email" } };
+}
+
+test("la firma por correo tras identidad WhatsApp reserva un solo folio con OTP por correo y vínculo propio", async () => {
+  const { client, calls, document, replies } = mock();
+  const email = "Synthetic@Demo.Local";
+  const input = { ...whatsappUpload, email, signatureChannel: "email" };
+  replies["POST /document/upload"] = { document: doc.code };
+  const receipt = await client.uploadDocument(input);
+  assert.deepEqual([receipt.code, receipt.signerId], [doc.code, ""]);
+  assert.equal(calls.length, 1);
+  const { custom, ...body } = calls[0].body;
+  assert.deepEqual(body, {
+    email: keys.creator, name: upload.documentName, file: pdf.toString("base64"), notification: true,
+    signProfile: [{ name: person.name, ...contact, email, role: "SIGNER", notification: true, camera: true,
+      otpCode: true, options: { camera: "photo", whatsapp: false, both: false, otpCode: "email" }, position }],
+  });
+  assert.deepEqual(custom, {
+    reference: person.reference,
+    signerBinding: crypto.createHmac("sha256", keys.prk).update(JSON.stringify([
+      "finser.auco.production.six-photo.email-otp.v1", keys.creator, person.reference, person.documentNumber,
+      person.name, email, contact.phone, doc.originalSha256,
+    ])).digest("hex"),
+  });
+  const query = { ...whatsappDoc, email, ...receipt, signatureChannel: "email" };
+  document.status = "CREATED";
+  document.signProfile = [{ ...emailSignatureParticipant(undefined, "PENDING"), id: undefined }];
+  const pending = await client.getDocument(query);
+  assert.equal(pending.signerStatus, "PENDING");
+  assert.equal(pending.signerId, undefined);
+  assert.equal(pending.url, undefined);
+  document.status = "FINISH";
+  await assert.rejects(client.getDocument(query), /AUCO_MISMATCH/);
+  document.signProfile = [emailSignatureParticipant()];
+  const finished = await client.getDocument(query);
+  assert.equal(finished.status, "FINISH");
+  assert.equal(finished.signerStatus, "FINISH");
+  assert.equal(finished.signerId, doc.signerId);
+  assert.equal(finished.url, url);
+  document.data = { code: doc.code, signProfile: [emailSignatureParticipant(email.toUpperCase())] };
+  assert.equal((await client.getDocument(query)).status, "FINISH");
+  await assert.rejects(client.getDocument({ ...query, email: contact.email }), /AUCO_MISMATCH/);
+  await assert.rejects(client.getDocument({ ...query, signatureChannel: undefined }), /AUCO_(MISMATCH|SIGNER_CONFIG)/);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
+  const legacy = mock();
+  await legacy.client.uploadDocument({ ...whatsappUpload, email });
+  assert.notEqual(legacy.calls[0].body.custom.signerBinding, custom.signerBinding);
+  assert.deepEqual(legacy.calls[0].body.signProfile[0].options,
+    { camera: "photo", whatsapp: true, both: false, otpCode: "phone" });
+});
+
+test("la firma por correo rechaza opciones de autenticación débiles, otro destinatario y documentos de otro canal", async () => {
+  const { client, calls, document } = mock();
+  await assert.rejects(client.uploadDocument({ ...upload, signatureChannel: "email" }), /AUCO_INPUT/);
+  await assert.rejects(client.uploadDocument({ ...whatsappUpload, signatureChannel: "email", email: "firmante@example.com" }), /AUCO_INPUT/);
+  assert.equal(calls.length, 0);
+  const query = { ...whatsappDoc, signatureChannel: "email" };
+  await client.uploadDocument({ ...whatsappUpload, signatureChannel: "email" });
+  const profile = emailSignatureParticipant();
+  for (const patch of [
+    { email: "other@demo.local" }, { email: " " + contact.email }, { phone: "+573000000091" },
+    { identification: "999999999" }, { id: "ZZ" }, { name: "OTRA PERSONA" },
+    { otpCode: false }, { camera: false }, { notification: false },
+    { options: { ...profile.options, otpCode: "phone" } },
+    { options: { ...profile.options, whatsapp: true } },
+    { options: { ...profile.options, both: true } },
+    { options: { ...profile.options, camera: "identification" } },
+  ]) {
+    document.signProfile = [{ ...profile, ...patch }];
+    await assert.rejects(client.getDocument(query), /AUCO_(MISMATCH|SIGNER_CONFIG)/);
+    document.signProfile = [profile];
+    document.data = { signProfile: [{ ...profile, ...patch }] };
+    await assert.rejects(client.getDocument(query), /AUCO_(MISMATCH|SIGNER_CONFIG)/);
+    document.data = undefined;
+  }
+  document.signProfile = [profile];
+  const binding = document.custom;
+  document.custom = { ...binding, signerBinding: "a".repeat(64) };
+  await assert.rejects(client.getDocument(query), /AUCO_MISMATCH/);
+  document.custom = binding;
+  document.signProfile = [{ ...profile, status: "REJECT" }];
+  assert.equal((await client.getDocument(query)).url, undefined);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
+});
+
+test("la trazabilidad de firma por correo exige notificación, lectura y firma del email autorizado", async () => {
+  const { client, roadmap, calls } = mock();
+  const identityAt = Date.now() - 60_000;
+  const email = "Synthetic@Demo.Local";
+  const query = { ...whatsappDoc, email, signatureChannel: "email", identityAt };
+  const steps = ["NOTIFICATION_SIGN", "PARTICIPANT_READ", "PARTICIPANT_SIGN"].map((action, index) => ({
+    action, participant: doc.signerId, platform: "EMAIL", by: contact.email, timestamp: identityAt + (index+1)*1000,
+  }));
+  roadmap.author = { email: keys.creator };
+  roadmap.participants = [{ id: doc.signerId, role: "SIGN", email: contact.email, phone: contact.phone,
+    status: "FINISH" }];
+  roadmap.status = "FINISH";
+  roadmap.activityLog = steps;
+  const verified = await client.getRoadmap(query);
+  assert.equal(verified.signed, true);
+  assert.equal(verified.review, false);
+  assert.deepEqual(Object.entries(verified.emailSignature), [
+    ["notifiedAt", steps[0].timestamp], ["readAt", steps[1].timestamp], ["signedAt", steps[2].timestamp],
+  ]);
+  assert.equal((await client.getRoadmap(whatsappDoc)).signed, false);
+  const finish = { ...steps[2], action: "NOTIFICATION_FINISH", timestamp: steps[2].timestamp+1000 };
+  roadmap.activityLog = [...steps, finish];
+  assert.equal((await client.getRoadmap(query)).signed, true);
+  roadmap.status = "CREATED";
+  roadmap.participants[0].status = "NOTIFICATION";
+  for (const prefix of [[], steps.slice(0,1), steps.slice(0,2)]) {
+    roadmap.activityLog = prefix;
+    const pending = await client.getRoadmap(query);
+    assert.equal(pending.signed, false);
+    assert.equal(pending.review, false);
+  }
+  roadmap.status = "FINISH";
+  roadmap.participants[0].status = "FINISH";
+  for (const events of [
+    [steps[2]], [steps[0],steps[2]], [steps[1],steps[0],steps[2]], [...steps,steps[2]],
+    [steps[0],steps[1],{...steps[2],platform:"WHATSAPP"}],
+    [steps[0],steps[1],{...steps[2],by:contact.phone}],
+    [steps[0],steps[1],{...steps[2],by:"other@demo.local"}],
+    [steps[0],steps[1],{...steps[2],by:contact.email+" "}],
+    [steps[0],steps[1],{...steps[2],participant:"ZZ"}],
+    [steps[0],steps[1],{...steps[2],timestamp:steps[1].timestamp}],
+    [{...steps[0],timestamp:identityAt},steps[1],steps[2]],
+    [steps[0],steps[1],{...steps[2],timestamp:Date.now()+120_000}],
+    [steps[0],{...steps[1],action:"UPDATE_SIGNER"},steps[2]],
+    [steps[0],{...steps[1],action:"PARTICIPANT_REJECT"},steps[2]],
+    [steps[0],{...steps[1],alerts:[{code:"GUARDIAN"}]},steps[2]],
+    [...steps,{...finish,by:"other@demo.local"}],
+  ]) {
+    roadmap.activityLog = events;
+    const denied = await client.getRoadmap(query);
+    assert.equal(denied.signed, false, JSON.stringify(events));
+    assert.equal(denied.review, true, JSON.stringify(events));
+  }
+  roadmap.activityLog = steps;
+  roadmap.participants[0].email = "other@demo.local";
+  const wrongParticipant = await client.getRoadmap(query);
+  assert.equal(wrongParticipant.signed, false);
+  assert.equal(wrongParticipant.review, true);
+  assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/document/roadmap?code=" + doc.code));
+});
+
 test("trazabilidad de WhatsApp exige invitación seguida de firma por el mismo teléfono", async () => {
   const { client, roadmap, calls } = mock();
   const event = { participant: doc.signerId, by: contact.phone, platform: "WHATSAPP" };
