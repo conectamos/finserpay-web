@@ -84,6 +84,10 @@ function matchesPhone(value: unknown, phone: string) {
   return value === phone || value === phone.slice(1);
 }
 
+function explicitColombianWhatsapp(value: unknown) {
+  return typeof value === "string" && /^\+?573\d{9}$/.test(value) ? (value.startsWith("+") ? value : "+" + value) : null;
+}
+
 function requireDocument(code: string, signerId: string) {
   if (!matches(code, docCode) || !matches(signerId, signerCode)) {
     throw Error("AUCO_INPUT");
@@ -473,7 +477,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { code };
   }
 
-  async function readFace({ reference, documentNumber, name, code, channel, phone }: FaceQuery) {
+  async function readBoundFace({ reference, documentNumber, name, code, channel, phone }: FaceQuery) {
     requireName(name);
     requirePerson(reference, documentNumber);
     const whatsapp = isWhatsApp(channel, phone);
@@ -481,9 +485,21 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const data = await request("/veriface", code);
     if (object(data.custom).reference !== reference || (data.code !== undefined && data.code !== code) ||
         data.email !== creator || data.platform !== (whatsapp ? "whatsapp" : "web") ||
-        (whatsapp && (!phone || !matchesPhone(data.phone, phone))) || data.country !== "CO" || data.identificationType !== "CC" ||
+        data.country !== "CO" || data.identificationType !== "CC" ||
         data.identificationNumber !== documentNumber) throw Error("AUCO_MISMATCH");
     if (!matchesName(data.name, name)) throw Error("AUCO_MISMATCH");
+    return data;
+  }
+
+  async function readFace(input: FaceQuery) {
+    const data = await readBoundFace(input);
+    if (input.channel === "whatsapp" && (!input.phone || !matchesPhone(data.phone, input.phone))) {
+      const reported = explicitColombianWhatsapp(data.phone);
+      if (reported && reported !== input.phone) {
+        throw Object.assign(Error("AUCO_MISMATCH"), { code: "AUCO_FACE_CONTACT_MISMATCH" });
+      }
+      throw Error("AUCO_MISMATCH");
+    }
     return data;
   }
 
@@ -495,12 +511,31 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return null;
   }
 
-  async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts):
+  async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false):
     Promise<{ digest: string; approvedAt: number } | null> {
+    if (!validFinalFaceWindow(input,contactAt,noticeAt)) return null;
+    return finalFaceEvidence(await readFace(input),input,contactAt,noticeAt,nameParts,requireCompleteCapture);
+  }
+
+  // The only reader permitted to observe a different WhatsApp. It still binds
+  // every other invitation field and the ordinary final-approval evidence.
+  // This is inspection only and grants no authority to dispatch a document.
+  async function inspectApprovedContactMismatch(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts) {
+    if (!validFinalFaceWindow(input,contactAt,noticeAt)) return null;
+    const data = await readBoundFace(input);
+    const phone = explicitColombianWhatsapp(data.phone);
+    if (!phone || phone === input.phone) return null;
+    const proof = finalFaceEvidence(data,{...input,phone},contactAt,noticeAt,nameParts,true);
+    return proof ? { phone, ...proof } : null;
+  }
+
+  function validFinalFaceWindow(input: FaceQuery, contactAt: number, noticeAt: number) {
+    return input.channel === "whatsapp" && Number.isSafeInteger(contactAt) && contactAt > 0 &&
+      Number.isSafeInteger(noticeAt) && noticeAt >= contactAt && noticeAt <= Date.now() + 60_000;
+  }
+
+  function finalFaceEvidence(data: Json, input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false) {
     const latest = Date.now() + 60_000;
-    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
-        !Number.isSafeInteger(noticeAt) || noticeAt < contactAt || noticeAt > latest) return null;
-    const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
     const informational = (value: unknown) => {
       if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -524,6 +559,14 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (success.attempt.successful !== true || success.at > Math.min(latest, noticeAt + 60_000) ||
         !empty(success.attempt.errorMessages) || attempts.some(({ attempt, at }, index) =>
           !quiet(attempt) || !Number.isSafeInteger(at) || at < contactAt || (index > 0 && at <= attempts[index - 1].at))) return null;
+    let captureRefs: string[] | undefined;
+    if (requireCompleteCapture) {
+      const complete = faceEvidence(data,input.documentNumber);
+      const photos = [success.attempt.identificationCardFront,success.attempt.identificationCardBack,success.attempt.photo];
+      if (data.code!==input.code || typeof complete === "string" || complete.approvedAt !== success.at || !photos.every(hasFaceImage)) return null;
+      captureRefs = photos.map(value => { const url = new URL(String(value)); return url.origin + url.pathname; });
+      if (new Set(captureRefs).size !== 3) return null;
+    }
     const history = [];
     for (const { attempt, at } of attempts.slice(0, -1)) {
       const errors = attempt.errorMessages;
@@ -573,6 +616,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const digest = createHash("sha256").update(JSON.stringify([
       "finser.auco.final-face-approval.v1", creator, input.reference, input.code, input.phone, input.documentNumber,
       canonicalName(input.name), contactAt, noticeAt, data.hash, first, last, history, success.at,
+      ...(captureRefs ? [captureRefs] : []),
     ])).digest("hex");
     return { digest, approvedAt: success.at };
   }
@@ -1311,7 +1355,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
-    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectExpiredFaceRestart, inspectManualMismatchRestart, uploadDocument, getDocument, getRoadmap, remindDocument,
+    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, uploadDocument, getDocument, getRoadmap, remindDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

@@ -18,6 +18,7 @@ type Port={
   api:AucoCreditClient; sdk?:string; whatsapp?:boolean;
   exactFaceName?:boolean;
   finalFaceNoticeAt?:(row:Row)=>Promise<number|null>;
+  reportContactMismatch?:()=>void;
   originalIdentity?:typeof originalIdentityProof;
   finishConfirmed?:(row:Row)=>Promise<boolean>;
   recheckedBy?:number;
@@ -139,6 +140,7 @@ export async function transition(input:{
     try { return await pending; }
     catch (error) {
       if (!(error instanceof Error) || !/^AUCO_(?:MISMATCH|SIGNER_CONFIG|SCHEMA|URL|INPUT)$/.test(error.message)) throw error;
+      if ("code" in error && error.code==="AUCO_FACE_CONTACT_MISMATCH") ports.reportContactMismatch?.();
       await move("REVIEW");
       return null;
     }
@@ -175,7 +177,8 @@ export async function transition(input:{
         const contactAt = receipt.contactAuthorizedAt;
         const parts = ports.exactFaceName ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName);
         const proof = contactAt && noticeAt !== null && (!previousFinal || previousFinal.noticeAt === noticeAt)
-          ? await readProvider(ports.api.inspectFinalFaceApproval({ ...person, code: receipt.face }, contactAt, noticeAt, parts))
+          ? await readProvider(ports.api.inspectFinalFaceApproval({ ...person, code: receipt.face }, contactAt, noticeAt, parts,
+              !!receipt.destination?.approvedReconciliation))
           : null;
         const finalFace = previousFinal ?? (proof && noticeAt !== null ? { ...proof, noticeAt } : null);
         if (finalFace && matchesFinalFace(row,

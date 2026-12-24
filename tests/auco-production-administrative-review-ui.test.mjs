@@ -16,7 +16,8 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
   value && typeof value === "object" ? text(value.props?.children) : "";
 const components = { Button: "finser-button", Input: "finser-input" };
 
-function harness({ available = true, loseResponse = false, failRead = false } = {}) {
+function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false,
+  registeredSuffix = "5678", suffix = "1234" } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -40,6 +41,7 @@ function harness({ available = true, loseResponse = false, failRead = false } = 
   };
   const props = {
     draftId: 8835,
+    approvedContact,
     onBusyChange() {},
     onNeedsCheckChange(needsCheck) { pending.push(needsCheck); },
     async onUpdated(signal, message) {
@@ -52,7 +54,8 @@ function harness({ available = true, loseResponse = false, failRead = false } = 
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, suffix: "1234", proof }) };
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, suffix, proof,
+        ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: "SIGN_PENDING" }) };
     },
@@ -105,7 +108,8 @@ function harness({ available = true, loseResponse = false, failRead = false } = 
     await settle();
   }
   return { open, validConfirmation, send, settle, button, requests, refreshes, pending, proof,
-    contents: () => text(tree), changeCase: id => { props.draftId = id; render(); } };
+    contents: () => text(tree), changeCase: id => { props.draftId = id; render(); },
+    input, checkbox, form, render };
 }
 
 test("la confirmación administrativa no se ofrece cuando el servidor declara el caso no disponible", async () => {
@@ -140,4 +144,57 @@ test("una respuesta ambigua no repite el envío y obliga a consultar la solicitu
   assert.equal(view.requests.filter(item => item.method === "POST").length, 1);
   assert.equal(view.pending.at(-1), false);
   assert.equal(view.refreshes.length, 2);
+});
+
+test("el contacto aprobado solo se ofrece con una autorización vigente y ambos sufijos válidos", async () => {
+  for (const input of [{ available: false }, { suffix: "1234567890" }, { registeredSuffix: "1234567890" }]) {
+    const view = harness({ approvedContact: true, ...input });
+    await view.open();
+    assert.equal(view.button("Confirmar WhatsApp aprobado en AUCO"), undefined);
+    assert.equal(view.requests.length, 1);
+  }
+  const view = harness({ approvedContact: true });
+  await view.open();
+  assert.match(view.contents(), /AUCO aprobó la identidad con el WhatsApp terminado en\s+1234.*contacto autorizado en la solicitud termina en\s+5678/);
+  assert.ok(view.button("Confirmar WhatsApp aprobado en AUCO"));
+  assert.equal(view.requests[0].url, "/api/aprobaciones/centro/auco/8835/confirmar-contacto-aprobado");
+});
+
+test("confirmar contacto exige número completo y autorización registrada y descarta un formulario anterior", async () => {
+  const view = harness({ approvedContact: true });
+  await view.open();
+  view.button("Confirmar WhatsApp aprobado en AUCO").props.onClick();
+  view.render();
+  assert.match(view.contents(), /Administración Central/);
+  assert.match(view.contents(), /validación facial existente.*número registrado en la venta se conserva/);
+  const send = () => view.button("Confirmar contacto y enviar folio");
+  for (const value of ["312001234", "3120005678", "+573120001234", "2120001234"]) {
+    view.input(props => props.maxLength === 10).props.onChange({ currentTarget: { value } });
+    view.render();
+    assert.equal(send().props.disabled, true);
+  }
+  view.input(props => props.maxLength === 10).props.onChange({ currentTarget: { value: "3120001234" } });
+  view.render();
+  view.input(props => props.maxLength === 500).props.onChange({ currentTarget: { value: "  Cliente confirmó su WhatsApp de firma.  " } });
+  view.render();
+  assert.equal(send().props.disabled, true);
+  assert.match(view.contents(), /mismo cliente.*folio, la firma y el código de verificación \(OTP\)/);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  assert.equal(send().props.disabled, false);
+  const stale = view.form().props.onSubmit;
+  view.input(props => props.maxLength === 10).props.onChange({ currentTarget: { value: "3130001234" } });
+  view.render();
+  stale({ preventDefault() {} });
+  assert.equal(view.requests.length, 1);
+  assert.equal(send().props.disabled, true);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  await view.send();
+  assert.deepEqual(view.requests.map(item => item.method), ["GET", "POST"]);
+  assert.deepEqual(view.requests[1].body, { proof: view.proof, phone: "3130001234", confirm: true,
+    reason: "Cliente confirmó su WhatsApp de firma." });
+  assert.match(view.contents(), /AUCO aceptó el envío del folio/);
+  assert.doesNotMatch(view.contents(), /3130001234/);
+  assert.equal(view.refreshes.length, 1);
 });

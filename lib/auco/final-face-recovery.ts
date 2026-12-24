@@ -16,7 +16,7 @@ const draftQuery = `
 
 // The caller holds the draft operation lock. Only pre-folio histories with an
 // authenticated approval for the active invitation enter the normal dispatch.
-export async function resumeFinalFaceReview(row:Row, receipt:Receipt, draft:Prepared, api:AucoCreditClient) {
+export async function resumeFinalFaceReview(row:Row, receipt:Receipt, draft:Prepared, api:AucoCreditClient, reportContactMismatch?:()=>void) {
   const { face, contactAuthorizedAt, faceRestart, destination } = receipt;
   const phone = destination?.phone ?? receipt.phone;
   const deadline = receipt.startedAt + 86_400_000;
@@ -43,6 +43,7 @@ export async function resumeFinalFaceReview(row:Row, receipt:Receipt, draft:Prep
       name:receipt.fullName, documentNumber:receipt.documentNumber, channel:"whatsapp", phone },
       contactAuthorizedAt,noticeAt,finalFaceNameParts(receipt.snapshot,receipt.fullName));
   } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "AUCO_FACE_CONTACT_MISMATCH") reportContactMismatch?.();
     if (error instanceof Error && /^AUCO_(?:MISMATCH|SCHEMA|INPUT)$/.test(error.message)) return null;
     throw error;
   }

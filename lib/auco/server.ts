@@ -121,7 +121,7 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
 }
 
 type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean; manualEventKey?:string } |
-  {kind:"recheck"; actor:number};
+  {kind:"recheck"; actor:number; reportContactMismatch?:()=>void};
 
 async function finishConfirmed(row:Row,receipt?:Receipt) {
   if (!row.docHash || !row.faceHash) return false;
@@ -283,6 +283,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
       alerted:async target=>await hasAlerts(prisma,target,receipt?.faceRestart,redirect,receipt?.administrativeFace) ||
         (!!receipt?.portalFace && !await hasPortalFaceNotice(prisma,target,receipt.portalFace)),verify:verifyAucoPdf,
       finalFaceNoticeAt:target=>finalFaceNoticeAt(prisma,target),
+      reportContactMismatch:system?.kind==="recheck"?system.reportContactMismatch:undefined,
       finishConfirmed:target=>finishConfirmed(target,receipt),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
@@ -319,7 +320,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         action==="refresh" && keys.whatsapp && (!system || recheckedBy || system.kind==="veriface") &&
         await finalFaceNoticeAt(prisma,row)!==null) {
       const { resumeFinalFaceReview }=await import("./final-face-recovery");
-      const resumed=await resumeFinalFaceReview(row,receipt,draft,api);
+      const resumed=await resumeFinalFaceReview(row,receipt,draft,api,ports.reportContactMismatch);
       if (resumed) return await transition({...resumed,draft,action,actorId},ports);
     }
     const status=await transition({row,receipt,draft,action,actorId,token,
@@ -370,10 +371,13 @@ const aucoPdfReviewMessage: Record<PdfReview, string> = {
 export async function recheckAucoReview(id:number,actor:number) {
   if(!productionAucoEnabled() || !Number.isSafeInteger(id) || id<=0 || !Number.isSafeInteger(actor) || actor<=0)
     throw Error("AUCO_FORBIDDEN");
-  const result=await mutate(id,"refresh",undefined,{kind:"recheck",actor});
+  let contactMismatch=false;
+  const result=await mutate(id,"refresh",undefined,{kind:"recheck",actor,reportContactMismatch:()=>{contactMismatch=true}});
   if(result.withdrawalPending) return {state:result.state,withdrawalPending:true,message:withdrawalMessage};
   if(result.identityRejected) return {state:result.state,identityRejected:true,
     message:"AUCO confirmó la invalidación definitiva de identidad. La solicitud quedó rechazada."};
+  if (contactMismatch && result.state==="REVIEW") return {state:result.state,code:"AUCO_FACE_CONTACT_MISMATCH",
+    message:"AUCO reporta un WhatsApp distinto al autorizado en esta solicitud. Administración Central debe confirmar el contacto antes de enviar el folio."};
   const message=result.state==="SIGNED" ? "PDF firmado y verificado. La fábrica ya puede continuar a entrega."
     : result.state==="FACE_PENDING" ? "La validación facial sigue pendiente en AUCO."
     : result.verifying ? "AUCO está preparando el PDF. Espera la verificación antes de continuar."

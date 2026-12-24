@@ -246,7 +246,8 @@ export async function redirectAucoFolio(id: number, actor: number, proof: string
     const next: Receipt = { actorId: actor, startedAt: now, contactAuthorizedAt: now, channel: "whatsapp",
       fingerprint: receipt.fingerprint, snapshot: receipt.snapshot, documentNumber: receipt.documentNumber,
       fullName: receipt.fullName, email: receipt.email, phone: receipt.phone,
-      destination: { ...receipt.destination, phone: newPhone, reference, changes: [...(receipt.destination?.changes ?? []), {
+      destination: { ...(receipt.destination?.initialAuthorization ? { initialAuthorization: receipt.destination.initialAuthorization } : {}),
+        phone: newPhone, reference, changes: [...(receipt.destination?.changes ?? []), {
         at: now, analystId: actor, previousPhone: input.phone, previousReference: input.reference,
         previousActorId: receipt.actorId, previousContactAt: receipt.contactAuthorizedAt, previousFaceHash: prior.faceHash,
       }] }, folioRedirect: { ...transfer, status: "CANCELLED", cancelledAt: now },
