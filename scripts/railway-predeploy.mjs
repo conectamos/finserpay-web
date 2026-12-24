@@ -1,6 +1,19 @@
 // This override is scoped to one explicitly selected release commit. A typo or
 // stale flag must stop the deployment before the general financial hooks run.
 const claimsOnlyCommit = process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT;
+const aucoAdminReviewCommit = process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT;
+if (aucoAdminReviewCommit) {
+  if (!/^[a-f0-9]{40}$/.test(aucoAdminReviewCommit) || aucoAdminReviewCommit !== process.env.RAILWAY_GIT_COMMIT_SHA ||
+      !/^[a-f0-9]{40}$/.test(claimsOnlyCommit ?? "")) {
+    throw new Error("La publicación de revisión AUCO no corresponde al commit autorizado.");
+  }
+  const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+  await verifyClaimsRelease();
+  const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+  await verifyAucoAdminReviewRelease();
+  console.log("Esquemas administrativos verificados en modo lectura. Ejecuciones financieras bloqueadas.");
+  process.exit(0);
+}
 if (claimsOnlyCommit) {
   if (!/^[a-f0-9]{40}$/.test(claimsOnlyCommit) || claimsOnlyCommit !== process.env.RAILWAY_GIT_COMMIT_SHA) {
     throw new Error("La publicación administrativa no corresponde al commit autorizado.");

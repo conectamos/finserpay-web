@@ -111,6 +111,7 @@ COPY --from=builder \
   /app/scripts/ensure-whatsapp-automation-meta-schema.mjs \
   /app/scripts/railway-predeploy.mjs \
   /app/scripts/verify-fianza-registry-release.mjs \
+  /app/scripts/verify-auco-admin-review-release.mjs \
   /app/scripts/setup-auco-webhook.sql \
   /app/scripts/setup-auco-factory.sql \
   /app/scripts/setup-auco-reissue.sql \
