@@ -32,7 +32,7 @@ export function claimsReleaseDatabaseUrl(env) {
   return env.FINSER_CLAIMS_DATABASE_URL;
 }
 
-export async function verifyClaimsRelease(env = process.env, createClient = config => new Client(config)) {
+export async function verifyClaimsRelease(env = process.env, createClient = config => new Client(config), { verifyInitialBatch = true } = {}) {
   const connectionString = claimsReleaseDatabaseUrl(env);
   const client = createClient({ connectionString, connectionTimeoutMillis: 10_000 });
   let begun = false;
@@ -102,6 +102,14 @@ export async function verifyClaimsRelease(env = process.env, createClient = conf
       JOIN public."Sede" s ON s.id=u."sedeId" JOIN public."Aliado" a ON a.id=s."aliadoId"
       WHERE u.activo AND s.activa AND a.activo AND upper(trim(r.nombre))='ADMIN'
         AND upper(trim(a.codigo))='FINSERPAY' LIMIT 0`);
+
+    // Later releases outside the claims workflow validate its schema and write
+    // protections without requiring the original commercial batch to stay frozen.
+    if (verifyInitialBatch === false) {
+      await client.query("COMMIT");
+      begun = false;
+      return { schemaVerified: true };
+    }
 
     const { rows: [batch] } = await client.query(`
       SELECT r.version, r.loaded_version, r.load_kind,

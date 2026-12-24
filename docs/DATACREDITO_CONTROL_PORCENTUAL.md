@@ -110,6 +110,17 @@ La prueba nativa inicia su propio clúster temporal en 127.0.0.1, ensaya la actu
 
 ## Ventana nocturna propuesta
 
+Cuando la publicación general está limitada por las autorizaciones de
+reclamaciones y de revisión AUCO, preparar exclusivamente este esquema con
+`FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT`, establecido en el SHA
+completo de la revisión que se va a publicar en `finserpay-web`. Este modo
+verifica en solo lectura los permisos y esquemas administrativos existentes,
+aplica en una transacción únicamente el bloque porcentual de DataCrédito y
+comprueba el catálogo resultante. Conserva los indicadores anteriores y evita
+los demás procedimientos de predeploy. El SHA debe corresponder a la revisión
+autorizada; cualquier publicación posterior requiere revisar el indicador de
+acuerdo con su alcance.
+
 **Antes de autorizar**
 
 1. Comparar la revisión que está en servicio con el cambio revisado, identificar la imagen estable previa y el responsable de reversión. Ensayar la versión anterior y la nueva en un entorno separado con esquema representativo y datos anonimizados. Probar restauración y medir tiempos de bloqueos.

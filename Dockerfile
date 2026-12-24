@@ -62,6 +62,7 @@ COPY --from=builder \
   /app/scripts/setup-datacredito.sql \
   /app/scripts/ensure-iphone-identity-evidence-column.mjs \
   /app/scripts/ensure-datacredito-schema.mjs \
+  /app/scripts/ensure-datacredito-percentage-authorization-schema.mjs \
   /app/scripts/ensure-credit-amortization-schema.mjs \
   /app/scripts/ensure-credit-principal-payment-schema.mjs \
   /app/scripts/credit-principal-payment-schema.mjs \

@@ -11,6 +11,7 @@ import { createJiti } from "jiti";
 import { Pool, Client } from "pg";
 import ts from "typescript";
 import { syncDataCreditoBranchDailyQuotaUsage } from "../lib/datacredito/branch-quota.ts";
+import { ensureDataCreditoPercentageAuthorizationSchema } from "../scripts/ensure-datacredito-percentage-authorization-schema.mjs";
 
 const load = createJiti(import.meta.url, { fsCache: false });
 const { readPercentageIntake, capturePercentageSettings, assignPercentageSlot, linkPercentageAttempt, findPercentageRejection,
@@ -148,6 +149,12 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
     const previous = await legacy();
     assert.equal(previous.length,1);
     for (let pass=0;pass<2;pass++) {
+      await ensureDataCreditoPercentageAuthorizationSchema({
+        DATABASE_URL: `postgresql://control_test@127.0.0.1:${server.port}/upgrade_isolated`,
+      });
+      assert.deepEqual(await legacy(),previous.map(row => ({...row,
+        percentageSolicitudId:null,percentageUnitPriceCop:null,percentageTracked:null,
+      })));
       await upgrade.query(setup);
       assert.deepEqual(await legacy(),previous.map(row => ({...row,
         percentageSolicitudId:null,percentageUnitPriceCop:null,percentageTracked:null,

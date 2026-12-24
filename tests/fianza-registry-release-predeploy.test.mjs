@@ -65,3 +65,23 @@ test("the initial batch and write restrictions are verified read-only before dep
     assert.deepEqual(fixture.calls.slice(-2), ["ROLLBACK", "end"]);
   }
 });
+
+test("schema-only verification retains claims write protections and does not require the initial commercial batch", async () => {
+  const changed = syntheticClient({ excluded: 0 });
+  const result = await verifyClaimsRelease(env, changed.create, { verifyInitialBatch: false });
+  assert.deepEqual(result, { schemaVerified: true });
+  assert.match(changed.calls[0], /READ ONLY/);
+  assert.ok(changed.calls.some(sql => sql.includes("pg_auth_members")));
+  assert.ok(changed.calls.some(sql => sql.includes("pg_trigger")));
+  assert.ok(changed.calls.some(sql => sql.includes("pg_constraint")));
+  assert.ok(changed.calls.some(sql => sql.includes("Usuario")));
+  assert.ok(changed.calls.every(sql => !sql.includes("excluded_settled")));
+  assert.deepEqual(changed.calls.slice(-2), ["COMMIT", "end"]);
+
+  const restricted = syntheticClient({ badWrites: true });
+  await assert.rejects(verifyClaimsRelease(env, restricted.create, { verifyInitialBatch: false }), /permisos de escritura/i);
+  assert.deepEqual(restricted.calls.slice(-2), ["ROLLBACK", "end"]);
+  const defaultMode = syntheticClient({ excluded: 0 });
+  await assert.rejects(verifyClaimsRelease(env, defaultMode.create), /lote inicial/i);
+  assert.ok(defaultMode.calls.some(sql => sql.includes("excluded_settled")));
+});
