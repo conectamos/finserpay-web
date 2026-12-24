@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, finalFaceNameParts, matchesAdministrativeFace, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview } from "./record";
+import { areReactivationRejectNotices, digest, finalFaceNameParts, matchesAdministrativeFace, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview, type ReactivationRejectNotice } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -21,6 +21,7 @@ type Port={
   reportContactMismatch?:()=>void;
   originalIdentity?:typeof originalIdentityProof;
   finishConfirmed?:(row:Row)=>Promise<boolean>;
+  reactivationNotices?:ReactivationRejectNotice[];
   recheckedBy?:number;
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
@@ -321,7 +322,8 @@ export async function transition(input:{
   if(row.state!=="SIGN_PENDING") return current();
   const {original,signature}=receipt;
   if(!original||!signature||!receipt.identityAt) return move("REVIEW");
-  const result=await readProvider(ports.api.getDocument({...person,...signature,phone,email:receipt.email,originalSha256:original.sha}));
+  const result=await readProvider(ports.api.getDocument({...person,...signature,phone,email:receipt.email,originalSha256:original.sha,
+    ...(ports.reactivationNotices?{forReactivation:true}:{})}));
   if(!result)return current();
   if (whatsapp && result.signerId) {
     if (!/^[\w-]{2}$/.test(result.signerId) || (signature.signerId && signature.signerId!==result.signerId)) return move("REVIEW");
@@ -330,7 +332,9 @@ export async function transition(input:{
       await move("SIGN_PENDING");
     }
   }
-  if(["BLOCK","REJECT"].includes(result.signerStatus)||["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED");
+  const staleRejection=!!ports.reactivationNotices && result.status==="FINISH" && result.signerStatus==="REJECT";
+  if(result.signerStatus==="BLOCK" || (result.signerStatus==="REJECT" && !staleRejection) ||
+      ["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED");
   if(result.status==="REVIEW"||result.signerStatus==="REVIEW") return move("REVIEW");
   const wait=async()=>{
     if(!receipt.verifyingSince) {
@@ -340,13 +344,28 @@ export async function transition(input:{
     return Date.now()-receipt.verifyingSince>10*60000?move("REVIEW"):current();
   };
   if(result.status==="CREATED"&&result.signerStatus!=="FINISH"&&!receipt.verifyingSince) return mobile?frame():current();
-  if(result.status!=="FINISH"||result.signerStatus!=="FINISH"||!result.url)return wait();
+  if(result.status!=="FINISH"||(result.signerStatus!=="FINISH"&&!staleRejection)||!result.url)return wait();
   if (!signature.signerId) return wait();
   const trail=await readProvider(ports.api.getRoadmap({...signature,...channel,
     ...(whatsapp && ports.finishConfirmed ? {identityAt:receipt.identityAt} : {})}));
   if(!trail)return current();
   if(trail.review)return move("REVIEW");
   if(!trail.signed)return wait();
+  if (ports.reactivationNotices || trail.reactivatedAt!==undefined) {
+    const {rejectedAt,lastRejectedAt,reactivatedAt,notifiedAt,readAt,signedAt}=trail;
+    const notices=ports.reactivationNotices;
+    if (!notices || !trail.priorRejection || !areReactivationRejectNotices(row,receipt,notices) || !whatsapp ||
+        (result.hash!==undefined && !/^[a-zA-Z0-9_+/=-]{1,256}$/.test(result.hash)) ||
+        (result.signerStatus!=="FINISH" && result.signerStatus!=="REJECT") ||
+        !rejectedAt || !lastRejectedAt || !reactivatedAt || !notifiedAt || !readAt || !signedAt ||
+        !(receipt.identityAt<rejectedAt && rejectedAt<=lastRejectedAt && lastRejectedAt<reactivatedAt &&
+          reactivatedAt<notifiedAt && notifiedAt<readAt && readAt<signedAt) ||
+        (notices.length===1)!==(rejectedAt===lastRejectedAt) || notices.some(notice=>
+          notice.noticeAt<rejectedAt-60_000 || notice.noticeAt>reactivatedAt+60_000)) return move("REVIEW");
+    receipt.signatureReactivation={notices,sourceRevision:row.revision,rejectedAt,lastRejectedAt,reactivatedAt,
+      notifiedAt,readAt,signedAt,providerSignerStatus:result.signerStatus,
+      ...(result.hash?{providerDocumentHash:result.hash}:{})};
+  }
   if(trail.priorRejection) {
     const {rejectedAt,readAt,signedAt}=trail;
     if(!whatsapp || !ports.finishConfirmed || !rejectedAt || !readAt || !signedAt ||

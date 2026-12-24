@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { areReactivationRejectNotices, digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -149,8 +149,29 @@ export async function administrativeFaceNoticesClear(db:Db,row:Row) {
   return notice?.ok===true;
 }
 
+export async function reactivationRejectNotices(db:Db,row:Row,receipt:Receipt):Promise<ReactivationRejectNotice[]|null> {
+  if (!row.docHash || !receipt.signature) return null;
+  const notices=await db.$queryRawUnsafe<Array<{eventKey:string; status:ReactivationRejectNotice["status"]; noticeAt:Date}>>(`
+    SELECT "eventKey",status,date_trunc('milliseconds',"receivedAt") AS "noticeAt"
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1 AND "needsReview"
+      AND kind='document' AND finished IS NULL ORDER BY "eventKey"`,row.docHash);
+  const normalized=notices.map(raw=>({eventKey:raw.eventKey,status:raw.status,noticeAt:raw.noticeAt.getTime()}));
+  return areReactivationRejectNotices(row,receipt,normalized)?normalized:null;
+}
+
+export async function hasReactivationFinish(db:Db,row:Row,proof:NonNullable<Receipt["signatureReactivation"]>) {
+  if (!row.docHash) return false;
+  const eventKey=digest(JSON.stringify(["auco-v1","document",row.docHash,"FINISH",null,"",false]));
+  const [notice]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$1
+      AND kind='document' AND status='FINISH' AND finished IS NULL AND NOT "needsReview"
+      AND "eventKey"=$2 AND "receivedAt">=$3::timestamptz) AS ok`,
+    row.docHash,eventKey,new Date(proof.signedAt-60_000));
+  return notice?.ok===true;
+}
+
 export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"],
-  administrativeFace?:Receipt["administrativeFace"]) {
+  administrativeFace?:Receipt["administrativeFace"],reactivation?:ReactivationRejectNotice[]) {
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
@@ -236,9 +257,25 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
     if (prior?.ok!==true) return true;
   }
   if (administrativeFace && ((restart && !restart.manualMismatch) || redirect || !await administrativeFaceNoticesClear(db,row))) return true;
+  if (!reactivation) {
+    const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
+      SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
+        AND "processHash" IN ($1::text,$2::text)) AS alert`,administrativeFace ? null : row.faceHash,row.docHash);
+    return item?.alert!==false;
+  }
   const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
-      AND "processHash" IN ($1::text,$2::text)) AS alert`,administrativeFace ? null : row.faceHash,row.docHash);
+      AND "processHash" IN ($1::text,$2::text)
+      AND NOT ("processHash"=$2 AND kind='document' AND finished IS NULL
+        AND EXISTS (SELECT 1 FROM jsonb_to_recordset($3::jsonb) AS prior("eventKey" text,status text,"noticeAt" timestamptz)
+          WHERE prior.status="AucoWebhookInbox".status AND prior."eventKey"="AucoWebhookInbox"."eventKey"
+            AND prior."noticeAt"=date_trunc('milliseconds',"AucoWebhookInbox"."receivedAt"))))
+    OR EXISTS (SELECT 1 FROM jsonb_to_recordset($3::jsonb) AS prior("eventKey" text,status text,"noticeAt" timestamptz)
+      WHERE NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=$2 AND w."needsReview"
+        AND w.kind='document' AND w.status=prior.status AND w.finished IS NULL AND w."eventKey"=prior."eventKey"
+        AND date_trunc('milliseconds',w."receivedAt")=prior."noticeAt")) AS alert`,
+    administrativeFace ? null : row.faceHash,row.docHash,
+    JSON.stringify((reactivation??[]).map(item=>({...item,noticeAt:new Date(item.noticeAt)}))));
   return item?.alert!==false;
 }
 
@@ -255,7 +292,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
+  if (lock && (receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
       receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
@@ -275,7 +312,9 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
-    await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace)) return empty;
+    (receipt.signatureReactivation && (!matchesSignatureReactivation(row,receipt) ||
+      !await hasReactivationFinish(db,row,receipt.signatureReactivation))) ||
+    await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
       SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"

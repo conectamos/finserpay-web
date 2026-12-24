@@ -703,6 +703,60 @@ test("un rechazo previo solo admite lectura y firma inequívocas posteriores del
   assert.equal((await client.getRoadmap(args)).review,true);
 });
 
+test("reactiva un folio rechazado dos veces solo con evento de archivo y recordatorio del mismo WhatsApp", async()=>{
+  const {client,roadmap,document}=mock();
+  const identityAt=Date.parse("2026-01-01T10:30:00Z");
+  const args={...whatsappDoc,identityAt};
+  const actions=["NOTIFICATION_SIGN","PARTICIPANT_REJECT","PARTICIPANT_REJECT","REACTIVATION_SIGN",
+    "REMINDER_SIGN","PARTICIPANT_READ","PARTICIPANT_SIGN"];
+  const log=actions.map((action,i)=>({
+    action,participant:i===3?"ARCHIVE":doc.signerId,platform:i===3?"ARCHIVE":"WHATSAPP",
+    by:i===3?keys.creator:contact.phone.slice(1),timestamp:new Date(identityAt+(i+1)*1000).toISOString(),
+  }));
+  roadmap.participants[0].phone=contact.phone;
+  roadmap.activityLog=log;
+  const result=await client.getRoadmap(args);
+  assert.equal(result.signed,true);
+  assert.equal(result.priorRejection,true);
+  assert.equal(result.rejectedAt,identityAt+2000);
+  assert.equal(result.lastRejectedAt,identityAt+3000);
+  assert.equal(result.reactivatedAt,identityAt+4000);
+  assert.equal(result.notifiedAt,identityAt+5000);
+  assert.equal(result.readAt,identityAt+6000);
+  assert.equal(result.signedAt,identityAt+7000);
+  for (const patch of [
+    {by:"otra@demo.local"},{platform:"WHATSAPP"},{participant:doc.signerId},{signals:[{severity:"BLOCK"}]},
+  ]) {
+    roadmap.activityLog=log.map((event,i)=>i===3?{...event,...patch}:event);
+    assert.equal((await client.getRoadmap(args)).review,true);
+  }
+  for (const change of [
+    log.slice(0,-1),log.filter((_,i)=>i!==3),log.filter((_,i)=>i!==4),
+    [...log.slice(0,4),log[3],...log.slice(4)],
+    log.map((event,i)=>i===4?{...event,by:"+573000000011"}:event),
+    log.map((event,i)=>i===5?{...event,participant:"BB"}:event),
+    log.map((event,i)=>i===6?{...event,action:"UPDATE_SIGNER"}:event),
+  ]) {
+    roadmap.activityLog=change;
+    assert.equal((await client.getRoadmap(args)).signed,false);
+  }
+  roadmap.activityLog=log;
+  roadmap.participants[0].status="REJECT";
+  assert.equal((await client.getRoadmap(args)).review,true);
+  delete roadmap.participants[0].status;
+  await client.uploadDocument(whatsappUpload);
+  assert.equal((await client.getDocument({...whatsappDoc,forReactivation:true})).status,"FINISH");
+  document.hash="synthetic-final-hash";
+  document.signProfile[0].status="REJECT";
+  const stale=await client.getDocument({...whatsappDoc,forReactivation:true});
+  assert.equal(stale.signerStatus,"REJECT");
+  assert.equal(stale.url,url);
+  assert.equal(stale.hash,document.hash);
+  assert.equal((await client.getDocument(whatsappDoc)).url,undefined);
+  document.signals=[{severity:"ALERT"}];
+  await assert.rejects(client.getDocument({...whatsappDoc,forReactivation:true}),/AUCO_MISMATCH/);
+});
+
 test("solo producción habilitada en el servicio web, incluso al reutilizar el cliente", async () => {
   for (const override of [
     { NODE_ENV: "development" }, { RAILWAY_ENVIRONMENT_NAME: "staging" },

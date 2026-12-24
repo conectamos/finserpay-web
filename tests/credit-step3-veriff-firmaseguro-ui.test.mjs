@@ -47,7 +47,9 @@ test("el modal QR mantiene una sola ventana accesible y sólo muestra progreso c
 });
 test("el paso de AUCO excluye los dos proveedores anteriores y usa la asignación del servidor", async () => {
   const source = await readProjectFile("app/dashboard/creditos/credit-factory-console.tsx");
-  const step = sourceBetween(source, "{wizardStep === 4 && provider.waiting && (", "{wizardStep === 4 && legacyAllowed && (");
+  const step = sourceBetween(source, "{(wizardStep === 4 || (wizardStep === 5 && provider.error)) && provider.waiting && (", "{wizardStep === 4 && legacyAllowed && (");
+  assert.match(step, /role="status"[\s\S]*provider.error \? \([\s\S]*\{provider.error\}[\s\S]*onClick=\{provider.retry\}/);
+  assert.match(step, /Consultar nuevamente/);
   assert.match(step, /wizardStep === 4 && !provider.waiting && auco && draftId/);
   assert.match(step, /<AucoDraftPanel key=\{draftId\} draftId=\{draftId\} summary=\{auco\} onChange=\{provider.update\}/);
   assert.doesNotMatch(step, /VeriffIdentityDialog|handleFirmaSeguroStepReady/);

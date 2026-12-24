@@ -7,6 +7,15 @@ export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FAC
 type Grant = { hash: string; expires: number };
 export type PortalFaceProof = { digest: string; firstAttemptAt: number; lastAttemptAt: number };
 export type PdfReview = "DOWNLOAD" | "INTEGRITY" | "CERTIFICATE_LAYOUT";
+export type ReactivationRejectNotice = {
+  eventKey: string; status: "REJECT" | "REJECTED"; noticeAt: number;
+};
+export type SignatureReactivation = {
+  notices: ReactivationRejectNotice[];
+  sourceRevision: number; rejectedAt: number; lastRejectedAt: number; reactivatedAt: number; notifiedAt: number;
+  readAt: number; signedAt: number;
+  providerSignerStatus: "FINISH" | "REJECT"; providerDocumentHash?: string;
+};
 export type Receipt = {
   fingerprint: string;
   startedAt: number;
@@ -125,6 +134,7 @@ export type Receipt = {
   recheckedBy?: number;
   priorRejection?: boolean;
   signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };
+  signatureReactivation?: SignatureReactivation;
   signed?: { bytes: string; sha: string; at: number };
   verifyingSince?: number;
   polledAt?: number;
@@ -136,6 +146,37 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export function isReactivationRejectNotice(row:Row, receipt:Receipt, notice:ReactivationRejectNotice) {
+  const signature=receipt.signature;
+  return !!signature && !!row.docHash && digest("document:"+signature.code)===row.docHash &&
+    /^[\w-]{2}$/.test(signature.signerId) && ["REJECT","REJECTED"].includes(notice.status) &&
+    Number.isSafeInteger(notice.noticeAt) && notice.noticeAt>0 &&
+    ["",signature.signerId].some(participant=>notice.eventKey===digest(JSON.stringify(
+      ["auco-v1","document",row.docHash,notice.status,null,participant,true])));
+}
+
+export function areReactivationRejectNotices(row:Row,receipt:Receipt,notices:ReactivationRejectNotice[]) {
+  return Array.isArray(notices) && notices.length>=1 && notices.length<=2 &&
+    new Set(notices.map(notice=>notice.status)).size===notices.length &&
+    notices.every(notice=>isReactivationRejectNotice(row,receipt,notice));
+}
+
+export function matchesSignatureReactivation(row:Row,receipt:Receipt) {
+  const proof=receipt.signatureReactivation, timeline=receipt.signatureTimeline;
+  if (!proof || !timeline || !receipt.priorRejection || !receipt.signed || !receipt.identityAt ||
+      receipt.channel!=="whatsapp" || receipt.identityRejection || !areReactivationRejectNotices(row,receipt,proof.notices) ||
+      !["FINISH","REJECT"].includes(proof.providerSignerStatus) ||
+      (proof.providerDocumentHash!==undefined && !/^[a-zA-Z0-9_+/=-]{1,256}$/.test(proof.providerDocumentHash)) ||
+      row.revision!==proof.sourceRevision+1 || !Number.isSafeInteger(proof.sourceRevision) ||
+      ![proof.rejectedAt,proof.lastRejectedAt,proof.reactivatedAt,proof.notifiedAt,proof.readAt,proof.signedAt].every(Number.isSafeInteger)) return false;
+  return receipt.identityAt<proof.rejectedAt && proof.rejectedAt<=proof.lastRejectedAt && proof.lastRejectedAt<proof.reactivatedAt &&
+    (proof.notices.length===1)===(proof.rejectedAt===proof.lastRejectedAt) &&
+    proof.reactivatedAt<proof.notifiedAt && proof.notifiedAt<proof.readAt && proof.readAt<proof.signedAt &&
+    proof.signedAt<=receipt.signed.at+60_000 && proof.notices.every(notice=>
+      notice.noticeAt>=proof.rejectedAt-60_000 && notice.noticeAt<=proof.reactivatedAt+60_000) &&
+    timeline.rejectedAt===proof.rejectedAt &&
+    timeline.readAt===proof.readAt && timeline.signedAt===proof.signedAt;
+}
 const canonicalNamePart = (value: unknown) => typeof value === "string"
   ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";
 
