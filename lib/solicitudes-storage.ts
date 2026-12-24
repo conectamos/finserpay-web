@@ -42,6 +42,7 @@ import {
   SOLICITUD_STATE_LABELS,
   SOLICITUD_WITHDRAWAL_REASON_MAX,
   canonicalSolicitudDocumentKey,
+  canAuthorizeProtectedWithdrawal,
   canRequestProtectedSolicitudWithdrawal,
   canSeeSensitiveSolicitudData,
   getSolicitudActions,
@@ -55,6 +56,7 @@ import {
   resolveSolicitudStage,
   selectCanonicalSolicitudesByDocument,
   SolicitudCanonicalMutationError,
+  type ProtectedWithdrawalApprover,
   type SolicitudFilterState,
   type SolicitudFilters,
   type SolicitudOwnership,
@@ -104,6 +106,7 @@ type SolicitudRow = {
   manualSaleAuthorizationId?: string | null;
   dataCreditoAssessmentId?: string | null;
   aucoPhase: string | null;
+  aucoHasDocument?: boolean;
   aucoUpdatedAt: Date | string | null;
   aucoCompletedAt: Date | string | null;
   veriffStatus: string | null;
@@ -2038,14 +2041,14 @@ export class SolicitudWithdrawalError extends Error {
 function protectedWithdrawalConflict() {
   return new SolicitudWithdrawalError(
     "SOLICITUD_DESISTIMIENTO_RESTRINGIDO",
-    "La solicitud ya llegó a Identidad y firma. Solo Administración Central puede autorizar el desistimiento excepcional."
+    "La solicitud ya llegó a Identidad y firma. Un analista o Administración Central debe autorizar el desistimiento excepcional."
   );
 }
 
 function pendingWithdrawalConflict() {
   return new SolicitudWithdrawalError(
     "SOLICITUD_DESISTIMIENTO_PENDIENTE",
-    "La solicitud está detenida por desistimiento. Administración Central debe revisarla."
+    "La solicitud está detenida por desistimiento. Un analista o Administración Central debe revisarla."
   );
 }
 
@@ -2176,12 +2179,35 @@ export async function requestProtectedSolicitudWithdrawal(input: {
   });
 }
 
-export async function desistProtectedSolicitudAsCentralAdmin(input: {
+// La consulta del centro de firmas nunca inicializa esquemas, vence solicitudes
+// ni consulta al proveedor. El cierre vuelve a verificar al actor y al borrador.
+export async function readAucoWithdrawalStatus(viewer: SolicitudViewer, draftId: number) {
+  if (!canAuthorizeProtectedWithdrawal(viewer.kind) || !Number.isSafeInteger(viewer.userId) || viewer.userId <= 0 ||
+      !Number.isSafeInteger(draftId) || draftId <= 0 || draftId > 2147483647) return null;
+  const [row] = await prisma.$queryRawUnsafe<Array<{ status: "OPEN" | "PAUSED" | "WITHDRAWN" | null }>>(
+    `SELECT CASE
+       WHEN d."estado" = 'CERRADO' AND d."closedReason" = 'DESISTIDA'
+         AND a."actorId" = d."desistedByUserId"
+         AND a."createdAt"::timestamptz(3) = d."closedAt"::timestamptz(3) THEN 'WITHDRAWN'
+       WHEN d."estado" = 'ABIERTO' AND a."draftId" IS NULL
+         THEN CASE WHEN d."withdrawalRequestedAt" IS NULL THEN 'OPEN' ELSE 'PAUSED' END
+       END AS status
+     FROM public."CreditoBorrador" d
+     JOIN public."AucoFactoryProcess" p ON p."draftId" = d."id"
+     LEFT JOIN public."SolicitudWithdrawalAudit" a ON a."draftId" = d."id" AND a."action" = 'WITHDRAWN'
+     WHERE d."id" = $1 AND d."creditoId" IS NULL
+       AND (d."identitySigningReachedAt" IS NOT NULL OR d."currentStep" >= 4)`, draftId
+  );
+  return row?.status ?? null;
+}
+
+export async function authorizeProtectedSolicitudWithdrawal(input: {
   solicitudId: number;
   userId: number;
+  actorKind: ProtectedWithdrawalApprover;
   reason: string;
 }) {
-  const reason = input.reason.trim();
+  const reason = typeof input.reason === "string" ? input.reason.trim() : "";
   if (!reason || reason.length > SOLICITUD_WITHDRAWAL_REASON_MAX) {
     throw new SolicitudWithdrawalError(
       "SOLICITUD_DESISTIMIENTO_MOTIVO_REQUERIDO",
@@ -2189,7 +2215,8 @@ export async function desistProtectedSolicitudAsCentralAdmin(input: {
       400
     );
   }
-  if (!Number.isSafeInteger(input.solicitudId) || input.solicitudId <= 0 ||
+  if (!canAuthorizeProtectedWithdrawal(input.actorKind) ||
+      !Number.isSafeInteger(input.solicitudId) || input.solicitudId <= 0 ||
       !Number.isSafeInteger(input.userId) || input.userId <= 0) {
     throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Acción no autorizada", 403);
   }
@@ -2203,28 +2230,33 @@ export async function desistProtectedSolicitudAsCentralAdmin(input: {
         INNER JOIN "Aliado" aliado ON aliado."id" = sede."aliadoId"
         WHERE usuario."id" = $1 AND usuario."activo" = TRUE
           AND sede."activa" = TRUE AND aliado."activo" = TRUE
-          AND upper(btrim(rol."nombre")) = 'ADMIN' AND upper(btrim(aliado."codigo")) = 'FINSERPAY'
+          AND upper(btrim(rol."nombre")) = $2 AND upper(btrim(aliado."codigo")) = 'FINSERPAY'
         FOR SHARE OF usuario, rol, sede, aliado
       `,
-      input.userId
+      input.userId,
+      input.actorKind === "APPROVAL_ANALYST" ? "ANALISTA_APROBACION" : "ADMIN"
     );
     if (!actor) {
-      throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Solo Administración Central puede autorizar este desistimiento", 403);
+      throw new SolicitudWithdrawalError("SOLICITUD_NO_AUTORIZADA", "Se requiere la cuenta personal de un analista o de Administración Central.", 403);
     }
     const target = await lockProtectedWithdrawalTarget(transaction, input.solicitudId);
     if (!target) return { changed: false, identityReleased: false };
     await assertProtectedClosureNotInFlight(transaction, input.solicitudId);
     await recordProtectedWithdrawal(transaction, { ...input, action: "WITHDRAWN", reason });
-    await transaction.$executeRawUnsafe(
+    const closed = await transaction.$executeRawUnsafe(
       `
         UPDATE "CreditoBorrador"
         SET "estado" = 'CERRADO', "closedReason" = 'DESISTIDA', "closedAt" = CURRENT_TIMESTAMP,
             "updatedAt" = CURRENT_TIMESTAMP, "desistedByUserId" = $2, "desistedBySellerId" = NULL
-        WHERE "id" = $1
+        WHERE "id" = $1 AND "estado" = 'ABIERTO' AND "creditoId" IS NULL
+          AND ("identitySigningReachedAt" IS NOT NULL OR "currentStep" >= 4)
       `,
       input.solicitudId,
       input.userId
     );
+    if (closed !== 1) {
+      throw new SolicitudWithdrawalError("SOLICITUD_NO_DISPONIBLE", "La solicitud ya no está disponible para desistir.");
+    }
     const blocker = await findBlockingSolicitudByDocument(transaction, target.document);
     return { changed: true, identityReleased: !blocker };
   });
@@ -2869,7 +2901,7 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         ${activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "manualSaleAuthorized",
         d."manualSaleAuthorizationId"::text AS "manualSaleAuthorizationId",
         dc."id"::text AS "dataCreditoAssessmentId",
-        auco.phase AS "aucoPhase", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
+        auco.phase AS "aucoPhase", auco."hasDocument" AS "aucoHasDocument", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
         firma."updatedAt" AS "firmaUpdatedAt",
@@ -2936,7 +2968,7 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
         s."nombre" AS "sedeNombre", a."nombre" AS "aliadoNombre",
         dc."status" AS "dataCreditoStatus", dc."errorCode" AS "dataCreditoErrorCode",
         dc."updatedAt" AS "dataCreditoUpdatedAt",
-        auco.phase AS "aucoPhase", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
+        auco.phase AS "aucoPhase", auco."hasDocument" AS "aucoHasDocument", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
         veriff."status" AS "veriffStatus", veriff."updatedAt" AS "veriffUpdatedAt",
         firma."status" AS "firmaStatus", firma."lastError" AS "firmaLastError",
         firma."updatedAt" AS "firmaUpdatedAt", c."deliverableReady",
@@ -3050,7 +3082,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
       ? {
           key: "AUCO_FACE",
           label: "Validación facial de AUCO",
-          status: rejectedIdentity ? "Rechazada" : review ? "Requiere revisión" : approved ? "APPROVED" : "PENDING",
+          status: rejectedIdentity ? "Rechazada" : review && row.aucoHasDocument ? "Validación registrada" : review ? "Requiere revisión" : approved ? "APPROVED" : "PENDING",
           at: rejectedIdentity || phase === "FACE_APPROVED" || phase === "FACE_PENDING" ? toIso(row.aucoUpdatedAt) : null,
         }
       : row.veriffStatus
@@ -3065,7 +3097,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
       ? {
           key: "AUCO_SIGNATURE",
           label: "Firma de AUCO",
-          status: rejectedIdentity ? "No enviada" : review ? "Requiere revisión" : phase === "SIGNED" ? "SIGNED" : phase === "SIGN_PENDING" ? "SENT" : "PENDING",
+          status: rejectedIdentity ? "No enviada" : review && row.aucoHasDocument === false ? "Sin folio confirmado" : review ? "Requiere revisión" : phase === "SIGNED" ? "SIGNED" : phase === "SIGN_PENDING" ? "SENT" : "PENDING",
           at: phase === "SIGNED" ? toIso(row.aucoCompletedAt) : phase === "SIGN_PENDING" ? toIso(row.aucoUpdatedAt) : null,
         }
       : row.firmaStatus
@@ -3326,7 +3358,8 @@ export async function listSolicitudes(input: {
       )
     : null;
   const canonicalRows = selectCanonicalSolicitudesByDocument(rawRows);
-  const selectedRows = input.viewer.kind === "CENTRAL_ADMIN"
+  const canAuthorize = canAuthorizeProtectedWithdrawal(input.viewer.kind);
+  const selectedRows = canAuthorize
     ? [...new Set([...canonicalRows, ...drafts.filter((row) => row.withdrawalPending)])]
     : canonicalRows;
   const all = selectedRows
@@ -3339,7 +3372,7 @@ export async function listSolicitudes(input: {
     )
     .sort(
       (left, right) =>
-        (input.viewer.kind === "CENTRAL_ADMIN"
+        (canAuthorize
           ? Number(right.item.withdrawalPending) - Number(left.item.withdrawalPending)
           : 0) ||
         String(right.item.operationAt || "").localeCompare(
@@ -3392,7 +3425,7 @@ export async function getSolicitudDetail(input: {
   const row = rows[0];
   if (!row) return null;
   const detail = serializeSolicitudRow(row, input.viewer);
-  if (input.viewer.kind !== "CENTRAL_ADMIN" || input.readOnly || row.source !== "DRAFT" || !row.withdrawalProtected) {
+  if (!canAuthorizeProtectedWithdrawal(input.viewer.kind) || input.readOnly || row.source !== "DRAFT" || !row.withdrawalProtected) {
     return detail;
   }
   const audit = await prisma.$queryRawUnsafe<Array<Omit<SolicitudWithdrawalAuditEntry, "createdAt"> & { createdAt: Date }>>(

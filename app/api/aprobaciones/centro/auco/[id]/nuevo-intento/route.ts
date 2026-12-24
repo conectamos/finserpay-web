@@ -8,7 +8,7 @@ import { getNominalApprovalWorkspaceSessionUser } from "@/lib/auth";
 import { origin } from "@/lib/auco/config";
 import { inspectAucoFaceRestart, restartAucoFace } from "@/lib/auco/face-restart";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
-import { isAdminRole } from "@/lib/roles";
+import { isAdminRole, isApprovalAnalystRole } from "@/lib/roles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,9 +18,10 @@ const invalid = () => new CreditApprovalError(
   "INVALID_REQUEST", "Confirma la solicitud y el destino antes de enviar otro intento.", 400,
 );
 
-async function isCentralAdmin(actorId: number) {
+async function canReviewReplacement(actorId: number) {
   const user = await getNominalApprovalWorkspaceSessionUser();
-  return !!user && user.id === actorId && isAdminRole(user.rolNombre) && isFinserPayCentralAlly(user.aliadoAccesoCodigo);
+  return !!user && user.id === actorId && isFinserPayCentralAlly(user.aliadoAccesoCodigo) &&
+    (isAdminRole(user.rolNombre) || isApprovalAnalystRole(user.rolNombre));
 }
 
 async function requestTarget(request: Request, context: Context) {
@@ -54,10 +55,12 @@ async function readConfirmation(request: Request, signature: boolean): Promise<{
     const count = Object.keys(data).length;
     if (typeof data.reason!=="string" && bytes>192) throw invalid();
     if (count === 2) return { proof: data.proof };
-    if (!signature && count === 3 && typeof data.reason === "string") {
+    if (!signature && (count === 3 || count === 5) && typeof data.reason === "string") {
       const reason=data.reason.trim();
       if(reason.length<8||reason.length>500||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(reason)) throw invalid();
-      return {proof:data.proof,reason};
+      if (count === 3) return {proof:data.proof,reason};
+      if (data.sameCustomer !== true || typeof data.alternatePhone !== "string" || !/^3\d{9}$/.test(data.alternatePhone)) throw invalid();
+      return {proof:data.proof, reason, alternatePhone:data.alternatePhone};
     }
     if (!signature && count === 3 && typeof data.confirmedFirstPaymentDate === "string" &&
         /^\d{4}-\d{2}-\d{2}$/.test(data.confirmedFirstPaymentDate)) {
@@ -84,7 +87,7 @@ export async function GET(request: Request, context: Context) {
       const { inspectAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await inspectAucoSignatureReminder(id, actor.id));
     }
-    return json(await inspectAucoFaceRestart(id, actor.id, await isCentralAdmin(actor.id)));
+    return json(await inspectAucoFaceRestart(id, actor.id, await canReviewReplacement(actor.id)));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }
@@ -102,12 +105,12 @@ export async function POST(request: Request, context: Context) {
       const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await sendAucoSignatureReminder(id, actor.id, proof));
     }
-    const central=await isCentralAdmin(actor.id);
+    const nominal=await canReviewReplacement(actor.id);
     if (reason!==undefined) {
-      if(!central) throw new CreditApprovalError("FORBIDDEN","Solo Administración Central puede autorizar este nuevo intento.",403);
-      return json(await restartAucoFace(id,actor.id,proof,alternatePhone,confirmedFirstPaymentDate,central,reason));
+      if(!nominal) throw new CreditApprovalError("FORBIDDEN","Usa una cuenta personal de analista o de Administración Central.",403);
+      return json(await restartAucoFace(id,actor.id,proof,alternatePhone,confirmedFirstPaymentDate,nominal,reason));
     }
-    return json(await restartAucoFace(id, actor.id, proof, alternatePhone, confirmedFirstPaymentDate,central));
+    return json(await restartAucoFace(id, actor.id, proof, alternatePhone, confirmedFirstPaymentDate,nominal));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }

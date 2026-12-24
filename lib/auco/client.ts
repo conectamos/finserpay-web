@@ -37,13 +37,14 @@ type DocumentResult = {
   status: "CREATED" | "FINISH" | "REJECTED" | "EXPIRED" | "REVIEW";
   signerStatus: "NOTIFICATION" | "REJECT" | "FINISH" | "BLOCK" | "PENDING" | "REVIEW";
   signerId?: string;
+  requireRoadmapPhone?: true;
   // Ephemeral, backend only. Never persist or expose these URLs to a client.
   url?: string;
   certificateUrl?: string;
   hash?: string;
 };
 export type HistoricalEmailSignatureProof = {
-  digest: string; notifiedAt: number; whatsappReadAt: number; remindedAt: number;
+  digest: string; notifiedAt: number; whatsappReadAt: number; remindedAt: number | null;
   updatedAt: number; signerUpdatedAt: number; readAt: number; signedAt: number;
 };
 export type EmailSignatureProof = {
@@ -133,7 +134,7 @@ function matchesSignerEmail(value: unknown, expected: string, whatsapp: boolean)
 }
 
 function checkSigner(profile: unknown, expected: Person & Contact & Delivery, primaryId?: string, pending = false,
-  historicalEmail = false) {
+  emailSignature = false) {
   const signer = only(profile);
   const whatsapp = expected.channel === "whatsapp";
   // When AUCO sends the invitation it can assign the id after the POST.
@@ -151,8 +152,8 @@ function checkSigner(profile: unknown, expected: Person & Contact & Delivery, pr
   if (whatsapp && (
       (signer.notification !== undefined && signer.notification !== true) ||
       (signer.otpCode !== undefined && signer.otpCode !== true) ||
-      (options.otpCode !== undefined && options.otpCode !== (historicalEmail?"email":"phone")) ||
-      (options.whatsapp !== undefined && options.whatsapp !== !historicalEmail) ||
+      (options.otpCode !== undefined && options.otpCode !== (emailSignature?"email":"phone")) ||
+      (options.whatsapp !== undefined && options.whatsapp !== !emailSignature) ||
       (options.both !== undefined && options.both !== false))) throw Error("AUCO_SIGNER_CONFIG");
   if ((signer.camera != null && signer.camera !== true) || (options.camera != null && options.camera !== "photo") ||
       (signer.identificationType != null && signer.identificationType !== "CC") ||
@@ -269,6 +270,26 @@ function finalApprovalNamesAgree(first: FinalApprovalName, last: FinalApprovalNa
     fullAgrees(first.value, last) && fullAgrees(last.value, first);
 }
 
+const noFaceIssues = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
+function quietFaceEvidence(value: Json) {
+  return value.alert == null && noFaceIssues(value.alerts) &&
+    (value.signals == null || (Array.isArray(value.signals) && value.signals.every(signal => {
+      if (!signal || typeof signal !== "object" || Array.isArray(signal)) return false;
+      const data = object(signal);
+      return data.severity === "INFO" && typeof data.code === "string" && !!data.code &&
+        data.code.trim() === data.code && data.alert == null && noFaceIssues(data.alerts) &&
+        noFaceIssues(data.errorMessages) && noFaceIssues(data.signals);
+    })));
+}
+
+function independentFaceReading(value: Json, input: FaceQuery, processName: unknown) {
+  const named = (field: unknown) => typeof field === "string" && !!field.trim();
+  return quietFaceEvidence(value) && noFaceIssues(value.errorMessages) &&
+    matchesOcrNumber(value.documentNumber, input.documentNumber) &&
+    (named(value.name) || named(value.fullName) || (named(value.givenNames) && named(value.surname))) &&
+    matchesOcrName(value, input.name, input.documentNumber, processName);
+}
+
 // The standard and analyst paths share the entire verification up to the OCR name.
 function faceEvidence(data: Json, documentNumber: string) {
   switch (data.status) {
@@ -285,10 +306,12 @@ function faceEvidence(data: Json, documentNumber: string) {
 
   const attempts = data.attempts.map(object);
   const approved = attempts.find(a => a.successful === true);
-  if (!approved || (approved.errorMessages != null &&
-      (!Array.isArray(approved.errorMessages) || approved.errorMessages.length)) ||
-      [data, ...attempts].some(({ signals }) => signals != null &&
-        (!Array.isArray(signals) || signals.some(s => object(s).severity !== "INFO")))) return "REVIEW";
+  if (!approved || attempts.length > 3 || !noFaceIssues(approved.errorMessages) ||
+      !noFaceIssues(data.errorMessages) || (data.finish !== undefined && data.finish !== true) ||
+      (data.finished !== undefined && data.finished !== true) ||
+      [data, ...attempts].some(item => !quietFaceEvidence(item) ||
+        [item.ocrData, item.identificationCardData].some(value => value != null &&
+          (!quietFaceEvidence(object(value)) || !noFaceIssues(object(value).errorMessages))))) return "REVIEW";
   // validationTypes is web-only. All three images must belong to the successful attempt.
   if (whatsapp && ![approved.identificationCardFront, approved.identificationCardBack, approved.photo]
     .every(hasFaceImage)) return "REVIEW";
@@ -418,7 +441,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       !matches(creator, mail) || creator.length > 254) throw Error("AUCO_KEY");
 
   async function request(path: "/veriface" | "/document/upload" | "/document" | "/document/roadmap" |
-    "/document/reminder" | "/document/cancel", input: string | Json) {
+    "/document/reminder" | "/document/reactivate" | "/document/cancel", input: string | Json) {
     requireProduction();
     const url = new URL(base + path);
     const read = typeof input === "string";
@@ -427,7 +450,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     let response: Response;
     try {
       response = await fetch(url, {
-        method: read ? "GET" : "POST", redirect: "error", cache: "no-store", credentials: "omit",
+        method: read ? "GET" : path === "/document/reactivate" ? "PUT" : "POST",
+        redirect: "error", cache: "no-store", credentials: "omit",
         signal: AbortSignal.timeout(20000),
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: read ? puk : prk },
         body: read ? undefined : JSON.stringify(input),
@@ -518,7 +542,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const { key, error } = object(value);
     if (key === "ID_FRONT" && error === "error_identification_not_identification") return key;
     if ((key === "ID_FRONT" || key === "ID_BACK") && error === "error_identification_not_document") return key;
-    if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces")) return key;
+    if (key === "FACE" && (error === "error_photo_not_face" || error === "error_multiple_faces" || error === "error_face_not_found")) return key;
     return null;
   }
 
@@ -548,14 +572,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   function finalFaceEvidence(data: Json, input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false, confirmedContact = false) {
     const latest = Date.now() + 60_000;
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
-    const informational = (value: unknown) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const { severity, code, alert, alerts } = object(value);
-      return severity === "INFO" && typeof code === "string" && !!code && code.trim() === code &&
-        alert == null && empty(alerts);
-    };
-    const quiet = (value: Json) => empty(value.alerts) && value.alert == null &&
-      (value.signals == null || (Array.isArray(value.signals) && value.signals.every(informational)));
+    const quiet = quietFaceEvidence;
     if (data.status !== "APPROVED" || (data.finish !== undefined && data.finish !== true) ||
         (data.finished !== undefined && data.finished !== true) ||
         (data.emailValidated != null && data.emailValidated !== "") || !quiet(data) || !empty(data.errorMessages) ||
@@ -576,7 +593,11 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     // the history, never substituted into the successful attempt as OCR.
     const prior = attempts.length === 2 ? attempts[0].attempt : null;
     const priorErrors = prior?.errorMessages;
-    const recapturedPair = requireCompleteCapture && confirmedContact && input.channel === "whatsapp" &&
+    // An unchanged WhatsApp uses the usual bound GET. A changed WhatsApp
+    // additionally requires the nominal reconciliation; mixed-risk restarts
+    // always require all three images on the successful attempt.
+    const unreadPrior = prior?.identificationCardData != null && object(prior.identificationCardData).documentNumber == null;
+    const recapturedPair = (requireCompleteCapture ? confirmedContact : unreadPrior) && input.channel === "whatsapp" &&
       (data.finish === true || data.finished === true) && prior?.successful === false &&
       Array.isArray(priorErrors) && priorErrors.length === 2 &&
       priorErrors.some(e => object(e).key === "ID_FRONT" && object(e).error === "error_identification_not_document") &&
@@ -587,7 +608,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       const paths = refs.map(value => { const url = new URL(String(value)); return url.origin + url.pathname; });
       if (new Set(paths).size !== paths.length) return null;
       captureRefs = ["contact-recapture-v1", ...paths];
-    } else if (requireCompleteCapture) {
+    } else if (requireCompleteCapture || recapturedPair) {
       const complete = faceEvidence(data,input.documentNumber);
       const photos = [success.attempt.identificationCardFront,success.attempt.identificationCardBack,success.attempt.photo];
       if ((data.code!==undefined && data.code!==input.code) || typeof complete === "string" || complete.approvedAt !== success.at || !photos.every(hasFaceImage)) return null;
@@ -600,8 +621,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (attempt.successful !== false || !Array.isArray(errors) || !errors.length ||
           !errors.every(value => {
             const error = object(value);
-            return quiet(error) && (captureError(error) !== null ||
-              (error.key === "FACE" && error.error === "error_face_not_found"));
+            return quiet(error) && empty(error.errorMessages) && captureError(error) !== null;
           })) return null;
       history.push([at, errors.map(value => {
         const error = object(value);
@@ -623,7 +643,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (value == null) return true;
       const reading = object(value);
       const ocr = readFinalApprovalName(reading);
-      return quiet(reading) && !!ocr && (reading.documentNumber == null || matchesOcrNumber(reading.documentNumber, input.documentNumber)) &&
+      return quiet(reading) && empty(reading.errorMessages) && !!ocr &&
+        (reading.documentNumber == null || matchesOcrNumber(reading.documentNumber, input.documentNumber)) &&
         finalApprovalNamesAgree(first, ocr) && finalApprovalNamesAgree(last, ocr);
     };
     if (![...finalReadings, data.identificationCardData, success.attempt.ocrData].every(corroboratesFinal)) return null;
@@ -637,7 +658,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         const reading = object(value);
         const unreadFront = field === "identificationCardData" && reading.documentNumber == null &&
           (recapturedPair || (failedCapture?.key === "ID_FRONT" && failedCapture.error === "error_identification_not_document"));
-        if (!quiet(reading) || (!unreadFront && !matchesOcrNumber(reading.documentNumber, input.documentNumber))) return null;
+        if (!quiet(reading) || !empty(reading.errorMessages) ||
+            (!unreadFront && !matchesOcrNumber(reading.documentNumber, input.documentNumber))) return null;
       }
     }
 
@@ -654,7 +676,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         (data.finish !== undefined && data.finish !== true) ||
         (data.finished !== undefined && data.finished !== true)) return null;
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
-    const quiet = (value: Json) => empty(value.signals) && empty(value.alerts) && value.alert == null;
+    const quiet = quietFaceEvidence;
     const given = splitTwoNames(nameParts.given.join(" "));
     const surnames = splitTwoNames(nameParts.surnames.join(" "));
     if (!given || !surnames || !matchesName([...given, ...surnames].join(" "), input.name) ||
@@ -684,10 +706,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const [global] = evidence.readings;
     const readGiven = splitTwoNames(global.givenNames);
     const readSurnames = splitTwoNames(global.surname);
-    const hasName = (registered: readonly string[], read: readonly string[]) =>
-      registered.some(name => name.length > 1 && !nameParticles.has(name) && read.includes(name));
-    if (!readGiven || !readSurnames ||
-        !hasName(given, readGiven) || !hasName(surnames, readSurnames)) return null;
+    if (!readGiven || !readSurnames || !matchesFinalApprovalName({
+      given: readGiven.join(" "), surname: readSurnames.join(" "),
+    }, input.name, nameParts)) return null;
     const ocrName = [...readGiven, ...readSurnames].join(" ");
     const ocrSurnameFirst = [...readSurnames, ...readGiven].join(" ");
     for (const reading of [...evidence.readings, ...(approved.ocrData == null ? [] : [object(approved.ocrData)])]) {
@@ -719,7 +740,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       notice.captureBlockKey === hash("finser.auco.capture-block.v1:" + faceHash + ":1") ? notice : undefined;
     const record = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
-    const quiet = (item: Json) => empty(item.signals) && empty(item.alerts) && item.alert == null;
+    const quiet = quietFaceEvidence;
     if (data.status !== "VALIDATED" || (data.finish !== true && data.finished !== true) ||
         (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
         (!omittedReviewerNotice && (!matches(data.emailValidated, mail) || data.emailValidated.length > 254)) ||
@@ -729,7 +750,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     let completeReading = false;
     function reading(value: unknown) {
       if (value == null) return null;
-      if (!record(value) || !quiet(value) ||
+      if (!record(value) || !quiet(value) || !empty(value.errorMessages) ||
           (value.documentNumber != null && !matchesOcrNumber(value.documentNumber, input.documentNumber)) ||
           !matchesOcrName(value, input.name, input.documentNumber, data.name)) return false;
       const fields = [value.givenNames, value.surname, value.name, value.fullName];
@@ -795,19 +816,35 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       ...(omittedReviewerNotice ? { captureBlockKey: omittedReviewerNotice.captureBlockKey } : {}) };
   }
 
-  async function confirmInvalidatedFace(input: FaceQuery) {
-    if (input.channel !== "whatsapp") return false;
+  async function confirmInvalidatedFace(input: FaceQuery, contactAt = 0) {
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt < 0) return false;
     const data = await readFace(input);
-    if (data.status !== "INVALIDATED" || (data.finish !== undefined && data.finish !== true) ||
-        (data.finished !== undefined && data.finished !== true) ||
-        !Array.isArray(data.attempts) || !data.attempts.length) return false;
-    const attempts = data.attempts.map(object);
-    if (attempts.some(attempt => attempt.successful !== false)) return false;
-    // With capture errors alone, require the manual decision as well. A
-    // conflicting INVALIDATED remains on hold and cannot start a new capture.
-    const capturesOnly = attempts.every(({ errorMessages }) => Array.isArray(errorMessages) &&
-      errorMessages.length > 0 && errorMessages.every(captureError));
-    return !capturesOnly || matches(data.emailValidated, mail);
+    // Unknown, mixed or technical reasons stay blocked for review. Never infer
+    // a terminal biometric failure from the absence of a known capture code.
+    if (data.status !== "INVALIDATED" || (data.finish ?? data.finished) !== true ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        (data.code !== undefined && data.code !== input.code) ||
+        (data.emailValidated != null && data.emailValidated !== "" && !matches(data.emailValidated, mail)) ||
+        typeof data.hash !== "string" || !data.hash.trim() || !quietFaceEvidence(data) || !noFaceIssues(data.errorMessages) ||
+        !data.ocrData || !independentFaceReading(object(data.ocrData), input, data.name) ||
+        !Array.isArray(data.attempts) || data.attempts.length !== 3) return false;
+    const attempts = data.attempts.map(object).sort((a,b) => attemptTime(a.date) - attemptTime(b.date));
+    const expected = ["error_not_similarity", "error_not_similarity", "flow_error_not_similarity"];
+    const latest = Date.now() + 60_000;
+    const createdAt = data.createdAt == null ? contactAt : attemptTime(data.createdAt);
+    if (!Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000 ||
+        [data,...attempts].some(item => [item.ocrData, item.identificationCardData].some(value =>
+          value != null && !independentFaceReading(object(value), input, data.name)))) return false;
+    return attempts.every((attempt, index) => {
+      const at = attemptTime(attempt.date);
+      const errors = attempt.errorMessages;
+      if (attempt.successful !== false || !quietFaceEvidence(attempt) || !Number.isSafeInteger(at) ||
+          at < Math.max(contactAt, createdAt) || at > latest || (index && at <= attemptTime(attempts[index-1].date)) ||
+          !Array.isArray(errors) || errors.length !== 1) return false;
+      const error = object(errors[0]);
+      return quietFaceEvidence(error) && noFaceIssues(error.errorMessages) &&
+        error.key === "FACE" && error.error === expected[index];
+    });
   }
 
   async function inspectSurname(input: FaceQuery, automatic = false, allowGivenNameOcr = automatic): Promise<AucoSurnameReview | null> {
@@ -892,6 +929,80 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { digest, firstAttemptAt: failedAt, lastAttemptAt: approvedAt };
   }
 
+  // Inspect a pending invitation without opening any images. A recorded attempt is
+  // never "unused". Only explicit, technical failures permit a reviewed replacement.
+  function emptyInvitation(data: Json) {
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const expired = data.status === "EXPIRED";
+    return (expired || data.status === "INPROGRESS") && Array.isArray(data.attempts) && data.attempts.length === 0 &&
+      (data.emailValidated == null || data.emailValidated === "") && data.alert == null &&
+      empty(data.alerts) && empty(data.signals) && empty(data.errorMessages) &&
+      data.ocrData == null && data.identificationCardData == null && data.photo == null &&
+      data.identificationCardFront == null && data.identificationCardBack == null &&
+      (expired || data.hash == null) && (data.finish === undefined || data.finish === expired) &&
+      (data.finished === undefined || data.finished === expired);
+  }
+
+  async function inspectFaceInvitation(input: FaceQuery, contactAt: number) {
+    const unknown = { kind: "UNKNOWN" } as const;
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 || contactAt > Date.now()) return unknown;
+    const data = await readFace(input);
+    if (data.status === "INVALIDATED") return { kind: "INVALIDATED" } as const;
+    if (data.status === "APPROVED" || data.status === "VALIDATED") return { kind: "COMPLETED" } as const;
+    if (data.status === "BLOCKED") return { kind: "BLOCKED" } as const;
+    if (data.status !== "INPROGRESS" && data.status !== "EXPIRED") return unknown;
+    const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
+    const quiet = (value: Json) => value.alert == null && empty(value.alerts) && empty(value.signals);
+    const createdAt = data.createdAt == null ? null : attemptTime(data.createdAt);
+    const latest = Math.min(contactAt + 86_400_000, Date.now() + 60_000);
+    if ((createdAt !== null && (!Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000 || createdAt > latest)) ||
+        !quiet(data) || !empty(data.errorMessages) || !Array.isArray(data.attempts)) return unknown;
+    const proof = (kind: "UNUSED" | "EXPIRED" | "TECHNICAL", history: unknown[]) => ({
+      kind,
+      digest: createHash("sha256").update(JSON.stringify([
+        "finser.auco.face-invitation.v1", creator, input.reference, input.code, input.phone, input.documentNumber,
+        canonicalName(input.name), contactAt, createdAt, data.status, kind, history,
+      ])).digest("hex"),
+    });
+    if (emptyInvitation(data)) return proof(data.status === "EXPIRED" ? "EXPIRED" : "UNUSED", []);
+    if (data.status !== "INPROGRESS" || data.hash != null || (data.emailValidated != null && data.emailValidated !== "") ||
+        (data.finish !== undefined && data.finish !== false) || (data.finished !== undefined && data.finished !== false) ||
+        data.attempts.length < 1 || data.attempts.length > 3) return unknown;
+    const reading = (value: unknown) => {
+      if (value == null) return null;
+      const ocr = object(value);
+      if (!quiet(ocr) || !empty(ocr.errorMessages) || !matchesOcrNumber(ocr.documentNumber, input.documentNumber) ||
+          !matchesOcrName(ocr, input.name, input.documentNumber, data.name)) return false;
+      return [ocr.documentNumber, ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
+    };
+    const rootOcr = reading(data.ocrData), rootCard = reading(data.identificationCardData);
+    if (rootOcr === false || rootCard === false) return { kind: "MISMATCH" } as const;
+    const history: unknown[] = [rootOcr, rootCard];
+    let previousAt = contactAt - 1;
+    const attempts = data.attempts.map(object).sort((a,b) => attemptTime(a.date) - attemptTime(b.date));
+    for (const attempt of attempts) {
+      const errors = attempt.errorMessages, at = attemptTime(attempt.date);
+      if (!quiet(attempt)) return unknown;
+      const ocr = reading(attempt.ocrData), card = reading(attempt.identificationCardData);
+      if (ocr === false || card === false) return { kind: "MISMATCH" } as const;
+      if (attempt.successful !== false || empty(errors)) return { kind: "IN_PROGRESS" } as const;
+      if (!Number.isSafeInteger(at) || at <= previousAt || at > latest || (createdAt !== null && at < createdAt) ||
+          !Array.isArray(errors) || !errors.every(value => {
+            const error = object(value);
+            return quiet(error) && (captureError(error) !== null || (error.key === "FACE" && error.error === "error_face_not_found"));
+          })) return unknown;
+      const paths = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo];
+      if (paths.some(value => value != null && !hasFaceImage(value))) return unknown;
+      history.push([at, errors.map(value => [value.key, value.error]), ocr, card, paths.map(value => {
+        if (value == null) return null;
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      })]);
+      previousAt = at;
+    }
+    return proof("TECHNICAL", history);
+  }
+
   async function inspectFaceRestart(
     input: FaceQuery,
     source?: "FACE_PENDING" | "REVIEW" | "BLOCKED" | "CAPTURE_BLOCK" | "CAPTURE_HISTORY" | "OCR_RECAPTURE",
@@ -939,10 +1050,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       });
     }
     if (data.status === "INPROGRESS" || data.status === "EXPIRED") {
-      if (source === "REVIEW" || source === "CAPTURE_BLOCK" || source === "CAPTURE_HISTORY" || data.attempts.length ||
-          data.ocrData != null || !empty(data.signals)) return false;
-      if (data.status === "EXPIRED") return data.finish === undefined || data.finish === true;
-      return source !== "BLOCKED" && data.hash == null && (data.finish === undefined || data.finish === false);
+      return source !== "REVIEW" && source !== "CAPTURE_BLOCK" && source !== "CAPTURE_HISTORY" &&
+        (source !== "BLOCKED" || data.status === "EXPIRED") && emptyInvitation(data);
     }
     if (data.attempts.length < 1 || data.attempts.length > 3) return false;
     const attempts = data.attempts.map(object);
@@ -969,7 +1078,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (attempt.successful !== false || !Number.isFinite(attemptTime(attempt.date)) ||
           !Array.isArray(errors) || !errors.length) return null;
       if (attempt.identificationCardData != null && !matchesFullReading(attempt.identificationCardData)) return null;
-      if (requireFinalBlock && (!quiet(attempt) ||
+      if ((requireFinalBlock || source === "CAPTURE_BLOCK" || source === "CAPTURE_HISTORY") && (!quiet(attempt) ||
           (attempt.ocrData != null && (!quiet(object(attempt.ocrData)) || !matchesFullReading(attempt.ocrData))) ||
           (attempt.identificationCardData != null && !quiet(object(attempt.identificationCardData))) ||
           !errors.every(error => quiet(object(error))))) return null;
@@ -984,11 +1093,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         (data.finish === undefined || data.finish === true) &&
         (data.finished === undefined || data.finished === true);
       const eligibleStatus = source === "CAPTURE_BLOCK" ? data.status === "BLOCKED" : closedCaptureHistory;
-      return eligibleStatus && empty(data.signals) &&
-        (data.ocrData == null || matchesFullReading(data.ocrData)) &&
-        (!requireFinalBlock || ((data.ocrData == null || quiet(object(data.ocrData))) &&
-          (data.identificationCardData == null ||
-            (quiet(object(data.identificationCardData)) && matchesFullReading(data.identificationCardData))))) &&
+      return eligibleStatus && quiet(data) &&
+        (data.ocrData == null || (quiet(object(data.ocrData)) && matchesFullReading(data.ocrData))) &&
+        (data.identificationCardData == null ||
+          (quiet(object(data.identificationCardData)) && matchesFullReading(data.identificationCardData))) &&
         attempts.every(attempt => empty(attempt.signals) && captureFailures(attempt));
     }
     const captureFailure = (attempt: Json) => {
@@ -1072,23 +1180,26 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   // A finished facial mismatch can only be archived for a new capture.
   // This digest identifies the retired result and is never an approval.
-  async function inspectManualMismatchRestart(input: FaceQuery, contactAt: number): Promise<string | null> {
+  async function inspectManualMismatchRestart(input: FaceQuery, contactAt: number, attributed = false): Promise<string | null> {
     const latest = Math.min(Date.now() + 60_000, contactAt + 86_400_000);
     if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 || contactAt > Date.now()) return null;
     const data = await readFace(input);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
-    const quiet = (value: Json) => value.alert == null && empty(value.alerts) && empty(value.signals);
+    const quiet = quietFaceEvidence;
+    // An unattributed result can only prove why a capture was archived.
+    // A new administrative approval requires AUCO to identify its reviewer.
+    const reviewer = attributed && matches(data.emailValidated, mail) && data.emailValidated.length <= 254
+      ? data.emailValidated : undefined;
     if (data.status !== "VALIDATED" || (data.finish ?? data.finished) !== true ||
         (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
-        (data.emailValidated != null && data.emailValidated !== "") || typeof data.hash !== "string" ||
+        (attributed ? !reviewer : (data.emailValidated != null && data.emailValidated !== "")) || typeof data.hash !== "string" ||
         !data.hash.trim() || !quiet(data) || !empty(data.errorMessages) ||
         !Array.isArray(data.attempts) || data.attempts.length !== 3) return null;
 
     const reading = (value: unknown) => {
       if (value == null) return null;
       const ocr = object(value);
-      if (!quiet(ocr) || !matchesOcrNumber(ocr.documentNumber, input.documentNumber) ||
-          !matchesOcrName(ocr, input.name, input.documentNumber, data.name)) return false;
+      if (!independentFaceReading(ocr, input, data.name)) return false;
       return [ocr.documentNumber, ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
     };
     const rootOcr = reading(data.ocrData);
@@ -1124,12 +1235,13 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       previousAt = at;
     }
     return createHash("sha256").update(JSON.stringify([
-      "finser.auco.manual-mismatch-restart.v1", creator, input.reference, input.code, input.phone,
+      ...(reviewer ? ["finser.auco.manual-mismatch-attributed.v2", reviewer] : ["finser.auco.manual-mismatch-restart.v1"]),
+      creator, input.reference, input.code, input.phone,
       input.documentNumber, canonicalName(input.name), data.hash, contactAt, createdAt, rootOcr, rootCard, attempts,
     ])).digest("hex");
   }
 
-  // This exact mixed failure sequence may be archived by Central only to
+  // This exact mixed failure sequence may be archived by a named reviewer to
   // request a fresh invitation. It cannot authorize any identity or signature.
   async function inspectMixedCaptureRestart(input: FaceQuery, contactAt: number, noticeAt: number): Promise<string | null> {
     const latest = Math.min(Date.now()+60_000,noticeAt+60_000,contactAt+86_400_000);
@@ -1181,10 +1293,23 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean;
-    partialNameParts?: AucoNameParts }) {
+    partialNameParts?: AucoNameParts; directCheck?: { contactAt: number; observedAt?: number; nameParts?: AucoNameParts } }) {
     const { documentNumber, name, surnameReviewDigest, givenNameOcr, selfieRetry } = input;
     const data = await readFace(input);
     if (givenNameOcr && (selfieRetry || surnameReviewDigest === undefined)) return { status: "REVIEW" } as const;
+    if (input.directCheck && data.status === "APPROVED") {
+      const { contactAt, observedAt = Date.now(), nameParts } = input.directCheck;
+      // A GET must attest finalization itself. Bind the actual observation time
+      // separately from a webhook and never assemble photos from failed attempts.
+      if (input.channel !== "whatsapp" || surnameReviewDigest !== undefined ||
+          !Number.isSafeInteger(contactAt) || !Number.isSafeInteger(observedAt) || contactAt <= 0 ||
+          observedAt < contactAt || observedAt > Date.now() + 60_000 || observedAt >= contactAt + 86_400_000 ||
+          (data.finish !== true && data.finished !== true)) return { status: "REVIEW" } as const;
+      const proof = finalFaceEvidence(data, input, contactAt, observedAt, nameParts, true);
+      if (!proof) return { status: "REVIEW" } as const;
+      const digest = createHash("sha256").update("finser.auco.direct-face.v1:" + proof.digest).digest("hex");
+      return { status: "APPROVED", approvedAt: proof.approvedAt, directFace: { digest, observedAt } } as const;
+    }
     if (surnameReviewDigest !== undefined) {
       // Only the backend may supply the analyst decision from the sealed receipt.
       // If evidence has changed, never fall through to automatic acceptance.
@@ -1200,8 +1325,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     }
     // The analyst may replace only an untouched invitation. Missing evidence is not consent to restart.
     if (status === "INPROGRESS" && input.channel === "whatsapp") {
-      const unused = Array.isArray(data.attempts) && data.attempts.length === 0 &&
-        !data.emailValidated && (data.signals == null || (Array.isArray(data.signals) && !data.signals.length));
+      const unused = emptyInvitation(data);
       return { status, unused } as const;
     }
     if (status !== "APPROVED") return { status } as const;
@@ -1227,6 +1351,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const options = whatsapp ? { camera: "photo", whatsapp: !emailSignature, both: false, otpCode: emailSignature?"email":"phone" } : { camera: "photo" };
     const data = await request("/document/upload", {
       email: creator, name: documentName, file: source.toString("base64"),
+      ...(emailSignature ? {
+        subject: "Firma de tu folio de FINSER PAY",
+        message: "Revisa y firma el folio de tu solicitud de crédito en FINSER PAY. No compartas tu código de verificación.",
+      } : {}),
       notification: whatsapp, custom: { reference, signerBinding },
       signProfile: [{ name, email, phone, role: "SIGNER", notification: whatsapp,
         camera: true, otpCode: whatsapp, options, position: marks }],
@@ -1257,7 +1385,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       (data.signProfile===undefined || Array.isArray(data.signProfile) && data.signProfile.length===0);
     const signer = unassigned ? {id:"",status:"PENDING"} :
       checkSigner(data.signProfile, expectedSigner, undefined, pending, historicalEmail||emailSignature);
-    if ((requireWhatsappPhone || emailSignature) && !unassigned &&
+    if (requireWhatsappPhone && !unassigned &&
         (!whatsapp || !matchesPhone(only(data.signProfile).phone, phone))) {
       throw Error("AUCO_MISMATCH");
     }
@@ -1286,12 +1414,12 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   async function getDocument(input: DocumentQuery & { forReminder?: boolean; forReactivation?: boolean }): Promise<DocumentResult> {
     const { data, nested, signer, whatsapp } = await readBoundDocument(input, input.forReminder || input.forReactivation);
     const status = data.status, participant = signer.status;
-    if (input.forReactivation || input.signatureChannel==="email") {
+    if (whatsapp || input.forReactivation || input.signatureChannel==="email") {
       const emailSignature=input.signatureChannel==="email";
       if (!whatsapp || (emailSignature && input.forReactivation) || !quietReactivationEvidence(data) ||
-          (signer.id && !quietReactivationEvidence(only(data.signProfile))) ||
+          (Array.isArray(data.signProfile) && data.signProfile.length && !quietReactivationEvidence(only(data.signProfile))) ||
           (nested && (!quietReactivationEvidence(nested) || (nested.status != null && nested.status!==status) ||
-            (nested.signProfile !== undefined && signer.id && !quietReactivationEvidence(only(nested.signProfile))))) ||
+            (Array.isArray(nested.signProfile) && nested.signProfile.length && !quietReactivationEvidence(only(nested.signProfile))))) ||
           (data.hash != null && !matches(data.hash,/^[a-zA-Z0-9_+/=-]{1,256}$/))) {
         throw Error("AUCO_MISMATCH");
       }
@@ -1302,6 +1430,13 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         participant === "BLOCK" || participant === "PENDING" ? participant : "REVIEW",
     };
     if (whatsapp && signer.id) result.signerId = signer.id;
+    // Some email responses omit the secondary phone. A contradiction was
+    // rejected by checkSigner. Require the same phone in the audit trail if
+    // neither bound profile attests to it. This alone cannot approve a PDF.
+    if (input.signatureChannel==="email" && signer.id && only(data.signProfile).phone==null &&
+        (nested?.signProfile===undefined || only(nested.signProfile).phone==null)) {
+      result.requireRoadmapPhone=true;
+    }
     if (result.status === "FINISH" && (result.signerStatus === "FINISH" ||
         (input.forReactivation && result.signerStatus === "REJECT"))) {
       result.url = evidenceUrl(data.url);
@@ -1321,6 +1456,90 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { data, signer, events: data.activityLog.map(object) };
   }
 
+  // Nothing about a terminal document alone identifies an accidental rejection.
+  // Check the original contract, author and complete recipient history as well.
+  async function inspectDocumentReactivation(input: DocumentQuery, identityAt: number) {
+    if (input.channel !== "whatsapp" || input.signatureChannel || !Number.isSafeInteger(identityAt) || identityAt <= 0) return null;
+    const { data, nested, signer } = await readBoundDocument(input, true);
+    const status = data.status;
+    if ((status !== "REJECTED" && status !== "EXPIRED") ||
+        (status === "REJECTED" ? signer.status !== "REJECT" : !["NOTIFICATION","PENDING"].includes(String(signer.status))) ||
+        (nested?.status != null && nested.status !== status)) return null;
+    const profile = only(data.signProfile);
+    const unsigned = (record: Json) => quietReactivationEvidence(record) &&
+      (record.signFinish == null || record.signFinish === false) && record.signedAt == null && record.certificateUrl == null;
+    if (!unsigned(data) || !unsigned(profile) || profile.camera !== true || profile.otpCode !== true ||
+        object(profile.options).whatsapp !== true || object(profile.options).otpCode !== "phone" ||
+        (nested && (!unsigned(nested) || (nested.signProfile != null && !unsigned(only(nested.signProfile)))))) return null;
+    const trail = await readDocumentRoadmap(input.code);
+    const participant = trail.signer;
+    if (object(trail.data.author).email !== creator || !unsigned(trail.data) ||
+        (trail.data.status != null && trail.data.status !== status) || !unsigned(participant) ||
+        participant.id !== signer.id || !signerRole(participant.role) || !matchesPhone(participant.phone, input.phone) ||
+        (participant.email != null && !matchesSignerEmail(participant.email, input.email, true)) ||
+        (participant.name != null && !matchesName(participant.name, input.name)) ||
+        (participant.status != null && participant.status !== signer.status) ||
+        (status === "REJECTED" ? ![2,3].includes(trail.events.length) : trail.events.length !== 1)) return null;
+    const times = trail.events.map(event => attemptTime(event.timestamp));
+    if (trail.events.some((event,i) => !unsigned(event) ||
+        event.action !== (i ? "PARTICIPANT_REJECT" : "NOTIFICATION_SIGN") || event.platform !== "WHATSAPP" ||
+        event.participant !== signer.id || !matchesPhone(event.by, input.phone) || !Number.isSafeInteger(times[i]) ||
+        times[i] <= (i ? times[i-1] : identityAt) || times[i] > Date.now()+60_000)) return null;
+    return { status, signerId: signer.id, notifiedAt: times[0], rejections: times.slice(1) } as const;
+  }
+
+  // PUT already notifies the signer. Do not follow it with a reminder or retry.
+  async function reactivateDocument(input: DocumentQuery) {
+    requireDocument(input.code, input.signerId);
+    if (!isWhatsApp(input.channel,input.phone) || input.signatureChannel) throw Error("AUCO_INPUT");
+    const result = await request("/document/reactivate", {code:input.code,email:creator});
+    if (result.notifications !== 1 || !Array.isArray(result.users) || result.users.length !== 1 ||
+        !matchesName(result.users[0],input.name) || !quietReactivationEvidence(result) ||
+        (result.code !== undefined && result.code !== input.code)) throw Error("AUCO_UNCONFIRMED");
+  }
+
+  // Reduce a verified, chronological history to its milestones. Check every
+  // actor and every alert before folding redundant reads and reminders.
+  function emailTimeline(events:Json[], signerId:string, email:string, identityAt:number, priorPhone?:string) {
+    const latest=Date.now()+60_000;
+    let last=identityAt, previous:unknown;
+    let notifiedAt=0, whatsappReadAt=0, updatedAt=0, signerUpdatedAt=0, readAt=0, signedAt=0;
+    let remindedAt:number|null=null, finished=false;
+    for (const event of events) {
+      const action=event.action==="READ_PARTICIPANT" ? "PARTICIPANT_READ" : event.action;
+      const timestamp=attemptTime(event.timestamp);
+      const viaPhone=priorPhone!==undefined && !updatedAt && action!=="UPDATE_SIGN";
+      const redundant=(action==="PARTICIPANT_READ" || action==="REMINDER_SIGN") && previous===action;
+      if (finished || !quietReactivationEvidence(event) || event.participant!==signerId ||
+          (viaPhone ? event.platform!=="WHATSAPP" || !matchesPhone(event.by,priorPhone) :
+            event.platform!=="EMAIL" || !matchesSignerEmail(event.by,email,true)) ||
+          !Number.isSafeInteger(timestamp) || timestamp>latest || timestamp<last ||
+          (timestamp===last && !redundant)) return null;
+      last=timestamp;
+      previous=action;
+      if (!notifiedAt) {
+        if (action!=="NOTIFICATION_SIGN") return null;
+        notifiedAt=timestamp;
+      } else if (viaPhone) {
+        if (action==="PARTICIPANT_READ") whatsappReadAt ||= timestamp;
+        else if (action==="REMINDER_SIGN") remindedAt ??= timestamp;
+        else return null;
+      } else if (priorPhone && !updatedAt) {
+        if (action!=="UPDATE_SIGN" || !whatsappReadAt) return null;
+        updatedAt=timestamp;
+      } else if (priorPhone && !signerUpdatedAt) {
+        if (action!=="UPDATE_SIGNER") return null;
+        signerUpdatedAt=timestamp;
+      } else if (signedAt) {
+        if (action!=="NOTIFICATION_FINISH") return null;
+        finished=true;
+      } else if (action==="PARTICIPANT_READ") readAt ||= timestamp;
+      else if (action==="PARTICIPANT_SIGN" && readAt) signedAt=timestamp;
+      else if (action!=="REMINDER_SIGN") return null;
+    }
+    return {notifiedAt,whatsappReadAt,remindedAt,updatedAt,signerUpdatedAt,readAt,signedAt};
+  }
+
   // A completed document originally issued for WhatsApp may have been changed
   // to email in AUCO. This read alone never changes the local decision.
   async function inspectHistoricalEmailSignature(input:DocumentQuery,identityAt:number):
@@ -1328,7 +1547,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     if (!isWhatsApp(input.channel,input.phone) || !Number.isSafeInteger(identityAt) || identityAt<=0 ||
         !matches(input.email,mail) || placeholder.test(input.email)) return null;
     requireDocument(input.code,input.signerId);
-    const {data,nested,signer}=await readBoundDocument(input,true,true);
+    const {data,nested,signer}=await readBoundDocument(input,false,true);
     if (data.status!=="FINISH" || signer.status!=="FINISH" || !quietReactivationEvidence(data) ||
         !quietReactivationEvidence(only(data.signProfile)) ||
         (nested && (!quietReactivationEvidence(nested) || (nested.status!=null && nested.status!=="FINISH") ||
@@ -1337,62 +1556,57 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const url=evidenceUrl(data.url);
     if (!url) return null;
     const roadmap=await readDocumentRoadmap(input.code);
-    const actions=["NOTIFICATION_SIGN","PARTICIPANT_READ","REMINDER_SIGN","UPDATE_SIGN",
-      "UPDATE_SIGNER","PARTICIPANT_READ","PARTICIPANT_SIGN"];
-    const times=roadmap.events.map(event=>attemptTime(event.timestamp));
     if (roadmap.signer.id!==input.signerId || !signerRole(roadmap.signer.role) ||
         !matchesPhone(roadmap.signer.phone,input.phone) ||
         (roadmap.signer.email!==undefined && !matchesSignerEmail(roadmap.signer.email,input.email,true)) ||
         (roadmap.signer.status!=null && roadmap.signer.status!=="FINISH") ||
         (roadmap.data.status!=null && roadmap.data.status!=="FINISH") ||
-        !quietReactivationEvidence(roadmap.data) || !quietReactivationEvidence(roadmap.signer) ||
-        roadmap.events.length!==actions.length || roadmap.events.some((event,i)=>
-          event.action!==actions[i] || !quietReactivationEvidence(event) || event.participant!==input.signerId ||
-          (i<3 ? event.platform!=="WHATSAPP" || !matchesPhone(event.by,input.phone) :
-            event.platform!=="EMAIL" || !matchesSignerEmail(event.by,input.email,true)) ||
-          !Number.isSafeInteger(times[i]) || times[i]<=(i?times[i-1]:identityAt) || times[i]>Date.now()+60_000)) return null;
+        !quietReactivationEvidence(roadmap.data) || !quietReactivationEvidence(roadmap.signer)) return null;
+    const timeline=emailTimeline(roadmap.events,input.signerId,input.email,identityAt,input.phone);
+    if (!timeline?.signedAt || !timeline.signerUpdatedAt) return null;
+    // Keep the canonical v1 proof for existing seven-event receipts.
+    const times=[timeline.notifiedAt,timeline.whatsappReadAt,timeline.remindedAt,timeline.updatedAt,
+      timeline.signerUpdatedAt,timeline.readAt,timeline.signedAt];
     const digest=createHash("sha256").update(JSON.stringify(["finser.auco.historical-email.v1",input.reference,
       input.code,input.signerId,input.documentNumber,input.name,input.email,input.phone,input.originalSha256,identityAt,times])).digest("hex");
-    return {digest,notifiedAt:times[0],whatsappReadAt:times[1],remindedAt:times[2],
-      updatedAt:times[3],signerUpdatedAt:times[4],readAt:times[5],signedAt:times[6],url};
+    return {digest,...timeline,url};
   }
 
-  async function getRoadmap({ code, signerId, channel, phone, identityAt,signatureChannel,email }:
-      DocumentRef & WithPhone & {identityAt?:number;signatureChannel?:"email";email?:string}) {
+  async function getRoadmap({ code, signerId, channel, phone, identityAt,signatureChannel,email,requireRoadmapPhone,reactivation }:
+      DocumentRef & WithPhone & {identityAt?:number;signatureChannel?:"email";email?:string;requireRoadmapPhone?:true;
+        reactivation?:"REJECTED"|"EXPIRED"}) {
     requireDocument(code, signerId);
     const whatsapp = isWhatsApp(channel, phone);
     if (signatureChannel!==undefined && (signatureChannel!=="email" || !whatsapp || !matches(email,mail) ||
-        placeholder.test(email) || !identityAt || !Number.isSafeInteger(identityAt))) throw Error("AUCO_INPUT");
+        placeholder.test(email) || !identityAt || identityAt<0 || !Number.isSafeInteger(identityAt))) throw Error("AUCO_INPUT");
     const { data, signer, events } = await readDocumentRoadmap(code);
+    if (whatsapp && (!quietReactivationEvidence(data) || !quietReactivationEvidence(signer) ||
+        events.some(event=>!quietReactivationEvidence(event)))) return {signed:false,review:true};
     if (signer.id === undefined && !events.length && signerRole(signer.role)) return { signed: false, review: false };
     if (signer.id !== signerId || !signerRole(signer.role)) throw Error("AUCO_MISMATCH");
     if (signatureChannel==="email" && email && identityAt) {
-      const sequence=["NOTIFICATION_SIGN","PARTICIPANT_READ","PARTICIPANT_SIGN","NOTIFICATION_FINISH"];
-      const times=events.map(event=>attemptTime(event.timestamp));
-      const signed=events.length>=3;
+      const timeline=emailTimeline(events,signerId,email,identityAt);
+      const signed=!!timeline?.signedAt;
       const statuses=signed?["FINISH"]:["CREATED","PENDING","NOTIFICATION"];
-      if ((signer.phone!==undefined && (!phone || !matchesPhone(signer.phone,phone))) ||
+      if (!timeline || ((requireRoadmapPhone || signer.phone!=null) && (!phone || !matchesPhone(signer.phone,phone))) ||
           (signer.email!==undefined && !matchesSignerEmail(signer.email,email,true)) ||
           (data.status!=null && data.status!==(signed?"FINISH":"CREATED")) ||
-          (signer.status!=null && !statuses.includes(String(signer.status))) ||
-          !quietReactivationEvidence(data) || !quietReactivationEvidence(signer) || events.length>sequence.length ||
-          events.some((event,i)=>(event.action!==sequence[i] && !(i===1 && event.action==="READ_PARTICIPANT")) ||
-            event.platform!=="EMAIL" || event.participant!==signerId ||
-            !matchesSignerEmail(event.by,email,true) || !quietReactivationEvidence(event) ||
-            !Number.isSafeInteger(times[i]) || times[i]<=(i?times[i-1]:identityAt) || times[i]>Date.now()+60_000)) {
+          (signer.status!=null && !statuses.includes(String(signer.status)))) {
         return {signed:false,review:true};
       }
-      return signed ? {signed:true,review:false,emailSignature:{notifiedAt:times[0],readAt:times[1],signedAt:times[2]}} :
+      const {notifiedAt,readAt,signedAt}=timeline;
+      return signed ? {signed:true,review:false,emailSignature:{notifiedAt,readAt,signedAt}} :
         {signed:false,review:false};
     }
     const signatures = events.filter(e => e.action === "PARTICIPANT_SIGN");
     // A rejection alone is final for this check. A later, affirmative signature
     // must follow a fresh read by this same signer on this exact document.
-    if (events.some(e => e.action === "PARTICIPANT_REJECT")) {
+    if (events.some(e => e.action === "PARTICIPANT_REJECT" || e.action === "REACTIVATION_SIGN")) {
       if (events.some(e => e.action === "REACTIVATION_SIGN")) {
         const reactivated=events.findIndex(e=>e.action==="REACTIVATION_SIGN");
         const notified=reactivated+1, read=reactivated+2, signed=reactivated+3;
-        const sequence = ["NOTIFICATION_SIGN", ...Array(reactivated===3?2:1).fill("PARTICIPANT_REJECT"),
+        const expired = reactivated===1;
+        const sequence = ["NOTIFICATION_SIGN", ...Array(expired?0:reactivated===3?2:1).fill("PARTICIPANT_REJECT"),
           "REACTIVATION_SIGN", events[notified]?.action==="REMINDER_SIGN"?"REMINDER_SIGN":"NOTIFICATION_SIGN",
           "PARTICIPANT_READ","PARTICIPANT_SIGN"];
         const times = events.map(e => attemptTime(e.timestamp));
@@ -1401,13 +1615,16 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         if (!identityAt || !Number.isSafeInteger(identityAt) || identityAt <= 0 || !whatsapp || !phone ||
             !matchesPhone(signer.phone, phone) || (signer.status != null && signer.status !== "FINISH") ||
             (data.status != null && data.status !== "FINISH") ||
-            !quietReactivationEvidence(data) || !quietReactivationEvidence(signer) || ![2,3].includes(reactivated) ||
+            !quietReactivationEvidence(data) || !quietReactivationEvidence(signer) || ![1,2,3].includes(reactivated) ||
+            (expired && reactivation!=="EXPIRED") || (reactivation && object(data.author).email !== creator) ||
             events.length !== sequence.length || events.some((e,i) =>
               e.action !== sequence[i] || !quietReactivationEvidence(e) ||
               (i === reactivated ? !creatorEvent(e) :
                 e.platform !== "WHATSAPP" || e.participant !== signerId || !matchesPhone(e.by, phone)) ||
               !Number.isSafeInteger(times[i]) || times[i] <= (i ? times[i-1] : identityAt) ||
               times[i] > Date.now()+60_000)) return {signed:false,review:true};
+        if (expired) return {signed:true,review:false,afterExpiry:true,reactivatedAt:times[1],
+          notifiedAt:times[notified],readAt:times[read],signedAt:times[signed]};
         return {signed:true,review:false,priorRejection:true,rejectedAt:times[1],
           lastRejectedAt:times[reactivated-1],reactivatedAt:times[reactivated],notifiedAt:times[notified],
           readAt:times[read],signedAt:times[signed]};
@@ -1427,6 +1644,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     }
     const allowed = ["PARTICIPANT_SIGN", "PARTICIPANT_READ", "READ_PARTICIPANT", "NOTIFICATION_FINISH"];
     let canRemind = false;
+    let providerSignedAt:number|undefined;
     if (whatsapp && phone) {
       allowed.push("NOTIFICATION_SIGN", "NOTIFICATION_FAILED_SIGN", "REMINDER_SIGN");
       // The WhatsApp audit trail is chronological. Bind the invitation and
@@ -1454,6 +1672,24 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
             (signer.phone === undefined && signatures[0].by === undefined)))) {
         return { signed: false, review: true };
       }
+      if (signatures.length) {
+        if ((data.status!=null && data.status!=="FINISH") || (signer.status!=null && signer.status!=="FINISH")) {
+          return { signed:false, review:true };
+        }
+        // Older trails may omit timestamps. Never substitute verification
+        // time for a missing provider time, or accept contradictory dates.
+        let previous=identityAt ?? 0;
+        const latest=Date.now()+60_000;
+        for (const event of events) {
+          if (event.timestamp==null) continue;
+          const at=attemptTime(event.timestamp);
+          if (!Number.isSafeInteger(at) || at>latest || at<previous || (identityAt && at<=identityAt)) {
+            return { signed:false, review:true };
+          }
+          previous=at;
+          if (event.action==="PARTICIPANT_SIGN") providerSignedAt=at;
+        }
+      }
       canRemind = signatures.length === 0 && (notification >= 0 || failed >= 0) &&
         (data.status == null || data.status === "CREATED") &&
         (signer.status == null || signer.status === "PENDING" || signer.status === "NOTIFICATION") &&
@@ -1461,7 +1697,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     }
     const review = signatures.length > 1 || events.some(e => e.participant !== signerId ||
       typeof e.action !== "string" || !allowed.includes(e.action));
-    return { signed: !review && signatures.length === 1, review, ...(!review && canRemind ? { canRemind: true } : {}) };
+    return { signed: !review && signatures.length === 1, review,
+      ...(!review && providerSignedAt ? {signedAt:providerSignedAt} : {}),
+      ...(!review && canRemind ? { canRemind: true } : {}) };
   }
 
   async function remindDocument({ code, signerId, channel, phone }: DocumentRef & WithPhone) {
@@ -1537,8 +1775,9 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return true;
   }
 
-  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectIncompleteApprovedFace, inspectManualFace,
+  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace,
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
+    inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }
 

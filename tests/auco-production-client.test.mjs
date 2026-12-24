@@ -45,13 +45,24 @@ const whatsappAttempt = { ...ok,
 
 test("exige invalidación inequívoca, intentos fallidos y la identidad de la invitación activa", async () => {
   const { client, data } = mock();
+  const attempts = ["error_not_similarity", "error_not_similarity", "flow_error_not_similarity"].map((error, i) => ({
+    date: Date.now() - 4_000 + i * 1_000, successful: false, errorMessages: [{ key: "FACE", error }],
+  }));
   const rejected = { platform: "whatsapp", phone: contact.phone, status: "INVALIDATED",
-    finish: true, attempts: [{ successful: false }] };
+    finish: true, attempts, hash: data.hash, ocrData: { ...ocr, name: person.name, surname: "PEÑA" } };
   Object.assign(data, rejected);
   assert.equal(await client.confirmInvalidatedFace(whatsappFace), true);
+  assert.equal(await client.confirmInvalidatedFace(whatsappFace, Date.now()), false);
   assert.equal(await client.confirmInvalidatedFace(face), false);
   for (const value of [{ status: "BLOCKED" }, { status: "APPROVED" }, { finish: false },
-    { attempts: [] }, { attempts: [{}] }, { attempts: [{ successful: false }, ok] }]) {
+    { attempts: [] }, { attempts: [{}] }, { attempts: [{ successful: false }, ok] },
+    { attempts: [{ successful: false }] }, { hash: "" }, { ocrData: { documentNumber: person.documentNumber } },
+    { ocrData: { ...rejected.ocrData, documentNumber: "987654321" } }, { finish: undefined },
+    { attempts: [attempts[0], attempts[0], attempts[2]] },
+    ...[undefined, [], [{key:"FACE",error:"unknown"}], [{key:"FACE",error:"error_face_not_found"}],
+        [{key:"FACE",error:"flow_error_not_similarity",alert:"GUARDIAN"}]].map(errorMessages =>
+      ({attempts:[attempts[0], attempts[1], {...attempts[2], errorMessages}]})),
+    { signals: [{ severity: "UNKNOWN" }] }]) {
     Object.assign(data, rejected, value);
     assert.equal(await client.confirmInvalidatedFace(whatsappFace), false);
   }
@@ -191,6 +202,9 @@ test("contacto comprobado tras repetir frente y selfie exige aprobación final e
   const verify=(confirmed)=>client.inspectFinalFaceApproval({...whatsappFace,phone},contactAt,approvedNoticeAt,undefined,true,confirmed);
   assert.equal((await verify(true)).digest,proof.digest);
   assert.equal(await verify(false),null);
+  assert.equal((await client.inspectFinalFaceApproval({...whatsappFace,phone},contactAt,approvedNoticeAt)).digest,proof.digest);
+  await assert.rejects(client.inspectFinalFaceApproval(whatsappFace,contactAt,approvedNoticeAt),
+    error=>error.code==="AUCO_FACE_CONTACT_MISMATCH");
   assert.equal((await inspect(first,last,{attempts:[last,first]})).digest,proof.digest);
   assert.notEqual((await inspect({...first,identificationCardBack:"https://evidence.invalid/other"})).digest,proof.digest);
   for(const patch of [{identificationCardBack:null},{identificationCardBack:last.photo},
@@ -204,6 +218,29 @@ test("contacto comprobado tras repetir frente y selfie exige aprobación final e
   for(const patch of [{finish:false},{hash:""},{status:"INVALIDATED"},{status:"BLOCKED"},{status:"VALIDATED"},
     {signals:[{severity:"ALERT"}]},{attempts:[last]},{attempts:[first,first,last]}]) assert.equal(await inspect(first,last,patch),null);
   assert.ok(calls.every(c=>c.method==="GET"));
+});
+
+test("el mismo WhatsApp admite recaptura exacta con aviso y descarta alertas anidadas en INFO", async () => {
+  const {client, approved, failed, incomplete, replies, contactAt, approvedNoticeAt}=incompleteFaceFixture();
+  const first={...failed, identificationCardData:{}, errorMessages:[
+    {key:"ID_FRONT",error:"error_identification_not_document"}, {key:"FACE",error:"error_face_not_found"}]};
+  const last={...approved, photo:"https://evidence.invalid/final-selfie?temporary"};
+  const verify=async (patch={})=>{
+    replies["GET /veriface"]={...incomplete, attempts:[first,last], ...patch};
+    return client.inspectFinalFaceApproval(whatsappFace,contactAt,approvedNoticeAt);
+  };
+  const proof=await verify();
+  assert.match(proof.digest,/^[a-f0-9]{64}$/);
+  const info={severity:"INFO",code:"NOTE"};
+  assert.equal((await verify({signals:[info]})).digest,proof.digest);
+  for(const warning of [{signals:[{severity:"ALERT"}]}, {errorMessages:["unknown"]}, {alert:"GUARDIAN"}]){
+    const signals=[{...info,...warning}];
+    assert.equal(await verify({signals}),null);
+    assert.equal(await verify({attempts:[{...first,signals},last]}),null);
+    assert.equal(await verify({attempts:[first,{...last,signals}]}),null);
+    assert.equal(await verify({ocrData:{...incomplete.ocrData,signals}}),null);
+  }
+  assert.equal(await verify({attempts:[{...first, identificationCardData:{documentNumber:"999999999"}},last]}),null);
 });
 
 test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
@@ -282,6 +319,22 @@ test("tres fallos de similitud facial con VALIDATED solo identifican un resultad
 
   const digest = await inspect();
   assert.match(digest, /^[a-f0-9]{64}$/);
+  assert.equal(await client.inspectManualMismatchRestart(whatsappFace, contactAt, true), null);
+  await inspect({ emailValidated: keys.creator, signals: [{severity:"INFO", code:"NOTE"}] });
+  const attributed = await client.inspectManualMismatchRestart(whatsappFace, contactAt, true);
+  assert.match(attributed, /^[a-f0-9]{64}$/);
+  assert.notEqual(attributed, digest);
+  await inspect({ emailValidated: "reviewer@demo.local" });
+  assert.notEqual(await client.inspectManualMismatchRestart(whatsappFace, contactAt, true), attributed);
+  for (const patch of [
+    {ocrData:{documentNumber: person.documentNumber}},
+    {attempts:[{ ...first, identificationCardData: {documentNumber: person.documentNumber} }, second, third]},
+    {signals:[{severity:"INFO", code:"NOTE", alert:"GUARDIAN"}]},
+    {signals:[{severity:"UNKNOWN", code:"NOTE"}]},
+  ]) {
+    await inspect({ ...patch, emailValidated: keys.creator });
+    assert.equal(await client.inspectManualMismatchRestart(whatsappFace, contactAt, true), null);
+  }
   assert.equal(await inspect({ attempts: [third, second, { ...first, photo: first.photo.replace("old", "latest") }] }), digest);
   assert.notEqual(await inspect({ hash: "replacement-evidence" }), digest);
   assert.notEqual(await inspect({ attempts: [first, second, { ...third, similarity: 19 }] }), digest);
@@ -755,6 +808,16 @@ test("reactiva un folio rechazado dos veces solo con evento de archivo y recorda
   assert.equal(result.notifiedAt,identityAt+5000);
   assert.equal(result.readAt,identityAt+6000);
   assert.equal(result.signedAt,identityAt+7000);
+  roadmap.activityLog=log.filter(item=>item.action!=="PARTICIPANT_REJECT");
+  assert.equal((await client.getRoadmap(args)).signed,false);
+  assert.equal((await client.getRoadmap({...args,reactivation:"REJECTED"})).signed,false);
+  roadmap.author={email:keys.creator};
+  const expired=await client.getRoadmap({...args,reactivation:"EXPIRED"});
+  assert.equal(expired.signed,true);
+  assert.equal(expired.afterExpiry,true);
+  assert.equal(expired.priorRejection,undefined);
+  assert.equal(expired.reactivatedAt,result.reactivatedAt);
+  assert.equal(expired.signedAt,result.signedAt);
   for (const patch of [
     {by:"otra@demo.local"},{platform:"WHATSAPP"},{participant:doc.signerId},{signals:[{severity:"BLOCK"}]},
   ]) {
@@ -788,7 +851,7 @@ test("reactiva un folio rechazado dos veces solo con evento de archivo y recorda
   await assert.rejects(client.getDocument({...whatsappDoc,forReactivation:true}),/AUCO_MISMATCH/);
 });
 
-test("el inspector de firma histórica por correo exige la misma invitación y los siete eventos inequívocos",async()=>{
+test("la conversión de WhatsApp a correo conserva los hitos originales y admite recordatorios opcionales",async()=>{
   const {client,document,roadmap,calls}=mock();
   const identityAt=Date.parse("2026-01-01T10:30:00Z");
   await client.uploadDocument(whatsappUpload);
@@ -802,9 +865,23 @@ test("el inspector de firma histórica por correo exige la misma invitación y l
   assert.match(proof.digest,/^[a-f0-9]{64}$/);
   assert.equal(proof.signedAt,identityAt+7000);
   assert.equal(proof.url,url);
+  assert.equal(proof.remindedAt,identityAt+3000);
+  roadmap.activityLog=log.filter((_,i)=>i!==2);
+  const noReminder=await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt);
+  assert.equal(noReminder.remindedAt,null);
+  assert.equal(noReminder.signedAt,proof.signedAt);
+  assert.notEqual(noReminder.digest,proof.digest);
+  const extra=(i,action)=>({...log[i],action,timestamp:identityAt+(i+1)*1000+250});
+  roadmap.activityLog=[log[0],log[1],extra(1,"READ_PARTICIPANT"),log[2],extra(2,"REMINDER_SIGN"),
+    log[3],log[4],extra(4,"REMINDER_SIGN"),log[5],extra(5,"PARTICIPANT_READ"),log[6],extra(6,"NOTIFICATION_FINISH")];
+  assert.equal((await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt)).digest,proof.digest);
+  roadmap.activityLog[2].by="+573000000001";
+  assert.equal(await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt),null);
+  roadmap.activityLog=log;
   assert.equal((await client.getRoadmap({...whatsappDoc,identityAt})).review,true);
   for(const change of [
     log.slice(0,-1),log.filter((_,i)=>i!==4),[...log,log[6]],
+    log.filter((_,i)=>i!==1),log.filter((_,i)=>i!==3),log.filter((_,i)=>i!==5),
     log.map((event,i)=>i===3?{...event,by:keys.creator}:event),
     log.map((event,i)=>i===6?{...event,by:"otro@demo.local"}:event),
     log.map((event,i)=>i===2?{...event,by:"+573000000001"}:event),
@@ -1223,6 +1300,42 @@ function partialNameFixture(first = ["ANA LUCIA", "RIVAS DUARTE"]) {
   return { ...fixture, query, partialQuery, successful, reading };
 }
 
+test("la consulta directa exige cierre, coincidencia y evidencia completa sin inventar un aviso", async () => {
+  const {client, replies, data, partialQuery, successful} = partialNameFixture(["ANA MARIA","LUNA RIVAS"]);
+  const at = Date.parse(successful.date);
+  const previous = {date: at-1000, successful:false, errorMessages:[{key:"FACE",error:"error_face_not_found"}]};
+  const query = { ...partialQuery, directCheck:{contactAt: at-2000, observedAt: at+2000, nameParts:partialQuery.partialNameParts} };
+  const read = async (patch={}) => {
+    replies["GET /veriface"] = { ...data, attempts: [previous,successful], ...patch };
+    return client.getFace(query);
+  };
+  const approved = await read({signals:[{severity:"INFO",code:"NOTE"}],errorMessages:[]});
+  assert.equal(approved.status,"APPROVED");
+  assert.equal(approved.approvedAt,at);
+  assert.equal(approved.directFace.observedAt,at+2000);
+  assert.match(approved.directFace.digest,/^[a-f0-9]{64}$/);
+  assert.equal((await read()).directFace.digest,approved.directFace.digest);
+  assert.notEqual((await read({hash:"other"})).directFace.digest,approved.directFace.digest);
+  assert.equal(JSON.stringify(approved).includes("https:"),false);
+  for(const patch of [
+    {finish:false}, {finish:undefined}, {finished:false}, {alerts:[{code:"GUARDIAN"}]},
+    {signals:[{severity:"INFO",code:"NOTE",alerts:["RISK"]}]}, {signals:[{severity:"UNKNOWN",code:"NOTE"}]},
+    {attempts:[{...previous, errorMessages:[]},successful]},
+    {attempts:[{...previous, date:at-5000},successful]},
+    {attempts:[{...previous, identificationCardData:{documentNumber:"123456780"}},successful]},
+    {attempts:[{...previous, signals:[{severity:"ALERT"}]},successful]},
+    {attempts:[{...previous, errorMessages:[{key:"FACE",error:"error_not_similarity"}]},successful]},
+    {attempts:[previous,{...successful,photo:successful.identificationCardFront}]},
+    {attempts:[previous,{...successful,identificationCardBack:undefined}]},
+    {attempts:[previous,{...successful,identificationCardData:undefined}]},
+    {ocrData:{...data.ocrData,documentNumber:"123456780"}},
+  ]) {
+    const result=await read(patch);
+    assert.equal(result.status,"REVIEW");
+    assert.equal(result.directFace,undefined);
+  }
+});
+
 test("la cédula y coincidencias exactas por grupo admiten la aprobación automática de AUCO", async () => {
   for (const names of [
     ["ANA LUCIA", "RIVAS DUARTE"], ["IRENE MARIA", "PEÑA RIVAS"],
@@ -1276,6 +1389,10 @@ test("el cruce parcial descarta grupos inconsistentes, cédula distinta y eviden
   assert.equal(second.status, "APPROVED");
   assert.match(second.partialNameDigest, /^[a-f0-9]{64}$/);
   assert.notEqual(second.partialNameDigest, equal.partialNameDigest);
+  for (const sameGroup of [alterReading("ANA MARIA", "LUNA RIVAS"), alterReading("IRENE LUCIA", "PEÑA DUARTE")]) {
+    replies["GET /veriface"] = { ...data, ...sameGroup };
+    assert.equal((await client.getFace(partialQuery)).status, "APPROVED");
+  }
   for (const patch of [
     { finish: false }, { finish: undefined }, { finished: false }, { emailValidated: keys.creator },
     { errorMessages: ["UNKNOWN"] }, { signals: [{ severity: "WARN" }] }, { alerts: [{}] },
@@ -1287,7 +1404,7 @@ test("el cruce parcial descarta grupos inconsistentes, cédula distinta y eviden
     approved({ signals: [{ severity: "ALERT" }] }), approved({ alerts: [{}] }),
     approved({ identificationCardFront: null }), approved({ identificationCardBack: null }),
     approved({ photo: null }), approved({ photo: "https://evidence.invalid/back?rotated" }),
-    alterReading("ANA MARIA", "LUNA RIVAS"), alterReading("IRENE LUCIA", "PEÑA DUARTE"),
+    alterReading("ANA ANA", "LUNA RIVAS"), alterReading("IRENE LUCIA", "PEÑA PEÑA"),
     alterReading("PEÑA DUARTE", "ANA MARIA"), alterReading("ANA", "RIVAS DUARTE"),
     alterReading("ANA LUCIA TERCERA", "RIVAS DUARTE"),
     alterReading("ANA LUCIA", "RIVAS DUARTE", "123.45.6789"),
@@ -1609,6 +1726,8 @@ test("la firma por correo tras identidad WhatsApp reserva un solo folio con OTP 
   const { custom, ...body } = calls[0].body;
   assert.deepEqual(body, {
     email: keys.creator, name: upload.documentName, file: pdf.toString("base64"), notification: true,
+    subject: "Firma de tu folio de FINSER PAY",
+    message: "Revisa y firma el folio de tu solicitud de crédito en FINSER PAY. No compartas tu código de verificación.",
     signProfile: [{ name: person.name, ...contact, email, role: "SIGNER", notification: true, camera: true,
       otpCode: true, options: { camera: "photo", whatsapp: false, both: false, otpCode: "email" }, position }],
   });
@@ -1703,9 +1822,17 @@ test("la trazabilidad de firma por correo exige notificación, lectura y firma d
   const finish = { ...steps[2], action: "NOTIFICATION_FINISH", timestamp: steps[2].timestamp+1000 };
   roadmap.activityLog = [...steps, finish];
   assert.equal((await client.getRoadmap(query)).signed, true);
+  const reminder = {...steps[0],action:"REMINDER_SIGN",timestamp:identityAt+1500};
+  const secondRead = {...steps[1],action:"READ_PARTICIPANT",timestamp:identityAt+2500};
+  roadmap.activityLog = [steps[0], reminder, steps[1], secondRead, {...secondRead}, steps[2],finish];
+  assert.deepEqual((await client.getRoadmap(query)).emailSignature,verified.emailSignature);
+  roadmap.activityLog[3]={...secondRead,alerts:[{code:"ALERT"}]};
+  assert.equal((await client.getRoadmap(query)).review,true);
+  roadmap.activityLog[3]={...secondRead,by:"ajeno@demo.local"};
+  assert.equal((await client.getRoadmap(query)).review,true);
   roadmap.status = "CREATED";
   roadmap.participants[0].status = "NOTIFICATION";
-  for (const prefix of [[], steps.slice(0,1), steps.slice(0,2)]) {
+  for (const prefix of [[], steps.slice(0,1), steps.slice(0,2),[steps[0],reminder,steps[1],secondRead]]) {
     roadmap.activityLog = prefix;
     const pending = await client.getRoadmap(query);
     assert.equal(pending.signed, false);
@@ -1739,6 +1866,43 @@ test("la trazabilidad de firma por correo exige notificación, lectura y firma d
   assert.equal(wrongParticipant.signed, false);
   assert.equal(wrongParticipant.review, true);
   assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/document/roadmap?code=" + doc.code));
+});
+
+test("si el GET de correo omite el teléfono, la trazabilidad debe corroborarlo", async()=>{
+  const {client,roadmap,document}=mock();
+  const query={...whatsappDoc,signatureChannel:"email",identityAt:Date.now()-100000};
+  await client.uploadDocument({...whatsappUpload,signatureChannel:"email"});
+  document.signProfile=[{...emailSignatureParticipant(),phone:undefined}];
+  const result=await client.getDocument(query);
+  assert.equal(result.requireRoadmapPhone,true);
+  roadmap.activityLog=["NOTIFICATION_SIGN","READ_PARTICIPANT","PARTICIPANT_SIGN"].map((action,i)=>({
+    by:contact.email,platform:"EMAIL",participant:doc.signerId,action,timestamp:query.identityAt+1000*(i+1)}));
+  const read=()=>client.getRoadmap({...query,requireRoadmapPhone:result.requireRoadmapPhone});
+  assert.equal((await read()).review,true);
+  roadmap.participants[0].phone="+573000000001";
+  assert.equal((await read()).review,true);
+  roadmap.participants[0].phone=contact.phone;
+  assert.equal((await read()).signed,true);
+  document.signProfile[0].phone="+573000000001";
+  await assert.rejects(client.getDocument(query),/AUCO_MISMATCH/);
+});
+
+test("WhatsApp conserva la fecha de firma acreditada y retiene contradicciones, alertas o fechas inválidas",async()=>{
+  const {client,roadmap,document}=mock();
+  const identityAt=Date.now()-100000;
+  const query={...whatsappDoc,identityAt};
+  const [invite,sign]=["NOTIFICATION_SIGN","PARTICIPANT_SIGN"].map((action,i)=>({
+    by:contact.phone,platform:"WHATSAPP",participant:doc.signerId,action,timestamp:identityAt+1000*(i+1)}));
+  roadmap.activityLog=[invite,sign];
+  assert.equal((await client.getRoadmap(query)).signedAt,sign.timestamp);
+  for (const patch of [{alerts:[{}]},{signals:[{severity:"ALERT"}]},{timestamp:identityAt-2000},
+    {timestamp:"sin fecha"},{timestamp:Date.now()+120000}]) {
+    roadmap.activityLog=[invite,{...sign,...patch}];
+    assert.equal((await client.getRoadmap(query)).review,true);
+  }
+  await client.uploadDocument(whatsappUpload);
+  document.signProfile[0].signals=[{severity:"ALERT"}];
+  await assert.rejects(client.getDocument(whatsappDoc),/AUCO_MISMATCH/);
 });
 
 test("trazabilidad de WhatsApp exige invitación seguida de firma por el mismo teléfono", async () => {

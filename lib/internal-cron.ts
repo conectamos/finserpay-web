@@ -30,7 +30,7 @@ import {
 const BOGOTA_TIME_ZONE = "America/Bogota";
 const CHECK_INTERVAL_MS = 30_000;
 const MERCHANT_APPLICATION_INTERVAL_MINUTES = 5;
-type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "credit-welcome-recording-import" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "mora-extension-whatsapp" | "mora-extension-compliance";
+type InternalCronTask = ScheduledInternalCronTask | "merchant-applications" | "credit-welcome-voice" | "credit-welcome-recording-import" | "voice-review-campaign" | "collection-voice" | "cuotavencida-whatsapp" | "bloqueo-whatsapp" | "draft-signature-recovery" | "auco-webhook-recovery" | "mora-extension-whatsapp" | "mora-extension-compliance";
 
 type InternalCronState = {
   completed: Set<string>;
@@ -151,6 +151,13 @@ async function runScheduledTask(
     if (taskName === "mora-extension-whatsapp") {
       const summary = await runMoraExtensionWhatsApp({ limit: 5 });
       if (summary.selected > 0) logCron("WhatsApp de prórrogas activadas procesados.", summary);
+      completed = true;
+      return;
+    }
+    if (taskName === "auco-webhook-recovery") {
+      const { runAucoWebhookRecovery } = await import("@/lib/auco/webhook-recovery");
+      const summary = await runAucoWebhookRecovery(process.env.AUCO_RECOVERY_FROM_UTC);
+      if (summary.selected) logCron("Revisión de avisos AUCO.", summary);
       completed = true;
       return;
     }
@@ -293,7 +300,7 @@ async function runScheduledTask(
     } else if (taskName === "merchant-applications") {
       // Never expose provider/database errors containing merchant data or secrets.
       console.error("[finserpay-cron] No se pudo procesar la cola de postulaciones.");
-    } else if (taskName === "wompi" || taskName === "unlock") {
+    } else if (taskName === "wompi" || taskName === "unlock" || taskName === "auco-webhook-recovery") {
       console.error(`[finserpay-cron] No se pudo completar la tarea ${taskName}.`);
     } else {
       console.error(
@@ -336,6 +343,9 @@ async function tick() {
   void runScheduledTask("mora-extension-whatsapp", `mora-extension-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("mora-extension-compliance", `mora-extension-compliance:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("draft-signature-recovery", `draft-signature-recovery:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
+  if (process.env.AUCO_PRODUCTION_ENABLED === "true" && process.env.AUCO_RECOVERY_FROM_UTC) {
+    void runScheduledTask("auco-webhook-recovery", `auco-webhook-recovery:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
+  }
 
   await runScheduledTask(
     "unlock",

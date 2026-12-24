@@ -1,3 +1,4 @@
+import * as aucoControl from "../lib/auco/operations-control.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
@@ -28,7 +29,21 @@ const fixture = (status = "TECHNICAL_ERROR", id = 18) => ({
   replacement: null, remission: null,
 });
 
-async function workspace({ item = fixture(), sync, openLegacy = true, routeProps } = {}) {
+function mockDiagnostic(row) {
+  if (!row) return response({},false);
+  const { rawStatus:state, aucoIssue:issue, aucoStage, withdrawalPending } = row.signature;
+  const doc = aucoStage==="SIGNATURE" || ["SIGN_PENDING","SIGNED","SIGN_RESERVED"].includes(state);
+  const code = withdrawalPending ? "WITHDRAWAL_PENDING" :
+    ({ INVALIDATION:"IDENTITY_INVALIDATION", ALERT:"AUCO_ALERT", MANUAL_FACE:"MANUAL_FACE", CAPTURE_BLOCK:"TECHNICAL_CAPTURE_BLOCK",
+      VERIFY_PDF:"VERIFY_EXISTING_PDF",SIGN_REJECT:"SIGN_REJECTED" })[issue] ||
+    ({READY:"FACE_NOT_STARTED",REVIEW:doc?"SIGNATURE_REVIEW":"FACE_REVIEW",BLOCKED:"FACE_BLOCKED"})[state] || state;
+  const control=aucoControl.projectAucoControl({state,issue,draftId:row.id,withdrawalPending:!!withdrawalPending,
+    revision:3,reservations:state==="READY"?0:1,docHash:doc?"doc":null,faceHash:state==="READY"?null:"face"},
+    state==="READY"?undefined:{channel:"whatsapp",identityAt:doc?3:undefined,...(row.testEmail?{signatureDelivery:{channel:"email"}}:{})},
+    code,false,2,true);
+  return response({control,code,title:"Diagnóstico",detail:"Consulta de prueba",action:doc?"verify":"revalidate"});
+}
+async function workspace({ item = fixture(), sync, openLegacy = true, routeProps, diagnostic=mockDiagnostic } = {}) {
   const slots = [], requests = [];
   let poll, missing = false;
   let hookIndex = 0, dirty = true, effects = [], tree;
@@ -59,7 +74,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     fetch: async (url, options = {}) => {
       if (url.endsWith("/diagnostico")) {
         assert.equal(options.method, "GET");
-        return response({}, false);
+        return diagnostic(items.get(Number(url.split("/").at(-2))));
       }
       requests.push({ url, method: options.method || "GET", ...options });
       if (url.endsWith("/firma/actualizar")) return sync({ url, options });
@@ -79,6 +94,9 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
       if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
+      if (name === "@/lib/auco/operations-control") return aucoControl;
+      if (["./auco-history","./auco-withdrawal","./auco-inbox"].includes(name)) return { default:name };
+      if (name === "./auco-reactivate") return { default: "AucoReactivate" };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview",
         AnalystAucoPortalEvidence: "AnalystAucoPortalEvidence", AnalystAucoAdministrativeReview: "AnalystAucoAdministrativeReview" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
@@ -98,6 +116,12 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
   await flush();
   return {
     requests, flush, tree: () => tree,
+    async choose(tool) {
+      const el=button(tree,aucoControl.aucoTools[tool]);
+      assert.ok(el && !el.props.disabled,"Herramienta disponible "+tool);
+      el.props.onClick();
+      return flush();
+    },
     async closedElsewhere() {missing=true;poll();await setImmediate();await flush();},
     async select(next) { items.set(next.id, next); props.initialCase = { kind: next.kind, id: next.id }; dirty = true; return flush(); },
     dispose() { slots.forEach(slot => slot?.cleanup?.()); },
@@ -143,6 +167,8 @@ test("el enlace de Solicitudes abre el borrador AUCO exacto sin cambiar al prime
   const ui = await workspace({ item, routeProps, openLegacy: false });
   try {
     assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", "/api/aprobaciones/operativo/draft/7"]]);
+    assert.equal(nodes(ui.tree()).some(node => node.type === "AnalystAucoDestination"),false);
+    await ui.choose("initial");
     assert.equal(nodes(ui.tree()).find(node => node.type === "AnalystAucoDestination").props.draftId, 7);
     assert.ok(!nodes(ui.tree()).some(node => node.type?.name === "EmptyCreditWorkspace"));
     assert.match(text(ui.tree()), /Listo para validar/);
@@ -159,8 +185,9 @@ test("el borrador AUCO muestra la fase y su panel autorizado sin abrir las accio
   const review = () => nodes(ui.tree()).find(node => node.type === "AnalystAucoSurnameReview");
   const pdf = () => nodes(ui.tree()).find(node => node.type === "a" && node.props.href?.endsWith("/folio-auco"));
   try {
-    assert.equal(panel().length, 1);
-    assert.equal(panel()[0].props.draftId, 18);
+    assert.equal(panel().length, 0, "La recuperación se concentra en la oferta vigente de nuevo intento");
+    await ui.choose("capture");
+    assert.equal(nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart").props.draftId, 18);
     assert.equal(review(), undefined);
     assert.match(text(ui.tree()), /Validación facial pendiente/);
     assert.equal(button(ui.tree(), "FirmaSeguro"), undefined);
@@ -171,6 +198,7 @@ test("el borrador AUCO muestra la fase y su panel autorizado sin abrir las accio
     assert.match(text(ui.tree()), /Firma pendiente/);
     assert.equal(pdf(), undefined);
     await ui.select(draft(20, "TECHNICAL_ERROR", "REVIEW"));
+    await ui.choose("surname");
     assert.equal(review().props.draftId, 20);
     assert.equal(panel().length, 0);
     assert.match(text(ui.tree()), /Requiere revisión/);
@@ -210,6 +238,91 @@ const recheck = ui => button(ui.tree(), "Revalidar con AUCO");
 const dialog = ui => nodes(ui.tree()).find(n => n.type === "ConfirmDialog" && n.props.open)?.props;
 const posts = ui => ui.requests.filter(r => r.method === "POST");
 
+test("un folio por correo conserva su historial y solo permite verificar el PDF sin notificar por WhatsApp", async () => {
+  const item = { ...aucoDraft(18,"SIGN_PENDING"), testEmail:true };
+  const ui=await workspace({ item,openLegacy:false });
+  try {
+    assert.ok(button(ui.tree(),"Verificar firma y PDF"));
+    assert.equal(recheck(ui),undefined);
+    for (const label of Object.values(aucoControl.aucoTools)) assert.equal(button(ui.tree(),label),undefined);
+    assert.equal(nodes(ui.tree()).find(n=>n.type==="./auco-history")?.props.draftId,18);
+    const state=nodes(ui.tree()).find(n=>n.type?.name==="AucoStatus").props.control;
+    assert.equal(state.channel,"EMAIL");
+    assert.equal(state.identity,"RECORDED");
+    assert.equal(posts(ui).length,0);
+  } finally { ui.dispose(); }
+});
+
+for (const mode of ["pausada","sin diagnóstico","otra solicitud"]) test("no habilita operaciones de envío con la ficha "+mode, async () => {
+  const item=aucoDraft();
+  if (mode==="pausada") item.signature.withdrawalPending=true;
+  const ui=await workspace({ item,openLegacy:false,diagnostic:row=>
+    mode==="sin diagnóstico" ? response({},false) : mockDiagnostic(mode==="otra solicitud"?aucoDraft(20):row) });
+  try {
+    assert.equal(recheck(ui),undefined);
+    for (const label of Object.values(aucoControl.aucoTools)) assert.equal(button(ui.tree(),label),undefined);
+    assert.equal(nodes(ui.tree()).find(n=>n.type==="./auco-withdrawal")?.props.draftId,18);
+    assert.equal(posts(ui).length,0);
+  } finally { ui.dispose(); }
+});
+
+test("abre una sola herramienta por expediente y bloquea las demás durante una operación", async () => {
+  const ui=await workspace({item:aucoDraft(),openLegacy:false});
+  const contact=()=>nodes(ui.tree()).find(n=>n.type==="AnalystAucoAdministrativeReview" && n.props.approvedContact);
+  try {
+    await ui.choose("contact");
+    contact().props.onBusyChange(true);
+    await ui.flush();
+    assert.equal(recheck(ui).props.disabled,true);
+    assert.equal(button(ui.tree(),aucoControl.aucoTools.capture).props.disabled,true);
+    assert.equal(nodes(ui.tree()).find(n=>n.type==="./auco-withdrawal")?.props.disabled,true);
+    contact().props.onBusyChange(false);
+    await ui.flush();
+    await ui.choose("capture");
+    assert.equal(contact(),undefined);
+    assert.ok(nodes(ui.tree()).find(n=>n.type?.name==="AnalystAucoFaceRestart"));
+    assert.equal(posts(ui).length,0);
+  } finally { ui.dispose(); }
+});
+
+test("un desistimiento incierto suspende la recuperación hasta comprobar el cierre de la misma solicitud",async()=>{
+  const ui=await workspace({item:aucoDraft(),openLegacy:false});
+  const withdrawal=()=>nodes(ui.tree()).find(n=>n.type==="./auco-withdrawal").props;
+  try {
+    await ui.choose("contact");
+    withdrawal().onHoldChange(18);
+    await ui.flush();
+    assert.equal(recheck(ui),undefined);
+    assert.equal(button(ui.tree(),aucoControl.aucoTools.contact),undefined);
+    assert.equal(withdrawal().disabled,false);
+    withdrawal().onHoldChange(null);
+    await ui.flush();
+    assert.ok(recheck(ui));
+    assert.equal(posts(ui).length,0);
+  } finally {ui.dispose();}
+});
+
+test("un aviso de contacto anterior no desplaza una revisión de evidencia que acaba de llegar", async () => {
+  let updated=false;
+  const ui=await workspace({item:aucoDraft(),openLegacy:false,diagnostic:async row=>{
+    const data=await mockDiagnostic(row).json();
+    return response(updated ? {...data,code:"PRIOR_EVIDENCE_REVIEW",action:"support"} : data);
+  },sync:()=>{
+    updated=true;
+    return response({state:"REVIEW",code:"AUCO_FACE_CONTACT_MISMATCH",message:"Contacto por verificar."});
+  }});
+  try {
+    recheck(ui).props.onClick();
+    await ui.flush();
+    dialog(ui).onConfirm();
+    await ui.flush();
+    const data=nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.data;
+    assert.equal(data.code,"PRIOR_EVIDENCE_REVIEW");
+    assert.equal(button(ui.tree(),aucoControl.aucoTools.contact),undefined);
+    assert.equal(posts(ui).length,1);
+  } finally { ui.dispose(); }
+});
+
 test("AUCO distingue validación, firma y cierre y descarta la confirmación al cambiar de solicitud", async () => {
   const ui = await workspace({ item: aucoDraft(), openLegacy: false });
   try {
@@ -230,6 +343,7 @@ test("AUCO distingue validación, firma y cierre y descarta la confirmación al 
     assert.ok(recheck(ui));
     await ui.select(aucoDraft(21, "SIGN_PENDING"));
     assert.ok(button(ui.tree(), "Verificar firma y PDF"));
+    await ui.choose("remind");
     assert.ok(nodes(ui.tree()).some(n => n.type?.name === "AnalystAucoFaceRestart" && n.props.signature));
     for (const item of [aucoDraft(22, "SIGNED"), aucoDraft(25, "SIGN_RESERVED"),
       { ...aucoDraft(23), kind: "CREDIT" }, fixture()]) {
@@ -257,7 +371,7 @@ test("AUCO solo permite verificar el folio cuando ya se notificó la firma", asy
   const ui = await workspace({ item, openLegacy:false });
   try {
     assert.ok(button(ui.tree(), "Verificar firma y PDF"));
-    assert.match(text(ui.tree()), /AUCO registró una firma/);
+    assert.equal(nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.data.code,"VERIFY_EXISTING_PDF");
     assert.equal(nodes(ui.tree()).some(n => n.type?.name === "AnalystAucoFaceRestart" || n.type==="AnalystAucoSurnameReview"), false);
   } finally { ui.dispose(); }
 });
@@ -271,7 +385,7 @@ test("la revisión manual ofrece revalidar antes de pedir fotos y confirma el po
   } });
   try {
     assert.match(text(ui.tree()), /Validación manual de AUCO/);
-    assert.match(text(ui.tree()), /Revalidar con AUCO.*firma y el PDF verificados/);
+    assert.match(text(ui.tree()), /Revalidar con AUCO/);
     assert.doesNotMatch(text(ui.tree()), /aprobada|nuevas fotos|«Validado»/i);
     assert.equal(button(ui.tree(), "Verificar firma y PDF"), undefined);
     assert.ok(!nodes(ui.tree()).some(node => node.type === "AnalystAucoSurnameReview" ||
@@ -303,6 +417,7 @@ test("la revalidación manual sin evidencias suficientes conserva las opciones d
     dialog(ui).onConfirm();
     await ui.flush();
     assert.match(text(ui.tree()), /Faltan evidencias/);
+    await ui.choose("capture");
     assert.equal(retry().props.draftId, item.id);
     assert.equal(retry().props.signature, false);
     await ui.select({ ...aucoDraft(19), signature: { ...item.signature } });
@@ -321,22 +436,28 @@ test("una aprobación con WhatsApp distinto muestra el diagnóstico accionable y
   const contact = () => nodes(ui.tree()).find(n => n.type === "AnalystAucoAdministrativeReview" && n.props.approvedContact);
   const diagnosis = () => nodes(ui.tree()).find(n => n.type?.name === "AucoCaseDiagnostic");
   try {
-    assert.ok(contact());
-    const keyBefore = contact().key;
+    assert.equal(contact(),undefined);
+    await ui.choose("contact");
+    assert.equal(contact().props.contactMismatch,false);
     recheck(ui).props.onClick();
     await ui.flush();
     dialog(ui).onConfirm();
     await ui.flush();
     assert.equal(posts(ui).length, 1);
+    assert.equal(contact(),undefined);
+    assert.equal(button(ui.tree(),aucoControl.aucoTools.capture),undefined);
+    await ui.choose("contact");
     assert.equal(contact().props.draftId, 18);
-    assert.notEqual(contact().key, keyBefore);
+    assert.equal(contact().props.contactMismatch, true);
     assert.equal(diagnosis().props.data.code, "AUCO_FACE_CONTACT_MISMATCH");
     assert.equal(diagnosis().props.data.action, "support");
     assert.equal(diagnosis().props.data.detail, message);
     assert.match(text(ui.tree()), /Administración Central debe confirmar el contacto aprobado/);
     assert.equal(recheck(ui).props.variant, "secondary");
     await ui.select(aucoDraft(19));
-    assert.equal(diagnosis().props.data, null);
+    assert.equal(diagnosis().props.data.code,"FACE_REVIEW");
+    assert.equal(contact(),undefined);
+    await ui.choose("contact");
     assert.equal(contact().props.draftId, 19);
     assert.equal(posts(ui).length, 1);
   } finally { ui.dispose(); }
@@ -347,7 +468,7 @@ test("la revisión manual con un folio existente solo ofrece verificar la firma 
   Object.assign(item.signature, { aucoStage: "SIGNATURE", aucoIssue: "MANUAL_FACE" });
   const ui = await workspace({ item, openLegacy: false });
   try {
-    assert.match(text(ui.tree()), /pendiente de verificación.*folio existente/);
+    assert.equal(nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.data.code,"MANUAL_FACE");
     assert.equal(recheck(ui), undefined);
     assert.ok(!nodes(ui.tree()).some(node => node.type?.name === "AnalystAucoFaceRestart"));
     button(ui.tree(), "Verificar firma y PDF").props.onClick();
@@ -384,9 +505,11 @@ test("Gestionar firma comprueba solo la oferta administrativa en alertas faciale
   const ui = await workspace({ item: withIssue(18, "REVIEW", "ALERT"), openLegacy: false });
   const retry = () => nodes(ui.tree()).find(node => node.type?.name === "AnalystAucoFaceRestart");
   try {
+    await ui.choose("capture");
     assert.equal(retry().props.centralReviewOnly, true);
     assert.equal(retry().props.signature, false);
     await ui.select(withIssue(19, "BLOCKED", "ALERT"));
+    await ui.choose("capture");
     assert.equal(retry().props.centralReviewOnly, true);
     assert.equal(retry().props.draftId, 19);
     await ui.select(withIssue(20, "REVIEW", "INVALIDATION"));
@@ -394,6 +517,7 @@ test("Gestionar firma comprueba solo la oferta administrativa en alertas faciale
     await ui.select(withIssue(21, "REVIEW", "ALERT", "SIGNATURE"));
     assert.equal(retry(), undefined);
     await ui.select(withIssue(22, "REVIEW", "CAPTURE_BLOCK"));
+    await ui.choose("capture");
     assert.equal(retry().props.centralReviewOnly, false);
     assert.equal(posts(ui).length, 0);
   } finally { ui.dispose(); }
@@ -424,7 +548,8 @@ for (const state of ["SIGN_PENDING", "SIGNED", "REVIEW"]) test("AUCO revalida un
     assert.equal(ui.requests.at(-1).method, "GET");
     assert.equal(posts(ui).length, 1);
     assert.match(text(ui.tree()), state === "SIGNED" ? /Folio firmado/ : state === "REVIEW" ? /Requiere revisión/ : /Firma pendiente/);
-    assert.equal(nodes(ui.tree()).some(n => n.type === "AnalystAucoSurnameReview"), state === "REVIEW");
+    assert.equal(!!button(ui.tree(),aucoControl.aucoTools.surname),state==="REVIEW");
+    assert.equal(nodes(ui.tree()).some(n => n.type === "AnalystAucoSurnameReview"),false);
     assert.match(text(ui.tree()), /Resultado de AUCO/);
   } finally { ui.dispose(); }
 });
@@ -491,6 +616,7 @@ test("AUCO conserva la revisión manual si el servidor rechaza la revalidación"
     dialog(ui).onConfirm();
     await ui.flush();
     assert.match(text(ui.tree()), /La solicitud cambió/);
+    await ui.choose("surname");
     assert.ok(nodes(ui.tree()).some(n => n.type === "AnalystAucoSurnameReview"));
     assert.equal(posts(ui).length, 1);
   } finally { ui.dispose(); }

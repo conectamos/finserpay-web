@@ -198,7 +198,8 @@ test("exportación y conteo usan el mismo día Bogotá de la lista y conservan c
 test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso con alertas", async () => {
   await pg.exec(`CREATE TABLE "AucoFactoryProcess" ("draftId" integer PRIMARY KEY, "creditoId" integer UNIQUE,
     "state" text, "updatedAt" timestamptz DEFAULT now(), "completedAt" timestamptz, "faceHash" text, "docHash" text);
-    CREATE TABLE "AucoWebhookInbox" ("processHash" text, "needsReview" boolean, "kind" text, "status" text, "finished" boolean);
+    CREATE TABLE "AucoWebhookInbox" ("processHash" text, "needsReview" boolean, "kind" text, "status" text,
+      "finished" boolean, "receivedAt" timestamptz DEFAULT now(), "eventKey" text NOT NULL DEFAULT 'synthetic');
     INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash","docHash") VALUES (202,'FACE_PENDING','test-face','test-sign');
     INSERT INTO "AucoFactoryProcess" ("draftId","creditoId","state","completedAt") VALUES (201,101,'SIGNED',now())`);
   try {
@@ -219,6 +220,8 @@ test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso 
     await pg.exec(`INSERT INTO "AucoWebhookInbox" VALUES ('test-sign',true,'document','NOTIFICATION',false)`);
     const pending=(await list("2026-10-13")).items.find(r=>r.id==="D-202");
     assert.equal(pending.estado,"ERROR_TECNICO");
+    assert.equal(pending.timeline.find(e=>e.key==="AUCO_FACE").status,"Validación registrada");
+    assert.equal(pending.timeline.find(e=>e.key==="AUCO_SIGNATURE").status,"Requiere revisión");
     assert.equal(pending.timeline.some(e=>e.status==="SIGNED"),false);
     assert.equal((await exported("2026-10-13",central,{estado:"LISTA_PARA_ENTREGA"})).some(r=>r.entityId===202),false);
     const credit=(await list("2026-10-17")).items.find(r=>r.id==="C-101");
@@ -233,4 +236,27 @@ test("AUCO gobierna el muro y la descarga aunque el paso sea posterior, incluso 
   } finally {
     await pg.exec('DROP TABLE "AucoFactoryProcess","AucoWebhookInbox"');
   }
+});
+
+test("el analista y Central ven primero la solicitud pausada aunque haya otra prioritaria del mismo cliente", async () => {
+  await pg.exec(`
+    INSERT INTO "CreditoBorrador" (id,"sedeId","vendedorId","createdAt",estado,"expiresAt","currentStep","clienteDocumento","dataCreditoStatus")
+    VALUES (205,10,100,'2026-11-01 14:00:00+00','ABIERTO','2099-01-01',4,'20005','APROBADO'),
+           (206,10,100,'2026-11-01 15:00:00+00','ABIERTO','2099-01-01',5,'20005','APROBADO');
+    UPDATE "CreditoBorrador" SET "currentStep"=2 WHERE id=205;
+    INSERT INTO "SolicitudWithdrawalAudit" ("draftId","action","actorId",reason,"aucoState","billableConsumption")
+    VALUES (205,'REQUESTED',1,'Pausa solicitada','UNASSIGNED','NO_KNOWN_CREATION');
+    UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=CURRENT_TIMESTAMP WHERE id=205;
+  `);
+  for (const viewer of [central, { ...central, kind: "APPROVAL_ANALYST" }]) {
+    const rows = (await list("2026-11-01", viewer)).items;
+    assert.deepEqual(ids(rows), ["D-205", "D-206"]);
+    assert.deepEqual(Array.from(rows[0].actions), ["VER_DETALLE", "DESISTIR_EXCEPCIONAL"]);
+    assert.equal(rows[0].retomarHref, null);
+    const detail = await storage.getSolicitudDetail({ viewer, filters: filters({ id: "D-205" }) });
+    assert.equal(detail.withdrawalAudit[0].reason, "Pausa solicitada");
+  }
+  const restricted = await storage.getSolicitudDetail({ viewer: seller, filters: filters({ id: "D-205" }) });
+  assert.deepEqual(Array.from(restricted.actions), ["VER_DETALLE"]);
+  assert.equal(Object.hasOwn(restricted, "withdrawalAudit"), false);
 });

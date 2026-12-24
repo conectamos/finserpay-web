@@ -1181,7 +1181,7 @@ async function recoverDataCreditoCredit(
 function withdrawalPendingResponse() {
   return NextResponse.json({
     code: "SOLICITUD_DESISTIMIENTO_PENDIENTE",
-    error: "La solicitud está pausada mientras Administración Central revisa el desistimiento.",
+    error: "La solicitud está pausada hasta que un analista o Administración Central revise el desistimiento.",
   }, { status: 409 });
 }
 
@@ -2270,9 +2270,11 @@ export async function POST(req: Request) {
     ].filter((value): value is string => Boolean(value));
     const fotoEntregaSha256 = hashImageDataUrl(fotoEntregaDataUrl);
     const fotoRemisionSha256 = hashImageDataUrl(fotoRemisionDataUrl);
-    const contratoOtpCanal = sanitizeText(body.contratoOtpCanal);
-    const contratoOtpDestino = sanitizeText(body.contratoOtpDestino || clienteTelefono);
-    const contratoOtpVerificadoAt = toNullableDate(body.contratoOtpVerificadoAt);
+    // AUCO verifies the OTP. Never trust a browser timestamp or infer that the
+    // customer's sales phone was the effective signature destination.
+    const contratoOtpCanal = aucoContract ? aucoContract.otpMethod?.toUpperCase() : sanitizeText(body.contratoOtpCanal);
+    const contratoOtpDestino = aucoContract ? null : sanitizeText(body.contratoOtpDestino || clienteTelefono);
+    const contratoOtpVerificadoAt = aucoContract ? null : toNullableDate(body.contratoOtpVerificadoAt);
     const contratoVideoAprobacionDataUrl = sanitizeVideoDataUrl(
       body.contratoVideoAprobacionDataUrl
     );
@@ -3569,12 +3571,16 @@ export async function POST(req: Request) {
         fechaHora: contratoAceptadoAt.toISOString(),
         ...(aucoContract ? { ip: null, ipCierre: contratoIp } : { ip: contratoIp }),
         proveedorDigital: aucoContract ? "AUCO" : firmaSeguroPasoContratos ? "FirmaSeguro" : null,
-        canalProveedorDigital: aucoContract ? (aucoContract.channel === "whatsapp" ? "WHATSAPP" : "WEB") :
+        canalProveedorDigital: aucoContract ? aucoContract.signatureChannel?.toUpperCase() ?? null :
           firmaSeguroPasoContratos ? "WHATSAPP" : null,
         procesoUuid: aucoContract?.processUuid || firmaSeguroProcess?.processUuid || null,
         ...(aucoContract ? { sha256: aucoContract.signedHash, borradorId: solicitudReservation.id,
+          canalInvitacion: aucoContract.invitationChannel?.toUpperCase() ?? null,
+          canalOtp: aucoContract.otpMethod?.toUpperCase() ?? null,
+          avisoFinalRecibidoAt: aucoContract.finishNoticeAt?.toISOString() ?? null,
+          verificadoAtFinser: aucoContract.completedAt.toISOString(),
           revision: aucoContract.revision } : {}),
-        firmadoAtProveedor: aucoContract ? aucoContract.completedAt.toISOString() :
+        firmadoAtProveedor: aucoContract ? aucoContract.providerSignedAt?.toISOString() ?? null :
           firmaSeguroProcess?.completedAt instanceof Date
             ? firmaSeguroProcess.completedAt.toISOString()
             : firmaSeguroProcess?.completedAt || null,
@@ -3604,10 +3610,11 @@ export async function POST(req: Request) {
           ],
           email: clienteCorreo,
           ...(aucoContract ? { ip: null, ipCierre: contratoIp } : { ip: contratoIp }),
-          firmadoAt: contratoAceptadoAt.toISOString(),
+          firmadoAt: aucoContract ? aucoContract.providerSignedAt?.toISOString() ?? null : contratoAceptadoAt.toISOString(),
           documento: clienteDocumento,
         },
-        identidad: aucoContract ? { provider: "AUCO", status: "APPROVED", approved: true,
+        identidad: aucoContract ? { provider: "AUCO", status: aucoContract.identityStatus ?? null, approved: true,
+          canal: aucoContract.channel?.toUpperCase() ?? null,
           approvedAt: aucoContract.identityApprovedAt.toISOString(), processUuid: aucoContract.processUuid }
           : buildVeriffSnapshot(veriffValidation),
         selfieConCedula: iphoneSelfieCedulaDataUrl

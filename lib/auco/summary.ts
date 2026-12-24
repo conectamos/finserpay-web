@@ -9,7 +9,7 @@ export type AucoSummary = {
   emailSignatureAvailable?:true; signatureEmailMasked?:string; emailSignatureProof?:string;
   destinationProof?:string;
   identityApproved:boolean; signed:boolean; mobileActive:boolean; ticketActive?:boolean; verifying:boolean;
-  identityRejected?:true; canResume?:true;
+  identityRejected?:true; canResume?:true; identityRecorded?:true;
   manualRedirectPending?:true; withdrawalPending?:true;
   folio?:string; financialTermsChecksum?:string; remission?:CreditRemissionClosureData|null;
   pdfReview?: PdfReview;
@@ -39,6 +39,9 @@ export function isAucoSummary(value:unknown):value is AucoSummary {
     (x.channel!=="whatsapp" || (!x.mobileActive && !x.ticketActive && !x.qrAvailable)) &&
     (x.withdrawalPending === undefined || (x.withdrawalPending === true && !x.mobileActive && !x.ticketActive &&
       !x.qrAvailable && !x.whatsappAvailable && !x.destinationProof && !x.canResume && !x.verifying)) &&
+    (x.identityRecorded === undefined || (x.identityRecorded === true && !!x.folio && !x.identityRejected &&
+      !x.signed && (x.state==="REVIEW" || x.state==="BLOCKED"))) &&
+    (x.pdfReview === undefined || (x.state==="REVIEW" && ["DOWNLOAD","INTEGRITY","CERTIFICATE_LAYOUT"].includes(x.pdfReview))) &&
     (x.identityRejected === undefined || (x.identityRejected === true && x.state === "BLOCKED" &&
       !x.identityApproved && !x.mobileActive && !x.ticketActive && !x.verifying && !x.folio)) &&
     (x.canResume === undefined || (x.canResume === true && x.state === "BLOCKED" &&

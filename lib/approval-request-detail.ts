@@ -25,6 +25,7 @@ const DOCUMENTS = [
 
 type DetailRow = {
   aucoPhase?: string | null;
+  aucoHasDocument?: boolean;
   data: unknown; media: unknown; seal: unknown; signatureStatus: string | null;
   signatureError: string | null; signedAt: Date | string | null; hasSignedDocument: boolean;
   closedReason?: string | null; desistedAt?: Date | string | null; desistedByName?: string | null;
@@ -38,7 +39,7 @@ async function readRequestRow(source: "DRAFT" | "CREDIT", entityId: number) {
           'clienteTelefono',COALESCE(NULLIF(draft."clienteTelefono",''),draft."payload"->>'clienteTelefono')) AS "data",
         (SELECT jsonb_object_agg(entry.key,TRUE) FROM jsonb_each(draft."payload") entry
           WHERE entry.key=ANY($3::text[]) AND entry.value <> 'null'::jsonb AND entry.value <> '""'::jsonb) AS "media",
-        auco.phase AS "aucoPhase",
+        auco.phase AS "aucoPhase", auco."hasDocument" AS "aucoHasDocument",
         signature."draftPayload"->'financialTermsSeal' AS "seal", signature."status" AS "signatureStatus",
         signature."lastError" AS "signatureError", signature."completedAt" AS "signedAt",
         LEFT(COALESCE(signature."signedDocumentBase64",''),7)='JVBERi0' AS "hasSignedDocument",
@@ -119,8 +120,8 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
     const review = phase === "REVIEW" || phase === "BLOCKED" || (phase === "SIGNED" && !signedAt);
     const approved = !!signedAt || ["FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"].includes(phase);
     validations.push(
-      { label: "Validación facial de AUCO", status: approved ? "APPROVED" : review ? "Requiere revisión" : "PENDING" },
-      { label: "Firma de AUCO", status: signedAt ? "SIGNED" : review ? "Requiere revisión" : phase === "SIGN_PENDING" ? "SENT" : "PENDING" },
+      { label: "Validación facial de AUCO", status: approved ? "APPROVED" : review && row.aucoHasDocument ? "Validación registrada" : review ? "Requiere revisión" : "PENDING" },
+      { label: "Firma de AUCO", status: signedAt ? "SIGNED" : review && row.aucoHasDocument === false ? "Sin folio confirmado" : review ? "Requiere revisión" : phase === "SIGN_PENDING" ? "SENT" : "PENDING" },
     );
     if (signedAt) timeline.push({ id: "AUCO_SIGNATURE", label: "Folio firmado en AUCO",
       status: "SIGNED", at: signedAt, detail: null, actor: null });
@@ -166,9 +167,9 @@ export async function getAnalystRequestDetail(idValue: string, userId: number): 
         actions.push({ kind: "imei", label: "Cambiar IMEI", href: `/dashboard/aprobaciones/cambio-imei?${query}` });
       }
       const manageAuco = auco && identity.source === "DRAFT" && operation.signature?.provider === "AUCO"
-        && ["READY", "FACE_PENDING"].includes(row.aucoPhase ?? "");
+        && ["READY", "FACE_RESERVED", "FACE_PENDING", "FACE_APPROVED", "SIGN_RESERVED", "SIGN_PENDING", "REVIEW", "BLOCKED"].includes(row.aucoPhase ?? "");
       if (manageAuco || (!auco && (capabilities.canUpdateContact || capabilities.canSendSignature || capabilities.canResendSignature || capabilities.canRedirectPendingSignature))) {
-        actions.push({ kind: "signature", label: manageAuco ? "Gestionar WhatsApp de AUCO" : "Gestionar firma",
+        actions.push({ kind: "signature", label: manageAuco && ["READY","FACE_PENDING"].includes(row.aucoPhase ?? "") ? "Gestionar WhatsApp de AUCO" : "Gestionar firma",
           href: `/dashboard/aprobaciones/firma-seguro?${query}` });
       }
     } catch (error) {

@@ -108,7 +108,8 @@ export async function inspectAucoPortalEvidence(id: number, actor: number) {
   if (!candidate) return { available: false as const };
   const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return { available: false as const };
-  return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actor, expiresAt) };
+  return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actor, expiresAt),
+    ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
 export async function confirmAucoPortalEvidence(id: number, actor: number, proof: string, portalCode: string) {

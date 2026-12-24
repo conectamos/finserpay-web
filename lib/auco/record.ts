@@ -8,18 +8,26 @@ type Grant = { hash: string; expires: number };
 export type PortalFaceProof = { digest: string; firstAttemptAt: number; lastAttemptAt: number };
 export type PdfReview = "DOWNLOAD" | "INTEGRITY" | "CERTIFICATE_LAYOUT";
 export type ReactivationRejectNotice = {
-  eventKey: string; status: "REJECT" | "REJECTED"; noticeAt: number;
+  eventKey: string; status: "REJECT" | "REJECTED" | "EXPIRED"; noticeAt: number;
 };
 export type SignatureReactivation = {
   notices: ReactivationRejectNotice[];
-  sourceRevision: number; rejectedAt: number; lastRejectedAt: number; reactivatedAt: number; notifiedAt: number;
+  sourceRevision: number; reactivatedAt: number; notifiedAt: number;
   readAt: number; signedAt: number;
   providerSignerStatus: "FINISH" | "REJECT"; providerDocumentHash?: string;
-};
+} & ({rejectedAt:number; lastRejectedAt:number} | {expiredAt:number});
 export type HistoricalEmailSignatureReview = HistoricalEmailSignatureProof & {
   actorId: number; sourceRevision: number; reviewedAt: number; reason: string; email: string; finishNoticeAt: number;
 };
 export type Receipt = {
+  // Local explanation only, scoped to a single transition. Never used as
+  // provider evidence, a fraud verdict, or authority to dispatch a contract.
+  reviewCause?: {
+    revision:number;
+    code:"AUCO_FACE_CONTACT_MISMATCH"|"PROVIDER_DATA_REVIEW"|"PROVIDER_FORMAT_REVIEW"|
+      "SIGN_TRAIL_REVIEW"|"FACE_PROOF_REVIEW"|"SIGN_EXPIRED"|"SIGN_REJECTED"|"SIGN_BLOCKED"|
+      "FACE_INVITATION_EXPIRED"|"CONTRACT_BINDING_REVIEW"|"FACE_BLOCKED";
+  };
   fingerprint: string;
   startedAt: number;
   actorId: number;
@@ -65,7 +73,8 @@ export type Receipt = {
     previousReference: string;
     previousRevision: number;
     previousSealed: string;
-    manualMismatch?: { digest: string };
+    invitation?: { kind: "UNUSED" | "EXPIRED" | "TECHNICAL"; digest: string; reason: string };
+    manualMismatch?: { digest: string; reason?: string };
     mixedCapture?: { digest: string; eventKey: string; noticeAt: number; reason: string };
     expiredRenewal?: {
       reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
@@ -86,6 +95,8 @@ export type Receipt = {
   };
   identityAt?: number;
   partialFace?: { digest: string; approvedAt: number };
+  // First authenticated API read, distinct from an actual webhook receipt.
+  directFace?: { digest: string; observedAt: number };
   // A provider approval bound to the authenticated notice for this invitation.
   finalFace?: { digest: string; approvedAt: number; noticeAt: number };
   identityRejection?: { at: number; reason: "INVALIDATED" };
@@ -99,7 +110,7 @@ export type Receipt = {
   // Administración Central cotejó la decisión VALIDATED de una recaptura
   // fallida. Conserva el juicio humano sin atribuirle una coincidencia facial.
   administrativeFace?: {
-    digest: string; actorId: number; sourceRevision: number; reviewedAt: number; reason: string;
+    digest: string; actorId: number; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
   };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
   portalFace?: PortalFaceProof & {
@@ -141,7 +152,14 @@ export type Receipt = {
   recheckedBy?: number;
   priorRejection?: boolean;
   signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };
+  providerSignedAt?: number;
+  certificateOtp?: "phone" | "email";
   signatureReactivation?: SignatureReactivation;
+  reactivationRequest?: {
+    sourceRevision: number; actorId: number; at: number; reason: string; sameCustomer: true;
+    outcome: "REJECTED" | "EXPIRED"; notices: ReactivationRejectNotice[];
+    status: "RESERVED" | "ACCEPTED" | "UNCERTAIN";
+  };
   historicalEmailSignature?: HistoricalEmailSignatureReview;
   emailSignature?: EmailSignatureProof & { finishNoticeAt: number|null; directVerifiedAt?:number };
   signed?: { bytes: string; sha: string; at: number };
@@ -155,10 +173,14 @@ export type Row = {
 };
 
 export const digest = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
-export function validSignatureEmail(value:unknown):value is string {
-  return typeof value==="string" && value.length<=254 && /^[\x21-\x7e]+$/.test(value) &&
+export function validDocumentEmail(value:unknown):value is string {
+  return typeof value==="string" && value.length<=254 &&
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) &&
     !/@(?:[^@]+\.)?(?:example\.(?:com|net|org)|invalid|example|test|localhost)$/i.test(value);
+}
+
+export function validSignatureEmail(value:unknown):value is string {
+  return validDocumentEmail(value) && /^[\x21-\x7e]+$/.test(value);
 }
 
 export function emailSignatureOfferProof(row:Pick<Row,"processUuid"|"draftId"|"revision">,phone:string,email:string) {
@@ -208,26 +230,52 @@ export function emailSignatureNoticeMatches(proof:NonNullable<Receipt["emailSign
 export function isReactivationRejectNotice(row:Row, receipt:Receipt, notice:ReactivationRejectNotice) {
   const signature=receipt.signature;
   return !!signature && !!row.docHash && digest("document:"+signature.code)===row.docHash &&
-    /^[\w-]{2}$/.test(signature.signerId) && ["REJECT","REJECTED"].includes(notice.status) &&
+    /^[\w-]{2}$/.test(signature.signerId) &&
     Number.isSafeInteger(notice.noticeAt) && notice.noticeAt>0 &&
-    ["",signature.signerId].some(participant=>notice.eventKey===digest(JSON.stringify(
-      ["auco-v1","document",row.docHash,notice.status,null,participant,true])));
+    (notice.status==="EXPIRED" ? notice.eventKey===digest("finser.auco.expired-document.v1:"+row.docHash) :
+      ["REJECT","REJECTED"].includes(notice.status) && ["",signature.signerId].some(participant=>
+        notice.eventKey===digest(JSON.stringify(["auco-v1","document",row.docHash,notice.status,null,participant,true]))));
 }
 
 export function areReactivationRejectNotices(row:Row,receipt:Receipt,notices:ReactivationRejectNotice[]) {
   return Array.isArray(notices) && notices.length>=1 && notices.length<=2 &&
     new Set(notices.map(notice=>notice.status)).size===notices.length &&
+    (notices.length===1 || !notices.some(n=>n.status==="EXPIRED")) &&
     notices.every(notice=>isReactivationRejectNotice(row,receipt,notice));
+}
+
+export function matchesReactivationRequest(revision:number,receipt:Receipt,notices:ReactivationRejectNotice[]) {
+  const request=receipt.reactivationRequest;
+  if (!request) return !notices.some(item=>item.status==="EXPIRED");
+  return Number.isSafeInteger(request.actorId) && request.actorId>0 && request.sameCustomer===true &&
+    typeof request.reason==="string" && request.reason.trim().length>=8 && request.reason.length<=500 &&
+    ["RESERVED","ACCEPTED","UNCERTAIN"].includes(request.status) &&
+    Number.isSafeInteger(request.sourceRevision) && request.sourceRevision>=2 &&
+    request.sourceRevision+(request.status==="RESERVED"?1:2)===revision &&
+    Number.isSafeInteger(request.at) && request.at>Number(receipt.identityAt) && request.at<receipt.startedAt+86_400_000 &&
+    request.outcome===(notices[0]?.status==="EXPIRED"?"EXPIRED":"REJECTED") &&
+    Array.isArray(request.notices) && request.notices.length===notices.length &&
+    notices.every((notice,i)=>notice.noticeAt<=request.at && notice.noticeAt>Number(receipt.identityAt) &&
+      request.notices[i]?.eventKey===notice.eventKey && request.notices[i].status===notice.status &&
+      request.notices[i].noticeAt===notice.noticeAt);
 }
 
 export function matchesSignatureReactivation(row:Row,receipt:Receipt) {
   const proof=receipt.signatureReactivation, timeline=receipt.signatureTimeline;
-  if (!proof || !timeline || !receipt.priorRejection || !receipt.signed || !receipt.identityAt ||
+  if (!proof || !receipt.signed || !receipt.identityAt ||
       receipt.channel!=="whatsapp" || receipt.identityRejection || !areReactivationRejectNotices(row,receipt,proof.notices) ||
       !["FINISH","REJECT"].includes(proof.providerSignerStatus) ||
       (proof.providerDocumentHash!==undefined && !/^[a-zA-Z0-9_+/=-]{1,256}$/.test(proof.providerDocumentHash)) ||
       row.revision!==proof.sourceRevision+1 || !Number.isSafeInteger(proof.sourceRevision) ||
-      ![proof.rejectedAt,proof.lastRejectedAt,proof.reactivatedAt,proof.notifiedAt,proof.readAt,proof.signedAt].every(Number.isSafeInteger)) return false;
+      !matchesReactivationRequest(proof.sourceRevision,receipt,proof.notices) ||
+      (receipt.reactivationRequest && proof.reactivatedAt<receipt.reactivationRequest.at-60_000) ||
+      ![proof.reactivatedAt,proof.notifiedAt,proof.readAt,proof.signedAt].every(Number.isSafeInteger)) return false;
+  if ("expiredAt" in proof) return receipt.reactivationRequest?.outcome==="EXPIRED" && !timeline &&
+    !receipt.priorRejection && proof.providerSignerStatus==="FINISH" && proof.expiredAt===proof.notices[0].noticeAt &&
+    proof.expiredAt<proof.reactivatedAt && proof.reactivatedAt<proof.notifiedAt && proof.notifiedAt<proof.readAt &&
+    proof.readAt<proof.signedAt && proof.signedAt<=receipt.signed.at+60_000;
+  if (proof.notices[0].status==="EXPIRED" || !timeline || !receipt.priorRejection ||
+      ![proof.rejectedAt,proof.lastRejectedAt].every(Number.isSafeInteger)) return false;
   return receipt.identityAt<proof.rejectedAt && proof.rejectedAt<=proof.lastRejectedAt && proof.lastRejectedAt<proof.reactivatedAt &&
     (proof.notices.length===1)===(proof.rejectedAt===proof.lastRejectedAt) &&
     proof.reactivatedAt<proof.notifiedAt && proof.notifiedAt<proof.readAt && proof.readAt<proof.signedAt &&
@@ -256,8 +304,11 @@ export function matchesHistoricalEmailSignature(row:Row,receipt:Receipt) {
       !Number.isSafeInteger(proof.reviewedAt) || !Number.isSafeInteger(proof.finishNoticeAt) ||
       proof.reviewedAt<proof.finishNoticeAt || proof.reviewedAt>receipt.signed.at || proof.finishNoticeAt>receipt.signed.at ||
       historicalEmailProofDigest(row,receipt,proof)!==proof.digest) return false;
-  const times=[proof.notifiedAt,proof.whatsappReadAt,proof.remindedAt,proof.updatedAt,proof.signerUpdatedAt,proof.readAt,proof.signedAt];
-  return times.every((time,index)=>Number.isSafeInteger(time) && time>(index?times[index-1]:receipt.identityAt!)) &&
+  const times=[proof.notifiedAt,proof.whatsappReadAt,proof.updatedAt,proof.signerUpdatedAt,proof.readAt,proof.signedAt];
+  const reminder=proof.remindedAt;
+  return (reminder===null || (Number.isSafeInteger(reminder) && reminder>proof.notifiedAt &&
+    reminder!==proof.whatsappReadAt && reminder<proof.updatedAt)) &&
+    times.every((time,index)=>Number.isSafeInteger(time) && time>(index?times[index-1]:receipt.identityAt!)) &&
     proof.signedAt<=proof.finishNoticeAt+60_000;
 }
 const canonicalNamePart = (value: unknown) => typeof value === "string"
@@ -281,6 +332,10 @@ export function finalFaceNameParts(snapshot: Record<string, unknown>, fullName: 
   const fields = source.map(canonicalNamePart);
   if (fields.every(word => word && !word.includes(" ")) && fields.join(" ") === registered) {
     return { given: [fields[0], fields[1]], surnames: [fields[2], fields[3]] };
+  }
+  if ((source[1] == null || (typeof source[1] === "string" && !source[1].trim())) &&
+      fields[0].includes(" ") && canonicalNamePart(snapshot.clienteNombre) === registered) {
+    return partialNameParts(snapshot, fullName);
   }
   if (source.some(value => value != null && (typeof value !== "string" || value.trim())) ||
       canonicalNamePart(snapshot.clienteNombre) !== registered) return undefined;
@@ -390,7 +445,7 @@ export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceP
 export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: string; approvedAt: number } | null) {
   const decision = receipt.finalFace;
   const contactAt = receipt.contactAuthorizedAt;
-  if (!decision || !proof || receipt.channel !== "whatsapp" || !receipt.face || !row.faceHash ||
+  if (!decision || !proof || receipt.directFace || receipt.channel !== "whatsapp" || !receipt.face || !row.faceHash ||
       receipt.manualFace || receipt.administrativeFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection ||
       digest("veriface:" + receipt.face) !== row.faceHash || !contactAt || !Number.isSafeInteger(contactAt) ||
       !Number.isSafeInteger(receipt.startedAt) || receipt.startedAt <= 0 || contactAt < receipt.startedAt) return false;

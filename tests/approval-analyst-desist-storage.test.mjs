@@ -25,6 +25,7 @@ test("desistimiento del analista: SQL real, expediente seleccionado y auditoría
     CREATE TABLE "Usuario" ("id" INTEGER PRIMARY KEY);
     CREATE TABLE "CreditoBorrador" (
       "id" INTEGER PRIMARY KEY, "estado" TEXT NOT NULL DEFAULT 'ABIERTO',
+      "currentStep" INTEGER NOT NULL DEFAULT 1, "identitySigningReachedAt" TIMESTAMPTZ,
       "creditoId" INTEGER, "clienteDocumento" TEXT,
       "dataCreditoAssessmentId" UUID,
       "payload" JSONB NOT NULL DEFAULT '{"solicitudOrigen":"DATACREDITO"}',
@@ -63,6 +64,7 @@ test("desistimiento del analista: SQL real, expediente seleccionado y auditoría
     prisma, ...loadStore(prisma, secondCreditAuthorizationSchemaStatements),
     ensureSolicitudSchema: async () => trace.push({ kind: "schema" }),
     expireStaleSolicitudes: async () => trace.push({ kind: "expire" }),
+    protectedWithdrawalConflict: () => new Error("SOLICITUD_DESISTIMIENTO_RESTRINGIDO"),
     normalizeDigits: (value) => String(value || "").replace(/\D/g, "").slice(0, 40),
     lockSolicitudOperationsInOrder: async (_db, ids) => trace.push({ kind: "operation-lock", ids: plain(ids) }),
     lockIdentity: async (db, kind, document) => {
@@ -148,6 +150,16 @@ test("desistimiento del analista: SQL real, expediente seleccionado y auditoría
     }
   });
 
+  await t.test("el analista no puede usar el desistimiento ordinario en paso 3 ni después de retroceder", async () => {
+    for (const protectedField of ['"currentStep"=4', '"identitySigningReachedAt"=CURRENT_TIMESTAMP']) {
+      const id = await seed();
+      await pg.query(`UPDATE "CreditoBorrador" SET ${protectedField} WHERE "id"=$1`, [id]);
+      const before = plain(await row(id));
+      await assert.rejects(run(id), /SOLICITUD_DESISTIMIENTO_RESTRINGIDO/);
+      assert.deepEqual(plain(await row(id)), before);
+    }
+  });
+
   await t.test("un reintento no reescribe el analista ni la fecha de auditoría", async () => {
     const id = await seed();
     assert.equal((await run(id)).changed, true);
@@ -159,6 +171,8 @@ test("desistimiento del analista: SQL real, expediente seleccionado y auditoría
   await t.test("la condición del UPDATE vuelve a comprobar conversión, cierre, vencimiento e identidad", async () => {
     for (const mutation of [
       '"creditoId"=801',
+      '"currentStep"=4',
+      '"identitySigningReachedAt"=CURRENT_TIMESTAMP',
       '"estado"=\'CERRADO\',"closedReason"=\'FINALIZADA\'',
       '"expiresAt"=\'2000-01-01\'',
       '"clienteDocumento"=\'888888888\'',

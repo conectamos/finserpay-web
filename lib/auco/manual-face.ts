@@ -121,7 +121,7 @@ export async function resumeManualFace(
   const existing = row.docHash !== null;
   const redirect = receipt.folioRedirect;
   const additional=receipt.faceRestart?.additionalCapture;
-  const historicalRestart=redirect || additional || receipt.faceRestart?.expiredRenewal;
+  const historicalRestart=redirect || additional || receipt.faceRestart?.invitation || receipt.faceRestart?.expiredRenewal;
   if (redirect && (redirect.status !== "CANCELLED" || existing)) return null;
   if (existing ? !["SIGN_PENDING", "REVIEW"].includes(row.state) :
       !["FACE_PENDING", "REVIEW", "BLOCKED"].includes(row.state)) return null;

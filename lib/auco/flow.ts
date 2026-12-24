@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { areReactivationRejectNotices, digest, emailSignatureEvidenceDigest, emailSignatureNoticeMatches, emailSignatureOfferProof, finalFaceNameParts, historicalEmailProofDigest, matchesAdministrativeFace, matchesEmailSignature, matchesEmailSignatureDelivery, matchesFinalFace, matchesGrant, matchesHistoricalEmailSignature, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, validSignatureEmail, type Receipt, type Row, type Phase, type PdfReview, type ReactivationRejectNotice, type HistoricalEmailSignatureReview } from "./record";
+import { areReactivationRejectNotices, digest, emailSignatureEvidenceDigest, emailSignatureNoticeMatches, emailSignatureOfferProof, finalFaceNameParts, historicalEmailProofDigest, matchesAdministrativeFace, matchesEmailSignature, matchesEmailSignatureDelivery, matchesFinalFace, matchesGrant, matchesHistoricalEmailSignature, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, validDocumentEmail, validSignatureEmail, type Receipt, type Row, type Phase, type PdfReview, type ReactivationRejectNotice, type HistoricalEmailSignatureReview } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -28,7 +28,8 @@ type Port={
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
-  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer,onReview?:(reason:PdfReview)=>void,expectedEmail?:string)=>Promise<Buffer|null>;
+  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer,onReview?:(reason:PdfReview)=>void,
+    expectedEmail?:string,expectedPhone?:string)=>Promise<Buffer|null>;
 };
 
 export function summary(row:Row,receipt?:Receipt):AucoSummary {
@@ -43,6 +44,9 @@ export function summary(row:Row,receipt?:Receipt):AucoSummary {
     ...(signed && receipt?.historicalEmailSignature ? {signatureChannelReconciled:true as const}:{}),
     ...(receipt?.channel==="whatsapp" && phone && /^\+573\d{9}$/.test(phone)?{phoneSuffix:phone.slice(-4)}:{}),
     signed,identityApproved:!!receipt?.identityAt && state!=="BLOCKED" && state!=="REVIEW",
+    // Historical evidence is display-only. The delivery gate still needs current, verified evidence.
+    ...((state==="REVIEW" || state==="BLOCKED") && receipt?.identityAt && !receipt.identityRejection &&
+      receipt.original?.folio && receipt.signature && row.docHash ? {identityRecorded:true as const} : {}),
     ...(state === "BLOCKED" && receipt?.identityRejection?.reason === "INVALIDATED" ? {identityRejected:true as const} : {}),
     ...(state === "BLOCKED" && receipt?.channel === "whatsapp" && !receipt.identityRejection ? {canResume:true as const} : {}),
     mobileActive:!!receipt?.mobile && receipt.mobile.expires>Date.now() && !signed,
@@ -81,7 +85,9 @@ export async function transition(input:{
   if (whatsapp && (!ports.whatsapp || !receipt.contactAuthorizedAt || action!=="refresh" ||
       receipt.ticket || receipt.mobile)) throw Error("AUCO_CONFLICT");
   if (action!=="whatsapp" && action!=="refresh" && !ports.sdk) throw Error("AUCO_DISABLED");
-  const move=async(state:Phase)=>{
+  const move=async(state:Phase,cause?:NonNullable<Receipt["reviewCause"]>["code"])=>{
+    if (cause) receipt.reviewCause={revision:row.revision+1,code:cause};
+    else delete receipt.reviewCause;
     if(state==="REVIEW"||state==="BLOCKED") {
       delete receipt.ticket;
       delete receipt.mobile;
@@ -101,7 +107,9 @@ export async function transition(input:{
   if(Date.now()>=deadline) return move("BLOCKED");
   if(receipt.destination && !whatsapp) return move("REVIEW");
   if (action==="whatsapp") {
-    if (!/^\+573\d{9}$/.test(receipt.phone)) throw Error("AUCO_INPUT");
+    // The document binding uses this field even for a phone invitation.
+    // Reject an unusable address before reserving a billable facial process.
+    if (!validDocumentEmail(receipt.email) || !/^\+573\d{9}$/.test(receipt.phone)) throw Error("AUCO_INPUT");
     const alternate=input.initialWhatsappDestination;
     const emailSelection=input.initialEmailSignature;
     if (alternate && (!/^\+573\d{9}$/.test(alternate.phone) || alternate.phone===receipt.phone ||
@@ -154,8 +162,10 @@ export async function transition(input:{
     try { return await pending; }
     catch (error) {
       if (!(error instanceof Error) || !/^AUCO_(?:MISMATCH|SIGNER_CONFIG|SCHEMA|URL|INPUT)$/.test(error.message)) throw error;
-      if ("code" in error && error.code==="AUCO_FACE_CONTACT_MISMATCH") ports.reportContactMismatch?.();
-      await move("REVIEW");
+      const contact = "code" in error && error.code==="AUCO_FACE_CONTACT_MISMATCH";
+      if (contact) ports.reportContactMismatch?.();
+      await move("REVIEW",contact ? "AUCO_FACE_CONTACT_MISMATCH" :
+        error.message==="AUCO_MISMATCH" ? "PROVIDER_DATA_REVIEW" : "PROVIDER_FORMAT_REVIEW");
       return null;
     }
   }
@@ -180,7 +190,8 @@ export async function transition(input:{
     }
     if (receipt.administrativeFace) {
       const proof = receipt.contactAuthorizedAt
-        ? await readProvider(ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face }, receipt.contactAuthorizedAt))
+        ? await readProvider(ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
+          receipt.contactAuthorizedAt, receipt.administrativeFace.attributed === true))
         : null;
       if (matchesAdministrativeFace(row, receipt, proof)) return true;
       if (row.state !== "REVIEW") await move("REVIEW");
@@ -208,7 +219,7 @@ export async function transition(input:{
           }
           return true;
         }
-        if (row.state !== "REVIEW") await move("REVIEW");
+        if (row.state !== "REVIEW") await move("REVIEW","FACE_PROOF_REVIEW");
         return false;
       }
     }
@@ -253,7 +264,17 @@ export async function transition(input:{
     }
     const parts = whatsapp && !decision && !ports.exactFaceName
       ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
+    const previousDirect = receipt.directFace;
+    const directCheck = whatsapp && !decision && !receipt.partialFace && (!receipt.identityAt || previousDirect)
+      ? { contactAt: receipt.contactAuthorizedAt!, observedAt: previousDirect?.observedAt,
+          nameParts: ports.exactFaceName ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName) }
+      : undefined;
+    if (previousDirect && (!directCheck || !receipt.identityAt || !Number.isSafeInteger(previousDirect.observedAt))) {
+      await move("REVIEW");
+      return false;
+    }
     const face=await readProvider(ports.api.getFace({
+      ...(directCheck ? { directCheck } : {}),
       ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest,
         ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}),
         ...(decision.reason==="GIVEN_NAME_OCR"?{givenNameOcr:true}:{}) } : {}),
@@ -262,7 +283,8 @@ export async function transition(input:{
     if(!face) return false;
     if(face.status==="INPROGRESS"&&row.state==="FACE_PENDING") return false;
     if(face.status!=="APPROVED") {
-      await move(["INVALIDATED","BLOCKED","EXPIRED"].includes(face.status)?"BLOCKED":"REVIEW");
+      await move(["INVALIDATED","BLOCKED","EXPIRED"].includes(face.status)?"BLOCKED":"REVIEW",
+        face.status==="EXPIRED"?"FACE_INVITATION_EXPIRED":face.status==="BLOCKED"?"FACE_BLOCKED":"FACE_PROOF_REVIEW");
       return false;
     }
     const at="approvedAt" in face ? face.approvedAt : undefined;
@@ -272,6 +294,15 @@ export async function transition(input:{
       return false;
     }
     const proof = "partialNameDigest" in face ? face.partialNameDigest : undefined;
+    const direct = "directFace" in face ? face.directFace : undefined;
+    if (previousDirect && (previousDirect.digest !== direct?.digest || previousDirect.observedAt !== direct?.observedAt) ||
+        direct && (!directCheck || proof || !/^[a-f0-9]{64}$/.test(direct.digest) ||
+          !Number.isSafeInteger(direct.observedAt) || direct.observedAt < directCheck.contactAt ||
+          direct.observedAt >= deadline || direct.observedAt > Date.now()+60_000 || at > direct.observedAt+60_000 ||
+          !row.faceHash || row.faceHash !== digest("veriface:" + receipt.face))) {
+      await move("REVIEW");
+      return false;
+    }
     const previousPartial = receipt.partialFace;
     if (previousPartial ? !parts || previousPartial.digest !== proof || previousPartial.approvedAt !== at ||
         receipt.identityAt !== at || !proof || !/^[a-f0-9]{64}$/.test(proof)
@@ -282,6 +313,7 @@ export async function transition(input:{
     if(!receipt.identityAt) {
       receipt.identityAt=at;
       if (proof) receipt.partialFace={digest:proof,approvedAt:at};
+      if (direct) receipt.directFace=direct;
       await move("FACE_APPROVED");
     }
     return true;
@@ -317,7 +349,7 @@ export async function transition(input:{
     const now=readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
     if(!expected||!now||expected.checksum!==now.checksum||folio.folio!==expected.snapshot.folio||
         digest(folio.bytes)!==folio.sha256||(!whatsapp&&!matchesGrant(token,receipt.mobile))||
-        !await originalMatches()||Date.now()>=deadline||await ports.alerted(row)) return move("REVIEW");
+        !await originalMatches()||Date.now()>=deadline||await ports.alerted(row)) return move("REVIEW","CONTRACT_BINDING_REVIEW");
     receipt.original={folio:folio.folio,name:folio.fileName,bytes:folio.bytes.toString("base64"),sha:folio.sha256};
     await move("SIGN_RESERVED");
     try {
@@ -358,6 +390,7 @@ export async function transition(input:{
     if (!matchesHistoricalEmailSignature({...row,revision:row.revision+1},
       {...receipt,signed,historicalEmailSignature:emailReview})) return move("REVIEW");
     receipt.signed=signed;
+    receipt.certificateOtp="email";
     receipt.historicalEmailSignature=emailReview;
     delete receipt.ticket;
     delete receipt.verifyingSince;
@@ -379,7 +412,8 @@ export async function transition(input:{
   }
   const staleRejection=!!ports.reactivationNotices && result.status==="FINISH" && result.signerStatus==="REJECT";
   if(result.signerStatus==="BLOCK" || (result.signerStatus==="REJECT" && !staleRejection) ||
-      ["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED");
+      ["REJECTED","EXPIRED"].includes(result.status))return move("BLOCKED",result.status==="EXPIRED"?"SIGN_EXPIRED":
+        result.signerStatus==="BLOCK"?"SIGN_BLOCKED":"SIGN_REJECTED");
   if(result.status==="REVIEW"||result.signerStatus==="REVIEW") return move("REVIEW");
   const wait=async()=>{
     if(!receipt.verifyingSince) {
@@ -392,10 +426,11 @@ export async function transition(input:{
   if(result.status!=="FINISH"||(result.signerStatus!=="FINISH"&&!staleRejection)||!result.url)return wait();
   if (!signature.signerId) return wait();
   const trail=await readProvider(ports.api.getRoadmap({...signature,...channel,
-    ...(emailDelivery?{signatureChannel:"email" as const,email:receipt.email,identityAt:receipt.identityAt}:{}),
-    ...(whatsapp && ports.finishConfirmed ? {identityAt:receipt.identityAt} : {})}));
+    ...(receipt.reactivationRequest?{reactivation:receipt.reactivationRequest.outcome}:{}),
+    ...(emailDelivery?{signatureChannel:"email" as const,email:receipt.email,requireRoadmapPhone:result.requireRoadmapPhone}:{}),
+    ...(whatsapp ? {identityAt:receipt.identityAt} : {})}));
   if(!trail)return current();
-  if(trail.review)return move("REVIEW");
+  if(trail.review)return move("REVIEW","SIGN_TRAIL_REVIEW");
   if(!trail.signed)return wait();
   let emailProof:Receipt["emailSignature"];
   if (emailDelivery) {
@@ -410,10 +445,21 @@ export async function transition(input:{
     emailProof={...timeline,digest:emailSignatureEvidenceDigest(row,receipt,timeline),finishNoticeAt,
       ...(directVerifiedAt?{directVerifiedAt}:{})};
   }
-  if (ports.reactivationNotices || trail.reactivatedAt!==undefined) {
+  if (trail.afterExpiry) {
+    const {reactivatedAt,notifiedAt,readAt,signedAt}=trail;
+    const notices=ports.reactivationNotices;
+    if (!whatsapp || !notices || !areReactivationRejectNotices(row,receipt,notices) || notices[0].status!=="EXPIRED" ||
+        receipt.reactivationRequest?.outcome!=="EXPIRED" || !ports.finishConfirmed || result.signerStatus!=="FINISH" ||
+        !(receipt.identityAt<notices[0].noticeAt && notices[0].noticeAt<reactivatedAt && reactivatedAt<notifiedAt &&
+          notifiedAt<readAt && readAt<signedAt)) return move("REVIEW");
+    if (!await ports.finishConfirmed(row)) return wait();
+    receipt.signatureReactivation={notices,sourceRevision:row.revision,expiredAt:notices[0].noticeAt,reactivatedAt,
+      notifiedAt,readAt,signedAt,providerSignerStatus:"FINISH",...(result.hash?{providerDocumentHash:result.hash}:{})};
+  } else if (ports.reactivationNotices || trail.reactivatedAt!==undefined || receipt.reactivationRequest) {
     const {rejectedAt,lastRejectedAt,reactivatedAt,notifiedAt,readAt,signedAt}=trail;
     const notices=ports.reactivationNotices;
     if (!notices || !trail.priorRejection || !areReactivationRejectNotices(row,receipt,notices) || !whatsapp ||
+        notices[0].status==="EXPIRED" ||
         (result.hash!==undefined && !/^[a-zA-Z0-9_+/=-]{1,256}$/.test(result.hash)) ||
         (result.signerStatus!=="FINISH" && result.signerStatus!=="REJECT") ||
         !rejectedAt || !lastRejectedAt || !reactivatedAt || !notifiedAt || !readAt || !signedAt ||
@@ -440,7 +486,7 @@ export async function transition(input:{
   const reviewPdf=(reason:PdfReview)=>{receipt.pdfReview=reason;};
   const pdf=emailDelivery
     ? await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer,reviewPdf,receipt.email)
-    : await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer,reviewPdf);
+    : await ports.verify(result.url,source,signature.code,"six-photo-v2",draft.signer,reviewPdf,undefined,whatsapp?phone:undefined);
   if(!pdf || !await originalMatches() || await ports.alerted(row))return move("REVIEW");
   delete receipt.pdfReview;
   const signed={bytes:pdf.toString("base64"),sha:digest(pdf),at:Date.now()};
@@ -448,6 +494,12 @@ export async function transition(input:{
     if (!emailProof || !ports.emailFinishNoticeAt || !emailSignatureNoticeMatches(emailProof,await ports.emailFinishNoticeAt(row)) ||
         !matchesEmailSignature({...row,revision:row.revision+1},{...receipt,signed,emailSignature:emailProof})) return move("REVIEW");
     receipt.emailSignature=emailProof;
+    receipt.certificateOtp="email";
+  } else if (whatsapp) {
+    if (trail.signedAt!==undefined && (!Number.isSafeInteger(trail.signedAt) || trail.signedAt<=receipt.identityAt ||
+        trail.signedAt>signed.at+60_000)) return move("REVIEW");
+    if (!trail.priorRejection && trail.signedAt!==undefined) receipt.providerSignedAt=trail.signedAt;
+    receipt.certificateOtp="phone";
   }
   receipt.signed=signed;
   delete receipt.ticket;

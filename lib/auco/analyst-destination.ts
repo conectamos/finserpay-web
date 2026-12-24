@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, hasAlerts, writeReceipt } from "./evidence";
+import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { digest, fingerprint, matchesEmailSignatureDelivery, openReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
@@ -41,14 +41,25 @@ async function selected(id: number) {
 
 function canReplace(row: Selected, receipt?: Receipt) {
   if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT || row.creditoId != null || row.completedAt || row.ticketHash || row.mobileHash || row.docHash) return false;
-  if (row.state === "READY") return !receipt && !row.faceHash;
-  return row.state === "FACE_PENDING" && receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
+  if (row.state === "READY") return row.faceReservations === 0 && !receipt && !row.faceHash;
+  return row.state === "FACE_PENDING" && row.revision === 2 && row.faceReservations === 1 &&
+    receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
     (!receipt.signatureDelivery || matchesEmailSignatureDelivery(row,receipt)) &&
-    !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey &&
-    !receipt.faceRestart?.technicalBlockKey && !receipt.faceRestart?.expiredRenewal &&
-    !receipt.faceRestart?.manualMismatch && !receipt.faceRestart?.mixedCapture && !receipt.identityAt &&
+    !!receipt.face && digest("veriface:" + receipt.face) === row.faceHash && !receipt.folioRedirect && !receipt.faceRestart &&
+    receipt.documentNumber === row.clienteDocumento && !receipt.destination?.approvedReconciliation &&
+    !receipt.identityAt && !receipt.identityRejection && !receipt.finalFace && !receipt.manualFace && !receipt.administrativeFace &&
+    !receipt.surnameReview && !receipt.portalFace && !receipt.partialFace &&
     !receipt.signature && !receipt.verifyingSince && !receipt.original &&
     !receipt.signed && receipt.fingerprint === fingerprint(row) && Date.now() < receipt.startedAt + 86400000;
+}
+
+const started = "La invitación ya se usó o AUCO no ha confirmado que esté libre. Abre Gestionar firma para revisar los intentos y las opciones de recuperación.";
+
+async function unusedInvitation(api: ReturnType<typeof createAucoCreditClient>, row: Selected, prior: Receipt, phone: string) {
+  if (!prior.face || !prior.contactAuthorizedAt || prior.contactAuthorizedAt < prior.startedAt || prior.contactAuthorizedAt > Date.now()) return false;
+  const live = await api.getFace({ reference: prior.destination?.reference ?? row.processUuid,
+    name: prior.fullName, documentNumber: prior.documentNumber, channel: "whatsapp", phone, code: prior.face });
+  return live.status === "INPROGRESS" && "unused" in live && live.unused === true;
 }
 
 function current(row: Selected) {
@@ -64,18 +75,22 @@ export async function analystDestination(id: number, actor: number) {
   const row = await selected(id);
   if (!row || !["READY","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"].includes(row.state))
     return { available: false };
-  const { phone, eligible } = current(row);
+  const { phone, eligible, receipt } = current(row);
   const canSend = eligible && !await hasAlerts(prisma, row);
+  if (canSend && receipt && !await unusedInvitation(createAucoCreditClient(productionKeys()), row, receipt, phone)) {
+    return { available: true, state: row.state, canSend: false, suffix: phone.slice(-4), proof: "", reason: started };
+  }
   const reason = row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT ? aucoFaceLimitMessage : row.state.startsWith("SIGN") || row.state === "FACE_APPROVED"
     ? "La identidad ya avanzó. Revisa la firma en curso antes de solicitar otro envío."
     : blocked;
   return { available: true, state: row.state, canSend, suffix: eligible ? phone.slice(-4) : "",
+    signatureChannel: receipt?.signatureDelivery ? "email" : "whatsapp",
     proof: canSend ? proofFor(row, actor, phone) : "", reason: canSend ? undefined : reason };
 }
 
 export async function sendAnalystDestination(id: number, actor: number, edit: Edit) {
   const keys = productionKeys();
-  if (!keys.whatsapp || !Number.isSafeInteger(actor) || actor <= 0) throw new DestinationError(blocked, 403);
+  if (!productionAucoEnabled() || !keys.whatsapp || !Number.isSafeInteger(actor) || actor <= 0) throw new DestinationError(blocked, 403);
   if (!/^3\d{9}$/.test(edit.phone) || !/^[a-f0-9]{64}$/.test(edit.proof)) throw new DestinationError(changed, 400);
   const lock = await tryAcquireSolicitudOperationLock(id);
   if (!lock) throw new DestinationError("Hay otra operación en curso. Consulta el estado antes de reenviar.");
@@ -89,12 +104,7 @@ export async function sendAnalystDestination(id: number, actor: number, edit: Ed
     if (phone === before) throw new DestinationError("Escribe un celular diferente al destino actual.", 400);
     const api = createAucoCreditClient(keys);
     await confirmOrganization(keys);
-    if (prior?.face) {
-      const status = await api.getFace({ reference: prior.destination?.reference ?? row.processUuid,
-        name: prior.fullName, documentNumber: prior.documentNumber, channel: "whatsapp", phone: before, code: prior.face });
-      if (status.status !== "INPROGRESS" || !("unused" in status) || status.unused !== true)
-        throw new DestinationError("AUCO no confirmó una invitación sin usar. Actualiza la validación antes de continuar.");
-    }
+    if (prior && !await unusedInvitation(api, row, prior, before)) throw new DestinationError(started);
     const draft = await prepare(id, prior);
     const { signer, snapshot } = draft;
     if (draft.fingerprint !== fingerprint(row) || (prior && (prior.phone !== signer.phone ||
@@ -115,9 +125,25 @@ export async function sendAnalystDestination(id: number, actor: number, edit: Ed
       email: signer.email, fullName: signer.name, documentNumber: signer.identification,
       destination: { ...prior?.destination, phone, reference, changes },
       ...(prior?.signatureDelivery ? { signatureDelivery: prior.signatureDelivery } : {}),
-      ...(prior?.faceRestart ? { faceRestart: prior.faceRestart } : {}) };
-    const reserved = await writeReceipt(prisma, row, "FACE_RESERVED", receipt);
+      ...(prior?.face && row.faceHash && row.sealed ? { faceRestart: {
+        actorId: actor, at, previousFaceHash: row.faceHash, previousSealed: row.sealed, previousRevision: row.revision,
+        previousReference: prior.destination?.reference ?? row.processUuid,
+        invitation: { kind: "UNUSED" as const, digest: digest(JSON.stringify(["auco-untouched", row.faceHash, before, edit.proof])),
+          reason: "El cliente autorizó cambiar el WhatsApp antes de iniciar las capturas." },
+      } } : {}) };
+    const reserved = await prisma.$transaction(async tx => {
+      await lockAucoNotices(tx, [row.faceHash]);
+      const [open] = await tx.$queryRawUnsafe<{id:number}[]>(`
+        SELECT d.id FROM public."CreditoBorrador" d WHERE d.id=$1 AND d.estado='ABIERTO' AND d."creditoId" IS NULL
+          AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
+          AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "processHash"=$2::text)
+        FOR UPDATE`, row.draftId, row.faceHash);
+      if (!open) throw new DestinationError(changed);
+      return writeReceipt(tx, row, "FACE_RESERVED", receipt);
+    });
     try {
+      if (prior && (!await unusedInvitation(api, row, prior, before) ||
+          await hasAlerts(prisma, reserved, receipt.faceRestart))) throw new DestinationError(changed);
       const { code } = await api.createFace({ reference, name: signer.name, documentNumber: signer.identification,
         phone, channel: "whatsapp" });
       if (!code || changes.some(c => c.previousFaceHash === digest("veriface:" + code))) throw Error("AUCO_REPLAY");

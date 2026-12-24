@@ -77,6 +77,7 @@ function mount(api = {}, props = {}) {
     ["LastPdfPagePreview", "./last-pdf-page-preview"], ["ApprovalEvidenceCorrection", "./approval-evidence-correction"],
     ["ApprovalSignatureReissue", "./approval-signature-reissue"], ["ApprovalSignedDocumentRecovery", "./approval-signed-document-recovery"],
     ["AucoCreditReissue", "./auco-credit-reissue"],
+    ["AucoReactivate", "./auco-reactivate"],
     ["ApprovalCallRecording", "./approval-call-recording"], ["CreditWelcomeVoiceResult", "./credit-welcome-voice-result"],
     ["ApprovalNoveltyPanel", "./approval-novelty-panel"], ["ApprovalWelcomeChat", "./approval-welcome-chat"],
   ]) dependencies[path] = { default: components[name] };

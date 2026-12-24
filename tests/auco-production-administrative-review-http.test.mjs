@@ -19,10 +19,11 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
-  const routePath = historicalEmail ? path.replace("revision-administrativa","confirmar-firma-correo") :
+  const routePath = portal ? path.replace("revision-administrativa","evidencia-portal") :
+    historicalEmail ? path.replace("revision-administrativa","confirmar-firma-correo") :
     approvedContact ? path.replace("revision-administrativa", "confirmar-contacto-aprobado") : path;
   const source = readFileSync(new URL("../" + routePath, import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
@@ -39,10 +40,16 @@ function routes({ user = authorized, actor = { id: 7 }, available = true, approv
       analystCenterErrorResponse: error => Response.json({ code: error.code }, { status: error.status ?? 500 }),
       requireAnalystCenterActor: async () => actor,
     },
+    "@/lib/auco/portal-evidence": {
+      inspectAucoPortalEvidence: async (...args) => {
+        calls.push(["inspect", ...args]);
+        return { available, suffix: "1234", proof, signatureChannel, email: "private@demo.local" };
+      },
+    },
     "@/lib/auco/admin-face-review": {
       inspectAucoAdministrativeReview: async (...args) => {
         calls.push(["inspect", ...args]);
-        return available ? { available: true, suffix: "1234", proof } : { available: false };
+        return { available, suffix: "1234", proof, signatureChannel, email: "private@demo.local" };
       },
       confirmAucoAdministrativeReview: async (...args) => {
         calls.push(["confirm", ...args]);
@@ -109,6 +116,23 @@ test("la revisión administrativa consulta solo para el administrador nominal de
     assert.equal((await restricted.GET(request(), context("8835"))).status, 403);
     assert.equal((await restricted.POST(request(confirmation), context("8835"))).status, 403);
     assert.deepEqual(restricted.calls, []);
+  }
+});
+
+test("solo divulga el canal de firma por correo cuando es una oferta disponible de revisión o portal", async () => {
+  for (const portal of [true, false]) {
+    for (const signatureChannel of ["email", "otro", undefined]) {
+      const api = routes({ portal, signatureChannel });
+      const result = await api.GET(request(), context("42"));
+      assert.deepEqual(await result.json(), {
+        available: true, suffix: "1234", proof, ...(signatureChannel === "email" ? { signatureChannel } : {}),
+      });
+    }
+    const blocked = routes({ portal, signatureChannel: "email", available: false });
+    assert.deepEqual(await (await blocked.GET(request(),context("42"))).json(), { available: false });
+    const denied = routes({ portal, user: null, signatureChannel: "email" });
+    assert.equal((await denied.GET(request(),context("42"))).status,403);
+    assert.deepEqual(denied.calls, []);
   }
 });
 

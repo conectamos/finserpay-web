@@ -159,10 +159,10 @@ test("el expediente conserva las acciones permitidas por el servidor y por el es
   assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
     signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" }, capabilities: {} }),
     ["/dashboard/aprobaciones/firma-seguro?caso=D-65", "/dashboard/aprobaciones/solicitudes/D-65"]);
-  assert.ok(ui.find(node => node.type === "Button" && node.children === "Revisar apellido"));
+  assert.equal(ui.find(node => node.type === "Button" && node.children === "Revisar apellido"),undefined);
   assert.equal(ui.find(node => node.type === "Button" && node.children === "Gestionar envío"), undefined);
   assert.deepEqual(await show({ ...item, kind: "DRAFT", id: 65, status: "Identidad y firma",
     signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "BLOCKED" }, capabilities: {} }),
-    ["/dashboard/aprobaciones/solicitudes/D-65"]);
+    ["/dashboard/aprobaciones/firma-seguro?caso=D-65", "/dashboard/aprobaciones/solicitudes/D-65"]);
   assert.equal(ui.find(node => node.type === "Button" && node.children === "Revisar apellido"), undefined);
 });

@@ -81,6 +81,12 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
 export type AucoEvidence = {
   draftId:number;creditoId:number|null;signed:boolean;processUuid:string;revision:number;
   channel?:"web"|"whatsapp";
+  invitationChannel?:"web"|"whatsapp"|"email";
+  signatureChannel?:"web"|"whatsapp"|"email";
+  otpMethod?:"phone"|"email";
+  providerSignedAt?:Date|null;
+  finishNoticeAt?:Date|null;
+  identityStatus?:"VALIDATED"|"APPROVED";
   draftPayload:Record<string,unknown>;draftFolio:string|null;signedDocumentBase64:string|null;
   signedDocumentFileName:string|null;completedAt:Date|null;identityApproved:boolean;
   identityApprovedAt:Date|null;documentNumber:string;fullName:string;signedHash:string|null;
@@ -175,9 +181,11 @@ export async function historicalEmailFinishNoticeAt(db:Db,row:Row,receipt:Receip
       !/^[\w-]{2}$/.test(receipt.signature.signerId)) return null;
   const key=(status:string,participant:string)=>digest(JSON.stringify(["auco-v1","document",row.docHash,status,null,participant,false]));
   const [notice]=await db.$queryRawUnsafe<{ok:boolean;finishAt:Date|null}[]>(`
-    SELECT count(*)=3 AND count(*) FILTER (WHERE kind='document' AND finished IS NULL AND NOT "needsReview"
+    SELECT count(*) FILTER (WHERE status='FINISH' AND "eventKey"=$4)=1
+      AND count(*) FILTER (WHERE status='NOTIFICATION' AND "eventKey"=$3)=1
+      AND count(*)=count(*) FILTER (WHERE kind='document' AND finished IS NULL AND NOT "needsReview"
       AND ((status='CREATE' AND "eventKey"=$2) OR (status='NOTIFICATION' AND "eventKey"=$3) OR
-        (status='FINISH' AND "eventKey"=$4)))=3 AS ok,
+        (status='FINISH' AND "eventKey"=$4))) AS ok,
       date_trunc('milliseconds',max("receivedAt") FILTER (WHERE status='FINISH' AND "eventKey"=$4)) AS "finishAt"
     FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,row.docHash,key("CREATE",""),
     key("NOTIFICATION",receipt.signature.signerId),key("FINISH",""));
@@ -200,6 +208,17 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
+  if (restart?.invitation) {
+    const { invitation, previousFaceHash } = restart;
+    if (restart.previousRevision !== 2 || !restart.previousSealed || previousFaceHash === row.faceHash ||
+        restart.manualMismatch || restart.mixedCapture || restart.technicalBlockKey || restart.ocrManualKey ||
+        restart.additionalCapture || restart.expiredRenewal || redirect ||
+        !Number.isSafeInteger(restart.actorId) || restart.actorId <= 0 || !Number.isSafeInteger(restart.at) || restart.at <= 0 ||
+        !["UNUSED", "EXPIRED", "TECHNICAL"].includes(invitation.kind) || !/^[a-f0-9]{64}$/.test(invitation.digest) ||
+        typeof invitation.reason !== "string" || invitation.reason.trim() !== invitation.reason ||
+        invitation.reason.length < 8 || invitation.reason.length > 500 ||
+        await previousIdentityHasAlert(db, previousFaceHash)) return true;
+  }
   if (restart?.mixedCapture) {
     const {previousFaceHash,previousRevision,mixedCapture}=restart;
     if (!/^[a-f0-9]{64}$/.test(previousFaceHash)||previousFaceHash===row.faceHash||previousRevision!==3||!restart.previousSealed||
@@ -318,7 +337,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
   if (lock && (receipt.signatureDelivery || receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
-      receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
+      receipt.faceRestart?.invitation || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);
@@ -337,6 +356,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
+    (receipt.reactivationRequest && !receipt.signatureReactivation) ||
     (receipt.signatureReactivation && (!matchesSignatureReactivation(row,receipt) ||
       !await hasReactivationFinish(db,row,receipt.signatureReactivation))) ||
     (receipt.historicalEmailSignature && (!matchesHistoricalEmailSignature(row,receipt) ||
@@ -356,7 +376,19 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
       ${lock?"FOR UPDATE":""}`,draftId);
     if(!draft || fingerprint(draft)!==receipt.fingerprint) return empty;
   }
+  const emailProof=receipt.emailSignature ?? receipt.historicalEmailSignature;
+  const providerAt=emailProof?.signedAt ?? receipt.signatureTimeline?.signedAt ?? receipt.providerSignedAt;
+  if (providerAt!==undefined && (!Number.isSafeInteger(providerAt) || providerAt<=identityAt || providerAt>signed.at+60_000)) {
+    return empty;
+  }
+  // A webhook is a separate clock, not a substitute for the signer's action.
+  const noticeAt=emailProof?.finishNoticeAt ?? (receipt.channel==="whatsapp" ? await emailFinishNoticeAt(db,row) : null);
   return {...empty,channel:receipt.channel,signed:true,identityApproved:true,identityApprovedAt:new Date(identityAt),
+    identityStatus:receipt.manualFace || receipt.administrativeFace ? "VALIDATED" : "APPROVED",
+    invitationChannel:receipt.signatureDelivery?"email":receipt.channel,
+    signatureChannel:emailProof?"email":receipt.channel,otpMethod:receipt.certificateOtp,
+    providerSignedAt:providerAt===undefined?null:new Date(providerAt),
+    finishNoticeAt:typeof noticeAt==="number"?new Date(noticeAt):null,
     draftPayload:snapshot,draftFolio:original.folio,completedAt:row.completedAt,documentNumber,fullName,
     signedDocumentBase64:signed.bytes,signedHash:signed.sha,signedDocumentFileName:original.name};
 }

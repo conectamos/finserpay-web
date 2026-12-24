@@ -102,7 +102,8 @@ export async function inspectAucoApprovedContact(id:number,actorId:number) {
   const expiresAt = Math.min(candidate.deadline,Date.now()+proofWindow);
   if (expiresAt<=Date.now()) return unavailable();
   return { available:true as const,proof:offerProof(candidate,actorId,expiresAt),
-    suffix:candidate.approved.phone.slice(-4),registeredSuffix:candidate.previousPhone.slice(-4) };
+    suffix:candidate.approved.phone.slice(-4),registeredSuffix:candidate.previousPhone.slice(-4),
+    ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
 export async function confirmAucoApprovedContact(id:number,actorId:number,proof:string,phone:string,reason:string) {

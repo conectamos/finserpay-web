@@ -194,8 +194,10 @@ function validEmail(value) {
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
-function requireEmailAuthentication(page, authenticity, names, expectedEmail) {
-  accept(validEmail(expectedEmail));
+function requireAuthentication(page, authenticity, names, {expectedEmail, expectedPhone}) {
+  const email=expectedEmail!==undefined;
+  accept(email ? expectedPhone===undefined && validEmail(expectedEmail) :
+    typeof expectedPhone==="string" && /^\+573\d{9}$/.test(expectedPhone));
   const rows = authenticityRows(page, page.height - authenticity.transform[5]);
   const end = rows.find(row =>
     /\b(?:INTEGRIDAD DEL DOCUMENTO|N[ÚU]MERO DE DOCUMENTO|HASH DEL DOCUMENTO)\b/.test(lines(row.items)));
@@ -216,19 +218,25 @@ function requireEmailAuthentication(page, authenticity, names, expectedEmail) {
   const methods = items.filter(item => sameColumn(item) && item.transform[5] < top && item.transform[5] > bottom)
     .sort((a,b) => b.transform[5] - a.transform[5]);
   const labels = methods.map(item => label(item.str));
-  const required = ["CORREO ELECTRÓNICO", "CÓDIGO OTP", "FOTOGRAFÍA"];
+  const required = [email ? "CORREO ELECTRÓNICO" : "TELÉFONO", "CÓDIGO OTP", "FOTOGRAFÍA"];
   accept(required.every(method => labels.includes(method)) &&
-    labels.every(method => required.includes(method) || method === "TELÉFONO") &&
+    labels.every(method => required.includes(method) || method === (email ? "TELÉFONO" : "CORREO ELECTRÓNICO")) &&
     new Set(labels).size === labels.length &&
     methods.every((item,index) => index === 0 || methods[index-1].transform[5] - item.transform[5] >= 5));
-  const emailLabels = items.filter(item => label(item.str) === "E-MAIL");
-  accept(emailLabels.length === 1);
-  const [emailLabel] = emailLabels;
-  accept(emailLabel.transform[4] > x + auth.width && emailLabel.transform[5] > bottom);
-  const emailRow = section.find(row => row.items.includes(emailLabel));
-  accept(emailRow);
-  const fields = emailRow.items.filter(item => item.transform[4] >= emailLabel.transform[4] + emailLabel.width - 1);
+  const contactLabels = items.filter(item => label(item.str) === (email ? "E-MAIL" : "TELÉFONO") &&
+    item.transform[4] > x + auth.width);
+  accept(contactLabels.length === 1);
+  const [contactLabel] = contactLabels;
+  accept(contactLabel.transform[5] > bottom);
+  const contactRow = section.find(row => row.items.includes(contactLabel));
+  accept(contactRow);
+  const fields = contactRow.items.filter(item => item.transform[4] >= contactLabel.transform[4] + contactLabel.width - 1);
   const address = fields[0]?.str;
+  if (!email) {
+    accept(fields.length===1 && typeof address==="string" && /^\+?57 ?3\d{2} ?\d{3} ?\d{4}$/.test(address) &&
+      address.replace(/[+ ]/g,"")===expectedPhone.slice(1));
+    return;
+  }
   accept(fields.length === 1 && validEmail(address) &&
     (address === expectedEmail ||
       (/^[\x21-\x7e]+$/.test(address) && /^[\x21-\x7e]+$/.test(expectedEmail) &&
@@ -250,7 +258,7 @@ function certificate(page, signer) {
   for (const hit of lines(block).matchAll(/(?:C[ÉE]DULA|IDENTIFICACI[ÓO]N|C\.?C\.?)\s*:?\s*([\d.]{6,14})\b/g)) {
     accept(hit[1].replaceAll(".", "") === signer.identification);
   }
-  if (signer.expectedEmail !== undefined) requireEmailAuthentication(page, labels[0], names, signer.expectedEmail);
+  if (signer.expectedEmail !== undefined || signer.expectedPhone !== undefined) requireAuthentication(page, labels[0], names, signer);
   photo(page, labels[0], names);
   return hashes[0][1].toLowerCase();
 }
@@ -269,7 +277,8 @@ export async function verifyVisible(original, signed, signer) {
     for (let n=1;n<=6;n++) compare(await render(before,n), await render(after,n), stamp, signer, n);
     return { policy:"six-photo-v2", markedPages:6, stampedPages:6, certificatePages:1, signerMatched:true,
       certificatePhoto:true, originalSha256:beforeHash, signedSha256:afterHash,
-      ...(signer.expectedEmail === undefined ? {} : { emailAuthenticated:true }) };
+      ...(signer.expectedEmail === undefined ? {} : { emailAuthenticated:true }),
+      ...(signer.expectedPhone === undefined ? {} : { phoneAuthenticated:true }) };
   } finally {
     await Promise.all([originalTask.destroy(), signedTask.destroy()]);
   }

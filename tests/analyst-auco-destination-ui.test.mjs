@@ -72,6 +72,7 @@ function harness(center = false, review = false) {
   render();
   return {
     requests, find, button, change, click, render, reply, settle, snapshot: () => JSON.stringify(tree),
+    selectedLink: () => nodes(tree).find(n=>n.type==="Link" && n.href?.startsWith("/dashboard/aprobaciones/firma-seguro?"))?.href,
     action: () => find(exports.AnalystAucoDestination),
     reviewAction: () => find(exports.AnalystAucoSurnameReview),
     approvals, timers,
@@ -80,7 +81,7 @@ function harness(center = false, review = false) {
   };
 }
 
-test("solo el borrador elegido por cédula monta la acción con su propia clave", async () => {
+test("solo el expediente elegido dirige a Gestionar firma sin exponer el contacto ni duplicar operaciones", async () => {
   const ui = harness(true);
   const draft = { kind: "DRAFT", id: 41, clientName, status: "Identidad", capabilities: {},
     signature: { provider: "AUCO", status: "PENDING", rawStatus: "FACE_PENDING" } };
@@ -94,13 +95,19 @@ test("solo el borrador elegido por cédula monta la acción con su propia clave"
     return ui.action();
   }
   const action = await select(draft);
-  assert.deepEqual([action.key, action.draftId, action.clientName], [41, 41, clientName]);
+  assert.equal(action,undefined);
+  assert.equal(ui.selectedLink(),"/dashboard/aprobaciones/firma-seguro?caso=D-41");
   assert.equal(ui.reviewAction(), undefined);
   assert.equal(await select({ ...draft, signature: { status: "PENDING" } }), undefined);
   const review = { ...draft, signature: { provider: "AUCO", status: "TECHNICAL_ERROR", rawStatus: "REVIEW" } };
   assert.equal(await select(review), undefined);
-  assert.deepEqual([ui.reviewAction().key, ui.reviewAction().draftId], [41, 41]);
+  assert.equal(ui.reviewAction(),undefined);
+  assert.equal(ui.selectedLink(),"/dashboard/aprobaciones/firma-seguro?caso=D-41");
   await select(review, { ...review, id: 42 });
+  assert.equal(ui.selectedLink(),undefined);
+  assert.doesNotMatch(ui.snapshot(), /Titular sintético/);
+  await select(review,{...review,kind:"CREDIT"});
+  assert.equal(ui.selectedLink(),undefined);
   assert.equal(ui.reviewAction(), undefined);
   await select({ ...review, kind: "CREDIT" });
   assert.equal(ui.reviewAction(), undefined);
@@ -112,8 +119,10 @@ test("solo el borrador elegido por cédula monta la acción con su propia clave"
   assert.equal(await select({ ...draft, kind: "CREDIT" }), undefined);
   const credit = { ...draft, kind: "CREDIT", signature: { provider: "AUCO" } };
   assert.equal(await select(credit), undefined);
-  assert.equal(ui.find("AucoCreditReissue").creditId, draft.id);
+  assert.equal(ui.find("AucoCreditReissue"),undefined);
+  assert.equal(ui.selectedLink(),"/dashboard/aprobaciones/firma-seguro?caso=C-41");
   await select(credit, { ...credit, id: 51 });
+  assert.equal(ui.selectedLink(),undefined);
   assert.equal(ui.find("AucoCreditReissue"), undefined);
   await select({ ...credit, signature: { status: "SIGNED" } });
   assert.equal(ui.find("AucoCreditReissue"), undefined);

@@ -29,7 +29,7 @@ export async function originalSource(db: Db, creditId: number, initial: Initial)
       (receipt.signatureReactivation && !matchesSignatureReactivation(row,receipt)) ||
       (receipt.historicalEmailSignature && (!matchesHistoricalEmailSignature(row,receipt) ||
         await historicalEmailFinishNoticeAt(db,row,receipt)!==receipt.historicalEmailSignature.finishNoticeAt)) ||
-      ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture ||
+      ((receipt.faceRestart?.invitation || receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture ||
         receipt.folioRedirect || receipt.signatureReactivation || receipt.historicalEmailSignature || receipt.signatureDelivery) &&
         await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices))) throw Error("AUCO_SOURCE");
   return { row, receipt, original: receipt.original };

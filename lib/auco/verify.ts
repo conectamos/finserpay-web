@@ -84,7 +84,7 @@ function check(program: "auco-pki.py" | "auco-visible.mjs", inputs: Buffer[]) {
 
 export async function verifyAucoPdf(
   url: string, original: Buffer, code: string,
-  policy?: typeof POLICY, signer?: Signer, onReview?: (reason: PdfReview) => void, expectedEmail?: string,
+  policy?: typeof POLICY, signer?: Signer, onReview?: (reason: PdfReview) => void, expectedEmail?: string, expectedPhone?: string,
 ): Promise<Buffer | null> {
   let review: PdfReview | undefined = "INTEGRITY";
   try {
@@ -94,6 +94,8 @@ export async function verifyAucoPdf(
         original.subarray(0, 5).toString("ascii") !== "%PDF-" ||
         (expectedEmail !== undefined && (typeof expectedEmail !== "string" || expectedEmail.length > 254 || expectedEmail.trim() !== expectedEmail ||
           !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(expectedEmail))) ||
+        (expectedPhone !== undefined && (expectedEmail!==undefined || typeof expectedPhone!=="string" ||
+          !/^\+573\d{9}$/.test(expectedPhone))) ||
         process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") return null;
     const location = new URL(url);
     if (location.origin !== "https://documents.auco.ai" || location.protocol !== "https:" ||
@@ -115,11 +117,13 @@ export async function verifyAucoPdf(
     // Validate layout and identity only after establishing the signed envelope.
     review = "CERTIFICATE_LAYOUT";
     const metadata = Buffer.from(JSON.stringify({ code, name: signer.name, identification: signer.identification,
-      ...(expectedEmail === undefined ? {} : { expectedEmail }) }));
+      ...(expectedEmail === undefined ? {} : { expectedEmail }),
+      ...(expectedPhone === undefined ? {} : { expectedPhone }) }));
     const marks = await check("auco-visible.mjs", [original, signed, metadata]);
     if (!(marks?.policy === POLICY && marks.markedPages === 6 && marks.stampedPages === 6 &&
       marks.certificatePages === 1 && marks.certificatePhoto === true && marks.signerMatched === true &&
       (expectedEmail === undefined || marks.emailAuthenticated === true) &&
+      (expectedPhone === undefined || marks.phoneAuthenticated === true) &&
       marks.originalSha256 === proof.originalSha256 && marks.signedSha256 === proof.signedSha256)) return null;
     review = undefined;
     return signed;

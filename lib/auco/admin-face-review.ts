@@ -113,7 +113,7 @@ async function inspect(id: number) {
   // This proof identifies a finished manual decision with three facial
   // mismatches. It never counts as a successful biometric result.
   const evidenceDigest = await api.inspectManualMismatchRestart({ code: receipt.face, reference,
-    channel: "whatsapp", phone, name: receipt.fullName, documentNumber: receipt.documentNumber }, contactAt);
+    channel: "whatsapp", phone, name: receipt.fullName, documentNumber: receipt.documentNumber }, contactAt, true);
   if (!evidenceDigest || !/^[a-f0-9]{64}$/.test(evidenceDigest)) return null;
   return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum };
 }
@@ -139,7 +139,8 @@ export async function inspectAucoAdministrativeReview(id: number, actorId: numbe
   if (!candidate) return { available: false as const };
   const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return { available: false as const };
-  return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt) };
+  return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt),
+    ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
 export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string) {
@@ -176,7 +177,7 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
         if (resolved.length !== 1 || resolved[0].eventKey !== live.notices[0].eventKey) throw conflict();
       }
       const next: Receipt = { ...receipt, identityAt: reviewedAt, recheckedBy: actorId,
-        administrativeFace: { digest: evidenceDigest, actorId, sourceRevision: row.revision,
+        administrativeFace: { digest: evidenceDigest, actorId, sourceRevision: row.revision, attributed: true,
           reviewedAt, reason: normalizedReason } };
       if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
           await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
