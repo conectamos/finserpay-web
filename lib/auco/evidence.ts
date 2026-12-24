@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { areReactivationRejectNotices, digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
+import { areReactivationRejectNotices, digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -170,6 +170,20 @@ export async function hasReactivationFinish(db:Db,row:Row,proof:NonNullable<Rece
   return notice?.ok===true;
 }
 
+export async function historicalEmailFinishNoticeAt(db:Db,row:Row,receipt:Receipt) {
+  if (!row.docHash || !receipt.signature || digest("document:"+receipt.signature.code)!==row.docHash ||
+      !/^[\w-]{2}$/.test(receipt.signature.signerId)) return null;
+  const key=(status:string,participant:string)=>digest(JSON.stringify(["auco-v1","document",row.docHash,status,null,participant,false]));
+  const [notice]=await db.$queryRawUnsafe<{ok:boolean;finishAt:Date|null}[]>(`
+    SELECT count(*)=3 AND count(*) FILTER (WHERE kind='document' AND finished IS NULL AND NOT "needsReview"
+      AND ((status='CREATE' AND "eventKey"=$2) OR (status='NOTIFICATION' AND "eventKey"=$3) OR
+        (status='FINISH' AND "eventKey"=$4)))=3 AS ok,
+      date_trunc('milliseconds',max("receivedAt") FILTER (WHERE status='FINISH' AND "eventKey"=$4)) AS "finishAt"
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,row.docHash,key("CREATE",""),
+    key("NOTIFICATION",receipt.signature.signerId),key("FINISH",""));
+  return notice?.ok===true && notice.finishAt ? notice.finishAt.getTime():null;
+}
+
 export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"],
   administrativeFace?:Receipt["administrativeFace"],reactivation?:ReactivationRejectNotice[]) {
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
@@ -292,7 +306,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
+  if (lock && (receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
       receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
@@ -314,6 +328,8 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     (receipt.signatureReactivation && (!matchesSignatureReactivation(row,receipt) ||
       !await hasReactivationFinish(db,row,receipt.signatureReactivation))) ||
+    (receipt.historicalEmailSignature && (!matchesHistoricalEmailSignature(row,receipt) ||
+      await historicalEmailFinishNoticeAt(db,row,receipt)!==receipt.historicalEmailSignature.finishNoticeAt)) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`

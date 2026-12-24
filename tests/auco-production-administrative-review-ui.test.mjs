@@ -16,8 +16,8 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
   value && typeof value === "object" ? text(value.props?.children) : "";
 const components = { Button: "finser-button", Input: "finser-input" };
 
-function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false,
-  registeredSuffix = "5678", suffix = "1234" } = {}) {
+function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, approvedEmailSignature = false,
+  emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING" } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -42,6 +42,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
   const props = {
     draftId: 8835,
     approvedContact,
+    approvedEmailSignature,
     onBusyChange() {},
     onNeedsCheckChange(needsCheck) { pending.push(needsCheck); },
     async onUpdated(signal, message) {
@@ -54,10 +55,10 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, suffix, proof,
-        ...(approvedContact ? { registeredSuffix } : {}) }) };
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,
+        ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
-      return { ok: true, json: async () => ({ state: "SIGN_PENDING" }) };
+      return { ok: true, json: async () => ({ state: postState }) };
     },
     require(name) {
       if (name === "react") return hooks;
@@ -158,6 +159,57 @@ test("el contacto aprobado solo se ofrece con una autorización vigente y ambos 
   assert.match(view.contents(), /AUCO aprobó la identidad con el WhatsApp terminado en\s+1234.*contacto autorizado en la solicitud termina en\s+5678/);
   assert.ok(view.button("Confirmar WhatsApp aprobado en AUCO"));
   assert.equal(view.requests[0].url, "/api/aprobaciones/centro/auco/8835/confirmar-contacto-aprobado");
+});
+
+test("la firma por correo solo se ofrece con una autorización vigente y un correo enmascarado", async () => {
+  for (const input of [{ available: false }, { emailMasked: "cliente@example.com" }, { emailMasked: "a***@example.com\n" }]) {
+    const view = harness({ approvedEmailSignature: true, ...input });
+    await view.open();
+    assert.equal(view.button("Confirmar firma por correo"), undefined);
+    assert.equal(view.requests.length, 1);
+  }
+  const view = harness({ approvedEmailSignature: true });
+  await view.open();
+  assert.ok(view.button("Confirmar firma por correo"));
+  assert.match(view.contents(), /mismo folio por el correo\s+a\*\*\*@example\.com/);
+  assert.equal(view.requests[0].url, "/api/aprobaciones/centro/auco/8835/confirmar-firma-correo");
+});
+
+test("la firma por correo exige dirección, motivo y consentimiento y solo verifica el folio existente", async () => {
+  const view = harness({ approvedEmailSignature: true, postState: "SIGNED" });
+  await view.open();
+  view.button("Confirmar firma por correo").props.onClick();
+  view.render();
+  const verify = () => view.button("Confirmar y verificar firma por correo");
+  assert.equal(verify().props.disabled, true);
+  assert.match(view.contents(), /Administración Central/);
+  assert.match(view.contents(), /validación facial existente, la firma del mismo folio/);
+  view.input(props => props.type === "email").props.onChange({ currentTarget: { value: "incorrecto" } });
+  view.render();
+  assert.equal(verify().props.disabled, true);
+  view.input(props => props.type === "email").props.onChange({ currentTarget: { value: "autorizado@example.com" } });
+  view.render();
+  view.input(props => props.maxLength === 500).props.onChange({ currentTarget: { value: "  Cliente confirmó que firmó por correo.  " } });
+  view.render();
+  assert.equal(verify().props.disabled, true);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  assert.equal(verify().props.disabled, false);
+  const stale = view.form().props.onSubmit;
+  view.input(props => props.type === "email").props.onChange({ currentTarget: { value: "autorizado2@example.com" } });
+  view.render();
+  stale({ preventDefault() {} });
+  assert.equal(view.requests.length, 1);
+  assert.equal(verify().props.disabled, true);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  await view.send();
+  assert.deepEqual(view.requests.map(item => item.method), ["GET", "POST"]);
+  assert.deepEqual(view.requests[1].body, { proof: view.proof, email: "autorizado2@example.com", confirm: true,
+    reason: "Cliente confirmó que firmó por correo." });
+  assert.match(view.contents(), /folio está firmado y el PDF quedó verificado/);
+  assert.doesNotMatch(view.contents(), /autorizado2@example\.com/);
+  assert.equal(view.refreshes.length, 1);
 });
 
 test("confirmar contacto exige número completo y autorización registrada y descarta un formulario anterior", async () => {

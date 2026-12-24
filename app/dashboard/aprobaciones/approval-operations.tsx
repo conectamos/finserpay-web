@@ -746,6 +746,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const diagnosticUncertain = Boolean(currentRecheck?.uncertain || childNeedsCheck);
   const canReviewApprovedContact = aucoReview && !aucoDocument &&
     !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? "");
+  const canReviewApprovedEmail = aucoReview && aucoDocument &&
+    !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? "");
   const confirmedContactMismatch = contactMismatch && !contactMismatch.signal.aborted && canReviewApprovedContact &&
     contactMismatch.id === detail.id && contactMismatch.processUuid === detail.signature.processUuid;
   const displayedDiagnosis: AucoDiagnostic | null = confirmedContactMismatch ? {
@@ -1832,6 +1834,17 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               {canReviewApprovedContact &&
                 <AnalystAucoAdministrativeReview key={`approved-contact-${detail.id}-${detail.signature.processUuid}-${detail.updatedAt}-${aucoOfferRevision}`}
                   draftId={detail.id} approvedContact
+                  disabled={Boolean(aucoBusy || faceRestartBusy || folioRedirectBusy || portalEvidenceBusy || administrativeReviewBusy ||
+                    faceRestartNeedsCheck || folioRedirectNeedsCheck || administrativeReviewNeedsCheck || operation || confirmation || currentRecheck)}
+                  onBusyChange={setApprovedContactBusy} onNeedsCheckChange={setApprovedContactNeedsCheck}
+                  onUpdated={async (signal, message) => {
+                    if (!signal.aborted) setNotice(message);
+                    await refreshDetail(selected, signal);
+                    if (!signal.aborted) diagnostic.reload();
+                  }} />}
+              {canReviewApprovedEmail &&
+                <AnalystAucoAdministrativeReview key={`approved-email-${detail.id}-${detail.signature.processUuid}-${detail.updatedAt}-${aucoOfferRevision}`}
+                  draftId={detail.id} approvedEmailSignature
                   disabled={Boolean(aucoBusy || faceRestartBusy || folioRedirectBusy || portalEvidenceBusy || administrativeReviewBusy ||
                     faceRestartNeedsCheck || folioRedirectNeedsCheck || administrativeReviewNeedsCheck || operation || confirmation || currentRecheck)}
                   onBusyChange={setApprovedContactBusy} onNeedsCheckChange={setApprovedContactNeedsCheck}

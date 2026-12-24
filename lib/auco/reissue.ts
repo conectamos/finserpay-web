@@ -10,7 +10,7 @@ import { readInitialAucoCreditDocument } from "./credit-close";
 import { originalSource, currentAucoDocument, type ReissueRow } from "./reissue-document";
 import { transition, type Prepared } from "./flow";
 import { signatureLayout } from "./folio";
-import { hasAlerts } from "./evidence";
+import { hasAlerts, historicalEmailFinishNoticeAt } from "./evidence";
 import { digest, openReceipt, sealReceipt, type Receipt, type Row, type Phase } from "./record";
 import { verifyAucoPdf } from "./verify";
 
@@ -152,7 +152,9 @@ async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Rece
       if(!reserve || state!=="FACE_RESERVED")throw new ReissueError(stale);
       return reserve(data);
     },
-    alerted:async row=>await hasAlerts(prisma,source.row,source.receipt.faceRestart,source.receipt.folioRedirect,
+    alerted:async row=>(!!source.receipt.historicalEmailSignature &&
+      await historicalEmailFinishNoticeAt(prisma,source.row,source.receipt)!==source.receipt.historicalEmailSignature.finishNoticeAt) ||
+      await hasAlerts(prisma,source.row,source.receipt.faceRestart,source.receipt.folioRedirect,
       source.receipt.administrativeFace,source.receipt.signatureReactivation?.notices) || await hasAlerts(prisma,row),
     verify:verifyAucoPdf,
   });

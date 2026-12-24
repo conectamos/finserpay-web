@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { DELIVERY_EVIDENCE_DRAFT_FIELDS } from "../delivery-evidence-draft";
-import type { AucoNameParts } from "./client";
+import type { AucoNameParts, HistoricalEmailSignatureProof } from "./client";
 
 export type Phase = "READY" | "SHARED" | "FACE_RESERVED" | "FACE_PENDING" | "FACE_APPROVED" |
   "SIGN_RESERVED" | "SIGN_PENDING" | "SIGNED" | "REVIEW" | "BLOCKED";
@@ -15,6 +15,9 @@ export type SignatureReactivation = {
   sourceRevision: number; rejectedAt: number; lastRejectedAt: number; reactivatedAt: number; notifiedAt: number;
   readAt: number; signedAt: number;
   providerSignerStatus: "FINISH" | "REJECT"; providerDocumentHash?: string;
+};
+export type HistoricalEmailSignatureReview = HistoricalEmailSignatureProof & {
+  actorId: number; sourceRevision: number; reviewedAt: number; reason: string; email: string; finishNoticeAt: number;
 };
 export type Receipt = {
   fingerprint: string;
@@ -135,6 +138,7 @@ export type Receipt = {
   priorRejection?: boolean;
   signatureTimeline?: { rejectedAt: number; readAt: number; signedAt: number };
   signatureReactivation?: SignatureReactivation;
+  historicalEmailSignature?: HistoricalEmailSignatureReview;
   signed?: { bytes: string; sha: string; at: number };
   verifyingSince?: number;
   polledAt?: number;
@@ -176,6 +180,30 @@ export function matchesSignatureReactivation(row:Row,receipt:Receipt) {
       notice.noticeAt>=proof.rejectedAt-60_000 && notice.noticeAt<=proof.reactivatedAt+60_000) &&
     timeline.rejectedAt===proof.rejectedAt &&
     timeline.readAt===proof.readAt && timeline.signedAt===proof.signedAt;
+}
+
+export function historicalEmailProofDigest(row:Row,receipt:Receipt,proof:HistoricalEmailSignatureProof) {
+  return digest(JSON.stringify(["finser.auco.historical-email.v1",receipt.destination?.reference??row.processUuid,
+    receipt.signature?.code,receipt.signature?.signerId,receipt.documentNumber,receipt.fullName,receipt.email,
+    receipt.destination?.phone??receipt.phone,receipt.original?.sha,receipt.identityAt,
+    [proof.notifiedAt,proof.whatsappReadAt,proof.remindedAt,proof.updatedAt,proof.signerUpdatedAt,proof.readAt,proof.signedAt]]));
+}
+
+export function matchesHistoricalEmailSignature(row:Row,receipt:Receipt) {
+  const proof=receipt.historicalEmailSignature;
+  if (!proof || !receipt.signed || !receipt.finalFace || !receipt.identityAt || !receipt.signature || !receipt.original ||
+      receipt.channel!=="whatsapp" || receipt.identityRejection || receipt.signatureReactivation || receipt.priorRejection ||
+      receipt.signatureTimeline || receipt.folioRedirect || !row.docHash ||
+      digest("document:"+receipt.signature.code)!==row.docHash || !/^[\w-]{2}$/.test(receipt.signature.signerId) ||
+      !Number.isSafeInteger(proof.actorId) || proof.actorId<=0 || !Number.isSafeInteger(proof.sourceRevision) ||
+      proof.sourceRevision+1!==row.revision || proof.email!==receipt.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(proof.email) ||
+      typeof proof.reason!=="string" || proof.reason.trim()!==proof.reason || proof.reason.length<8 || proof.reason.length>500 ||
+      !Number.isSafeInteger(proof.reviewedAt) || !Number.isSafeInteger(proof.finishNoticeAt) ||
+      proof.reviewedAt<proof.finishNoticeAt || proof.reviewedAt>receipt.signed.at || proof.finishNoticeAt>receipt.signed.at ||
+      historicalEmailProofDigest(row,receipt,proof)!==proof.digest) return false;
+  const times=[proof.notifiedAt,proof.whatsappReadAt,proof.remindedAt,proof.updatedAt,proof.signerUpdatedAt,proof.readAt,proof.signedAt];
+  return times.every((time,index)=>Number.isSafeInteger(time) && time>(index?times[index-1]:receipt.identityAt!)) &&
+    proof.signedAt<=proof.finishNoticeAt+60_000;
 }
 const canonicalNamePart = (value: unknown) => typeof value === "string"
   ? value.normalize("NFC").trim().replace(/\s+/g, " ").toUpperCase() : "";

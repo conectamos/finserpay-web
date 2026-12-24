@@ -757,6 +757,42 @@ test("reactiva un folio rechazado dos veces solo con evento de archivo y recorda
   await assert.rejects(client.getDocument({...whatsappDoc,forReactivation:true}),/AUCO_MISMATCH/);
 });
 
+test("el inspector de firma histórica por correo exige la misma invitación y los siete eventos inequívocos",async()=>{
+  const {client,document,roadmap,calls}=mock();
+  const identityAt=Date.parse("2026-01-01T10:30:00Z");
+  await client.uploadDocument(whatsappUpload);
+  const sequence=["NOTIFICATION_SIGN","PARTICIPANT_READ","REMINDER_SIGN","UPDATE_SIGN",
+    "UPDATE_SIGNER","PARTICIPANT_READ","PARTICIPANT_SIGN"];
+  const log=sequence.map((action,i)=>({action,participant:doc.signerId,platform:i<3?"WHATSAPP":"EMAIL",
+    by:i<3?contact.phone.slice(1):contact.email,timestamp:new Date(identityAt+(i+1)*1000).toISOString()}));
+  roadmap.activityLog=log;
+  roadmap.participants[0].phone=contact.phone;
+  const proof=await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt);
+  assert.match(proof.digest,/^[a-f0-9]{64}$/);
+  assert.equal(proof.signedAt,identityAt+7000);
+  assert.equal(proof.url,url);
+  assert.equal((await client.getRoadmap({...whatsappDoc,identityAt})).review,true);
+  for(const change of [
+    log.slice(0,-1),log.filter((_,i)=>i!==4),[...log,log[6]],
+    log.map((event,i)=>i===3?{...event,by:keys.creator}:event),
+    log.map((event,i)=>i===6?{...event,by:"otro@demo.local"}:event),
+    log.map((event,i)=>i===2?{...event,by:"+573000000001"}:event),
+    log.map((event,i)=>i===4?{...event,participant:"BB"}:event),
+    log.map((event,i)=>i===5?{...event,timestamp:log[2].timestamp}:event),
+    log.map((event,i)=>i===3?{...event,signals:[{severity:"ALERT"}]}:event),
+  ]) {
+    roadmap.activityLog=change;
+    assert.equal(await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt),null);
+  }
+  roadmap.activityLog=log;
+  document.signProfile[0].options={camera:"photo",otpCode:"email",whatsapp:false};
+  assert.equal((await client.inspectHistoricalEmailSignature(whatsappDoc,identityAt)).digest,proof.digest);
+  await assert.rejects(client.getDocument(whatsappDoc),/AUCO_SIGNER_CONFIG/);
+  document.signProfile[0].options.otpCode="phone";
+  await assert.rejects(client.inspectHistoricalEmailSignature(whatsappDoc,identityAt),/AUCO_SIGNER_CONFIG/);
+  assert.equal(calls.filter(call=>call.method==="POST").length,1);
+});
+
 test("solo producción habilitada en el servicio web, incluso al reutilizar el cliente", async () => {
   for (const override of [
     { NODE_ENV: "development" }, { RAILWAY_ENVIRONMENT_NAME: "staging" },

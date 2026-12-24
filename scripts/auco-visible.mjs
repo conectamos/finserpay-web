@@ -189,6 +189,52 @@ function photo(page, label, names) {
     tones[0]+tones[15] < total*0.5 && surfaces >= 5);
 }
 
+function validEmail(value) {
+  return typeof value === "string" && value.length <= 254 && value.trim() === value &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function requireEmailAuthentication(page, authenticity, names, expectedEmail) {
+  accept(validEmail(expectedEmail));
+  const rows = authenticityRows(page, page.height - authenticity.transform[5]);
+  const end = rows.find(row =>
+    /\b(?:INTEGRIDAD DEL DOCUMENTO|N[ÚU]MERO DE DOCUMENTO|HASH DEL DOCUMENTO)\b/.test(lines(row.items)));
+  accept(end);
+  const section = rows.filter(row => row.y < end.y);
+  const items = section.flatMap(row => row.items);
+  const label = text => normalize(text).replace(/:\s*$/, "");
+  const authLabels = items.filter(item => label(item.str) === "AUTENTICADO CON");
+  const hashLabels = items.filter(item => /^HASH (?:DE|DEL) FIRMANTE$/.test(label(item.str)));
+  accept(authLabels.length === 1 && hashLabels.length === 1);
+  const [auth] = authLabels, [signerHash] = hashLabels;
+  const x = auth.transform[4], top = auth.transform[5], bottom = signerHash.transform[5];
+  const sameColumn = item => near(item.transform[4], x, 0.018 * page.width);
+  accept(sameColumn(signerHash) && top > bottom &&
+    names.some(name => sameColumn(name) && name.transform[5] > top));
+  // The methods appear in the signer's column, between the authentication
+  // heading and signer hash. Labels in the contact column or footer do not count.
+  const methods = items.filter(item => sameColumn(item) && item.transform[5] < top && item.transform[5] > bottom)
+    .sort((a,b) => b.transform[5] - a.transform[5]);
+  const labels = methods.map(item => label(item.str));
+  const required = ["CORREO ELECTRÓNICO", "CÓDIGO OTP", "FOTOGRAFÍA"];
+  accept(required.every(method => labels.includes(method)) &&
+    labels.every(method => required.includes(method) || method === "TELÉFONO") &&
+    new Set(labels).size === labels.length &&
+    methods.every((item,index) => index === 0 || methods[index-1].transform[5] - item.transform[5] >= 5));
+  const emailLabels = items.filter(item => label(item.str) === "E-MAIL");
+  accept(emailLabels.length === 1);
+  const [emailLabel] = emailLabels;
+  accept(emailLabel.transform[4] > x + auth.width && emailLabel.transform[5] > bottom);
+  const emailRow = section.find(row => row.items.includes(emailLabel));
+  accept(emailRow);
+  const fields = emailRow.items.filter(item => item.transform[4] >= emailLabel.transform[4] + emailLabel.width - 1);
+  const address = fields[0]?.str;
+  accept(fields.length === 1 && validEmail(address) &&
+    (address === expectedEmail ||
+      (/^[\x21-\x7e]+$/.test(address) && /^[\x21-\x7e]+$/.test(expectedEmail) &&
+        address.toLowerCase() === expectedEmail.toLowerCase())));
+}
+
 function certificate(page, signer) {
   const text = lines(page.text);
   const labels = page.text.filter(t => normalize(t.str).replace(/:$/, "") === "AUTENTICIDAD");
@@ -204,6 +250,7 @@ function certificate(page, signer) {
   for (const hit of lines(block).matchAll(/(?:C[ÉE]DULA|IDENTIFICACI[ÓO]N|C\.?C\.?)\s*:?\s*([\d.]{6,14})\b/g)) {
     accept(hit[1].replaceAll(".", "") === signer.identification);
   }
+  if (signer.expectedEmail !== undefined) requireEmailAuthentication(page, labels[0], names, signer.expectedEmail);
   photo(page, labels[0], names);
   return hashes[0][1].toLowerCase();
 }
@@ -221,7 +268,8 @@ export async function verifyVisible(original, signed, signer) {
     const stamp = certificate(await render(after,7),signer);
     for (let n=1;n<=6;n++) compare(await render(before,n), await render(after,n), stamp, signer, n);
     return { policy:"six-photo-v2", markedPages:6, stampedPages:6, certificatePages:1, signerMatched:true,
-      certificatePhoto:true, originalSha256:beforeHash, signedSha256:afterHash };
+      certificatePhoto:true, originalSha256:beforeHash, signedSha256:afterHash,
+      ...(signer.expectedEmail === undefined ? {} : { emailAuthenticated:true }) };
   } finally {
     await Promise.all([originalTask.destroy(), signedTask.destroy()]);
   }

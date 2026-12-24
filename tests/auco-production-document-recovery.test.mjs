@@ -303,6 +303,80 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
     assert.equal(await phase(),"REVIEW");
   });
 
+  await t.test("la firma histórica por correo necesita autorización nominal, identidad actual y certificado del correo",async()=>{
+    const faceNoticeAt=identityAt+100, finishNoticeAt=identityAt+900;
+    const finalFace={digest:record.digest("identidad final"),approvedAt:identityAt,noticeAt:faceNoticeAt};
+    const timeline={notifiedAt:identityAt+200,whatsappReadAt:identityAt+300,remindedAt:identityAt+400,
+      updatedAt:identityAt+500,signerUpdatedAt:identityAt+600,readAt:identityAt+700,signedAt:identityAt+800};
+    const event=(kind,hash,status,finished,participant)=>record.digest(JSON.stringify(
+      ["auco-v1",kind,hash,status,finished,participant,false]));
+    const historicalSetup=async()=>{
+      const row=await setup({finalFace});
+      await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1,"receivedAt"=$2 WHERE status='APPROVED'`,
+        [event("veriface",row.faceHash,"APPROVED",true,""),new Date(faceNoticeAt)]);
+      await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1,"receivedAt"=$2 WHERE status='FINISH'`,
+        [event("document",row.docHash,"FINISH",null,""),new Date(finishNoticeAt)]);
+      for(const [status,participant] of [["CREATE",""],["NOTIFICATION",signature.signerId]]) {
+        await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+          VALUES ($1,'document',$2,$3,NULL,false,$4)`,
+          [event("document",row.docHash,status,null,participant),row.docHash,status,new Date(timeline.notifiedAt)]);
+      }
+      const receipt=record.openReceipt(row);
+      const proof={...timeline,digest:record.historicalEmailProofDigest(row,receipt,timeline)};
+      const authorization={...proof,actorId:27,sourceRevision:row.revision,reviewedAt:Date.now(),
+        reason:"Cliente autorizó el correo original",email:receipt.email,finishNoticeAt};
+      const provider={...ports.api,
+        getDocument:forbidden,getRoadmap:forbidden,
+        async inspectHistoricalEmailSignature(input) {
+          calls.push("email-trail");
+          assert.equal(input.code,signature.code);
+          assert.equal(input.email,receipt.email);
+          assert.equal(input.originalSha256,original.sha);
+          return {...proof,url:"https://documents.auco.ai/mock"};
+        },
+        inspectFinalFaceApproval:async()=>({digest:finalFace.digest,approvedAt:identityAt}),
+      };
+      const options={api:provider,recheckedBy:27,historicalEmailAuthorization:authorization,
+        finalFaceNoticeAt:target=>evidence.finalFaceNoticeAt(prisma,target),
+        finishConfirmed:async target=>await evidence.historicalEmailFinishNoticeAt(prisma,target,receipt)===finishNoticeAt,
+        verify:async(...args)=>{
+          assert.equal(args[6],receipt.email);
+          return ports.verify(...args);
+        },
+      };
+      return {row,receipt,options};
+    };
+    for(const invalid of [
+      options=>({...options,historicalEmailAuthorization:{...options.historicalEmailAuthorization,email:"otro@demo.local"}}),
+      options=>({...options,historicalEmailAuthorization:{...options.historicalEmailAuthorization,digest:record.digest("otro")}}),
+      options=>({...options,api:{...options.api,inspectFinalFaceApproval:async()=>null}}),
+      options=>({...options,finishConfirmed:async()=>false}),
+      options=>({...options,verify:async()=>null}),
+    ]) {
+      const {row,options}=await historicalSetup();
+      assert.equal(await run(row,invalid(options)),null);
+      await assertNoWrite(row);
+    }
+    {
+      const {row,options}=await historicalSetup();
+      await db.exec('DELETE FROM "AucoWebhookInbox" WHERE status=\'NOTIFICATION\'');
+      assert.equal(await run(row,options),null);
+      await assertNoWrite(row);
+    }
+    const {row,receipt,options}=await historicalSetup();
+    const result=await run(row,options);
+    assert.equal(result?.state,"SIGNED");
+    const stored=await processRow();
+    const sealed=record.openReceipt(stored);
+    assert.equal(stored.docHash,row.docHash);
+    assert.deepEqual(sealed.original,receipt.original);
+    assert.deepEqual(sealed.finalFace,receipt.finalFace);
+    assert.equal(sealed.channel,"whatsapp");
+    assert.deepEqual(sealed.historicalEmailSignature,options.historicalEmailAuthorization);
+    assert.equal(record.matchesHistoricalEmailSignature(stored,sealed),true);
+    assert.equal(await evidence.historicalEmailFinishNoticeAt(prisma,stored,sealed),finishNoticeAt);
+  });
+
   await t.test("no puede suplir una aprobación, una firma pendiente ni una validación de integridad", async () => {
     const row = await setup();
     const doc = await ports.api.getDocument({ ...signature, channel: "whatsapp", phone: initial.phone, originalSha256: original.sha });
