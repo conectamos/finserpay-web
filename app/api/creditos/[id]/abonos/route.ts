@@ -638,16 +638,30 @@ export async function POST(
     }
     const metodoPago = normalizePaymentMethod(body.metodoPago);
     const observacion = sanitizeText(body.observacion);
+    const paymentType = sanitizeText(body.tipoAbono).toUpperCase();
     const earlyPayoffRequested =
-      Boolean(body.liquidacionAnticipada) ||
-      sanitizeText(body.tipoAbono).toUpperCase() === EARLY_PAYOFF_PAYMENT_TYPE;
+      body.liquidacionAnticipada === true || paymentType === EARLY_PAYOFF_PAYMENT_TYPE;
     const cuotaNumeros = parseInstallmentNumbers(body.cuotaNumeros);
     const cuotaNumero = Math.trunc(toNumber(body.cuotaNumero));
-    let selectedNumbers = cuotaNumeros.length
+    const selectedNumbers = cuotaNumeros.length
       ? cuotaNumeros
       : cuotaNumero > 0
         ? [cuotaNumero]
         : [];
+    // Never turn an installment instruction into a full payoff, even for Central.
+    if (
+      (body.liquidacionAnticipada !== undefined && typeof body.liquidacionAnticipada !== "boolean") ||
+      (earlyPayoffRequested && (
+        body.liquidacionAnticipada === false ||
+        (paymentType !== "" && paymentType !== EARLY_PAYOFF_PAYMENT_TYPE) ||
+        selectedNumbers.length > 0
+      ))
+    ) {
+      return NextResponse.json(
+        { error: "Revisa el tipo de pago. Elige abono a cuotas o liquidación anticipada y confirma de nuevo." },
+        { status: 400 }
+      );
+    }
     const currentPlan = await loadPaymentPlan(credit);
     let earlyPayoff = null as ReturnType<typeof calculateCreditEarlyPayoff> | null;
 
@@ -695,7 +709,6 @@ export async function POST(
       }
 
       valor = earlyPayoff.capitalPendiente;
-      selectedNumbers = [];
     }
     const selectedInstallments = selectedNumbers
       .map(

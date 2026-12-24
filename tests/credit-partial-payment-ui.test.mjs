@@ -32,6 +32,7 @@ runInNewContext(ts.transpileModule(readFileSync(new URL("../lib/manual-payment-a
 const currency = value => new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(value);
 const derivedNames = [
   "earlyPayoffAvailable", "isEarlyPayoffMode", "payableInstallments", "paymentBlockedByAnnulment",
+  "earlyPayoffUnavailableReason",
   "selectedInstallmentSet", "selectedInstallmentsData", "selectedInstallmentTotal", "selectedInstallmentRoundedTotal",
   "creditPendingRoundedTotal", "earlyPayoffRoundedTotal", "paymentTargetRoundedTotal", "paymentAmountToApply",
   "displayAppliedPaymentAmount", "receivedPaymentAmount", "selectedInstallmentCoverageShortfall", "isPartialInstallmentPayment",
@@ -255,12 +256,23 @@ test("a changed plan refreshes the authoritative balance and clears the stale co
   assert.equal(app.context.registeringPaymentRef.current, false);
 });
 
-test("early payoff remains restricted and keeps the capital amount rather than allowing partial payoff", async () => {
-  const blocked = handlerFixture({ paymentRegisterMode: "PAYOFF" });
-  await blocked.run();
-  assert.equal(blocked.requests.length, 0);
+test("unavailable early payoff shows the server reason or fallback without posting a payment", async () => {
+  for (const motivo of ["La liquidacion anticipada solo aplica cuando el credito esta al dia.", null]) {
+    const blocked = handlerFixture({
+      paymentRegisterMode: "PAYOFF", earlyPayoffSummary: { disponible: false, motivo, capitalPendiente: 200000 },
+    });
+    assert.equal(blocked.context.paymentSubmitBlocked, true);
+    await blocked.run();
+    assert.equal(blocked.requests.length, 0);
+    assert.equal(blocked.context.notice.text, motivo ?? "Liquidación no disponible");
+    assert.equal(blocked.context.notice.tone, "red");
+  }
+});
+
+test("authorized early payoff posts only the full quoted capital without selected installments", async () => {
   const app = handlerFixture({ paymentRegisterMode: "PAYOFF", earlyPayoffSummary: { disponible: true, capitalPendiente: 200000 }, paymentValue: "200000", receivedPaymentValue: "200000" });
   await app.run();
+  assert.equal(app.requests.length, 1);
   const body = JSON.parse(app.requests[0].body);
   assert.equal(body.valor, "200000");
   assert.equal(body.tipoAbono, "LIQUIDACION_ANTICIPADA");

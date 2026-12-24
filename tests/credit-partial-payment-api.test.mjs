@@ -253,12 +253,72 @@ test("si falla la caja se revierte todo y permite reintentar sin pérdida ni dup
   assert.equal(flow.state.caja.length, 1);
 });
 
-test("la liquidación anticipada sigue bloqueada en mora y no se convierte en parcial", async () => {
-  const flow = harness();
-  const response = await flow.post({ liquidacionAnticipada: true, valor: 1 });
+async function assertPaymentRejected(flow, body, expectedError) {
+  const original = copy(flow.state.credit);
+  const payments = copy(flow.state.payments);
+  const response = await flow.post(body);
   assert.equal(response.status, 400);
-  assert.equal(flow.state.payments.length, 2);
+  assert.match((await response.json()).error, expectedError);
+  assert.deepEqual(flow.state.credit, original);
+  assert.deepEqual(flow.state.payments, payments);
+  assert.equal(flow.state.creditWrites.length, 0);
   assert.equal(flow.state.caja.length, 0);
+  assert.equal(flow.state.unlocks.length, 0);
+}
+
+test("la mora impide al aliado liquidar aunque solicite el permiso de Central", async () => {
+  const flow = harness({ session: { id: 9, rolNombre: "ADMIN", aliadoAccesoCodigo: "ALLY", aliadoAccesoId: 4, sedeId: 10 } });
+  const { credito } = await (await flow.get()).json();
+  assert.equal(credito.estadoPago, "MORA");
+  assert.equal(credito.liquidacionAnticipada.disponible, false);
+  await assertPaymentRejected(flow, {
+    liquidacionAnticipada: true, cuotaNumeros: [], valor: 1, allowOverdue: true,
+  }, /al dia/i);
+});
+
+test("Central puede liquidar en mora por el capital cotizado sin alterar los abonos anteriores", async () => {
+  const flow = harness();
+  const originals = copy(flow.state.payments);
+  const { credito } = await (await flow.get()).json();
+  assert.equal(credito.estadoPago, "MORA");
+  const quote = credito.liquidacionAnticipada;
+  assert.equal(quote.disponible, true);
+  assert.ok(quote.capitalPendiente > 1);
+  const response = await flow.post({
+    tipoAbono: "LIQUIDACION_ANTICIPADA", liquidacionAnticipada: true, cuotaNumeros: [], valor: 1,
+  });
+  assert.equal(response.status, 200, flow.state.errors.join("\n"));
+  assert.deepEqual(flow.state.payments.slice(0, 2), originals);
+  assert.equal(flow.state.payments.length, 3);
+  assert.equal(flow.state.payments[2].valor, quote.capitalPendiente);
+  assert.equal(flow.state.caja.length, 1);
+  assert.equal(flow.state.caja[0].valor, quote.capitalPendiente);
+  assert.ok(flow.state.credit.pazYSalvoEmitidoAt);
+});
+
+test("un abono concurrente invalida la liquidación cotizada sin cerrar el crédito", async () => {
+  const flow = harness({ beforeLock: state => state.payments.push({ ...copy(state.payments[0]), id: 3, valor: 10_000 }) });
+  const response = await flow.post({ tipoAbono: "LIQUIDACION_ANTICIPADA", cuotaNumeros: [] });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "PAYMENT_PLAN_CHANGED");
+  assert.equal(flow.state.payments.length, 3);
+  assert.equal(flow.state.payments[2].valor, 10_000);
+  assert.equal(flow.state.creditWrites.length, 0);
+  assert.equal(flow.state.caja.length, 0);
+  assert.equal(flow.state.unlocks.length, 0);
+});
+
+test("una instrucción de pago ambigua no se convierte en liquidación total ni en abono parcial", async () => {
+  for (const body of [
+    { liquidacionAnticipada: true, valor: 1, cuotaNumeros: [3] },
+    { tipoAbono: "LIQUIDACION_ANTICIPADA", cuotaNumeros: [], cuotaNumero: "3" },
+    { liquidacionAnticipada: true, cuotaNumeros: "3,4" },
+    { liquidacionAnticipada: true, tipoAbono: "CUOTAS", cuotaNumeros: [] },
+    { liquidacionAnticipada: false, tipoAbono: "LIQUIDACION_ANTICIPADA", cuotaNumeros: [] },
+    { liquidacionAnticipada: "false", cuotaNumeros: [] },
+  ]) {
+    await assertPaymentRejected(harness(), body, /tipo de pago/i);
+  }
 });
 
 test("el parcial conserva autenticación, rol y alcance del aliado", async () => {
