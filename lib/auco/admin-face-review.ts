@@ -1,0 +1,197 @@
+import "server-only";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import prisma from "@/lib/prisma";
+import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { CreditApprovalError } from "@/lib/credit-approval-errors";
+import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
+import { createAucoCreditClient } from "./client";
+import { productionAucoEnabled, productionKeys } from "./config";
+import { prepare } from "./draft";
+import { hasAlerts, lockAucoNotices } from "./evidence";
+import { manualFaceKey } from "./production-webhook";
+import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { confirmOrganization, recheckAucoReview } from "./server";
+
+const reviewWindow = 86_400_000;
+const proofWindow = 300_000;
+const conflict = () => new CreditApprovalError(
+  "AUCO_ADMIN_REVIEW_CONFLICT", "La solicitud o la evidencia cambió. Consulta el proceso activo en AUCO.", 409,
+);
+type Notice = { eventKey: string; kind: string; status: string; finished: boolean | null;
+  needsReview: boolean; receivedAt: string };
+type Candidate = Row & Parameters<typeof fingerprint>[0] & {
+  draftVersion: string; processVersion: string; history: string[]; notices: Notice[];
+};
+
+const query = `
+  SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload,
+    d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion",
+    (SELECT CASE WHEN min(a.revision)=1 AND max(a.revision)=p.revision AND count(*)=p.revision
+      THEN array_agg(a.state::text ORDER BY a.revision) END
+      FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId") AS history,
+    (SELECT COALESCE(jsonb_agg(jsonb_build_object('eventKey',w."eventKey",'kind',w.kind,'status',w.status,
+      'finished',w.finished,'needsReview',w."needsReview",'receivedAt',w."receivedAt") ORDER BY w."eventKey"),'[]'::jsonb)
+      FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash") AS notices
+  FROM public."AucoFactoryProcess" p
+  JOIN public."CreditoBorrador" d ON d.id=p."draftId"
+  WHERE p."draftId"=$1 AND p.state IN ('BLOCKED','REVIEW') AND p."creditoId" IS NULL AND p."completedAt" IS NULL
+    AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."mobileHash" IS NULL AND p."ticketHash" IS NULL
+    AND d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
+    AND d."closedAt" IS NULL AND d."closedReason" IS NULL
+    AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()
+    AND NOT EXISTS (SELECT 1 FROM public."VeriffIdentityValidation" x WHERE x."draftId"=d.id)
+    AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroProcess" x WHERE x."draftId"=d.id)
+    AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroDraftDispatch" x WHERE x."draftId"=d.id)`;
+
+function reviewableHistory(row: Candidate, receipt: Receipt) {
+  const restart = receipt.faceRestart;
+  const destination = receipt.destination;
+  const states = restart
+    ? ["FACE_RESERVED", "FACE_PENDING", "BLOCKED", "FACE_RESERVED", "FACE_PENDING", row.state]
+    : ["FACE_RESERVED", "FACE_PENDING", row.state];
+  if (row.revision !== states.length || !Array.isArray(row.history) || row.history.length !== states.length ||
+      !row.history.every((state, i) => state === states[i])) return false;
+  // The initial invitation can be reviewed only for its original contact.
+  if (!restart) return !destination;
+  return !!restart?.manualMismatch && !!destination &&
+    restart.previousRevision === 3 &&
+    /^[a-f0-9]{64}$/.test(restart.manualMismatch.digest) &&
+    !!restart.previousSealed && /^[a-f0-9]{64}$/.test(restart.previousFaceHash) &&
+    restart.previousFaceHash !== row.faceHash && !!restart.previousReference &&
+    restart.previousReference !== destination.reference &&
+    !restart.ocrManualKey && !restart.technicalBlockKey && !restart.additionalCapture && !restart.expiredRenewal &&
+    Number.isSafeInteger(restart.actorId) && restart.actorId > 0 &&
+    restart.at === receipt.startedAt && restart.at === receipt.contactAuthorizedAt;
+}
+
+function reviewableNotices(notices: Notice[], faceHash: string, contactAt: number, deadline: number) {
+  if (!Array.isArray(notices)) return false;
+  if (!notices.length) return true;
+  if (notices.length !== 1) return false;
+  const item = notices[0], receivedAt = new Date(item.receivedAt).getTime();
+  return item.eventKey === manualFaceKey(faceHash) &&
+    item.kind === "veriface" && item.status === "VALIDATED" && item.finished === true &&
+    typeof item.needsReview === "boolean" && Number.isSafeInteger(receivedAt) &&
+    receivedAt >= contactAt && receivedAt < deadline && receivedAt <= Date.now();
+}
+
+async function inspect(id: number) {
+  if (!productionAucoEnabled()) return null;
+  const keys = productionKeys();
+  if (!keys.whatsapp) return null;
+  const [row] = await prisma.$queryRawUnsafe<Candidate[]>(query, id);
+  if (!row?.sealed || !row.faceHash) return null;
+  const receipt = openReceipt(row);
+  const now = Date.now();
+  const deadline = receipt.startedAt + reviewWindow;
+  const phone = receipt.destination?.phone ?? receipt.phone;
+  const reference = receipt.destination?.reference ?? row.processUuid;
+  const contactAt = receipt.contactAuthorizedAt;
+  if (receipt.channel !== "whatsapp" || !receipt.face || digest("veriface:" + receipt.face) !== row.faceHash ||
+      !phone || !/^\+573\d{9}$/.test(phone) || !reference ||
+      receipt.identityAt !== undefined || receipt.administrativeFace || receipt.manualFace || receipt.portalFace ||
+      receipt.surnameReview || receipt.partialFace || receipt.finalFace || receipt.identityRejection || receipt.folioRedirect ||
+      receipt.signature || receipt.original || receipt.signed || receipt.signatureReminder || receipt.verifyingSince ||
+      receipt.priorRejection || receipt.signatureTimeline || receipt.ticket || receipt.mobile ||
+      !Number.isSafeInteger(receipt.actorId) || receipt.actorId <= 0 ||
+      !Number.isSafeInteger(receipt.startedAt) || !contactAt || !Number.isSafeInteger(contactAt) ||
+      contactAt < receipt.startedAt || contactAt > now || now >= deadline ||
+      receipt.snapshot.clienteDocumento !== receipt.documentNumber || receipt.snapshot.clienteNombre !== receipt.fullName ||
+      receipt.documentNumber !== row.clienteDocumento || receipt.fingerprint !== fingerprint(row) ||
+      !reviewableHistory(row, receipt) || !reviewableNotices(row.notices, row.faceHash, contactAt, deadline) ||
+      await hasAlerts(prisma, { ...row, faceHash: null }, receipt.faceRestart)) return null;
+
+  const draft = await prepare(id, receipt);
+  const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
+  const liveSeal = readFinancingTermsSeal(draft.snapshot.financialTermsSeal);
+  if (!seal || seal.checksum !== liveSeal?.checksum || seal.snapshot.documento !== receipt.documentNumber ||
+      seal.snapshot.folio !== receipt.snapshot.aucoFolio || draft.snapshot.aucoFolio !== receipt.snapshot.aucoFolio ||
+      draft.fingerprint !== receipt.fingerprint || draft.signer.identification !== receipt.documentNumber ||
+      draft.signer.name !== receipt.fullName || draft.signer.phone !== receipt.phone || draft.signer.email !== receipt.email) return null;
+  const api = createAucoCreditClient(keys);
+  // This proof identifies a finished manual decision with three facial
+  // mismatches. It never counts as a successful biometric result.
+  const evidenceDigest = await api.inspectManualMismatchRestart({ code: receipt.face, reference,
+    channel: "whatsapp", phone, name: receipt.fullName, documentNumber: receipt.documentNumber }, contactAt);
+  if (!evidenceDigest || !/^[a-f0-9]{64}$/.test(evidenceDigest)) return null;
+  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum };
+}
+
+type Eligible = NonNullable<Awaited<ReturnType<typeof inspect>>>;
+function reviewProof({ row, receipt, evidenceDigest, checksum }: Eligible, actorId: number, expiresAt: number) {
+  const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
+  if (!key) throw Error("AUCO_CONFIGURATION");
+  return `${expiresAt}.${createHmac("sha256",Buffer.from(key,"base64url"))
+    .update(JSON.stringify(["finser.auco.admin-review.v1", actorId, expiresAt, row.draftId, row.processUuid, row.revision,
+      row.draftVersion, row.processVersion, row.faceHash, receipt.faceRestart?.previousFaceHash,
+      receipt.fingerprint, row.notices, checksum, evidenceDigest]))
+    .digest("hex")}`;
+}
+
+function validId(id: number) {
+  return Number.isSafeInteger(id) && id > 0 && id <= 2147483647;
+}
+
+export async function inspectAucoAdministrativeReview(id: number, actorId: number) {
+  if (!validId(id) || !validId(actorId)) throw conflict();
+  const candidate = await inspect(id);
+  if (!candidate) return { available: false as const };
+  const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
+  if (expiresAt <= Date.now()) return { available: false as const };
+  return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt) };
+}
+
+export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string) {
+  if (!validId(id) || !validId(actorId) || !/^\d{13}\.[a-f0-9]{64}$/.test(proof) ||
+      !/^[A-Za-z0-9_-]{16}$/.test(portalCode) || typeof reason !== "string") throw conflict();
+  const normalizedReason = reason.trim();
+  if (normalizedReason.length < 8 || normalizedReason.length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(normalizedReason)) throw conflict();
+  const expiresAt = Number(proof.slice(0,13));
+  if (expiresAt <= Date.now() || expiresAt > Date.now() + proofWindow) throw conflict();
+  const lock = await tryAcquireSolicitudOperationLock(id);
+  if (!lock) throw conflict();
+  try {
+    const candidate = await inspect(id);
+    if (!candidate || !candidate.row.faceHash || expiresAt > candidate.deadline ||
+        !timingSafeEqual(Buffer.from(proof), Buffer.from(reviewProof(candidate, actorId, expiresAt))) ||
+        !timingSafeEqual(Buffer.from(digest("veriface:" + portalCode)), Buffer.from(candidate.row.faceHash))) throw conflict();
+    await confirmOrganization(candidate.keys);
+    const { row, receipt, evidenceDigest } = candidate;
+    const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
+    await prisma.$transaction(async tx => {
+      const restart = receipt.faceRestart;
+      await lockAucoNotices(tx,[restart?.previousFaceHash, row.faceHash]);
+      const [live] = await tx.$queryRawUnsafe<Candidate[]>(query + " FOR UPDATE OF p,d", id);
+      const reviewedAt = Date.now();
+      if (!live || !isDeepStrictEqual(live, row) || reviewedAt >= expiresAt ||
+          await hasAlerts(tx, { ...row, faceHash: null }, restart)) throw conflict();
+      // A missing notice remains missing. The separate sealed administrative
+      // decision records the reviewer; no provider webhook is synthesized.
+      if (live.notices[0]?.needsReview === true) {
+        const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
+          UPDATE public."AucoWebhookInbox" SET "needsReview"=false
+          WHERE "processHash"=$1 AND "eventKey"=$2 AND kind='veriface' AND status='VALIDATED'
+            AND finished IS TRUE AND "needsReview" RETURNING "eventKey"`, row.faceHash, live.notices[0].eventKey);
+        if (resolved.length !== 1 || resolved[0].eventKey !== live.notices[0].eventKey) throw conflict();
+      }
+      const next: Receipt = { ...receipt, identityAt: reviewedAt, recheckedBy: actorId,
+        administrativeFace: { digest: evidenceDigest, actorId, sourceRevision: row.revision,
+          reviewedAt, reason: normalizedReason } };
+      if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
+          await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
+      const [saved] = await tx.$queryRawUnsafe<{ revision: number }[]>(`
+        WITH approved AS (
+          UPDATE public."AucoFactoryProcess" SET state='FACE_APPROVED', revision=revision+1, sealed=$3,
+            "updatedAt"=clock_timestamp()
+          WHERE "draftId"=$1 AND revision=$2 AND state IN ('BLOCKED','REVIEW')
+            AND "creditoId" IS NULL AND "docHash" IS NULL RETURNING "draftId", revision, state
+        ), audited AS (
+          INSERT INTO public."AucoFactoryAudit" ("draftId",revision,state)
+          SELECT "draftId",revision,state FROM approved
+        ) SELECT revision FROM approved`, id, row.revision, sealReceipt(target, next));
+      if (saved?.revision !== target.revision) throw conflict();
+    });
+  } finally { await lock.release(); }
+  return recheckAucoReview(id, actorId);
+}

@@ -460,6 +460,161 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
   </section>;
 }
 
+export function AnalystAucoAdministrativeReview({ draftId, disabled, onBusyChange, onNeedsCheckChange, onUpdated }: {
+  draftId: number;
+  disabled?: boolean;
+  onBusyChange: (busy: boolean) => void;
+  onNeedsCheckChange: (needsCheck: boolean) => void;
+  onUpdated: (signal: AbortSignal, message: string) => Promise<void>;
+}) {
+  const endpoint = `/api/aprobaciones/centro/auco/${draftId}/revision-administrativa`;
+  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix: string; signal: AbortSignal } | null>(null);
+  const [phase, setPhase] = useState<"idle" | "editing" | "sending" | "check" | "consulting" | "finished">("idle");
+  const [portalCode, setPortalCode] = useState("");
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [result, setResult] = useState("");
+  const submitted = useRef(false);
+  const consulting = useRef(false);
+  const eligible = offer?.endpoint === endpoint && !offer.signal.aborted ? offer : null;
+  const busy = phase === "editing" || phase === "sending" || phase === "consulting";
+  const needsCheck = phase === "check" || phase === "consulting";
+  const validCode = /^[a-zA-Z0-9_-]{16}$/.test(portalCode);
+  const validReason = reason.trim().length >= 8 && reason.trim().length <= 500;
+
+  useEffect(() => {
+    const request = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(endpoint, { method: "GET", cache: "no-store", credentials: "same-origin",
+          redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(45000)]) });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!request.signal.aborted && data?.available === true && typeof data.proof === "string" &&
+            /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() &&
+            typeof data.suffix === "string" && /^\d{4}$/.test(data.suffix)) {
+          setOffer({ endpoint, proof: data.proof, suffix: data.suffix, signal: request.signal });
+        }
+      } catch { /* Only an eligible offer exposes the administrative action. */ }
+    })();
+    return () => request.abort();
+  }, [endpoint]);
+
+  useEffect(() => {
+    if (!busy) return;
+    onBusyChange(true);
+    return () => onBusyChange(false);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => {
+    if (!needsCheck) return;
+    onNeedsCheckChange(true);
+    return () => onNeedsCheckChange(false);
+  }, [needsCheck, onNeedsCheckChange]);
+
+  function clearForm() {
+    setPortalCode("");
+    setReason("");
+    setConfirmed(false);
+  }
+
+  async function consult() {
+    if (disabled || phase !== "check" || !eligible || eligible.signal.aborted || consulting.current) return;
+    consulting.current = true;
+    setPhase("consulting");
+    try {
+      await onUpdated(eligible.signal, result);
+      if (!eligible.signal.aborted) setPhase("finished");
+    } catch {
+      if (!eligible.signal.aborted) {
+        setResult("No se pudo consultar la solicitud. Vuelve a consultar antes de continuar.");
+        setPhase("check");
+      }
+    } finally { consulting.current = false; }
+  }
+
+  async function send() {
+    if (disabled || !eligible || eligible.signal.aborted || phase !== "editing" || !validCode || !validReason ||
+        !confirmed || submitted.current) return;
+    if (Number(eligible.proof.slice(0, 13)) <= Date.now()) {
+      clearForm();
+      setResult("La autorización venció. Vuelve a abrir la solicitud para consultar su estado.");
+      setPhase("finished");
+      return;
+    }
+    submitted.current = true;
+    const body = { proof: eligible.proof, portalCode, reason: reason.trim(), confirm: true };
+    clearForm();
+    setPhase("sending");
+    const { signal } = eligible;
+    let message = "No se pudo confirmar el resultado. Consulta la solicitud antes de continuar.";
+    try {
+      const response = await fetch(endpoint, { method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(100000)]) });
+      if (response.status === 409) {
+        message = "La solicitud cambió o la aprobación manual requiere revisión. Consulta el expediente.";
+      } else if (response.ok) {
+        const data = await response.json();
+        if (data?.state === "SIGN_PENDING") {
+          message = "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
+        } else if (data?.state === "FACE_APPROVED" || data?.state === "SIGN_RESERVED") {
+          message = "La revisión administrativa quedó registrada. El envío del folio sigue pendiente de confirmación.";
+        } else if (data?.state === "REVIEW" || data?.state === "BLOCKED") {
+          message = "La solicitud requiere revisión. Consulta el expediente para verificar el estado del envío.";
+        } else if (data?.state === "SIGNED") {
+          message = "El folio está firmado y el PDF quedó verificado.";
+        }
+      }
+    } catch { /* A lost response must never replay the POST. */ }
+    if (signal.aborted) return;
+    setResult(message);
+    try {
+      await onUpdated(signal, message);
+      if (!signal.aborted) setPhase("finished");
+    } catch {
+      if (!signal.aborted) setPhase("check");
+    }
+  }
+
+  if (!eligible) return null;
+  if (phase === "idle") return <Button variant="secondary" disabled={disabled}
+    onClick={() => setPhase("editing")}>Confirmar aprobación manual de AUCO</Button>;
+  if (phase === "sending") return <p role="status">Registrando la revisión administrativa y consultando AUCO…</p>;
+  if (phase === "check" || phase === "consulting") return <div>
+    <p role="status">{result}</p>
+    <Button variant="secondary" disabled={disabled || phase === "consulting"} onClick={() => void consult()}>Consultar solicitud</Button>
+  </div>;
+  if (phase === "finished") return <p role="status">{result}</p>;
+
+  return <section className={styles.auco} aria-label="Revisión administrativa de AUCO">
+    <form onSubmit={event => { event.preventDefault(); void send(); }}>
+      <p>Abre la validación vigente en AUCO y copia su código. Tu revisión quedará registrada con tu cuenta de Administración Central.</p>
+      <label className={styles.aucoPhone}>Código del proceso en AUCO
+        <Input type="text" required pattern="[a-zA-Z0-9_\x2d]{16}" autoComplete="off" autoCapitalize="none" spellCheck={false}
+          maxLength={16} disabled={disabled} value={portalCode} aria-invalid={Boolean(portalCode) && !validCode}
+          onChange={event => { setPortalCode(event.currentTarget.value); setConfirmed(false); }} />
+      </label>
+      <label className={styles.aucoPhone}>Motivo de la aprobación manual
+        <Input type="text" required minLength={8} maxLength={500} autoComplete="off"
+          disabled={disabled} value={reason} aria-invalid={Boolean(reason) && !validReason}
+          onChange={event => { setReason(event.currentTarget.value); setConfirmed(false); }} />
+        <span>Describe el resultado de tu revisión de identidad.</span>
+      </label>
+      <label className={styles.aucoConsent}>
+        <input type="checkbox" required checked={confirmed} disabled={disabled || !validCode || !validReason}
+          onChange={event => setConfirmed(event.currentTarget.checked)} />
+        <span>Confirmo que revisé la identidad de la clienta o el cliente en este mismo proceso y que aprobé manualmente la validación en AUCO pese a los fallos de similitud facial.</span>
+      </label>
+      <p>Si AUCO mantiene la aprobación y se verifican las evidencias, enviará un único folio para firma al WhatsApp terminado en <strong>{eligible.suffix}</strong>.</p>
+      <div className={styles.actions}>
+        <Button type="submit" disabled={disabled || !validCode || !validReason || !confirmed}>Confirmar aprobación y enviar folio</Button>
+        <Button variant="secondary" onClick={() => { clearForm(); setPhase("idle"); }}>Cancelar</Button>
+      </div>
+    </form>
+  </section>;
+}
+
 export default function AnalystCenter() {
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<AnalystCenterCase[]>([]);

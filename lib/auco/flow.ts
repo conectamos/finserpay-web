@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { digest, finalFaceNameParts, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview } from "./record";
+import { digest, finalFaceNameParts, matchesAdministrativeFace, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -148,9 +148,17 @@ export async function transition(input:{
   };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
+    if (receipt.administrativeFace) {
+      const proof = receipt.contactAuthorizedAt
+        ? await readProvider(ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face }, receipt.contactAuthorizedAt))
+        : null;
+      if (matchesAdministrativeFace(row, receipt, proof)) return true;
+      if (row.state !== "REVIEW") await move("REVIEW");
+      return false;
+    }
     const previousFinal = receipt.finalFace;
     const newFinal = whatsapp && row.state === "FACE_PENDING" && !receipt.identityAt &&
-      !receipt.manualFace && !receipt.portalFace && !receipt.surnameReview && !receipt.partialFace && !receipt.identityRejection;
+      !receipt.manualFace && !receipt.administrativeFace && !receipt.portalFace && !receipt.surnameReview && !receipt.partialFace && !receipt.identityRejection;
     if (previousFinal || (newFinal && ports.finalFaceNoticeAt)) {
       const noticeAt = await ports.finalFaceNoticeAt?.(row) ?? null;
       if (previousFinal || noticeAt !== null) {

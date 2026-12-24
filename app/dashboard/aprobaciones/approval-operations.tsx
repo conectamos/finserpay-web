@@ -9,7 +9,7 @@ import type { OperationalCaseDetail, OperationalCaseSummary } from "@/lib/approv
 import styles from "./approval-operations.module.css";
 import CreditWelcomeVoiceResult from "./credit-welcome-voice-result";
 import AucoCreditReissue from "./auco-credit-reissue";
-import { AnalystAucoDestination, AnalystAucoPortalEvidence, AnalystAucoSurnameReview } from "./centro/analyst-center";
+import { AnalystAucoAdministrativeReview, AnalystAucoDestination, AnalystAucoPortalEvidence, AnalystAucoSurnameReview } from "./centro/analyst-center";
 
 type Operation = "imei" | "contact" | "signature" | "signature-state" | "auco-recheck" | "remission" | "identity";
 type ActivePanel = "imei" | "signature" | "identity" | null;
@@ -662,13 +662,15 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const [faceRestartBusy, setFaceRestartBusy] = useState(false);
   const [folioRedirectBusy, setFolioRedirectBusy] = useState(false);
   const [portalEvidenceBusy, setPortalEvidenceBusy] = useState(false);
+  const [administrativeReviewBusy, setAdministrativeReviewBusy] = useState(false);
   const [faceRestartNeedsCheck, setFaceRestartNeedsCheck] = useState(false);
   const [folioRedirectNeedsCheck, setFolioRedirectNeedsCheck] = useState(false);
+  const [administrativeReviewNeedsCheck, setAdministrativeReviewNeedsCheck] = useState(false);
   const [diagnosticRead, setDiagnosticRead] = useState<AbortSignal | null>(null);
   const diagnosticReadController = useRef<AbortSignal | null>(null);
   const [aucoRecheck, setAucoRecheck] = useState<{ id: number; signal: AbortSignal; uncertain: boolean } | null>(null);
   const [manualFaceChecked, setManualFaceChecked] = useState<{ id: number; signal: AbortSignal } | null>(null);
-  const busy = aucoBusy || faceRestartBusy || folioRedirectBusy || portalEvidenceBusy ? "auco" : operation;
+  const busy = aucoBusy || faceRestartBusy || folioRedirectBusy || portalEvidenceBusy || administrativeReviewBusy ? "auco" : operation;
   const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW";
   const canRecheckAuco = showAucoDraft && ["REVIEW", "BLOCKED", "FACE_PENDING", "FACE_APPROVED", "SIGN_PENDING"]
     .includes(detail.signature.rawStatus ?? "");
@@ -686,7 +688,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     detail.id, detail.signature.processUuid, detail.signature.rawStatus, detail.signature.aucoIssue, detail.updatedAt,
   ]) : null;
   const diagnostic = useAucoDiagnostic(diagnoseDraft ? detail.id : null, diagnosticScope);
-  const childNeedsCheck = faceRestartNeedsCheck || folioRedirectNeedsCheck;
+  const childNeedsCheck = faceRestartNeedsCheck || folioRedirectNeedsCheck || administrativeReviewNeedsCheck;
   const diagnosticUncertain = Boolean(currentRecheck?.uncertain || childNeedsCheck);
   const recommendedAucoAction = diagnosticUncertain || busy || currentRecheck ? null : diagnostic.data?.action;
 
@@ -1720,7 +1722,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               {offerAucoAction && <AnalystAucoFaceRestart
                 key={detail.id + "-" + detail.signature.rawStatus + "-" + detail.signature.aucoIssue} draftId={detail.id}
                 signature={aucoDocument} recommended={recommendedAucoAction === (aucoDocument ? "remind" : "capture")}
-                disabled={Boolean(aucoBusy || folioRedirectBusy || portalEvidenceBusy || folioRedirectNeedsCheck || operation || confirmation || currentRecheck)}
+                disabled={Boolean(aucoBusy || folioRedirectBusy || portalEvidenceBusy || administrativeReviewBusy ||
+                  folioRedirectNeedsCheck || administrativeReviewNeedsCheck || operation || confirmation || currentRecheck)}
                 onBusyChange={setFaceRestartBusy}
                 onNeedsCheckChange={setFaceRestartNeedsCheck}
                 onUpdated={async (signal, message) => {
@@ -1729,19 +1732,31 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                   if (!signal.aborted && message) setNotice(message);
                 }} />}
               {offerFolioRedirect && <AnalystAucoFaceRestart key={`${detail.id}-folio-destination`} draftId={detail.id}
-                redirectFolio disabled={Boolean(aucoBusy || faceRestartBusy || faceRestartNeedsCheck || operation || confirmation || currentRecheck)}
+                redirectFolio disabled={Boolean(aucoBusy || faceRestartBusy || administrativeReviewBusy ||
+                  faceRestartNeedsCheck || administrativeReviewNeedsCheck || operation || confirmation || currentRecheck)}
                 onBusyChange={setFolioRedirectBusy} onNeedsCheckChange={setFolioRedirectNeedsCheck} onUpdated={async (signal, message) => {
                   await refreshDetail(selected, signal);
                   if (!signal.aborted) diagnostic.reload();
                   if (!signal.aborted && message) setNotice(message);
                 }} />}
               {aucoReview && !aucoDocument && <AnalystAucoPortalEvidence key={detail.id} draftId={detail.id}
-                disabled={Boolean(aucoBusy || faceRestartBusy || childNeedsCheck || operation || confirmation || currentRecheck)}
+                disabled={Boolean(aucoBusy || faceRestartBusy || administrativeReviewBusy || childNeedsCheck || operation || confirmation || currentRecheck)}
                 onBusyChange={setPortalEvidenceBusy} onUpdated={async (signal, message) => {
                   if (!signal.aborted) setNotice(message);
                   await refreshDetail(selected, signal);
                   if (!signal.aborted) diagnostic.reload();
                 }} />}
+              {showAucoDraft && !aucoDocument && ["BLOCKED", "REVIEW"].includes(detail.signature.rawStatus ?? "") &&
+                <AnalystAucoAdministrativeReview key={`administrative-${detail.id}-${detail.signature.processUuid}-${detail.signature.rawStatus}-${detail.updatedAt}`}
+                  draftId={detail.id}
+                  disabled={Boolean(aucoBusy || faceRestartBusy || folioRedirectBusy || portalEvidenceBusy ||
+                    faceRestartNeedsCheck || folioRedirectNeedsCheck || operation || confirmation || currentRecheck)}
+                  onBusyChange={setAdministrativeReviewBusy} onNeedsCheckChange={setAdministrativeReviewNeedsCheck}
+                  onUpdated={async (signal, message) => {
+                    if (!signal.aborted) setNotice(message);
+                    await refreshDetail(selected, signal);
+                    if (!signal.aborted) diagnostic.reload();
+                  }} />}
             </div>
           </div>
         </Card>
@@ -1755,7 +1770,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
             : `Se revisará la solicitud ${visible(detail.number)} de ${visible(detail.clientName)}. Si la validación facial ya fue aprobada, los datos coinciden y el folio aún no se ha enviado, AUCO lo enviará por WhatsApp. Si ya está firmado, se verificará sin reenviarlo. Si AUCO confirma una invalidación definitiva de identidad, la solicitud quedará rechazada.`}
           confirmLabel="Confirmar revalidación" busy={busy === "auco-recheck"}
           onCancel={() => { if (!submitting.current) setAucoRecheck(null); }} onConfirm={() => void revalidateAuco()} />}
-        {aucoReview && !aucoDocument && !detail.signature.aucoIssue && !currentRecheck?.uncertain && !childNeedsCheck && !faceRestartBusy && !portalEvidenceBusy && busy !== "auco-recheck" &&
+        {aucoReview && !aucoDocument && !detail.signature.aucoIssue && !currentRecheck?.uncertain && !childNeedsCheck && !faceRestartBusy && !portalEvidenceBusy && !administrativeReviewBusy && busy !== "auco-recheck" &&
           <AnalystAucoSurnameReview key={detail.id} draftId={detail.id} onBusyChange={setAucoBusy}
             onSent={() => {
               const signal = detailController.current?.signal;
