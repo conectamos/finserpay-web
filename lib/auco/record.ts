@@ -50,6 +50,7 @@ export type Receipt = {
     previousRevision: number;
     previousSealed: string;
     manualMismatch?: { digest: string };
+    mixedCapture?: { digest: string; eventKey: string; noticeAt: number; reason: string };
     expiredRenewal?: {
       reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
       eventKey?: string;
@@ -209,7 +210,7 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
   if (!restart) return isInitialWhatsappContact(row,receipt) && decision.sourceRevision === 3 && proof === decision.digest;
   if (!restart.manualMismatch || !receipt.destination ||
-      restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture ||
+      restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture || restart.mixedCapture ||
       restart.previousFaceHash === row.faceHash || restart.previousReference === receipt.destination.reference ||
       !restart.previousSealed || contactAt !== receipt.startedAt || contactAt !== restart.at ||
       restart.previousRevision !== 3 || decision.sourceRevision !== restart.previousRevision + 3 ||
@@ -277,7 +278,41 @@ export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: st
     approvedAt >= contactAt && approvedAt < deadline && approvedAt <= Math.min(latest, noticeAt + 60_000) &&
     receipt.identityAt === approvedAt && proof.approvedAt === approvedAt &&
     /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest &&
+    (!receipt.faceRestart?.mixedCapture || matchesMixedCaptureRestart(row,receipt)) &&
     (!receipt.destination?.approvedReconciliation || matchesApprovedContactReconciliation(row,receipt));
+}
+
+export function mixedCaptureBlockKey(faceHash: string) {
+  return digest(JSON.stringify(["auco-v1","veriface",faceHash,"BLOCKED",true,"",true]));
+}
+
+export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
+  const restart=receipt.faceRestart, mixed=restart?.mixedCapture, destination=receipt.destination;
+  if (!restart||!mixed||!destination||receipt.channel!=="whatsapp"||receipt.folioRedirect||destination.approvedReconciliation||
+      restart.manualMismatch||restart.technicalBlockKey||restart.ocrManualKey||restart.additionalCapture||restart.expiredRenewal||
+      restart.previousRevision!==3||row.revision<=restart.previousRevision||!/^[a-f0-9]{64}$/.test(restart.previousFaceHash)||
+      !restart.previousSealed||restart.previousFaceHash===row.faceHash||restart.previousReference===destination.reference||
+      !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||restart.at!==receipt.startedAt||restart.at!==receipt.contactAuthorizedAt||
+      !Number.isSafeInteger(restart.at)||!Number.isSafeInteger(mixed.noticeAt)||mixed.noticeAt>restart.at||
+      mixed.eventKey!==mixedCaptureBlockKey(restart.previousFaceHash)||!/^[a-f0-9]{64}$/.test(mixed.digest)||
+      typeof mixed.reason!=="string"||mixed.reason.trim()!==mixed.reason||mixed.reason.length<8||mixed.reason.length>500||
+      receipt.manualFace||receipt.portalFace||receipt.administrativeFace||receipt.surnameReview||receipt.partialFace||receipt.identityRejection) return false;
+  try {
+    const prior=openReceipt({...row,state:"REVIEW",revision:restart.previousRevision,sealed:restart.previousSealed,
+      faceHash:restart.previousFaceHash,docHash:null,ticketHash:null,mobileHash:null});
+    return prior.channel==="whatsapp"&&isInitialWhatsappContact(row,prior)&&!prior.faceRestart&&!prior.folioRedirect&&
+      !prior.identityAt&&!prior.identityRejection&&!prior.manualFace&&!prior.administrativeFace&&!prior.finalFace&&!prior.portalFace&&
+      !prior.surnameReview&&!prior.partialFace&&!prior.original&&!prior.signature&&!prior.signed&&
+      Number.isSafeInteger(prior.startedAt)&&!!prior.contactAuthorizedAt&&prior.contactAuthorizedAt>=prior.startedAt&&
+      mixed.noticeAt>=prior.contactAuthorizedAt&&restart.at<prior.startedAt+86_400_000&&
+      prior.actorId===receipt.actorId&&prior.fingerprint===receipt.fingerprint&&prior.documentNumber===receipt.documentNumber&&
+      prior.fullName===receipt.fullName&&prior.email===receipt.email&&prior.phone===receipt.phone&&
+      (prior.destination?.reference??row.processUuid)===restart.previousReference&&
+      (prior.destination?.phone??prior.phone)===destination.phone&&
+      JSON.stringify(prior.snapshot)===JSON.stringify(receipt.snapshot)&&
+      JSON.stringify(prior.destination?.changes??[])===JSON.stringify(destination.changes)&&
+      JSON.stringify(prior.destination?.initialAuthorization)===JSON.stringify(destination.initialAuthorization);
+  } catch {return false;}
 }
 
 function matchesApprovedContactReconciliation(row: Row, receipt: Receipt) {

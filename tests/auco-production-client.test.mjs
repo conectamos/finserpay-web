@@ -142,6 +142,17 @@ test("solamente el inspector de contacto aprobado reconoce otro WhatsApp con evi
   const correct={...whatsappFace,phone:actualPhone};
   const strict=await client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true);
   assert.equal(strict.digest,proof.digest);
+  // AUCO can omit the process code in the response to an exact code-bound GET.
+  // Both the administrative offer and the later dispatch must keep the proof.
+  replies["GET /veriface"]={...baseline,code:undefined};
+  assert.equal((await inspect()).digest,proof.digest);
+  assert.equal((await client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true)).digest,proof.digest);
+  for(const code of ["X".repeat(16),null,""]){
+    replies["GET /veriface"]={...baseline,code};
+    await assert.rejects(inspect(),error=>error.message==="AUCO_MISMATCH");
+    await assert.rejects(client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true),
+      error=>error.message==="AUCO_MISMATCH");
+  }
   replies["GET /veriface"]={...baseline,phone:actualPhone.slice(1),attempts:[{...completed,photo:completed.photo+"2"}]};
   assert.equal((await inspect()).digest,proof.digest,"Se conservan las fotos aunque cambie el token temporal");
   for(const patch of [
@@ -272,6 +283,39 @@ test("tres fallos de similitud facial con VALIDATED solo identifican un resultad
   assert.equal(await client.inspectManualFace(whatsappFace), null);
   assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
   assert.ok(calls.every(call => call.method === "GET" && call.headers.Authorization === keys.puk));
+});
+
+test("una secuencia mixta bloqueada permite comprobar solo la necesidad de una captura nueva",async()=>{
+  const {client,data,replies,calls}=mock();
+  const contactAt=Date.now()-60_000,noticeAt=Date.now()-1_000;
+  const reading={...ocr,surname:"PEÑA",name:person.name};
+  const attempts=["error_face_not_found","error_face_not_found","flow_error_not_similarity"].map((error,index)=>({
+    date:contactAt+1000*(index+1),successful:false,similarity:index===2?20:0,
+    identificationCardData:reading,identificationCardFront:`https://evidence.invalid/front-${index}?token`,
+    ...(index===0?{identificationCardBack:"https://evidence.invalid/back?token"}:{}),
+    photo:`https://evidence.invalid/selfie-${index}?token`,errorMessages:[{key:"FACE",error}],
+  }));
+  const original={...data,code:face.code,platform:"whatsapp",phone:contact.phone,status:"BLOCKED",finish:true,
+    createdAt:contactAt,ocrData:reading,attempts};
+  const inspect=(patch={})=>{replies["GET /veriface"]={...original,...patch};return client.inspectMixedCaptureRestart(whatsappFace,contactAt,noticeAt)};
+  const proof=await inspect();
+  assert.match(proof,/^[a-f0-9]{64}$/);
+  assert.equal(await inspect({attempts:[...attempts].reverse()}),proof);
+  assert.notEqual(await inspect({hash:"cambio"}),proof);
+  for(const patch of [{status:"INVALIDATED"},{status:"VALIDATED"},{status:"APPROVED"},{finish:false},{hash:null},
+    {emailValidated:keys.creator},{alert:"GUARDIAN"},{signals:[{severity:"ALERT"}]},{ocrData:null},
+    {ocrData:{...reading,documentNumber:"999999999"}}, {attempts:attempts.slice(0,2)},
+    {attempts:[attempts[0],{...attempts[1],successful:true},attempts[2]]},
+    {attempts:[attempts[0],{...attempts[1],identificationCardData:{...reading,documentNumber:"999999999"}},attempts[2]]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],photo:null}]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],errorMessages:[{key:"FACE",error:"error_face_not_found"}]}]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],alerts:[{}]}]},
+  ]) assert.equal(await inspect(patch),null,JSON.stringify(patch));
+  await assert.rejects(inspect({phone:"+573000000001"}),/AUCO_MISMATCH/);
+  replies["GET /veriface"]=original;
+  assert.equal((await client.getFace(whatsappFace)).status,"BLOCKED");
+  assert.equal(await client.inspectManualFace(whatsappFace),null);
+  assert.ok(calls.every(call=>call.method==="GET"&&call.headers.Authorization===keys.puk));
 });
 
 test("la aprobación final usa dos componentes exactos del OCR sin depender de fotos", async () => {

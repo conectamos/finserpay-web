@@ -41,7 +41,7 @@ export async function resumeFinalFaceReview(row:Row, receipt:Receipt, draft:Prep
   try {
     proof = await api.inspectFinalFaceApproval({ code:face, reference:destination?.reference ?? row.processUuid,
       name:receipt.fullName, documentNumber:receipt.documentNumber, channel:"whatsapp", phone },
-      contactAuthorizedAt,noticeAt,finalFaceNameParts(receipt.snapshot,receipt.fullName));
+      contactAuthorizedAt,noticeAt,faceRestart?.mixedCapture?undefined:finalFaceNameParts(receipt.snapshot,receipt.fullName),!!faceRestart?.mixedCapture);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "AUCO_FACE_CONTACT_MISMATCH") reportContactMismatch?.();
     if (error instanceof Error && /^AUCO_(?:MISMATCH|SCHEMA|INPUT)$/.test(error.message)) return null;

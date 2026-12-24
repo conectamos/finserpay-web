@@ -23,7 +23,7 @@ export async function originalSource(db: Db, creditId: number, initial: Initial)
   if (!receipt.original || digest(Buffer.from(receipt.original.bytes, "base64")) !== receipt.original.sha ||
       !receipt.signed || receipt.signed.bytes !== initial.signedDocumentBase64 ||
       !receipt.face || !receipt.identityAt || !receipt.signature ||
-      ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.folioRedirect) &&
+      ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture || receipt.folioRedirect) &&
         await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect))) throw Error("AUCO_SOURCE");
   return { row, receipt, original: receipt.original };
 }
