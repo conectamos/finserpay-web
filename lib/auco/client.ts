@@ -635,15 +635,22 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
 
   // A manual review is a separate decision. The caller must also check its
   // authenticated notice, the active invitation and the time window.
-  async function inspectManualFace(input: FaceQuery) {
+  async function inspectManualFace(input: FaceQuery, notice?: { eventKey: string; captureBlockKey: string }) {
     if (input.channel !== "whatsapp") return null;
     const data = await readFace(input);
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const faceHash = hash("veriface:" + input.code);
+    // The caller supplies these keys only after verifying both notices in the
+    // inbox, or from the sealed decision that was based on them.
+    const omittedReviewerNotice = !Object.hasOwn(data, "emailValidated") && notice &&
+      notice.eventKey === hash("finser.auco.manual-face.v1:" + faceHash) &&
+      notice.captureBlockKey === hash("finser.auco.capture-block.v1:" + faceHash + ":1") ? notice : undefined;
     const record = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
     const quiet = (item: Json) => empty(item.signals) && empty(item.alerts) && item.alert == null;
     if (data.status !== "VALIDATED" || (data.finish !== true && data.finished !== true) ||
         (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
-        !matches(data.emailValidated, mail) || data.emailValidated.length > 254 ||
+        (!omittedReviewerNotice && (!matches(data.emailValidated, mail) || data.emailValidated.length > 254)) ||
         typeof data.hash !== "string" || !data.hash.trim() || !quiet(data) || !empty(data.errorMessages) ||
         !Array.isArray(data.attempts) || data.attempts.length < 1 || data.attempts.length > 3) return null;
 
@@ -705,11 +712,15 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     attempts.sort((a, b) => a.at - b.at);
     const last = attempts.length - 1;
     if (attempts.some((attempt, i, all) => i < last && (attempt.successful || attempt.at === all[i + 1].at))) return null;
+    const reviewer = omittedReviewerNotice
+      ? ["authenticated-manual-notice", omittedReviewerNotice.eventKey, omittedReviewerNotice.captureBlockKey]
+      : data.emailValidated;
     const digest = createHash("sha256").update(JSON.stringify([
-      "finser.auco.manual-face-proof.v1", data.email, data.emailValidated, input.reference, input.code,
+      "finser.auco.manual-face-proof.v1", data.email, reviewer, input.reference, input.code,
       input.phone, input.documentNumber, canonicalName(input.name), data.hash, createdAt, readings, attempts,
     ])).digest("hex");
-    return { digest, firstAttemptAt: attempts[0].at, lastAttemptAt: attempts[last].at };
+    return { digest, firstAttemptAt: attempts[0].at, lastAttemptAt: attempts[last].at,
+      ...(omittedReviewerNotice ? { captureBlockKey: omittedReviewerNotice.captureBlockKey } : {}) };
   }
 
   async function confirmInvalidatedFace(input: FaceQuery) {

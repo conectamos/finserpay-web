@@ -150,8 +150,9 @@ export async function resumeManualFace(
         (signature.signerId !== "" && !/^[\w-]{2}$/.test(signature.signerId))) return null;
   } else if (identityAt !== undefined || original || signature || receipt.signatureReminder || receipt.verifyingSince) return null;
 
+  const completedCaptureBlock = captureBlockKey(row.faceHash, true);
   const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.state, row.sealed, row.docHash,
-    key, deadline, captureBlockKey(row.faceHash, true), captureBlockKey(row.faceHash, false)];
+    key, deadline, completedCaptureBlock, captureBlockKey(row.faceHash, false)];
   const [candidate] = await prisma.$queryRawUnsafe<Candidate[]>(eligible, ...args);
   if (!candidate || candidate.clienteDocumento !== receipt.documentNumber || fingerprint(candidate) !== receipt.fingerprint ||
       !validHistory(row, receipt, candidate.history)) return null;
@@ -159,13 +160,17 @@ export async function resumeManualFace(
   // current notices; here only check the previous invitations and folio.
   const historical = { ...row, faceHash: null };
   if (historicalRestart && await hasAlerts(prisma, historical, receipt.faceRestart, redirect)) return null;
+  const noticeContext = !existing && row.state === "BLOCKED" && candidate.noticeKeys?.length === 2 &&
+    candidate.noticeKeys.includes(key) && candidate.noticeKeys.includes(completedCaptureBlock)
+    ? { eventKey: key, captureBlockKey: completedCaptureBlock } : undefined;
   const proof = await api.inspectManualFace({ reference, code: receipt.face, channel: "whatsapp", phone,
-    documentNumber: receipt.documentNumber, name: receipt.fullName });
-  if (!proof) return null;
+    documentNumber: receipt.documentNumber, name: receipt.fullName }, noticeContext);
+  if (!proof || (proof.captureBlockKey !== undefined && proof.captureBlockKey !== noticeContext?.captureBlockKey)) return null;
   const validatedAt = candidate.validatedAt.getTime();
   const next: Receipt = { ...receipt, identityAt: identityAt ?? validatedAt,
     ...(recheckedBy ? { recheckedBy } : {}),
     manualFace: { eventKey: key, digest: proof.digest, sourceRevision: row.revision, validatedAt,
+      ...(proof.captureBlockKey !== undefined ? { captureBlockKey: proof.captureBlockKey } : {}),
       ...(existing ? { priorIdentityAt: identityAt } : {}) } };
   const target: Row = { ...row, revision: row.revision + 1, state: existing ? "SIGN_PENDING" : "FACE_APPROVED" };
   if (!matchesManualFace(target, next, proof)) return null;

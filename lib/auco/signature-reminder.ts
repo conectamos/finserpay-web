@@ -110,7 +110,10 @@ async function inspect(id: number) {
     const proof = await api.inspectPortalApprovedFace({ ...person, code: face }, contactAuthorizedAt, receipt.portalFace.approvedNoticeAt);
     if (!matchesPortalFace(row, receipt, proof)) return invalid;
   } else if (receipt.manualFace) {
-    if (!matchesManualFace(row, receipt, await api.inspectManualFace({ ...person, code: face }))) return invalid;
+    const { eventKey, captureBlockKey } = receipt.manualFace;
+    const proof = await api.inspectManualFace({ ...person, code: face },
+      captureBlockKey !== undefined ? { eventKey, captureBlockKey } : undefined);
+    if (!matchesManualFace(row, receipt, proof)) return invalid;
   } else {
     const parts = receipt.partialFace && !surnameReview ? partialNameParts(receipt.snapshot, receipt.fullName) : undefined;
     if (receipt.partialFace && (!parts || receipt.partialFace.approvedAt !== identityAt ||
