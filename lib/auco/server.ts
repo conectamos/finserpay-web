@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
+import { aucoFaceLimitReached, aucoFaceLimitMessage, aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
 import { digest, matchesAdministrativeFace, openReceipt, matchesGrant, type Row, type PdfReview, type Receipt } from "./record";
 import { verifyAucoPdf } from "./verify";
@@ -37,9 +37,14 @@ async function readPost(request: Request, mobile: boolean) {
     }
   } finally { await reader.cancel().catch(()=>{}); }
   const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (!mobile && body?.action==="whatsapp" && Object.keys(body).length===2 &&
+  if (!mobile && body?.action==="whatsapp" &&
       typeof body.destinationProof==="string" && /^[a-f0-9]{64}$/.test(body.destinationProof)) {
-    return {action:"whatsapp" as const,token:body.destinationProof as string};
+    if (Object.keys(body).length===2) return {action:"whatsapp" as const,token:body.destinationProof as string};
+    if (Object.keys(body).length===4 && body.sameCustomer===true &&
+        typeof body.alternatePhone==="string" && /^3\d{9}$/.test(body.alternatePhone)) {
+      return {action:"whatsapp" as const,token:body.destinationProof as string,alternatePhone:"+57"+body.alternatePhone};
+    }
+    throw Error("AUCO_INPUT");
   }
   if (!body || Object.keys(body).length!==1) throw Error("AUCO_INPUT");
   if (mobile && typeof body.token==="string" && /^[A-Za-z0-9_-]{43}$/.test(body.token)) return {action:"redeem" as const,token:body.token as string};
@@ -99,6 +104,9 @@ function destinationProof(row:Row,phone:string) {
 
 async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   if(!productionAucoEnabled() || ["BLOCKED","REVIEW","SIGNED"].includes(row.state)) return {};
+  if (["READY","SHARED"].includes(row.state) && await aucoFaceLimitReached(prisma,row.draftId)) {
+    return {qrAvailable:false,whatsappAvailable:false};
+  }
   const keys=productionKeys();
   const qrAvailable=Boolean(keys.sdk) && receipt?.channel!=="whatsapp";
   if(receipt||row.state!=="READY"||!keys.whatsapp) {
@@ -182,7 +190,7 @@ function paused(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {...summary(row,receipt),withdrawalPending:true as const,mobileActive:false,ticketActive:false,verifying:false,canResume:undefined};
 }
 
-async function mutate(id:number,action:Action,token?:string,system?:Wake): Promise<Awaited<ReturnType<typeof transition>>> {
+async function mutate(id:number,action:Action,token?:string,system?:Wake,alternatePhone?:string): Promise<Awaited<ReturnType<typeof transition>>> {
   const mobile=action==="redeem"||action==="continue";
   const keys=productionKeys();
   let lock=await tryAcquireSolicitudOperationLock(id);
@@ -231,6 +239,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       await resolveLateAdministrativeNotice(row,receipt,keys);
     }
     if(row.state==="SIGNED") {
+      if (alternatePhone) throw Error("AUCO_CONFLICT");
       const signed=await getAucoEvidenceForDraft(id);
       if(!signed?.signed)throw Error("AUCO_EVIDENCE");
       return summary(row,receipt) as Awaited<ReturnType<typeof transition>>;
@@ -243,6 +252,8 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
     if (receipt && redirected) draft.render=()=>redirected.renderRedirectedFolio(row,receipt,draft);
     if(action==="whatsapp" && (!token ||
         !timingSafeEqual(Buffer.from(token),Buffer.from(destinationProof(row,draft.signer.phone)))))throw Error("AUCO_CONFLICT");
+    if (alternatePhone && (action!=="whatsapp" || !token)) throw Error("AUCO_INPUT");
+    const alternate=alternatePhone && alternatePhone!==draft.signer.phone ? alternatePhone : undefined;
     const ports={
       api,sdk:keys.sdk,whatsapp:keys.whatsapp,authorize:async()=>{
         await confirmOrganization(keys);
@@ -311,7 +322,8 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake): Promi
       const resumed=await resumeFinalFaceReview(row,receipt,draft,api);
       if (resumed) return await transition({...resumed,draft,action,actorId},ports);
     }
-    const status=await transition({row,receipt,draft,action,actorId,token},ports);
+    const status=await transition({row,receipt,draft,action,actorId,token,
+      ...(alternate && token ? {initialWhatsappDestination:{phone:alternate,proof:token}} : {})},ports);
     // Only a fresh face review or its matching webhook can start a comparison.
     // A GET, an old advisor refresh and a document callback cannot authorize it.
     if (redirect || action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
@@ -405,14 +417,14 @@ export async function handleAuco(request:Request,id?:number) {
     }
     if(request.method!=="POST")return failure(405);
     if(!productionAucoEnabled())return failure(409);
-    const {action,token}=await readPost(request,mobile);
+    const {action,token,alternatePhone}=await readPost(request,mobile);
     if(id!==undefined)await authorizeAdvisor(id);
-    const result=await mutate(id??await resolveToken(token,action),action,token);
+    const result=await mutate(id??await resolveToken(token,action),action,token,undefined,alternatePhone);
     if(!mobile) {
       const {provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume}=result;
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume,phoneSuffix}=result;
       return Response.json({provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume,
+        folio,financialTermsChecksum,remission,channel,qr,expiresAt,identityRejected,canResume,phoneSuffix,
         qrAvailable:channel==="web"&&Boolean(productionKeys().sdk),whatsappAvailable:false},{headers});
     }
     const response=Response.json({state:result.state,frame:result.frame,verifying:result.verifying,
@@ -430,6 +442,7 @@ export async function handleAuco(request:Request,id?:number) {
     if(reason==="AUCO_SELLER_SESSION_REQUIRED")return Response.json({code:"SELLER_SESSION_REQUIRED",
       error:"Confirma nuevamente tu PIN para recuperar la sesión comercial y continuar con esta solicitud."},{status:403,headers});
     if(reason==="AUCO_FORBIDDEN")return failure(403);
+    if(reason==="AUCO_FACE_LIMIT")return Response.json({code:reason,error:aucoFaceLimitMessage},{status:409,headers});
     if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
     if(reason==="AUCO_WITHDRAWAL_PENDING")return Response.json({
       code:reason,error:withdrawalMessage,

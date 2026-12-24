@@ -49,6 +49,39 @@ const schemaCheck = `
     )
   ) AS ready`;
 
+async function assertPercentageAuthorizationSchema(client) {
+  await client.query(`SELECT "sourceSolicitudId", "mutationId", "allyId", environment, "documentHash",
+      "actorUserId", reason, "authorizedAt", "expiresAt", "retainedUntil", "targetSolicitudId",
+      "consumedAt", "assessmentId" FROM public."DataCreditoPercentageAuthorization" LIMIT 0`);
+  const { rows } = await client.query(schemaCheck);
+  if (rows.length !== 1 || rows[0].ready !== true) throw new Error("PERCENTAGE_AUTHORIZATION_SCHEMA_NOT_READY");
+}
+
+// Later administrative releases verify the installed schema without preparing
+// it again or reading authorization or assessment records.
+export async function verifyDataCreditoPercentageAuthorizationRelease(env = process.env, createClient = config => new Client(config)) {
+  const connectionString = String(env.DATABASE_URL || "").trim();
+  if (!connectionString) throw new Error("Configuración de base de datos DataCredito incompleta.");
+  const client = createClient({ connectionString, connectionTimeoutMillis: 10_000,
+    application_name: "finserpay-datacredito-percentage-authorization-check" });
+  let begun = false;
+  try {
+    await client.connect();
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    begun = true;
+    await client.query("SET LOCAL statement_timeout = '20s'");
+    await assertPercentageAuthorizationSchema(client);
+    await client.query("COMMIT");
+    begun = false;
+  } catch (error) {
+    if (begun) await client.query("ROLLBACK").catch(() => undefined);
+    const sqlstate = typeof error?.code === "string" && /^[A-Z0-9]{5}$/.test(error.code) ? ` (${error.code})` : "";
+    throw new Error(`No fue posible verificar el esquema porcentual DataCredito en modo lectura${sqlstate}.`);
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
 // This narrowly scoped release prepares the schema and does not authorize an
 // actual query, create a draft, or run the general financial predeployment.
 export async function ensureDataCreditoPercentageAuthorizationSchema(env = process.env, createClient = config => new Client(config)) {
@@ -67,11 +100,7 @@ export async function ensureDataCreditoPercentageAuthorizationSchema(env = proce
     await client.query("SET LOCAL lock_timeout = '10s'");
     await client.query("SET LOCAL statement_timeout = '120s'");
     await client.query(sql);
-    await client.query(`SELECT "sourceSolicitudId", "mutationId", "allyId", environment, "documentHash",
-      "actorUserId", reason, "authorizedAt", "expiresAt", "retainedUntil", "targetSolicitudId",
-      "consumedAt", "assessmentId" FROM public."DataCreditoPercentageAuthorization" LIMIT 0`);
-    const { rows } = await client.query(schemaCheck);
-    if (rows.length !== 1 || rows[0].ready !== true) throw new Error("PERCENTAGE_AUTHORIZATION_SCHEMA_NOT_READY");
+    await assertPercentageAuthorizationSchema(client);
     await client.query("COMMIT");
     begun = false;
   } catch (error) {

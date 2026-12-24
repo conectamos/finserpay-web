@@ -54,7 +54,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     return db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
       VALUES ($1,'veriface',$2,$3,true,$4)`, [eventKey, hash, status, needsReview]);
   }
-  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false) {
+  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false) {
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     locked = false; currentProof = providerDigest; duringAuthorization = undefined; rechecks = 0;
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
@@ -66,6 +66,12 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
       fingerprint: record.fingerprint(draft), snapshot: { ...payload, financialTermsSeal: seal, aucoFolio: "MOCK-FOLIO" },
       documentNumber, fullName, phone, email };
     receipt = { ...baseReceipt, face: code };
+    if (firstInvitation && alternate) {
+      const authorizedPhone = "+573000000009";
+      receipt.destination = { phone: authorizedPhone, reference: base.processUuid, changes: [],
+        initialAuthorization: { actorId: baseReceipt.actorId, at: startedAt, registeredPhone: phone,
+          authorizedPhone, sameCustomer: true, destinationProof: record.digest("prueba del destino inicial") } };
+    }
     if (!firstInvitation) {
       const prior = record.sealReceipt({ ...base, state: "BLOCKED", revision: 3 }, { ...baseReceipt, face: old });
       receipt = { ...receipt, destination: { phone, reference: crypto.randomUUID(), changes: [] },
@@ -149,6 +155,16 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     await assert.rejects(confirm(offer.proof),/evidencia cambió/);
     assert.equal(rechecks,1);
   }
+  await setup("BLOCKED",10000,true,true);
+  const alternateOffer = await inspect();
+  assert.equal(alternateOffer.available,true);
+  assert.equal(alternateOffer.suffix,"0009");
+  await confirm(alternateOffer.proof);
+  const alternateRow = await current(), alternateReceipt = record.openReceipt(alternateRow);
+  assert.equal(record.matchesAdministrativeFace(alternateRow,alternateReceipt,providerDigest),true);
+  assert.equal(alternateReceipt.phone,phone);
+  assert.equal(record.matchesAdministrativeFace(alternateRow,{...alternateReceipt,destination:{...alternateReceipt.destination,
+    initialAuthorization:{...alternateReceipt.destination.initialAuthorization,actorId:99}}},providerDigest),false);
 
   await setup();
   await insertNotice(faceHash,"VALIDATED",hooks.manualFaceKey(faceHash));

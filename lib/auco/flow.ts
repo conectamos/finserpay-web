@@ -31,9 +31,11 @@ export function summary(row:Row,receipt?:Receipt):AucoSummary {
   const seal=readFinancingTermsSeal(receipt?.snapshot.financialTermsSeal);
   const signed=row.state==="SIGNED" && !!receipt?.signed && !!receipt.identityAt && !!seal;
   const state=row.state==="SIGNED" && !signed?"REVIEW":row.state;
+  const phone=receipt?.destination?.phone??receipt?.phone;
   return {
     provider:"AUCO",state,processUuid:row.processUuid,revision:row.revision,
     channel:receipt?.channel,
+    ...(receipt?.channel==="whatsapp" && phone && /^\+573\d{9}$/.test(phone)?{phoneSuffix:phone.slice(-4)}:{}),
     signed,identityApproved:!!receipt?.identityAt && state!=="BLOCKED" && state!=="REVIEW",
     ...(state === "BLOCKED" && receipt?.identityRejection?.reason === "INVALIDATED" ? {identityRejected:true as const} : {}),
     ...(state === "BLOCKED" && receipt?.channel === "whatsapp" && !receipt.identityRejection ? {canResume:true as const} : {}),
@@ -53,6 +55,7 @@ type Result=AucoSummary & {
 };
 export async function transition(input:{
   row:Row; receipt?:Receipt; action:Action; actorId:number; draft:Prepared; token?:string;
+  initialWhatsappDestination?:{phone:string;proof:string};
 },ports:Port):Promise<Result> {
   const {draft,action,token}=input;
   let row=input.row;
@@ -88,21 +91,28 @@ export async function transition(input:{
       await ports.alerted(row)) return move("REVIEW");
   if(Date.now()>=deadline) return move("BLOCKED");
   if(receipt.destination && !whatsapp) return move("REVIEW");
-  const phone=receipt.destination?.phone??receipt.phone;
-  const channel=whatsapp ? {channel:"whatsapp" as const,phone} : {};
-  const person={reference:receipt.destination?.reference??row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName,...channel};
   if (action==="whatsapp") {
     if (!/^\+573\d{9}$/.test(receipt.phone)) throw Error("AUCO_INPUT");
+    const alternate=input.initialWhatsappDestination;
+    if (alternate && (!/^\+573\d{9}$/.test(alternate.phone) || alternate.phone===receipt.phone ||
+        !/^[a-f0-9]{64}$/.test(alternate.proof))) throw Error("AUCO_INPUT");
     await ports.authorize();
     receipt.channel="whatsapp";
     // The advisor attests permission to contact the customer. Only AUCO handles the OTP.
     receipt.contactAuthorizedAt=Date.now();
+    if (alternate) receipt.destination={phone:alternate.phone,reference:row.processUuid,changes:[],
+      initialAuthorization:{actorId:input.actorId,at:receipt.contactAuthorizedAt,registeredPhone:receipt.phone,
+        authorizedPhone:alternate.phone,sameCustomer:true,destinationProof:alternate.proof}};
     await move("FACE_RESERVED");
     try {
-      receipt.face=(await ports.api.createFace({...person,phone:receipt.phone,channel:"whatsapp"})).code;
+      receipt.face=(await ports.api.createFace({reference:receipt.destination?.reference??row.processUuid,
+        documentNumber:receipt.documentNumber,name:receipt.fullName,phone:receipt.destination?.phone??receipt.phone,channel:"whatsapp"})).code;
     } catch { return move("REVIEW"); }
     return move("FACE_PENDING");
   }
+  const phone=receipt.destination?.phone??receipt.phone;
+  const channel=whatsapp ? {channel:"whatsapp" as const,phone} : {};
+  const person={reference:receipt.destination?.reference??row.processUuid,documentNumber:receipt.documentNumber,name:receipt.fullName,...channel};
   const frame=():Result=>{
     if(whatsapp) return current();
     if(row.state==="FACE_PENDING"&&receipt.face&&ports.sdk) return {...current(),frame:{kind:"face",code:receipt.face,publicKey:ports.sdk}};
