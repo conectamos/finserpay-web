@@ -165,8 +165,8 @@ test("al reabrir una solicitud AUCO solo se recupera entrega si continúa firmad
   ]) {
     assert.equal(runInNewContext(restore + "\nrestoredWizardStep", { assigned, savedStep }), expected);
   }
-  const hydration = sourceBlock("const restoredDraftId = result.data.item.id", "let firmaSeguroLoadIssue");
-  assert.match(hydration, /await readProvider\(restoredDraftId\)[\s\S]*applyDraftPayload\(result.data.item, assigned\)[\s\S]*if \(assigned\)[\s\S]*return;/);
+  const hydration = sourceBlock("const { result, assigned } = await recoverAucoRead", "let firmaSeguroLoadIssue");
+  assert.match(hydration, /await requestJson[\s\S]*await readProvider\(result.data.item.id, controller.signal\)[\s\S]*recoverSession: \(\) => requestSellerSessionRecovery\(initialDraftId\)[\s\S]*applyDraftPayload\(result.data.item, assigned\)[\s\S]*if \(assigned\)[\s\S]*return;/);
   const approved = sourceBlock("else if (restoringDraftAssessment && restoredDraftSnapshot)", "const restoredValidation = await refreshVeriffValidation");
   assert.match(approved, /if \(restoredDraftSnapshot.auco\)[\s\S]*else if \(restoredDraftSnapshot.veriffValidationId\)/);
 });

@@ -270,12 +270,17 @@ test("el asesor solo puede leer un cierre por rechazo vigente, propio y sin cré
       (9, 8, 7, 1, null, 'CERRADO', 4, 'RECHAZADA', null, null),
       (10, 8, 7, 4, null, 'CERRADO', 4, 'RECHAZADA', now(), null);
   `);
+  const baseUser = { id: 8, aliadoId: 1, rolNombre: "VENDEDOR", activo: true, sedeAccesoActiva: true, aliadoAccesoActivo: true };
+  let user = baseUser;
+  let seller = { id: 7, tipoPerfil: "VENDEDOR" };
+  let reads = 0;
   const { authorizeAdvisor } = harness("../lib/auco/draft.ts", {}, {
-    "@/lib/auth": { getSessionUser: async () => ({ id: 8, aliadoId: 1, rolNombre: "VENDEDOR" }) },
-    "@/lib/roles": { isAdminRole: () => false },
-    "@/lib/seller-auth": { getSellerSessionUser: async () => ({ id: 7, tipoPerfil: "VENDEDOR" }) },
+    "@/lib/auth": { getSessionUser: async () => user },
+    "@/lib/roles": harness("../lib/roles.ts").exports,
+    "@/lib/seller-auth": { getSellerSessionUser: async () => seller },
     "@/lib/solicitud-operation-access": harness("../lib/solicitud-operation-access.ts").exports,
     "@/lib/prisma": { default: { async $queryRaw(parts, ...params) {
+      reads++;
       return (await db.query(parts.reduce((sql, part, i) => sql + "$" + i + part), params)).rows;
     } } },
   }).exports;
@@ -285,9 +290,27 @@ test("el asesor solo puede leer un cierre por rechazo vigente, propio y sin cré
   await assert.rejects(authorizeAdvisor(2), /AUCO_FORBIDDEN/);
   await assert.rejects(authorizeAdvisor(2, "true"), /AUCO_FORBIDDEN/);
   for (let id = 3; id <= 11; id++) await assert.rejects(authorizeAdvisor(id, true), /AUCO_FORBIDDEN/);
+  const readsBeforeRecovery = reads;
+  user = null;
+  await assert.rejects(authorizeAdvisor(1), /AUCO_AUTH_REQUIRED/);
+  user = baseUser;
+  seller = null;
+  await assert.rejects(authorizeAdvisor(1), /AUCO_SELLER_SESSION_REQUIRED/);
+  for (const disabled of [{ activo: false }, { sedeAccesoActiva: false }, { aliadoAccesoActivo: false }, { rolNombre: "ANALISTA_APROBACION" }]) {
+    user = { ...baseUser, ...disabled };
+    await assert.rejects(authorizeAdvisor(1), /AUCO_FORBIDDEN/);
+  }
+  user = baseUser;
+  seller = { id: 7, tipoPerfil: "ADMIN" };
+  await assert.rejects(authorizeAdvisor(1), /AUCO_FORBIDDEN/);
+  assert.equal(reads, readsBeforeRecovery, "Sin autenticación comercial válida no se consulta ninguna solicitud");
+  seller = { id: 6, tipoPerfil: "VENDEDOR" };
+  await assert.rejects(authorizeAdvisor(1), /AUCO_FORBIDDEN/);
+  seller = { id: 7, tipoPerfil: "VENDEDOR" };
+  assert.equal(await authorizeAdvisor(1), 8, "El mismo titular puede consultar tras recuperar su sesión");
 });
 
-function factoryWatch(replies, allowRecoveryPosts = false) {
+function factoryWatch(replies, allowRecoveryPosts = false, recoverSession) {
   const calls = [], timers = new Map();
   let serial = 0, cleanup = [], props;
   const hook = harness("dashboard/creditos/use-auco-process.ts", {
@@ -299,10 +322,11 @@ function factoryWatch(replies, allowRecoveryPosts = false) {
       calls.push({ url, init });
       const reply = await replies.shift();
       if (reply instanceof Error) throw reply;
+      if (reply?.httpStatus) return { ok: false, status: reply.httpStatus, json: async () => reply.body };
       return { ok: true, json: async () => reply };
     },
   }, { "@/lib/auco/summary": summaryModule });
-  hook.exports.default = ({ id, watch }) => hook.exports.useAucoProcess(id, watch);
+  hook.exports.default = ({ id, watch }) => hook.exports.useAucoProcess(id, watch, recoverSession);
   function unmount() {
     cleanup.forEach(stop => stop?.());
     cleanup = [];
@@ -452,6 +476,80 @@ test("una falla temporal de lectura conserva la revisión y permite recuperar el
   assert.equal(recovered.process, verifiedSignature);
   assert.equal(monitor.timers.size, 0);
   monitor.unmount();
+});
+
+test("el sondeo restaura el perfil comercial y consulta otra vez el mismo expediente por GET", async () => {
+  for (const auth of [{ httpStatus: 401, body: { code: "AUTH_REQUIRED" } },
+    { httpStatus: 403, body: { code: "SELLER_SESSION_REQUIRED" } }]) {
+    let confirm;
+    const recoveredIds = [];
+    const monitor = factoryWatch([waitingReview, auth, verifiedSignature], false, id => {
+      recoveredIds.push(id);
+      return new Promise(resolve => { confirm = resolve; });
+    });
+    await monitor.mount();
+    const blocked = await monitor.tick();
+    assert.equal(blocked.waiting, true);
+    assert.deepEqual(recoveredIds, [71]);
+    assert.equal(monitor.timers.size, 0);
+    blocked.update(verifiedSignature); // A previously mounted panel must not unblock the session.
+    assert.equal((await monitor.observe()).waiting, true);
+    confirm(true);
+    const recovered = await monitor.observe();
+    assert.equal(recovered.waiting, false);
+    assert.equal(recovered.process, verifiedSignature);
+    assert.deepEqual(monitor.calls.map(call => call.init.method), ["GET", "GET", "GET"]);
+    assert.equal(monitor.timers.size, 0);
+    monitor.unmount();
+  }
+});
+
+test("la recuperación cancelada, el acceso denegado o un perfil aún inválido no repiten el diálogo", async () => {
+  const auth = { httpStatus: 403, body: { code: "SELLER_SESSION_REQUIRED" } };
+  for (const [replies, accepted, expectedPrompts, expectedGets] of [
+    [[waitingReview, auth], false, 1, 2],
+    [[waitingReview, auth, auth], true, 1, 3],
+    [[waitingReview, { httpStatus: 403, body: { code: "AUCO_FORBIDDEN" } }], true, 0, 2],
+  ]) {
+    let prompts = 0;
+    const monitor = factoryWatch(replies, false, async () => { prompts++; return accepted; });
+    await monitor.mount();
+    const stopped = await monitor.tick();
+    assert.equal(stopped.waiting, true);
+    assert.ok(stopped.error);
+    assert.equal(stopped.process, waitingReview);
+    assert.equal(prompts, expectedPrompts);
+    assert.equal(monitor.calls.length, expectedGets);
+    assert.equal(monitor.timers.size, 0);
+    monitor.unmount();
+  }
+});
+
+test("la rehidratación repite la lectura completa tras recuperar sesión o un error temporal y respeta cancelación", async () => {
+  const timers = [];
+  const { recoverAucoRead, AucoReadError } = harness("dashboard/creditos/use-auco-process.ts", {
+    window: { setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {} },
+  }).exports;
+  const signal = new AbortController().signal;
+  let reads = 0, prompts = 0;
+  const load = recoverAucoRead(async () => {
+    reads++;
+    if (reads === 1) throw new AucoReadError(503);
+    if (reads === 2) throw new AucoReadError(403, "SELLER_SESSION_REQUIRED");
+    return verifiedSignature;
+  }, { signal, retryDelays: [1000, 2000], recoverSession: async () => { prompts++; return true; } });
+  await settle();
+  assert.equal(reads, 1);
+  timers.shift()();
+  assert.equal(await load, verifiedSignature);
+  assert.equal(reads, 3);
+  assert.equal(prompts, 1);
+  const controller = new AbortController();
+  let release;
+  const abandoned = recoverAucoRead(() => new Promise(resolve => { release = resolve; }), { signal: controller.signal });
+  controller.abort();
+  release(verifiedSignature);
+  await assert.rejects(abandoned, /aborted/i);
 });
 
 test("una revisión no acepta firmas desactualizadas, ajenas ni de otro canal y sigue consultando", async () => {

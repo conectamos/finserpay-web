@@ -426,6 +426,9 @@ export async function handleAuco(request:Request,id?:number) {
   } catch(error) {
     const reason=error instanceof Error?error.message:"";
     if(reason==="AUCO_ACCESS")return failure(410);
+    if(reason==="AUCO_AUTH_REQUIRED")return Response.json({code:"AUTH_REQUIRED",error:"No autenticado"},{status:401,headers});
+    if(reason==="AUCO_SELLER_SESSION_REQUIRED")return Response.json({code:"SELLER_SESSION_REQUIRED",
+      error:"Confirma nuevamente tu PIN para recuperar la sesión comercial y continuar con esta solicitud."},{status:403,headers});
     if(reason==="AUCO_FORBIDDEN")return failure(403);
     if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
     if(reason==="AUCO_WITHDRAWAL_PENDING")return Response.json({

@@ -1,6 +1,6 @@
 "use client";
 import AucoDraftPanel from "./auco-draft-panel";
-import { readProvider, useAucoProcess } from "./use-auco-process";
+import { AucoReadError, readProvider, recoverAucoRead, useAucoProcess } from "./use-auco-process";
 import { hasStartedAucoProcess, type AucoSummary } from "@/lib/auco/summary";
 import {resolveSelectedPaymentAmount} from "@/lib/manual-payment-amount";
 import { creditReportSadmin, creditReportDocument } from "@/lib/credit-report-identifiers";
@@ -3259,7 +3259,8 @@ export default function CreditFactoryConsole({
   const registeringPaymentRef = useRef(false);
   const factoryClosingOperationInFlightRef = useRef(false);
   const [wizardStep, setWizardStep] = useState(simulatorMode ? 2 : 1);
-  const provider = useAucoProcess(createClientMode && !simulatorMode ? draftId : null, wizardStep === 4);
+  const provider = useAucoProcess(createClientMode && !simulatorMode ? draftId : null, wizardStep === 4,
+    requestSellerSessionRecovery, draftResumeHydrating || draftResumeLoadFailed);
   const auco = provider.process;
   const legacyAllowed = !auco && !provider.waiting;
   const aucoSigned = Boolean(!provider.waiting && auco?.signed && auco.identityApproved && auco.remission);
@@ -12381,6 +12382,7 @@ export default function CreditFactoryConsole({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
 
     const loadDraft = async () => {
       try {
@@ -12389,10 +12391,28 @@ export default function CreditFactoryConsole({
         setDraftErrorMessage("");
         setDraftStatus("loading");
         const params = new URLSearchParams({ id: String(initialDraftId) });
-        const result = await requestJson<CreditDraftSingleResponse>(
-          `/api/creditos/borradores?${params.toString()}`,
-          { timeoutMs: 20_000 }
-        );
+        let recoveringProfile = false;
+        const { result, assigned } = await recoverAucoRead(async () => {
+          const result = await requestJson<CreditDraftSingleResponse>(
+            `/api/creditos/borradores?${params.toString()}`,
+            { timeoutMs: 20_000, signal: controller.signal }
+          ).catch(error => {
+            if (controller.signal.aborted) throw error;
+            throw new AucoReadError(null);
+          });
+          if (result.status === 404 && !recoveringProfile) return { result, assigned: null };
+          if (!result.ok) throw new AucoReadError(result.status, result.data?.code, result.data?.error);
+          if (!result.data?.item || result.data.item.id !== initialDraftId) {
+            throw new Error("No se pudo confirmar el borrador solicitado.");
+          }
+          const assigned = await readProvider(result.data.item.id, controller.signal);
+          return { result, assigned };
+        }, {
+          signal: controller.signal,
+          recoverSession: () => requestSellerSessionRecovery(initialDraftId),
+          onSessionRequired: () => { recoveringProfile = true; },
+          retryDelays: [1000, 2000],
+        });
 
         if (cancelled) {
           return;
@@ -12423,7 +12443,6 @@ export default function CreditFactoryConsole({
         }
 
         const restoredDraftId = result.data.item.id;
-        const assigned = await readProvider(restoredDraftId);
         if (cancelled) return;
         applyDraftPayload(result.data.item, assigned);
         if (assigned) {
@@ -12521,8 +12540,9 @@ export default function CreditFactoryConsole({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [createClientMode, draftLoadRetryKey, initialDraftId]);
+  }, [createClientMode, draftLoadRetryKey, initialDraftId, requestSellerSessionRecovery]);
 
   useEffect(() => {
     if (!createClientMode || !draftId || !iphoneFactory) {
@@ -16920,8 +16940,17 @@ export default function CreditFactoryConsole({
                 </div>
               )}
 
-              {wizardStep === 4 && provider.waiting && (
-                <div role="status" className="fp-factory-stage">Comprobando el estado de identidad y firma…</div>
+              {(wizardStep === 4 || (wizardStep === 5 && provider.error)) && provider.waiting && (
+                <div role="status" className="fp-factory-stage">
+                  {provider.error ? (
+                    <>
+                      <p>{provider.error}</p>
+                      <Button variant="secondary" className="mt-3" onClick={provider.retry}>
+                        Consultar nuevamente
+                      </Button>
+                    </>
+                  ) : "Comprobando el estado de identidad y firma…"}
+                </div>
               )}
               {wizardStep === 4 && !provider.waiting && auco && draftId && (
                 <div className={aucoSignatureStyles.content}>

@@ -13,7 +13,7 @@ import {
   requiresCreditClientStepValidation,
 } from "@/lib/credit-client-step";
 import prisma from "@/lib/prisma";
-import { isAdminRole } from "@/lib/roles";
+import { isAdminRole, isSellerRole } from "@/lib/roles";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import {
   canOperateSolicitud,
@@ -311,7 +311,15 @@ async function readDrafts(
 export async function GET(req: Request) {
   try {
     const access = await getAccess();
-    if (!access) return NextResponse.json({ error: "No autenticado" }, { status: 401 });
+    if (!access) return NextResponse.json({ code: "AUTH_REQUIRED", error: "No autenticado" },
+      { status: 401, headers: { "Cache-Control": "private, no-store" } });
+    if (!access.admin && !access.seller && access.user.activo === true && access.user.sedeAccesoActiva === true &&
+        access.user.aliadoAccesoActivo === true && access.user.rolNombre.trim() && isSellerRole(access.user.rolNombre)) {
+      return NextResponse.json(
+        { code: "SELLER_SESSION_REQUIRED", error: "Confirma nuevamente tu PIN para recuperar la sesión comercial y continuar con esta solicitud." },
+        { status: 403, headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
     if (!access.admin && !isDirectSalesProfile(access.seller?.tipoPerfil)) {
       return NextResponse.json(
         { error: "Solo el perfil comercial titular o un administrador autorizado puede consultar solicitudes" },

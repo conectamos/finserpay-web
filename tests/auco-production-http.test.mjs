@@ -107,7 +107,7 @@ for (const redirected of [false,true]) test(redirected
     }};
     const events=[];
     let destination=initial.phone, unused=true;
-    let identity, signed=false, approved=false, advisor=true, faceReads=0, documentReads=0;
+    let identity, signed=false, approved=false, advisor=true, advisorError, faceReads=0, documentReads=0;
     const api={
       createFace:async input=>{
         if(events.length) {
@@ -149,7 +149,7 @@ for (const redirected of [false,true]) test(redirected
         getAucoEvidenceForDraft:id=>evidence.getAucoEvidenceForDraft(id,adapter)},
       "./verify":{verifyAucoPdf:async()=>Buffer.from("%PDF-synthetic-checked")},
       "./draft":{
-        authorizeAdvisor:async()=>{if(!advisor)throw Error("AUCO_FORBIDDEN");return 23},
+        authorizeAdvisor:async()=>{if(advisorError||!advisor)throw Error(advisorError??"AUCO_FORBIDDEN");return 23},
         prepare:async()=>({snapshot:initial.snapshot,fingerprint:initial.fingerprint,
           signer:{name:initial.fullName,identification:initial.documentNumber,phone:initial.phone,email:initial.email},
           render:()=>buildAucoFolio(draft,credit)}),
@@ -181,6 +181,19 @@ for (const redirected of [false,true]) test(redirected
     assert.equal(first.phoneSuffix,initial.phone.slice(-4));
     assert.match(first.destinationProof,/^[a-f0-9]{64}$/);
     const request={action:"whatsapp",destinationProof:first.destinationProof};
+    for (const [reason,status,code] of [["AUCO_AUTH_REQUIRED",401,"AUTH_REQUIRED"],
+      ["AUCO_SELLER_SESSION_REQUIRED",403,"SELLER_SESSION_REQUIRED"],["AUCO_FORBIDDEN",403,undefined]]) {
+      advisorError=reason;
+      for (const denied of [await call(),await call(undefined,false,base,"?pdf=1"),await call(request)]) {
+        assert.equal(denied.status,status);
+        assert.equal((await denied.json()).code,code);
+        assert.match(denied.headers.get("cache-control"),/private, no-store/);
+      }
+      assert.deepEqual(events,[]);
+      assert.equal(faceReads,0);
+      assert.equal(documentReads,0);
+    }
+    advisorError=undefined;
     assert.equal((await call(request,true)).status,400);
     assert.equal((await call({...request,otp:"000000"})).status,400);
     assert.equal((await call(request,false,"https://example.invalid")).status,403);
