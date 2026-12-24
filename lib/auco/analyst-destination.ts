@@ -5,11 +5,11 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, writeReceipt } from "./evidence";
+import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, hasAlerts, writeReceipt } from "./evidence";
 import { digest, fingerprint, openReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
-type Selected = Row & Parameters<typeof fingerprint>[0];
+type Selected = Row & Parameters<typeof fingerprint>[0] & { faceReservations: number };
 type Edit = { phone: string; proof: string };
 const blocked = "No se puede cambiar el destino en este estado. Revisa la solicitud.";
 const changed = "La solicitud cambió. Vuelve a buscarla antes de reenviar.";
@@ -31,7 +31,8 @@ async function selected(id: number) {
     SELECT f."draftId", f."processUuid", f."creditoId", f."state", f."revision", f."completedAt",
            f."ticketHash", f."mobileHash", f."faceHash", f."docHash",
            CASE WHEN f."state" IN ('READY', 'FACE_PENDING') THEN f."sealed" END AS "sealed",
-           d."id", d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d."imei", d."payload"
+           d."id", d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d."imei", d."payload",
+           ${aucoFaceReservationCountSql('f."draftId"')} AS "faceReservations"
     FROM public."AucoFactoryProcess" f JOIN public."CreditoBorrador" d ON d."id"=f."draftId"
     WHERE f."draftId"=$1 AND f."creditoId" IS NULL AND d."estado"='ABIERTO' AND d."creditoId" IS NULL
       AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
@@ -39,12 +40,12 @@ async function selected(id: number) {
 }
 
 function canReplace(row: Selected, receipt?: Receipt) {
-  if (row.creditoId != null || row.completedAt || row.ticketHash || row.mobileHash || row.docHash) return false;
+  if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT || row.creditoId != null || row.completedAt || row.ticketHash || row.mobileHash || row.docHash) return false;
   if (row.state === "READY") return !receipt && !row.faceHash;
   return row.state === "FACE_PENDING" && receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
     !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey &&
     !receipt.faceRestart?.technicalBlockKey && !receipt.faceRestart?.expiredRenewal &&
-    !receipt.faceRestart?.manualMismatch && !receipt.identityAt &&
+    !receipt.faceRestart?.manualMismatch && !receipt.faceRestart?.mixedCapture && !receipt.identityAt &&
     !receipt.signature && !receipt.verifyingSince && !receipt.original &&
     !receipt.signed && receipt.fingerprint === fingerprint(row) && Date.now() < receipt.startedAt + 86400000;
 }
@@ -64,7 +65,7 @@ export async function analystDestination(id: number, actor: number) {
     return { available: false };
   const { phone, eligible } = current(row);
   const canSend = eligible && !await hasAlerts(prisma, row);
-  const reason = row.state.startsWith("SIGN") || row.state === "FACE_APPROVED"
+  const reason = row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT ? aucoFaceLimitMessage : row.state.startsWith("SIGN") || row.state === "FACE_APPROVED"
     ? "La identidad ya avanzó. Revisa la firma en curso antes de solicitar otro envío."
     : blocked;
   return { available: true, state: row.state, canSend, suffix: eligible ? phone.slice(-4) : "",
@@ -111,7 +112,7 @@ export async function sendAnalystDestination(id: number, actor: number, edit: Ed
     const receipt: Receipt = { actorId: actor, channel: "whatsapp", startedAt: at, contactAuthorizedAt: at,
       fingerprint: draft.fingerprint, snapshot: prior?.snapshot ?? snapshot, phone: signer.phone,
       email: signer.email, fullName: signer.name, documentNumber: signer.identification,
-      destination: { phone, reference, changes },
+      destination: { ...prior?.destination, phone, reference, changes },
       ...(prior?.faceRestart ? { faceRestart: prior.faceRestart } : {}) };
     const reserved = await writeReceipt(prisma, row, "FACE_RESERVED", receipt);
     try {

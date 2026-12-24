@@ -57,6 +57,7 @@ export async function recoverSignedDocument(
   if (portalFace && (!receipt.faceRestart?.additionalCapture || identityAt !== portalFace.lastAttemptAt ||
       receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || folioRedirect ||
       !await hasPortalFaceNotice(prisma, row, portalFace))) return null;
+  if (receipt.faceRestart?.mixedCapture && !finalFace) return null;
   if (finalFace && await finalFaceNoticeAt(prisma, row) !== finalFace.noticeAt) return null;
   if (administrativeFace && (!matchesAdministrativeFace(row,receipt,administrativeFace.digest) ||
       await hasAlerts(prisma,row,receipt.faceRestart,folioRedirect,administrativeFace))) return null;
@@ -127,7 +128,7 @@ export async function recoverSignedDocument(
       SELECT "draftId","revision","state" FROM changed
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
-  const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || administrativeFace;
+  const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture || administrativeFace;
   const [updated] = folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);

@@ -3,21 +3,57 @@
 const claimsOnlyCommit = process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT;
 const aucoAdminReviewCommit = process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT;
 const percentageAuthorizationCommit = process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT;
+const aucoContactCommit = process.env.FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT;
 const earlyRequeryCommit = process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT;
 if (earlyRequeryCommit !== undefined) {
-  if (!/^[a-f0-9]{40}$/.test(earlyRequeryCommit) || earlyRequeryCommit !== process.env.RAILWAY_GIT_COMMIT_SHA ||
-      !/^[a-f0-9]{40}$/.test(claimsOnlyCommit ?? "") || !/^[a-f0-9]{40}$/.test(aucoAdminReviewCommit ?? "") ||
-      !/^[a-f0-9]{40}$/.test(percentageAuthorizationCommit ?? "")) {
+  const currentCommit = process.env.RAILWAY_GIT_COMMIT_SHA;
+  const validCommit = value => /^[a-f0-9]{40}$/.test(value ?? "");
+  const priorCommits = [aucoContactCommit, percentageAuthorizationCommit, aucoAdminReviewCommit, claimsOnlyCommit];
+  if (!validCommit(earlyRequeryCommit) || (earlyRequeryCommit !== currentCommit &&
+      !priorCommits.some(commit => validCommit(commit) && commit === currentCommit))) {
     throw new Error("La publicación de reconsulta individual no corresponde al commit autorizado.");
   }
-  const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
-  await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
-  const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
-  await verifyAucoAdminReviewRelease();
-  const { ensureDataCreditoEarlyRequerySchema } = await import("./ensure-datacredito-early-requery-schema.mjs");
-  await ensureDataCreditoEarlyRequerySchema();
-  console.log("Esquema de reconsulta individual DataCredito preparado. Esquemas anteriores verificados. Ejecuciones financieras bloqueadas.");
-  process.exit(0);
+  if (earlyRequeryCommit === currentCommit) {
+    if (!priorCommits.every(commit => validCommit(commit) && commit !== currentCommit)) {
+      throw new Error("La publicación de reconsulta individual requiere los commits autorizados anteriores.");
+    }
+    const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+    await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+    const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+    await verifyAucoAdminReviewRelease();
+    const { verifyDataCreditoPercentageAuthorizationRelease } = await import("./ensure-datacredito-percentage-authorization-schema.mjs");
+    await verifyDataCreditoPercentageAuthorizationRelease();
+    const { ensureDataCreditoEarlyRequerySchema } = await import("./ensure-datacredito-early-requery-schema.mjs");
+    await ensureDataCreditoEarlyRequerySchema();
+    console.log("Esquema de reconsulta individual DataCredito preparado. Esquemas anteriores verificados. Ejecuciones financieras bloqueadas.");
+    process.exit(0);
+  }
+}
+if (aucoContactCommit !== undefined) {
+  const currentCommit = process.env.RAILWAY_GIT_COMMIT_SHA;
+  const validCommit = value => /^[a-f0-9]{40}$/.test(value ?? "");
+  // Preserve the priority and checks of the existing release gates. A later
+  // explicitly authorized release can proceed even if this pin is now stale.
+  const priorCommit = percentageAuthorizationCommit !== undefined ? percentageAuthorizationCommit :
+    aucoAdminReviewCommit || claimsOnlyCommit;
+  if (!validCommit(aucoContactCommit) ||
+      (aucoContactCommit !== currentCommit && (!validCommit(priorCommit) || priorCommit !== currentCommit))) {
+    throw new Error("La publicación de contacto AUCO no corresponde al commit autorizado.");
+  }
+  if (aucoContactCommit === currentCommit) {
+    if (!validCommit(claimsOnlyCommit) || !validCommit(aucoAdminReviewCommit) ||
+        !validCommit(percentageAuthorizationCommit) || percentageAuthorizationCommit === currentCommit) {
+      throw new Error("La publicación de contacto AUCO requiere las autorizaciones anteriores.");
+    }
+    const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+    await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+    const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+    await verifyAucoAdminReviewRelease();
+    const { verifyDataCreditoPercentageAuthorizationRelease } = await import("./ensure-datacredito-percentage-authorization-schema.mjs");
+    await verifyDataCreditoPercentageAuthorizationRelease();
+    console.log("Esquemas de reclamaciones, AUCO y DataCredito verificados en modo lectura. Ejecuciones financieras bloqueadas.");
+    process.exit(0);
+  }
 }
 if (percentageAuthorizationCommit !== undefined) {
   if (!/^[a-f0-9]{40}$/.test(percentageAuthorizationCommit) || percentageAuthorizationCommit !== process.env.RAILWAY_GIT_COMMIT_SHA ||

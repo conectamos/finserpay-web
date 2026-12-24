@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ensureDataCreditoPercentageAuthorizationSchema, percentageControlSql } from "../scripts/ensure-datacredito-percentage-authorization-schema.mjs";
+import { ensureDataCreditoPercentageAuthorizationSchema, percentageControlSql, verifyDataCreditoPercentageAuthorizationRelease } from "../scripts/ensure-datacredito-percentage-authorization-schema.mjs";
 import { ensureDataCreditoEarlyRequerySchema, earlyRequeryControlSql } from "../scripts/ensure-datacredito-early-requery-schema.mjs";
 
 const sha = "a".repeat(40);
@@ -28,10 +28,14 @@ function isolatedPredeploy(t) {
       export async function ensureDataCreditoPercentageAuthorizationSchema() {
         if (process.env.FAIL_SCHEMA) throw Error('percentage failed');
         console.log('percentage prepared');
+      }
+      export async function verifyDataCreditoPercentageAuthorizationRelease() {
+        if (process.env.FAIL_SCHEMA) throw Error('percentage failed');
+        console.log('percentage verified');
       }`,
     "ensure-datacredito-early-requery-schema.mjs": `console.log('requery imported');
       export async function ensureDataCreditoEarlyRequerySchema() {
-        if (process.env.FAIL_SCHEMA) throw Error('requery failed');
+        if (process.env.FAIL_REQUERY) throw Error('requery failed');
         console.log('requery prepared');
       }`,
     "ensure-aliado-redescuento-schema.mjs": "throw Error('unexpected financial hook');",
@@ -90,6 +94,54 @@ test("the exact commit prepares percentage only after claims and AUCO in order, 
   }
 });
 
+test("AUCO contact release checks all three installed schemas and never installs percentage or runs financial hooks", t => {
+  const run = isolatedPredeploy(t);
+  const aucoCommit = "d".repeat(40);
+  const settings = { RAILWAY_GIT_COMMIT_SHA: aucoCommit, FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: aucoCommit };
+  const result = run(settings);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/).slice(0, 6), [
+    "claims imported", "claims verified", "auco imported", "auco verified", "percentage imported", "percentage verified",
+  ]);
+  assert.match(result.stdout, /Ejecuciones financieras bloqueadas/);
+  assert.doesNotMatch(result.stdout, /percentage prepared/);
+
+  for (const [flag, lastLine] of [["FAIL_CLAIMS", "claims imported"], ["FAIL_AUCO", "auco imported"], ["FAIL_SCHEMA", "percentage imported"]]) {
+    const failed = run({ ...settings, [flag]: "1" });
+    assert.notEqual(failed.status, 0);
+    assert.equal(failed.stdout.trim().split(/\r?\n/).at(-1), lastLine);
+    assert.doesNotMatch(failed.stdout, /Ejecuciones financieras bloqueadas|percentage prepared/);
+  }
+
+  for (const override of [
+    { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "" },
+    { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "bad-sha" },
+    { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "e".repeat(40) },
+    { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "" },
+    { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "bad-sha" },
+    { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: aucoCommit },
+    { FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT: "bad-sha" },
+    { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "" },
+    { RAILWAY_GIT_COMMIT_SHA: "f".repeat(40) },
+  ]) {
+    const invalid = run({ ...settings, ...override });
+    assert.notEqual(invalid.status, 0);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /publicación de contacto AUCO/);
+  }
+});
+
+test("a stale valid AUCO contact pin preserves an independently authorized existing percentage release", t => {
+  const run = isolatedPredeploy(t);
+  const existingRelease = run({ FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "e".repeat(40) });
+  assert.equal(existingRelease.status, 0, existingRelease.stderr);
+  assert.match(existingRelease.stdout, /percentage prepared/);
+  assert.doesNotMatch(existingRelease.stdout, /percentage verified/);
+  const invalid = run({ FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "bad-sha" });
+  assert.notEqual(invalid.status, 0);
+  assert.equal(invalid.stdout, "");
+});
+
 test("extracts exactly the marked percentage block and refuses ambiguous or empty markers", () => {
   const block = "-- BEGIN PERCENTAGE CONTROL\nCREATE TABLE example (id int);\n-- END PERCENTAGE CONTROL";
   assert.equal(percentageControlSql("BEGIN;\nUPDATE unrelated SET id=9;\n" + block + "\nCOMMIT;"), "CREATE TABLE example (id int);");
@@ -141,29 +193,45 @@ test("applies only the percentage schema, under timeouts and one transaction, ch
 test("the early requery release verifies previous pins, uses only the scoped schema and refuses invalid commits", t => {
   const run = isolatedPredeploy(t);
   const configured = { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: sha,
-    FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "d".repeat(40) };
+    FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "d".repeat(40), FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "e".repeat(40) };
   const success = run(configured);
   assert.equal(success.status, 0, success.stderr);
-  assert.deepEqual(success.stdout.trim().split(/\r?\n/).slice(0, 6), [
-    "claims imported", "claims verified", "auco imported", "auco verified", "requery imported", "requery prepared",
+  assert.deepEqual(success.stdout.trim().split(/\r?\n/).slice(0, 8), [
+    "claims imported", "claims verified", "auco imported", "auco verified", "percentage imported", "percentage verified", "requery imported", "requery prepared",
   ]);
   assert.match(success.stdout, /Ejecuciones financieras bloqueadas/);
+  assert.doesNotMatch(success.stdout, /percentage prepared/);
   for (const invalid of [
     { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "" }, { RAILWAY_GIT_COMMIT_SHA: "f".repeat(40) },
     { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "" }, { FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT: "bad" },
-    { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "bad" },
+    { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "bad" }, { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "" },
+    { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "bad" }, { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: sha },
   ]) {
     const failed = run({ ...configured, ...invalid });
     assert.notEqual(failed.status, 0);
-    assert.match(failed.stderr, /commit autorizado/);
+    assert.match(failed.stderr, /commit(?:s)? autorizado(?:s)?/);
     assert.equal(failed.stdout, "");
   }
-  for (const [flag, lastLine] of [["FAIL_CLAIMS", "claims imported"], ["FAIL_AUCO", "auco imported"], ["FAIL_SCHEMA", "requery imported"]]) {
+  for (const [flag, lastLine] of [["FAIL_CLAIMS", "claims imported"], ["FAIL_AUCO", "auco imported"], ["FAIL_SCHEMA", "percentage imported"], ["FAIL_REQUERY", "requery imported"]]) {
     const failed = run({ ...configured, [flag]: "1" });
     assert.notEqual(failed.status, 0);
     assert.equal(failed.stdout.trim().split(/\r?\n/).at(-1), lastLine);
     assert.doesNotMatch(failed.stdout, /Ejecuciones financieras bloqueadas/);
   }
+});
+
+test("a stale valid requery pin keeps the independently authorized AUCO contact release and its read-only checks", t => {
+  const run = isolatedPredeploy(t);
+  const aucoCommit = "d".repeat(40);
+  const result = run({ FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "e".repeat(40),
+    FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: aucoCommit, RAILWAY_GIT_COMMIT_SHA: aucoCommit });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /percentage verified/);
+  assert.doesNotMatch(result.stdout, /percentage prepared|requery imported/);
+  const invalid = run({ FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "bad-sha",
+    FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: aucoCommit, RAILWAY_GIT_COMMIT_SHA: aucoCommit });
+  assert.notEqual(invalid.status, 0);
+  assert.equal(invalid.stdout, "");
 });
 
 test("requery deployment verifies the previous percentage controls and executes only the marked requery block atomically", async () => {
@@ -209,4 +277,18 @@ test("requery deployment verifies the previous percentage controls and executes 
     if (failure === "percentage") assert.ok(!invalid.calls.includes(block));
   }
   await assert.rejects(ensureDataCreditoEarlyRequerySchema({}, () => assert.fail("must not create client")), /incompleta/);
+});
+
+test("verifies the percentage authorization schema in a read-only transaction without running DDL", async () => {
+  const valid = syntheticClient();
+  await verifyDataCreditoPercentageAuthorizationRelease(env, valid.create);
+  assert.equal(valid.calls.length, 6);
+  assert.deepEqual(valid.calls.slice(0, 2), ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "SET LOCAL statement_timeout = '20s'"]);
+  assert.match(valid.calls[2], /^SELECT .*\n[\s\S]*FROM public\."DataCreditoPercentageAuthorization" LIMIT 0$/);
+  assert.match(valid.calls[3], /WITH required_tables\(name\).*\n[\s\S]*tgenabled IN \('O','A'\)/);
+  assert.deepEqual(valid.calls.slice(-2), ["COMMIT", "end"]);
+  const invalid = syntheticClient({ ready: false });
+  await assert.rejects(verifyDataCreditoPercentageAuthorizationRelease(env, invalid.create), /modo lectura/);
+  assert.deepEqual(invalid.calls.slice(-2), ["ROLLBACK", "end"]);
+  await assert.rejects(verifyDataCreditoPercentageAuthorizationRelease({}, () => assert.fail("must not create client")), /incompleta/);
 });

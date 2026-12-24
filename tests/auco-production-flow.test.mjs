@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createJiti } from "jiti";
@@ -43,7 +43,7 @@ function fixture(identity) {
 
 const { buildAucoFolio }=await jiti.import("../lib/auco/folio.ts");
 const { transition }=await jiti.import("../lib/auco/flow.ts");
-const { digest,fingerprint }=await jiti.import("../lib/auco/record.ts");
+const { digest,fingerprint,sealReceipt }=await jiti.import("../lib/auco/record.ts");
 const { isAucoSummary }=await jiti.import("../lib/auco/summary.ts");
 const { productionKeys }=await jiti.import("../lib/auco/config.ts");
 const created={code:"DOC1234567",signerId:"AA"};
@@ -430,6 +430,58 @@ test("La aprobación final con aviso autenticado autoriza un folio y se vuelve a
   assert.deepEqual(state.receipt.finalFace, expected);
   assert.equal(events.filter(event => event === "POST_SIGN").length, 1);
   assert.equal(events.filter(event => event === "CHECK_PDF").length, 1);
+});
+
+test("el contacto reconciliado conserva la invitación y exige nuevamente su prueba completa antes de enviar y aceptar el mismo folio",async t=>{
+  const previousKey=process.env.AUCO_PRODUCTION_STORAGE_KEY;
+  process.env.AUCO_PRODUCTION_STORAGE_KEY=randomBytes(32).toString("base64url");
+  t.after(()=>{
+    if(previousKey===undefined) delete process.env.AUCO_PRODUCTION_STORAGE_KEY;
+    else process.env.AUCO_PRODUCTION_STORAGE_KEY=previousKey;
+  });
+  for(const failAt of [null,"send","pdf"]){
+    const {state,ports,events,run}=await partialFaceTrial(structuredFinalIdentity);
+    const prior=structuredClone(state.receipt), actualPhone="+573000000009";
+    const priorRow={...state.row,state:"REVIEW",revision:3,docHash:null,ticketHash:null,mobileHash:null};
+    const approvedAt=prior.contactAuthorizedAt, noticeAt=approvedAt, proof=digest("prueba completa del contacto");
+    state.row={...priorRow,state:"FACE_APPROVED",revision:4};
+    state.receipt={...prior,identityAt:approvedAt,finalFace:{digest:proof,approvedAt,noticeAt},
+      destination:{phone:actualPhone,reference:priorRow.processUuid,changes:[],approvedReconciliation:{
+        actorId:23,at:Date.now(),reason:"Cliente confirmó el WhatsApp autorizado",sameCustomer:true,
+        previousPhone:prior.phone,confirmedPhone:actualPhone,sourceRevision:3,faceHash:priorRow.faceHash,
+        noticeAt,evidenceDigest:proof,previousSealed:sealReceipt(priorRow,prior),
+      }}};
+    ports.finalFaceNoticeAt=async()=>noticeAt;
+    let reads=0;
+    ports.api.inspectFinalFaceApproval=async(input,contactAt,approvedNoticeAt,_parts,complete)=>{
+      reads++;
+      assert.equal(input.code,prior.face);
+      assert.equal(input.reference,priorRow.processUuid);
+      assert.equal(input.phone,actualPhone);
+      assert.equal(contactAt,prior.contactAuthorizedAt);
+      assert.equal(approvedNoticeAt,noticeAt);
+      assert.equal(complete,true);
+      return failAt==="send" || (failAt==="pdf"&&reads>1) ? null : {digest:proof,approvedAt};
+    };
+    ports.api.createFace=async()=>assert.fail("No se crea otra validación");
+    ports.api.getFace=async()=>assert.fail("Se exige la misma prueba, no una aprobación distinta");
+    const upload=ports.api.uploadDocument;
+    ports.api.uploadDocument=async input=>{assert.equal(input.phone,actualPhone);return upload(input)};
+    const initial=await run("refresh");
+    if(failAt==="send") assert.equal(initial.state,"REVIEW");
+    else {
+      assert.equal(initial.state,"SIGN_PENDING");
+      assert.equal(initial.phoneSuffix,"0009");
+      const signed=await run("refresh");
+      assert.equal(signed.state,failAt==="pdf"?"REVIEW":"SIGNED");
+    }
+    assert.equal(state.receipt.phone,prior.phone);
+    assert.deepEqual(state.receipt.snapshot,prior.snapshot);
+    assert.equal(state.receipt.contactAuthorizedAt,prior.contactAuthorizedAt);
+    assert.equal(state.row.faceHash,priorRow.faceHash);
+    assert.equal(events.filter(event=>event==="POST_SIGN").length,failAt==="send"?0:1);
+    assert.equal(events.filter(event=>event==="CHECK_PDF").length,failAt===null?1:0);
+  }
 });
 
 test("Un nombre completo de cuatro componentes se verifica en AUCO antes de enviar y aceptar el mismo folio", async () => {

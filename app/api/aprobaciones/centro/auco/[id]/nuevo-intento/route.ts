@@ -32,10 +32,11 @@ async function requestTarget(request: Request, context: Context) {
 }
 
 async function readConfirmation(request: Request, signature: boolean): Promise<{
-  proof: string; alternatePhone?: string; confirmedFirstPaymentDate?: string;
+  proof: string; alternatePhone?: string; confirmedFirstPaymentDate?: string; reason?: string;
 }> {
+  const maxBodyBytes=signature?192:4096;
   if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "") ||
-      Number(request.headers.get("content-length")) > 192) throw invalid();
+      Number(request.headers.get("content-length")) > maxBodyBytes) throw invalid();
   const reader = request.body.getReader();
   const buffers: Uint8Array[] = [];
   let bytes = 0;
@@ -44,14 +45,20 @@ async function readConfirmation(request: Request, signature: boolean): Promise<{
       const part = await reader.read();
       if (part.done) break;
       bytes += part.value.byteLength;
-      if (bytes > 192) throw invalid();
+      if (bytes > maxBodyBytes) throw invalid();
       buffers.push(part.value);
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(buffers)));
     if (data?.confirm !== true || typeof data.proof !== "string" ||
         !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof)) throw invalid();
     const count = Object.keys(data).length;
+    if (typeof data.reason!=="string" && bytes>192) throw invalid();
     if (count === 2) return { proof: data.proof };
+    if (!signature && count === 3 && typeof data.reason === "string") {
+      const reason=data.reason.trim();
+      if(reason.length<8||reason.length>500||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(reason)) throw invalid();
+      return {proof:data.proof,reason};
+    }
     if (!signature && count === 3 && typeof data.confirmedFirstPaymentDate === "string" &&
         /^\d{4}-\d{2}-\d{2}$/.test(data.confirmedFirstPaymentDate)) {
       const day = new Date(`${data.confirmedFirstPaymentDate}T00:00:00.000Z`);
@@ -90,12 +97,17 @@ export async function POST(request: Request, context: Context) {
       throw new CreditApprovalError("INVALID_ORIGIN", "Origen no permitido.", 403);
     }
     const { id, signature } = await requestTarget(request, context);
-    const { proof, alternatePhone, confirmedFirstPaymentDate } = await readConfirmation(request, signature);
+    const { proof, alternatePhone, confirmedFirstPaymentDate,reason } = await readConfirmation(request, signature);
     if (signature) {
       const { sendAucoSignatureReminder } = await import("@/lib/auco/signature-reminder");
       return json(await sendAucoSignatureReminder(id, actor.id, proof));
     }
-    return json(await restartAucoFace(id, actor.id, proof, alternatePhone, confirmedFirstPaymentDate, await isCentralAdmin(actor.id)));
+    const central=await isCentralAdmin(actor.id);
+    if (reason!==undefined) {
+      if(!central) throw new CreditApprovalError("FORBIDDEN","Solo Administración Central puede autorizar este nuevo intento.",403);
+      return json(await restartAucoFace(id,actor.id,proof,alternatePhone,confirmedFirstPaymentDate,central,reason));
+    }
+    return json(await restartAucoFace(id, actor.id, proof, alternatePhone, confirmedFirstPaymentDate,central));
   } catch (error) {
     return analystCenterErrorResponse(error);
   }

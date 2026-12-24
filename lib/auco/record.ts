@@ -16,6 +16,15 @@ export type Receipt = {
   // Kept inside the encrypted receipt. phone and snapshot always describe the original sale.
   destination?: {
     phone: string; reference: string;
+    initialAuthorization?: {
+      actorId: number; at: number; registeredPhone: string; authorizedPhone: string;
+      sameCustomer: true; destinationProof: string;
+    };
+    approvedReconciliation?: {
+      actorId: number; at: number; reason: string; sameCustomer: true;
+      previousPhone: string; confirmedPhone: string; sourceRevision: number; faceHash: string;
+      noticeAt: number; evidenceDigest: string; previousSealed: string;
+    };
     changes: Array<{
       at: number; analystId: number; previousPhone: string; previousReference: string;
       previousActorId?: number; previousContactAt?: number; previousFaceHash?: string;
@@ -41,6 +50,7 @@ export type Receipt = {
     previousRevision: number;
     previousSealed: string;
     manualMismatch?: { digest: string };
+    mixedCapture?: { digest: string; eventKey: string; noticeAt: number; reason: string };
     expiredRenewal?: {
       reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
       eventKey?: string;
@@ -198,14 +208,30 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
       decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
-  if (!restart) return !receipt.destination && decision.sourceRevision === 3 && proof === decision.digest;
+  if (!restart) return isInitialWhatsappContact(row,receipt) && decision.sourceRevision === 3 && proof === decision.digest;
   if (!restart.manualMismatch || !receipt.destination ||
-      restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture ||
+      restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture || restart.mixedCapture ||
       restart.previousFaceHash === row.faceHash || restart.previousReference === receipt.destination.reference ||
       !restart.previousSealed || contactAt !== receipt.startedAt || contactAt !== restart.at ||
       restart.previousRevision !== 3 || decision.sourceRevision !== restart.previousRevision + 3 ||
       !/^[a-f0-9]{64}$/.test(restart.manualMismatch.digest)) return false;
   return proof === decision.digest && proof !== restart.manualMismatch.digest;
+}
+
+// A seller may choose another number for the first invitation. That choice
+// is distinct from replacing a dispatched process and leaves no retired face.
+export function isInitialWhatsappContact(row: Pick<Row,"processUuid">, receipt: Receipt) {
+  const destination = receipt.destination;
+  if (!destination) return true;
+  const consent = destination.initialAuthorization;
+  return !!consent && receipt.channel === "whatsapp" && destination.reference === row.processUuid &&
+    Array.isArray(destination.changes) && destination.changes.length === 0 &&
+    consent.sameCustomer === true && consent.actorId === receipt.actorId && Number.isSafeInteger(consent.actorId) &&
+    consent.actorId > 0 && consent.at === receipt.contactAuthorizedAt && Number.isSafeInteger(consent.at) &&
+    consent.at >= receipt.startedAt && consent.registeredPhone === receipt.phone &&
+    consent.authorizedPhone === destination.phone && destination.phone !== receipt.phone &&
+    /^\+573\d{9}$/.test(receipt.phone) && /^\+573\d{9}$/.test(destination.phone) &&
+    /^[a-f0-9]{64}$/.test(consent.destinationProof);
 }
 
 export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceProof | null) {
@@ -251,7 +277,72 @@ export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: st
     noticeAt >= contactAt && noticeAt < deadline && noticeAt <= latest &&
     approvedAt >= contactAt && approvedAt < deadline && approvedAt <= Math.min(latest, noticeAt + 60_000) &&
     receipt.identityAt === approvedAt && proof.approvedAt === approvedAt &&
-    /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest;
+    /^[a-f0-9]{64}$/.test(decision.digest) && proof.digest === decision.digest &&
+    (!receipt.faceRestart?.mixedCapture || matchesMixedCaptureRestart(row,receipt)) &&
+    (!receipt.destination?.approvedReconciliation || matchesApprovedContactReconciliation(row,receipt));
+}
+
+export function mixedCaptureBlockKey(faceHash: string) {
+  return digest(JSON.stringify(["auco-v1","veriface",faceHash,"BLOCKED",true,"",true]));
+}
+
+export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
+  const restart=receipt.faceRestart, mixed=restart?.mixedCapture, destination=receipt.destination;
+  if (!restart||!mixed||!destination||receipt.channel!=="whatsapp"||receipt.folioRedirect||destination.approvedReconciliation||
+      restart.manualMismatch||restart.technicalBlockKey||restart.ocrManualKey||restart.additionalCapture||restart.expiredRenewal||
+      restart.previousRevision!==3||row.revision<=restart.previousRevision||!/^[a-f0-9]{64}$/.test(restart.previousFaceHash)||
+      !restart.previousSealed||restart.previousFaceHash===row.faceHash||restart.previousReference===destination.reference||
+      !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||restart.at!==receipt.startedAt||restart.at!==receipt.contactAuthorizedAt||
+      !Number.isSafeInteger(restart.at)||!Number.isSafeInteger(mixed.noticeAt)||mixed.noticeAt>restart.at||
+      mixed.eventKey!==mixedCaptureBlockKey(restart.previousFaceHash)||!/^[a-f0-9]{64}$/.test(mixed.digest)||
+      typeof mixed.reason!=="string"||mixed.reason.trim()!==mixed.reason||mixed.reason.length<8||mixed.reason.length>500||
+      receipt.manualFace||receipt.portalFace||receipt.administrativeFace||receipt.surnameReview||receipt.partialFace||receipt.identityRejection) return false;
+  try {
+    const prior=openReceipt({...row,state:"REVIEW",revision:restart.previousRevision,sealed:restart.previousSealed,
+      faceHash:restart.previousFaceHash,docHash:null,ticketHash:null,mobileHash:null});
+    return prior.channel==="whatsapp"&&isInitialWhatsappContact(row,prior)&&!prior.faceRestart&&!prior.folioRedirect&&
+      !prior.identityAt&&!prior.identityRejection&&!prior.manualFace&&!prior.administrativeFace&&!prior.finalFace&&!prior.portalFace&&
+      !prior.surnameReview&&!prior.partialFace&&!prior.original&&!prior.signature&&!prior.signed&&
+      Number.isSafeInteger(prior.startedAt)&&!!prior.contactAuthorizedAt&&prior.contactAuthorizedAt>=prior.startedAt&&
+      mixed.noticeAt>=prior.contactAuthorizedAt&&restart.at<prior.startedAt+86_400_000&&
+      prior.actorId===receipt.actorId&&prior.fingerprint===receipt.fingerprint&&prior.documentNumber===receipt.documentNumber&&
+      prior.fullName===receipt.fullName&&prior.email===receipt.email&&prior.phone===receipt.phone&&
+      (prior.destination?.reference??row.processUuid)===restart.previousReference&&
+      (prior.destination?.phone??prior.phone)===destination.phone&&
+      JSON.stringify(prior.snapshot)===JSON.stringify(receipt.snapshot)&&
+      JSON.stringify(prior.destination?.changes??[])===JSON.stringify(destination.changes)&&
+      JSON.stringify(prior.destination?.initialAuthorization)===JSON.stringify(destination.initialAuthorization);
+  } catch {return false;}
+}
+
+function matchesApprovedContactReconciliation(row: Row, receipt: Receipt) {
+  const destination = receipt.destination, decision = receipt.finalFace, approval = destination?.approvedReconciliation;
+  if (!destination || !decision || !approval || !receipt.contactAuthorizedAt || receipt.faceRestart || receipt.folioRedirect ||
+      approval.sameCustomer !== true || !Number.isSafeInteger(approval.actorId) || approval.actorId <= 0 ||
+      approval.sourceRevision !== 3 || approval.sourceRevision >= row.revision || approval.faceHash !== row.faceHash ||
+      approval.evidenceDigest !== decision.digest || approval.noticeAt !== decision.noticeAt ||
+      !Number.isSafeInteger(approval.at) || approval.at < Math.max(decision.approvedAt,decision.noticeAt) ||
+      approval.at >= receipt.startedAt + 86_400_000 || approval.at > Date.now() ||
+      typeof approval.reason !== "string" || approval.reason.trim() !== approval.reason ||
+      approval.reason.length < 8 || approval.reason.length > 500 ||
+      !/^\+573\d{9}$/.test(approval.previousPhone) || !/^\+573\d{9}$/.test(approval.confirmedPhone) ||
+      approval.previousPhone === approval.confirmedPhone || approval.confirmedPhone !== destination.phone ||
+      destination.reference !== row.processUuid || !Array.isArray(destination.changes) || destination.changes.length !== 0 ||
+      !approval.previousSealed) return false;
+  try {
+    // The original receipt remains sealed with its original authorization.
+    const prior = openReceipt({ ...row, state:"REVIEW", revision:approval.sourceRevision,
+      sealed:approval.previousSealed,docHash:null,ticketHash:null,mobileHash:null });
+    return prior.channel==="whatsapp" && isInitialWhatsappContact(row,prior) && !prior.destination?.approvedReconciliation && !prior.faceRestart &&
+      !prior.identityAt && !prior.identityRejection && !prior.finalFace && !prior.manualFace && !prior.administrativeFace &&
+      !prior.surnameReview && !prior.portalFace && !prior.partialFace && !prior.signature && !prior.original && !prior.signed &&
+      (prior.destination?.phone ?? prior.phone) === approval.previousPhone && prior.phone === receipt.phone &&
+      prior.face === receipt.face && prior.actorId === receipt.actorId && prior.startedAt === receipt.startedAt &&
+      prior.contactAuthorizedAt === receipt.contactAuthorizedAt && prior.fingerprint === receipt.fingerprint &&
+      prior.documentNumber === receipt.documentNumber && prior.fullName === receipt.fullName && prior.email === receipt.email &&
+      JSON.stringify(prior.snapshot) === JSON.stringify(receipt.snapshot) &&
+      JSON.stringify(prior.destination?.initialAuthorization) === JSON.stringify(destination.initialAuthorization);
+  } catch { return false; }
 }
 
 export function newGrant(ms: number, deadline: number) {

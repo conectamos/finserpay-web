@@ -125,6 +125,56 @@ function incompleteFaceFixture() {
   return { ...fixture, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete };
 }
 
+test("solamente el inspector de contacto aprobado reconoce otro WhatsApp con evidencia completa y permite volver a comprobarlo",async()=>{
+  const {client,calls,replies,contactAt,approvedNoticeAt,approved,incomplete,exactOcr}=incompleteFaceFixture();
+  const actualPhone="+573000000009";
+  const completed={...approved,identificationCardBack:"https://evidence.invalid/final-back?temporary",
+    photo:"https://evidence.invalid/final-face?temporary"};
+  const baseline={...incomplete,phone:actualPhone,attempts:[completed]};
+  const inspect=()=>client.inspectApprovedContactMismatch(whatsappFace,contactAt,approvedNoticeAt);
+  replies["GET /veriface"]=baseline;
+  const proof=await inspect();
+  assert.equal(proof.phone,actualPhone);
+  assert.match(proof.digest,/^[a-f0-9]{64}$/);
+  assert.equal(proof.approvedAt,completed.date);
+  await assert.rejects(client.inspectFinalFaceApproval(whatsappFace,contactAt,approvedNoticeAt),
+    error=>error.message==="AUCO_MISMATCH"&&error.code==="AUCO_FACE_CONTACT_MISMATCH"&&!String(error).includes(actualPhone));
+  const correct={...whatsappFace,phone:actualPhone};
+  const strict=await client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true);
+  assert.equal(strict.digest,proof.digest);
+  // AUCO can omit the process code in the response to an exact code-bound GET.
+  // Both the administrative offer and the later dispatch must keep the proof.
+  replies["GET /veriface"]={...baseline,code:undefined};
+  assert.equal((await inspect()).digest,proof.digest);
+  assert.equal((await client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true)).digest,proof.digest);
+  for(const code of ["X".repeat(16),null,""]){
+    replies["GET /veriface"]={...baseline,code};
+    await assert.rejects(inspect(),error=>error.message==="AUCO_MISMATCH");
+    await assert.rejects(client.inspectFinalFaceApproval(correct,contactAt,approvedNoticeAt,undefined,true),
+      error=>error.message==="AUCO_MISMATCH");
+  }
+  replies["GET /veriface"]={...baseline,phone:actualPhone.slice(1),attempts:[{...completed,photo:completed.photo+"2"}]};
+  assert.equal((await inspect()).digest,proof.digest,"Se conservan las fotos aunque cambie el token temporal");
+  for(const patch of [
+    {phone:contact.phone},{phone:undefined},{phone:"3000000009"},
+    {status:"INVALIDATED"},{alert:"GUARDIAN"},{signals:[{severity:"ALERT"}]},
+    {ocrData:{...exactOcr,documentNumber:"999999999"}},
+    {attempts:[{...completed,photo:undefined}]},
+    {attempts:[{...completed,photo:completed.identificationCardBack+"2"}]},
+    {attempts:[{...completed,alerts:[{}]}]},
+  ]){
+    replies["GET /veriface"]={...baseline,...patch};
+    assert.equal(await inspect(),null,JSON.stringify(patch));
+  }
+  replies["GET /veriface"]={...baseline,attempts:[{...completed,photo:"https://evidence.invalid/different"}]};
+  assert.notEqual((await inspect()).digest,proof.digest);
+  replies["GET /veriface"]={...baseline,name:"OTRA PERSONA"};
+  await assert.rejects(inspect(),error=>error.message==="AUCO_MISMATCH"&&error.code===undefined);
+  await assert.rejects(client.inspectFinalFaceApproval(whatsappFace,contactAt,approvedNoticeAt),
+    error=>error.message==="AUCO_MISMATCH"&&error.code===undefined);
+  assert.ok(calls.every(call=>call.method==="GET"&&call.url===api+"/veriface?code="+face.code));
+});
+
 test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
   const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete } = incompleteFaceFixture();
   const inspect = () => client.inspectIncompleteApprovedFace(whatsappFace, contactAt, approvedNoticeAt);
@@ -233,6 +283,39 @@ test("tres fallos de similitud facial con VALIDATED solo identifican un resultad
   assert.equal(await client.inspectManualFace(whatsappFace), null);
   assert.equal((await client.getFace(whatsappFace)).status, "REVIEW");
   assert.ok(calls.every(call => call.method === "GET" && call.headers.Authorization === keys.puk));
+});
+
+test("una secuencia mixta bloqueada permite comprobar solo la necesidad de una captura nueva",async()=>{
+  const {client,data,replies,calls}=mock();
+  const contactAt=Date.now()-60_000,noticeAt=Date.now()-1_000;
+  const reading={...ocr,surname:"PEÑA",name:person.name};
+  const attempts=["error_face_not_found","error_face_not_found","flow_error_not_similarity"].map((error,index)=>({
+    date:contactAt+1000*(index+1),successful:false,similarity:index===2?20:0,
+    identificationCardData:reading,identificationCardFront:`https://evidence.invalid/front-${index}?token`,
+    ...(index===0?{identificationCardBack:"https://evidence.invalid/back?token"}:{}),
+    photo:`https://evidence.invalid/selfie-${index}?token`,errorMessages:[{key:"FACE",error}],
+  }));
+  const original={...data,code:face.code,platform:"whatsapp",phone:contact.phone,status:"BLOCKED",finish:true,
+    createdAt:contactAt,ocrData:reading,attempts};
+  const inspect=(patch={})=>{replies["GET /veriface"]={...original,...patch};return client.inspectMixedCaptureRestart(whatsappFace,contactAt,noticeAt)};
+  const proof=await inspect();
+  assert.match(proof,/^[a-f0-9]{64}$/);
+  assert.equal(await inspect({attempts:[...attempts].reverse()}),proof);
+  assert.notEqual(await inspect({hash:"cambio"}),proof);
+  for(const patch of [{status:"INVALIDATED"},{status:"VALIDATED"},{status:"APPROVED"},{finish:false},{hash:null},
+    {emailValidated:keys.creator},{alert:"GUARDIAN"},{signals:[{severity:"ALERT"}]},{ocrData:null},
+    {ocrData:{...reading,documentNumber:"999999999"}}, {attempts:attempts.slice(0,2)},
+    {attempts:[attempts[0],{...attempts[1],successful:true},attempts[2]]},
+    {attempts:[attempts[0],{...attempts[1],identificationCardData:{...reading,documentNumber:"999999999"}},attempts[2]]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],photo:null}]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],errorMessages:[{key:"FACE",error:"error_face_not_found"}]}]},
+    {attempts:[attempts[0],attempts[1],{...attempts[2],alerts:[{}]}]},
+  ]) assert.equal(await inspect(patch),null,JSON.stringify(patch));
+  await assert.rejects(inspect({phone:"+573000000001"}),/AUCO_MISMATCH/);
+  replies["GET /veriface"]=original;
+  assert.equal((await client.getFace(whatsappFace)).status,"BLOCKED");
+  assert.equal(await client.inspectManualFace(whatsappFace),null);
+  assert.ok(calls.every(call=>call.method==="GET"&&call.headers.Authorization===keys.puk));
 });
 
 test("la aprobación final usa dos componentes exactos del OCR sin depender de fotos", async () => {

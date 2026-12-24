@@ -125,6 +125,19 @@ test("el aviso de validación manual conserva cualquier alerta concurrente", asy
   }
 });
 
+test("un aviso de bloqueo genérico archivado no oculta una alerta posterior",async()=>{
+  const blocked={...face,status:"BLOCKED",finish:true};
+  const generic=(await send(blocked)).event;
+  assert.equal(generic.eventKey,createHash("sha256").update(JSON.stringify(["auco-v1","veriface",generic.processHash,"BLOCKED",true,"",true])).digest("hex"));
+  for(const patch of [{alert:{code:"GUARDIAN"}},{alerts:[{code:"GUARDIAN"}]},{signals:[{severity:"REPORT"}]},
+    {signals:[{severity:"INFO",code:"ALERT_PHONE_CHANGED"}]},{errorMessages:[{key:"FACE",error:"flow_error_not_similarity",alert:"GUARDIAN"}]}]){
+    const flagged=(await send({...blocked,...patch})).event;
+    assert.notEqual(flagged.eventKey,generic.eventKey);
+    assert.equal(flagged.needsReview,true);
+    assert.equal(flagged.processHash,generic.processHash);
+  }
+});
+
 function route(env,db,after,reconcileAuco) {
   const source=readFileSync(new URL("../app/api/auco/webhook/route.ts",import.meta.url),"utf8");
   const code=ts.transpileModule(source,{compilerOptions:{

@@ -1,9 +1,25 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
+export const AUCO_FACE_RESERVATION_LIMIT = 2;
+export const aucoFaceLimitMessage = "Esta solicitud ya alcanzó el límite de dos procesos de validación de identidad en AUCO.";
+
+// FACE_RESERVED is committed before calling AUCO. A lost response may still
+// consume a credit, so every reservation counts, including historic ones.
+export function aucoFaceReservationCountSql(draftId: "$1" | 'p."draftId"' | 'f."draftId"') {
+  return `(SELECT count(*)::int FROM public."AucoFactoryAudit" a
+    WHERE a."draftId"=${draftId} AND a."state"='FACE_RESERVED')`;
+}
+
+export async function aucoFaceLimitReached(db: Db, draftId: number) {
+  const [row] = await db.$queryRawUnsafe<{count:number}[]>(
+    `SELECT ${aucoFaceReservationCountSql("$1")} AS count`, draftId);
+  return !row || !Number.isSafeInteger(row.count) || row.count >= AUCO_FACE_RESERVATION_LIMIT;
+}
+
 async function database(db?:Db):Promise<Db> {
   return db ?? (await import("@/lib/prisma")).default;
 }
@@ -47,6 +63,7 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
         "completedAt"=$9::timestamptz
       WHERE "draftId"=$1 AND "revision"=$2 AND "creditoId" IS NULL AND "processUuid"=$10::uuid
         AND "state" NOT IN ('SIGNED','BLOCKED','REVIEW')
+        AND ($3::text<>'FACE_RESERVED' OR ${aucoFaceReservationCountSql("$1")}<${AUCO_FACE_RESERVATION_LIMIT})
       RETURNING *
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
@@ -54,7 +71,10 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
     ) SELECT * FROM changed`,row.draftId,row.revision,state,sealed,
     value.face?digest("veriface:"+value.face):null, value.signature?digest("document:"+value.signature.code):null,
     value.ticket?.hash??null,value.mobile?.hash??null,value.signed?new Date(value.signed.at):null,row.processUuid);
-  if(!saved || saved.revision!==revision) throw Error("AUCO_CONFLICT");
+  if (!saved || saved.revision!==revision) {
+    if (state==="FACE_RESERVED" && await aucoFaceLimitReached(db,row.draftId)) throw Error("AUCO_FACE_LIMIT");
+    throw Error("AUCO_CONFLICT");
+  }
   return saved;
 }
 
@@ -134,6 +154,20 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
+  if (restart?.mixedCapture) {
+    const {previousFaceHash,previousRevision,mixedCapture}=restart;
+    if (!/^[a-f0-9]{64}$/.test(previousFaceHash)||previousFaceHash===row.faceHash||previousRevision!==3||!restart.previousSealed||
+        restart.manualMismatch||restart.technicalBlockKey||restart.ocrManualKey||restart.expiredRenewal||restart.additionalCapture||redirect||
+        !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||!Number.isSafeInteger(restart.at)||restart.at<=0||
+        !/^[a-f0-9]{64}$/.test(mixedCapture.digest)||mixedCapture.eventKey!==mixedCaptureBlockKey(previousFaceHash)||
+        !Number.isSafeInteger(mixedCapture.noticeAt)||mixedCapture.noticeAt>restart.at||mixedCapture.noticeAt<=0||
+        typeof mixedCapture.reason!=="string"||mixedCapture.reason.trim()!==mixedCapture.reason||mixedCapture.reason.length<8||mixedCapture.reason.length>500) return true;
+    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+      SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
+        AND "eventKey"=$2 AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AS ok
+      FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,previousFaceHash,mixedCapture.eventKey,new Date(mixedCapture.noticeAt));
+    if (prior?.ok!==true) return true;
+  }
   if (restart?.manualMismatch) {
     const { previousFaceHash, previousRevision, manualMismatch }=restart;
     if (!/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
@@ -222,7 +256,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
   if (lock && (receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
-      receipt.faceRestart?.manualMismatch || receipt.finalFace)) {
+      receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);
@@ -236,7 +270,9 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
     (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
+    (receipt.faceRestart?.mixedCapture && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.administrativeFace && !matchesAdministrativeFace(row,receipt,receipt.administrativeFace.digest)) ||
+    (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace)) return empty;

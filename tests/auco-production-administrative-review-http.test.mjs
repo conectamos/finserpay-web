@@ -19,10 +19,11 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
-  const source = readFileSync(new URL("../" + path, import.meta.url), "utf8");
+  const routePath = approvedContact ? path.replace("revision-administrativa", "confirmar-contacto-aprobado") : path;
+  const source = readFileSync(new URL("../" + routePath, import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -47,13 +48,23 @@ function routes({ user = authorized, actor = { id: 7 }, available = true } = {})
         return { state: "SIGN_PENDING" };
       },
     },
+    "@/lib/auco/approved-contact": {
+      inspectAucoApprovedContact: async (...args) => {
+        calls.push(["inspect", ...args]);
+        return available ? { available: true, suffix: "1234", registeredSuffix: "5678", proof } : { available: false };
+      },
+      confirmAucoApprovedContact: async (...args) => {
+        calls.push(["confirm", ...args]);
+        return { state: "SIGN_PENDING" };
+      },
+    },
   };
   runInNewContext(compiled, { module: loadedModule, exports: loadedModule.exports, Request, Response, URL, Buffer, TextDecoder,
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
       return dependencies[name];
     },
-  }, { filename: path });
+  }, { filename: routePath });
   return { ...loadedModule.exports, calls };
 }
 
@@ -125,4 +136,34 @@ test("la revisión administrativa rechaza origen, identidad, confirmación y cue
   assert.equal((await api.POST(request(confirmation, { "content-type": "text/plain" }), context("8835"))).status, 400);
   assert.equal((await api.POST(request(confirmation, {}, "?id=8835"), context("8835"))).status, 400);
   assert.deepEqual(api.calls, []);
+});
+
+test("el contacto aprobado requiere administrador nominal, consentimiento y número completo, sin revelar el teléfono", async () => {
+  const body = { confirm: true, proof, phone: "3100001234", reason: "  Contacto confirmado por el titular.  " };
+  const api = routes({ approvedContact: true });
+  const offered = await api.GET(request(), context("8916"));
+  assert.equal(offered.status, 200);
+  assert.equal(offered.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await offered.json(), { available: true, suffix: "1234", registeredSuffix: "5678", proof });
+  assert.deepEqual(api.calls, [["inspect", 8916, 7]]);
+  const result = await api.POST(request(body), context("8916"));
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { state: "SIGN_PENDING" });
+  assert.deepEqual(api.calls.at(-1), ["confirm", 8916, 7, proof, "3100001234", "Contacto confirmado por el titular."]);
+
+  for (const user of [null, { ...authorized, id: 8 }, { ...authorized, rolNombre: "ANALISTA_APROBACION" }, { ...authorized, aliadoAccesoCodigo: "OTRO" }]) {
+    const restricted = routes({ approvedContact: true, user });
+    assert.equal((await restricted.GET(request(), context("8916"))).status, 403);
+    assert.equal((await restricted.POST(request(body), context("8916"))).status, 403);
+    assert.deepEqual(restricted.calls, []);
+  }
+  const invalid = routes({ approvedContact: true });
+  assert.equal((await invalid.POST(request(body, { origin: "https://example.invalid" }), context("8916"))).status, 403);
+  assert.equal((await invalid.POST(request(body, { "sec-fetch-site": "cross-site" }), context("8916"))).status, 403);
+  for (const data of [{ ...body, confirm: false }, { ...body, phone: "1234" }, { ...body, phone: "+573100001234" },
+    { ...body, proof: "invalid" }, { ...body, reason: "corto" }, { ...body, actorId: 7 }]) {
+    assert.equal((await invalid.POST(request(data), context("8916"))).status, 400);
+  }
+  assert.equal((await invalid.GET(request(undefined, {}, "?phone=3100001234"), context("8916"))).status, 400);
+  assert.deepEqual(invalid.calls, []);
 });

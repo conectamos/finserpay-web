@@ -54,7 +54,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     return db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
       VALUES ($1,'veriface',$2,$3,true,$4)`, [eventKey, hash, status, needsReview]);
   }
-  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false) {
+  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false) {
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     locked = false; currentProof = providerDigest; duringAuthorization = undefined; rechecks = 0;
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
@@ -66,6 +66,12 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
       fingerprint: record.fingerprint(draft), snapshot: { ...payload, financialTermsSeal: seal, aucoFolio: "MOCK-FOLIO" },
       documentNumber, fullName, phone, email };
     receipt = { ...baseReceipt, face: code };
+    if (firstInvitation && alternate) {
+      const authorizedPhone = "+573000000009";
+      receipt.destination = { phone: authorizedPhone, reference: base.processUuid, changes: [],
+        initialAuthorization: { actorId: baseReceipt.actorId, at: startedAt, registeredPhone: phone,
+          authorizedPhone, sameCustomer: true, destinationProof: record.digest("prueba del destino inicial") } };
+    }
     if (!firstInvitation) {
       const prior = record.sealReceipt({ ...base, state: "BLOCKED", revision: 3 }, { ...baseReceipt, face: old });
       receipt = { ...receipt, destination: { phone, reference: crypto.randomUUID(), changes: [] },
@@ -149,6 +155,16 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     await assert.rejects(confirm(offer.proof),/evidencia cambió/);
     assert.equal(rechecks,1);
   }
+  await setup("BLOCKED",10000,true,true);
+  const alternateOffer = await inspect();
+  assert.equal(alternateOffer.available,true);
+  assert.equal(alternateOffer.suffix,"0009");
+  await confirm(alternateOffer.proof);
+  const alternateRow = await current(), alternateReceipt = record.openReceipt(alternateRow);
+  assert.equal(record.matchesAdministrativeFace(alternateRow,alternateReceipt,providerDigest),true);
+  assert.equal(alternateReceipt.phone,phone);
+  assert.equal(record.matchesAdministrativeFace(alternateRow,{...alternateReceipt,destination:{...alternateReceipt.destination,
+    initialAuthorization:{...alternateReceipt.destination.initialAuthorization,actorId:99}}},providerDigest),false);
 
   await setup();
   await insertNotice(faceHash,"VALIDATED",hooks.manualFaceKey(faceHash));
@@ -191,4 +207,101 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   assert.equal((await inspect()).available,false);
   await setup("BLOCKED",86_400_001);
   assert.equal((await inspect()).available,false);
+
+  // A separate nominal action confirms a reported contact without replacing
+  // the approved invitation, creating a second face, or inventing its date.
+  const actualPhone="+573000000009";
+  const contactDigest=record.digest("prueba de aprobación del contacto activo");
+  let reportedPhone=actualPhone, contactProof=contactDigest, contactReads=0, contactRechecks=0;
+  async function setupContact() {
+    await setup("REVIEW",10_000,true);
+    const row=await current();
+    const event=record.digest(JSON.stringify(["auco-v1","veriface",row.faceHash,"APPROVED",true,"",false]));
+    await insertNotice(row.faceHash,"APPROVED",event,false);
+    reportedPhone=actualPhone; contactProof=contactDigest; contactReads=0; contactRechecks=0;
+    return {row,prior:record.openReceipt(row)};
+  }
+  const contactDependencies={...dependencies,"./client":{createAucoCreditClient:()=>({
+    async inspectApprovedContactMismatch(input,contactAt,noticeAt) {
+      contactReads++;
+      assert.equal(input.code,code);
+      assert.equal(input.reference,(await current()).processUuid);
+      assert.equal(input.phone,phone);
+      assert.equal(input.documentNumber,documentNumber);
+      assert.equal(contactAt,receipt.contactAuthorizedAt);
+      assert.equal(noticeAt,await evidence.finalFaceNoticeAt(prisma,await current()));
+      return {phone:reportedPhone,digest:contactProof,approvedAt:contactAt+1000};
+    },
+    createFace(){assert.fail("No se crea otra validación")},
+  })},"./server":{
+    async confirmOrganization(){await duringAuthorization?.()},
+    async recheckAucoReview(draftId,reviewer){
+      assert.equal(draftId,id); assert.equal(reviewer,actor); assert.equal(locked,false);
+      const row=await current(), value=record.openReceipt(row);
+      assert.equal(row.state,"FACE_APPROVED");
+      assert.equal(row.docHash,null);
+      assert.equal(value.identityAt,value.contactAuthorizedAt+1000);
+      assert.equal(value.contactAuthorizedAt,receipt.contactAuthorizedAt);
+      assert.equal(value.phone,phone);
+      assert.equal(value.destination.phone,actualPhone);
+      assert.equal(value.destination.reference,row.processUuid);
+      assert.equal(value.destination.approvedReconciliation.actorId,actor);
+      assert.equal(value.destination.approvedReconciliation.reason,reason);
+      assert.equal(value.destination.approvedReconciliation.previousPhone,phone);
+      assert.ok(value.destination.approvedReconciliation.at>=value.identityAt);
+      assert.equal(record.matchesFinalFace(row,value,value.finalFace),true);
+      contactRechecks++;
+      return {state:"FACE_APPROVED",message:"Identidad aprobada"};
+    }
+  }};
+  const contactOutput={};
+  const contactJs=ts.transpileModule(readFileSync(new URL("../lib/auco/approved-contact.ts",import.meta.url),"utf8"),
+    {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+  runInNewContext(contactJs,{exports:contactOutput,process,Buffer,Date,Error,require(name){
+    assert.ok(Object.hasOwn(contactDependencies,name),name); return contactDependencies[name];
+  }});
+  const contactInspect=()=>contactOutput.inspectAucoApprovedContact(id,actor);
+  const contactConfirm=(proof,number=actualPhone.slice(3),reviewer=actor)=>contactOutput.confirmAucoApprovedContact(id,reviewer,proof,number,reason);
+
+  const {row:before,prior}=await setupContact();
+  const contactOffer=await contactInspect();
+  assert.equal(contactOffer.available,true);
+  assert.equal(contactOffer.suffix,"0009");
+  assert.equal(contactOffer.registeredSuffix,"0000");
+  assert.equal(JSON.stringify(contactOffer).includes(actualPhone),false);
+  assert.equal(JSON.stringify(contactOffer).includes(contactDigest),false);
+  await assert.rejects(contactConfirm(contactOffer.proof,"3000000008"),/cambió/);
+  await assert.rejects(contactConfirm(contactOffer.proof,actualPhone.slice(3),actor+1),/cambió/);
+  reportedPhone="+573000000008";
+  await assert.rejects(contactConfirm(contactOffer.proof),/cambió/);
+  reportedPhone=actualPhone; contactProof=record.digest("aprobación modificada");
+  await assert.rejects(contactConfirm(contactOffer.proof),/cambió/);
+  contactProof=contactDigest;
+  assert.deepEqual(await current(),before);
+  const confirmed=await Promise.allSettled([contactConfirm(contactOffer.proof),contactConfirm(contactOffer.proof)]);
+  assert.equal(confirmed.filter(result=>result.status==="fulfilled").length,1);
+  assert.equal(contactRechecks,1);
+  const reconciledRow=await current(), reconciled=record.openReceipt(reconciledRow);
+  assert.equal(reconciled.destination.approvedReconciliation.previousSealed,before.sealed);
+  assert.deepEqual(reconciled.snapshot,prior.snapshot);
+  assert.equal(reconciled.fingerprint,prior.fingerprint);
+  assert.equal(reconciledRow.faceHash,before.faceHash);
+  assert.deepEqual((await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows.map(r=>r.state),
+    ["FACE_RESERVED","FACE_PENDING","REVIEW","FACE_APPROVED"]);
+  assert.equal((await notices()).rows.length,1);
+  assert.equal((await contactInspect()).available,false);
+  await assert.rejects(contactConfirm(contactOffer.proof),/cambió/);
+  assert.equal(contactRechecks,1);
+  const invalidDecision={...reconciled,destination:{...reconciled.destination,
+    approvedReconciliation:{...reconciled.destination.approvedReconciliation,at:reconciled.identityAt-1}}};
+  assert.equal(record.matchesFinalFace(reconciledRow,invalidDecision,reconciled.finalFace),false);
+
+  const late=await setupContact();
+  const lateOffer=await contactInspect();
+  duringAuthorization=()=>insertNotice(faceHash,"INVALIDATED",record.digest("invalidación posterior al contacto"));
+  await assert.rejects(contactConfirm(lateOffer.proof),/cambió/);
+  assert.deepEqual(await current(),late.row);
+  assert.equal(contactRechecks,0);
+  assert.equal((await contactInspect()).available,false);
+  assert.ok(contactReads>0);
 });
