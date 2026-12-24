@@ -1,17 +1,26 @@
 const CACHE_PREFIX = "finserpay-client-";
-const CACHE_NAME = `${CACHE_PREFIX}v7`;
+const STATIC_ASSET_REVISION = "dev";
+const CACHE_NAME = `${CACHE_PREFIX}v8-${STATIC_ASSET_REVISION}`;
 const STATIC_ASSETS = [
   "/icons/finserpay-client-192.png",
   "/icons/finserpay-client-512.png",
   "/icons/finserpay-client-maskable-512.png",
 ];
 
+async function cacheMissingStaticAssets() {
+  const cache = await caches.open(CACHE_NAME);
+  const missing = [];
+
+  for (const asset of STATIC_ASSETS) {
+    if (!(await cache.match(asset))) missing.push(asset);
+  }
+
+  if (missing.length > 0) await cache.addAll(missing);
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(STATIC_ASSETS))
-      .catch(() => undefined)
+    cacheMissingStaticAssets().catch(() => undefined)
   );
   self.skipWaiting();
 });
@@ -48,7 +57,8 @@ self.addEventListener("fetch", (event) => {
 
   if (STATIC_ASSETS.includes(url.pathname)) {
     event.respondWith(
-      caches.match(request).then(async (cached) => {
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
         if (cached) {
           return cached;
         }
@@ -56,7 +66,6 @@ self.addEventListener("fetch", (event) => {
         const response = await fetch(request);
 
         if (response.ok) {
-          const cache = await caches.open(CACHE_NAME);
           await cache.put(request, response.clone());
         }
 

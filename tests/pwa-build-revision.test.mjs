@@ -11,7 +11,10 @@ import { stampClientWorker } from "../scripts/stamp-client-worker.mjs";
 const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 const workerSource = await readFile(path.join(projectRoot, "public/sw.js"), "utf8");
 const execFileAsync = promisify(execFile);
-const withoutRevision = (source) => source.replace(/^\/\/ FINSER_PAY_BUILD_REVISION:[^\r\n]*(?:\r?\n|$)/gm, "");
+const withoutRevision = (source) => source
+  .replace(/^\/\/ FINSER_PAY_BUILD_REVISION:[^\r\n]*(?:\r?\n|$)/gm, "")
+  .replace(/^const STATIC_ASSET_REVISION = "[a-z0-9]+";$/m, 'const STATIC_ASSET_REVISION = "dev";');
+const iconRevision = (source) => source.match(/^const STATIC_ASSET_REVISION = "([a-z0-9]+)";$/m)?.[1];
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "finser-worker-test-"));
@@ -21,6 +24,7 @@ async function fixture(t) {
     await rm(root, { recursive: true, force: true });
   });
   await mkdir(path.join(root, "public"));
+  await cp(path.join(projectRoot, "public", "icons"), path.join(root, "public", "icons"), { recursive: true });
   await mkdir(path.join(root, ".next", "standalone"), { recursive: true });
   await writeFile(path.join(root, "public", "sw.js"), workerSource);
   return root;
@@ -41,9 +45,22 @@ test("cada BUILD_ID cambia los bytes del worker sin alterar su lógica ni acumul
   assert.deepEqual(await stampClientWorker(root), { buildId: "build-second", changed: true });
   const second = await readFile(workerPath, "utf8");
   assert.notEqual(second, first);
+  assert.equal(iconRevision(second), iconRevision(first));
+  assert.match(iconRevision(second), /^[a-f0-9]{64}$/);
   assert.equal((second.match(/FINSER_PAY_BUILD_REVISION:/g) || []).length, 1);
   assert.doesNotMatch(second, /build-first/);
   assert.equal(withoutRevision(second), withoutRevision(workerSource));
+});
+
+test("el cache de iconos cambia únicamente si cambian los archivos estáticos", async (t) => {
+  const root = await fixture(t);
+  const workerPath = path.join(root, "public", "sw.js");
+  await writeFile(path.join(root, ".next", "BUILD_ID"), "same-build");
+  await stampClientWorker(root);
+  const first = iconRevision(await readFile(workerPath, "utf8"));
+  await writeFile(path.join(root, "public", "icons", "finserpay-client-512.png"), "icono actualizado de prueba");
+  assert.deepEqual(await stampClientWorker(root), { buildId: "same-build", changed: true });
+  assert.notEqual(iconRevision(await readFile(workerPath, "utf8")), first);
 });
 
 test("BUILD_ID ausente o inválido falla sin publicar un worker alterado", async (t) => {
