@@ -10,7 +10,7 @@ import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { hasAlerts, lockAucoNotices } from "./evidence";
 import { manualFaceKey } from "./production-webhook";
-import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, isInitialWhatsappContact, matchesAdministrativeFace, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization, recheckAucoReview } from "./server";
 
 const reviewWindow = 86_400_000;
@@ -52,8 +52,8 @@ function reviewableHistory(row: Candidate, receipt: Receipt) {
     : ["FACE_RESERVED", "FACE_PENDING", row.state];
   if (row.revision !== states.length || !Array.isArray(row.history) || row.history.length !== states.length ||
       !row.history.every((state, i) => state === states[i])) return false;
-  // The initial invitation can be reviewed only for its original contact.
-  if (!restart) return !destination;
+  // The first invitation may use the customer's explicitly authorized number.
+  if (!restart) return isInitialWhatsappContact(row,receipt);
   return !!restart?.manualMismatch && !!destination &&
     restart.previousRevision === 3 &&
     /^[a-f0-9]{64}$/.test(restart.manualMismatch.digest) &&

@@ -669,6 +669,8 @@ test("WhatsApp requiere confirmar el destino y la autorización, sin abrir chats
   assert.match(dialog.title, /1234/);
   assert.match(dialog.description, /autoriza el contacto por WhatsApp y la validación facial/);
   assert.match(dialog.description, /mismo chat/);
+  assert.equal(find(view(), "input").find(item => item.value === "registered").checked, true);
+  assert.equal(find(view(), "Input").length, 0);
   assert.ok(!JSON.stringify(view()).includes(destinationProof));
   assert.equal(calls.length, 0);
   dialog.onCancel();
@@ -693,6 +695,78 @@ test("WhatsApp requiere confirmar el destino y la autorización, sin abrir chats
   assert.match(JSON.stringify(view()), /chat oficial de AUCO/);
   assert.doesNotMatch(JSON.stringify([view(), updates]), /mobilePhone|mobileLink|movil#|wa\.me|data:image/);
   assert.ok(!JSON.stringify([view(), updates, chats, calls[0].url, calls[0].init.headers]).includes(destinationProof));
+});
+
+test("el envío inicial a otro WhatsApp exige número colombiano y autorización del mismo cliente", async () => {
+  const alternatePhone = "3120005678";
+  const { view, calls, updates } = advisor(ready, [{ ...chat, phoneSuffix: "5678" }]);
+  button(view(), "Enviar por WhatsApp").onClick();
+  find(view(), "input").find(item => item.value === "alternate").onChange();
+  assert.equal(confirm(view()).confirmDisabled, true);
+  assert.match(JSON.stringify(view()), /El número de la venta no cambia/);
+  for (const value of ["312000567", "31200056789", "2120005678", "+573120005678", "312 0005678"]) {
+    find(view(), "Input")[0].onChange({ currentTarget: { value } });
+    assert.equal(confirm(view()).confirmDisabled, true);
+    assert.equal(find(view(), "input").find(item => item.type === "checkbox").disabled, true);
+    await confirm(view()).onConfirm();
+  }
+  find(view(), "Input")[0].onChange({ currentTarget: { value: alternatePhone } });
+  assert.equal(confirm(view()).confirmDisabled, true);
+  assert.match(JSON.stringify(view()), /validación facial, la firma y el código de verificación/);
+  find(view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  assert.equal(confirm(view()).confirmDisabled, false);
+  const stale = confirm(view()).onConfirm;
+  find(view(), "Input")[0].onChange({ currentTarget: { value: "3120008765" } });
+  assert.equal(confirm(view()).confirmDisabled, true);
+  await stale();
+  await confirm(view()).onConfirm();
+  assert.equal(calls.length, 0);
+  find(view(), "Input")[0].onChange({ currentTarget: { value: alternatePhone } });
+  find(view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  const send = confirm(view()).onConfirm;
+  await Promise.all([send(), send()]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    action: "whatsapp", destinationProof, alternatePhone, sameCustomer: true,
+  });
+  assert.equal(updates[0].phoneSuffix, "5678");
+  assert.doesNotMatch(JSON.stringify([view(), updates]), /3120005678|sameCustomer|alternatePhone/);
+  assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+});
+
+test("cambiar de opción o cancelar invalida la confirmación previa y nunca envía al destino anterior", async () => {
+  const { view, calls } = advisor(ready, [chat]);
+  button(view(), "Enviar por WhatsApp").onClick();
+  find(view(), "input").find(item => item.value === "alternate").onChange();
+  find(view(), "Input")[0].onChange({ currentTarget: { value: "3120005678" } });
+  find(view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  const staleAlternate = confirm(view()).onConfirm;
+  find(view(), "input").find(item => item.value === "registered").onChange();
+  await staleAlternate();
+  assert.equal(find(view(), "Input").length, 0);
+  const staleRegistered = confirm(view()).onConfirm;
+  confirm(view()).onCancel();
+  await staleRegistered();
+  assert.equal(calls.length, 0);
+  button(view(), "Enviar por WhatsApp").onClick();
+  assert.equal(find(view(), "input").find(item => item.value === "registered").checked, true);
+  await confirm(view()).onConfirm();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: "whatsapp", destinationProof });
+});
+
+test("una respuesta a otro destino no confirma el envío ni habilita volver a consumir", async () => {
+  const { view, calls, updates } = advisor(ready, [chat]);
+  button(view(), "Enviar por WhatsApp").onClick();
+  find(view(), "input").find(item => item.value === "alternate").onChange();
+  find(view(), "Input")[0].onChange({ currentTarget: { value: "3120005678" } });
+  find(view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  await confirm(view()).onConfirm();
+  assert.equal(calls.length, 1);
+  assert.equal(updates.length, 0);
+  assert.ok(find(view(), "p").some(item => item.role === "alert"));
+  assert.equal(button(view(), "Enviar por WhatsApp"), undefined);
+  assert.ok(button(view(), "Actualizar estado"));
 });
 
 test("WhatsApp invalida una confirmación si el número cambia en otra pestaña aunque conserve los cuatro últimos dígitos", async () => {

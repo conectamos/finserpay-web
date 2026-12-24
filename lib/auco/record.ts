@@ -16,6 +16,10 @@ export type Receipt = {
   // Kept inside the encrypted receipt. phone and snapshot always describe the original sale.
   destination?: {
     phone: string; reference: string;
+    initialAuthorization?: {
+      actorId: number; at: number; registeredPhone: string; authorizedPhone: string;
+      sameCustomer: true; destinationProof: string;
+    };
     changes: Array<{
       at: number; analystId: number; previousPhone: string; previousReference: string;
       previousActorId?: number; previousContactAt?: number; previousFaceHash?: string;
@@ -198,7 +202,7 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
       decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
-  if (!restart) return !receipt.destination && decision.sourceRevision === 3 && proof === decision.digest;
+  if (!restart) return isInitialWhatsappContact(row,receipt) && decision.sourceRevision === 3 && proof === decision.digest;
   if (!restart.manualMismatch || !receipt.destination ||
       restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture ||
       restart.previousFaceHash === row.faceHash || restart.previousReference === receipt.destination.reference ||
@@ -206,6 +210,22 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       restart.previousRevision !== 3 || decision.sourceRevision !== restart.previousRevision + 3 ||
       !/^[a-f0-9]{64}$/.test(restart.manualMismatch.digest)) return false;
   return proof === decision.digest && proof !== restart.manualMismatch.digest;
+}
+
+// A seller may choose another number for the first invitation. That choice
+// is distinct from replacing a dispatched process and leaves no retired face.
+export function isInitialWhatsappContact(row: Pick<Row,"processUuid">, receipt: Receipt) {
+  const destination = receipt.destination;
+  if (!destination) return true;
+  const consent = destination.initialAuthorization;
+  return !!consent && receipt.channel === "whatsapp" && destination.reference === row.processUuid &&
+    Array.isArray(destination.changes) && destination.changes.length === 0 &&
+    consent.sameCustomer === true && consent.actorId === receipt.actorId && Number.isSafeInteger(consent.actorId) &&
+    consent.actorId > 0 && consent.at === receipt.contactAuthorizedAt && Number.isSafeInteger(consent.at) &&
+    consent.at >= receipt.startedAt && consent.registeredPhone === receipt.phone &&
+    consent.authorizedPhone === destination.phone && destination.phone !== receipt.phone &&
+    /^\+573\d{9}$/.test(receipt.phone) && /^\+573\d{9}$/.test(destination.phone) &&
+    /^[a-f0-9]{64}$/.test(consent.destinationProof);
 }
 
 export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceProof | null) {

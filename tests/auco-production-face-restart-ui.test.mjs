@@ -151,9 +151,34 @@ test("la recomendación destaca una captura ofrecida sin saltarse la confirmaci�
   assert.equal(ui.button(title).variant, "primary");
   ui.click(title);
   assert.match(ui.dialog().description, /2 de enero de 2027.*17 de enero de 2027.*cliente aceptó/);
+  assert.match(ui.dialog().description, /segundo y último proceso de validación facial/);
   assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "GET"]);
   ui.dialog().onConfirm();
   assert.deepEqual(JSON.parse(ui.requests.at(-1).options.body), { proof: offer.proof, confirm: true, confirmedFirstPaymentDate: "2027-01-17" });
+});
+
+test("el límite de dos procesos impide otra validación o cambio de destino y no restringe el recordatorio de firma", async () => {
+  const reason = "Esta solicitud ya alcanzó el límite de dos procesos de validación de identidad en AUCO.";
+  for (const [props, title] of [
+    [{}, "Nuevo intento de validación"],
+    [{ redirectFolio: true }, "Cambiar WhatsApp del folio"],
+  ]) {
+    const ui = mount(props);
+    await ui.reply({ available: false, reason });
+    assert.match(ui.snapshot(), /límite de dos procesos de validación de identidad/);
+    assert.equal(ui.button(title), undefined);
+    assert.equal(ui.dialog(), undefined);
+    assert.deepEqual(ui.requests.map(request => request.options.method), ["GET"]);
+  }
+  const fresh = mount();
+  await fresh.reply(offer);
+  fresh.click("Nuevo intento de validación");
+  assert.match(fresh.dialog().description, /segundo y último proceso de validación facial.*intentos de captura.*dentro del proceso/);
+  const reminder = mount({ signature: true });
+  await reminder.reply(offer);
+  reminder.click("Enviar recordatorio de firma");
+  assert.doesNotMatch(reminder.dialog().description, /segundo y último proceso/);
+  assert.match(reminder.dialog().description, /sin repetir la validación facial/);
 });
 
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {

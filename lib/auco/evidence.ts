@@ -4,6 +4,22 @@ import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceip
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
+export const AUCO_FACE_RESERVATION_LIMIT = 2;
+export const aucoFaceLimitMessage = "Esta solicitud ya alcanzó el límite de dos procesos de validación de identidad en AUCO.";
+
+// FACE_RESERVED is committed before calling AUCO. A lost response may still
+// consume a credit, so every reservation counts, including historic ones.
+export function aucoFaceReservationCountSql(draftId: "$1" | 'p."draftId"' | 'f."draftId"') {
+  return `(SELECT count(*)::int FROM public."AucoFactoryAudit" a
+    WHERE a."draftId"=${draftId} AND a."state"='FACE_RESERVED')`;
+}
+
+export async function aucoFaceLimitReached(db: Db, draftId: number) {
+  const [row] = await db.$queryRawUnsafe<{count:number}[]>(
+    `SELECT ${aucoFaceReservationCountSql("$1")} AS count`, draftId);
+  return !row || !Number.isSafeInteger(row.count) || row.count >= AUCO_FACE_RESERVATION_LIMIT;
+}
+
 async function database(db?:Db):Promise<Db> {
   return db ?? (await import("@/lib/prisma")).default;
 }
@@ -47,6 +63,7 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
         "completedAt"=$9::timestamptz
       WHERE "draftId"=$1 AND "revision"=$2 AND "creditoId" IS NULL AND "processUuid"=$10::uuid
         AND "state" NOT IN ('SIGNED','BLOCKED','REVIEW')
+        AND ($3::text<>'FACE_RESERVED' OR ${aucoFaceReservationCountSql("$1")}<${AUCO_FACE_RESERVATION_LIMIT})
       RETURNING *
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
@@ -54,7 +71,10 @@ export async function writeReceipt(db:Db,row:Row,state:Phase,value:Receipt) {
     ) SELECT * FROM changed`,row.draftId,row.revision,state,sealed,
     value.face?digest("veriface:"+value.face):null, value.signature?digest("document:"+value.signature.code):null,
     value.ticket?.hash??null,value.mobile?.hash??null,value.signed?new Date(value.signed.at):null,row.processUuid);
-  if(!saved || saved.revision!==revision) throw Error("AUCO_CONFLICT");
+  if (!saved || saved.revision!==revision) {
+    if (state==="FACE_RESERVED" && await aucoFaceLimitReached(db,row.draftId)) throw Error("AUCO_FACE_LIMIT");
+    throw Error("AUCO_CONFLICT");
+  }
   return saved;
 }
 

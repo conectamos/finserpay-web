@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
-import { Button, StatusPill } from "@/app/_components/finser-ui";
+import { Button, Input, StatusPill } from "@/app/_components/finser-ui";
 import { canConsultAucoStatus, isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
 import { readProvider } from "./use-auco-process";
 import styles from "./auco-draft-panel.module.css";
@@ -13,6 +13,14 @@ import styles from "./auco-draft-panel.module.css";
 type Props = { draftId: number; summary: AucoSummary; onChange: (summary: AucoSummary) => void };
 type Access = { qr: string; expiresAt: number; revision: number };
 type Action = "share" | "refresh" | "whatsapp" | "consult";
+type Destination = {
+  revision: number;
+  suffix: string;
+  proof: string;
+  choice: "registered" | "alternate";
+  alternatePhone: string;
+  sameCustomer: boolean;
+};
 
 function readDestinationProof(summary: AucoSummary) {
   const value = summary.destinationProof;
@@ -94,7 +102,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const destinationProof = readDestinationProof(summary);
   const [issued, setIssued] = useState<Access | null>(null);
   const [confirmRevision, setConfirmRevision] = useState<number | null>(null);
-  const [destination, setDestination] = useState<{ revision: number; suffix: string; proof: string } | null>(null);
+  const [destination, setDestination] = useState<Destination | null>(null);
   const [attempted, setAttempted] = useState(false);
   const [checkedRevision, setCheckedRevision] = useState<number | null>(null);
   const [pendingAction, setPendingAction] = useState<Action | null>(null);
@@ -103,6 +111,8 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   const flight = useRef<AbortController | null>(null);
   const latestRevision = useRef(revision);
   const latestProof = useRef(destinationProof);
+  const latestSuffix = useRef(phoneSuffix);
+  const destinationRef = useRef<Destination | null>(null);
   const dispatched = useRef(false);
   const stopped = state === "REVIEW" || state === "BLOCKED";
   const reserved = state === "FACE_RESERVED" || state === "SIGN_RESERVED";
@@ -115,6 +125,9 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     summary.whatsappAvailable === true && !!phoneSuffix && !!destinationProof;
   const confirming = canSend && destination?.revision === revision && destination.suffix === phoneSuffix &&
     destination.proof === destinationProof;
+  const validAlternatePhone = /^3\d{9}$/.test(destination?.alternatePhone ?? "");
+  const destinationReady = confirming && (destination.choice === "registered" ||
+    (validAlternatePhone && destination.sameCustomer));
   const shareable = !whatsapp && !attempted && summary.qrAvailable === true &&
     !stopped && !signed && !reserved && !verifying;
   const access = shareable && ticketActive && !mobileActive && issued?.revision === revision ? issued : null;
@@ -136,8 +149,12 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
   useEffect(() => {
     latestRevision.current = revision;
     latestProof.current = destinationProof;
-  }, [revision, destinationProof]);
-  useEffect(() => () => flight.current?.abort(), []);
+    latestSuffix.current = phoneSuffix;
+  }, [revision, destinationProof, phoneSuffix]);
+  useEffect(() => () => {
+    destinationRef.current = null;
+    flight.current?.abort();
+  }, []);
   useEffect(() => {
     if (!issued) return;
     const expire = () => {
@@ -157,15 +174,19 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
     if ((action === "share" || action === "whatsapp") && (dispatched.current || error)) return;
     if (action === "share" && (!shareable || (replacing && confirmRevision !== revision))) return;
     if (action === "whatsapp") {
-      if (!confirming || !destinationProof || latestProof.current !== destinationProof) return;
+      if (!destinationReady || !destination || destinationRef.current !== destination || !destinationProof ||
+          latestProof.current !== destinationProof || latestSuffix.current !== destination.suffix) return;
       // A lost response does not mean that AUCO did not start the process.
       dispatched.current = true;
       setAttempted(true);
     }
+    const alternatePhone = action === "whatsapp" && destination?.choice === "alternate" ? destination.alternatePhone : undefined;
+    const requestedSuffix = action === "whatsapp" ? alternatePhone?.slice(-4) ?? destination?.suffix : undefined;
     const controller = new AbortController();
     flight.current = controller;
     setPendingAction(action);
     setConfirmRevision(null);
+    destinationRef.current = null;
     setDestination(null);
     setError(null);
     if (action === "consult") setCheckedRevision(null);
@@ -180,7 +201,10 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
         const response = await fetch(endpoint, {
           method: "POST", cache: "no-store", credentials: "same-origin", mode: "same-origin", redirect: "error",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(action === "whatsapp" ? { action, destinationProof } : { action }),
+          body: JSON.stringify(action === "whatsapp" ? {
+            action, destinationProof,
+            ...(alternatePhone ? { alternatePhone, sameCustomer: true } : {}),
+          } : { action }),
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(100000)]),
         });
         if (!response.ok) throw Error("AUCO_STATUS");
@@ -190,6 +214,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       if (!consistent(result) || result.processUuid !== processUuid ||
           result.revision < Math.max(revision, latestRevision.current) ||
           ((whatsapp || action === "whatsapp") && (result.channel !== "whatsapp" || result.state === "READY")) ||
+          (action === "whatsapp" && result.phoneSuffix !== requestedSuffix) ||
           (action === "share" && result.channel !== "web")) throw Error("AUCO_STATUS");
       if (action === "consult") {
         if (result.state === "FACE_RESERVED") throw Error("AUCO_STATUS");
@@ -231,8 +256,29 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
         setPendingAction(null);
       }
     }
-  }, [canConsult, confirming, confirmRevision, destinationProof, draftId, endpoint, error, issuedRevision, onChange, processUuid,
+  }, [canConsult, destination, destinationReady, confirmRevision, destinationProof, draftId, endpoint, error, issuedRevision, onChange, processUuid,
     replacing, reserved, revision, shareable, signed, state, stopped, tracking, whatsapp]);
+
+  function openDestination() {
+    if (!canSend || !phoneSuffix || !destinationProof || busy || error) return;
+    const next: Destination = { revision, suffix: phoneSuffix, proof: destinationProof,
+      choice: "registered", alternatePhone: "", sameCustomer: false };
+    destinationRef.current = next;
+    setDestination(next);
+  }
+
+  function editDestination(change: Partial<Pick<Destination, "choice" | "alternatePhone" | "sameCustomer">>) {
+    if (!destination || destinationRef.current !== destination || !confirming || busy) return;
+    const next = { ...destination, ...change };
+    destinationRef.current = next;
+    setDestination(next);
+  }
+
+  function cancelDestination() {
+    if (busy || destinationRef.current !== destination) return;
+    destinationRef.current = null;
+    setDestination(null);
+  }
 
   useEffect(() => {
     if (!tracking) return;
@@ -261,7 +307,7 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
           </div>
           {canSend && phoneSuffix && destinationProof && !error && (
             <Button disabled={busy} variant="primary" className={styles.sendButton}
-              onClick={() => setDestination({ revision, suffix: phoneSuffix, proof: destinationProof })}>
+              onClick={openDestination}>
               <MessageCircle size={20} aria-hidden="true" />Enviar por WhatsApp
             </Button>
           )}
@@ -342,11 +388,42 @@ function DraftAccess({ draftId, summary, onChange }: Props) {
       {whatsappFlow && !rejected && (
         <p className={styles.codeNote}><Info size={18} aria-hidden="true" />Si AUCO solicita un código personal, el cliente debe ingresarlo únicamente en el chat oficial de AUCO.</p>
       )}
-      {confirming && !error && (
-        <ConfirmDialog open busy={busy} title={"¿Enviar al WhatsApp terminado en " + phoneSuffix + "?"}
-          description="Confirma con el cliente que este es su número y que autoriza el contacto por WhatsApp y la validación facial. Si AUCO aprueba la identidad, enviará el folio para firmar al mismo chat."
-          confirmLabel="Confirmar y enviar" onCancel={() => setDestination(null)}
-          onConfirm={() => request("whatsapp")} />
+      {confirming && destination && !error && (
+        <ConfirmDialog open busy={busy} title={destination.choice === "registered"
+          ? "¿Enviar al WhatsApp terminado en " + phoneSuffix + "?"
+          : "¿Enviar al otro WhatsApp del cliente?"}
+          description="Confirma con el cliente que este es su número y que autoriza el contacto por WhatsApp y la validación facial, la firma y el código de verificación. Si AUCO aprueba la identidad, enviará el folio para firmar al mismo chat."
+          confirmLabel="Confirmar y enviar" confirmDisabled={!destinationReady} onCancel={cancelDestination}
+          onConfirm={() => request("whatsapp")}>
+          <fieldset className="mt-4 space-y-3" disabled={busy}>
+            <legend className="mb-2 text-sm font-semibold">Elige el WhatsApp de la solicitud</legend>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="radio" name="auco-initial-destination" value="registered" checked={destination.choice === "registered"}
+                onChange={() => editDestination({ choice: "registered", alternatePhone: "", sameCustomer: false })} />
+              Número registrado terminado en {phoneSuffix}
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="radio" name="auco-initial-destination" value="alternate" checked={destination.choice === "alternate"}
+                onChange={() => editDestination({ choice: "alternate", alternatePhone: "", sameCustomer: false })} />
+              Otro WhatsApp del mismo cliente
+            </label>
+            {destination.choice === "alternate" && <>
+              <label className="block space-y-1 text-sm">
+                <span className="font-semibold">Nuevo WhatsApp</span>
+                <Input type="tel" inputMode="numeric" autoComplete="off" maxLength={10} pattern="3[0-9]{9}"
+                  value={destination.alternatePhone} aria-invalid={!!destination.alternatePhone && !validAlternatePhone}
+                  aria-describedby="auco-initial-phone-help"
+                  onChange={event => editDestination({ alternatePhone: event.currentTarget.value, sameCustomer: false })} />
+                <span id="auco-initial-phone-help" className="block text-[var(--fp-muted)]">Escribe 10 dígitos que empiecen por 3, sin +57. El número de la venta no cambia.</span>
+              </label>
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={destination.sameCustomer} disabled={!validAlternatePhone}
+                  onChange={event => editDestination({ sameCustomer: event.currentTarget.checked })} />
+                <span>Confirmo que este WhatsApp pertenece al mismo cliente y que autorizó recibir allí la validación facial, la firma y el código de verificación.</span>
+              </label>
+            </>}
+          </fieldset>
+        </ConfirmDialog>
       )}
       {shareable && replacing && confirmRevision === revision && (
         <ConfirmDialog open busy={busy} title="¿Reemplazar el acceso del cliente?"

@@ -8,7 +8,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
+import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
 import { digest, finalFaceNameParts, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
@@ -85,7 +85,7 @@ type Selected = Row & Parameters<typeof fingerprint>[0] & {
   draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE" | "ADDITIONAL_CAPTURE" | "EXPIRED_RENEWAL" | "MANUAL_MISMATCH"> | null;
   ocrManualKey: string | null; technicalBlockKey: string | null; technicalBlockAt: Date | null; eligible: boolean;
   eligibleAdditional: boolean; incompleteApprovalKey: string | null; incompleteApprovedAt: Date | null;
-  firstInvitation: boolean; noNotices: boolean; onlyManualNotices: boolean;
+  firstInvitation: boolean; noNotices: boolean; onlyManualNotices: boolean; faceReservations: number;
 };
 const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
   ({ available: false as const, reason });
@@ -131,7 +131,8 @@ async function inspect(id: number, centralAdmin = false) {
   if (!keys.whatsapp) return unavailable();
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d.xmin::text AS "draftVersion", (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source,
+      d.payload, d.xmin::text AS "draftVersion", ${aucoFaceReservationCountSql('p."draftId"')} AS "faceReservations",
+      (${eligibleProcess}) AS eligible, ${sourceForRestart} AS source,
       ${ocrManualKey} AS "ocrManualKey", ${technicalBlockKey} AS "technicalBlockKey",
       (SELECT max("receivedAt") FILTER (WHERE capture_block AND finished IS TRUE) FROM ${notices}) AS "technicalBlockAt",
       (${eligibleAdditional}) AS "eligibleAdditional", ${incompleteApprovalKey} AS "incompleteApprovalKey",
@@ -143,6 +144,7 @@ async function inspect(id: number, centralAdmin = false) {
     WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
       AND p."state" IN ('FACE_PENDING','BLOCKED','REVIEW')`, id);
   if (!row?.sealed) return unavailable();
+  if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT) return unavailable(aucoFaceLimitMessage);
   const prior = openReceipt(row);
   if (prior.folioRedirect) return unavailable("Ya se solicitó un nuevo intento. Consulta el estado en AUCO.");
   const additional=prior.faceRestart ? additionalCaptureSource(row,prior) : null;
@@ -311,6 +313,7 @@ async function reserve({ row, additional, expiredRenewal, refreshedTerms, manual
       WHERE p."draftId" IN (SELECT id FROM locked) AND p."revision"=$4
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."sealed"=$7
         AND clock_timestamp()<to_timestamp($8::double precision / 1000)
+        AND ${aucoFaceReservationCountSql('p."draftId"')}<${AUCO_FACE_RESERVATION_LIMIT}
         AND (CASE WHEN $12::text IS NULL THEN ${eligibleProcess}
           ELSE ${eligibleAdditional} AND ${incompleteApprovalKey}=$12 END)
         AND (NOT $14::boolean OR ${firstInvitation})
@@ -378,7 +381,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       email: prior.email,
       fullName: prior.fullName,
       documentNumber: prior.documentNumber,
-      destination: { reference: nextReference, phone: nextPhone, changes },
+      destination: { ...prior.destination, reference: nextReference, phone: nextPhone, changes },
       faceRestart: additional ? {
         ...additional.firstRestart,
         additionalCapture: {actorId,at,previousFaceHash:row.faceHash,previousReference:reference,

@@ -58,9 +58,11 @@ function fixture() {
   return { draft, credit, initial };
 }
 
-for (const redirected of [false,true]) test(redirected
-  ? "El analista cambia solo el WhatsApp de AUCO, conserva la venta y descarta el aviso anterior"
-  : "La fábrica confirma el destino, rechaza códigos del navegador y concilia por WhatsApp en PostgreSQL aislado", async t => {
+for (const [redirected,initialAlternate,sameNumber] of [[false,false,false],[false,true,false],[true,true,false],[false,false,true]]) test(redirected
+  ? "El analista reemplaza el WhatsApp inicial autorizado, conserva la venta y descarta el aviso anterior"
+  : initialAlternate ? "El asesor inicia validación y firma en un WhatsApp alternativo autorizado sin cambiar el folio"
+    : sameNumber ? "El número registrado escrito nuevamente se usa una sola vez sin distinguirlo como cambio"
+    : "La fábrica confirma el destino, rechaza códigos del navegador y concilia por WhatsApp en PostgreSQL aislado", async t => {
   const db = new PGlite();
   const adapter = transaction(db);
   const { draft, credit, initial } = fixture();
@@ -106,7 +108,8 @@ for (const redirected of [false,true]) test(redirected
       return adapter.$queryRawUnsafe(query,...values);
     }};
     const events=[];
-    let destination=initial.phone, unused=true;
+    const initialWa=initialAlternate?"+573000000003":initial.phone;
+    let destination=initialWa, unused=true;
     let identity, signed=false, approved=false, advisor=true, advisorError, faceReads=0, documentReads=0;
     const api={
       createFace:async input=>{
@@ -114,7 +117,25 @@ for (const redirected of [false,true]) test(redirected
           assert.equal(redirected,true);
           destination="+573000000002";
           events.push("replacement");
-        } else events.push("identity");
+        } else {
+          const [reserved]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+          const value=record.openReceipt(reserved);
+          assert.equal(reserved.state,"FACE_RESERVED");
+          assert.equal(value.phone,initial.phone);
+          assert.equal(value.snapshot.clienteTelefono,draft.payload.clienteTelefono);
+          if (initialAlternate) {
+            assert.equal(value.destination.phone,initialWa);
+            assert.equal(value.destination.reference,reserved.processUuid);
+            assert.deepEqual(value.destination.changes,[]);
+            assert.equal(value.destination.initialAuthorization.actorId,23);
+            assert.equal(value.destination.initialAuthorization.at,value.contactAuthorizedAt);
+            assert.equal(value.destination.initialAuthorization.registeredPhone,initial.phone);
+            assert.equal(value.destination.initialAuthorization.authorizedPhone,initialWa);
+            assert.equal(value.destination.initialAuthorization.sameCustomer,true);
+            assert.match(value.destination.initialAuthorization.destinationProof,/^[a-f0-9]{64}$/);
+          } else assert.equal(value.destination,undefined);
+          events.push("identity");
+        }
         assert.equal(input.phone,destination);
         assert.equal(input.channel,"whatsapp");
         return {code:events.length===1?"FACE123456789000":"FACE123456789001"};
@@ -133,12 +154,16 @@ for (const redirected of [false,true]) test(redirected
         events.push("sign");
         return {code:"DOC1234567",signerId:""};
       },
-      getDocument:async()=>{
+      getDocument:async input=>{
+        assert.equal(input.phone,destination);
         documentReads++;
         return {status:signed?"FINISH":"CREATED",signerStatus:signed?"FINISH":"PENDING",
           signerId:"AA",url:signed?"https://example.invalid/fixture":undefined};
       },
-      getRoadmap:async()=>({signed,review:false}),
+      getRoadmap:async input=>{
+        assert.equal(input.phone,destination);
+        return {signed,review:false};
+      },
     };
     const modules={
       "node:crypto":crypto, "server-only":{}, "@/lib/prisma":{default:prisma},
@@ -147,7 +172,11 @@ for (const redirected of [false,true]) test(redirected
       "./client":{createAucoCreditClient:()=>api},"./config":config,"./flow":flow,"./record":record,
       "./evidence":{...evidence,aucoPhase:id=>evidence.aucoPhase(id,adapter),
         getAucoEvidenceForDraft:id=>evidence.getAucoEvidenceForDraft(id,adapter)},
-      "./verify":{verifyAucoPdf:async()=>Buffer.from("%PDF-synthetic-checked")},
+      "./verify":{verifyAucoPdf:async(_url,_original,_code,_policy,signer)=>{
+        assert.equal(signer.identification,initial.documentNumber);
+        assert.equal(signer.phone,initial.phone);
+        return Buffer.from("%PDF-synthetic-checked");
+      }},
       "./draft":{
         authorizeAdvisor:async()=>{if(advisorError||!advisor)throw Error(advisorError??"AUCO_FORBIDDEN");return 23},
         prepare:async()=>({snapshot:initial.snapshot,fingerprint:initial.fingerprint,
@@ -180,7 +209,15 @@ for (const redirected of [false,true]) test(redirected
     assert.equal(first.qrAvailable,false);
     assert.equal(first.phoneSuffix,initial.phone.slice(-4));
     assert.match(first.destinationProof,/^[a-f0-9]{64}$/);
-    const request={action:"whatsapp",destinationProof:first.destinationProof};
+    const registeredRequest={action:"whatsapp",destinationProof:first.destinationProof};
+    const request=initialAlternate||sameNumber?{...registeredRequest,alternatePhone:initialWa.slice(3),sameCustomer:true}:registeredRequest;
+    for (const invalid of [{...registeredRequest,alternatePhone:"3000000003"},
+      {...registeredRequest,alternatePhone:"3000000003",sameCustomer:false},
+      {...registeredRequest,alternatePhone:"+573000000003",sameCustomer:true},
+      {...registeredRequest,alternatePhone:"2000000003",sameCustomer:true},
+      {...registeredRequest,alternatePhone:"3000000003",sameCustomer:true,unknown:true}]) {
+      assert.equal((await call(invalid)).status,400);
+    }
     for (const [reason,status,code] of [["AUCO_AUTH_REQUIRED",401,"AUTH_REQUIRED"],
       ["AUCO_SELLER_SESSION_REQUIRED",403,"SELLER_SESSION_REQUIRED"],["AUCO_FORBIDDEN",403,undefined]]) {
       advisorError=reason;
@@ -212,11 +249,20 @@ for (const redirected of [false,true]) test(redirected
     assert.equal((await blocked.json()).code,"AUCO_WITHDRAWAL_PENDING");
     assert.deepEqual(events,[],"La pausa también bloquea un envío autorizado antes de registrarla");
     await setWithdrawal(false);
-    const result=await (await call(request)).json();
+    const attempts=await Promise.all([call(request),call(request)]);
+    assert.deepEqual(attempts.map(response=>response.status).sort(),[200,409]);
+    const result=await attempts.find(response=>response.status===200).json();
     assert.equal(result.state,"FACE_PENDING");
     assert.equal(result.channel,"whatsapp");
+    assert.equal(result.phoneSuffix,initialWa.slice(-4));
     assert.equal(result.qrAvailable,false);
     assert.doesNotMatch(JSON.stringify(result),/puk_|FACE1234|destinationProof|mobileLink|mobilePhone/);
+    assert.equal(JSON.stringify(result).includes(initialWa),false);
+    assert.equal(JSON.stringify(result).includes(first.destinationProof),false);
+    assert.equal((await (await call()).json()).phoneSuffix,initialWa.slice(-4));
+    const [initialRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+    const authorized=record.openReceipt(initialRow);
+    if (initialAlternate) assert.equal(authorized.destination.initialAuthorization.destinationProof,first.destinationProof);
     assert.equal((await call(request)).status,409);
     assert.equal((await call(undefined,false,base,"?pdf=1")).status,409);
     await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
@@ -263,12 +309,12 @@ for (const redirected of [false,true]) test(redirected
       assert.match(query.headers.get("cache-control"),/no-store/);
       const info=await query.json();
       assert.equal(info.canSend,true);
-      assert.equal(info.suffix,initial.phone.slice(-4));
+      assert.equal(info.suffix,initialWa.slice(-4));
       assert.equal(JSON.stringify(info).includes(initial.phone),false);
       const edit={proof:info.proof,phone:"3000000002",confirmed:true};
       assert.equal((await manage(edit,"https://example.invalid")).status,403);
       assert.equal((await manage({...edit,phone:"300000000"})).status,400);
-      assert.equal((await manage({...edit,phone:initial.phone.slice(-10)})).status,400);
+      assert.equal((await manage({...edit,phone:initialWa.slice(-10)})).status,400);
       assert.equal((await manage({...edit,confirmed:false})).status,400);
       assert.equal((await manage({...edit,clienteTelefono:edit.phone})).status,400);
       assert.equal((await manage({...edit,otp:"000000"})).status,400);
@@ -304,7 +350,16 @@ for (const redirected of [false,true]) test(redirected
       assert.equal(saved.destination.phone,"+57"+edit.phone);
       assert.equal(saved.destination.changes[0].analystId,22);
       assert.equal(saved.destination.changes[0].previousFaceHash,digest("veriface:FACE123456789000"));
+      assert.deepEqual(saved.destination.initialAuthorization,authorized.destination.initialAuthorization);
       assert.equal(saved.snapshot.clienteTelefono,draft.payload.clienteTelefono);
+      const exhausted=await (await manage()).json();
+      assert.equal(exhausted.canSend,false);
+      assert.equal(exhausted.reason,evidence.aucoFaceLimitMessage);
+      assert.equal(exhausted.proof,"");
+      await assert.rejects(evidence.writeReceipt(adapter,live,"FACE_RESERVED",{...saved,face:undefined}),/AUCO_FACE_LIMIT/);
+      assert.deepEqual((await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"'))[0],live);
+      assert.equal(await evidence.aucoFaceLimitReached(adapter,draft.id),true);
+      assert.deepEqual(events,["identity","replacement"]);
       const [unchanged]=await adapter.$queryRawUnsafe('SELECT * FROM "CreditoBorrador"');
       assert.deepEqual(unchanged.payload,JSON.parse(JSON.stringify(draft.payload)));
       assert.notEqual(saved.destination.reference,live.processUuid);
@@ -503,6 +558,13 @@ for (const redirected of [false,true]) test(redirected
     assert.equal(completed.signed,true);
     assert.equal(completed.identityApproved,true);
     assert.equal(completed.state,"SIGNED");
+    assert.equal(completed.phoneSuffix,initialWa.slice(-4));
+    const [finalRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
+    const signedReceipt=record.openReceipt(finalRow);
+    assert.equal(signedReceipt.phone,initial.phone);
+    assert.deepEqual(signedReceipt.snapshot,authorized.snapshot);
+    assert.deepEqual(signedReceipt.destination,authorized.destination);
+    assert.equal(await evidence.aucoFaceLimitReached(adapter,draft.id),false);
     const pdf=await call(undefined,false,base,"?pdf=1");
     assert.equal(pdf.status,200);
     assert.equal(pdf.headers.get("content-type"),"application/pdf");

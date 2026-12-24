@@ -6,7 +6,7 @@ import prisma from "@/lib/prisma";
 import { createAucoCreditClient, type AucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, writeReceipt } from "./evidence";
+import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, hasAlerts, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, writeReceipt } from "./evidence";
 import { signatureLayout } from "./folio";
 import type { Prepared } from "./flow";
 import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
@@ -20,7 +20,7 @@ const openDraft = `d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND 
   AND NOT EXISTS(SELECT 1 FROM public."FirmaSeguroProcess" x WHERE x."draftId"=d.id)
   AND NOT EXISTS(SELECT 1 FROM public."FirmaSeguroDraftDispatch" x WHERE x."draftId"=d.id)`;
 type Redirect = NonNullable<Receipt["folioRedirect"]>;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string };
+type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string; faceReservations: number };
 const unavailable = (reason = "Solo se puede cambiar el WhatsApp de un folio que AUCO confirma pendiente de firma.") =>
   ({ available: false as const, reason });
 const changed = () => new FolioRedirectError("La solicitud cambió o AUCO no confirmó un folio pendiente. Actualiza el expediente.");
@@ -97,12 +97,13 @@ async function inspect(id: number) {
   if (!keys.whatsapp) return unavailable();
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d.xmin::text AS "draftVersion"
+      d.payload, d.xmin::text AS "draftVersion", ${aucoFaceReservationCountSql('p."draftId"')} AS "faceReservations"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND ${openDraft} AND p.state='SIGN_PENDING' AND p."creditoId" IS NULL
       AND p."faceHash" IS NOT NULL AND p."docHash" IS NOT NULL AND p."completedAt" IS NULL
       AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL`, id);
   if (!row?.sealed || !row.faceHash || !row.docHash) return unavailable();
+  if (row.faceReservations >= AUCO_FACE_RESERVATION_LIMIT) return unavailable(aucoFaceLimitMessage);
   const receipt = openReceipt(row);
   const input = providerInput(row, receipt);
   const deadline = receipt.startedAt + 86_400_000;
@@ -176,6 +177,7 @@ async function saveRedirect(row: Row, version: string, state: "REVIEW" | "FACE_R
           AND p.state=$10 AND p."creditoId" IS NULL AND p."completedAt" IS NULL
           AND p."faceHash"=$11 AND p."docHash"=$12 AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
           AND ($13::bigint IS NULL OR clock_timestamp()<to_timestamp($13::double precision/1000))
+          AND ($3::text='SIGN_PENDING' OR ${aucoFaceReservationCountSql('p."draftId"')}<${AUCO_FACE_RESERVATION_LIMIT})
         RETURNING p.*
       ), audited AS (
         INSERT INTO public."AucoFactoryAudit" ("draftId",revision,state)
@@ -244,7 +246,7 @@ export async function redirectAucoFolio(id: number, actor: number, proof: string
     const next: Receipt = { actorId: actor, startedAt: now, contactAuthorizedAt: now, channel: "whatsapp",
       fingerprint: receipt.fingerprint, snapshot: receipt.snapshot, documentNumber: receipt.documentNumber,
       fullName: receipt.fullName, email: receipt.email, phone: receipt.phone,
-      destination: { phone: newPhone, reference, changes: [...(receipt.destination?.changes ?? []), {
+      destination: { ...receipt.destination, phone: newPhone, reference, changes: [...(receipt.destination?.changes ?? []), {
         at: now, analystId: actor, previousPhone: input.phone, previousReference: input.reference,
         previousActorId: receipt.actorId, previousContactAt: receipt.contactAuthorizedAt, previousFaceHash: prior.faceHash,
       }] }, folioRedirect: { ...transfer, status: "CANCELLED", cancelledAt: now },
