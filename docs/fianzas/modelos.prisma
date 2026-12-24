@@ -1,0 +1,237 @@
+// Propuesta de revisión, sin conexión, generador ni activación.
+// Los tres primeros modelos proyectan entidades existentes. Ver PERSISTENCIA.md.
+datasource db {
+  provider = "postgresql"
+}
+
+model Usuario {
+  id Int @id @default(autoincrement())
+
+  permisoFianza     FianzaPermiso?
+  operacionesFianza FianzaOperacion[]
+}
+
+model Credito {
+  id Int @id @default(autoincrement())
+
+  coberturaFianza FianzaCobertura?
+}
+
+model CreditoAbono {
+  id        Int @id @default(autoincrement())
+  creditoId Int
+
+  aplicacionFianza FianzaAplicacionAbono?
+
+  @@unique([id, creditoId])
+}
+
+enum FianzaFondoId {
+  CENTRAL_COP
+}
+
+enum FianzaTipoOperacion {
+  CONCEDER_PERMISO
+  REVOCAR_PERMISO
+  CERTIFICAR
+  SUSPENDER
+  APORTAR
+  EJECUTAR
+  REINTEGRAR
+  GESTIONAR_LIBERACION
+}
+
+enum FianzaEstadoRecuperacion {
+  MORA_FIANZA
+  RECUPERADO_FIANZA
+}
+
+enum FianzaEstadoLiberacion {
+  PENDIENTE
+  EN_PROCESO
+  REVISION
+  COMPLETADA
+}
+
+// Proyección mutable de la última autorización, denegada por defecto.
+model FianzaPermiso {
+  usuarioId   Int       @id
+  operacionId String    @unique @db.Uuid
+  activo      Boolean   @default(false)
+  venceAt     DateTime? @db.Timestamptz(6)
+  version     Int       @default(1)
+  usuario     Usuario   @relation(fields: [usuarioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  operacion   FianzaOperacion @relation(fields: [operacionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
+// Solo admite una fila. La falta de certificación vigente impide ejecutar.
+model FianzaFondo {
+  id              FianzaFondoId @id
+  certificacionId String?       @unique @db.Uuid
+  saldoCentavos   BigInt        @default(0)
+  versionLibro    BigInt        @default(0)
+  certificacion   FianzaCertificacion? @relation(fields: [certificacionId], references: [operacionId], onDelete: Restrict, onUpdate: Restrict)
+  movimientos     FianzaMovimiento[]
+}
+
+// Cabecera inmutable y clave estable para solicitudes repetidas.
+model FianzaOperacion {
+  id                   String   @id @db.Uuid
+  tipo                 FianzaTipoOperacion
+  idempotencyKey       String   @unique @db.VarChar(128)
+  requestHash          String   @db.Char(64)
+  usuarioId            Int
+  motivo               String   @db.VarChar(300)
+  antes                Json
+  despues              Json
+  createdAt            DateTime @default(now()) @db.Timestamptz(6)
+  liberacionCreditoId  Int?
+  usuario              Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  liberacion           FianzaLiberacion? @relation(fields: [liberacionCreditoId], references: [creditoId], onDelete: Restrict, onUpdate: Restrict)
+  permisoVigente       FianzaPermiso?
+  certificacion        FianzaCertificacion?
+  movimiento           FianzaMovimiento?
+  ejecucion            FianzaEjecucion?
+  aplicacion           FianzaAplicacionAbono?
+
+  @@index([usuarioId, createdAt])
+  @@index([tipo, createdAt])
+  @@index([liberacionCreditoId, createdAt])
+}
+
+// Una nueva revisión conserva la certificación anterior.
+model FianzaCertificacion {
+  operacionId               String   @id @db.Uuid
+  corteAt                   DateTime @db.Timestamptz(6)
+  venceAt                   DateTime @db.Timestamptz(6)
+  revision                  Int
+  versionLibro              BigInt
+  referenciaSoporte         String   @db.VarChar(180)
+  huellaSoporte             String   @db.Char(64)
+  huellaCorte               String   @db.Char(64)
+  documentadoCentavos       BigInt
+  estimadoCentavos          BigInt
+  retenidoPagosCentavos     BigInt
+  creditosRetenidosPagos    Int
+  retenidoAliadosCentavos   BigInt
+  creditosRetenidosAliados  Int
+  ejecutadoCentavos         BigInt
+  reintegradoCentavos       BigInt
+  disponibleCustodiaCentavos BigInt
+  saldoConciliadoCentavos   BigInt
+  operacion                 FianzaOperacion @relation(fields: [operacionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  fondoActual               FianzaFondo?
+  ejecuciones               FianzaEjecucion[]
+
+  @@unique([corteAt, revision])
+}
+
+// Un asiento por operación monetaria. El tipo de la operación determina el signo.
+model FianzaMovimiento {
+  operacionId            String @id @db.Uuid
+  fondoId                FianzaFondoId
+  versionLibro           BigInt
+  saldoAnteriorCentavos  BigInt
+  importeCentavos        BigInt
+  saldoPosteriorCentavos BigInt
+  operacion              FianzaOperacion @relation(fields: [operacionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  fondo                  FianzaFondo @relation(fields: [fondoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([fondoId, versionLibro])
+}
+
+model FianzaEjecucion {
+  operacionId          String   @id @db.Uuid
+  certificacionId      String   @db.Uuid
+  corteAt              DateTime @db.Timestamptz(6)
+  verificadoAt         DateTime @db.Timestamptz(6)
+  huellaVistaPrevia    String   @db.Char(64)
+  versionPermiso       Int
+  cantidadCreditos     Int
+  capitalCentavos      BigInt
+  interesesCentavos    BigInt
+  fianzaCentavos       BigInt
+  segurosCentavos      BigInt
+  otrosCentavos        BigInt
+  operacion            FianzaOperacion @relation(fields: [operacionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  certificacion        FianzaCertificacion @relation(fields: [certificacionId], references: [operacionId], onDelete: Restrict, onUpdate: Restrict)
+  coberturas           FianzaCobertura[]
+
+  @@index([certificacionId, corteAt])
+}
+
+// Un detalle inmutable por crédito durante toda su vida.
+model FianzaCobertura {
+  creditoId               Int    @id
+  ejecucionId             String @db.Uuid
+  estadoAnterior          String
+  diasMora                Int
+  huellaPlan              String @db.Char(64)
+  saldoContractualCentavos BigInt
+  capitalCarteraCentavos  BigInt
+  capitalCentavos         BigInt
+  interesesCentavos       BigInt
+  fianzaCentavos          BigInt
+  segurosCentavos         BigInt
+  otrosCentavos           BigInt
+  credito                 Credito @relation(fields: [creditoId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ejecucion               FianzaEjecucion @relation(fields: [ejecucionId], references: [operacionId], onDelete: Restrict, onUpdate: Restrict)
+  recuperacion            FianzaRecuperacion?
+
+  @@index([ejecucionId])
+}
+
+// Estado financiero interno de administración central, separado de Credito.estado.
+// En la gestión del aliado, el cliente sigue en mora mientras haya saldo por recuperar.
+// Solo el capital pendiente puede cambiar con los reintegros.
+model FianzaRecuperacion {
+  creditoId      Int      @id
+  estado         FianzaEstadoRecuperacion @default(MORA_FIANZA)
+  saldoCentavos  BigInt
+  version        Int      @default(0)
+  recuperadoAt   DateTime? @db.Timestamptz(6)
+  cobertura      FianzaCobertura @relation(fields: [creditoId], references: [creditoId], onDelete: Restrict, onUpdate: Restrict)
+  reintegros     FianzaAplicacionAbono[]
+  liberacion     FianzaLiberacion?
+
+  @@index([estado, creditoId])
+}
+
+// Un abono real solo puede originar un aporte ordinario o un reintegro, nunca ambos.
+model FianzaAplicacionAbono {
+  operacionId            String @id @db.Uuid
+  abonoId                Int    @unique
+  creditoId              Int
+  importeCentavos        BigInt
+  recuperacionId         Int?
+  versionRecuperacion    Int?
+  saldoAnteriorCentavos  BigInt?
+  saldoPosteriorCentavos BigInt?
+  operacion              FianzaOperacion @relation(fields: [operacionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  abono                  CreditoAbono @relation(fields: [abonoId, creditoId], references: [id, creditoId], onDelete: Restrict, onUpdate: Restrict)
+  recuperacion           FianzaRecuperacion? @relation(fields: [recuperacionId], references: [creditoId], onDelete: Restrict, onUpdate: Restrict)
+  liberacion             FianzaLiberacion?
+
+  @@unique([abonoId, creditoId])
+  @@unique([recuperacionId, versionRecuperacion])
+  @@unique([operacionId, creditoId])
+  @@index([creditoId])
+}
+
+// Pendiente de procesamiento hasta que se confirme el cierre y se verifiquen los demás bloqueos.
+model FianzaLiberacion {
+  creditoId           Int      @id
+  operacionCierreId   String   @unique @db.Uuid
+  estado              FianzaEstadoLiberacion @default(PENDIENTE)
+  intentos            Int      @default(0)
+  proximoIntentoAt    DateTime @default(now()) @db.Timestamptz(6)
+  reservaHasta        DateTime? @db.Timestamptz(6)
+  referenciaExterna   String?  @db.VarChar(180)
+  completadaAt        DateTime? @db.Timestamptz(6)
+  recuperacion        FianzaRecuperacion @relation(fields: [creditoId], references: [creditoId], onDelete: Restrict, onUpdate: Restrict)
+  cierre              FianzaAplicacionAbono @relation(fields: [operacionCierreId, creditoId], references: [operacionId, creditoId], onDelete: Restrict, onUpdate: Restrict)
+  eventos             FianzaOperacion[]
+
+  @@unique([operacionCierreId, creditoId])
+  @@index([estado, proximoIntentoAt])
+}

@@ -3,6 +3,15 @@ export async function register() {
     return;
   }
 
+  const { claimsPreproductionConfig, claimsPreproductionRequested } = await import("./lib/fianza-preproduction");
+  if (claimsPreproductionRequested()) {
+    if (!claimsPreproductionConfig()) {
+      throw new Error("La preproducción de reclamaciones requiere una base y un origen locales aislados.");
+    }
+    // Never start background workers or external integrations in this rehearsal.
+    return;
+  }
+
   if (process.env.NEXT_PHASE === "phase-production-build") {
     return;
   }

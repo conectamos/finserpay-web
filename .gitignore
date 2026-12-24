@@ -15,6 +15,11 @@
 /tmp/pdfs/
 /tmp/voice-identity-preview.private.json
 /tmp/voice-welcome-config.private.json
+/tmp/reclamaciones-afianzamos/
+/tmp/fianzas-preprod-*/
+/tmp/railway-cli/
+/tmp/fianza-import-native-*/
+/docs/fianzas/PREPRODUCCION.md
 
 # next.js
 /.next/

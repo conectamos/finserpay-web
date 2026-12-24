@@ -39,7 +39,7 @@ function Menu({ label, items }: {
         string
     ][];
 }) {
-    return <CentralDashboardMenu label={<>{label}<ChevronDown aria-hidden="true"/></>}>{items.map(([label, href]) => <Link key={href} href={href}>{label}</Link>)}</CentralDashboardMenu>;
+    return <CentralDashboardMenu label={<>{label}<ChevronDown aria-hidden="true"/></>}>{items.map(([label, href]) => <Link key={href} href={href} prefetch={href === "/dashboard/fianzas" ? false : undefined}>{label}</Link>)}</CentralDashboardMenu>;
 }
 function MovementChart({ data }: {
     data: AdminDashboardOverview;
@@ -95,7 +95,9 @@ export default function AdminCentralDashboard({ adminCentral, aliadoNombre, data
    <nav aria-label="Navegación principal" className={styles.navigation}><Link className={styles.active} aria-current="page" href="/dashboard">Inicio</Link>{adminCentral && isAdminRole(rolUsuario) && <Link href="/dashboard/aprobaciones/centro">Analistas</Link>}<Menu label="Operación" items={operation}/><Menu label="Cartera" items={[...(adminCentral ? [["Salud de cartera", carteraHref], ["Gestión de cartera", "/dashboard/aprobaciones/gestion-cartera"]] as [
             string,
             string
-        ][] : []), ["Detalle de mora", "/dashboard/cartera/detalle-mora"], ["Riesgo por referencia", "/dashboard/riesgo-referencia"], ...(adminCentral ? [["Recaudo por corte", "/dashboard/reportes/recaudo-por-corte"]] as [string, string][] : [])]}/><Menu label="Administración" items={administration}/>{adminCentral && <Menu label="Integraciones" items={[["Integraciones", "/dashboard/integraciones"], ["Enrolamiento iPhone", "/dashboard/integraciones/enrolamiento-iphone"], ["Liberar consultas", "/dashboard/datacredito/liberaciones"], ["Historial DataCrédito", "/dashboard/datacredito"], ["Equality Zero Touch", "/dashboard/equality"]]}/>}</nav>
+        ][] : []), ["Detalle de mora", "/dashboard/cartera/detalle-mora"],
+        ...(adminCentral && isAdminRole(rolUsuario) ? [["Ejecución de fianzas", "/dashboard/fianzas"]] as [string, string][] : []),
+        ["Riesgo por referencia", "/dashboard/riesgo-referencia"], ...(adminCentral ? [["Recaudo por corte", "/dashboard/reportes/recaudo-por-corte"]] as [string, string][] : [])]}/><Menu label="Administración" items={administration}/>{adminCentral && <Menu label="Integraciones" items={[["Integraciones", "/dashboard/integraciones"], ["Enrolamiento iPhone", "/dashboard/integraciones/enrolamiento-iphone"], ["Liberar consultas", "/dashboard/datacredito/liberaciones"], ["Historial DataCrédito", "/dashboard/datacredito"], ["Equality Zero Touch", "/dashboard/equality"]]}/>}</nav>
    <div className={styles.account}><AttentionNotificationBell /><Link href={carteraHref} className={styles.notification} aria-label={`${data.alertsCount} alertas de cartera`}><Bell aria-hidden="true"/>{data.alertsCount > 0 && <i />}</Link><CentralDashboardMenu summaryClassName={styles.profile} label={<><span className={styles.avatar}><UserRound aria-hidden="true" fill="currentColor"/></span><span>{nombreUsuario}<small>{rolUsuario.toUpperCase().includes("ADMIN") ? "Administrador" : rolUsuario}<ChevronDown aria-hidden="true"/></small></span></>}>{isAdminRole(rolUsuario) && <Link href="/dashboard/contrasena">Cambiar contraseña</Link>}<LogoutButton /></CentralDashboardMenu></div>
   </header>
   <main className={styles.main}><div className={styles.heading}><h1>{adminCentral ? "Panel central" : "Panel aliado"}</h1><DashboardFilters sedes={availableSedes} sede={selectedSede} month={data.monthKey} scopeLabel={adminCentral ? "Todas las sedes" : aliadoNombre} allies={allies} selectedAlly={selectedAlly}/></div>

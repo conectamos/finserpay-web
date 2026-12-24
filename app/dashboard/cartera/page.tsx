@@ -1,6 +1,8 @@
 import Link from "next/link";
+import type { ReactNode } from "react";
 import { resolveCreditAssignedAdministrator } from "@/lib/credit-assigned-seller";
 import { redirect } from "next/navigation";
+import { headers } from "next/headers";
 import type { Prisma } from "@/app/generated/prisma/client";
 import {
   Download,
@@ -27,6 +29,7 @@ import { resolveAllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { resolveCarteraAliadoId } from "@/lib/cartera-access";
 import { resolveCarteraDaysPastDue } from "@/lib/cartera-due-days";
 import { isExcludedCarteraCreditState } from "@/lib/cartera-export";
+import { localClaimsAppEnabled as claimsRegistryAppEnabled } from "@/lib/fianza-registry-http";
 import { normalizeCreditDevicePlatform } from "@/lib/credit-factory";
 import { resolveCapitalOriginal } from "@/lib/credit-capital";
 import { resolveCreditInformativeBalance } from "@/lib/credit-informative-balance";
@@ -40,6 +43,7 @@ import PortfolioCollectionBreakdown from "./portfolio-collection-breakdown";
 import PortfolioProfitBreakdown from "./portfolio-profit-breakdown";
 import { Badge, Button, Card, EmptyState, PageHeader, Select, StatusPill } from "@/app/_components/finser-ui";
 import FinserNavigation from "../_components/finser-navigation";
+import FianzaSelection, { FianzaCheckbox } from "./fianza-selection";
 import PortfolioCollections from "./portfolio-collections";
 import PortfolioTabs, { PortfolioCalculationLink } from "./portfolio-tabs";
 import styles from "./cartera.module.css";
@@ -612,6 +616,13 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
 
   const riskRows = [...overdueCredits]
     .sort((a, b) => b.diasMora - a.diasMora || b.saldoPendiente - a.saldoPendiente);
+  const withFianzaSelection = (table: ReactNode) => adminCentral && riskRows.length ? (
+    <FianzaSelection key={`${selectedAliadoId}-${selectedPlatform}`} creditIds={riskRows.map(({ id }) => id)}>
+      {table}
+    </FianzaSelection>
+  ) : table;
+  const claimsLink = adminCentral && claimsRegistryAppEnabled()
+    && claimsRegistryAppEnabled((await headers()).get("host"));
   const lastUpdatedLabel = new Intl.DateTimeFormat("es-CO", {
     day: "2-digit",
     hour: "2-digit",
@@ -640,6 +651,9 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
           actions={<>
             <ActionLink href={exportHref} icon={Download} label="Exportar Excel" />
             <ActionLink href="/dashboard/reportes/creditos" icon={FileText} label="Créditos" />
+            {claimsLink && <Link prefetch={false} className="fp-ui-button is-secondary" href="/dashboard/cartera/reclamaciones">
+              <FileText size={16} aria-hidden="true" /> Reclamaciones
+            </Link>}
             {adminCentral ? <ActionLink href="/dashboard/cartera/pausa-mensajes" icon={MessageSquareOff} label="Pausa de mensajes" /> : null}
           </>} />
         <Card className={styles.filters}>
@@ -773,7 +787,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                   </div>
                 </div>
 
-                <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora, desplaza para consultar todas las columnas">
+                {withFianzaSelection(<div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora, desplaza para consultar todas las columnas">
                   <table className={styles.table}>
                     <thead>
                       <tr>
@@ -796,6 +810,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                         riskRows.map((item) => (
                           <tr key={item.id} className="group border-b border-[var(--fp-border)] transition last:border-0">
                             <td className="sticky left-0 z-[1] px-4 py-3 align-top">
+                              {adminCentral ? <FianzaCheckbox creditId={item.id} /> : null}
                               <p className="font-bold leading-5 text-[#101828]">{item.clienteNombre}</p>
                               {warrantyCreditIds.has(item.id) ? (
                                 <StatusPill className="mt-1" tone="warning">En garantía</StatusPill>
@@ -859,7 +874,7 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                       )}
                     </tbody>
                   </table>
-                </div>
+                </div>)}
               </Card>
 
             </>

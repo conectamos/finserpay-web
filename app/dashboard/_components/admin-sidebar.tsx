@@ -76,6 +76,7 @@ function SidebarLink({
   return (
     <Link
       href={href}
+      prefetch={href === "/dashboard/fianzas" ? false : undefined}
       aria-current={active ? "page" : undefined}
       className={[
         "flex min-h-11 shrink-0 items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-semibold transition",
@@ -137,6 +138,7 @@ export default function AdminSidebar({
   const commissionWorkspace = activeHref === "/dashboard/comisiones" || activeHref.startsWith("/dashboard/comisiones/");
   const portfolioNavigation = activeHref === "/dashboard/cartera"
     || activeHref.startsWith("/dashboard/cartera/")
+    || activeHref === "/dashboard/fianzas"
     || activeHref === "/dashboard/riesgo-referencia"
     || activeHref === "/dashboard/reportes/recaudo-por-corte";
   const navGroups: NavGroup[] = analystNavigation ? [
@@ -205,6 +207,7 @@ export default function AdminSidebar({
               { href: "/dashboard/cartera", icon: PieChart, label: "Resumen" },
               ...(adminCentral ? [{ href: "/dashboard/aprobaciones/gestion-cartera", icon: ClipboardList, label: "Gestión de cartera" }] : []),
               { href: "/dashboard/cartera/detalle-mora", icon: BarChart3, label: "Detalle de mora" },
+              ...(adminCentral ? [{ href: "/dashboard/fianzas", icon: ShieldCheck, label: "Ejecución de fianzas" }] : []),
               { href: "/dashboard/riesgo-referencia", icon: BarChart3, label: "Riesgo por referencia" },
               ...(adminCentral ? [{ href: "/dashboard/reportes/recaudo-por-corte", icon: CalendarDays, label: "Recaudo por corte" }] : []),
             ] }]

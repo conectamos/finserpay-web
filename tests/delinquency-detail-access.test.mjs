@@ -13,6 +13,8 @@ const central = { nombre: "Central", rolNombre: "ADMIN", aliadoAccesoCodigo: "FI
 const ally = { nombre: "Aliado", rolNombre: "ADMIN", aliadoAccesoCodigo: "JG", aliadoAccesoId: 7, aliadoAccesoNombre: "JG COMPANY" };
 const allies = [{ id: 7, nombre: "JG COMPANY", codigo: "JG" }, { id: 8, nombre: "Otro aliado", codigo: "OTRO" }];
 const Empty = () => null;
+const FianzaSelection = () => null;
+const FianzaCheckbox = () => null;
 const styles = new Proxy({}, { get: (_, name) => String(name) });
 function load(file, dependencies) {
   const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -46,6 +48,7 @@ function harness(session = ally) {
     "@/lib/credit-display-number-server": { getCreditDisplayNumbers: async ids => { calls.numbers.push([...ids]); return new Map([[21, "0100000021"]]); } },
     "@/lib/dashboard-delinquency-view": { exportDashboardDelinquencyWorkbook: async (detail, permission) => { calls.workbook.push({ detail, permission }); return Buffer.from("fixture XLSX"); } },
     "./delinquency-workspace": { default: Empty },
+    "../fianza-selection": { default: FianzaSelection, FianzaCheckbox },
     "./mora.module.css": { default: styles },
   };
   const data = { getDelinquencyDetailData: async (aliadoId, viewingCentral) => {
@@ -108,6 +111,19 @@ test("consultar otro aliado actualiza cifras, líderes y enlaces con el mismo al
   const response = await f.get("?aliadoId=8");
   assert.equal(response.status, 200);
   assert.deepEqual(f.calls.workbook[0].detail, second.props.detail);
+});
+
+test("solo el central puede iniciar una simulación desde la mora de una sede o vendedor", async () => {
+  for (const actor of [central, ally]) {
+    for (const [tipo, grupo] of [["sede", "sede:70"], ["vendedor", "vendedor:2"]]) {
+      const tree = nodes(await harness(actor).render({ aliadoId: "7", tipo, grupo }));
+      const selected = tree.filter(node => node.type === FianzaSelection);
+      const checks = tree.filter(node => node.type === FianzaCheckbox);
+      assert.equal(selected.length, actor === central ? 1 : 0);
+      if (actor === central) assert.deepEqual([...selected[0].props.creditIds], [21]);
+      assert.deepEqual(checks.map(node => node.props.creditId), actor === central ? [21] : []);
+    }
+  }
 });
 
 test("drilldown devuelve sólo créditos del grupo de su scope con número visible; grupo ajeno404", async () => {

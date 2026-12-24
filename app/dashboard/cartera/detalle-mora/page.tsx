@@ -1,4 +1,6 @@
 import Link from "next/link";
+import type { ReactNode } from "react";
+import FianzaSelection, { FianzaCheckbox } from "../fianza-selection";
 import { X } from "lucide-react";
 import { notFound, redirect } from "next/navigation";
 import { Button, Card, Select } from "@/app/_components/finser-ui";
@@ -43,6 +45,11 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
     ? credits.filter(credit => (requestedType === "sede" ? credit.sedeKey : credit.sellerKey) === selectedGroup.key)
     : [];
   const displayNumbers = selectedGroup ? await getCreditDisplayNumbers(selectedCredits.map(credit => credit.id)) : new Map<number, string>();
+  const withFianzaSelection = (table: ReactNode) => scope.adminCentral && selectedCredits.length ? (
+    <FianzaSelection creditIds={selectedCredits.map(credit => credit.id)}>
+      {table}
+    </FianzaSelection>
+  ) : table;
   const creditLinks = Object.fromEntries([
     ...detail.sites.map(group => [group.key, `${delinquencyDetailHref(scope.aliadoId, { type: "sede", key: group.key })}#creditos-en-mora`]),
     ...detail.sellers.map(group => [`seller:${group.key}`, `${delinquencyDetailHref(scope.aliadoId, { type: "vendedor", key: group.key })}#creditos-en-mora`]),
@@ -97,7 +104,7 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
                   Cerrar detalle
                 </Link>
               </div>
-              <div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora del grupo">
+              {withFianzaSelection(<div className={styles.tableScroll} role="region" tabIndex={0} aria-label="Créditos en mora del grupo">
                 <table className={styles.creditTable} role="table">
                   <thead role="rowgroup">
                     <tr role="row">
@@ -111,6 +118,7 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
                       <tr key={credit.id} role="row">
                         <th scope="row" role="rowheader">
                           <span className={styles.mobileLabel} aria-hidden="true">Número de crédito</span>
+                          {scope.adminCentral && <FianzaCheckbox creditId={credit.id} />}
                           {displayNumbers.get(credit.id) || credit.folio}
                         </th>
                         <td role="cell" className={styles.creditCustomer}>
@@ -139,7 +147,7 @@ export default async function DelinquencyDetailPage({ searchParams }: { searchPa
                     )}
                   </tbody>
                 </table>
-              </div>
+              </div>)}
             </Card>
           ) : null}
         </DelinquencyWorkspace>

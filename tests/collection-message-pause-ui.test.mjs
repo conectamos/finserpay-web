@@ -189,6 +189,8 @@ test("the real Cartera page exposes the management link only to the central admi
     const Page = load("app/dashboard/cartera/page.tsx", {
       "react/jsx-runtime": jsx, "next/link": { default: props => jsx.jsx("a", props) },
       "next/navigation": { redirect: () => { throw new Error("Unexpected redirect"); } },
+      "next/headers": { headers: async () => new Headers() },
+      "@/lib/fianza-registry-http": { localClaimsAppEnabled: () => false },
       "lucide-react": new Proxy({}, { get: () => icon }), "@/app/_components/finser-ui": ui,
       "@/lib/prisma": { default: { aliado: { findMany: async () => [{ id: 1, codigo: "ALLY", nombre: "Aliado de prueba" }] },
         credito: { findMany: async () => [] }, gastoCartera: { findMany: async () => [] } } },
@@ -217,6 +219,7 @@ test("the real Cartera page exposes the management link only to the central admi
       "./portfolio-profit-breakdown": { default: () => null }, "./portfolio-collections": { default: () => null },
       "./portfolio-collection-breakdown": { default: () => null },
       "./portfolio-tabs": { default: props => props.summary, PortfolioCalculationLink: () => null },
+      "./fianza-selection": { default: props => props.children, FianzaCheckbox: () => null },
       "./cartera.module.css": styles,
     }).default;
     const html = renderToStaticMarkup(await Page({}));

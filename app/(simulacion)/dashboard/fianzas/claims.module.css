@@ -1,0 +1,40 @@
+.sheet, .form, .label, .checks {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 12px;
+}
+
+.sheet, .form { gap: 16px; }
+.sheet span { font-size: .83rem; }
+.sheet dl { margin: 0; }
+.sheet dd { white-space: normal; overflow-wrap: anywhere; }
+.form > button { justify-self: start; }
+.label, .checks { font-size: .875rem; gap: 8px; }
+.label, .checks legend { font-weight: 600; }
+.label select, .label input { font-weight: 400; width: 100%; min-width: 0; }
+.label small { font-size: .8rem; color: var(--fp-muted); font-weight: 400; }
+
+.checks legend { padding: 0 0 8px; }
+.checks label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  cursor: pointer;
+}
+.checks input {
+  flex: none;
+  accent-color: var(--fp-graphite);
+  width: 18px;
+  height: 18px;
+}
+
+.history { margin-top: 12px; display: grid; gap: 16px; font-size: .875rem; }
+.summary, .history { overflow-wrap: anywhere; }
+.history p { margin-top: 4px; }
+
+@media (max-width: 600px) {
+  .form > button { width: 100%; }
+  .checks label { min-height: 36px; }
+}

@@ -31,6 +31,10 @@ const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", 
   "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
 });
 const PortfolioTabs = portfolioTabsModule.default;
+const fianzaSelection = load("../app/dashboard/cartera/fianza-selection.tsx", {
+  "@/app/_components/finser-ui": ui, "next/link": { default: Link },
+  "@/lib/fianzas-simulation": load("../lib/fianzas-simulation.ts"),
+});
 
 function credit(id, firstDue, { ally = 1, paid = false, platform = "IPHONE" } = {}) {
   const capital = 1_000_000 + id * 1_000;
@@ -63,6 +67,8 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
   const dependencies = {
     ...modules, "react/jsx-runtime": jsxRuntime, "next/link": { default: Link },
     "next/navigation": { redirect() { throw new Error("Unexpected redirect"); } },
+    "next/headers": { headers: async () => new Headers() },
+    "@/lib/fianza-registry-http": { localClaimsAppEnabled: () => false },
     "lucide-react": new Proxy({}, { get: () => Icon }), "@/lib/prisma": { default: prisma },
     "@/lib/credit-assigned-seller": { resolveCreditAssignedAdministrator: () => null },
     "@/lib/dashboard-access": { requireAdminDashboardAccess: async () => ({ session: {
@@ -78,6 +84,7 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
     "../_components/finser-navigation": { default: props => { calls.navigation.push(props); return null; } },
     "./cartera.module.css": { default: styles },
     "./portfolio-tabs": portfolioTabsModule,
+    "./fianza-selection": fianzaSelection,
     "./portfolio-collections": { default: () => null },
     "./portfolio-profit-breakdown": { default: props => { calls.profit.push(props); return null; } },
     "./portfolio-collection-breakdown": { default: () => null },
@@ -90,7 +97,7 @@ async function render({ central = false, rows = fixtures(), params = {} } = {}) 
   return { element, html, calls };
 }
 
-const forbidden = /Cartera al d[ií]a|Cartera en mora|Recuperado|Detalle financiero|Inversión acumulada|Capital comprometido|Ganancia estimada|Saldo por cobrar|Saldo total|Gestión de cobranza/;
+const forbidden = /Cartera al d[ií]a|Cartera en mora|Recuperado|Detalle financiero|Inversión acumulada|Capital comprometido|Ganancia estimada|Saldo por cobrar|Saldo total|Gestión de cobranza|MORA[ _]FIANZA|Mora Fianza|RECUPERADO[ _]FIANZA|Reclamaciones de fianza|Ejecución de fianzas/;
 const treePayload = tree => JSON.stringify(tree, (key, value) => key === "_owner" ? undefined : typeof value === "function" ? `[${value.name}]` : value);
 const tabs = tree => nodes(tree, node => node.type === PortfolioTabs)[0]?.props;
 const summary = tree => tabs(tree)?.summary ?? tree;
@@ -180,6 +187,18 @@ test("central conserva tarjetas, Detalle financiero, tasas y saldos de los tres 
   }
 });
 
+test("la selección de fianzas solo recibe los créditos en mora visibles para el administrador central", async () => {
+  for (const central of [true, false]) {
+    const { element, html } = await render({ central, params: { aliadoId: "1", adminCentral: "true" } });
+    const selections = nodes(summary(element), node => node.type === fianzaSelection.default);
+    const checkboxes = nodes(summary(element), node => node.type === fianzaSelection.FianzaCheckbox);
+    assert.equal(selections.length, central ? 1 : 0);
+    if (central) assert.deepEqual(plain(selections[0].props.creditIds), [3, 2, 1]);
+    assert.deepEqual(checkboxes.map(node => node.props.creditId), central ? [3, 2, 1] : []);
+    assert.equal(html.includes("EJECUTAR FIANZA · Simulación"), central);
+  }
+});
+
 test("las tablas vacías ajustan colspan a las columnas autorizadas", async () => {
   for (const central of [false, true]) {
     const { element, html } = await render({ central, rows: [] });
@@ -190,6 +209,7 @@ test("las tablas vacías ajustan colspan a las columnas autorizadas", async () =
     assert.equal(cells.length, 1);
     assert.equal(cells[0].props.colSpan, columns);
     assert.match(html, /No hay créditos en mora para mostrar/);
+    assert.doesNotMatch(html, /EJECUTAR FIANZA/);
   }
 });
 

@@ -26,6 +26,10 @@ const portfolioTabsModule = load("../app/dashboard/cartera/portfolio-tabs.tsx", 
  "@/app/_components/finser-ui": ui, "./cartera.module.css": { default: styles },
 });
 const PortfolioTabs = portfolioTabsModule.default;
+const fianzaSelection = load("../app/dashboard/cartera/fianza-selection.tsx", {
+ "@/app/_components/finser-ui": ui, "next/link": { default: Link },
+ "@/lib/fianzas-simulation": load("../lib/fianzas-simulation.ts"),
+});
 const PortfolioProfitBreakdown = load("../app/dashboard/cartera/portfolio-profit-breakdown.tsx", {
  "@/app/_components/finser-ui": ui,
  "./cartera.module.css": { default: styles },
@@ -54,13 +58,15 @@ function credit(id,{paid=false,historical=false,late=false,ally=1,platform="IPHO
  const capital=historical?1_000_000:2_000_000,total=capital*1.2;
  return {id,folio:`QA-${id}`,clienteNombre:`Cliente ${id}`,clienteDocumento:String(id),estado:annulled?"ANULADO":"ACTIVO",referenciaEquipo:`Equipo ${id}`,equipoMarca:platform==="IPHONE"?"Apple":"Samsung",contratoSnapshot:{equipo:{plataforma:platform}},cuotaInicial:0,saldoBaseFinanciado:capital,valorEquipoTotal:capital,valorFianza:0,valorInteres:capital*.2,montoCredito:total,valorCuota:total,plazoMeses:1,frecuenciaPago:"MENSUAL",fechaPrimerPago:late?"2026-09-01":"2026-10-26",fechaProximoPago:late?"2026-09-01":"2026-10-26",pazYSalvoEmitidoAt:paid?now:null,abonos:paid?[{valor:total,fechaAbono:now}]:historical?[]:[{valor:200_000,fechaAbono:now}],sede:{nombre:"Sede",aliado:allies[ally-1]},liquidacionAliadoCredito:historical?null:{valorPagar:paid?1_700_000:1_800_000,valorIntermediacion:paid?300_000:200_000,estado:"PAGADO",liquidacion:{estado:"PAGADA",saldoNeto:100}},vendedor:null};
 }
-async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
+async function render({rows,params={},central=true,ownAlly=1,warranties=[],claimRegistry=false,host="127.0.0.1:3000"}={}){
  const calls={};const captured={};let navigation;
  const fits=(row,where)=>!where||(!where.sede||row.sede.aliado.id===where.sede.aliadoId)&&(!where.id||where.id.in.includes(row.id))&&(!where.AND||where.AND.every(w=>fits(row,w)));
  const prisma={aliado:{findMany:async()=>central?allies:allies.filter(x=>x.id===ownAlly)},credito:{findMany:async args=>{if(args.include)calls.credit=args;return rows.filter(r=>fits(r,args.where));}},gastoCartera:{findMany:async args=>{calls.expense=args;return [{valor:100_000}];}}};
  const deps={
   ...modules, "react/jsx-runtime":jsxRuntime, "next/link":{default:Link},
   "next/navigation":{redirect:()=>{throw Error("redirect");}}, "lucide-react":new Proxy({},{get:()=>Icon}),
+  "next/headers":{headers:async()=>new Headers({host})},
+  "@/lib/fianza-registry-http":{localClaimsAppEnabled:(h)=>claimRegistry&&(h===undefined||h==="127.0.0.1:3000")},
   "@/lib/prisma":{default:prisma}, "@/lib/credit-assigned-seller":{resolveCreditAssignedAdministrator:()=>null},
   "@/lib/dashboard-access":{requireAdminDashboardAccess:async()=>({session:{aliadoAccesoCodigo:central?"FINSERPAY":"UNO",aliadoAccesoId:ownAlly,nombre:"Prueba",rolNombre:"ADMIN"}})},
   "@/lib/credit-display-number-server":{getCreditDisplayNumbers:async()=>new Map(),withCreditDisplayNumber:x=>x},
@@ -73,6 +79,7 @@ async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
   "@/lib/aliados":{ALIADO_FINSER_PAY:{codigo:"FINSERPAY"},ensureAliadoSchema:async()=>{},isFinserPayCentralAlly:x=>x==="FINSERPAY",resolveRedescuentoPercentageByPlatform:(ally,platform)=>platform==="IPHONE"?ally.redescuentoIphonePorcentaje:ally.redescuentoAndroidPorcentaje},
   "@/app/_components/finser-ui":ui, "../_components/finser-navigation":{default:props=>{navigation=props;return jsxRuntime.jsx(FinserNavigation,props);}},
   "./cartera.module.css":{default:styles}, "./portfolio-tabs":portfolioTabsModule,
+  "./fianza-selection":fianzaSelection,
   "./portfolio-collections":{default:PortfolioCollections}, "./portfolio-profit-breakdown":{default:props=>{Object.assign(captured,props);return jsxRuntime.jsx(PortfolioProfitBreakdown,props);}},
   "./portfolio-collection-breakdown":{default:props=>{calls.collectionBreakdown=props.breakdown;return jsxRuntime.jsx(PortfolioCollectionBreakdown,props);}},
  };
@@ -83,6 +90,19 @@ async function render({rows,params={},central=true,ownAlly=1,warranties=[]}={}){
  return {captured,calls,html,element,navigation,summary:panels?.summary??element,financial:panels?.financial,investment:findMetric(panels?.financial??element,"Inversión acumulada")};
 }
 const fixtures=()=>[credit(1),credit(2,{paid:true}),credit(3,{historical:true,late:true,ally:2,platform:"ANDROID"}),credit(4,{annulled:true})];
+
+test("Cartera enlaza las reclamaciones cuando la instalación local está habilitada para el administrador central", async () => {
+  const rows = fixtures();
+  const href = 'href="/dashboard/cartera/reclamaciones"';
+  for (const options of [
+    { claimRegistry: true, central: false },
+    { claimRegistry: true, host: "finserpay.example" },
+    { claimRegistry: false },
+  ]) {
+    assert.ok(!(await render({ rows, ...options })).html.includes(href));
+  }
+  assert.ok((await render({ rows, claimRegistry: true })).html.includes(href));
+});
 
 test("las garantías abiertas se muestran con los filtros de Cartera, incluyendo créditos al día",async()=>{
  const rows=[credit(1),credit(2,{late:true}),credit(3,{platform:"ANDROID"}),credit(4,{ally:2}),credit(5,{annulled:true})];
@@ -312,7 +332,7 @@ test("central recibe navegación de cartera, exportación filtrada y acciones fi
  const rendered=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
  assert.deepEqual({...rendered.navigation},{admin:true,variant:"requests",activeSection:"portfolio",adminCentral:true,originalWordmark:true,nombreUsuario:"Prueba",rolUsuario:"ADMIN"});
  const links=linksIn(rendered.html);
- for (const href of ["/dashboard/cartera","/dashboard/cartera/detalle-mora","/dashboard/riesgo-referencia","/dashboard/financiero/cartera","/dashboard/financiero/cartera/detalle"]) {
+ for (const href of ["/dashboard/cartera","/dashboard/cartera/detalle-mora","/dashboard/fianzas","/dashboard/riesgo-referencia","/dashboard/financiero/cartera","/dashboard/financiero/cartera/detalle"]) {
   assert.ok(links.includes(href),`Acceso vigente: ${href}`);
  }
  assert.ok(links.includes("/api/dashboard/cartera/export?aliadoId=1&plataforma=IPHONE"));
@@ -334,6 +354,7 @@ test("aliado conserva su Excel y navegación sin recibir acciones ni informació
  assert.ok(links.includes("/dashboard/cartera/detalle-mora"));
  assert.ok(!links.includes("/dashboard/reportes/recaudo-por-corte"));
  assert.ok(!links.includes("/dashboard/financiero/cartera"));
+ assert.ok(!links.includes("/dashboard/fianzas"));
  assert.ok(!links.includes("/dashboard/financiero/cartera/detalle"));
  assert.doesNotMatch(rendered.html,/PUSH_DE_PRUEBA|WHATSAPP_DE_PRUEBA|BLOQUEO_DE_PRUEBA|Ganancia estimada|Saldo por cobrar/);
  assert.equal(nodes(rendered.element,node=>node.type===ui.Select&&node.props.name==="aliadoId").length,0);

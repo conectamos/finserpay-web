@@ -17,7 +17,7 @@ import {
   ensureFinserPayCentralAdmin,
 } from "@/lib/aliados";
 
-export async function getSessionUser(options: { allowApprovalAnalyst?: boolean; preferApprovalAccess?: boolean } = {}) {
+export async function getSessionUser(options: { allowApprovalAnalyst?: boolean; preferApprovalAccess?: boolean; readOnly?: boolean } = {}) {
   const cookieStore = await cookies();
   const regularToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   const analystToken = options.allowApprovalAnalyst
@@ -39,8 +39,11 @@ export async function getSessionUser(options: { allowApprovalAnalyst?: boolean; 
 
   if (!session || (usingAccessCookie && !approvalAccessGrantId)) return null;
 
-  await ensureAliadoSchema(prisma);
-  await ensureFinserPayCentralAdmin(prisma);
+  // Read-only reports must fail closed if the installation is incomplete.
+  if (!options.readOnly) {
+    await ensureAliadoSchema(prisma);
+    await ensureFinserPayCentralAdmin(prisma);
+  }
 
   const user = await prisma.usuario.findUnique({
     where: { id: session.userId },
