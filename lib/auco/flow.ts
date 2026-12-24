@@ -184,7 +184,9 @@ export async function transition(input:{
     if (receipt.manualFace) {
       // A resolved webhook alone cannot authorize either dispatch or delivery.
       // Re-read the same manual decision and bind its proof to the sealed receipt.
-      const proof = await readProvider(ports.api.inspectManualFace({ ...person, code: receipt.face }));
+      const { eventKey, captureBlockKey } = receipt.manualFace;
+      const proof = await readProvider(ports.api.inspectManualFace({ ...person, code: receipt.face },
+        captureBlockKey !== undefined ? { eventKey, captureBlockKey } : undefined));
       if (matchesManualFace(row, receipt, proof)) return true;
       if (row.state !== "REVIEW") await move("REVIEW");
       return false;

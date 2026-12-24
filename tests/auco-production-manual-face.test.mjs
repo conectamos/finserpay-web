@@ -500,6 +500,50 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     }
   });
 
+  await t.test("un revisor omitido se vincula al bloqueo técnico y al aviso manual en el mismo proceso", async t => {
+    const captureBlockKey = hooks.captureBlockKey(faceHash, true);
+    const inspect = api.inspectManualFace;
+    const contexts = [];
+    t.mock.method(api, "inspectManualFace", async (input, notice) => {
+      const proof = await inspect(input);
+      const bound = notice?.eventKey === manualKey && notice?.captureBlockKey === captureBlockKey;
+      contexts.push(bound);
+      return bound ? { ...proof, captureBlockKey } : null;
+    });
+
+    const prior = await setup("BLOCKED");
+    await post(manual);
+    const pending = await current();
+    const result = openReceipt(pending);
+    assert.equal(pending.state, "SIGN_PENDING");
+    assert.equal(result.manualFace.captureBlockKey, captureBlockKey);
+    assert.equal(result.manualFace.eventKey, manualKey);
+    assert.equal(result.manualFace.sourceRevision, prior.revision);
+    assert.ok(contexts.length >= 2 && contexts.every(Boolean));
+    assert.equal(record.matchesManualFace(pending, result, decision), false);
+    assert.equal(sends, 1);
+    await recheck();
+    assert.equal(sends, 1);
+    finished = true;
+    await post({ code: signature.code, status: "FINISH" });
+    assert.equal((await current()).state, "SIGNED");
+    assert.equal(openReceipt(await current()).manualFace.captureBlockKey, captureBlockKey);
+    assert.ok(contexts.every(Boolean));
+
+    for (const state of ["FACE_PENDING", "REVIEW"]) {
+      await setup(state);
+      await post(manual);
+      assert.equal(sends, 0);
+      assert.equal((await current()).docHash, null);
+      assert.equal(openReceipt(await current()).manualFace, undefined);
+    }
+    await setup("BLOCKED");
+    await post({ ...manual, status: "BLOCKED", finish: false, message: "ERROR_MULTIPLE_FACES" }, false);
+    await post(manual);
+    assert.equal(sends, 0);
+    assert.equal(openReceipt(await current()).manualFace, undefined);
+  });
+
   await t.test("los avisos anteriores solo se retoman por revalidación nominal", async () => {
     await setup();
     await post(manual, false);

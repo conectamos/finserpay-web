@@ -866,9 +866,9 @@ function manualFixture() {
   const manual = { ...fixture.data, platform: "whatsapp", phone: contact.phone, code: face.code,
     status: "VALIDATED", emailValidated: "operator@demo.local", finish: true, createdAt: "2026-01-01T10:29:00Z",
     attempts: [first, second, third] };
-  const inspect = (patch = {}, input = whatsappFace) => {
+  const inspect = (patch = {}, input = whatsappFace, noticeContext) => {
     fixture.replies["GET /veriface"] = { ...manual, ...patch };
-    return fixture.client.inspectManualFace(input);
+    return fixture.client.inspectManualFace(input, noticeContext);
   };
   return { ...fixture, inspect, first, second, third };
 }
@@ -905,6 +905,35 @@ test("la decisión manual de AUCO genera una prueba estable, separada del éxito
   }
   assert.ok(calls.every(c => c.method === "GET" && c.url === api + "/veriface?code=" + face.code &&
     c.headers.Authorization === keys.puk && c.body === undefined));
+});
+
+test("el correo omitido en una decisión manual exige ambos avisos autenticados y una prueba independiente", async () => {
+  const { inspect, first, second, third } = manualFixture();
+  const hash = value => crypto.createHash("sha256").update(value).digest("hex");
+  const faceHash = hash("veriface:" + face.code);
+  const eventKey = hash("finser.auco.manual-face.v1:" + faceHash);
+  const captureBlockKey = hash("finser.auco.capture-block.v1:" + faceHash + ":1");
+  const context = { eventKey, captureBlockKey };
+  const omitted = { emailValidated: undefined };
+  assert.equal(await inspect(omitted), null);
+  const regular = await inspect();
+  assert.deepEqual(await inspect({}, whatsappFace, context), regular);
+  const proof = await inspect(omitted, whatsappFace, context);
+  assert.equal(proof?.captureBlockKey, captureBlockKey);
+  assert.notEqual(proof.digest, regular.digest);
+  assert.deepEqual(await inspect(omitted, whatsappFace, context), proof);
+  for (const invalid of [
+    { ...context, eventKey: captureBlockKey },
+    { ...context, captureBlockKey: eventKey },
+    { ...context, captureBlockKey: hash("finser.auco.capture-block.v1:" + faceHash + ":0") },
+  ]) assert.equal(await inspect(omitted, whatsappFace, invalid), null);
+  for (const patch of [
+    { emailValidated: null }, { emailValidated: "" }, { emailValidated: "invalid" },
+    { status: "BLOCKED" }, { finish: false }, { alerts: ["GUARDIAN"] },
+    { ocrData: { ...ocr, documentNumber: "987654321" } },
+    { attempts: [{ ...first, identificationCardBack: null }, second, third] },
+    { attempts: [first, second, { ...third, errorMessages: [{ key: "FACE", error: "error_face_mismatch" }] }] },
+  ]) assert.equal(await inspect({ ...omitted, ...patch }, whatsappFace, context), null);
 });
 
 test("una revisión manual exige la misma invitación y descarta alertas, rechazos, incoherencias o fotos incompletas", async () => {

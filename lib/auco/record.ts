@@ -68,6 +68,7 @@ export type Receipt = {
   manualFace?: {
     eventKey: string; digest: string; sourceRevision: number; validatedAt: number;
     priorIdentityAt?: number;
+    captureBlockKey?: string;
   };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
   portalFace?: PortalFaceProof & {
@@ -153,7 +154,7 @@ export function finalFaceNameParts(snapshot: Record<string, unknown>, fullName: 
 }
 
 export function matchesManualFace(row: Row, receipt: Receipt, proof: {
-  digest: string; firstAttemptAt: number; lastAttemptAt: number;
+  digest: string; firstAttemptAt: number; lastAttemptAt: number; captureBlockKey?: string;
 } | null) {
   const decision = receipt.manualFace;
   if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection || receipt.finalFace ||
@@ -167,6 +168,9 @@ export function matchesManualFace(row: Row, receipt: Receipt, proof: {
       !Number.isSafeInteger(decision.validatedAt) || proof.lastAttemptAt > decision.validatedAt + 60_000 ||
       decision.validatedAt < receipt.contactAuthorizedAt || decision.validatedAt > Date.now() + 60_000 ||
       decision.validatedAt >= receipt.startedAt + 86_400_000) return false;
+  if (decision.captureBlockKey !== proof.captureBlockKey ||
+      (decision.captureBlockKey !== undefined && (decision.priorIdentityAt !== undefined ||
+        decision.captureBlockKey !== digest("finser.auco.capture-block.v1:" + row.faceHash + ":1")))) return false;
   if (decision.priorIdentityAt !== undefined && (!receipt.signature || !receipt.original ||
       proof.lastAttemptAt !== decision.priorIdentityAt || decision.priorIdentityAt > decision.validatedAt)) return false;
   return receipt.identityAt === (decision.priorIdentityAt ?? decision.validatedAt);
