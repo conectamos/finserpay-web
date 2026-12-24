@@ -149,6 +149,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     },
     async getFace() { return { status: "REVIEW" }; },
     async inspectFinalFaceApproval() { return null; },
+    async inspectManualMismatchRestart() { return null; },
     async uploadDocument(input) {
       sends++;
       assert.ok(locked);
@@ -556,7 +557,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     assert.equal(sends, 1);
   });
 
-  await t.test("la captura nueva tras fallos de coincidencia exige su propia aprobación automática", async t => {
+  await t.test("la recaptura tras fallos de coincidencia exige su propia aprobación o la revisión administrativa", async t => {
     async function setupMismatch() {
       const oldPending = await setup("FACE_PENDING");
       const oldBlocked = await evidence.writeReceipt(prisma, oldPending, "BLOCKED", receipt);
@@ -602,6 +603,104 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     assert.equal(reads, 0);
     assert.equal(automatic.mock.callCount(), 2);
     await post({ ...newManual, status: "APPROVED" });
+    assert.equal(sends, 1);
+
+    // Simula el comprobante administrativo ya autorizado y reservado por
+    // la operación de Administración Central, sin crear un aviso de AUCO.
+    const administrativeDigest = digest("synthetic-administrative-proof");
+    let providerDigest = administrativeDigest;
+    const inspectAdministrative = t.mock.method(api, "inspectManualMismatchRestart", async (input, contactAt) => {
+      const row = await current();
+      const record = openReceipt(row);
+      assert.equal(input.code, record.face);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.reference, record.destination?.reference ?? row.processUuid);
+      assert.equal(contactAt, record.contactAuthorizedAt);
+      return providerDigest;
+    });
+    async function administrativeFixture(firstInvitation = false) {
+      if (firstInvitation) await setup("FACE_PENDING");
+      else await setupMismatch();
+      const blocked = await evidence.writeReceipt(prisma, await current(), "BLOCKED", openReceipt(await current()));
+      const reviewedAt = Date.now();
+      const approved = { ...openReceipt(blocked), identityAt: reviewedAt, administrativeFace: {
+        digest: administrativeDigest, actorId: actor, sourceRevision: blocked.revision,
+        reviewedAt, reason: "Se revisó la decisión manual y la identidad en AUCO",
+      } };
+      const target = { ...blocked, state: "FACE_APPROVED", revision: blocked.revision + 1 };
+      assert.equal(record.matchesAdministrativeFace(target, approved, administrativeDigest), true);
+      assert.equal(record.matchesAdministrativeFace(target, approved, null), false);
+      await db.query('UPDATE "AucoFactoryProcess" SET state=$1,revision=$2,sealed=$3',
+        [target.state, target.revision, record.sealReceipt(target, approved)]);
+      await db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)',
+        [id, target.revision, target.state]);
+      return approved;
+    }
+
+    const approved = await administrativeFixture();
+    assert.equal((await recheck()).state, "SIGN_PENDING");
+    assert.equal(sends, 1);
+    assert.equal(inspectAdministrative.mock.callCount(), 1);
+    const [{ count }] = (await db.query('SELECT count(*)::int AS count FROM "AucoWebhookInbox" WHERE "processHash"=$1', [newHash])).rows;
+    assert.equal(count, 0, "La revisión no simula ningún aviso de identidad");
+    await post(newManual);
+    assert.equal((await current()).state, "SIGN_PENDING");
+    assert.equal(sends, 1);
+    assert.equal(await evidence.hasAlerts(prisma, await current(), approved.faceRestart, undefined, approved.administrativeFace), false);
+    const [lateNotice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [newManualKey])).rows;
+    assert.equal(lateNotice.needsReview, false);
+    invalidPdf = finished = true;
+    await post({ code: signature.code, status: "FINISH" });
+    assert.equal((await current()).state, "REVIEW");
+    assert.equal((await verifiedDraft()).signed, false);
+    invalidPdf = false;
+    assert.equal((await recheck()).state, "SIGNED");
+    assert.deepEqual(openReceipt(await current()).administrativeFace, approved.administrativeFace);
+    assert.equal((await verifiedDraft()).signedHash, digest(signed));
+    assert.equal(sends, 1);
+
+    // Si AUCO informa un rechazo de la firma, exige FINISH autenticado
+    // del documento y la decisión administrativa todavía vigente.
+    const reviewed = await administrativeFixture();
+    assert.equal((await recheck()).state, "SIGN_PENDING");
+    const at = reviewed.identityAt;
+    trail = { priorRejection: true, rejectedAt: at + 1, readAt: at + 2, signedAt: at + 3 };
+    finished = true;
+    assert.equal((await recheck()).state, "SIGN_PENDING");
+    await post({ code: signature.code, status: "FINISH" }, false);
+    assert.equal((await recheck()).state, "SIGNED");
+    assert.equal(openReceipt(await current()).priorRejection, true);
+    assert.equal(sends, 1);
+    await post(newManual);
+    const [lateSignedNotice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [newManualKey])).rows;
+    assert.equal(lateSignedNotice.needsReview, false);
+    assert.equal((await current()).state, "SIGNED");
+    assert.equal(sends, 1);
+
+    // Un resultado cambiado o una alerta adicional conserva el bloqueo.
+    await administrativeFixture();
+    providerDigest = digest("otra decisión");
+    assert.equal((await recheck()).state, "REVIEW");
+    assert.equal(sends, 0);
+    providerDigest = administrativeDigest;
+    await administrativeFixture();
+    await post({ ...newManual, signals: [{ severity: "ALERT" }] }, false);
+    assert.equal((await recheck()).state, "REVIEW");
+    assert.equal(sends, 0);
+
+    const firstReview = await administrativeFixture(true);
+    assert.equal(firstReview.administrativeFace.sourceRevision, 3);
+    assert.equal((await recheck()).state, "SIGN_PENDING");
+    assert.equal(sends, 1);
+    await post(manual);
+    const [lateFirstNotice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [manualKey])).rows;
+    assert.equal(lateFirstNotice.needsReview, false);
+    invalidPdf = finished = true;
+    await post({ code: signature.code, status: "FINISH" });
+    assert.equal((await current()).state, "REVIEW");
+    invalidPdf = false;
+    assert.equal((await recheck()).state, "SIGNED");
+    assert.equal((await verifiedDraft()).signedHash, digest(signed));
     assert.equal(sends, 1);
   });
 

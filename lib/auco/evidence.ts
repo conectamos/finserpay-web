@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { digest, fingerprint, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { digest, fingerprint, matchesAdministrativeFace, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -117,7 +117,20 @@ export async function hasPortalFaceNotice(db:Db, row:Row, decision:NonNullable<R
   return notice?.ok===true;
 }
 
-export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"]) {
+// A central review can precede delivery of the provider's manual webhook.
+// Only the clean, canonical VALIDATED event may subsequently corroborate it.
+export async function administrativeFaceNoticesClear(db:Db,row:Row) {
+  if (!row.faceHash) return false;
+  const [notice]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT count(*)<=1 AND count(*)=count(*) FILTER (
+      WHERE kind='veriface' AND status='VALIDATED' AND finished IS TRUE AND "eventKey"=$2
+    ) AS ok FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,row.faceHash,
+    digest("finser.auco.manual-face.v1:"+row.faceHash));
+  return notice?.ok===true;
+}
+
+export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],redirect?:Receipt["folioRedirect"],
+  administrativeFace?:Receipt["administrativeFace"]) {
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
@@ -188,9 +201,10 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
       FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,additional.previousFaceHash,additional.approvedEventKey);
     if (prior?.ok!==true) return true;
   }
+  if (administrativeFace && ((restart && !restart.manualMismatch) || redirect || !await administrativeFaceNoticesClear(db,row))) return true;
   const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
     SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
-      AND "processHash" IN ($1::text,$2::text)) AS alert`,row.faceHash,row.docHash);
+      AND "processHash" IN ($1::text,$2::text)) AS alert`,administrativeFace ? null : row.faceHash,row.docHash);
   return item?.alert!==false;
 }
 
@@ -207,7 +221,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     identityApprovedAt:null,documentNumber:"",fullName:"",signedHash:null};
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
-  if (lock && (receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
+  if (lock && (receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
       receipt.faceRestart?.manualMismatch || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
@@ -222,9 +236,10 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
     (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
+    (receipt.administrativeFace && !matchesAdministrativeFace(row,receipt,receipt.administrativeFace.digest)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
-    await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect)) return empty;
+    await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace)) return empty;
   if(creditoId===null) {
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
       SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"

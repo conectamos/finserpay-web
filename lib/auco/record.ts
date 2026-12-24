@@ -70,6 +70,11 @@ export type Receipt = {
     priorIdentityAt?: number;
     captureBlockKey?: string;
   };
+  // Administración Central cotejó la decisión VALIDATED de una recaptura
+  // fallida. Conserva el juicio humano sin atribuirle una coincidencia facial.
+  administrativeFace?: {
+    digest: string; actorId: number; sourceRevision: number; reviewedAt: number; reason: string;
+  };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
   portalFace?: PortalFaceProof & {
     actorId: number; sourceRevision: number; reviewedAt: number; eventKey: string; approvedNoticeAt: number;
@@ -158,7 +163,7 @@ export function matchesManualFace(row: Row, receipt: Receipt, proof: {
 } | null) {
   const decision = receipt.manualFace;
   if (!decision || !proof || !row.faceHash || receipt.channel !== "whatsapp" || receipt.identityRejection || receipt.finalFace ||
-      receipt.surnameReview || receipt.partialFace || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
+      receipt.administrativeFace || receipt.surnameReview || receipt.partialFace || !receipt.contactAuthorizedAt || !Number.isSafeInteger(receipt.contactAuthorizedAt) ||
       receipt.contactAuthorizedAt < receipt.startedAt || !Number.isSafeInteger(decision.sourceRevision) ||
       decision.sourceRevision < 1 || decision.sourceRevision >= row.revision ||
       decision.eventKey !== digest("finser.auco.manual-face.v1:" + row.faceHash) ||
@@ -176,6 +181,33 @@ export function matchesManualFace(row: Row, receipt: Receipt, proof: {
   return receipt.identityAt === (decision.priorIdentityAt ?? decision.validatedAt);
 }
 
+export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: string | null) {
+  const decision = receipt.administrativeFace;
+  const restart = receipt.faceRestart;
+  const contactAt = receipt.contactAuthorizedAt;
+  if (!decision || !receipt.face || !row.faceHash ||
+      receipt.channel !== "whatsapp" || receipt.identityRejection || receipt.finalFace || receipt.manualFace ||
+      receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.folioRedirect ||
+      digest("veriface:" + receipt.face) !== row.faceHash ||
+      !Number.isSafeInteger(receipt.startedAt) || receipt.startedAt <= 0 ||
+      !contactAt || !Number.isSafeInteger(contactAt) || contactAt < receipt.startedAt ||
+      !Number.isSafeInteger(row.revision) || decision.sourceRevision >= row.revision ||
+      !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0 ||
+      !Number.isSafeInteger(decision.reviewedAt) || decision.reviewedAt < contactAt ||
+      decision.reviewedAt >= receipt.startedAt + 86_400_000 || decision.reviewedAt > Date.now() + 60_000 ||
+      receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
+      decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
+      !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
+  if (!restart) return !receipt.destination && decision.sourceRevision === 3 && proof === decision.digest;
+  if (!restart.manualMismatch || !receipt.destination ||
+      restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture ||
+      restart.previousFaceHash === row.faceHash || restart.previousReference === receipt.destination.reference ||
+      !restart.previousSealed || contactAt !== receipt.startedAt || contactAt !== restart.at ||
+      restart.previousRevision !== 3 || decision.sourceRevision !== restart.previousRevision + 3 ||
+      !/^[a-f0-9]{64}$/.test(restart.manualMismatch.digest)) return false;
+  return proof === decision.digest && proof !== restart.manualMismatch.digest;
+}
+
 export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceProof | null) {
   const decision = receipt.portalFace;
   const restart = receipt.faceRestart;
@@ -183,7 +215,7 @@ export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceP
   const contactAt = receipt.contactAuthorizedAt;
   if (!decision || !proof || !capture || !restart?.ocrManualKey || restart.technicalBlockKey ||
       receipt.channel !== "whatsapp" || !receipt.destination || !receipt.face || !row.faceHash ||
-      receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.finalFace || receipt.identityRejection || receipt.folioRedirect ||
+      receipt.manualFace || receipt.administrativeFace || receipt.surnameReview || receipt.partialFace || receipt.finalFace || receipt.identityRejection || receipt.folioRedirect ||
       digest("veriface:" + receipt.face) !== row.faceHash || capture.previousFaceHash === row.faceHash ||
       restart.previousFaceHash === row.faceHash || restart.previousFaceHash === capture.previousFaceHash ||
       restart.previousReference === receipt.destination.reference || capture.previousReference === receipt.destination.reference ||
@@ -209,7 +241,7 @@ export function matchesFinalFace(row: Row, receipt: Receipt, proof: { digest: st
   const decision = receipt.finalFace;
   const contactAt = receipt.contactAuthorizedAt;
   if (!decision || !proof || receipt.channel !== "whatsapp" || !receipt.face || !row.faceHash ||
-      receipt.manualFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection ||
+      receipt.manualFace || receipt.administrativeFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection ||
       digest("veriface:" + receipt.face) !== row.faceHash || !contactAt || !Number.isSafeInteger(contactAt) ||
       !Number.isSafeInteger(receipt.startedAt) || receipt.startedAt <= 0 || contactAt < receipt.startedAt) return false;
   const { approvedAt, noticeAt } = decision;

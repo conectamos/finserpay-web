@@ -9,7 +9,7 @@ import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
 import { originalIdentityProof } from "./original-identity";
-import { digest, finalFaceNameParts, fingerprint, matchesFinalFace, matchesManualFace, matchesPortalFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, finalFaceNameParts, fingerprint, matchesAdministrativeFace, matchesFinalFace, matchesManualFace, matchesPortalFace, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const proofWindow = 5 * 60_000;
@@ -17,12 +17,14 @@ const reminderInterval = 5 * 60_000;
 const maxReminders = 3;
 const openDraft = `d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND COALESCE(d."expiresAt", d."createdAt"+interval '15 days')>clock_timestamp()`;
-const pending = `p."state"='SIGN_PENDING' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
+const pending = (allowManualNotice:boolean) => `p."state"='SIGN_PENDING' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
   AND p."faceHash" IS NOT NULL AND p."docHash" IS NOT NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
   AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w
     WHERE w."processHash" IN (p."faceHash",p."docHash") AND
-      (w."needsReview" OR (w."kind"='document' AND w."status" IN ('NOTIFICATION','FINISH'))))`;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string };
+      ((w."needsReview" AND NOT (${allowManualNotice ? "TRUE" : "FALSE"}
+        AND w."processHash"=p."faceHash" AND w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE))
+        OR (w."kind"='document' AND w."status" IN ('NOTIFICATION','FINISH'))))`;
+type Selected = Row & Parameters<typeof fingerprint>[0] & { draftVersion: string; pendingManualFaceNotice: boolean };
 const changed = () => new CreditApprovalError("AUCO_SIGNATURE_REMINDER_CONFLICT",
   "La firma cambió o ya no permite un recordatorio. Actualiza la solicitud.", 409);
 const unavailable = (reason: string) => ({ available: false as const, reason });
@@ -46,14 +48,17 @@ async function inspect(id: number) {
   if (!keys.whatsapp) return invalid;
   const [row] = await prisma.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d.xmin::text AS "draftVersion"
+      d.payload, d.xmin::text AS "draftVersion",
+      EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w
+        WHERE w."processHash"=p."faceHash" AND w."needsReview") AS "pendingManualFaceNotice"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
-    WHERE p."draftId"=$1 AND ${openDraft} AND ${pending}`, id);
+    WHERE p."draftId"=$1 AND ${openDraft} AND ${pending(true)}`, id);
   if (!row?.sealed) return invalid;
   const receipt = openReceipt(row);
-  if ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
+  if (row.pendingManualFaceNotice && !receipt.administrativeFace) return invalid;
+  if ((receipt.administrativeFace || receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
       receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.folioRedirect) &&
-      await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect)) return invalid;
+      await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect, receipt.administrativeFace)) return invalid;
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
   const phone = receipt.destination?.phone ?? receipt.phone;
@@ -99,7 +104,10 @@ async function inspect(id: number) {
   }
   const api = createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
-  if (receipt.finalFace) {
+  if (receipt.administrativeFace) {
+    const proof = await api.inspectManualMismatchRestart({ ...person, code: face }, contactAuthorizedAt);
+    if (!matchesAdministrativeFace(row, receipt, proof)) return invalid;
+  } else if (receipt.finalFace) {
     const { noticeAt } = receipt.finalFace;
     if (await finalFaceNoticeAt(prisma, row) !== noticeAt) return invalid;
     const proof = await api.inspectFinalFaceApproval({ ...person, code: face }, contactAuthorizedAt, noticeAt,
@@ -168,7 +176,7 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
       SET "revision"=p."revision"+1, "sealed"=$3, "updatedAt"=clock_timestamp()
       WHERE p."draftId" IN (SELECT id FROM locked) AND p."revision"=$4
         AND p."processUuid"=$5::uuid AND p."faceHash"=$6 AND p."docHash"=$7 AND p."sealed"=$8
-        AND clock_timestamp()<to_timestamp($9::double precision / 1000) AND ${pending}
+        AND clock_timestamp()<to_timestamp($9::double precision / 1000) AND ${pending(receipt.administrativeFace !== undefined)}
         AND ($10::text IS NULL OR ${onlyTechnicalCaptureBlockSql("$10", "$11")})
       RETURNING p.*
     ), audited AS (
@@ -178,11 +186,11 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
   const redirect = receipt.folioRedirect;
   const added = receipt.faceRestart?.additionalCapture;
-  const historicalRestart = added || receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch;
+  const historicalRestart = added || receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.administrativeFace;
   const [saved] = await (technicalBlockKey || redirect || historicalRestart || receipt.finalFace ? prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, historicalRestart ? receipt.faceRestart?.previousFaceHash : undefined,
       redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
-    if ((redirect || historicalRestart) && await hasAlerts(tx, row, receipt.faceRestart, redirect)) throw changed();
+    if ((redirect || historicalRestart) && await hasAlerts(tx, row, receipt.faceRestart, redirect,receipt.administrativeFace)) throw changed();
     if (receipt.portalFace && !await hasPortalFaceNotice(tx, row, receipt.portalFace)) throw changed();
     if (receipt.finalFace && await finalFaceNoticeAt(tx,row) !== receipt.finalFace.noticeAt) throw changed();
     return update(tx);
