@@ -51,7 +51,7 @@ test("el paso de AUCO excluye los dos proveedores anteriores y usa la asignació
   assert.match(step, /role="status"[\s\S]*provider.error \? \([\s\S]*\{provider.error\}[\s\S]*onClick=\{provider.retry\}/);
   assert.match(step, /Consultar nuevamente/);
   assert.match(step, /wizardStep === 4 && !provider.waiting && auco && draftId/);
-  assert.match(step, /<AucoDraftPanel key=\{draftId\} draftId=\{draftId\} summary=\{auco\} onChange=\{provider.update\}/);
+  assert.match(step, /<AucoDraftPanel key=\{draftId\} draftId=\{draftId\} summary=\{auco\} registeredEmail=\{clienteCorreo\} onChange=\{provider.update\}/);
   assert.doesNotMatch(step, /VeriffIdentityDialog|handleFirmaSeguroStepReady/);
   const post = sourceBetween(source, "const createCredit = async", "const finalizeFirmaSeguroDelivery =");
   assert.match(post, /aucoProcessUuid: aucoSigned \? auco\?\.processUuid : undefined/);

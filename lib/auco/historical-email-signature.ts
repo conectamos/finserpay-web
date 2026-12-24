@@ -73,7 +73,7 @@ async function inspect(id:number) {
   try {
     const parts=receipt.faceRestart?.mixedCapture?undefined:finalFaceNameParts(receipt.snapshot,receipt.fullName);
     const face=await api.inspectFinalFaceApproval({...person,code:receipt.face},contactAuthorizedAt,faceNoticeAt,parts,
-      !!receipt.destination?.approvedReconciliation || !!receipt.faceRestart?.mixedCapture);
+      !!receipt.destination?.approvedReconciliation || !!receipt.faceRestart?.mixedCapture, !!receipt.destination?.approvedReconciliation);
     if (!matchesFinalFace(row,receipt,face)) return null;
     const proof=await api.inspectHistoricalEmailSignature({...person,...signature,email:receipt.email,
       originalSha256:original.sha},identityAt);

@@ -196,7 +196,7 @@ export async function transition(input:{
         const parts = ports.exactFaceName || receipt.faceRestart?.mixedCapture ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName);
         const proof = contactAt && noticeAt !== null && (!previousFinal || previousFinal.noticeAt === noticeAt)
           ? await readProvider(ports.api.inspectFinalFaceApproval({ ...person, code: receipt.face }, contactAt, noticeAt, parts,
-              !!receipt.destination?.approvedReconciliation || !!receipt.faceRestart?.mixedCapture))
+              !!receipt.destination?.approvedReconciliation || !!receipt.faceRestart?.mixedCapture, !!receipt.destination?.approvedReconciliation))
           : null;
         const finalFace = previousFinal ?? (proof && noticeAt !== null ? { ...proof, noticeAt } : null);
         if (finalFace && matchesFinalFace(row,

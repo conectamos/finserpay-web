@@ -175,6 +175,37 @@ test("solamente el inspector de contacto aprobado reconoce otro WhatsApp con evi
   assert.ok(calls.every(call=>call.method==="GET"&&call.url===api+"/veriface?code="+face.code));
 });
 
+test("contacto comprobado tras repetir frente y selfie exige aprobación final exacta y vincula el historial", async () => {
+  const {client,calls,approved,failed,incomplete,replies,contactAt,approvedNoticeAt,exactOcr}=incompleteFaceFixture();
+  const phone="+573000000009";
+  const first={...failed,identificationCardData:{},errorMessages:[
+    {key:"ID_FRONT",error:"error_identification_not_document"},{key:"FACE",error:"error_face_not_found"}]};
+  const last={...approved,photo:"https://evidence.invalid/final-selfie?temporary"};
+  const data={...incomplete,phone,attempts:[first,last]};
+  const inspect=async (prior=first,final=last,patch={})=>{
+    replies["GET /veriface"]={...data,attempts:[prior,final],...patch};
+    return client.inspectApprovedContactMismatch(whatsappFace,contactAt,approvedNoticeAt);
+  };
+  const proof=await inspect();
+  assert.equal(proof.phone,phone);
+  const verify=(confirmed)=>client.inspectFinalFaceApproval({...whatsappFace,phone},contactAt,approvedNoticeAt,undefined,true,confirmed);
+  assert.equal((await verify(true)).digest,proof.digest);
+  assert.equal(await verify(false),null);
+  assert.equal((await inspect(first,last,{attempts:[last,first]})).digest,proof.digest);
+  assert.notEqual((await inspect({...first,identificationCardBack:"https://evidence.invalid/other"})).digest,proof.digest);
+  for(const patch of [{identificationCardBack:null},{identificationCardBack:last.photo},
+    {errorMessages:[...first.errorMessages,{key:"ID_BACK",error:"error_identification_not_document"}]},
+    {errorMessages:[first.errorMessages[0],{key:"FACE",error:"flow_error_not_similarity"}]},
+    {identificationCardData:{documentNumber:"999999999"}},{alert:"FRAUD"},{signals:[{severity:"ALERT"}]}]) {
+    assert.equal(await inspect({...first,...patch}),null);
+  }
+  for(const patch of [{photo:null},{identificationCardFront:null},{successful:false},{alerts:[{}]},
+    {identificationCardData:{...exactOcr,documentNumber:"999999999"}}]) assert.equal(await inspect(first,{...last,...patch}),null);
+  for(const patch of [{finish:false},{hash:""},{status:"INVALIDATED"},{status:"BLOCKED"},{status:"VALIDATED"},
+    {signals:[{severity:"ALERT"}]},{attempts:[last]},{attempts:[first,first,last]}]) assert.equal(await inspect(first,last,patch),null);
+  assert.ok(calls.every(c=>c.method==="GET"));
+});
+
 test("una aprobación incompleta solo acredita que se puede solicitar una captura nueva", async () => {
   const { client, calls, replies, contactAt, approvedNoticeAt, exactOcr, failed, approved, incomplete } = incompleteFaceFixture();
   const inspect = () => client.inspectIncompleteApprovedFace(whatsappFace, contactAt, approvedNoticeAt);
