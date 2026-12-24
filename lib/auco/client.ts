@@ -1243,16 +1243,29 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return { data, nested, signer, whatsapp };
   }
 
-  async function getDocument(input: DocumentQuery & { forReminder?: boolean }): Promise<DocumentResult> {
-    const { data, signer, whatsapp } = await readBoundDocument(input, input.forReminder);
+  const quietReactivationEvidence=(value:Json)=>value.alert==null &&
+    [value.alerts,value.signals,value.errorMessages].every(items=>items==null ||
+      (Array.isArray(items) && items.length===0));
+
+  async function getDocument(input: DocumentQuery & { forReminder?: boolean; forReactivation?: boolean }): Promise<DocumentResult> {
+    const { data, nested, signer, whatsapp } = await readBoundDocument(input, input.forReminder || input.forReactivation);
     const status = data.status, participant = signer.status;
+    if (input.forReactivation) {
+      if (!whatsapp || !quietReactivationEvidence(data) || !quietReactivationEvidence(only(data.signProfile)) ||
+          (nested && (!quietReactivationEvidence(nested) || (nested.status != null && nested.status!==status) ||
+            (nested.signProfile !== undefined && !quietReactivationEvidence(only(nested.signProfile))))) ||
+          (data.hash != null && !matches(data.hash,/^[a-zA-Z0-9_+/=-]{1,256}$/))) {
+        throw Error("AUCO_MISMATCH");
+      }
+    }
     const result: DocumentResult = {
       status: status === "CREATED" || status === "FINISH" || status === "REJECTED" || status === "EXPIRED" ? status : "REVIEW",
       signerStatus: participant === "NOTIFICATION" || participant === "REJECT" || participant === "FINISH" ||
         participant === "BLOCK" || participant === "PENDING" ? participant : "REVIEW",
     };
     if (whatsapp && signer.id) result.signerId = signer.id;
-    if (result.status === "FINISH" && result.signerStatus === "FINISH") {
+    if (result.status === "FINISH" && (result.signerStatus === "FINISH" ||
+        (input.forReactivation && result.signerStatus === "REJECT"))) {
       result.url = evidenceUrl(data.url);
       result.certificateUrl = evidenceUrl(data.certificateUrl);
       if (matches(data.hash, /^[a-zA-Z0-9_+/=-]{1,256}$/)) result.hash = data.hash;
@@ -1280,6 +1293,29 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     // A rejection alone is final for this check. A later, affirmative signature
     // must follow a fresh read by this same signer on this exact document.
     if (events.some(e => e.action === "PARTICIPANT_REJECT")) {
+      if (events.some(e => e.action === "REACTIVATION_SIGN")) {
+        const reactivated=events.findIndex(e=>e.action==="REACTIVATION_SIGN");
+        const notified=reactivated+1, read=reactivated+2, signed=reactivated+3;
+        const sequence = ["NOTIFICATION_SIGN", ...Array(reactivated===3?2:1).fill("PARTICIPANT_REJECT"),
+          "REACTIVATION_SIGN", events[notified]?.action==="REMINDER_SIGN"?"REMINDER_SIGN":"NOTIFICATION_SIGN",
+          "PARTICIPANT_READ","PARTICIPANT_SIGN"];
+        const times = events.map(e => attemptTime(e.timestamp));
+        const creatorEvent = (event: Json) =>
+          event.platform === "ARCHIVE" && event.participant === "ARCHIVE" && event.by === creator;
+        if (!identityAt || !Number.isSafeInteger(identityAt) || identityAt <= 0 || !whatsapp || !phone ||
+            !matchesPhone(signer.phone, phone) || (signer.status != null && signer.status !== "FINISH") ||
+            (data.status != null && data.status !== "FINISH") ||
+            !quietReactivationEvidence(data) || !quietReactivationEvidence(signer) || ![2,3].includes(reactivated) ||
+            events.length !== sequence.length || events.some((e,i) =>
+              e.action !== sequence[i] || !quietReactivationEvidence(e) ||
+              (i === reactivated ? !creatorEvent(e) :
+                e.platform !== "WHATSAPP" || e.participant !== signerId || !matchesPhone(e.by, phone)) ||
+              !Number.isSafeInteger(times[i]) || times[i] <= (i ? times[i-1] : identityAt) ||
+              times[i] > Date.now()+60_000)) return {signed:false,review:true};
+        return {signed:true,review:false,priorRejection:true,rejectedAt:times[1],
+          lastRejectedAt:times[reactivated-1],reactivatedAt:times[reactivated],notifiedAt:times[notified],
+          readAt:times[read],signedAt:times[signed]};
+      }
       const sequence = ["NOTIFICATION_SIGN", "PARTICIPANT_REJECT", "PARTICIPANT_READ", "PARTICIPANT_SIGN"];
       const times = events.map(e => attemptTime(e.timestamp));
       if (!identityAt || !Number.isSafeInteger(identityAt) || identityAt <= 0 || !whatsapp || !phone ||

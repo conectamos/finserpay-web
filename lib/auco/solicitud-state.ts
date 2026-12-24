@@ -14,6 +14,28 @@ export async function hasAucoRequests(db: Reader) {
 
 export type AucoInboxIssue = "INVALIDATION" | "ALERT" | "SIGN_REJECT" | "SIGN_EXPIRED" | "MANUAL_FACE" | "CAPTURE_BLOCK" | "VERIFY_PDF";
 
+// A signed reconciliation retains its earlier authenticated rejection notices.
+// Only the display projection excludes those prior notices after the SIGNED
+// transition. The sealed receipt and exact notices remain authoritative.
+const resolvedRejection=(alias:"w"|"alert")=>`(CASE WHEN
+  p.state='SIGNED' AND p."completedAt" IS NOT NULL
+  AND ${alias}.kind='document' AND ${alias}."processHash"=p."docHash"
+  AND ${alias}.status IN ('REJECT','REJECTED') AND ${alias}.finished IS NULL
+  AND ${alias}."receivedAt"<=p."completedAt"
+  THEN (
+    ${alias}."eventKey"=encode(sha256(convert_to(
+      format('["auco-v1","document","%s","%s",null,"",true]',${alias}."processHash",${alias}.status),
+      'UTF8')),'hex')
+    OR EXISTS (
+      SELECT 1 FROM generate_series(1,64) AS first(n) CROSS JOIN generate_series(1,64) AS second(n)
+      WHERE ${alias}."eventKey"=encode(sha256(convert_to(
+        format('["auco-v1","document","%s","%s",null,"%s",true]',${alias}."processHash",${alias}.status,
+          substr('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-',first.n,1) ||
+          substr('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-',second.n,1)),
+        'UTF8')),'hex')
+    )
+  ) ELSE false END)`;
+
 // This projection uses the same event keys as the authenticated receiver.
 // Unknown or adverse notices take precedence over a recoverable capture.
 export const aucoInboxIssueSql = `
@@ -32,7 +54,8 @@ export const aucoInboxIssueSql = `
     WHEN 1 THEN 'INVALIDATION' WHEN 2 THEN 'ALERT' WHEN 3 THEN 'SIGN_REJECT'
     WHEN 4 THEN 'SIGN_EXPIRED' WHEN 5 THEN 'MANUAL_FACE' WHEN 6 THEN 'CAPTURE_BLOCK'
     WHEN 7 THEN 'VERIFY_PDF' END
-  FROM public."AucoWebhookInbox" w WHERE w."processHash" IN (p."faceHash",p."docHash"))`;
+  FROM public."AucoWebhookInbox" w WHERE w."processHash" IN (p."faceHash",p."docHash")
+    AND NOT ${resolvedRejection("w")})`;
 
 // A single row per request. Only project state and dates, never receipts or identifiers.
 // This is for display and filtering only. Opening the PDF requires verified evidence.
@@ -49,6 +72,7 @@ export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", 
       CASE WHEN EXISTS (
         SELECT 1 FROM public."AucoWebhookInbox" alert
         WHERE alert."needsReview" AND alert."processHash" IN (p."faceHash",p."docHash")
+          AND NOT ${resolvedRejection("alert")}
       ) THEN 'REVIEW' ELSE p."state" END AS phase
     FROM public."AucoFactoryProcess" p
   ) auco ON auco."${key}" = ${alias}."id"`;

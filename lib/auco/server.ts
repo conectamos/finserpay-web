@@ -310,8 +310,8 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         });
       }
     }
-    if((row.state==="REVIEW" || (row.state==="BLOCKED" && recheckedBy)) && receipt?.channel==="whatsapp" && receipt.signature &&
-       action==="refresh" && (recheckedBy || system?.kind==="document")) {
+    if((row.state==="REVIEW" || row.state==="BLOCKED") && receipt?.channel==="whatsapp" && receipt.signature &&
+       action==="refresh" && (!system || recheckedBy || system.kind==="document")) {
       if (redirected && !await redirected.verifyPriorFolioCancellation(row,receipt,api)) return summary(row,receipt);
       const { recoverSignedDocument }=await import("./document-recovery");
       return await recoverSignedDocument(row,receipt,draft,ports) ?? summary(row,receipt);
@@ -352,7 +352,7 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface",inval
       OR ("docHash"=${hash} AND ${kind}::text='document'))
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
         OR ("state" IN ('REVIEW','BLOCKED') AND ${kind}::text='veriface' AND "docHash" IS NULL)
-        OR ("state"='REVIEW' AND "docHash" IS NOT NULL
+        OR ("state" IN ('REVIEW','BLOCKED') AND "docHash" IS NOT NULL
           AND (${kind}::text='document' OR ${manualEventKey!==undefined}::boolean))
         OR ("state"='SIGNED' AND ${manualEventKey!==undefined}::boolean))`;
   if(rows.length===1) await mutate(rows[0].draftId,"refresh",undefined,{kind,hash,invalidationOnly,manualEventKey});

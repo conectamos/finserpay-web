@@ -138,6 +138,23 @@ test("un aviso de bloqueo genérico archivado no oculta una alerta posterior",as
   }
 });
 
+test("el rechazo histórico del folio conserva una alerta posterior con una clave distinta",async()=>{
+  for(const status of ["REJECT","REJECTED"]) {
+    const body={code,status,signer:{id:"AA"}};
+    const original=(await send(body)).event;
+    assert.equal(original.needsReview,true);
+    assert.equal(original.eventKey,createHash("sha256").update(JSON.stringify(
+      ["auco-v1","document",original.processHash,status,null,"AA",true])).digest("hex"));
+    for(const diff of [{alert:{code:"GUARDIAN"}},{alerts:[{code:"GUARDIAN"}]},
+      {signals:[{severity:"REPORT"}]},{signals:[{severity:"INFO",code:"ADVERSE"}]}]) {
+      const alert=(await send({...body,...diff})).event;
+      assert.equal(alert.needsReview,true);
+      assert.notEqual(alert.eventKey,original.eventKey);
+      assert.equal(alert.processHash,original.processHash);
+    }
+  }
+});
+
 function route(env,db,after,reconcileAuco) {
   const source=readFileSync(new URL("../app/api/auco/webhook/route.ts",import.meta.url),"utf8");
   const code=ts.transpileModule(source,{compilerOptions:{
