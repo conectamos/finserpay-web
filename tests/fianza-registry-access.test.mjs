@@ -457,9 +457,10 @@ test("la publicación administrativa requiere el flag nuevo y exclusivamente el 
   }
 });
 
-function originHandler(config) {
-  const f = fixture();
+function originHandler(config, env = {}) {
+  const f = fixture({ env });
   const calls = [];
+  const warnings = [];
   const errorTypes = ["PostgresRegistryAccessDenied", "PostgresRegistryConflict", "PostgresRegistryInputError",
     "PostgresRegistryIntegrityError", "PostgresRegistryNotFound"];
   const { createPersistentClaimHandler } = isolated("../lib/fianza-registry-persistent-http.ts", {
@@ -467,7 +468,7 @@ function originHandler(config) {
     "./fianza-admin-release": f.adminReleaseModule,
     "./fianza-preproduction": f.preproductionModule,
     "./fianza-registry-postgres": Object.fromEntries(errorTypes.map(name => [name, class extends Error {}])),
-  });
+  }, { console: { warn: warning => warnings.push(JSON.parse(warning)) } });
   const handler = createPersistentClaimHandler({
     ...config, enabled: true,
     async getNominalAdminId() { calls.push(["auth"]); return 41; },
@@ -480,20 +481,25 @@ function originHandler(config) {
     "content-type": "application/json", "idempotency-key": "nominal-operation-0001", "sec-fetch-site": "same-origin",
     ...headers,
   }, body: JSON.stringify(sample) }));
-  return { calls, handler, post };
+  return { calls, handler, post, warnings };
 }
 
-test("el handler administrativo acepta solo HTTPS canónico o un URL HTTP interno del proxy con Host exacto", async () => {
+test("el handler administrativo acepta HTTPS canónico y URLs internas del proxy con Host exacto", async () => {
   const config = { canonicalOrigin: releaseOrigin, allowCanonicalProxy: true };
   const canonicalHeaders = { host: releaseHost, origin: releaseOrigin };
+  const trusted = { HOSTNAME: "container-123", RAILWAY_PRIVATE_DOMAIN: "app.railway.internal" };
   for (const [url, headers] of [
     [releaseEndpoint, canonicalHeaders],
     ["http://localhost:8080/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://0.0.0.0:3000/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://container-123:3000/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://app.railway.internal:3000/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://[::]:3000/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
     ["http://127.0.0.1:8080/api/fianza-reclamaciones",
       { ...canonicalHeaders, "x-forwarded-proto": "https", "x-forwarded-host": releaseHost }],
     ["http://" + releaseHost + "/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
   ]) {
-    const h = originHandler(config);
+    const h = originHandler(config, trusted);
     assert.equal((await h.post(url, headers)).status, 200);
     assert.deepEqual(h.calls, [["auth"], ["update", sample, "usuario-41", "nominal-operation-0001"]]);
   }
@@ -505,19 +511,36 @@ test("el handler administrativo acepta solo HTTPS canónico o un URL HTTP intern
     ["http://localhost:8080/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "http" }],
     ["http://localhost:8080/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https,http" }],
     ["http://externo.test/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://externo.test/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://app.railway.internal.evil.test/api/fianza-reclamaciones", { ...canonicalHeaders, "x-forwarded-proto": "https" }],
+    ["https://container-123:3000/api/fianza-reclamaciones", canonicalHeaders],
     [releaseEndpoint, { host: releaseHost }],
     [releaseEndpoint, { ...canonicalHeaders, origin: "https://otro.test" }],
     [releaseEndpoint, { ...canonicalHeaders, origin: "null" }],
     [releaseEndpoint, { ...canonicalHeaders, "sec-fetch-site": "cross-site" }],
   ]) {
-    const h = originHandler(config);
+    const h = originHandler(config, trusted);
     assert.equal((await h.post(url, headers)).status, 403);
     assert.deepEqual(h.calls, []);
+    assert.equal(h.warnings.length, 1);
+    assert.deepEqual(Object.keys(h.warnings[0]), ["event", "reason"]);
+    assert.equal(h.warnings[0].event, "claim_registry_origin_rejected");
+    assert.match(h.warnings[0].reason, /^[A-Z_]+$/);
   }
   const h = originHandler(config);
   const response = await h.handler(new Request(releaseEndpoint, { headers: { host: releaseHost } }));
   assert.equal(response.status, 200);
   assert.deepEqual(h.calls, [["auth"], ["read", "usuario-41"]]);
+  const get = originHandler(config, trusted);
+  assert.equal((await get.handler(new Request("https://container-123:3000/api/fianza-reclamaciones", {
+    headers: { host: releaseHost, "x-forwarded-proto": "https", "sec-fetch-site": "same-origin" },
+  }))).status, 200);
+  assert.deepEqual(get.calls, [["auth"], ["read", "usuario-41"]]);
+  const invalid = originHandler(config, { HOSTNAME: "https://externo.test/path", RAILWAY_PRIVATE_DOMAIN: "externo.test:443" });
+  assert.equal((await invalid.post("https://externo.test/api/fianza-reclamaciones", {
+    ...canonicalHeaders, "x-forwarded-proto": "https",
+  })).status, 403);
+  assert.equal(invalid.warnings[0].reason, "INTERNAL_HOST");
 });
 
 test("el alias de URL interno en preproducción preserva el Host y puerto loopback configurados", async () => {

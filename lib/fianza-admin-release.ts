@@ -44,24 +44,43 @@ export function claimsAdminReleaseConfig(
   }
 }
 
+function trustedInternalHostname(value: string | undefined): string | null {
+  if (!value) return null;
+  if (value === "::" || value === "::1") return `[${value}]`;
+  if (/^\[[0-9a-f:]+\]$/i.test(value)) {
+    try { return new URL(`https://${value}`).hostname; } catch { return null; }
+  }
+  if (value.length > 253 || !value.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return null;
+  return value.toLowerCase();
+}
+
 /**
- * The configured HTTPS origin and exact Host remain authoritative. A reverse
- * proxy may expose an internal HTTP URL to Next, but only the canonical host
- * plus an unambiguous HTTPS protocol header can qualify that representation.
+ * Next constructs Request.url from its listening hostname/port using the
+ * forwarded protocol. The canonical Host and Origin remain authoritative;
+ * only trusted configured hostnames or loopback/listen addresses may stand in
+ * for the URL host, and the reverse proxy must report HTTPS unambiguously.
  */
-export function claimsAdminRequestMatches(request: Request, canonical: URL): boolean {
+export function claimsAdminRequestIssue(request: Request, canonical: URL, env: Environment = process.env) {
   const url = new URL(request.url);
   const forwardedHost = request.headers.get("x-forwarded-host");
   const forwardedProto = request.headers.get("x-forwarded-proto");
   const origin = request.headers.get("origin");
-  if (canonical.protocol !== "https:" || request.headers.get("host") !== canonical.host ||
-      (forwardedHost !== null && forwardedHost !== canonical.host) ||
-      (forwardedProto !== null && forwardedProto !== "https") ||
-      (origin !== null && origin !== canonical.origin)) return false;
+  if (canonical.protocol !== "https:") return "CANONICAL_PROTOCOL";
+  if (request.headers.get("host") !== canonical.host) return "HOST";
+  if (forwardedHost !== null && forwardedHost !== canonical.host) return "FORWARDED_HOST";
+  if (forwardedProto !== null && forwardedProto !== "https") return "FORWARDED_PROTOCOL";
+  if (origin !== null && origin !== canonical.origin) return "ORIGIN";
 
-  if (url.origin === canonical.origin) return true;
+  if (url.origin === canonical.origin) return null;
 
-  const internalHostname = url.hostname === canonical.hostname ||
-    ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].includes(url.hostname);
-  return url.protocol === "http:" && internalHostname && forwardedProto === "https";
+  const internalHostnames = [canonical.hostname, "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]",
+    trustedInternalHostname(env.HOSTNAME), trustedInternalHostname(env.RAILWAY_PRIVATE_DOMAIN)];
+  if (!internalHostnames.includes(url.hostname)) return "INTERNAL_HOST";
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "INTERNAL_PROTOCOL";
+  if (forwardedProto !== "https") return "INTERNAL_PROXY_HTTPS_REQUIRED";
+  return null;
+}
+
+export function claimsAdminRequestMatches(request: Request, canonical: URL, env: Environment = process.env): boolean {
+  return claimsAdminRequestIssue(request, canonical, env) === null;
 }
