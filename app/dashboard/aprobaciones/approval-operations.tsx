@@ -131,6 +131,7 @@ type FaceRestartProps = {
   draftId: number;
   signature?: boolean;
   redirectFolio?: boolean;
+  centralReviewOnly?: boolean;
   recommended?: boolean;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
@@ -223,7 +224,7 @@ function paymentDateLabel(value: unknown) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? paymentDateFormat.format(date) : null;
 }
 
-export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, recommended, disabled, onBusyChange,
+export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, centralReviewOnly = false, recommended, disabled, onBusyChange,
   onNeedsCheckChange, onUpdated }: FaceRestartProps) {
   const path = redirectFolio ? "cambiar-destino-folio" : signature ? "nuevo-intento?etapa=firma" : "nuevo-intento";
   const url = `/api/aprobaciones/centro/auco/${draftId}/${path}`;
@@ -241,7 +242,8 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
   const active = useRef<AbortController | null>(null);
   const submitted = useRef(false);
   const updating = useRef(false);
-  const offer = lastOffer?.url === url && !lastOffer.signal.aborted ? lastOffer : null;
+  const offer = lastOffer?.url === url && !lastOffer.signal.aborted &&
+    (!centralReviewOnly || lastOffer.requiresCentralReason) ? lastOffer : null;
   const editingNumber = Boolean(redirectFolio || useAlternate);
   const validPhone = /^3[0-9]{9}$/.test(phone);
   const destinationReady = (redirectFolio || offer?.allowAlternatePhone) && validPhone && sameCustomer;
@@ -263,6 +265,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
         if (!response.ok) throw new Error();
         const data = await response.json();
         if (request.signal.aborted) return;
+        if (centralReviewOnly && data?.requiresCentralReason !== true) return;
         if (data?.available === false) {
           setMessage(faceRestartMessage(data.reason) || (redirectFolio
             ? "El cambio de WhatsApp del folio aún no está disponible."
@@ -296,11 +299,11 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
           firstPaymentChange,
         });
       } catch {
-        if (!request.signal.aborted) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
+        if (!request.signal.aborted && !centralReviewOnly) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
       }
     })();
     return () => request.abort();
-  }, [draftId, url, attempt, signature, redirectFolio]);
+  }, [draftId, url, attempt, signature, redirectFolio, centralReviewOnly]);
 
   useEffect(() => {
     if (!busy) return;
@@ -430,6 +433,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
     }
   }
 
+  if (!offer && centralReviewOnly) return null;
   if (!offer) return <div className="mt-4 space-y-2">
     <p role="status">{message || "Comprobando las opciones de envío…"}</p>
     {message && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
@@ -724,7 +728,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     .includes(detail.signature.rawStatus ?? "");
   const aucoDocument = showAucoDraft && (detail.signature.aucoStage === "SIGNATURE" || detail.signature.rawStatus === "SIGN_PENDING");
   const manualFace = showAucoDraft && !aucoDocument && detail.signature.aucoIssue === "MANUAL_FACE";
-  const offerAucoAction = canRecheckAuco && (aucoDocument
+  const centralReviewOnly = canRecheckAuco && !aucoDocument && detail.signature.status === "TECHNICAL_ERROR" &&
+    ["REVIEW", "BLOCKED"].includes(detail.signature.rawStatus ?? "") && detail.signature.aucoIssue === "ALERT";
+  const offerAucoAction = centralReviewOnly || canRecheckAuco && (aucoDocument
     ? detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue
     : detail.signature.rawStatus !== "FACE_APPROVED" && !["INVALIDATION", "ALERT"].includes(detail.signature.aucoIssue ?? "") &&
       (!manualFace || (manualFaceChecked?.id === detail.id && !manualFaceChecked.signal.aborted)));
@@ -1786,7 +1792,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                 </Button>)}
               {offerAucoAction && <AnalystAucoFaceRestart
                 key={detail.id + "-" + detail.signature.rawStatus + "-" + detail.signature.aucoIssue + "-" + aucoOfferRevision} draftId={detail.id}
-                signature={aucoDocument} recommended={recommendedAucoAction === (aucoDocument ? "remind" : "capture")}
+                signature={aucoDocument} centralReviewOnly={centralReviewOnly}
+                recommended={centralReviewOnly || recommendedAucoAction === (aucoDocument ? "remind" : "capture")}
                 disabled={Boolean(aucoBusy || folioRedirectBusy || portalEvidenceBusy || administrativeReviewBusy || approvedContactBusy ||
                   folioRedirectNeedsCheck || administrativeReviewNeedsCheck || approvedContactNeedsCheck || operation || confirmation || currentRecheck)}
                 onBusyChange={setFaceRestartBusy}
