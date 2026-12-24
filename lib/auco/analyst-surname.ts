@@ -157,7 +157,8 @@ export async function inspectAnalystSurname(id: number, actor: number) {
   const { row, receipt, candidate, phone } = result;
   const expiresAt = Math.min(Date.now() + proofLifetime, receipt.startedAt + windowMs);
   return { available: true, registeredSurname: candidate.registeredSurname, readSurname: candidate.readSurname,
-    suffix: phone.slice(-4), expiresAt, proof: proofFor(row, actor, candidate, expiresAt) };
+    suffix: phone.slice(-4), expiresAt, proof: proofFor(row, actor, candidate, expiresAt),
+    ...(receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
 // This is the only exit from an eligible REVIEW. Seal the decision and
@@ -284,7 +285,9 @@ export async function approveAnalystSurname(id: number, actor: number, decision:
         alerted: current => hasAlerts(prisma, current), verify: verifyAucoPdf,
       });
       if (status.state === "SIGN_PENDING") {
-        return { sent: true, message: "AUCO recibió el folio para firma por WhatsApp. El cliente debe completar la firma en el chat." };
+        return { sent: true, message: status.signatureChannel === "email"
+          ? "AUCO recibió el folio para firma por correo. El cliente debe completar la firma desde el correo registrado."
+          : "AUCO recibió el folio para firma por WhatsApp. El cliente debe completar la firma en el chat." };
       }
       if (status.state === "REVIEW" || status.state === "BLOCKED") {
         return { sent: false, message: "La revisión se registró, pero AUCO requiere verificación. No repitas el envío ni entregues el equipo." };

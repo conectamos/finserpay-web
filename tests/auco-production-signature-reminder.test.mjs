@@ -200,7 +200,16 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
   const client = clientWith(async (url, options) => {
     const path = url.pathname.slice("/v1.5/ext".length);
     assert.equal(url.origin, "https://api.auco.ai");
-    if (options.method === "POST") {
+    if (options.method === "PUT") {
+      calls.push(path);
+      assert.equal(path,"/document/reactivate");
+      assert.equal(options.headers.Authorization,keys.prk);
+      assert.equal(options.redirect,"error");
+      assert.deepEqual(JSON.parse(options.body),{code,email:keys.creator});
+      assert.equal((await current()).reactivationRequest.status,"RESERVED");
+      assert.equal(locked,true);
+      if (!provider[path]) throw Error("Respuesta perdida");
+    } else if (options.method === "POST") {
       calls.push(path);
       assert.equal(path, "/document/reminder");
       assert.equal(url.search, "");
@@ -217,7 +226,7 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
     }
     return Response.json(provider[path]);
   });
-  const service = compile("signature-reminder", {
+  const dependencies = {
     "server-only": {}, "node:crypto": crypto, "@/lib/prisma": { default: prisma },
     "@/lib/credit-amortization-contract": contract, "@/lib/credit-approval-errors": errors,
     "@/lib/firmaseguro-storage": { tryAcquireSolicitudOperationLock: async () => {
@@ -229,9 +238,115 @@ test("el analista recuerda una firma pendiente sin reemplazar el folio, el conta
     "./original-identity": { originalIdentityProof: async () => null },
     "./draft": { prepare: async () => prepared },
     "./server": { confirmOrganization: async () => beforeReserve?.() },
-  }, { Date: class extends Date { static now() { return now; } } });
+  };
+  const service = compile("signature-reminder", dependencies, { Date: class extends Date { static now() { return now; } } });
+  const recovery = compile("signature-reactivation", {...dependencies,"./signature-reminder":service});
   const inspect = () => service.inspectAucoSignatureReminder(id, actor);
   const send = (proof, user = actor) => service.sendAucoSignatureReminder(id, user, proof);
+
+  await t.test("reactiva únicamente el mismo folio con rechazo accidental o vencimiento confirmado",async()=>{
+    await db.exec(`
+      CREATE TABLE "Usuario" (id int,"rolId" int,"sedeId" int,activo boolean);
+      CREATE TABLE "Rol" (id int,nombre text);
+      CREATE TABLE "Sede" (id int,"aliadoId" int,activa boolean);
+      CREATE TABLE "Aliado" (id int,codigo text,activo boolean);
+      INSERT INTO "Usuario" VALUES (72,1,3,true);
+      INSERT INTO "Rol" VALUES (1,'ANALISTA_APROBACION');
+      INSERT INTO "Sede" VALUES (3,4,true);
+      INSERT INTO "Aliado" VALUES (4,'FINSERPAY',true);`);
+    const hold=async(status="REJECTED")=>{
+      const first=await setup();
+      const row=await evidence.writeReceipt(prisma,first,"BLOCKED",receipt);
+      const key=status==="EXPIRED" ? record.digest("finser.auco.expired-document.v1:"+row.docHash) :
+        record.digest(JSON.stringify(["auco-v1","document",row.docHash,status,null,signerId,true]));
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+        VALUES ($1,'document',$2,$3,NULL,true,$4),($5,'veriface',$6,'APPROVED',true,false,$4)`,
+        [key,row.docHash,status,new Date(receipt.identityAt+2500),record.digest("face"),row.faceHash]);
+      provider["/document"].status=status;
+      const trace=provider["/document/roadmap"];
+      trace.author={email:keys.creator};
+      if (status==="REJECTED") {
+        provider["/document"].signProfile[0].status="REJECT";
+        trace.activityLog.push(event("PARTICIPANT_REJECT",receipt.identityAt+2000));
+      }
+      provider["/document/reactivate"]={notifications:1,users:[receipt.fullName]};
+      return row;
+    };
+    const offer=()=>recovery.inspectAucoReactivation(id,actor);
+    const reason="El cliente autorizó el mismo folio.";
+    const confirm=(proof,patch={},user=actor)=>recovery.reactivateAucoSignature(id,user,
+      {proof,reason,confirm:true,sameCustomer:true,suffix:phone.slice(-4),...patch});
+    for (const status of ["REJECTED","EXPIRED"]) {
+      const row=await hold(status);
+      const view=await offer();
+      assert.equal(view.outcome,status);
+      assert.deepEqual(Object.keys(view).sort(),["available","outcome","proof","suffix"]);
+      await assert.rejects(confirm(view.proof,{},actor+1));
+      for (const patch of [{suffix:"0000"},{reason:" "},{sameCustomer:false},{confirm:false}]) {
+        await assert.rejects(confirm(view.proof,patch));
+      }
+      assert.deepEqual(calls,[]);
+      const results=await Promise.allSettled([confirm(view.proof),confirm(view.proof)]);
+      assert.equal(results.filter(r=>r.status==="fulfilled").length,1,results[0].reason?.stack);
+      await assert.rejects(confirm(view.proof));
+      assert.equal((await offer()).available,false);
+      assert.deepEqual(calls,["/document/reactivate"]);
+      const saved=await processRow(), value=record.openReceipt(saved);
+      assert.equal(saved.state,"BLOCKED");
+      assert.equal(saved.revision,row.revision+2);
+      assert.equal(saved.docHash,row.docHash);
+      assert.equal(saved.faceHash,row.faceHash);
+      assert.equal(value.reactivationRequest.actorId,actor);
+      assert.equal(value.reactivationRequest.reason,reason);
+      assert.equal(value.reactivationRequest.status,"ACCEPTED");
+      assert.equal(record.matchesReactivationRequest(saved.revision,value,value.reactivationRequest.notices),true);
+      assert.deepEqual(value.original,receipt.original);
+    }
+    for (const mutate of [
+      ()=>delete provider["/document/roadmap"].author,
+      ()=>provider["/document/roadmap"].author.email="other@demo.local",
+      ()=>provider["/document/roadmap"].activityLog.push(event("PARTICIPANT_SIGN",receipt.identityAt+3000)),
+      ()=>provider["/document/roadmap"].activityLog[1].platform="EMAIL",
+      ()=>provider["/document/roadmap"].activityLog[1].by="+573000000020",
+      ()=>provider["/document/roadmap"].activityLog[1].signals=[{severity:"ALERT"}],
+      ()=>provider["/document"].signProfile[0].status="FINISH",
+      ()=>provider["/document"].signProfile[0].camera=false,
+      ()=>provider["/document"].status="FINISH",
+      ()=>provider["/veriface"].status="INVALIDATED",
+    ]) {
+      const row=await hold();
+      const view=await offer();
+      mutate();
+      await assert.rejects(confirm(view.proof));
+      assert.deepEqual(calls,[]);
+      assert.deepEqual(await processRow(),row);
+    }
+    for (const mutate of [
+      row=>db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,"needsReview")
+        VALUES ($1,'document',$2,'FINISH',false)`,[record.digest("finish"),row.docHash]),
+      row=>db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,"needsReview")
+        VALUES ($1,'document',$2,'REJECT',true)`,[record.digest("alert"),row.docHash]),
+      ()=>db.exec(`UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now()`),
+      ()=>db.exec(`UPDATE "Rol" SET nombre='ASESOR'`),
+    ]) {
+      const row=await hold();
+      const view=await offer();
+      beforeReserve=()=>mutate(row);
+      await assert.rejects(confirm(view.proof));
+      assert.deepEqual(calls,[]);
+      assert.deepEqual(await processRow(),row);
+    }
+    await db.exec(`UPDATE "Rol" SET nombre='ADMIN'`);
+    for (const response of [null,{notifications:2,users:[receipt.fullName]},{notifications:1,users:["Otro firmante"]}]) {
+      await hold();
+      provider["/document/reactivate"]=response;
+      const {proof}=await offer();
+      await assert.rejects(confirm(proof),error=>error.code==="AUCO_REACTIVATION_UNCERTAIN");
+      await assert.rejects(confirm(proof));
+      assert.equal((await current()).reactivationRequest.status,"UNCERTAIN");
+      assert.deepEqual(calls,["/document/reactivate"]);
+    }
+  });
 
   await t.test("un folio asignado al correo no ofrece recordatorio por WhatsApp", async () => {
     const before = await setup({ signatureDelivery: { channel: "email" } });

@@ -1,7 +1,8 @@
 import "server-only";
 import { getOperationalCase, OperationalCaseReadError } from "@/lib/approval-operations-read";
 import prisma from "@/lib/prisma";
-import { finalFaceNoticeAt, hasAlerts } from "./evidence";
+import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceReservationCountSql, finalFaceNoticeAt, hasAlerts } from "./evidence";
+import { projectAucoControl } from "./operations-control";
 import { finalFaceNameParts, fingerprint, openReceipt, type Receipt, type Row } from "./record";
 import { aucoInboxIssueSql, type AucoInboxIssue } from "./solicitud-state";
 
@@ -13,7 +14,7 @@ export type AucoOperationsDiagnosis = {
 };
 
 type Database = Pick<typeof prisma, "$queryRawUnsafe">;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean };
+type Selected = Row & Parameters<typeof fingerprint>[0] & { issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean; reservations:number };
 const diagnosis = (code: string, title: string, detail: string, action: AucoOperationsDiagnosis["action"]): AucoOperationsDiagnosis =>
   ({ code, title, detail, action });
 const notFound = () => new OperationalCaseReadError("CASE_NOT_FOUND", "Expediente AUCO no encontrado.", 404);
@@ -30,10 +31,10 @@ function inboxDiagnosis(issue: AucoInboxIssue | null, hasDocument: boolean) {
         "Consulta la revisión en el portal de AUCO. Mantén bloqueada la entrega hasta aclarar el aviso.", "support");
     case "SIGN_REJECT":
       return diagnosis("SIGN_REJECTED", "AUCO informó un rechazo o una cancelación del folio",
-        "Consulta la trazabilidad del folio existente. Si el cliente ya firmó, verifica el PDF de ese mismo folio.", "verify");
+        "Si el cliente ya firmó, verifica el PDF de ese mismo folio. Si lo rechazó por error, consulta la reactivación con su autorización.", "verify");
     case "SIGN_EXPIRED":
       return diagnosis("SIGN_EXPIRED", "El folio venció en AUCO",
-        "Revisa el folio existente con Administración Central o el soporte de AUCO antes de iniciar otro envío.", "support");
+        "Consulta la reactivación del mismo folio con autorización del cliente. Si AUCO no la confirma, solicita soporte.", "support");
     case "MANUAL_FACE":
       return diagnosis("MANUAL_FACE", "AUCO informó una validación manual",
         hasDocument ? "Verifica el PDF y la validación del folio existente." :
@@ -66,23 +67,31 @@ function pdfDiagnosis(stage: Receipt["pdfReview"]) {
   }
 }
 
-export async function readAucoOperationsDiagnosis(id: number, db: Database = prisma): Promise<AucoOperationsDiagnosis> {
+export async function readAucoOperationsDiagnosis(id: number, db: Database = prisma, central=false) {
   const item = await getOperationalCase("DRAFT", id, db);
   if (item.signature.provider !== "AUCO") throw notFound();
   const [row] = await db.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
-      d.payload, d."currentStep" AS step, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending", ${aucoInboxIssueSql} AS issue
+      d.payload, d."currentStep" AS step, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
+      ${aucoFaceReservationCountSql('p."draftId"')} AS reservations, ${aucoInboxIssueSql} AS issue
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND p."creditoId" IS NULL AND d."creditoId" IS NULL AND d.estado='ABIERTO'
       AND d."currentStep" IN (3,4,5) AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
   if (!row) throw notFound();
-  if (row.withdrawalPending) return diagnosis("WITHDRAWAL_PENDING", "Solicitud pausada por desistimiento",
-    "Administración Central debe atender la solicitud. La validación, la firma y la entrega están bloqueadas.", "none");
-
   let receipt: Receipt | undefined;
   try {
     if (row.sealed) receipt = openReceipt(row);
-  } catch {
+  } catch { /* Preserve the hold and never return a partial receipt. */ }
+  const approved = !!row.faceHash && !row.docHash && !row.withdrawalPending && !row.issue &&
+    !receipt?.identityAt && await finalFaceNoticeAt(db,row)!==null;
+  const result = await explain(db,row,receipt,approved,item.signature.status==="SIGNED");
+  return {...result,control:projectAucoControl(row,receipt,result.code,approved,AUCO_FACE_RESERVATION_LIMIT,central)};
+}
+
+async function explain(db: Database,row:Selected,receipt:Receipt|undefined,approved:boolean,verified:boolean):Promise<AucoOperationsDiagnosis> {
+  if (row.withdrawalPending) return diagnosis("WITHDRAWAL_PENDING", "Solicitud pausada por desistimiento",
+    "El analista con cuenta personal o Administración Central debe revisar el retiro. La firma y la entrega están bloqueadas.", "none");
+  if (row.sealed && !receipt) {
     return diagnosis("RECEIPT_UNAVAILABLE", "La evidencia local requiere revisión", support, "support");
   }
   if (receipt?.identityRejection?.reason === "INVALIDATED") {
@@ -102,7 +111,7 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
       "Consulta en AUCO los avisos de la invitación o del folio anterior antes de continuar.", "support");
   }
   if (row.state === "SIGNED") {
-    if (item.signature.status === "SIGNED" && row.completedAt && receipt?.signed && hasDocument) {
+    if (verified && row.completedAt && receipt?.signed && hasDocument) {
       return diagnosis("SIGNED", "Firma y PDF verificados", "El folio está disponible en el expediente.", "none");
     }
     return diagnosis("SIGNED_EVIDENCE_REVIEW", "La firma registrada requiere verificar su evidencia",
@@ -120,9 +129,52 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
     return diagnosis("DRAFT_CHANGED", "Los datos de la solicitud cambiaron",
       "Revisa el expediente con Administración Central antes de autorizar otro envío.", "support");
   }
+  if (receipt?.reactivationRequest && hasDocument && (row.issue==="SIGN_REJECT" || row.issue==="SIGN_EXPIRED")) {
+    if (await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.reactivationRequest.notices)) {
+      return diagnosis("AUCO_ALERT", "AUCO requiere revisar una alerta",
+        "Revisa los avisos del folio reactivado en AUCO. La entrega sigue bloqueada.", "support");
+    }
+    return receipt.reactivationRequest.status==="ACCEPTED"
+      ? diagnosis("REACTIVATED", "AUCO aceptó la reactivación del folio",
+        "Cuando el cliente complete la firma, verifica la firma y el PDF del mismo folio.", "verify")
+      : diagnosis("REACTIVATION_UNCONFIRMED", "Reactivación pendiente de confirmar",
+        "Consulta el envío en AUCO. Evita enviar otra invitación y verifica el PDF cuando el cliente firme.", "verify");
+  }
   if (notice && row.issue !== "VERIFY_PDF") return notice;
   const pdf = hasDocument ? pdfDiagnosis(receipt?.pdfReview) : null;
   if (pdf) return pdf;
+  const cause = receipt?.reviewCause;
+  if (cause && cause.revision===row.revision && (row.state==="BLOCKED" || row.state==="REVIEW")) {
+    switch (cause.code) {
+      case "AUCO_FACE_CONTACT_MISMATCH":
+        if (!hasDocument) return diagnosis(cause.code,"AUCO reporta otro WhatsApp",
+          "Administración Central debe confirmar el contacto de la misma persona antes del envío. Se conserva la validación.", "support");
+        break;
+      case "SIGN_TRAIL_REVIEW":
+        return diagnosis(cause.code,"Falta conciliar la trazabilidad del folio",
+          "Comprueba el canal de firma y los eventos del mismo documento. Si el cliente firmó por correo, consulta la conciliación.", "verify");
+      case "PROVIDER_FORMAT_REVIEW":
+        return diagnosis(cause.code,"No se pudo interpretar la respuesta de AUCO",
+          "Consulta el proceso original. Si vuelve a fallar, comparte con soporte solo la referencia del diagnóstico.", "support");
+      case "PROVIDER_DATA_REVIEW":
+        return diagnosis(cause.code,"Los datos de AUCO no concuerdan con el expediente",
+          hasDocument ? "Verifica el firmante y el canal del folio existente." : "Coteja los datos del titular y del contacto antes de solicitar otra captura.",hasDocument?"verify":"revalidate");
+      case "CONTRACT_BINDING_REVIEW":
+        return diagnosis(cause.code,"Falta comprobar las condiciones del folio",
+          "Revisa la vigencia, los datos del contrato y las alertas antes del envío. No solicites fotos nuevas.", "support");
+      case "SIGN_BLOCKED":
+        return diagnosis(cause.code,"AUCO bloqueó la firma", "Consulta el estado del firmante en el mismo documento. La identidad se revisa por separado.", "verify");
+      case "SIGN_REJECTED":
+      case "SIGN_EXPIRED":
+        if (hasDocument) return inboxDiagnosis(cause.code==="SIGN_REJECTED"?"SIGN_REJECT":"SIGN_EXPIRED",true)!;
+        break;
+      case "FACE_INVITATION_EXPIRED":
+        return diagnosis(cause.code,"La invitación de identidad venció en AUCO","Consulta si queda otra captura disponible para la misma solicitud.", "capture");
+      case "FACE_PROOF_REVIEW":
+        if (approved) return diagnosis(cause.code,"AUCO aprobó la validación y falta conciliar la evidencia",
+          "Comprueba los datos de la aprobación actual antes de pedir otra captura. La validación aún no habilita el folio.", "revalidate");
+    }
+  }
   if (notice) return notice;
   if (receipt?.signatureReminder?.status === "RESERVED" || receipt?.signatureReminder?.status === "UNCERTAIN") {
     return diagnosis("REMINDER_UNCONFIRMED", "Recordatorio por confirmar",
@@ -139,6 +191,8 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
       "Verifica el folio existente. La entrega requiere el PDF y el certificado comprobados.", "verify");
   }
   if (row.state === "READY" || row.state === "SHARED") {
+    if (row.step!==4) return diagnosis("FACE_CHANNEL_REVIEW","La solicitud aún no está en Identidad y firma",
+      "Vuelve a la fábrica para completar los datos del equipo antes de iniciar AUCO.", "none");
     return diagnosis("FACE_NOT_STARTED", "La validación facial aún no está en curso",
       "Consulta las opciones de envío disponibles en el expediente o en la fábrica.", "none");
   }
@@ -159,12 +213,11 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
       "Revalida con AUCO para continuar con el folio de esta misma solicitud.", "revalidate");
   }
   if (row.state === "FACE_PENDING" || row.state === "REVIEW") {
-    const approved = await finalFaceNoticeAt(db, row);
-    if (approved !== null && !finalFaceNameParts(receipt.snapshot, receipt.fullName)) {
+    if (approved && !finalFaceNameParts(receipt.snapshot, receipt.fullName)) {
       return diagnosis("NAME_REVIEW", "El nombre requiere comprobarse en AUCO",
         "El cruce parcial requiere componentes de nombre y apellidos que se puedan distinguir. Revalida con AUCO para comprobar el nombre completo.", "revalidate");
     }
-    if (approved !== null || row.state === "REVIEW") {
+    if (approved || row.state === "REVIEW") {
       return diagnosis("FACE_REVIEW", "Falta confirmar la validación facial",
         "Revalida con AUCO para consultar la cédula y el nombre de la invitación existente.", "revalidate");
     }

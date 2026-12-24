@@ -303,6 +303,64 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
     assert.equal(await phase(),"REVIEW");
   });
 
+  await t.test("un vencimiento requiere reactivación nominal, trazabilidad, firma posterior, cierre y PDF",async()=>{
+    const trail={signed:true,review:false,afterExpiry:true,reactivatedAt:identityAt+300,
+      notifiedAt:identityAt+400,readAt:identityAt+500,signedAt:identityAt+600};
+    const provider={...ports.api,async getRoadmap(input) {
+      assert.equal(input.reactivation,"EXPIRED");
+      return trail;
+    }};
+    const prepareExpiry=async(status="ACCEPTED")=>{
+      let row=await setup({},"BLOCKED");
+      const eventKey=record.digest("finser.auco.expired-document.v1:"+row.docHash);
+      const noticeAt=identityAt+150;
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview","receivedAt")
+        VALUES ($1,'document',$2,'EXPIRED',NULL,true,$3)`,[eventKey,row.docHash,new Date(noticeAt)]);
+      await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1 WHERE status='FINISH'`,
+        [record.digest(JSON.stringify(["auco-v1","document",row.docHash,"FINISH",null,"",false]))]);
+      if (status===null) return row;
+      const receipt=record.openReceipt(row);
+      receipt.reactivationRequest={actorId:72,reason:"El cliente confirmó la reactivación.",at:identityAt+200,
+        sourceRevision:row.revision,outcome:"EXPIRED",sameCustomer:true,notices:[{eventKey,status:"EXPIRED",noticeAt}]};
+      for (const stage of status==="RESERVED"?[status]:["RESERVED",status]) {
+        receipt.reactivationRequest.status=stage;
+        const revision=row.revision+1;
+        const sealed=record.sealReceipt({...row,revision},receipt);
+        await db.query(`UPDATE "AucoFactoryProcess" SET revision=$1,sealed=$2 WHERE "draftId"=$3`,[revision,sealed,id]);
+        await db.query(`INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,'BLOCKED')`,[id,revision]);
+        row=await processRow();
+      }
+      return row;
+    };
+    const absent=await prepareExpiry(null);
+    assert.equal(await run(absent,{api:provider}),null);
+    await assertNoWrite(absent);
+    for (const override of [
+      {api:{...provider,getRoadmap:async()=>({...trail,afterExpiry:false})}},
+      {api:{...provider,getRoadmap:async()=>({...trail,reactivatedAt:identityAt+100})}},
+      {verify:async()=>null},
+    ]) {
+      const row=await prepareExpiry();
+      assert.equal(await run(row,{api:provider,...override}),null);
+      await assertNoWrite(row);
+    }
+    for (const status of ["ACCEPTED","RESERVED","UNCERTAIN"]) {
+      const row=await prepareExpiry(status);
+      const result=await run(row,{api:provider});
+      assert.equal(result?.state,"SIGNED");
+      const saved=await processRow();
+      const receipt=record.openReceipt(saved);
+      assert.equal(record.matchesSignatureReactivation(saved,receipt),true);
+      assert.equal(receipt.reactivationRequest.status,status);
+      assert.equal(receipt.signatureReactivation.expiredAt,identityAt+150);
+      assert.equal(receipt.priorRejection,undefined);
+      assert.deepEqual(receipt.original,original);
+      const phase=(await db.query(`SELECT auco.phase FROM "CreditoBorrador" draft
+        ${aucoRequestJoin(true,"draft",true)}`)).rows[0].phase;
+      assert.equal(phase,"SIGNED");
+    }
+  });
+
   await t.test("la firma histórica por correo necesita autorización nominal, identidad actual y certificado del correo",async()=>{
     const faceNoticeAt=identityAt+100, finishNoticeAt=identityAt+900;
     const finalFace={digest:record.digest("identidad final"),approvedAt:identityAt,noticeAt:faceNoticeAt};
@@ -310,7 +368,7 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
       updatedAt:identityAt+500,signerUpdatedAt:identityAt+600,readAt:identityAt+700,signedAt:identityAt+800};
     const event=(kind,hash,status,finished,participant)=>record.digest(JSON.stringify(
       ["auco-v1",kind,hash,status,finished,participant,false]));
-    const historicalSetup=async()=>{
+    const historicalSetup=async(remindedAt=timeline.remindedAt)=>{
       const row=await setup({finalFace});
       await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1,"receivedAt"=$2 WHERE status='APPROVED'`,
         [event("veriface",row.faceHash,"APPROVED",true,""),new Date(faceNoticeAt)]);
@@ -322,7 +380,8 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
           [event("document",row.docHash,status,null,participant),row.docHash,status,new Date(timeline.notifiedAt)]);
       }
       const receipt=record.openReceipt(row);
-      const proof={...timeline,digest:record.historicalEmailProofDigest(row,receipt,timeline)};
+      const milestones={...timeline,remindedAt};
+      const proof={...milestones,digest:record.historicalEmailProofDigest(row,receipt,milestones)};
       const authorization={...proof,actorId:27,sourceRevision:row.revision,reviewedAt:Date.now(),
         reason:"Cliente autorizó el correo original",email:receipt.email,finishNoticeAt};
       const provider={...ports.api,
@@ -362,6 +421,22 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
       await db.exec('DELETE FROM "AucoWebhookInbox" WHERE status=\'NOTIFICATION\'');
       assert.equal(await run(row,options),null);
       await assertNoWrite(row);
+    }
+    {
+      const {row,options}=await historicalSetup(null);
+      await db.exec('DELETE FROM "AucoWebhookInbox" WHERE status=\'CREATE\'');
+      const signed=await run(row,options);
+      assert.equal(signed?.state,"SIGNED");
+      const confirmed=await processRow();
+      const preserved=record.openReceipt(confirmed);
+      assert.equal(preserved.historicalEmailSignature.remindedAt,null);
+      assert.equal(preserved.certificateOtp,"email");
+      assert.equal(record.matchesHistoricalEmailSignature(confirmed,preserved),true);
+      assert.equal(await evidence.historicalEmailFinishNoticeAt(prisma,confirmed,preserved),finishNoticeAt);
+      await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+        VALUES ($1,'document',$2,'NOTIFICATION',NULL,false)`,
+        [event("document",row.docHash,"NOTIFICATION",null,"BB"),row.docHash]);
+      assert.equal(await evidence.historicalEmailFinishNoticeAt(prisma,confirmed,preserved),null);
     }
     const {row,receipt,options}=await historicalSetup();
     const result=await run(row,options);

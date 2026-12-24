@@ -12,6 +12,7 @@ const { calculateFrenchAmortization } = await jiti.import("../lib/credit-amortiz
 const { createFinancingTermsSeal } = await jiti.import("../lib/credit-amortization-contract.ts");
 function fixture(identity) {
   const { row, credit } = aucoFolioFixture();
+  row.payload.clienteCorreo=credit.clienteCorreo="firmante@demo.local";
   if (identity) {
     Object.assign(row.payload, identity);
     Object.assign(credit, identity);
@@ -93,6 +94,16 @@ function trial(identity) {
   const start=async()=>{const response=await run("redeem",await share());return response.session.token};
   return {ports,events,run,share,start,state};
 }
+test("un correo que AUCO rechazaría al emitir el folio se detecta antes de reservar la validación",async()=>{
+  for(const email of ["persona@example.com","falta-arroba","a".repeat(250)+"@demo.local"]) {
+    const {ports,state,events,run}=trial();
+    ports.whatsapp=true;
+    state.draft.signer.email=email;
+    await assert.rejects(run("whatsapp"),/AUCO_INPUT/);
+    assert.equal(state.row.state,"READY");
+    assert.deepEqual(events,[]);
+  }
+});
 test("Un QR con consentimiento y dos altas. La consulta del asesor no crea la firma. Un webhook puede confirmar antes de que vuelva el celular",async()=>{
   const {ports,events,run,share,state}=trial();
   const stale=await share();
@@ -345,6 +356,30 @@ async function partialFaceTrial(identity = partialIdentity) {
   return { ...f, reads, approved };
 }
 
+test("La lectura directa se sella, se coteja antes de enviar y se conserva al llegar el aviso tardío", async () => {
+  for (const conflict of ["none","before-send","before-pdf"]) {
+    const {ports, state, approved, events, run} = await partialFaceTrial();
+    const directFace = {digest:digest("direct-face-proof"), observedAt:approved.approvedAt};
+    let count = 0;
+    ports.finalFaceNoticeAt = async () => count ? approved.approvedAt : null;
+    ports.api.inspectFinalFaceApproval=async()=>assert.fail("No se sustituye la lectura ya sellada por un aviso tardío");
+    ports.api.getFace=async input=>{
+      assert.equal(input.directCheck.contactAt, approved.approvedAt);
+      assert.equal(input.directCheck.observedAt, count ? directFace.observedAt : undefined);
+      assert.deepEqual(input.directCheck.nameParts, partialNameParts);
+      count++;
+      const change = (count===2 && conflict==="before-send") || (count===3 && conflict==="before-pdf");
+      return {status:"APPROVED", approvedAt:approved.approvedAt,
+        directFace: change ? {...directFace,digest:digest("other-proof")} : directFace};
+    };
+    assert.equal((await run("refresh")).state, conflict==="before-send" ? "REVIEW" : "SIGN_PENDING");
+    if(conflict!=="before-send") assert.equal((await run("refresh")).state,conflict==="none"?"SIGNED":"REVIEW");
+    assert.deepEqual(state.receipt.directFace,directFace);
+    assert.equal(state.receipt.finalFace,undefined);
+    assert.equal(events.filter(event=>event==="POST_SIGN").length,conflict==="before-send"?0:1);
+  }
+});
+
 test("El cruce OCR parcial conserva una prueba sellada para el mismo folio", async () => {
   const { ports, state, reads, approved, events, run } = await partialFaceTrial();
   const expectedProof = { digest: partialNameDigest, approvedAt: approved.approvedAt };
@@ -510,9 +545,16 @@ test("Una aprobación final inválida queda en revisión aunque el método anter
   assert.equal(events.includes("POST_SIGN"), false);
 });
 
+test("Dos nombres registrados juntos y ambos apellidos separados se cotejan por grupos", async () => {
+  const { run, state, approval, noticeAt } = await finalFaceTrial(partialIdentity);
+  assert.equal((await run("refresh")).state, "SIGN_PENDING");
+  assert.deepEqual(state.receipt.finalFace, { ...approval, noticeAt });
+});
+
 test("Los componentes parciales, los nombres ambiguos y un nombre de registro distinto impiden inferir los campos", async () => {
   for (const { identity, sealedName } of [
-    { identity: partialIdentity },
+    { identity: { ...partialIdentity, clienteSegundoNombre: "TERCERO" } },
+    { identity: { ...partialIdentity, clienteSegundoNombre: false } },
     { identity: { ...fullNameOnlyIdentity, clienteSegundoApellido: "DUARTE" } },
     { identity: { ...structuredFinalIdentity, clienteSegundoApellido: "OTRO" } },
     { identity: { ...fullNameOnlyIdentity, clientePrimerNombre: false } },

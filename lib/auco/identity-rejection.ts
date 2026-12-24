@@ -2,7 +2,7 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import prisma from "@/lib/prisma";
 import type { AucoCreditClient } from "./client";
-import { fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
 type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
 
@@ -25,9 +25,9 @@ const eligible = `p."draftId"=$1 AND p."revision"=$2 AND p."processUuid"=$3::uui
   AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
     AND a."state" NOT IN ('FACE_RESERVED','FACE_PENDING','REVIEW','BLOCKED'))
   AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash"
-    AND w."kind"='veriface' AND w."status"='INVALIDATED' AND w."finished")
+    AND w."kind"='veriface' AND w."status"='INVALIDATED' AND w."finished" AND w."needsReview" AND w."eventKey"=$7)
   AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=p."faceHash"
-    AND w."kind"='veriface' AND w."status" IN ('APPROVED','VALIDATED'))`;
+    AND w."kind"='veriface' AND w."eventKey"<>$7)`;
 
 // The caller holds the operation lock. Keep the network read outside the short
 // transaction and recheck the draft, receipt, history and notices at commit.
@@ -38,12 +38,14 @@ export async function rejectInvalidatedIdentity(
       row.creditoId !== null || row.completedAt || row.docHash || row.ticketHash || row.mobileHash) return null;
   const current = openReceipt(row);
   if (!isDeepStrictEqual(current, receipt) || current.channel !== "whatsapp" || !current.face ||
+      digest("veriface:" + current.face) !== row.faceHash ||
       !current.contactAuthorizedAt || current.identityAt != null || current.identityRejection || current.surnameReview ||
       current.original || current.signature || current.signed || current.verifyingSince || current.priorRejection ||
       current.signatureTimeline || current.snapshot.clienteDocumento !== current.documentNumber ||
       current.snapshot.clienteNombre !== current.fullName) return null;
 
-  const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.state, row.sealed];
+  const eventKey = digest(JSON.stringify(["auco-v1", "veriface", row.faceHash, "INVALIDATED", true, "", true]));
+  const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.state, row.sealed, eventKey];
   const [draft] = await prisma.$queryRawUnsafe<VersionedDraft[]>(`
     SELECT d.id,d."usuarioId",d."vendedorId",d."sedeId",d."clienteDocumento",d.imei,d.payload,
       d.xmin::text AS "draftVersion",p.xmin::text AS "processVersion"
@@ -55,7 +57,7 @@ export async function rejectInvalidatedIdentity(
     reference: current.destination?.reference ?? row.processUuid,
     documentNumber: current.documentNumber, name: current.fullName,
     code: current.face, channel: "whatsapp", phone: current.destination?.phone ?? current.phone,
-  }).catch(() => false);
+  }, current.contactAuthorizedAt).catch(() => false);
   if (invalidated !== true) return null;
 
   const at = Date.now();
@@ -70,11 +72,11 @@ export async function rejectInvalidatedIdentity(
     const [saved] = await tx.$queryRawUnsafe<Row[]>(`
       WITH locked AS (
         SELECT d.id FROM public."CreditoBorrador" d
-        WHERE d.id=$1 AND d.xmin::text=$7 AND ${openDraft} FOR UPDATE
+        WHERE d.id=$1 AND d.xmin::text=$8 AND ${openDraft} FOR UPDATE
       ), rejected AS (
         UPDATE public."AucoFactoryProcess" p
-        SET "state"='BLOCKED', "revision"=p."revision"+1, "sealed"=$9, "updatedAt"=$10::timestamptz
-        WHERE ${eligible} AND p.xmin::text=$8 AND p."draftId" IN (SELECT id FROM locked)
+        SET "state"='BLOCKED', "revision"=p."revision"+1, "sealed"=$10, "updatedAt"=$11::timestamptz
+        WHERE ${eligible} AND p.xmin::text=$9 AND p."draftId" IN (SELECT id FROM locked)
         RETURNING p.*
       ), audited AS (
         INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
@@ -86,8 +88,8 @@ export async function rejectInvalidatedIdentity(
         "closedAt"=$2::timestamptz,"updatedAt"=$2::timestamptz
       WHERE d.id=$1 AND ${openDraft}
         AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."processHash"=$3
-          AND w.kind='veriface' AND w.status IN ('APPROVED','VALIDATED'))
-      RETURNING id`, row.draftId, new Date(at), row.faceHash);
+          AND w.kind='veriface' AND w."eventKey"<>$4)
+      RETURNING id`, row.draftId, new Date(at), row.faceHash, eventKey);
     if (!closed) throw Error("AUCO_CONFLICT");
     return saved;
   });

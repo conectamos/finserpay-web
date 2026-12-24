@@ -5,13 +5,13 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoFaceLimitReached, aucoFaceLimitMessage, aucoPhase, emailFinishNoticeAt, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
+import { aucoFaceLimitReached, aucoFaceLimitMessage, aucoPhase, emailFinishNoticeAt, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, reactivationRejectNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
-import { digest, emailSignatureNoticeMatches, emailSignatureOfferProof, matchesAdministrativeFace, matchesEmailSignature, openReceipt, matchesGrant, validSignatureEmail, type Row, type PdfReview, type Receipt } from "./record";
+import { digest, emailSignatureNoticeMatches, emailSignatureOfferProof, matchesAdministrativeFace, matchesEmailSignature, matchesReactivationRequest, openReceipt, matchesGrant, validSignatureEmail, type Row, type PdfReview, type Receipt } from "./record";
 import { verifyAucoPdf } from "./verify";
 
 const sessionName="__Host-finser-auco";
-const withdrawalMessage = "La solicitud está pausada por desistimiento y requiere atención de Administración Central.";
+const withdrawalMessage = "La solicitud está pausada por desistimiento. Un analista o Administración Central debe revisarla.";
 const headers={"Cache-Control":"private, no-store, max-age=0","Referrer-Policy":"no-referrer",
   "X-Content-Type-Options":"nosniff","X-Robots-Tag":"noindex, nofollow, noarchive"};
 function failure(status:number) {
@@ -134,7 +134,8 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   return {whatsappAvailable:true,qrAvailable,phoneSuffix:phone.slice(-4),destinationProof:destinationProof(row,"+57"+phone),...offer};
 }
 
-type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean; manualEventKey?:string } |
+type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean; manualEventKey?:string;
+  recovery?:{ revision:number; eventKey:string | null } } |
   {kind:"recheck"; actor:number; reportContactMismatch?:()=>void};
 
 async function finishConfirmed(row:Row,receipt?:Receipt) {
@@ -174,7 +175,7 @@ async function resolveLateAdministrativeNotice(row:Row,receipt:Receipt,keys:Retu
   const api=createAucoCreditClient(keys);
   const proof=await api.inspectManualMismatchRestart({code:receipt.face,channel:"whatsapp",
     reference:receipt.destination?.reference??row.processUuid,phone:receipt.destination?.phone??receipt.phone,
-    documentNumber:receipt.documentNumber,name:receipt.fullName},receipt.contactAuthorizedAt);
+    documentNumber:receipt.documentNumber,name:receipt.fullName},receipt.contactAuthorizedAt,decision.attributed===true);
   if (!matchesAdministrativeFace(row,receipt,proof)) return;
   await prisma.$transaction(async tx=>{
     await lockAucoNotices(tx,[row.faceHash,row.docHash,receipt.faceRestart?.previousFaceHash]);
@@ -211,7 +212,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
   let lock=await tryAcquireSolicitudOperationLock(id);
   // The advisor may be polling AUCO when the approval webhook arrives. A
   // manual notice can wait for that read, but provider writes never retry.
-  if (system?.kind==="veriface") {
+  if (system && system.kind !== "recheck" && !system.recovery) {
     for (const delay of system.manualEventKey ? [150, 400, 900, 1800, 3000, 6000, 9000] : [150, 400, 900, 1800]) {
       if (lock) break;
       await new Promise(resolve=>setTimeout(resolve,delay));
@@ -225,6 +226,46 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
     if (row.withdrawalPending && system && system.kind!=="recheck") return paused(row);
     const receipt=row.sealed?openReceipt(row):undefined;
+    if (system && system.kind !== "recheck" && system.recovery) {
+      // Re-check the active correlation *after* acquiring the normal operation
+      // lock. No queued read may replay a reservation or authorize a manual OK.
+      if (action !== "refresh" || !keys.whatsapp || receipt?.channel !== "whatsapp" ||
+          !receipt.contactAuthorizedAt || !receipt.face || receipt.signed || receipt.identityRejection ||
+          receipt.folioRedirect?.status === "RESERVED" || row.completedAt || row.revision !== system.recovery.revision ||
+          digest("veriface:" + receipt.face) !== row.faceHash ||
+          Date.now() >= receipt.startedAt + 86_400_000) throw Error("AUCO_CONFLICT");
+      if (system.kind === "veriface") {
+        if (row.docHash || receipt.signature || receipt.original || !["FACE_PENDING","FACE_APPROVED","REVIEW"].includes(row.state) ||
+            system.recovery.eventKey !== digest(JSON.stringify(["auco-v1","veriface",row.faceHash,"APPROVED",true,"",false])) ||
+            await finalFaceNoticeAt(prisma, row) === null) throw Error("AUCO_CONFLICT");
+      } else if (!receipt.signature || !receipt.original || !receipt.identityAt ||
+          digest("document:" + receipt.signature.code) !== row.docHash ||
+          !(row.state === "SIGN_PENDING" || (["REVIEW","BLOCKED"].includes(row.state) && system.recovery.eventKey))) throw Error("AUCO_CONFLICT");
+      // An earlier refusal/expiry is not itself permission to replay a send.
+      // Only an authenticated FINISH for a named, sealed reactivation can
+      // trigger verification of the same PDF in the presence of those notices.
+      const prior = receipt.reactivationRequest ? await reactivationRejectNotices(prisma,row,receipt) : null;
+      if (row.state === "BLOCKED" && !receipt.reactivationRequest) throw Error("AUCO_CONFLICT");
+      if (receipt.reactivationRequest && (system.kind !== "document" || !["REVIEW","BLOCKED"].includes(row.state) ||
+          system.recovery.eventKey !== digest(JSON.stringify(["auco-v1","document",row.docHash,"FINISH",null,"",false])) ||
+          !prior || !matchesReactivationRequest(row.revision,receipt,prior))) throw Error("AUCO_CONFLICT");
+      const [open] = await prisma.$queryRaw<{ id: number }[]>`
+        SELECT d.id FROM public."CreditoBorrador" d
+        WHERE d.id=${id} AND d."estado"='ABIERTO' AND d."creditoId" IS NULL AND d."withdrawalRequestedAt" IS NULL
+          AND d."currentStep"=4 AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
+          AND (${system.kind}::text<>'veriface' OR NOT EXISTS (
+            SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=d.id AND a.state='SIGN_RESERVED'))
+          AND (${system.recovery.eventKey}::text IS NULL OR EXISTS (
+            SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."eventKey"=${system.recovery.eventKey}
+              AND w."processHash"=${system.hash} AND w.kind=${system.kind} AND NOT w."needsReview"
+              AND w."receivedAt" BETWEEN now()-interval '24 hours' AND now()
+              AND w."receivedAt">=to_timestamp(${receipt.reactivationRequest?.at ?? receipt.contactAuthorizedAt}::double precision/1000)
+              AND ((w.kind='document' AND w.status='FINISH' AND w.finished IS NULL)
+                OR (w.kind='veriface' AND w.status='APPROVED' AND w.finished IS TRUE))))`;
+      if (!open || await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect, receipt.administrativeFace, prior ?? undefined)) {
+        throw Error("AUCO_CONFLICT");
+      }
+    }
     const recheckedBy=system?.kind==="recheck"?system.actor:undefined;
     if (row.withdrawalPending && recheckedBy) return paused(row,receipt);
     if (system?.kind==="recheck" && (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
@@ -281,9 +322,9 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         const restart=data.faceRestart;
         const transfer=data.folioRedirect;
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
-        const guardRestart=(restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture) &&
+        const guardRestart=(restart?.invitation || restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture) &&
           (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
-        const guardFinal=data.finalFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
+        const guardFinal=(data.finalFace || data.directFace) && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardAdministrative=data.administrativeFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardEmail=!!data.signatureDelivery && state==="SIGNED";
         if (state==="SIGNED" && guardTransfer &&
@@ -385,6 +426,19 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface",inval
   }
 }
 
+export async function recoverAucoNotice(item: {
+  draftId: number; revision: number; hash: string; kind: "veriface" | "document"; eventKey: string | null;
+}) {
+  if (!productionAucoEnabled() || !Number.isSafeInteger(item.draftId) || item.draftId <= 0 ||
+      !Number.isSafeInteger(item.revision) || item.revision < 1 || !/^[a-f0-9]{64}$/.test(item.hash) ||
+      !["veriface", "document"].includes(item.kind) || !(item.eventKey === null && item.kind === "document" ||
+        typeof item.eventKey === "string" && /^[a-f0-9]{64}$/.test(item.eventKey))) return false;
+  const result = await mutate(item.draftId, "refresh", undefined, {
+    kind:item.kind, hash:item.hash, recovery:{revision:item.revision, eventKey:item.eventKey},
+  });
+  return result.revision !== item.revision;
+}
+
 const aucoPdfReviewMessage: Record<PdfReview, string> = {
   DOWNLOAD: "No se pudo descargar el PDF firmado de AUCO. Vuelve a verificar el mismo folio.",
   INTEGRITY: "No se pudo comprobar la integridad o el sellado del PDF. Escala el folio existente si persiste.",
@@ -449,9 +503,9 @@ export async function handleAuco(request:Request,id?:number) {
     const result=await mutate(id??await resolveToken(token,action),action,token,undefined,alternatePhone,emailSelection);
     if(!mobile) {
       const {provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,signatureChannel,signatureChannelReconciled,qr,expiresAt,identityRejected,canResume,phoneSuffix}=result;
+        folio,financialTermsChecksum,remission,channel,signatureChannel,signatureChannelReconciled,qr,expiresAt,identityRejected,identityRecorded,pdfReview,canResume,phoneSuffix}=result;
       return Response.json({provider,state,processUuid,revision,identityApproved,signed,mobileActive,verifying,ticketActive,
-        folio,financialTermsChecksum,remission,channel,signatureChannel,signatureChannelReconciled,qr,expiresAt,identityRejected,canResume,phoneSuffix,
+        folio,financialTermsChecksum,remission,channel,signatureChannel,signatureChannelReconciled,qr,expiresAt,identityRejected,identityRecorded,pdfReview,canResume,phoneSuffix,
         qrAvailable:channel==="web"&&Boolean(productionKeys().sdk),whatsappAvailable:false},{headers});
     }
     const response=Response.json({state:result.state,frame:result.frame,verifying:result.verifying,

@@ -15,7 +15,7 @@ import { confirmOrganization } from "./server";
 const proofWindow = 5 * 60_000;
 const reminderInterval = 5 * 60_000;
 const maxReminders = 3;
-const openDraft = `d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
+export const openDraft = `d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
   AND COALESCE(d."expiresAt", d."createdAt"+interval '15 days')>clock_timestamp()`;
 const pending = (allowManualNotice:boolean) => `p."state"='SIGN_PENDING' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
   AND p."faceHash" IS NOT NULL AND p."docHash" IS NOT NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
@@ -57,9 +57,29 @@ async function inspect(id: number) {
   const receipt = openReceipt(row);
   if (receipt.signatureDelivery) return unavailable("El cliente debe completar la firma desde el correo electrónico registrado. Consulta el estado del mismo folio.");
   if (row.pendingManualFaceNotice && !receipt.administrativeFace) return invalid;
-  if ((receipt.administrativeFace || receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
+  if ((receipt.administrativeFace || receipt.faceRestart?.invitation || receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture ||
       receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.folioRedirect) &&
       await hasAlerts(prisma, row, receipt.faceRestart, receipt.folioRedirect, receipt.administrativeFace)) return invalid;
+  if (receipt.reactivationRequest) return invalid;
+  const reason = reminderLimit(receipt.signatureReminder);
+  if (reason) return unavailable(reason);
+  const checked = await verifyAucoWhatsappSigner(row, receipt, keys);
+  if (!checked.available) return checked;
+  const { api, input, deadline, identityAt } = checked;
+  const doc = await api.getDocument({ ...input, forReminder: true });
+  if (doc.status !== "CREATED" || !["NOTIFICATION", "PENDING"].includes(doc.signerStatus)) return invalid;
+  if (!doc.signerId) return unavailable("AUCO está asignando el firmante. Actualiza la solicitud en unos minutos.");
+  const recipient = { code: input.code, signerId: doc.signerId, phone: input.phone, channel: "whatsapp" as const };
+  const trail = await api.getRoadmap({ ...recipient, identityAt });
+  if (!("canRemind" in trail) || !trail.canRemind || trail.signed || trail.review) return invalid;
+  return { available: true as const, row, receipt, recipient, api, keys, deadline };
+}
+
+// Re-read the same face result, financing seal, signer and original PDF before
+// either of the two operations that can notify the existing WhatsApp.
+export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, keys: ReturnType<typeof productionKeys>) {
+  const id = row.draftId;
+  const invalid = unavailable("No se confirmó la identidad vigente, el contacto o el folio original. Revisa el expediente.");
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
   const deadline = startedAt + 86_400_000;
   const phone = receipt.destination?.phone ?? receipt.phone;
@@ -72,9 +92,6 @@ async function inspect(id: number) {
       contactAuthorizedAt > Date.now() || Date.now() >= deadline || !/^\+573\d{9}$/.test(phone) ||
       receipt.documentNumber !== row.clienteDocumento || receipt.fingerprint !== fingerprint(row) ||
       digest(Buffer.from(original.bytes, "base64")) !== original.sha) return invalid;
-  const reason = reminderLimit(receipt.signatureReminder);
-  if (reason) return unavailable(reason);
-
   const draft = await prepare(id, receipt);
   const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
   if (!seal || seal.checksum !== readFinancingTermsSeal(draft.snapshot.financialTermsSeal)?.checksum ||
@@ -107,7 +124,8 @@ async function inspect(id: number) {
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
   if (receipt.faceRestart?.mixedCapture && !receipt.finalFace) return invalid;
   if (receipt.administrativeFace) {
-    const proof = await api.inspectManualMismatchRestart({ ...person, code: face }, contactAuthorizedAt);
+    const proof = await api.inspectManualMismatchRestart({ ...person, code: face }, contactAuthorizedAt,
+      receipt.administrativeFace.attributed === true);
     if (!matchesAdministrativeFace(row, receipt, proof)) return invalid;
   } else if (receipt.finalFace) {
     const { noticeAt } = receipt.finalFace;
@@ -130,20 +148,18 @@ async function inspect(id: number) {
     if (receipt.partialFace && (!parts || receipt.partialFace.approvedAt !== identityAt ||
         !/^[a-f0-9]{64}$/.test(receipt.partialFace.digest))) return invalid;
     const identity = await api.getFace({ ...person, code: face, surnameReviewDigest: surnameReview?.digest,
+      ...(receipt.directFace ? { directCheck: { contactAt: contactAuthorizedAt, observedAt: receipt.directFace.observedAt,
+        nameParts: finalFaceNameParts(receipt.snapshot, receipt.fullName) } } : {}),
       selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR",
       ...(parts ? { partialNameParts: parts } : {}) });
     if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
+    if (receipt.directFace && (!("directFace" in identity) || identity.directFace?.digest !== receipt.directFace.digest ||
+        identity.directFace?.observedAt !== receipt.directFace.observedAt)) return invalid;
     const proof = "partialNameDigest" in identity ? identity.partialNameDigest : undefined;
     if (proof !== receipt.partialFace?.digest) return invalid;
   }
-  const doc = await api.getDocument({ ...person, ...signature, originalSha256: original.sha,
-    email: receipt.email, forReminder: true });
-  if (doc.status !== "CREATED" || !["NOTIFICATION", "PENDING"].includes(doc.signerStatus)) return invalid;
-  if (!doc.signerId) return unavailable("AUCO está asignando el firmante. Actualiza la solicitud en unos minutos.");
-  const recipient = { code: signature.code, signerId: doc.signerId, phone, channel: "whatsapp" as const };
-  const trail = await api.getRoadmap({ ...recipient, identityAt });
-  if (!("canRemind" in trail) || !trail.canRemind || trail.signed || trail.review) return invalid;
-  return { available: true as const, row, receipt, recipient, api, keys, deadline };
+  return { available: true as const, api, deadline, identityAt,
+    input: { ...person, ...signature, originalSha256: original.sha, email: receipt.email } };
 }
 
 type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
@@ -189,11 +205,11 @@ async function reserve({ row, receipt }: Eligible, expiresAt: number) {
     row.processUuid, row.faceHash, row.docHash, row.sealed, expiresAt, previousFaceHash, technicalBlockKey);
   const redirect = receipt.folioRedirect;
   const added = receipt.faceRestart?.additionalCapture;
-  const historicalRestart = added || receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.administrativeFace;
-  const [saved] = await (technicalBlockKey || redirect || historicalRestart || receipt.finalFace ? prisma.$transaction(async tx => {
+  const historicalRestart = added || receipt.faceRestart?.invitation || receipt.faceRestart?.expiredRenewal || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.administrativeFace;
+  const [saved] = await (technicalBlockKey || redirect || historicalRestart || receipt.finalFace || receipt.directFace ? prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [previousFaceHash, added?.previousFaceHash, historicalRestart ? receipt.faceRestart?.previousFaceHash : undefined,
       redirect?.sourceDocHash, redirect?.sourceFaceHash, row.faceHash, row.docHash]);
-    if ((redirect || historicalRestart) && await hasAlerts(tx, row, receipt.faceRestart, redirect,receipt.administrativeFace)) throw changed();
+    if ((redirect || historicalRestart || receipt.directFace) && await hasAlerts(tx, row, receipt.faceRestart, redirect,receipt.administrativeFace)) throw changed();
     if (receipt.portalFace && !await hasPortalFaceNotice(tx, row, receipt.portalFace)) throw changed();
     if (receipt.finalFace && await finalFaceNoticeAt(tx,row) !== receipt.finalFace.noticeAt) throw changed();
     return update(tx);

@@ -544,7 +544,7 @@ export default function SolicitudesWallClient({
           : item;
         setList((current) => current && { ...current, items: current.items.map(markPending) });
         setDetail((current) => current && markPending(current));
-        setNotice("La solicitud quedó en pausa y pendiente de revisión por Administración Central.");
+        setNotice("La solicitud quedó en pausa para que la revise un analista o Administración Central.");
       } else if (exceptionalWithdrawal) {
         setNotice("Se registró el desistimiento y se conservó el historial de la solicitud.");
       } else {
@@ -1069,7 +1069,7 @@ export default function SolicitudesWallClient({
                   </div>
                   {detail.withdrawalPending ? (
                     <p className="mt-3 text-sm leading-6 text-[var(--fp-muted)]">
-                      El cliente solicitó desistir. La firma y la entrega están en pausa mientras revisa Administración Central.
+                      El cliente solicitó desistir. La firma y la entrega quedan en pausa hasta que un analista o Administración Central revise la solicitud.
                     </p>
                   ) : null}
 
@@ -1189,8 +1189,10 @@ export default function SolicitudesWallClient({
         open={Boolean(withdrawalAction)}
         title={withdrawalAction ? SOLICITUD_WITHDRAWAL_LABELS[withdrawalAction] : ""}
         description={requestingWithdrawal
-          ? "Si el cliente pidió detener el trámite, confirma para pausar su solicitud y remitirla a Administración Central."
-          : `La solicitud ${desistTarget ? solicitudDisplayNumber(desistTarget) : "seleccionada"} se cerrará y conservará su historial. Si existen otros expedientes para la misma cédula, será necesario gestionarlos antes de iniciar otra venta.`}
+          ? "Si el cliente pidió detener el trámite, confirma para pausarlo y remitirlo a un analista o a Administración Central."
+          : exceptionalWithdrawal
+            ? `Se cerrará únicamente la solicitud ${desistTarget ? solicitudDisplayNumber(desistTarget) : "seleccionada"}. Se conservarán el historial y los consumos previos. Quedarán registrados tu usuario, el motivo, la fecha y el estado de AUCO.`
+            : `La solicitud ${desistTarget ? solicitudDisplayNumber(desistTarget) : "seleccionada"} se cerrará y conservará su historial. Si existen otros expedientes para la misma cédula, será necesario gestionarlos antes de iniciar otra venta.`}
         confirmLabel={requestingWithdrawal ? "Pausar y solicitar" : "Sí, desistir"}
         confirmDisabled={exceptionalWithdrawal && !withdrawalReason.trim()}
         danger={!requestingWithdrawal}

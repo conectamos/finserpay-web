@@ -42,6 +42,8 @@ type CreditRow = {
 type DraftRow = {
   id: number;
   aucoPhase: string | null;
+  aucoUpdatedAt?: Date | string;
+  withdrawalPending?: boolean;
   hasDocument: boolean;
   aucoIssue: OperationalCaseDetail["signature"]["aucoIssue"];
   estado: string;
@@ -572,7 +574,8 @@ async function readOperationalDraft(db: Database, id: number) {
   return db.$queryRawUnsafe<DraftRow[]>(`SELECT draft."id",draft."estado",draft."currentStep",draft."clienteNombre",
   draft."clienteDocumento",draft."clienteTelefono",draft."payload"->>'clienteCorreo' AS "clienteCorreo",
   draft."imei",draft."plataforma",draft."payload",draft."createdAt",draft."updatedAt",draft."expiresAt",
-  auco.phase AS "aucoPhase", auco."hasDocument", auco.issue AS "aucoIssue"
+  auco.phase AS "aucoPhase", auco."hasDocument", auco.issue AS "aucoIssue",
+  auco."updatedAt" AS "aucoUpdatedAt", (to_jsonb(draft)->>'withdrawalRequestedAt') IS NOT NULL AS "withdrawalPending"
   FROM "CreditoBorrador" draft
   ${aucoRequestJoin(await hasAucoRequests(db), "draft", true)}
   WHERE draft."id"=$1 AND draft."estado"='ABIERTO'
@@ -608,6 +611,8 @@ export async function getOperationalCase(kindValue: unknown, idValue: unknown, d
     signature.aucoStage = draft.hasDocument || ["SIGN_RESERVED","SIGN_PENDING","SIGNED"].includes(draftPhase)
       ? "SIGNATURE" : "FACE";
     signature.aucoIssue = draft.aucoIssue ?? null;
+    if (draft.withdrawalPending) signature.withdrawalPending=true;
+    if (draft.aucoUpdatedAt) signature.aucoUpdatedAt=iso(draft.aucoUpdatedAt) ?? undefined;
     signature.status = ["READY", "SHARED", "FACE_RESERVED", "FACE_PENDING", "FACE_APPROVED",
       "SIGN_RESERVED", "SIGN_PENDING"].includes(draftPhase) ? "PENDING" : "TECHNICAL_ERROR";
     if (draftPhase === "SIGNED") {

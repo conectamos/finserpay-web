@@ -4,6 +4,7 @@ import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
 import { emailFinishNoticeAt, finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, hasReactivationFinish, historicalEmailFinishNoticeAt, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, reactivationRejectNotices } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
+import { matchesReactivationRequest } from "./record";
 import { digest, emailSignatureNoticeMatches, fingerprint, matchesAdministrativeFace, matchesEmailSignature, matchesEmailSignatureDelivery, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
 type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
@@ -17,7 +18,10 @@ const eligible = `
   AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
   AND clock_timestamp() < to_timestamp($6::double precision / 1000)
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
-    AND a."revision"=p."revision"-1 AND a."state"='SIGN_PENDING')
+    AND a."revision"=$11::int-1 AND a."state"='SIGN_PENDING')
+  AND $11::int BETWEEN p."revision"-2 AND p."revision"
+  AND (SELECT count(*) FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
+    AND a."revision" BETWEEN $11::int AND p."revision" AND a."state"=p."state")=p."revision"-$11::int+1
   AND EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId"
     AND a."revision"=p."revision" AND a."state"=p."state")
   AND ($8::text IS NOT NULL OR EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
@@ -68,6 +72,8 @@ export async function recoverSignedDocument(
       !/^[\w-]{2}$/.test(signature.signerId) || receipt.fingerprint !== draft.fingerprint ||
       !isDeepStrictEqual(receipt, openReceipt(row))) return null;
   const reactivation=await reactivationRejectNotices(prisma,row,receipt);
+  if ((receipt.reactivationRequest || reactivation) &&
+      (!reactivation || !matchesReactivationRequest(row.revision,receipt,reactivation))) return null;
   const emailReview=ports.historicalEmailAuthorization;
   const emailDelivery=receipt.signatureDelivery;
   if (emailDelivery && (reactivation || emailReview || !matchesEmailSignatureDelivery(row,receipt))) return null;
@@ -96,12 +102,13 @@ export async function recoverSignedDocument(
   const args = [row.draftId, row.revision, row.processUuid, row.faceHash, row.docHash, deadline,
     receipt.manualFace?.eventKey ?? null,
     administrativeFace ? digest("finser.auco.manual-face.v1:" + row.faceHash) : null,
-    JSON.stringify((reactivation??[]).map(notice=>({...notice,noticeAt:new Date(notice.noticeAt)}))),!!emailDelivery];
+    JSON.stringify((reactivation??[]).map(notice=>({...notice,noticeAt:new Date(notice.noticeAt)}))),!!emailDelivery,
+    receipt.reactivationRequest?.sourceRevision??row.revision];
   const [current] = await prisma.$queryRawUnsafe<VersionedDraft[]>(`
     SELECT d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei, d.payload,
            d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
-    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$11`, ...args, row.sealed);
+    WHERE ${eligible} AND ${openDraft} AND p."sealed"=$12`, ...args, row.sealed);
   if (!current || fingerprint(current) !== receipt.fingerprint) return null;
 
   // Use the ordinary checks for the same signer, WhatsApp trail, original
@@ -158,19 +165,19 @@ export async function recoverSignedDocument(
   const commit = (db: Pick<typeof prisma, "$queryRawUnsafe">) => db.$queryRawUnsafe<Row[]>(`
     WITH locked AS (
       SELECT d.id FROM public."CreditoBorrador" d
-      WHERE d.id=$1 AND d.xmin::text=$11 AND ${openDraft} FOR UPDATE
+      WHERE d.id=$1 AND d.xmin::text=$12 AND ${openDraft} FOR UPDATE
     ), changed AS (
       UPDATE public."AucoFactoryProcess" p
-      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$13,
-          "completedAt"=$14::timestamptz, "updatedAt"=now()
-      WHERE ${eligible} AND p.xmin::text=$12 AND p."draftId" IN (SELECT id FROM locked)
+      SET "state"='SIGNED', "revision"=p."revision"+1, "sealed"=$14,
+          "completedAt"=$15::timestamptz, "updatedAt"=now()
+      WHERE ${eligible} AND p.xmin::text=$13 AND p."draftId" IN (SELECT id FROM locked)
       RETURNING p.*
     ), audited AS (
       INSERT INTO public."AucoFactoryAudit" ("draftId","revision","state")
       SELECT "draftId","revision","state" FROM changed
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
-  const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture || administrativeFace;
+  const historicalRestart = restart?.invitation || restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture || administrativeFace;
   const [updated] = emailDelivery || emailReview || reactivation || folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);

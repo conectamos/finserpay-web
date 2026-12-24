@@ -18967,7 +18967,7 @@ export default function CreditFactoryConsole({
                     {aucoSignatureWorkspace && !stepIdentityContractReady && (
                       <p className={aucoSignatureStyles.pending} id="auco-entrega-pendiente">
                         {auco?.withdrawalPending
-                          ? "Pendiente de revisión por Administración Central."
+                          ? "Pendiente de revisión por un analista o Administración Central."
                           : "Disponible al completar la validación facial y la firma."}
                       </p>
                     )}

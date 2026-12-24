@@ -8,7 +8,6 @@ import type { AnalystCenterCase, AnalystCenterDetailResponse, AnalystCenterSearc
 import { isExcludedCarteraCreditState } from "@/lib/cartera-export";
 import styles from "./analyst-center.module.css";
 import CreditWelcomeVoiceResult from "../credit-welcome-voice-result";
-import AucoCreditReissue from "../auco-credit-reissue";
 
 const primaryModules = [
   { href: "/dashboard/aprobaciones?vista=analista", title: "Aprobaciones", icon: ClipboardList },
@@ -72,14 +71,18 @@ type AucoDestination =
   | { status: "loading" | "hidden" | "sending" }
   | { status: "error"; message: string }
   | { status: "sent"; suffix: string }
-  | { status: "ready"; suffix: string; proof: string; reason: string };
+  | { status: "ready"; suffix: string; proof: string; reason: string; signatureByEmail: boolean };
 
 function aucoMessage(value: unknown, fallback: string) {
   return typeof value === "string" && value.trim() && value.length <= 350 &&
     !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(value) ? value : fallback;
 }
 
-export function AnalystAucoDestination({ draftId, clientName }: { draftId: number; clientName: string }) {
+export function AnalystAucoDestination({ draftId, clientName, onBusyChange, onUpdated, showAvailability=false }: {
+  draftId: number; clientName: string; onBusyChange?:(busy:boolean)=>void;
+  showAvailability?: boolean;
+  onUpdated?:(signal:AbortSignal,message:string)=>Promise<void>;
+}) {
   const endpoint = `/api/aprobaciones/centro/auco/${draftId}`;
   const [destination, setDestination] = useState<AucoDestination>({ status: "loading" });
   const [editing, setEditing] = useState(false);
@@ -88,6 +91,12 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
   const submitted = useRef(false);
   const active = useRef<AbortController | null>(null);
   const validPhone = /^3[0-9]{9}$/.test(phone);
+  const busy = editing || destination.status==="sending";
+  useEffect(()=>{
+    if (!busy) return;
+    onBusyChange?.(true);
+    return ()=>onBusyChange?.(false);
+  },[busy,onBusyChange]);
 
   useEffect(() => {
     const request = new AbortController();
@@ -101,7 +110,9 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
         const data = await response.json();
         if (request.signal.aborted) return;
         if (!response.ok) return setDestination({ status: "error", message: aucoMessage(data?.error, failure) });
-        if (data?.available === false) return setDestination({ status: "hidden" });
+        if (data?.available === false) return setDestination(showAvailability
+          ? { status:"error",message:"El envío no está disponible. Actualiza el diagnóstico de la solicitud." }
+          : { status:"hidden" });
         if (data?.available !== true || typeof data.state !== "string" || typeof data.canSend !== "boolean" ||
             (data.canSend && (typeof data.proof !== "string" || !/^[a-f0-9]{64}$/.test(data.proof) ||
               typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix)))) {
@@ -111,6 +122,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
           status: "ready",
           suffix: typeof data.suffix === "string" && /^\d{4}$/.test(data.suffix) ? data.suffix : "",
           proof: data.canSend ? data.proof : "",
+          signatureByEmail: data.signatureChannel === "email",
           reason: data.canSend ? "" : aucoMessage(data.reason, "El envío no está disponible para esta solicitud."),
         });
       } catch {
@@ -119,7 +131,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
     }
     void load();
     return () => request.abort();
-  }, [endpoint]);
+  }, [endpoint,showAvailability]);
 
   function clearForm() {
     setEditing(false);
@@ -146,6 +158,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
       if (request.signal.aborted) return;
       if (response.ok && data?.sent === true && data.suffix === phone.slice(-4)) {
         setDestination({ status: "sent", suffix: data.suffix });
+        await onUpdated?.(request.signal,"AUCO aceptó la validación por WhatsApp. Espera el resultado de la captura.").catch(()=>{});
       } else {
         setDestination({ status: "error", message: response.ok ? failure : aucoMessage(data?.error, failure) });
       }
@@ -166,10 +179,10 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
     {destination.status === "loading" && <p role="status">Consultando disponibilidad…</p>}
     {destination.status === "sending" && <p role="status">Solicitando el envío a AUCO…</p>}
     {destination.status === "error" && <p className={styles.aucoError} role="alert">{destination.message}</p>}
-    {destination.status === "sent" && <p role="status">AUCO aceptó el envío al WhatsApp terminado en <strong>{destination.suffix}</strong>. Cuando apruebe la validación facial, enviará el folio para firmar al mismo chat.</p>}
+    {destination.status === "sent" && <p role="status">AUCO aceptó el envío al WhatsApp terminado en <strong>{destination.suffix}</strong>. El folio requerirá una nueva validación aprobada y conservará su canal autorizado.</p>}
     {destination.status === "ready" && (destination.reason ? <p role="status">{destination.reason}</p> : editing &&
       <form aria-label="Enviar validación por WhatsApp" onSubmit={event => { event.preventDefault(); void send(); }}>
-        <p>AUCO iniciará una nueva validación facial. Si la aprueba, enviará el folio de seis páginas para firmar al mismo chat. El número de la venta no cambia.</p>
+        <p>AUCO iniciará una nueva validación facial. Si la aprueba, enviará el folio de seis páginas para firmar {destination.signatureByEmail ? "al correo registrado" : "al mismo chat"}. El número de la venta no cambia.</p>
         <p className={styles.aucoWarning}>El envío puede consumir nuevos procesos. Cada solicitud admite un máximo de dos procesos de validación facial de AUCO, incluida la invitación inicial. FINSER PAY desvinculará la validación anterior si existe. Esto no garantiza la anulación del enlace en AUCO. Usa solo el mensaje nuevo. Si la firma ya se envió, no se puede cambiar el destino aquí.</p>
         <label className={styles.aucoPhone}>Celular de WhatsApp
           <Input type="tel" inputMode="numeric" pattern="3[0-9]{9}" required autoComplete="off" value={phone}
@@ -179,7 +192,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
         </label>
         <label className={styles.aucoConsent}>
           <input type="checkbox" required disabled={!validPhone} checked={confirmed} onChange={event => setConfirmed(event.currentTarget.checked)} />
-          <span>Confirmo que el número{validPhone && <strong> terminado en {phone.slice(-4)}</strong>} pertenece a <strong>{clientName}</strong> y que el cliente autorizó el contacto por WhatsApp y la validación facial.</span>
+          <span>Verifiqué que el número{validPhone && <strong> terminado en {phone.slice(-4)}</strong>} pertenece a <strong>{clientName}</strong> y que el cliente autorizó la validación facial por WhatsApp y la recepción del folio y el código de firma {destination.signatureByEmail ? "por correo" : "por WhatsApp"}.</span>
         </label>
         <div className={styles.actions}>
           <Button type="submit" disabled={!validPhone || !confirmed}>Enviar por WhatsApp</Button>
@@ -191,7 +204,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
 
 type SurnameReview =
   | { status: "idle" | "loading" | "sending" }
-  | { status: "ready"; registeredSurname: string; readSurname: string; suffix: string; proof: string; expiresAt: number }
+  | { status: "ready"; registeredSurname: string; readSurname: string; suffix: string; proof: string; expiresAt: number; email:boolean }
   | { status: "unavailable" | "error" | "sent" | "pending"; message: string };
 
 function normalizeSurname(value: string) {
@@ -265,7 +278,7 @@ export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
           !Number.isSafeInteger(data.expiresAt)) return setReview({ status: "unavailable", message: failure });
       if (data.expiresAt <= Date.now()) return setReview({ status: "unavailable", message: expiredReview });
       setReview({ status: "ready", registeredSurname: data.registeredSurname, readSurname: data.readSurname,
-        suffix: data.suffix, proof: data.proof, expiresAt: data.expiresAt });
+        suffix: data.suffix, proof: data.proof, expiresAt: data.expiresAt,email:data.signatureChannel==="email" });
     } catch {
       if (!request.signal.aborted) setReview({ status: "unavailable", message: failure });
     }
@@ -286,7 +299,8 @@ export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
       const data = await response.json();
       if (request.signal.aborted) return;
       if (response.ok && data?.sent === true && (data.pending === false || data.pending === undefined)) {
-        setReview({ status: "sent", message: `AUCO aceptó el envío del folio al WhatsApp terminado en ${review.suffix}. Falta que el cliente firme.` });
+        setReview({ status: "sent", message: review.email ? "AUCO aceptó el envío del folio al correo registrado. Falta que el cliente firme." :
+          `AUCO aceptó el envío del folio al WhatsApp terminado en ${review.suffix}. Falta que el cliente firme.` });
         onSent?.();
       } else if (response.ok && data?.sent === false && data.pending === true) {
         setReview({ status: "pending", message: aucoMessage(data.message, uncertainSend) });
@@ -341,7 +355,8 @@ export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
         <input type="checkbox" required checked={confirmed} disabled={!matches} onChange={event => setConfirmed(event.currentTarget.checked)} />
         <span>Confirmo que cotejé la cédula original y que los apellidos registrados en esta solicitud son correctos.</span>
       </label>
-      <p>Al aprobar, AUCO enviará una sola vez el folio de seis páginas al WhatsApp terminado en <strong>{review.suffix}</strong>, sin repetir la validación facial. Solo el cliente debe ingresar el código OTP en el chat de AUCO.</p>
+      {review.email ? <p>Al aprobar, AUCO enviará el folio de seis páginas al correo registrado. Solo el cliente debe ingresar el código de verificación.</p> :
+        <p>Al aprobar, AUCO enviará una sola vez el folio de seis páginas al WhatsApp terminado en <strong>{review.suffix}</strong>, sin repetir la validación facial. Solo el cliente debe ingresar el código OTP en el chat de AUCO.</p>}
       <div className={styles.actions}>
         <Button type="submit" disabled={!matches || !confirmed}>Aprobar y enviar folio</Button>
         <Button variant="secondary" onClick={cancel}>Cancelar</Button>
@@ -350,14 +365,16 @@ export function AnalystAucoSurnameReview({ draftId, onSent, onBusyChange }: {
   </section>;
 }
 
-export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onUpdated }: {
+export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onUpdated,showAvailability=false }: {
+  showAvailability?:boolean;
   draftId: number;
   disabled?: boolean;
   onBusyChange: (busy: boolean) => void;
   onUpdated: (signal: AbortSignal, message: string) => Promise<void>;
 }) {
   const endpoint = `/api/aprobaciones/centro/auco/${draftId}/evidencia-portal`;
-  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix: string; signal: AbortSignal } | null>(null);
+  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix: string; signal: AbortSignal; email:boolean } | null>(null);
+  const [inquiry,setInquiry] = useState("Comprobando las evidencias disponibles…");
   const [phase, setPhase] = useState<"idle" | "editing" | "sending" | "finished">("idle");
   const [portalCode, setPortalCode] = useState("");
   const [confirmed, setConfirmed] = useState(false);
@@ -373,14 +390,14 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
       try {
         const response = await fetch(endpoint, { method: "GET", cache: "no-store", credentials: "same-origin",
           redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
-        if (!response.ok) return;
+        if (!response.ok) throw new Error();
         const data = await response.json();
         if (!request.signal.aborted && data?.available === true && typeof data.proof === "string" &&
             /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() &&
             typeof data.suffix === "string" && /^\d{4}$/.test(data.suffix)) {
-          setOffer({ endpoint, proof: data.proof, suffix: data.suffix, signal: request.signal });
-        }
-      } catch { /* An unavailable offer has no action. */ }
+          setOffer({ endpoint, proof: data.proof, suffix: data.suffix, signal: request.signal,email:data.signatureChannel==="email" });
+        } else if (!request.signal.aborted) setInquiry("No hay capturas que puedan conciliarse desde el portal para esta solicitud. Consulta el diagnóstico.");
+      } catch { if (!request.signal.aborted) setInquiry("No se pudo consultar la evidencia. Actualiza el diagnóstico para volver a comprobarla."); }
     })();
     return () => request.abort();
   }, [endpoint]);
@@ -413,7 +430,7 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
       } else if (response.ok) {
         const data = await response.json();
         if (data?.state === "SIGN_PENDING") {
-          message = "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
+          message = eligible.email ? "AUCO aceptó el envío del folio por correo. Falta la firma del cliente." : "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
         } else if (data?.state === "FACE_APPROVED" || data?.state === "SIGN_RESERVED") {
           message = "Identidad aprobada. El envío del folio sigue pendiente de confirmación.";
         } else if (data?.state === "REVIEW") {
@@ -432,7 +449,7 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
     catch { /* The result stays visible if refreshing the case fails. */ }
   }
 
-  if (!eligible) return null;
+  if (!eligible) return showAvailability ? <p role="status">{inquiry}</p> : null;
   if (phase === "idle") return <Button variant="secondary" disabled={disabled}
     onClick={() => setPhase("editing")}>Revisar evidencias en el portal de AUCO</Button>;
   if (phase === "sending") return <p role="status">Confirmando las evidencias con AUCO…</p>;
@@ -451,7 +468,8 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
           onChange={event => setConfirmed(event.currentTarget.checked)} />
         <span>Confirmo que el mismo proceso muestra «Identidad verificada» y que el frente de la cédula, el reverso y la selfie aparecen como «Aceptada» en AUCO.</span>
       </label>
-      <p>Si la revisión se confirma, AUCO enviará el folio para firma al WhatsApp terminado en <strong>{eligible.suffix}</strong>.</p>
+      {eligible.email ? <p>Si la revisión se confirma, AUCO enviará el folio al correo registrado.</p> :
+        <p>Si la revisión se confirma, AUCO enviará el folio para firma al WhatsApp terminado en <strong>{eligible.suffix}</strong>.</p>}
       <div className={styles.actions}>
         <Button type="submit" disabled={disabled || !validCode || !confirmed}>Confirmar evidencias y enviar folio</Button>
         <Button variant="secondary" onClick={() => { setPortalCode(""); setConfirmed(false); setPhase("idle"); }}>Cancelar</Button>
@@ -460,9 +478,11 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
   </section>;
 }
 
-export function AnalystAucoAdministrativeReview({ draftId, approvedContact = false, approvedEmailSignature = false, disabled, onBusyChange, onNeedsCheckChange, onUpdated }: {
+export function AnalystAucoAdministrativeReview({ draftId, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, disabled, onBusyChange, onNeedsCheckChange, onUpdated,showAvailability=false }: {
+  showAvailability?:boolean;
   draftId: number;
   approvedContact?: boolean;
+  contactMismatch?: boolean;
   approvedEmailSignature?: boolean;
   disabled?: boolean;
   onBusyChange: (busy: boolean) => void;
@@ -470,7 +490,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
   onUpdated: (signal: AbortSignal, message: string) => Promise<void>;
 }) {
   const endpoint = `/api/aprobaciones/centro/auco/${draftId}/${approvedEmailSignature ? "confirmar-firma-correo" : approvedContact ? "confirmar-contacto-aprobado" : "revision-administrativa"}`;
-  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix?: string; registeredSuffix?: string; emailMasked?: string; signal: AbortSignal } | null>(null);
+  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix?: string; registeredSuffix?: string; emailMasked?: string; signal: AbortSignal; email:boolean } | null>(null);
   const [phase, setPhase] = useState<"idle" | "editing" | "sending" | "check" | "consulting" | "finished">("idle");
   const [verificationInput, setVerificationInput] = useState("");
   const [reason, setReason] = useState("");
@@ -483,6 +503,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
   const eligible = offer?.endpoint === endpoint && !offer.signal.aborted ? offer : null;
   const busy = phase === "editing" || phase === "sending" || phase === "consulting";
   const needsCheck = phase === "check" || phase === "consulting";
+  const [availability, setAvailability] = useState<"pending"|"forbidden"|"failed"|"ineligible">("pending");
   const validEvidence = approvedEmailSignature
     ? verificationInput.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(verificationInput)
     : approvedContact
@@ -496,7 +517,10 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
       try {
         const response = await fetch(endpoint, { method: "GET", cache: "no-store", credentials: "same-origin",
           redirect: "error", signal: AbortSignal.any([request.signal, AbortSignal.timeout(45000)]) });
-        if (!response.ok) return;
+        if (!response.ok) {
+          if (!request.signal.aborted) setAvailability(response.status === 403 ? "forbidden" : "failed");
+          return;
+        }
         const data = await response.json();
         const validTarget = approvedEmailSignature
           ? typeof data?.emailMasked === "string" && data.emailMasked.length <= 254 && /^[A-Za-z0-9*]\*{3}@[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$/.test(data.emailMasked)
@@ -504,11 +528,11 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
             (!approvedContact || (typeof data.registeredSuffix === "string" && /^\d{4}$/.test(data.registeredSuffix)));
         if (!request.signal.aborted && data?.available === true && typeof data.proof === "string" &&
             /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() && validTarget) {
-          setOffer({ endpoint, proof: data.proof, suffix: data.suffix,
+          setOffer({ endpoint, proof: data.proof, suffix: data.suffix,email:data.signatureChannel==="email",
             ...(approvedContact ? { registeredSuffix: data.registeredSuffix } : {}),
             ...(approvedEmailSignature ? { emailMasked: data.emailMasked } : {}), signal: request.signal });
-        }
-      } catch { /* Only an eligible offer exposes the administrative action. */ }
+        } else if (!request.signal.aborted) setAvailability(data?.available === false ? "ineligible" : "failed");
+      } catch { if (!request.signal.aborted) setAvailability("failed"); }
     })();
     return () => request.abort();
   }, [endpoint, approvedContact, approvedEmailSignature]);
@@ -585,7 +609,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
         } else if (approvedEmailSignature) {
           message = "La firma por correo requiere revisión. Consulta el expediente para comprobar el PDF.";
         } else if (data?.state === "SIGN_PENDING") {
-          message = "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
+          message = eligible.email ? "AUCO aceptó el envío del folio por correo. Falta la firma del cliente." : "AUCO aceptó el envío del folio por WhatsApp. Falta la firma del cliente.";
         } else if (data?.state === "FACE_APPROVED" || data?.state === "SIGN_RESERVED") {
           message = "La revisión administrativa quedó registrada. El envío del folio sigue pendiente de confirmación.";
         } else if (data?.state === "REVIEW" || data?.state === "BLOCKED") {
@@ -603,7 +627,22 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
     }
   }
 
-  if (!eligible) return null;
+  if (!eligible) {
+    if (!approvedContact || !contactMismatch) return showAvailability ? <p role="status">{availability==="pending"
+      ? "Consultando si la revisión está disponible…"
+      : availability==="forbidden" ? "Esta revisión exige una cuenta personal de Administración Central."
+      : availability==="failed" ? "No se pudo consultar esta opción. Actualiza el diagnóstico para volver a comprobarla."
+      : approvedEmailSignature ? "No se pudo vincular una firma por correo al mismo documento y titular. Verifica el PDF existente."
+      : approvedContact ? "No se encontró otro WhatsApp que pueda confirmarse con la aprobación actual."
+      : "La validación actual no reúne las condiciones para conciliar una aprobación manual."}</p> : null;
+    return <p role="status" className="mt-3">{availability === "forbidden"
+      ? "Confirma el contacto desde una cuenta personal de Administración Central."
+      : availability === "ineligible"
+      ? "Aún no se puede vincular la aprobación al nuevo WhatsApp. Revisa la invitación vigente y el resultado final en AUCO. No repitas las fotos ni el envío."
+      : availability === "failed"
+      ? "No se pudo consultar el contacto. Pulsa «Consultar diagnóstico» para volver a comprobarlo sin enviar mensajes."
+      : "Comprobando el contacto aprobado en AUCO…"}</p>;
+  }
   if (phase === "idle") return <div className="mt-3 space-y-2">
     {approvedEmailSignature && <p role="status">AUCO registró la firma del mismo folio por el correo <strong>{eligible.emailMasked}</strong>. Administración Central puede confirmar la autorización del cliente y verificar el PDF.</p>}
     {approvedContact && <p role="status">AUCO aprobó la identidad con el WhatsApp terminado en <strong>{eligible.suffix}</strong>. El contacto autorizado en la solicitud termina en <strong>{eligible.registeredSuffix}</strong>. Administración Central debe confirmar el contacto aprobado para continuar.</p>}
@@ -653,11 +692,14 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
           onChange={event => { invalidateForm(); setConfirmed(event.currentTarget.checked); }} />
         <span>{approvedEmailSignature
           ? "Confirmo que el correo registrado pertenece al mismo cliente, que autorizó el cambio de canal y que completó personalmente la firma del folio por correo electrónico."
+          : approvedContact && eligible.email
+          ? "Confirmo que el cliente autorizó este WhatsApp para la validación facial y su correo registrado para firmar el folio."
           : approvedContact
           ? "Confirmo que este WhatsApp pertenece al mismo cliente y que autorizó recibir allí el folio, la firma y el código de verificación (OTP)."
           : "Confirmo que revisé la identidad de la clienta o el cliente en este mismo proceso y que aprobé manualmente la validación en AUCO pese a los fallos de similitud facial."}</span>
       </label>
       {approvedEmailSignature ? <p>Se comprobará la validación facial existente, la firma del mismo folio, la autenticación del cliente y la integridad del certificado.</p>
+        : eligible.email ? <p>Si AUCO mantiene la aprobación, enviará un único folio para firma al correo registrado.</p>
         : <p>Si AUCO mantiene la aprobación y se verifican las evidencias, enviará un único folio para firma al WhatsApp terminado en <strong>{eligible.suffix}</strong>.</p>}
       {approvedContact && <p>Se utilizará la validación facial existente. El número registrado en la venta se conserva.</p>}
       <div className={styles.actions}>
@@ -696,6 +738,10 @@ export default function AnalystCenter() {
     try {
       const response = await read<AnalystCenterDetailResponse>(`/api/aprobaciones/centro/expediente/${item.kind.toLowerCase()}/${item.id}`, request.signal);
       if (!request.signal.aborted) {
+        if (response?.item?.id !== item.id || response.item.kind !== item.kind) {
+          setDetailError("La respuesta no corresponde al expediente elegido. Vuelve a consultar.");
+          return;
+        }
         setDetail(response);
         requestAnimationFrame(() => detailSection.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
       }
@@ -741,12 +787,8 @@ export default function AnalystCenter() {
   const credit = detail?.item;
   const aucoCredit = credit?.kind === "CREDIT" && credit.signature?.provider === "AUCO";
   const aucoDraft = credit?.kind === "DRAFT" && credit.signature?.provider === "AUCO";
-  const canManageAucoDraft = aucoDraft && credit.signature.status === "PENDING" &&
-    ["READY", "FACE_PENDING"].includes(credit.signature.rawStatus || "");
-  const canReviewSurname = aucoDraft && credit.signature.status === "TECHNICAL_ERROR" && credit.signature.rawStatus === "REVIEW" &&
-    selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0;
   const canImei = credit && (credit.capabilities.canChangeImei || credit.capabilities.canDispatchSignatureWithImei || credit.capabilities.canFinalizeImei || credit.capabilities.canConfirmReplacement);
-  const canSignature = credit && (aucoDraft ? canManageAucoDraft || canReviewSurname : credit.capabilities.canUpdateContact ||
+  const canSignature = credit && (aucoDraft || aucoCredit || credit.capabilities.canUpdateContact ||
     credit.capabilities.canSendSignature || credit.capabilities.canResendSignature || credit.capabilities.canRedirectPendingSignature);
   const canSadmin = credit?.kind === "CREDIT" && !isExcludedCarteraCreditState(credit.status);
   const caseId = credit ? `${credit.kind === "CREDIT" ? "C" : "D"}-${credit.id}` : "";
@@ -784,18 +826,12 @@ export default function AnalystCenter() {
       <dl className={styles.fields}><div><dt>Cédula</dt><dd>{identifier(credit.document)}</dd></div><div><dt>Teléfono</dt><dd>{identifier(credit.phone)}</dd></div><div><dt>Equipo</dt><dd>{credit.equipment || "No registrado"}</dd></div><div><dt>IMEI</dt><dd>{identifier(credit.imei)}</dd></div></dl>
       <div className={styles.actions}>
         {canImei && <Link href={`/dashboard/aprobaciones/cambio-imei?${caseParams}`}><Smartphone aria-hidden="true" />Cambio de IMEI<ArrowRight aria-hidden="true" /></Link>}
-        {canSignature && <Link href={`/dashboard/aprobaciones/firma-seguro?${aucoDraft ? `caso=${encodeURIComponent(caseId)}` : caseParams}`}><Signature aria-hidden="true" />Gestionar firma<ArrowRight aria-hidden="true" /></Link>}
+        {canSignature && <Link href={`/dashboard/aprobaciones/firma-seguro?${aucoDraft || aucoCredit ? `caso=${encodeURIComponent(caseId)}` : caseParams}`}><Signature aria-hidden="true" />Gestionar firma<ArrowRight aria-hidden="true" /></Link>}
         {canSadmin && <Link href={`/dashboard/aprobaciones/sadmin?buscar=${encodeURIComponent(credit.numeroSadmin || credit.folio || credit.document || credit.number)}`}><Database aria-hidden="true" />Creación Sadmin<ArrowRight aria-hidden="true" /></Link>}
         <Link href={`/dashboard/aprobaciones/solicitudes/${caseId}`}><ClipboardList aria-hidden="true" />Ver solicitud<ArrowRight aria-hidden="true" /></Link>
       </div>
       {(!aucoCredit && !aucoDraft && !canImei && credit.capabilities.reason) && <p className={styles.availability}>{credit.capabilities.reason}</p>}
       {(!aucoCredit && !canSignature && credit.capabilities.signatureReason) && <p className={styles.availability}>{credit.capabilities.signatureReason}</p>}
-      {aucoCredit && selected === `CREDIT-${credit.id}` &&
-        <AucoCreditReissue key={credit.id} creditId={credit.id} clientName={credit.clientName} />}
-      {canManageAucoDraft &&
-        selected === `DRAFT-${credit.id}` && Number.isSafeInteger(credit.id) && credit.id > 0 &&
-        <AnalystAucoDestination key={credit.id} draftId={credit.id} clientName={credit.clientName} />}
-      {canReviewSurname && <AnalystAucoSurnameReview key={credit.id} draftId={credit.id} />}
       {credit.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${credit.id}`} creditId={credit.id} /> : <div className={styles.welcome}><strong>Bienvenida por voz</strong><span>Disponible cuando finalice la creación del crédito.</span></div>}
     </section>}
 

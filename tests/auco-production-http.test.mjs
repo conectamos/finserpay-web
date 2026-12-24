@@ -21,6 +21,7 @@ import * as crypto from "node:crypto";
 const record=await jiti.import("../lib/auco/record.ts");
 const config=await jiti.import("../lib/auco/config.ts");
 const evidence=await jiti.import("../lib/auco/evidence.ts");
+const {verifiedAucoContract}=await jiti.import("../lib/auco/credit-close.ts");
 const flow=await jiti.import("../lib/auco/flow.ts");
 const {buildAucoFolio}=await jiti.import("../lib/auco/folio.ts");
 const sql = name => readFileSync(new URL("../scripts/" + name, import.meta.url), "utf8");
@@ -35,7 +36,7 @@ function transaction(client) {
 
 function fixture(emailSelected=false) {
   const { row, credit } = aucoFolioFixture();
-  if(emailSelected) row.payload.clienteCorreo=credit.clienteCorreo="FIRMANTE@demo.local";
+  row.payload.clienteCorreo=credit.clienteCorreo=emailSelected?"FIRMANTE@demo.local":"firmante@demo.local";
   const draft = { ...row, imei: row.payload.imei };
   const financialTermsSeal = createFinancingTermsSeal({
     folio: credit.folio, documento: row.clienteDocumento,
@@ -182,7 +183,7 @@ for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhoo
         if(emailSelected) assert.equal(input.email,initial.email);
         return {signed,review:false,...(emailSelected&&signed?{
           emailSignature:{notifiedAt:identity+1,readAt:identity+2,signedAt:identity+3}
-        }:{})};
+        }:signed?{signedAt:identity+3}:{})};
       },
     };
     const modules={
@@ -192,10 +193,11 @@ for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhoo
       "./client":{createAucoCreditClient:()=>api},"./config":config,"./flow":flow,"./record":record,
       "./evidence":{...evidence,aucoPhase:id=>evidence.aucoPhase(id,adapter),
         getAucoEvidenceForDraft:id=>evidence.getAucoEvidenceForDraft(id,adapter)},
-      "./verify":{verifyAucoPdf:async(_url,_original,_code,_policy,signer,_onReview,expectedEmail)=>{
+      "./verify":{verifyAucoPdf:async(_url,_original,_code,_policy,signer,_onReview,expectedEmail,expectedPhone)=>{
         assert.equal(signer.identification,initial.documentNumber);
         assert.equal(signer.phone,initial.phone);
         assert.equal(expectedEmail,emailSelected?initial.email:undefined);
+        assert.equal(expectedPhone,emailSelected?undefined:destination);
         return Buffer.from("%PDF-synthetic-checked");
       }},
       "./draft":{
@@ -583,10 +585,67 @@ for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhoo
       return;
     }
     approved=true;
-    await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
+    let runRecovery;
+    if (sameNumber) {
+      // Simulate a process dying after the inbox transaction. Only advance
+      // the scheduler clock, never AUCO's timestamps or the signed receipt.
+      let seconds = 45;
+      const worker = {};
+      const workerDependencies = { "server-only":{}, "./config":config, "./server":exports,
+        "@/lib/prisma":{default:{ $queryRawUnsafe:(query,...params)=>adapter.$queryRawUnsafe(
+          query.replace(/\bnow\(\)/g, "(now()+interval '"+seconds+" seconds')"),...params) }} };
+      const workerCode=ts.transpileModule(readFileSync(new URL("../lib/auco/webhook-recovery.ts",import.meta.url),"utf8"),{
+        compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+      runInNewContext(workerCode,{exports:worker,require:name=>{assert.ok(name in workerDependencies);return workerDependencies[name]}});
+      const releasedAt=new Date(Date.now()-60_000).toISOString();
+      runRecovery = offset => { seconds=offset; return worker.runAucoWebhookRecovery(releasedAt); };
+      const faceHash = digest("veriface:FACE123456789000");
+      const eventKey = digest(JSON.stringify(["auco-v1","veriface",faceHash,"APPROVED",true,"",false]));
+      const notice = () => db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+        VALUES ($1,'veriface',$2,'APPROVED',true,false) ON CONFLICT ("eventKey") DO NOTHING`,[eventKey,faceHash]);
+      assert.equal((await runRecovery(45)).selected,0, "No se despacha una firma en segundo plano sin un aviso final limpio");
+      await notice();
+      await notice();
+      assert.equal((await worker.runAucoWebhookRecovery()).selected,0);
+      await db.query(`UPDATE "CreditoBorrador" SET "createdAt"=now()-interval '1 day' WHERE id=$1`,[draft.id]);
+      assert.equal((await runRecovery(45)).selected,0,"Un aviso nuevo de una solicitud antigua no envía folios");
+      await db.query(`UPDATE "CreditoBorrador" SET "createdAt"=now() WHERE id=$1`,[draft.id]);
+      assert.equal((await runRecovery(5)).selected,0);
+      await setWithdrawal(true);
+      assert.equal((await runRecovery(45)).selected,0, "Un desistimiento pendiente suspende incluso la conciliación");
+      await setWithdrawal(false);
+      const operation = modules["@/lib/firmaseguro-storage"];
+      const acquire = operation.tryAcquireSolicitudOperationLock;
+      operation.tryAcquireSolicitudOperationLock = async () => null;
+      assert.deepEqual({...await runRecovery(45)}, {selected:1,advanced:0,pending:1});
+      operation.tryAcquireSolicitudOperationLock = acquire;
+      assert.equal((await runRecovery(75)).selected,0, "La espera crece después de una operación ocupada");
+      const before = {draftId:draft.id,revision:initialRow.revision,kind:"veriface",hash:faceHash,eventKey};
+      await assert.rejects(exports.recoverAucoNotice({...before,hash:digest("retirado")}),/AUCO_CONFLICT/);
+      await assert.rejects(exports.recoverAucoNotice({...before,eventKey:digest("otro")}),/AUCO_CONFLICT/);
+      await db.query(`INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,99,'SIGN_RESERVED')`, [draft.id]);
+      assert.equal((await runRecovery(105)).selected,0,"Una reserva de firma anterior impide volver a iniciar el envío");
+      await assert.rejects(exports.recoverAucoNotice(before),/AUCO_CONFLICT/);
+      await db.exec('DELETE FROM "AucoFactoryAudit" WHERE revision=99');
+      assert.deepEqual(events,["identity"]);
+      api.inspectFinalFaceApproval = async (_input,contactAt,noticeAt) => {
+        assert.ok(noticeAt >= contactAt);
+        identity ??= noticeAt;
+        return { digest:digest("mock-proof"), approvedAt:identity };
+      };
+      assert.deepEqual({...await runRecovery(105)},{selected:1,advanced:1,pending:0});
+      await assert.rejects(exports.recoverAucoNotice(before),/AUCO_CONFLICT/);
+      assert.deepEqual(events,["identity","sign"],"Un trabajo atrasado no crea una segunda firma");
+    } else await exports.reconcileAuco(digest("veriface:FACE123456789000"),"veriface");
     assert.equal((await (await call(refresh)).json()).state,"SIGN_PENDING");
     assert.deepEqual(events,["identity","sign"]);
     signed=true;
+    if (runRecovery) {
+      assert.equal((await runRecovery(45)).selected,0,"Antes de consultar un folio sin FINISH se deja llegar el aviso");
+      assert.deepEqual({...await runRecovery(105)},{selected:1,advanced:1,pending:0});
+      assert.equal((await runRecovery(225)).selected,0,"Un PDF verificado sale de la cola");
+      assert.deepEqual(events,["identity","sign"]);
+    }
     if(emailSelected) {
       if(!emailWithWebhook) {
         const direct=await (await call(refresh)).json();
@@ -611,6 +670,22 @@ for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhoo
     assert.equal(completed.phoneSuffix,initialWa.slice(-4));
     const [finalRow]=await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"');
     const signedReceipt=record.openReceipt(finalRow);
+    const verified=await evidence.getAucoEvidenceForDraft(draft.id,adapter);
+    assert.equal(verified.channel,"whatsapp");
+    assert.equal(verified.invitationChannel,emailSelected?"email":"whatsapp");
+    assert.equal(verified.signatureChannel,emailSelected?"email":"whatsapp");
+    assert.equal(verified.otpMethod,emailSelected?"email":"phone");
+    assert.equal(verified.providerSignedAt.getTime(),identity+3);
+    assert.equal(verified.completedAt.getTime(),signedReceipt.signed.at);
+    assert.equal(verified.identityStatus,"APPROVED");
+    const expected={draftId:draft.id,creditId:null,document:initial.documentNumber,imei:draft.imei};
+    const closed=verifiedAucoContract(verified,expected);
+    assert.equal(closed.signatureChannel,emailSelected?"email":"whatsapp");
+    assert.equal(closed.otpMethod,emailSelected?"email":"phone");
+    assert.equal(closed.providerSignedAt.getTime(),identity+3);
+    assert.equal(closed.completedAt.getTime(),signedReceipt.signed.at);
+    assert.equal(verifiedAucoContract({...verified,providerSignedAt:new Date(identity-1)},expected),null);
+    assert.equal(verifiedAucoContract({...verified,otpMethod:emailSelected?"phone":"email"},expected),null);
     if(emailSelected) {
       assert.deepEqual(signedReceipt.signatureDelivery,authorized.signatureDelivery);
       assert.equal(record.matchesEmailSignature(finalRow,signedReceipt),true);

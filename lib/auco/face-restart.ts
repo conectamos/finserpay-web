@@ -74,7 +74,7 @@ const technicalBlockKey = `(SELECT CASE WHEN p.state IN ('BLOCKED','REVIEW') AND
 const incompleteApprovalKey = `(SELECT CASE WHEN count(*)=1 AND bool_and(approved)
     THEN max("eventKey") END FROM ${notices})`;
 const reasons = {
-  FACE_PENDING: "AUCO aún no registra capturas. Puedes enviar una invitación nueva al mismo WhatsApp.",
+  FACE_PENDING: "AUCO aún no registra capturas. Usa primero la invitación actual. Si no llegó o necesitas otro WhatsApp del mismo cliente, puedes solicitar la última validación disponible.",
   BLOCKED: "La invitación venció sin capturas. Puedes enviar una nueva al mismo WhatsApp.",
   CAPTURE_BLOCK: "AUCO confirmó errores de captura. Pide al cliente que esté solo en la foto, con buena luz, y que muestre las dos caras de la cédula sin reflejos.",
   CAPTURE_HISTORY: "AUCO confirmó que fallaron las fotos del intento anterior. Envía una validación nueva por WhatsApp en esta misma solicitud.",
@@ -83,7 +83,18 @@ const reasons = {
   ADDITIONAL_CAPTURE: "La última aprobación de AUCO quedó con fotos faltantes. El cliente debe fotografiar ambas caras de su cédula y tomarse una selfie nueva en el mismo WhatsApp.",
   EXPIRED_RENEWAL: "Venció el plazo de la primera validación. Puedes enviar una sola invitación nueva al mismo WhatsApp.",
   MANUAL_MISMATCH: "La revisión anterior conserva fallos de coincidencia facial. Puedes solicitar una sola captura completa. Si cambias el WhatsApp, confirma que pertenece al mismo cliente. El folio requiere una nueva aprobación automática de AUCO.",
-  MIXED_CAPTURE: "AUCO agotó tres capturas sin aprobar la identidad. Administración Central puede autorizar un segundo y último proceso al mismo WhatsApp. El folio exige una nueva aprobación automática de AUCO.",
+  MIXED_CAPTURE: "AUCO agotó tres capturas sin aprobar la identidad. Tras revisar los fallos puedes autorizar un segundo y último proceso al mismo WhatsApp. El folio exige una nueva aprobación automática de AUCO.",
+};
+type Invitation = Omit<NonNullable<NonNullable<Receipt["faceRestart"]>["invitation"]>, "reason">;
+const invitationReasons = {
+  UNUSED: reasons.FACE_PENDING,
+  EXPIRED: "La invitación venció sin capturas. Puedes enviar la última validación disponible al mismo WhatsApp o a otro autorizado por el cliente.",
+  TECHNICAL: "La validación está en curso con fallos de captura. Pide al cliente continuar en el mensaje original. Si no puede retomarla, autoriza un segundo proceso en este WhatsApp o en otro del mismo cliente.",
+  IN_PROGRESS: "El cliente ya inició la captura. Pídele continuar en el mensaje original y usa Revalidar con AUCO si terminó. Para cambiar el WhatsApp hace falta confirmar el resultado del intento.",
+  COMPLETED: "AUCO ya reportó una aprobación. Usa Revalidar con AUCO para comprobar la identidad sin pedir otra captura.",
+  INVALIDATED: "AUCO invalidó la identidad. La solicitud no admite una captura nueva ni el envío del folio.",
+  MISMATCH: "Los datos de la captura difieren de los de la solicitud. Revisa la cédula y la identidad del cliente antes de continuar.",
+  UNKNOWN: "AUCO no confirmó el uso de la invitación o hay una señal que requiere revisión. Consulta el proceso en AUCO y actualiza las opciones sin repetir el envío.",
 };
 type ExpiredRenewal = NonNullable<NonNullable<Receipt["faceRestart"]>["expiredRenewal"]>;
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
@@ -131,7 +142,7 @@ function firstPaymentChangeForRestart(prior: FinancingTermsSeal, current: Financ
   return { previous, next, priorChecksum: prior.checksum, newChecksum: current.checksum };
 }
 
-async function inspect(id: number, centralAdmin = false) {
+async function inspect(id: number, nominalReview = false) {
   if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
   if (!keys.whatsapp) return unavailable();
@@ -171,6 +182,7 @@ async function inspect(id: number, centralAdmin = false) {
     return unavailable("Venció el plazo de 24 horas y la solicitud no admite una renovación.");
   }
   if (prior.channel !== "whatsapp" || !prior.face || prior.identityAt || prior.identityRejection || prior.manualFace ||
+      prior.administrativeFace || prior.destination?.approvedReconciliation || digest("veriface:"+prior.face)!==row.faceHash ||
       prior.original || prior.signature || prior.signed || prior.surnameReview || prior.partialFace || prior.finalFace ||
       prior.portalFace || prior.verifyingSince || prior.signatureReminder || prior.priorRejection || prior.signatureTimeline ||
       !Number.isSafeInteger(prior.startedAt) || !Number.isSafeInteger(prior.contactAuthorizedAt) ||
@@ -206,7 +218,7 @@ async function inspect(id: number, centralAdmin = false) {
     code: prior.face, channel: "whatsapp" as const, phone };
   if (source==="MIXED_CAPTURE") {
     const mixedNoticeAt=row.mixedCaptureAt?.getTime();
-    if (!centralAdmin || renewing || additional || row.state!=="REVIEW" || !row.firstInvitation || row.faceReservations!==1 ||
+    if (!nominalReview || renewing || additional || row.state!=="REVIEW" || !row.firstInvitation || row.faceReservations!==1 ||
         !isInitialWhatsappContact(row,prior) || prior.administrativeFace || prior.destination?.approvedReconciliation ||
         digest("veriface:"+prior.face)!==row.faceHash || mixedNoticeAt===undefined || !Number.isSafeInteger(mixedNoticeAt) ||
         mixedNoticeAt<prior.contactAuthorizedAt || mixedNoticeAt>now || mixedNoticeAt>=priorDeadline) return unavailable();
@@ -246,7 +258,7 @@ async function inspect(id: number, centralAdmin = false) {
     return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,
       recovery:"ADDITIONAL_CAPTURE" as const,allowAlternatePhone:false,additional,expiredRenewal:null,refreshedTerms,manualMismatch:null,mixedCapture:null};
   }
-  if (centralAdmin && row.state==="BLOCKED" && row.firstInvitation && row.onlyManualNotices &&
+  if (nominalReview && row.state==="BLOCKED" && row.firstInvitation && row.onlyManualNotices &&
       !prior.destination?.changes.some(change=>change.previousFaceHash) && digest("veriface:"+prior.face)===row.faceHash) {
     const proof = await api.inspectManualMismatchRestart(input,prior.contactAuthorizedAt);
     if (proof) {
@@ -257,21 +269,38 @@ async function inspect(id: number, centralAdmin = false) {
   }
   let recovery: keyof typeof reasons = source;
   let allowAlternatePhone = false;
+  let invitation: Invitation | null = null;
   try {
-    if (source === "CAPTURE_BLOCK" && row.technicalBlockKey) {
+    if (source === "FACE_PENDING") {
+      if (!row.firstInvitation || row.faceReservations !== 1 || !row.noNotices ||
+          prior.destination?.changes.some(change => change.previousFaceHash)) return unavailable();
+      const live = await api.inspectFaceInvitation(input, prior.contactAuthorizedAt);
+      if (live.kind === "BLOCKED") {
+        if (!await api.inspectFaceRestart(input, "CAPTURE_HISTORY", true)) {
+          return unavailable("AUCO bloqueó el proceso. Revalida para comprobar el motivo antes de solicitar otra captura.");
+        }
+        recovery = "CAPTURE_HISTORY";
+      } else if ("digest" in live && /^[a-f0-9]{64}$/.test(live.digest)) {
+        invitation = live;
+        allowAlternatePhone = true;
+      } else {
+        return unavailable(invitationReasons[live.kind]);
+      }
+    } else if (source === "CAPTURE_BLOCK" && row.technicalBlockKey) {
       allowAlternatePhone = await api.inspectFaceRestart(input, source, true, true);
     }
-    if (!allowAlternatePhone && !await api.inspectFaceRestart(input, source, true)) {
-      if ((source === "BLOCKED" || source === "FACE_PENDING" || source === "CAPTURE_BLOCK") &&
+    if (source !== "FACE_PENDING" && !allowAlternatePhone && !await api.inspectFaceRestart(input, source, true)) {
+      if ((source === "BLOCKED" || source === "CAPTURE_BLOCK") &&
           await api.inspectFaceRestart(input, "CAPTURE_HISTORY", true)) {
         recovery = "CAPTURE_HISTORY";
       } else {
-        return unavailable(source === "FACE_PENDING"
-          ? "AUCO no confirmó una invitación sin usar. Consulta el estado de la validación."
-          : "AUCO no confirmó un error de captura recuperable. Revisa la validación en AUCO.");
+        return unavailable("AUCO no confirmó un error de captura recuperable. Revisa la validación en AUCO.");
       }
     }
   } catch (error) {
+    if (error instanceof Error && error.message === "AUCO_MISMATCH") {
+      return unavailable("Los datos de la invitación no coinciden con AUCO. Usa Revalidar con AUCO y revisa el contacto autorizado antes de pedir otra captura.");
+    }
     if (!(error instanceof Error) || error.message !== "AUCO_CAPTURE_OCR_MISMATCH") throw error;
     if (source !== "CAPTURE_HISTORY" || !row.ocrManualKey ||
         !await api.inspectFaceRestart(input, "OCR_RECAPTURE", true)) {
@@ -279,13 +308,13 @@ async function inspect(id: number, centralAdmin = false) {
     }
     recovery = "OCR_RECAPTURE";
   }
-  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone,
+  return { available: true as const, row, prior, phone, reference, deadline, keys, api, source, recovery, allowAlternatePhone, invitation,
     additional:null, expiredRenewal:null, refreshedTerms:null, manualMismatch:null,mixedCapture:null };
 }
 
-type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }>;
+type Eligible = Extract<Awaited<ReturnType<typeof inspect>>, { available: true }> & { invitation?: Invitation | null };
 
-function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture }: Eligible, actorId: number, expiresAt: number) {
+function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture, invitation }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   const mac = createHmac("sha256", Buffer.from(key, "base64url"))
@@ -296,31 +325,34 @@ function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additiona
       ...(expiredRenewal ? [expiredRenewal.reason,expiredRenewal.eventKey ?? null,expiredRenewal.noticeAt ?? null] : []),
       ...(manualMismatch ? [manualMismatch.digest] : []),
       ...(mixedCapture ? [mixedCapture.digest,mixedCapture.eventKey,mixedCapture.noticeAt] : []),
+      ...(invitation ? [invitation.kind, invitation.digest] : []),
       ...(refreshedTerms ? [refreshedTerms.change] : []),
       ...(allowAlternatePhone ? ["alternate-phone", row.technicalBlockKey] : [])])).digest("hex");
   return `${expiresAt}.${mac}`;
 }
 
-export async function inspectAucoFaceRestart(id: number, actorId: number, centralAdmin = false) {
+export async function inspectAucoFaceRestart(id: number, actorId: number, nominalReview = false) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw changed();
-  const current = await inspect(id, centralAdmin);
+  const current = await inspect(id, nominalReview);
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return unavailable();
   const change = current.refreshedTerms?.change;
-  return { available: true, reason: reasons[current.recovery], suffix: current.phone.slice(-4),
-    ...(current.mixedCapture ? { requiresCentralReason:true as const } : {}),
+  return { available: true, reason: current.invitation ? invitationReasons[current.invitation.kind] : reasons[current.recovery],
+    suffix: current.phone.slice(-4), signatureChannel: current.prior.signatureDelivery ? "email" : "whatsapp",
+    ...(current.mixedCapture ? { review: "MIXED_CAPTURE" as const } :
+      current.invitation || current.manualMismatch ? { review: "REPLACEMENT" as const } : {}),
     ...(current.allowAlternatePhone ? { allowAlternatePhone: true as const } : {}),
     ...(change ? { firstPaymentChange: { previous: change.previous, next: change.next } } : {}),
     proof: makeProof(current, actorId, expiresAt) };
 }
 
-async function reserve({ row, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture }: Eligible, next: Receipt, expiresAt: number) {
+async function reserve({ row, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture, invitation }: Eligible, next: Receipt, expiresAt: number) {
   const sealed = sealReceipt({ ...row, state: "FACE_RESERVED", revision: row.revision + 1 }, next);
   const saved = await prisma.$transaction(async tx => {
     // Match the webhook receiver's lock and start the reservation with a fresh view of the inbox.
     await lockAucoNotices(tx, [row.faceHash,additional?.firstRestart.previousFaceHash]);
-    if ((additional || expiredRenewal || manualMismatch || mixedCapture) && await hasAlerts(tx,{...row,faceHash:null},next.faceRestart)) throw changed();
+    if ((additional || expiredRenewal || manualMismatch || mixedCapture || invitation) && await hasAlerts(tx,{...row,faceHash:null},next.faceRestart)) throw changed();
     if (refreshedTerms && resolveActivationFirstPaymentDate({frequency:refreshedTerms.frequency}).dateKey !==
         refreshedTerms.change.next) throw changed();
     const [result] = await tx.$queryRawUnsafe<Row[]>(`
@@ -354,7 +386,7 @@ async function reserve({ row, additional, expiredRenewal, refreshedTerms, manual
       row.revision, row.processUuid, row.faceHash, row.sealed, expiresAt, row.source,
       additional ? null : next.faceRestart?.ocrManualKey ?? null,
       next.faceRestart?.technicalBlockKey ?? null, additional?.eventKey ?? null, refreshedTerms?.change.next ?? null,
-      !!(expiredRenewal || manualMismatch || mixedCapture));
+      !!(expiredRenewal || manualMismatch || mixedCapture || invitation));
     if (!result || result.revision !== row.revision + 1) throw changed();
     return result;
   });
@@ -362,7 +394,7 @@ async function reserve({ row, additional, expiredRenewal, refreshedTerms, manual
 }
 
 export async function restartAucoFace(id: number, actorId: number, proof: string, alternatePhone?: string, confirmedFirstPaymentDate?: string,
-  centralAdmin = false, reason?: string) {
+  nominalReview = false, reason?: string) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0 || !/^\d{13}\.[a-f0-9]{64}$/.test(proof)) throw changed();
   if (alternatePhone !== undefined && !/^3\d{9}$/.test(alternatePhone)) throw changed();
   const expiresAt = Number(proof.slice(0, 13));
@@ -370,17 +402,17 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
   const lock = await tryAcquireSolicitudOperationLock(id);
   if (!lock) throw changed();
   try {
-    const current = await inspect(id, centralAdmin);
+    const current = await inspect(id, nominalReview);
     if (!current.available || expiresAt > current.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(makeProof(current, actorId, expiresAt)))) throw changed();
-    const { row, prior, phone, reference, keys, api, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture } = current;
+    const { row, prior, phone, reference, keys, api, additional, expiredRenewal, refreshedTerms, manualMismatch,mixedCapture, invitation } = current;
     const normalizedReason=typeof reason==="string"?reason.trim():undefined;
-    if (mixedCapture ? (!centralAdmin||!normalizedReason||normalizedReason.length<8||normalizedReason.length>500||
+    if (mixedCapture || manualMismatch || invitation ? (!nominalReview||!normalizedReason||normalizedReason.length<8||normalizedReason.length>500||
         /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(normalizedReason)) : reason!==undefined) throw changed();
     if (confirmedFirstPaymentDate !== refreshedTerms?.change.next) throw changed();
     const nextPhone = alternatePhone === undefined ? phone : "+57" + alternatePhone;
     if (alternatePhone !== undefined &&
-        (!current.allowAlternatePhone || (!row.technicalBlockKey && !manualMismatch) || nextPhone === phone)) {
+        (!current.allowAlternatePhone || (!row.technicalBlockKey && !manualMismatch && !invitation) || nextPhone === phone)) {
       throw changed();
     }
     if (!row.sealed || !row.faceHash || (!["CAPTURE_BLOCK", "CAPTURE_HISTORY", "MIXED_CAPTURE"].includes(current.source) &&
@@ -416,7 +448,8 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
       } : {
         ...(current.recovery === "OCR_RECAPTURE" && row.ocrManualKey ? { ocrManualKey: row.ocrManualKey } : {}),
         ...(!manualMismatch && current.allowAlternatePhone && row.technicalBlockKey ? { technicalBlockKey: row.technicalBlockKey } : {}),
-        ...(manualMismatch ? { manualMismatch } : {}),
+        ...(invitation && normalizedReason ? { invitation: { ...invitation, reason: normalizedReason } } : {}),
+        ...(manualMismatch && normalizedReason ? { manualMismatch: { ...manualMismatch, reason: normalizedReason } } : {}),
         ...(mixedCapture && normalizedReason ? { mixedCapture:{...mixedCapture,reason:normalizedReason} } : {}),
         ...(expiredRenewal ? { expiredRenewal: { ...expiredRenewal,
           ...(refreshedTerms ? { firstPaymentChange: refreshedTerms.change } : {}) } } : {}),
@@ -426,7 +459,16 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
     };
     const reserved = await reserve(current, next, expiresAt);
     try {
-      if ((expiredRenewal || manualMismatch || mixedCapture) && await hasAlerts(prisma,reserved,next.faceRestart)) throw changed();
+      if ((expiredRenewal || manualMismatch || mixedCapture || invitation) && await hasAlerts(prisma,reserved,next.faceRestart)) throw changed();
+      if (invitation || manualMismatch) {
+        const input = { reference, code: prior.face!, name: prior.fullName, documentNumber: prior.documentNumber,
+          channel: "whatsapp" as const, phone };
+        if (invitation) {
+          const live = await api.inspectFaceInvitation(input, prior.contactAuthorizedAt!);
+          if (live.kind !== invitation.kind || !("digest" in live) || live.digest !== invitation.digest) throw changed();
+        } else if (await api.inspectManualMismatchRestart(input, prior.contactAuthorizedAt!) !== manualMismatch?.digest) throw changed();
+        if (await hasAlerts(prisma, reserved, next.faceRestart)) throw changed();
+      }
       if (mixedCapture && (await api.inspectMixedCaptureRestart({reference,code:prior.face!,name:prior.fullName,
         documentNumber:prior.documentNumber,channel:"whatsapp",phone},prior.contactAuthorizedAt!,mixedCapture.noticeAt)!==mixedCapture.digest ||
         await hasAlerts(prisma,reserved,next.faceRestart))) throw changed();

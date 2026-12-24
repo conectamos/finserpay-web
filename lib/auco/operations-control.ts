@@ -1,0 +1,171 @@
+import type { OperationalSignature } from "../approval-operations-types";
+import type { Phase, Receipt } from "./record";
+
+// Minimum non-sensitive read model. No provider IDs, photos, URLs, customer data
+// or bearer tokens. A tool is an eligibility inquiry, never a grant to execute.
+export type AucoControl = {
+  draftId: number;
+  revision: number;
+  phase: Phase;
+  paused: boolean;
+  hasDocument: boolean;
+  identity: "NONE" | "PENDING" | "REVIEW" | "NOTICE" | "RECORDED" | "INVALIDATED";
+  signature: "NONE" | "DISPATCH" | "WAIT" | "REJECTED" | "EXPIRED" | "VERIFY" | "VERIFIED" | "REVIEW";
+  channel: "UNKNOWN" | "WEB" | "WHATSAPP" | "EMAIL";
+  reservations: number;
+  limit: number;
+  central: boolean;
+};
+const identityLabels = {
+  NONE:"Sin iniciar", PENDING:"En curso", REVIEW:"En revisión", NOTICE:"Aprobación por verificar",
+  RECORDED:"Aprobación registrada", INVALIDATED:"Invalidada",
+};
+const signatureLabels = {
+  NONE:"Sin folio", DISPATCH:"Envío por confirmar", WAIT:"Por firmar", REJECTED:"Folio rechazado",
+  EXPIRED:"Folio vencido", VERIFY:"Verificar PDF", VERIFIED:"PDF verificado", REVIEW:"En revisión",
+};
+const channelLabels = { UNKNOWN:"Sin confirmar", WEB:"Web", WHATSAPP:"WhatsApp", EMAIL:"Correo registrado" };
+const phaseLabels: Record<Phase,string> = {
+  READY:"Sin iniciar", SHARED:"QR generado", FACE_RESERVED:"Reserva facial", FACE_PENDING:"Validación en curso",
+  FACE_APPROVED:"Validación registrada", SIGN_RESERVED:"Reserva de firma", SIGN_PENDING:"Firma en curso",
+  SIGNED:"Firma registrada", REVIEW:"En revisión", BLOCKED:"Proceso bloqueado",
+};
+export const controlLabels = { identity:identityLabels, signature:signatureLabels, channel:channelLabels, phase:phaseLabels };
+
+export function isAucoControl(data:unknown, id:number):data is AucoControl {
+  if (!data || typeof data !== "object") return false;
+  const c = data as AucoControl;
+  return Number.isSafeInteger(id) && id>0 && id<=2147483647 && c.draftId === id &&
+    Object.keys(c).length===11 && Number.isSafeInteger(c.revision) && c.revision >= 0 &&
+    typeof c.paused === "boolean" && typeof c.central === "boolean" && typeof c.hasDocument === "boolean" &&
+    Number.isSafeInteger(c.reservations) && c.reservations >= 0 && Number.isSafeInteger(c.limit) && c.limit > 0 &&
+    Object.entries(controlLabels).every(([key, values]) => {
+      const token = c[key as keyof typeof controlLabels];
+      return typeof token === "string" && Object.hasOwn(values,token);
+    });
+}
+
+export function projectAucoControl(row: {
+  draftId:number; revision:number; state:Phase; docHash:string|null; faceHash:string|null;
+  withdrawalPending:boolean; reservations:number; issue:OperationalSignature["aucoIssue"];
+}, receipt:Receipt|undefined, code:string, approvedNotice:boolean, limit:number, central:boolean):AucoControl {
+  const doc = !!row.docHash;
+  const signed = code === "SIGNED";
+  const active = receipt?.reactivationRequest?.status;
+  const identity:AucoControl["identity"] = receipt?.identityRejection ? "INVALIDATED"
+    : row.issue === "INVALIDATION" || row.issue === "ALERT" && !doc ? "REVIEW"
+    : receipt?.identityAt ? "RECORDED" : approvedNotice || row.issue === "MANUAL_FACE" ? "NOTICE"
+    : row.state === "FACE_PENDING" && !row.issue ? "PENDING"
+    : row.faceHash || doc || row.state === "REVIEW" || row.state === "BLOCKED" ? "REVIEW" : "NONE";
+  const signature:AucoControl["signature"] = signed ? "VERIFIED"
+    : !doc ? row.state === "SIGN_RESERVED" || receipt?.original ? "DISPATCH" : "NONE"
+    : active && active !== "ACCEPTED" ? "DISPATCH"
+    : !active && (row.issue === "SIGN_REJECT" || code==="SIGN_REJECTED") ? "REJECTED"
+    : !active && (row.issue === "SIGN_EXPIRED" || code==="SIGN_EXPIRED") ? "EXPIRED"
+    : receipt?.pdfReview || receipt?.verifyingSince || row.issue === "VERIFY_PDF" ? "VERIFY"
+    : code === "SIGN_PENDING" || code === "REACTIVATED" ? "WAIT" : "REVIEW";
+  const channel = receipt?.signatureDelivery || receipt?.historicalEmailSignature ? "EMAIL"
+    : receipt?.channel === "whatsapp" ? "WHATSAPP" : receipt?.channel === "web" ? "WEB" : "UNKNOWN";
+  return { draftId:row.draftId, revision:row.revision, phase:row.state, paused:row.withdrawalPending,
+    reservations:row.reservations, limit, central, hasDocument:doc, identity, signature, channel };
+}
+
+export const aucoTools = {
+  initial:"Validar en otro WhatsApp",
+  contact:"Confirmar cambio de WhatsApp",
+  manual:"Revisar aprobación manual",
+  portal:"Comprobar capturas aceptadas",
+  surname:"Cotejar apellidos",
+  capture:"Consultar segundo proceso",
+  remind:"Consultar recordatorio",
+  redirect:"Cambiar WhatsApp del folio",
+  reactivate:"Reactivar el mismo folio",
+  email:"Conciliar firma por correo",
+};
+export type AucoTool = keyof typeof aucoTools;
+export type AucoPlan = {
+  check:"face"|"pdf"|null; tools:AucoTool[]; mixedOnly:boolean; guidance:string;
+};
+const cannot = (guidance:string):AucoPlan => ({check:null,tools:[],mixedOnly:false,guidance});
+
+// The only place where the workspace decides which checks can be offered.
+// Every backend mutation must also recheck the active receipt, actor and locks.
+export function planAucoOperations(c:AucoControl, code:string, manualChecked=false):AucoPlan {
+  if (c.paused || code==="WITHDRAWAL_PENDING") return cannot("Tramita el desistimiento. Se suspendieron la firma y la entrega.");
+  if (c.identity==="INVALIDATED" || code==="IDENTITY_REJECTED") return cannot("La invalidación definitiva impide continuar.");
+  if (code==="SIGNED") return cannot("");
+  if (["RECEIPT_UNAVAILABLE","PRIOR_EVIDENCE_REVIEW","DRAFT_CHANGED","SIGNED_EVIDENCE_REVIEW",
+    "CONTRACT_BINDING_REVIEW","DRAFT_EVIDENCE_REVIEW","FACE_DISPATCH_UNCONFIRMED","SIGN_DISPATCH_UNCONFIRMED"].includes(code) ||
+      c.phase==="FACE_RESERVED" || c.phase==="SIGN_RESERVED" || c.phase==="SIGNED") {
+    return cannot("Conserva la solicitud y consulta el historial antes de escalar. No repitas el envío.");
+  }
+  const remaining = c.reservations < c.limit;
+  const limitText = "Se agotaron las reservas de validación. Recupera el proceso existente.";
+  if (c.phase==="READY" && code==="FACE_NOT_STARTED" && !c.hasDocument && !c.reservations &&
+      c.channel==="UNKNOWN" && c.identity==="NONE" && c.signature==="NONE") {
+    return {check:null,tools:["initial"],mixedOnly:false,guidance:"Confirma el WhatsApp del titular antes del primer envío."};
+  }
+  if (["SHARED","READY"].includes(c.phase) || c.channel==="WEB" || c.channel==="UNKNOWN" || code==="FACE_CHANNEL_REVIEW") {
+    return cannot("Comprueba el canal del trámite vigente. No se crearán otras invitaciones.");
+  }
+  if (code==="IDENTITY_INVALIDATION") return c.hasDocument ? cannot("Revisa la invalidación con AUCO.")
+    : {check:"face",tools:[],mixedOnly:false,guidance:"Solo se puede comprobar la decisión de AUCO."};
+  if (code==="AUCO_ALERT") {
+    // The authorized endpoint must identify the specific mixed technical block.
+    // A general alert alone cannot authorize a recapture or an identity decision.
+    const mixedOnly = !c.hasDocument && c.signature==="NONE" && c.identity==="REVIEW" && c.reservations===1 &&
+      remaining && ["REVIEW","BLOCKED"].includes(c.phase);
+    return {check:null,tools:mixedOnly?["capture"]:[],mixedOnly,
+      guidance:"Verifica la alerta en AUCO. Solo un bloqueo técnico recuperable admite otra captura."};
+  }
+  const tools:AucoTool[]=[];
+  if (c.hasDocument) {
+    if (!["SIGN_PENDING","REVIEW","BLOCKED"].includes(c.phase) ||
+        !["SIGN_PENDING","SIGN_REJECTED","SIGN_EXPIRED","SIGNATURE_REVIEW","SIGN_BLOCKED","SIGN_TRAIL_REVIEW",
+          "PROVIDER_DATA_REVIEW","VERIFY_EXISTING_PDF","REACTIVATED","REACTIVATION_UNCONFIRMED","PDF_DOWNLOAD_REVIEW",
+          "PDF_INTEGRITY_REVIEW","PDF_CERTIFICATE_REVIEW","CANCELLATION_UNCONFIRMED","REMINDER_UNCONFIRMED",
+          "MANUAL_FACE","TECHNICAL_CAPTURE_BLOCK","PROVIDER_FORMAT_REVIEW"].includes(code)) {
+      return cannot("El estado y el folio requieren conciliación. Consulta el historial.");
+    }
+    if (c.channel==="WHATSAPP") {
+      if ((code==="SIGN_REJECTED" && c.signature==="REJECTED") || (code==="SIGN_EXPIRED" && c.signature==="EXPIRED")) tools.push("reactivate");
+      if (code==="SIGN_PENDING" && c.signature==="WAIT") {
+        tools.push("remind");
+        if (remaining && c.reservations===1) tools.push("redirect");
+      }
+      if (c.central && ["SIGNATURE_REVIEW","VERIFY_EXISTING_PDF","SIGN_TRAIL_REVIEW","PROVIDER_DATA_REVIEW"].includes(code))
+        tools.push("email");
+    }
+    return {check:"pdf",tools,mixedOnly:false,guidance:c.channel==="EMAIL"
+      ? "Comprueba el folio enviado por correo. La validación facial se conserva."
+      : "Verifica el mismo documento antes de pedir otra notificación."};
+  }
+  if (c.signature!=="NONE" || !["FACE_PENDING","FACE_APPROVED","REVIEW","BLOCKED"].includes(c.phase) ||
+      !["AUCO_FACE_CONTACT_MISMATCH","MANUAL_FACE","FACE_REVIEW","FACE_PROOF_REVIEW","FACE_APPROVED","FACE_BLOCKED",
+        "PROVIDER_DATA_REVIEW","FACE_INVITATION_EXPIRED","TECHNICAL_CAPTURE_BLOCK","NAME_REVIEW","FACE_PENDING"].includes(code)) {
+    return cannot("No se pudo confirmar la etapa. Consulta el historial antes de solicitar otra operación.");
+  }
+  if (code==="AUCO_FACE_CONTACT_MISMATCH") {
+    return {check:"face",tools:c.central?["contact"]:[],mixedOnly:false,
+      guidance:c.central?"Confirma el WhatsApp autorizado del mismo titular. No repitas las fotos."
+        :"Administración Central debe confirmar el WhatsApp autorizado por el titular."};
+  }
+  const manual = code==="MANUAL_FACE";
+  const review = c.phase==="REVIEW" || c.phase==="BLOCKED" || manual;
+  if (review && c.central) {
+    if (c.identity==="NOTICE" && !manual) tools.push("contact");
+    tools.push("manual");
+    if (!manual && c.phase==="REVIEW") tools.push("portal");
+  }
+  if (c.phase==="REVIEW" && !manual && !["TECHNICAL_CAPTURE_BLOCK","FACE_INVITATION_EXPIRED"].includes(code)) {
+    tools.push("surname");
+    if (c.central && !tools.includes("contact")) tools.push("contact");
+  }
+  if (remaining && c.reservations===1 && c.identity!=="RECORDED" &&
+      (!manual || manualChecked) && c.phase!=="FACE_APPROVED") tools.push("capture");
+  return {check:"face",tools,mixedOnly:false,guidance:c.phase==="FACE_APPROVED"
+    ? "Comprueba la aprobación vigente. Si cumple los controles, AUCO enviará el folio por el canal autorizado."
+    : remaining
+    ? "Consulta la validación existente primero. Un segundo proceso puede consumir otro crédito."
+    : limitText};
+}

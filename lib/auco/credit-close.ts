@@ -19,6 +19,11 @@ export function verifiedAucoContract(
       !Number.isSafeInteger(evidence.revision) || evidence.revision < 0 ||
       !evidence.completedAt || !Number.isFinite(evidence.completedAt.getTime()) ||
       !evidence.identityApprovedAt || !Number.isFinite(evidence.identityApprovedAt.getTime()) ||
+      (evidence.providerSignedAt!=null && (!Number.isFinite(evidence.providerSignedAt.getTime()) ||
+        evidence.providerSignedAt<=evidence.identityApprovedAt ||
+        evidence.providerSignedAt.getTime()>evidence.completedAt.getTime()+60_000)) ||
+      (evidence.otpMethod!==undefined && (evidence.channel!=="whatsapp" ||
+        (evidence.otpMethod==="email"?evidence.signatureChannel!=="email":evidence.signatureChannel!=="whatsapp"))) ||
       evidence.identityApprovedAt > evidence.completedAt || !evidence.signedDocumentBase64 ||
       !evidence.signedHash || (expected.signedHash !== undefined && expected.signedHash !== evidence.signedHash) ||
       !evidence.draftFolio || (expected.folio !== undefined && evidence.draftFolio !== expected.folio) ||
@@ -37,6 +42,9 @@ export function verifiedAucoContract(
   if (pdf.subarray(0, 5).toString() !== "%PDF-" ||
       createHash("sha256").update(pdf).digest("hex") !== evidence.signedHash) return null;
   return { seal, processUuid: evidence.processUuid, revision: evidence.revision, channel: evidence.channel,
+    invitationChannel:evidence.invitationChannel, signatureChannel:evidence.signatureChannel,
+    otpMethod:evidence.otpMethod, identityStatus:evidence.identityStatus,
+    providerSignedAt:evidence.providerSignedAt??null, finishNoticeAt:evidence.finishNoticeAt??null,
     signedHash: evidence.signedHash, completedAt: evidence.completedAt,
     identityApprovedAt: evidence.identityApprovedAt, fileName: evidence.signedDocumentFileName };
 }

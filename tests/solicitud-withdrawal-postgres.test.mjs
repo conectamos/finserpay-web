@@ -5,13 +5,14 @@ import { runInNewContext } from "node:vm";
 import { PGlite } from "@electric-sql/pglite";
 import ts from "typescript";
 import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
+import { canAuthorizeProtectedWithdrawal } from "../lib/solicitudes.ts";
 
 const storageSource = readFileSync(new URL("../lib/solicitudes-storage.ts", import.meta.url), "utf8");
 const ast = ts.createSourceFile("solicitudes-storage.ts", storageSource, ts.ScriptTarget.Latest, true);
 const storageFunctions = [
   "SolicitudWithdrawalError", "lockProtectedWithdrawalTarget", "recordProtectedWithdrawal",
-  "assertProtectedClosureNotInFlight", "requestProtectedSolicitudWithdrawal", "desistProtectedSolicitudAsCentralAdmin",
-  "getSolicitudDetail",
+  "assertProtectedClosureNotInFlight", "requestProtectedSolicitudWithdrawal", "authorizeProtectedSolicitudWithdrawal",
+  "getSolicitudDetail", "readAucoWithdrawalStatus",
 ];
 const program = storageFunctions.map(name => {
   const declaration = ast.statements.find(node => node.name?.text === name);
@@ -76,6 +77,7 @@ async function fixture(t) {
     toIso: date => date.toISOString(),
     lockSolicitudOperationMutation: async () => {},
     lockIdentity: async () => {},
+    canAuthorizeProtectedWithdrawal,
     canRequestProtectedSolicitudWithdrawal: (viewer, target) =>
       viewer.aliadoId === target.aliadoId && viewer.userId === target.usuarioId,
     findBlockingSolicitudByDocument: async () => null,
@@ -111,8 +113,43 @@ test("el paso persistido y el historial de AUCO protegen aunque la solicitud ret
   assert.deepEqual(await flags(), [false, true, true, true]);
 });
 
+test("consulta mínima de desistimiento AUCO sin escrituras y con resolución por auditoría", async t => {
+  const { database, readAucoWithdrawalStatus, requestProtectedSolicitudWithdrawal,
+    authorizeProtectedSolicitudWithdrawal } = await fixture(t);
+  await install(database);
+  await database.exec(`
+    ALTER TABLE "CreditoBorrador" ALTER COLUMN "closedAt" TYPE timestamptz(3);
+    INSERT INTO "CreditoBorrador" ("id", "currentStep") VALUES (1, 4), (2, 3), (3, 4), (4, 4);
+    UPDATE "CreditoBorrador" SET "currentStep" = 3, "expiresAt" = now() - interval '1 day' WHERE id=1;
+    UPDATE "CreditoBorrador" SET "estado" = 'CERRADO', "creditoId" = 99, "closedReason" = 'FINALIZADA' WHERE id=4;
+    INSERT INTO "AucoFactoryProcess" ("draftId", "state") VALUES (1, 'FACE_PENDING'), (2, 'READY'), (4, 'SIGNED');
+  `);
+  const analyst = {kind: "APPROVAL_ANALYST", userId: 9};
+  const admin = {kind: "CENTRAL_ADMIN", userId: 8};
+  const check = () => readAucoWithdrawalStatus(analyst, 1);
+  await database.exec("BEGIN READ ONLY");
+  try {
+    assert.equal(await check(), "OPEN");
+    for (const id of [2,3,4,5]) assert.equal(await readAucoWithdrawalStatus(admin, id), null);
+    assert.equal(await readAucoWithdrawalStatus({kind:"ALLY_ADMIN",userId:7}, 1), null);
+    assert.equal(await readAucoWithdrawalStatus({kind:"APPROVAL_ANALYST",userId:0}, 1), null);
+  } finally {
+    await database.exec("ROLLBACK");
+  }
+  await requestProtectedSolicitudWithdrawal({
+    solicitudId: 1, userId: 7, viewer: {kind: "ALLY_ADMIN", userId: 7, aliadoId: 14},
+  });
+  assert.equal(await check(), "PAUSED");
+  await authorizeProtectedSolicitudWithdrawal({
+    solicitudId: 1, userId: 9, actorKind: analyst.kind, reason: "El cliente desistió de la venta.",
+  });
+  assert.equal(await check(), "WITHDRAWN");
+  assert.equal(await readAucoWithdrawalStatus(admin, 1), "WITHDRAWN");
+  assert.equal((await database.query('SELECT COUNT(*)::int n FROM "SolicitudWithdrawalAudit"')).rows[0].n, 2);
+});
+
 test("la pausa detiene el cierre y un administrador central audita el desistimiento exacto", async t => {
-  const { database, requestProtectedSolicitudWithdrawal, desistProtectedSolicitudAsCentralAdmin, getSolicitudDetail } = await fixture(t);
+  const { database, requestProtectedSolicitudWithdrawal, authorizeProtectedSolicitudWithdrawal, getSolicitudDetail } = await fixture(t);
   await install(database);
   await database.exec(`
     INSERT INTO "CreditoBorrador" ("id", "currentStep") VALUES (1, 4), (2, 4);
@@ -130,13 +167,13 @@ test("la pausa detiene el cierre y un administrador central audita el desistimie
     UPDATE "CreditoBorrador" SET "withdrawalRequestedAt" = NULL,
       "estado" = 'CERRADO', "closedReason" = 'FINALIZADA', "creditoId" = 123 WHERE id = 1
   `), { code: "23514" });
-  const closure = { solicitudId: 1, userId: 8, reason: "El cliente solicitó detener el crédito." };
-  await assert.rejects(desistProtectedSolicitudAsCentralAdmin({ ...closure, reason: " " }), { status: 400 });
-  await assert.rejects(desistProtectedSolicitudAsCentralAdmin({ ...closure, userId: 7 }), { status: 403 });
-  await assert.rejects(desistProtectedSolicitudAsCentralAdmin(closure), { code: "SOLICITUD_ENVIO_FIRMA_PENDIENTE" });
+  const closure = { solicitudId: 1, userId: 8, actorKind: "CENTRAL_ADMIN", reason: "El cliente solicitó detener el crédito." };
+  await assert.rejects(authorizeProtectedSolicitudWithdrawal({ ...closure, reason: " " }), { status: 400 });
+  await assert.rejects(authorizeProtectedSolicitudWithdrawal({ ...closure, userId: 7 }), { status: 403 });
+  await assert.rejects(authorizeProtectedSolicitudWithdrawal(closure), { code: "SOLICITUD_ENVIO_FIRMA_PENDIENTE" });
   await database.exec(`UPDATE "FirmaSeguroDraftDispatch" SET "dispatchedAt" = CURRENT_TIMESTAMP - INTERVAL '1 minute'`);
-  assert.equal((await desistProtectedSolicitudAsCentralAdmin(closure)).changed, true);
-  assert.equal((await desistProtectedSolicitudAsCentralAdmin(closure)).changed, false);
+  assert.equal((await authorizeProtectedSolicitudWithdrawal(closure)).changed, true);
+  assert.equal((await authorizeProtectedSolicitudWithdrawal(closure)).changed, false);
   const drafts = (await database.query('SELECT id, estado, "closedReason" FROM "CreditoBorrador" ORDER BY id')).rows;
   assert.deepEqual(drafts, [
     { id: 1, estado: "CERRADO", closedReason: "DESISTIDA" }, { id: 2, estado: "ABIERTO", closedReason: null },
@@ -156,6 +193,50 @@ test("la pausa detiene el cierre y un administrador central audita el desistimie
   const ally = await getSolicitudDetail({ viewer: { kind: "ALLY_ADMIN" }, filters: { id: "D-1" } });
   assert.equal(Object.hasOwn(ally, "withdrawalAudit"), false);
   await assert.rejects(database.exec('DELETE FROM "SolicitudWithdrawalAudit"'), { code: "23514" });
+});
+
+test("el analista nominal puede cerrar una pausa o una solicitud protegida sin QR y con retroceso", async t => {
+  const { database, requestProtectedSolicitudWithdrawal, authorizeProtectedSolicitudWithdrawal, getSolicitudDetail } = await fixture(t);
+  await install(database);
+  await database.exec(`
+    INSERT INTO "CreditoBorrador" (id,"currentStep") VALUES (1,4), (2,4), (3,3), (4,4), (5,4);
+    UPDATE "CreditoBorrador" SET "currentStep" = 2 WHERE id = 1;
+    UPDATE "CreditoBorrador" SET "estado" = 'CERRADO', "creditoId" = 55, "closedReason" = 'FINALIZADA' WHERE id = 4;
+    INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash") VALUES (2,'FACE_RESERVED','simulated');
+    INSERT INTO "Usuario" VALUES (10,2,2,TRUE,'Analista aliado'),(11,2,3,FALSE,'Inactivo');
+  `);
+  const closure = { solicitudId: 1, userId: 9, actorKind: "APPROVAL_ANALYST", reason: "  Retiro solicitado por el cliente  " };
+  for (const invalid of [{ userId: 8 }, { userId: 10 }, { userId: 11 }, { actorKind: "CENTRAL_ADMIN" }, { actorKind: "SELLER" }]) {
+    await assert.rejects(authorizeProtectedSolicitudWithdrawal({ ...closure, ...invalid }), { status: 403 });
+  }
+  for (const reason of [null, "  ", "x".repeat(501)]) {
+    await assert.rejects(authorizeProtectedSolicitudWithdrawal({ ...closure, reason }), { status: 400 });
+  }
+  for (const solicitudId of [3, 4]) {
+    assert.equal((await authorizeProtectedSolicitudWithdrawal({ ...closure, solicitudId })).changed, false);
+  }
+  await requestProtectedSolicitudWithdrawal({
+    solicitudId: 2, userId: 7, viewer: { kind: "ALLY_ADMIN", userId: 7, aliadoId: 14 },
+  });
+  for (const solicitudId of [1, 2]) {
+    assert.equal((await authorizeProtectedSolicitudWithdrawal({ ...closure, solicitudId })).changed, true);
+    assert.equal((await authorizeProtectedSolicitudWithdrawal({ ...closure, solicitudId })).changed, false);
+    const detail = await getSolicitudDetail({ viewer: { kind: "APPROVAL_ANALYST", userId: 9 }, filters: { id: "D-" + solicitudId } });
+    assert.equal(detail.withdrawalAudit.length, solicitudId);
+    const audit = detail.withdrawalAudit.at(-1);
+    assert.equal(audit.reason, closure.reason.trim());
+    assert.equal(audit.actorId, closure.userId);
+    assert.equal(audit.actorName, "Analista de prueba");
+    assert.equal(audit.aucoState, solicitudId === 1 ? "UNASSIGNED" : "FACE_RESERVED");
+    assert.equal(audit.billableConsumption, solicitudId === 1 ? "NO_KNOWN_CREATION" : "PENDING_RECONCILIATION");
+    const [row] = (await database.query('SELECT "closedAt", "desistedByUserId" FROM "CreditoBorrador" WHERE id = $1', [solicitudId])).rows;
+    assert.equal(audit.createdAt, row.closedAt.toISOString());
+    assert.equal(row.desistedByUserId, closure.userId);
+  }
+  assert.deepEqual((await database.query('SELECT id, "closedReason" FROM "CreditoBorrador" WHERE id >= 3 ORDER BY id')).rows, [
+    { id: 3, closedReason: null }, { id: 4, closedReason: "FINALIZADA" }, { id: 5, closedReason: null },
+  ]);
+  assert.equal((await database.query('SELECT * FROM "SolicitudWithdrawalAudit"')).rows.length, 3);
 });
 
 test("se conserva un rechazo definitivo de AUCO respaldado por el evento de la validación", async t => {
@@ -207,7 +288,7 @@ test("el despliegue respeta créditos finalizados y borradores ya vencidos o arc
 });
 
 test("la retención puede limpiar el contexto de cupo sin editar solicitudes pausadas, desistidas ni su auditoría", async t => {
-  const { database, requestProtectedSolicitudWithdrawal, desistProtectedSolicitudAsCentralAdmin } = await fixture(t);
+  const { database, requestProtectedSolicitudWithdrawal, authorizeProtectedSolicitudWithdrawal } = await fixture(t);
   await install(database);
   await database.exec(`
     INSERT INTO "CreditoBorrador" (id, "currentStep", "percentageContext") VALUES
@@ -217,8 +298,8 @@ test("la retención puede limpiar el contexto de cupo sin editar solicitudes pau
   for (const solicitudId of [1, 2]) {
     assert.equal((await requestProtectedSolicitudWithdrawal({ solicitudId, userId: 7, viewer })).changed, true);
   }
-  assert.equal((await desistProtectedSolicitudAsCentralAdmin({
-    solicitudId: 2, userId: 8, reason: "El cliente solicitó detener el crédito.",
+  assert.equal((await authorizeProtectedSolicitudWithdrawal({
+    solicitudId: 2, userId: 8, actorKind: "CENTRAL_ADMIN", reason: "El cliente solicitó detener el crédito.",
   })).changed, true);
   await assert.rejects(database.exec(`
     UPDATE "CreditoBorrador" SET "percentageContext" = NULL, "clienteDocumento" = '456' WHERE id = 1

@@ -23,6 +23,7 @@ const compiled = ts.transpileModule(source, { compilerOptions: {
 
 function fixture() {
   const { row, credit } = aucoFolioFixture();
+  row.payload.clienteCorreo = credit.clienteCorreo = "cliente@demo.local";
   row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = "ANA BEATRIZ VEGA PRUEBA";
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei, currentStep: 4 };
@@ -94,6 +95,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
     let row = await processRow();
+    if (typeof change === "function") change = change(row);
     for (const phase of pending ? ["FACE_RESERVED","FACE_PENDING"] : ["FACE_RESERVED","FACE_PENDING","REVIEW"]) {
       row = await evidence.writeReceipt(prisma, row, phase, { ...initial, ...change });
     }
@@ -141,6 +143,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       assert.equal(input.channel, "whatsapp");
       assert.equal(input.phone, initial.phone);
       assert.equal(input.email, initial.email);
+      assert.equal(input.signatureChannel, record.openReceipt(await processRow()).signatureDelivery?.channel);
       assert.equal(input.name, initial.fullName);
       assert.equal(input.documentNumber, initial.documentNumber);
       if (lost) throw Error("Respuesta ambigua");
@@ -246,6 +249,23 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     assert.equal(done.state, "SIGNED");
     assert.equal(reads, 3);
     assert.equal(record.openReceipt(await processRow()).surnameReview.digest, candidate.digest);
+  });
+
+  await t.test("la revisión informa el canal de firma autorizado sin revelar el correo", async () => {
+    await setup(row => ({ signatureDelivery: {
+      channel: "email", actorId: initial.actorId, authorizedAt: initial.contactAuthorizedAt,
+      sourceRevision: row.revision, email: initial.email, registeredPhone: initial.phone,
+      proof: record.emailSignatureOfferProof(row,initial.phone,initial.email),
+    } }));
+    const view = await inspect();
+    assert.equal(view.signatureChannel, "email");
+    assert.equal(JSON.stringify(view).includes(initial.email), false);
+    const result = await approve(await decision());
+    assert.equal(result.sent, true);
+    assert.match(result.message, /firma por correo/);
+    assert.doesNotMatch(result.message, /WhatsApp|@/);
+    assert.equal(pushes, 1);
+    assert.equal((await processRow()).state, "SIGN_PENDING");
   });
 
   await t.test("una lectura cambiada o una respuesta perdida nunca vuelve a enviar", async () => {

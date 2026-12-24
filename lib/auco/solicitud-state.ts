@@ -18,6 +18,10 @@ export type AucoInboxIssue = "INVALIDATION" | "ALERT" | "SIGN_REJECT" | "SIGN_EX
 // Only the display projection excludes those prior notices after the SIGNED
 // transition. The sealed receipt and exact notices remain authoritative.
 const resolvedRejection=(alias:"w"|"alert")=>`(CASE WHEN
+  p.state='SIGNED' AND ${alias}.kind='document' AND ${alias}."processHash"=p."docHash"
+  AND ${alias}.status='EXPIRED' AND ${alias}.finished IS NULL AND ${alias}."receivedAt"<=p."completedAt"
+  THEN ${alias}."eventKey"=encode(sha256(convert_to('finser.auco.expired-document.v1:'||p."docHash",'UTF8')),'hex')
+  WHEN
   p.state='SIGNED' AND p."completedAt" IS NOT NULL
   AND ${alias}.kind='document' AND ${alias}."processHash"=p."docHash"
   AND ${alias}.status IN ('REJECT','REJECTED') AND ${alias}.finished IS NULL
@@ -65,10 +69,11 @@ export function aucoRequestJoin(installed: boolean, alias: "d" | "draft" | "c", 
   const key = alias === "c" ? "creditoId" : "draftId";
   // Only the analyst detail needs the reason. Never expose an event payload or provider code.
   const detail = !analystDetail || alias !== "draft" ? "" : `
-      p."docHash" IS NOT NULL AS "hasDocument",
       ${aucoInboxIssueSql} AS issue,`;
+  const updatedAt = detail ? `GREATEST(p."updatedAt", (SELECT max(last."receivedAt")
+    FROM public."AucoWebhookInbox" last WHERE last."processHash" IN (p."faceHash",p."docHash"))) AS "updatedAt"` : 'p."updatedAt"';
   return `LEFT JOIN (
-    SELECT p."${key}", p."updatedAt", p."completedAt",${detail}
+    SELECT p."${key}", ${updatedAt}, p."completedAt",p."docHash" IS NOT NULL AS "hasDocument",${detail}
       CASE WHEN EXISTS (
         SELECT 1 FROM public."AucoWebhookInbox" alert
         WHERE alert."needsReview" AND alert."processHash" IN (p."faceHash",p."docHash")

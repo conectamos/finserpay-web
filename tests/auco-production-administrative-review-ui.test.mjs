@@ -16,8 +16,8 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
   value && typeof value === "object" ? text(value.props?.children) : "";
 const components = { Button: "finser-button", Input: "finser-input" };
 
-function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, approvedEmailSignature = false,
-  emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING" } = {}) {
+function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false,
+  emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -41,6 +41,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
   };
   const props = {
     draftId: 8835,
+    contactMismatch,
     approvedContact,
     approvedEmailSignature,
     onBusyChange() {},
@@ -55,7 +56,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,
         ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: postState }) };
@@ -161,6 +162,14 @@ test("el contacto aprobado solo se ofrece con una autorización vigente y ambos 
   assert.equal(view.requests[0].url, "/api/aprobaciones/centro/auco/8835/confirmar-contacto-aprobado");
 });
 
+test("la discrepancia de WhatsApp explica una confirmación no disponible sin ofrecer envíos", async () => {
+  const view = harness({approvedContact:true,contactMismatch:true,available:false});
+  await view.open();
+  assert.match(view.contents(),/no se puede vincular la aprobación al nuevo WhatsApp/);
+  assert.equal(view.button("Confirmar WhatsApp aprobado en AUCO"), undefined);
+  assert.deepEqual(view.requests.map(item=>item.method),["GET"]);
+});
+
 test("la firma por correo solo se ofrece con una autorización vigente y un correo enmascarado", async () => {
   for (const input of [{ available: false }, { emailMasked: "cliente@example.com" }, { emailMasked: "a***@example.com\n" }]) {
     const view = harness({ approvedEmailSignature: true, ...input });
@@ -210,6 +219,16 @@ test("la firma por correo exige dirección, motivo y consentimiento y solo verif
   assert.match(view.contents(), /folio está firmado y el PDF quedó verificado/);
   assert.doesNotMatch(view.contents(), /autorizado2@example\.com/);
   assert.equal(view.refreshes.length, 1);
+});
+
+test("confirmar el WhatsApp facial conserva el consentimiento de firma por correo", async () => {
+  const view=harness({approvedContact:true,signatureChannel:"email"});
+  await view.open();
+  view.button("Confirmar WhatsApp aprobado en AUCO").props.onClick();
+  view.render();
+  assert.match(view.contents(), /WhatsApp para la validación facial y su correo registrado para firmar/);
+  assert.doesNotMatch(view.contents(), /recibir allí el folio/);
+  assert.ok(view.requests.every(r=>r.method!=="POST"));
 });
 
 test("confirmar contacto exige número completo y autorización registrada y descarta un formulario anterior", async () => {

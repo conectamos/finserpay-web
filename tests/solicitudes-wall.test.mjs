@@ -627,23 +627,31 @@ test("el muro respeta el bloqueo de desistimiento antes del QR y tras volver a p
     "VER_DETALLE", "ABRIR_FABRICA", "SOLICITAR_DESISTIMIENTO",
   ]);
   assert.deepEqual(getSolicitudActions({ viewer: approvalAnalyst, ...protectedDraft }), [
-    "VER_DETALLE", "ABRIR_SOLICITUD", "SOLICITAR_DESISTIMIENTO",
+    "VER_DETALLE", "DESISTIR_EXCEPCIONAL", "ABRIR_SOLICITUD",
   ]);
   assert.deepEqual(getSolicitudActions({ viewer: allyAdmin, ...protectedDraft }), ["VER_DETALLE"]);
   assert.deepEqual(getSolicitudActions({ viewer: centralAdmin, ...protectedDraft }), [
     "VER_DETALLE", "DESISTIR_EXCEPCIONAL", "ABRIR_FABRICA",
   ]);
 
-  for (const viewer of [seller, approvalAnalyst, allyAdmin]) {
+  for (const viewer of [seller, supervisor, allyAdmin]) {
     assert.deepEqual(
       getSolicitudActions({ viewer, ...protectedDraft, withdrawalPending: true }),
       ["VER_DETALLE"],
     );
   }
-  assert.deepEqual(
-    getSolicitudActions({ viewer: centralAdmin, ...protectedDraft, withdrawalPending: true }),
-    ["VER_DETALLE", "DESISTIR_EXCEPCIONAL"],
-  );
+  for (const viewer of [centralAdmin, approvalAnalyst]) {
+    assert.deepEqual(
+      getSolicitudActions({ viewer, ...protectedDraft, withdrawalPending: true }),
+      ["VER_DETALLE", "DESISTIR_EXCEPCIONAL"],
+    );
+    for (const state of ["RECHAZADA", "CANCELADA", "APROBADA"]) {
+      assert.deepEqual(
+        getSolicitudActions({ viewer, ...protectedDraft, state, draftState: "CERRADO" }),
+        ["VER_DETALLE"],
+      );
+    }
+  }
 });
 
 test("solo central abre en fabrica un credito aprobado", () => {

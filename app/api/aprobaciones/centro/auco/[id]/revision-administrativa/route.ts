@@ -59,7 +59,10 @@ export async function GET(request: Request, context: Context) {
   try {
     const { id, actorId } = await selected(request, context);
     const offer = await inspectAucoAdministrativeReview(id, actorId);
-    return json(offer.available ? { available: true, suffix: offer.suffix, proof: offer.proof } : { available: false });
+    return json(offer.available ? {
+      available: true, suffix: offer.suffix, proof: offer.proof,
+      ...(offer.signatureChannel === "email" ? { signatureChannel: "email" } : {}),
+    } : { available: false });
   } catch (error) { return analystCenterErrorResponse(error); }
 }
 

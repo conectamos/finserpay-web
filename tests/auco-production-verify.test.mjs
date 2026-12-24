@@ -13,6 +13,7 @@ import { verifyVisible } from "../scripts/auco-visible.mjs";
 
 const signer = { name: "CLIENTE SINTETICO", identification: "1000000000", code: "DEMO_01009" };
 const expectedEmail = "persona@correo.co";
+const expectedPhone = "+573000000000";
 const stamp = "0123456789abcdef".repeat(4);
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const policy = "six-photo-v2";
@@ -45,6 +46,7 @@ async function specimen(variant) {
   }
   if(variant) {
     const a4 = variant === "a4-extended";
+    const phoneCertificate = variant.startsWith("phone-");
     const emailCertificate = variant.startsWith("email-");
     doc.addPage({size:a4 ? "A4" : "LETTER",margin:0}).font(font).fontSize(12);
     doc.text("Certificado de firma",100,44);
@@ -58,16 +60,16 @@ async function specimen(variant) {
     doc.text("Autenticidad",titleX,titleY);
     doc.text(signer.name,nameX,nameY);
     if (variant === "certificate-cc-mismatch") doc.text("Cédula: 1000000001",nameX,nameY+32);
-    if (emailCertificate) {
+    if (emailCertificate || phoneCertificate) {
       const authY = nameY + 16;
       doc.fontSize(10).text("Autenticado con:",nameX,authY);
-      doc.text("Correo electrónico",nameX,authY+14);
-      doc.text("Teléfono",nameX,authY+27);
-      if (variant !== "email-missing-otp") {
+      if (emailCertificate) doc.text("Correo electrónico",nameX,authY+14);
+      if (variant !== "phone-missing-phone") doc.text("Teléfono",nameX,authY+27);
+      if (variant !== "email-missing-otp" && variant !== "phone-missing-otp") {
         doc.text("Código OTP", variant === "email-otp-outside-auth" ? 410 : nameX,
           variant === "email-otp-after-hash" ? authY+94 : authY+40);
       }
-      if (variant !== "email-missing-photo-method") doc.text("Fotografía",nameX,authY+53);
+      if (variant !== "email-missing-photo-method" && variant!=="phone-missing-photo") doc.text("Fotografía",nameX,authY+53);
       if (variant !== "email-missing-hash") doc.text("Hash de firmante:",nameX,authY+79);
       doc.fontSize(9).text("E-mail",410,nameY);
       doc.text(variant === "email-mismatch" ? "otra@correo.co" :
@@ -75,6 +77,11 @@ async function specimen(variant) {
         variant === "email-unicode" ? "pérsona@correo.co" : expectedEmail,451,
         variant === "email-value-other-row" ? nameY+20 : nameY);
       if (variant === "email-mismatch") doc.text(expectedEmail,410,metadataY+60);
+      if (phoneCertificate) {
+        doc.text("Teléfono",410,nameY+18);
+        doc.text(variant==="phone-mismatch"?"+573000000001":expectedPhone,460,
+          variant==="phone-other-row"?nameY+39:nameY+18);
+      }
     } else if (variant === "caption-in-footer") doc.text("Foto",nameX,metadataY+60);
     else if (a4 || variant === "caption-separated-rows") {
       doc.text("Reconocimiento",nameX,nameY+16);
@@ -87,7 +94,7 @@ async function specimen(variant) {
       doc.text(signer.code,235,metadataY);
     } else doc.text("Número de documento: "+signer.code,50,metadataY);
     doc.fontSize(9).text("Hash del documento: "+stamp,50,metadataY+31);
-    if (emailCertificate) {
+    if (emailCertificate || phoneCertificate) {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
     } else if (variant === "letter-portrait") {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
@@ -189,6 +196,19 @@ test("el certificado para firma por correo exige el email exacto y los métodos 
   }
 });
 
+test("WhatsApp acredita teléfono, OTP y fotografía en el certificado del titular",async()=>{
+  const original=await specimen();
+  const signed=await specimen("phone-valid");
+  const result=await verifyVisible(original,signed,{...signer,expectedPhone});
+  assert.equal(result.phoneAuthenticated,true);
+  assert.equal(result.certificatePhoto,true);
+  assert.equal(result.markedPages,6);
+  for (const variant of ["phone-missing-otp","phone-missing-phone","phone-missing-photo","phone-mismatch","phone-other-row"]) {
+    await assert.rejects(verifyVisible(original,await specimen(variant),{...signer,expectedPhone}),/REVIEW/,variant);
+  }
+  await assert.rejects(verifyVisible(original,signed,{...signer,expectedPhone,expectedEmail}),/REVIEW/);
+});
+
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{
   target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS
 }}).outputText;
@@ -256,6 +276,20 @@ test("ninguna evidencia parcial permite autorizar la firma",async()=>{
     {certificatePhoto:false},{signerMatched:false},{signedSha256:"wrong"}]){
     assert.equal(await simulate(proof,{...appearance,...patch}).run(url,original,signer.code,policy,signer),null);
   }
+});
+
+test("exige la constancia telefónica del verificador sin exponer el teléfono en argumentos", async()=>{
+  const rejected=simulate(proof,appearance);
+  assert.equal(await rejected.run(url,original,signer.code,policy,signer,undefined,undefined,expectedPhone),null);
+  const accepted=simulate(proof,{...appearance,phoneAuthenticated:true});
+  assert.deepEqual(await accepted.run(url,original,signer.code,policy,signer,undefined,undefined,expectedPhone),signed);
+  assert.equal(accepted.invocations[1].metadata.expectedPhone,expectedPhone);
+  assert.doesNotMatch(JSON.stringify(accepted.invocations.map(({exe,args,env})=>({exe,args,env}))),/573000000000/);
+  const malformed=simulate(proof,{...appearance,phoneAuthenticated:true});
+  for (const phone of ["","3000000000","+573000000000x",null]) {
+    assert.equal(await malformed.run(url,original,signer.code,policy,signer,undefined,undefined,phone),null);
+  }
+  assert.equal(malformed.requests.length,0);
 });
 
 test("la extensión para correo solo autoriza si el proceso visible acredita el método y recibe el email por stdin", async () => {

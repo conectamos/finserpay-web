@@ -75,7 +75,8 @@ test("el rechazo por identidad exige una invalidación final de AUCO y conserva 
   const readAudit = async () => (await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows.map(a => a.state);
   const notify = (hash, status = "INVALIDATED", finished = true) => db.query(`
     INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
-    VALUES ($1,'veriface',$2,$3,$4,true)`, [record.digest(randomUUID()), hash, status, finished]);
+    VALUES ($1,'veriface',$2,$3,$4,true)`, [record.digest(JSON.stringify(
+      ["auco-v1","veriface",hash,status,finished,"",true])), hash, status, finished]);
   async function setup(patch = {}, state = "FACE_PENDING") {
     await db.exec(`TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox",
       "VeriffIdentityValidation","FirmaSeguroProcess","FirmaSeguroDraftDispatch"`);
@@ -179,6 +180,8 @@ test("el rechazo por identidad exige una invalidación final de AUCO y conserva 
     for (const sql of [
       'DELETE FROM "AucoWebhookInbox"',
       'UPDATE "AucoWebhookInbox" SET finished=false',
+      'UPDATE "AucoWebhookInbox" SET "needsReview"=false',
+      `UPDATE "AucoWebhookInbox" SET "eventKey"=repeat('a',64)`,
       `UPDATE "AucoWebhookInbox" SET status='BLOCKED'`,
       `UPDATE "AucoWebhookInbox" SET "processHash"=repeat('0',64)`,
       `UPDATE "AucoFactoryAudit" SET state='SIGN_RESERVED' WHERE revision=1`,
@@ -196,7 +199,7 @@ test("el rechazo por identidad exige una invalidación final de AUCO y conserva 
       assert.deepEqual(await readProcess(), before);
       assert.equal((await readDraft()).estado, "ABIERTO");
     }
-    for (const status of ["APPROVED", "VALIDATED"]) {
+    for (const status of ["APPROVED", "VALIDATED", "BLOCKED"]) {
       const before = await setup();
       await notify(before.faceHash, status);
       assert.equal(await run(before), null);

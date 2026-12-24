@@ -1,3 +1,4 @@
+import * as aucoControl from "../lib/auco/operations-control.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
@@ -76,7 +77,9 @@ function harness(firstOutcome, { refreshFails = false } = {}) {
       if (name === "@/app/_components/finser-confirm-dialog") return { default: ConfirmDialog };
       if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
-      if (name === "./auco-credit-reissue") return { default: () => null };
+      if (name === "@/lib/auco/operations-control") return aucoControl;
+      if (["./auco-history","./auco-withdrawal","./auco-inbox"].includes(name)) return { default:name };
+      if (name === "./auco-credit-reissue" || name === "./auco-reactivate") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };
       throw new Error("Unexpected import: " + name);

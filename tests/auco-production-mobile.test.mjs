@@ -14,7 +14,7 @@ function harness(file, globals = {}, dependencies = {}) {
   let cursor = 0;
   const react = {
     useCallback: fn => fn,
-    useEffect: effect => effects.push(effect),
+    useEffect: (effect,deps) => effects.push(Object.assign(effect,{deps})),
     useState: initial => {
       const i = cursor++;
       if (!(i in values)) values[i] = initial;
@@ -663,8 +663,8 @@ function advisor(initial, replies = [], registeredEmail) {
   }
   function mount() {
     view();
-    const cleanup = panel.effects.map(run => run());
-    return () => cleanup.forEach(stop => stop?.());
+    applyEffects();
+    return () => mounted.splice(0).forEach(entry => entry.cleanup?.());
   }
   function tick() {
     assert.equal(timers.size, 1, "solo se programa una comprobación a la vez");
@@ -673,7 +673,16 @@ function advisor(initial, replies = [], registeredEmail) {
     assert.equal(delay, 15000);
     return fn();
   }
-  return { calls, chats, view, updates, props, timers, mount, tick };
+  const mounted=[];
+  function applyEffects() {
+    panel.effects.forEach((effect,i)=>{
+      const last=mounted[i];
+      if (last && effect.deps && effect.deps.every((item,j)=>Object.is(item,last.deps[j]))) return;
+      last?.cleanup?.();
+      mounted[i]={deps:effect.deps,cleanup:effect()};
+    });
+  }
+  return { calls, chats, view, updates, props, timers, mount, tick, renderEffects(){view();applyEffects();} };
 }
 
 test("el asesor genera un solo QR web sin exponer el enlace ni enviar datos de acceso al borrador", async () => {
@@ -969,6 +978,31 @@ test("un error ambiguo, un destino cambiado o una respuesta de otro canal no hab
     assert.ok(find(view(), "p").some(p => p.role === "alert"));
     assert.doesNotMatch(JSON.stringify(view()), /movil#|data:image/);
   }
+});
+
+test("revisión del PDF conserva el hecho biométrico, sin habilitar envío o entrega", () => {
+  const sample={...waitingReview,identityRecorded:true,folio:"FOLIO-PRUEBA",pdfReview:"DOWNLOAD"};
+  const {view,calls}=advisor(sample);
+  assert.match(JSON.stringify(view()), /Validación registrada.*Revisar.*verifique el PDF/);
+  assert.equal(button(view(),"Enviar por WhatsApp"),undefined);
+  assert.equal(calls.length,0);
+  for(const patch of [{identityRejected:true},{folio:undefined},{signed:true},{pdfReview:"OTHER"}]){
+    assert.equal(summaryModule.isAucoSummary({...sample,...patch}),false);
+  }
+});
+
+test("las lecturas intermedias del mismo proceso conservan el reloj del proveedor y usan la última revisión",async()=>{
+  const item=advisor(chat,[verifiedSignature]);
+  const stop=item.mount();
+  const scheduled=[...item.timers.keys()];
+  item.props.summary={...awaitingSignature};
+  item.renderEffects();
+  assert.deepEqual([...item.timers.keys()],scheduled);
+  await item.tick();
+  assert.equal(item.calls.length,1);
+  assert.deepEqual(JSON.parse(item.calls[0].init.body),{action:"refresh"});
+  assert.equal(item.updates.at(-1).signed,true);
+  stop();
 });
 
 test("la disponibilidad por canal y la vigencia del proceso limitan las acciones", () => {

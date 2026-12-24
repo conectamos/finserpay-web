@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
 import { getNominalApprovalAnalystSessionUser, getSessionUser } from "@/lib/auth";
+import { APPROVAL_ACCESS_COOKIE_NAME, APPROVAL_ANALYST_SESSION_COOKIE_NAME, APPROVAL_SHARED_COOKIE_NAME } from "@/lib/session";
 import { isFinserPayCentralAlly } from "@/lib/aliados";
 import { isAdminRole } from "@/lib/roles";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import { canActAsAllySalesAdmin } from "@/lib/solicitud-operation-access";
 import {
+  canAuthorizeProtectedWithdrawal,
   isSolicitudWithdrawalAction,
   normalizeSolicitudFilters,
   SOLICITUD_WITHDRAWAL_REASON_MAX,
@@ -14,9 +17,10 @@ import {
   desistSolicitud,
   desistSolicitudAsApprovalAnalyst,
   desistSolicitudAsCentralAdmin,
-  desistProtectedSolicitudAsCentralAdmin,
+  authorizeProtectedSolicitudWithdrawal,
   getSolicitudDetail,
   listSolicitudes,
+  readAucoWithdrawalStatus,
   requestProtectedSolicitudWithdrawal,
   SolicitudWithdrawalError,
 } from "@/lib/solicitudes-storage";
@@ -31,9 +35,14 @@ function response(body: unknown, init?: ResponseInit) {
 }
 
 async function getViewer() {
+  // Un enlace de aprobación, incluso vencido, no hereda el acceso del navegador.
+  const session = await cookies();
+  if (session.get(APPROVAL_SHARED_COOKIE_NAME)?.value || session.get(APPROVAL_ACCESS_COOKIE_NAME)?.value) return null;
   const user = await getSessionUser();
+  if (user && session.get(APPROVAL_ANALYST_SESSION_COOKIE_NAME)?.value) return null;
   if (user && isAdminRole(user.rolNombre)) {
     const central = isFinserPayCentralAlly(user.aliadoAccesoCodigo);
+    if (central && (!user.sedeAccesoActiva || !user.aliadoAccesoActivo)) return null;
     return {
       user,
       seller: null,
@@ -90,7 +99,21 @@ export async function GET(req: Request) {
       );
     }
 
-    const filters = normalizeSolicitudFilters(new URL(req.url).searchParams);
+    const params = new URL(req.url).searchParams;
+    if (params.has("desistimientoAuco")) {
+      if (!canAuthorizeProtectedWithdrawal(access.viewer.kind)) {
+        return response({ error: "Acción no autorizada" }, { status: 403 });
+      }
+      const id = params.get("id");
+      const match = /^D-([1-9]\d{0,9})$/.exec(id ?? "");
+      if (!match || Number(match[1]) > 2147483647 || params.get("desistimientoAuco") !== "1" || params.size !== 2) {
+        return response({ error: "Solicitud inválida" }, { status: 400 });
+      }
+      const status = await readAucoWithdrawalStatus(access.viewer, Number(match[1]));
+      if (!status) return response({ error: "Solicitud no disponible" }, { status: 404 });
+      return response({ ok: true, id, status });
+    }
+    const filters = normalizeSolicitudFilters(params);
     if (filters.id) {
       const item = await getSolicitudDetail({ viewer: access.viewer, filters });
       if (!item) return response({ error: "Solicitud no encontrada" }, { status: 404 });
@@ -151,9 +174,9 @@ export async function PATCH(req: Request) {
 
     let result = { changed: false, identityReleased: false };
     if (action === "DESISTIR_EXCEPCIONAL") {
-      if (access.viewer.kind !== "CENTRAL_ADMIN") {
+      if (!canAuthorizeProtectedWithdrawal(access.viewer.kind)) {
         return response(
-          { error: "Solo Administración Central puede autorizar este desistimiento" },
+          { error: "Se requiere la cuenta personal de un analista o de Administración Central." },
           { status: 403 }
         );
       }
@@ -164,9 +187,10 @@ export async function PATCH(req: Request) {
           { status: 400 }
         );
       }
-      result = await desistProtectedSolicitudAsCentralAdmin({
+      result = await authorizeProtectedSolicitudWithdrawal({
         solicitudId,
         userId: access.user.id,
+        actorKind: access.viewer.kind,
         reason,
       });
     } else if (access.viewer.kind === "APPROVAL_ANALYST") {

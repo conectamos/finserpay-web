@@ -1,3 +1,4 @@
+import * as aucoControl from "../lib/auco/operations-control.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -21,7 +22,7 @@ function find(tree, type) {
   return [...(tree.type === type ? [tree.props] : []), ...find(tree.props.children, type)];
 }
 
-function mount(props = {}, renderComponent = (exports, input) => exports.AnalystAucoFaceRestart(input)) {
+function mount(props = {}, renderComponent = (exports, input) => exports.AnalystAucoFaceRestart(input), program=compiled) {
   const values = [], effects = [], requests = [], updates = [], busy = [], copies = [];
   let cursor = 0, mapIndex = 0, view, clock = now;
   const jsx = (type, props) => ({ type, props });
@@ -46,10 +47,11 @@ function mount(props = {}, renderComponent = (exports, input) => exports.Analyst
     "@/app/_components/finser-confirm-dialog": { default: "ConfirmDialog" },
     "@/app/_components/finser-support-link": { default: "SupportLink" },
     "./approval-operations.module.css": { default: {} }, "./auco-credit-reissue": {},
+    "./auco-reactivate": {}, "./auco-withdrawal": {}, "./auco-history": {}, "./auco-inbox": {}, "@/lib/auco/operations-control":aucoControl,
     "./credit-welcome-voice-result": {}, "./centro/analyst-center": {},
   };
   const exports = {};
-  runInNewContext(compiled, {
+  runInNewContext(program, {
     exports, AbortController, AbortSignal, Date: class extends Date { static now() { return clock; } }, Intl,
     navigator: { clipboard: { async writeText(text) { copies.push(text); } } },
     require(name) {
@@ -90,6 +92,39 @@ function mount(props = {}, renderComponent = (exports, input) => exports.Analyst
 
 const diagnosis = { code: "FINAL_APPROVAL", title: "AUCO informó una aprobación",
   detail: "Consulta la validación vinculada al expediente.", action: "revalidate" };
+
+test("la reactivación exige autorización, WhatsApp y motivo antes de notificar una sola vez",async()=>{
+  const program=ts.transpileModule(readFileSync(new URL("../app/dashboard/aprobaciones/auco-reactivate.tsx",import.meta.url),"utf8"),{
+    compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX},
+  }).outputText;
+  const ui=mount({},(component,props)=>component.default(props),program);
+  assert.equal(ui.requests.length,0);
+  ui.click("Consultar reactivación del folio");
+  assert.equal(ui.requests[0].url,"/api/aprobaciones/centro/auco/42/reactivar-folio");
+  assert.equal(ui.requests[0].options.body,undefined);
+  await ui.reply({...offer,outcome:"REJECTED"});
+  assert.equal(ui.dialog().confirmDisabled,true);
+  const reason="El cliente rechazó por error";
+  find(ui.current(),"Input")[1].onChange({target:{value:reason}});
+  ui.phone().onChange({target:{value:"1234"}});
+  ui.consent().onChange({target:{checked:true}});
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled,true);
+  ui.phone().onChange({target:{value:offer.suffix}});
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled,false);
+  ui.dialog().onConfirm();
+  ui.dialog().onConfirm();
+  assert.equal(ui.requests.length,2);
+  assert.equal(ui.requests[1].options.method,"POST");
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body),{
+    proof:offer.proof,suffix:offer.suffix,reason,confirm:true,sameCustomer:true,
+  });
+  await ui.reply({message:"Reactivación confirmada"});
+  assert.deepEqual(ui.updates,["Reactivación confirmada"]);
+  assert.equal(ui.dialog(),undefined);
+  assert.deepEqual(ui.busy,[true,false,true,false]);
+});
 
 test("la consulta de diagnóstico usa GET, descarta una respuesta de otro expediente y recarga el caso vigente", async () => {
   const ui = mount({ scope: "D-42/estado" }, (exports, input) => exports.useAucoDiagnostic(input.draftId, input.scope));
@@ -181,11 +216,11 @@ test("el límite de dos procesos impide otra validación o cambio de destino y n
   assert.match(reminder.dialog().description, /sin repetir la validación facial/);
 });
 
-test("la segunda captura administrativa exige motivo y autorización de una identidad nueva al mismo WhatsApp", async () => {
+test("la segunda captura con revisión nominal exige motivo y autorización de una identidad nueva al mismo WhatsApp", async () => {
   const ui = mount();
-  await ui.reply({ ...offer, requiresCentralReason: true });
+  await ui.reply({ ...offer, review: "MIXED_CAPTURE" });
   ui.click("Nuevo intento de validación");
-  assert.match(ui.dialog().title, /Administración Central/);
+  assert.match(ui.dialog().title, /Autorizar una nueva validación/);
   assert.match(ui.dialog().description, /fallos de la validación anterior.*mismo WhatsApp terminado en 0054.*consumirá otro proceso/);
   assert.match(ui.dialog().description, /folio quedará pendiente.*AUCO apruebe esta nueva validación.*segundo y último proceso/);
   assert.equal(ui.radio("alternate"), undefined);
@@ -200,7 +235,7 @@ test("la segunda captura administrativa exige motivo y autorización de una iden
   ui.phone().onChange({ currentTarget: { value: "  Revisados los fallos, cliente autoriza una nueva captura.  " } });
   ui.render();
   assert.equal(ui.dialog().confirmDisabled, true);
-  assert.match(ui.snapshot(), /cuenta de Administración Central.*motivo en la auditoría/);
+  assert.match(ui.snapshot(), /cuenta personal.*motivo en la auditoría/);
   ui.consent().onChange({ currentTarget: { checked: true } });
   ui.render();
   assert.equal(ui.dialog().confirmDisabled, false);
@@ -225,13 +260,15 @@ test("la segunda captura administrativa exige motivo y autorización de una iden
   assert.equal(ui.button("Nuevo intento de validación"), undefined);
 });
 
-test("una oferta administrativa inválida o cancelada no inicia otra captura", async () => {
+test("una oferta nominal inválida o cancelada no inicia otra captura", async () => {
   for (const [props, fields] of [
     [{}, { requiresCentralReason: "true" }],
-    [{}, { requiresCentralReason: true, allowAlternatePhone: true }],
-    [{}, { requiresCentralReason: true, firstPaymentChange: { previous: "2027-01-02", next: "2027-01-17" } }],
-    [{ signature: true }, { requiresCentralReason: true }],
-    [{ redirectFolio: true }, { requiresCentralReason: true }],
+    [{}, { review: "MIXED_CAPTURE", allowAlternatePhone: true }],
+    [{}, { review: "REPLACEMENT" }],
+    [{}, { review: "INVALID" }],
+    [{}, { review: "MIXED_CAPTURE", firstPaymentChange: { previous: "2027-01-02", next: "2027-01-17" } }],
+    [{ signature: true }, { review: "MIXED_CAPTURE" }],
+    [{ redirectFolio: true }, { review: "MIXED_CAPTURE" }],
   ]) {
     const ui = mount(props);
     await ui.reply({ ...offer, ...fields });
@@ -242,7 +279,7 @@ test("una oferta administrativa inválida o cancelada no inicia otra captura", a
     assert.equal(ui.requests.length, 1);
   }
   const ui = mount();
-  await ui.reply({ ...offer, requiresCentralReason: true });
+  await ui.reply({ ...offer, review: "MIXED_CAPTURE" });
   ui.click("Nuevo intento de validación");
   ui.phone().onChange({ currentTarget: { value: "Cliente autorizó otra captura." } });
   ui.render();
@@ -258,22 +295,24 @@ test("una oferta administrativa inválida o cancelada no inicia otra captura", a
   assert.equal(ui.dialog().confirmDisabled, true);
 });
 
-test("una alerta solo muestra la captura administrativa explícitamente ofrecida por el servidor", async () => {
+test("una alerta solo muestra la captura revisada explícitamente ofrecida por el servidor", async () => {
   for (const data of [
     { available: false, reason: "Revisión de alertas pendiente." },
     { ...offer },
     { ...offer, requiresCentralReason: false },
     { ...offer, requiresCentralReason: "true" },
-    { ...offer, requiresCentralReason: true, allowAlternatePhone: true },
+    { ...offer, review: "MIXED_CAPTURE", allowAlternatePhone: true },
+    { ...offer, review: "REPLACEMENT", allowAlternatePhone: true },
   ]) {
     const ui = mount({ centralReviewOnly: true });
-    assert.equal(ui.current(), null);
+    assert.equal(ui.button("Nuevo intento de validación"),undefined);
     await ui.reply(data);
-    assert.equal(ui.current(), null);
+    assert.equal(ui.button("Nuevo intento de validación"),undefined);
+    assert.match(ui.snapshot(), /bloqueo técnico/);
     assert.deepEqual(ui.requests.map(request => request.options.method), ["GET"]);
   }
   const ui = mount({ centralReviewOnly: true });
-  await ui.reply({ ...offer, requiresCentralReason: true });
+  await ui.reply({ ...offer, review: "MIXED_CAPTURE" });
   ui.click("Nuevo intento de validación");
   assert.equal(ui.dialog().confirmDisabled, true);
   ui.phone().onChange({ currentTarget: { value: "Cliente autorizó otra captura." } });
@@ -288,15 +327,15 @@ test("una alerta solo muestra la captura administrativa explícitamente ofrecida
   });
 });
 
-test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
-  assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
-  assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue \+ "-" \+ aucoOfferRevision\} draftId=\{detail.id\}/);
+test("Aprobaciones usa el catálogo común y monta solo la herramienta elegida de la revisión actual", () => {
+  assert.match(source, /planAucoOperations\(control,displayedDiagnosis.code/);
+  assert.match(source, /selection\?\.scope===toolScope && plan\?\.tools.includes\(selection.key\)/);
 });
 
 test("Aprobaciones ofrece el cambio de WhatsApp solo en el borrador AUCO con firma pendiente", () => {
-  assert.match(source, /const offerFolioRedirect = showAucoDraft && detail.signature.status === "PENDING" &&\s*detail.signature.rawStatus === "SIGN_PENDING" && !detail.signature.aucoIssue/);
-  assert.match(source, /\{offerFolioRedirect && <AnalystAucoFaceRestart[^>]+redirectFolio disabled=\{Boolean\(aucoBusy \|\| faceRestartBusy/);
-  assert.match(source, /const busy = aucoBusy \|\| faceRestartBusy \|\| folioRedirectBusy/);
+  assert.match(source, /redirectFolio=\{activeTool==="redirect"\}/);
+  assert.match(source, /const busy = aucoBusy \|\| toolBusy/);
+  assert.match(source, /onNeedsCheckChange=\{setChildNeedsCheck\}/);
 });
 
 test("el cambio de WhatsApp requiere oferta, otro destino autorizado y una confirmación que explica sus efectos", async () => {
@@ -524,6 +563,35 @@ test("el destino alterno exige reconfirmar la titularidad al editar el número y
   ui.click("Nuevo intento de validación");
   assert.equal(ui.radio("alternate"), undefined);
   assert.match(ui.dialog().description, /WhatsApp terminado en 0054/);
+});
+
+test("el reemplazo conserva el correo de firma y exige revisar el intento y autorizar el nuevo WhatsApp", async () => {
+  const ui = mount();
+  await ui.reply({ ...offer, review: "REPLACEMENT", allowAlternatePhone: true, signatureChannel: "email" });
+  ui.click("Nuevo intento de validación");
+  ui.radio("alternate").onChange();
+  ui.render();
+  ui.phone().onChange({ currentTarget: { value: "3101234568" } });
+  ui.render();
+  assert.equal(ui.button("Continuar").disabled, true);
+  assert.match(ui.snapshot(), /firma en su correo registrado/);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  ui.click("Continuar");
+  assert.match(ui.dialog().description, /4568.*correo registrado.*desvinculará.*podría mantener activo.*segundo y último/);
+  assert.equal(ui.dialog().confirmDisabled, true);
+  ui.dialog().onConfirm();
+  assert.equal(ui.requests.length, 1);
+  const reason = "El cliente no pudo continuar en el chat anterior.";
+  ui.phone().onChange({ currentTarget: { value: reason } });
+  ui.render();
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled, false);
+  ui.dialog().onConfirm();
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), {
+    proof: offer.proof, confirm: true, alternatePhone: "3101234568", sameCustomer: true, reason,
+  });
 });
 
 test("un envío incierto o un conflicto solo permite consultar el expediente", async () => {

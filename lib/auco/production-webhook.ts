@@ -11,6 +11,7 @@ const captureFailures = new Map([
   ["ERROR_IDENTIFICATION_NOT_DOCUMENT", ["ID_FRONT", "ID_BACK"]],
   ["ERROR_IDENTIFICATION_NOT_IDENTIFICATION", ["ID_FRONT"]],
   ["ERROR_PHOTO_NOT_FACE", ["FACE"]],
+  ["ERROR_FACE_NOT_FOUND", ["FACE"]],
   ["ERROR_MULTIPLE_FACES", ["FACE"]],
 ]);
 
@@ -97,12 +98,18 @@ function notice(raw: string): AucoNotice | null {
   if (code === undefined && (face || !NO_CODE.has(status))) return null;
   if (code !== undefined && (typeof code !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(code))) return null;
   const processHash = typeof code === "string" ? sha(kind + ":" + code) : null;
-  const hasFaceAlert = face && (body.alert != null || !empty(body.alerts));
-  const flagged = hasFaceAlert || (signals != null && (!Array.isArray(signals) ||
-    signals.some(s => !isMap(s) || s.severity !== "INFO")));
+  const informational = (value: unknown) => isMap(value) && value.severity === "INFO" &&
+    (value.code === undefined || (typeof value.code === "string" && !!value.code && value.code.trim() === value.code)) &&
+    value.alert == null && empty(value.alerts) && empty(value.errorMessages) && empty(value.signals);
+  const flagged = body.alert != null || !empty(body.alerts) ||
+    (signals != null && (!Array.isArray(signals) || !signals.every(informational))) ||
+    (face && body.finished !== undefined && body.finished !== finished) ||
+    (RECEIVED.has(status) && !empty(body.errorMessages));
   const needsReview = !processHash || flagged || !RECEIVED.has(status) || finished === false;
   const participant = isMap(body.signer) && typeof body.signer.id === "string" ? body.signer.id : "";
-  const quiet = !hasFaceAlert && empty(signals);
+  const quiet = !flagged && empty(signals);
+  const cleanSignals = !flagged && (signals == null || (Array.isArray(signals) &&
+    signals.every(value => isMap(value) && typeof value.code === "string")));
   const captureOnly = face && status === "BLOCKED" && typeof body.message === "string" &&
     captureFailures.has(body.message.toUpperCase()) && quiet &&
     (body.errorMessages == null || (Array.isArray(body.errorMessages) && body.errorMessages.every(isCaptureError)));
@@ -118,11 +125,21 @@ function notice(raw: string): AucoNotice | null {
     eventKey = sha("finser.auco.blocked-face-alert.v1:"+processHash+":"+(finished?"1":"0"));
   } else if (face && status === "VALIDATED" && processHash) {
     // Preserve a distinct alert even when the manual decision was already received.
-    const clean = finished === true && quiet &&
-      (body.message == null || body.message === "") && body.errorMessages == null;
+    const clean = finished === true && cleanSignals &&
+      (body.message == null || body.message === "") && empty(body.errorMessages);
     eventKey = clean ? manualFaceKey(processHash) : sha("finser.auco.manual-face-alert.v1:" + processHash);
+  } else if (face && status === "INVALIDATED" && processHash &&
+      (!cleanSignals || !empty(body.errorMessages) || (body.message != null && body.message !== ""))) {
+    // A terminal status alone cannot explain a contradictory or unknown signal.
+    eventKey = sha("finser.auco.invalidated-face-alert.v1:" + processHash);
+  } else if (!face && processHash && status === "EXPIRED" && !flagged && !body.signer &&
+      body.alert == null && empty(body.alerts) && empty(signals) && empty(body.errorMessages)) {
+    // Legacy expiry keys did not distinguish alerts. Never treat them as clean.
+    eventKey = sha("finser.auco.expired-document.v1:" + processHash);
   } else if (!face && processHash && (status === "REJECT" || status === "REJECTED") &&
-      (flagged || body.alert != null || !empty(body.alerts) || !empty(signals))) {
+      (flagged || body.alert != null || !empty(body.alerts) || !empty(signals) || !empty(body.errorMessages) ||
+        (body.signer != null && (!isMap(body.signer) || !participant || body.signer.alert != null ||
+          !empty(body.signer.alerts) || !empty(body.signer.signals) || !empty(body.signer.errorMessages))))) {
     // An adverse signal must survive deduplication against an earlier rejection.
     eventKey = sha(JSON.stringify(["finser.auco.rejected-document-alert.v1",processHash,status,participant]));
   } else {

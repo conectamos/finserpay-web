@@ -44,7 +44,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const current = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
   const actor = 22, id = 17, code = "B".repeat(16), old = "A".repeat(16), faceHash = record.digest("veriface:" + code);
   const previousFaceHash = record.digest("veriface:" + old), providerDigest = record.digest("decisión actual"), pastDigest = record.digest("decisión previa");
-  const documentNumber = "1000000000", fullName = "CLIENTE DE PRUEBA", phone = "+573000000000", email = "synthetic@example.com";
+  const documentNumber = "1000000000", fullName = "CLIENTE DE PRUEBA", phone = "+573000000000", email = "synthetic@demo.local";
   const reason = "Revisión presencial del resultado manual";
   const payload = { clienteDocumento: documentNumber, clienteNombre: fullName, clienteTelefono: phone.slice(3) };
   const seal = { checksum: record.digest("condiciones"), snapshot: { documento: documentNumber, folio: "MOCK-FOLIO" } };
@@ -54,7 +54,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     return db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
       VALUES ($1,'veriface',$2,$3,true,$4)`, [eventKey, hash, status, needsReview]);
   }
-  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false) {
+  async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false, byEmail = false) {
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     locked = false; currentProof = providerDigest; duringAuthorization = undefined; rechecks = 0;
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
@@ -65,6 +65,10 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     const baseReceipt = { actorId: 1, channel: "whatsapp", startedAt, contactAuthorizedAt: startedAt,
       fingerprint: record.fingerprint(draft), snapshot: { ...payload, financialTermsSeal: seal, aucoFolio: "MOCK-FOLIO" },
       documentNumber, fullName, phone, email };
+    if (byEmail) baseReceipt.signatureDelivery = {
+      channel: "email", actorId: baseReceipt.actorId, authorizedAt: startedAt,
+      sourceRevision: base.revision, email, registeredPhone: phone, proof: record.emailSignatureOfferProof(base,phone,email),
+    };
     receipt = { ...baseReceipt, face: code };
     if (firstInvitation && alternate) {
       const authorizedPhone = "+573000000009";
@@ -88,7 +92,8 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     }
   }
 
-  const api = { async inspectManualMismatchRestart(input, contactAt) {
+  const api = { async inspectManualMismatchRestart(input, contactAt, attributed) {
+    assert.equal(attributed, true);
     assert.equal(input.code, code);
     assert.equal(input.documentNumber, documentNumber);
     assert.equal(input.name, fullName);
@@ -116,6 +121,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
         const row = await current(), value = record.openReceipt(row);
         assert.equal(row.state,"FACE_APPROVED");
         assert.equal(value.administrativeFace.actorId,actor);
+        assert.equal(value.administrativeFace.attributed,true);
         assert.equal(value.administrativeFace.reason,reason);
         assert.equal(value.administrativeFace.digest,providerDigest);
         assert.equal(value.administrativeFace.sourceRevision,receipt.faceRestart ? 6 : 3);
@@ -155,6 +161,13 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     await assert.rejects(confirm(offer.proof),/evidencia cambió/);
     assert.equal(rechecks,1);
   }
+  await setup("REVIEW",10000,true,false,true);
+  const emailOffer = await inspect();
+  assert.equal(emailOffer.signatureChannel,"email");
+  assert.equal(JSON.stringify(emailOffer).includes(email),false);
+  await confirm(emailOffer.proof);
+  assert.equal(record.matchesEmailSignatureDelivery(await current(),record.openReceipt(await current())),true);
+
   await setup("BLOCKED",10000,true,true);
   const alternateOffer = await inspect();
   assert.equal(alternateOffer.available,true);
@@ -213,8 +226,8 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const actualPhone="+573000000009";
   const contactDigest=record.digest("prueba de aprobación del contacto activo");
   let reportedPhone=actualPhone, contactProof=contactDigest, contactReads=0, contactRechecks=0;
-  async function setupContact() {
-    await setup("REVIEW",10_000,true);
+  async function setupContact(byEmail = false) {
+    await setup("REVIEW",10_000,true,false,byEmail);
     const row=await current();
     const event=record.digest(JSON.stringify(["auco-v1","veriface",row.faceHash,"APPROVED",true,"",false]));
     await insertNotice(row.faceHash,"APPROVED",event,false);
@@ -263,9 +276,17 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const contactInspect=()=>contactOutput.inspectAucoApprovedContact(id,actor);
   const contactConfirm=(proof,number=actualPhone.slice(3),reviewer=actor)=>contactOutput.confirmAucoApprovedContact(id,reviewer,proof,number,reason);
 
+  await setupContact(true);
+  const emailContact=await contactInspect();
+  assert.equal(emailContact.signatureChannel,"email");
+  assert.equal(JSON.stringify(emailContact).includes(email),false);
+  await contactConfirm(emailContact.proof);
+  assert.equal(record.matchesEmailSignatureDelivery(await current(),record.openReceipt(await current())),true);
+
   const {row:before,prior}=await setupContact();
   const contactOffer=await contactInspect();
   assert.equal(contactOffer.available,true);
+  assert.equal(contactOffer.signatureChannel,undefined);
   assert.equal(contactOffer.suffix,"0009");
   assert.equal(contactOffer.registeredSuffix,"0000");
   assert.equal(JSON.stringify(contactOffer).includes(actualPhone),false);

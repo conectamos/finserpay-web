@@ -111,7 +111,7 @@ export default function AucoDraftPanel(props: Props) {
       <section aria-label="Identidad y firma con AUCO" className={styles.panel}>
         <div className={styles.card} role="status">
           <h3>Solicitud pausada por desistimiento</h3>
-          <p>Administración Central debe resolver la solicitud para continuar.</p>
+          <p>Un analista o Administración Central debe revisar el desistimiento en Solicitudes.</p>
           <Link className="fp-ui-button is-secondary" href={`/dashboard/solicitudes?id=D-${props.draftId}`}>Ver en Solicitudes</Link>
         </div>
       </section>
@@ -172,13 +172,14 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
   const whatsappFlow = whatsapp || attempted || (state === "READY" && summary.whatsappAvailable === true);
   const statusNote = rejected ? "AUCO invalidó la identidad. La solicitud quedó cerrada y no se puede continuar con la entrega."
     : verifying ? "Comprobando el PDF firmado y el certificado. No pidas otra firma."
+    : canConsult && summary.identityRecorded && summary.pdfReview ? "La validación ya está registrada. Pide al analista que verifique el PDF del mismo folio en «Gestionar firma». No repitas la firma."
     : canConsult ? "Pide al analista que revise la solicitud en «Gestionar firma». El estado se actualizará automáticamente. No repitas la validación ni la firma."
     : attempted && state === "READY" ? "Confirma el estado del envío en AUCO antes de continuar."
     : state === "READY" && !canSend && !shareable ? "No hay un canal habilitado. Revisa los datos del cliente o actualiza el estado."
     : state === "READY" && canSend ? null : statusText;
-  const faceStatus = rejected ? "Rechazada" : identityApproved ? "Validada" : stopped ? "Revisar"
+  const faceStatus = rejected ? "Rechazada" : identityApproved ? "Validada" : summary.identityRecorded ? "Validación registrada" : stopped ? "Revisar"
     : state === "FACE_RESERVED" ? "Preparando" : state === "FACE_PENDING" ? "En validación" : "Por validar";
-  const signatureStatus = rejected ? "No enviada" : signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando"
+  const signatureStatus = rejected || (stopped && !summary.folio && !identityApproved) ? "No enviada" : signed ? "Verificada" : stopped ? "Revisar" : verifying ? "Verificando"
     : state === "SIGN_RESERVED" ? "Preparando" : state === "SIGN_PENDING" ? "Por firmar" : "Sin firmar";
 
   useEffect(() => {
@@ -274,7 +275,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
       const next: AucoSummary = {
         provider: "AUCO", state: result.state, processUuid: result.processUuid, revision: result.revision,
         identityApproved: result.identityApproved, signed: result.signed, verifying: result.verifying,
-        identityRejected: result.identityRejected, canResume: result.canResume,
+        identityRejected: result.identityRejected, identityRecorded: result.identityRecorded, canResume: result.canResume, withdrawalPending: result.withdrawalPending, pdfReview: result.pdfReview,
         ticketActive: result.ticketActive, mobileActive: result.mobileActive, folio: result.folio,
         financialTermsChecksum: result.financialTermsChecksum, remission: result.remission,
         channel: result.channel, whatsappAvailable: result.whatsappAvailable,
@@ -329,13 +330,17 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
     setDestination(null);
   }
 
+  // Local GETs replace the summary every 5 s. Keep the provider clock independent
+  // of those renders, while always using the latest revision and abort guards.
+  const latestRequest = useRef(request);
+  useEffect(() => { latestRequest.current = request; }, [request]);
   useEffect(() => {
     if (!tracking) return;
     let cancelled = false;
     let timer: number;
     async function reconcile() {
       if (cancelled) return;
-      await request("refresh");
+      await latestRequest.current("refresh");
       if (!cancelled) timer = window.setTimeout(reconcile, 15000);
     }
     timer = window.setTimeout(reconcile, 15000);
@@ -343,7 +348,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [request, tracking]);
+  }, [draftId, processUuid, tracking]);
 
   return (
     <section aria-label="Identidad y firma con AUCO" className={styles.panel}>

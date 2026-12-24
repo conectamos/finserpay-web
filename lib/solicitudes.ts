@@ -667,6 +667,12 @@ export function canRequestProtectedSolicitudWithdrawal(
     (viewer.kind === "APPROVAL_ANALYST" || ownsSolicitud(viewer, ownership));
 }
 
+export type ProtectedWithdrawalApprover = Extract<SolicitudViewer["kind"], "CENTRAL_ADMIN" | "APPROVAL_ANALYST">;
+
+export function canAuthorizeProtectedWithdrawal(kind: SolicitudViewer["kind"]): kind is ProtectedWithdrawalApprover {
+  return kind === "CENTRAL_ADMIN" || kind === "APPROVAL_ANALYST";
+}
+
 export function getSolicitudActions(input: {
   internallyClosed?: boolean;
   viewer: SolicitudViewer;
@@ -688,14 +694,15 @@ export function getSolicitudActions(input: {
   const isCentralAdmin = input.viewer.kind === "CENTRAL_ADMIN";
   if (input.source === "DRAFT" && (input.withdrawalProtected || input.withdrawalPending)) {
     if (!isOpen || input.state === "CANCELADA") return actions;
-    if (isCentralAdmin) actions.push("DESISTIR_EXCEPCIONAL");
+    const canAuthorize = canAuthorizeProtectedWithdrawal(input.viewer.kind);
+    if (canAuthorize) actions.push("DESISTIR_EXCEPCIONAL");
     if (input.withdrawalPending) return actions;
     if (isActive && input.viewer.kind === "APPROVAL_ANALYST") {
       actions.push("ABRIR_SOLICITUD");
     } else if (isActive && (isCentralAdmin || isOwner)) {
       actions.push("ABRIR_FABRICA");
     }
-    if (canRequestProtectedSolicitudWithdrawal(input.viewer, input.ownership)) {
+    if (!canAuthorize && canRequestProtectedSolicitudWithdrawal(input.viewer, input.ownership)) {
       actions.push("SOLICITAR_DESISTIMIENTO");
     }
     return actions;

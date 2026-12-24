@@ -116,12 +116,30 @@ test("el aviso de validación manual conserva cualquier alerta concurrente", asy
   assert.equal(event.status,"VALIDATED");
   assert.equal(event.needsReview,true);
   assert.equal(event.eventKey,hooks.manualFaceKey(event.processHash));
+  for(const diff of [{errorMessages:[]}, {signals:[{severity:"INFO",code:"NOTE"}],errorMessages:[]}]) {
+    assert.equal((await send({...manual,...diff})).event.eventKey,event.eventKey);
+  }
   for(const diff of [{ signals:[{severity:"ALERT"}] }, { signals:[{severity:"INFO"}] }, {finish:false},
+    {signals:[{severity:"INFO",code:"NOTE",alerts:[{code:"GUARDIAN"}]}]},
+    {signals:[{severity:"INFO",code:"NOTE",signals:[{severity:"ALERT"}]}]},
+    {signals:[{severity:"OTHER",code:"NOTE"}]},{finished:false},
     {alert:{code:"ALERT_FACE"}}, {alerts:[{code:"ALERT_FACE"}]}, {alerts:"unexpected"},
     {message:"IDENTITY_GUARD_BLOCKED"}, {errorMessages:[{key:"FACE",error:"error_face_mismatch"}]}]) {
     const {event:other}=await send({...manual,...diff});
     assert.notEqual(other.eventKey,event.eventKey);
     assert.equal(other.needsReview,true);
+  }
+});
+
+test("una alerta anidada nunca se pierde al deduplicar una aprobación o invalidación",async()=>{
+  for(const body of [face, {...face,status:"INVALIDATED"},signed]) {
+    const clean = (await send(body)).event;
+    for (const patch of [{signals:[{severity:"INFO",code:"NOTE",alert:"GUARDIAN"}]},
+        {alert:"GUARDIAN"}, {errorMessages:[{key:"FACE",error:"unknown"}]}]) {
+      const adverse=(await send({...body,...patch})).event;
+      assert.notEqual(adverse.eventKey, clean.eventKey);
+      assert.equal(adverse.needsReview,true);
+    }
   }
 });
 
@@ -138,6 +156,18 @@ test("un aviso de bloqueo genérico archivado no oculta una alerta posterior",as
   }
 });
 
+test("distingue un vencimiento sin alertas de un evento ambiguo o con señales",async()=>{
+  const body={code,status:"EXPIRED"};
+  const clean=(await send(body)).event;
+  assert.equal(clean.needsReview,true);
+  assert.equal(clean.eventKey,createHash("sha256").update("finser.auco.expired-document.v1:"+clean.processHash).digest("hex"));
+  for (const patch of [{signer:{id:"AA"}},{alert:"GUARDIAN"},{signals:[{severity:"REPORT"}]},{errorMessages:["alert"]}]) {
+    const alternate=(await send({...body,...patch})).event;
+    assert.notEqual(alternate.eventKey,clean.eventKey);
+    assert.equal(alternate.needsReview,true);
+  }
+});
+
 test("el rechazo histórico del folio conserva una alerta posterior con una clave distinta",async()=>{
   for(const status of ["REJECT","REJECTED"]) {
     const body={code,status,signer:{id:"AA"}};
@@ -145,7 +175,7 @@ test("el rechazo histórico del folio conserva una alerta posterior con una clav
     assert.equal(original.needsReview,true);
     assert.equal(original.eventKey,createHash("sha256").update(JSON.stringify(
       ["auco-v1","document",original.processHash,status,null,"AA",true])).digest("hex"));
-    for(const diff of [{alert:{code:"GUARDIAN"}},{alerts:[{code:"GUARDIAN"}]},
+    for(const diff of [{alert:{code:"GUARDIAN"}},{alerts:[{code:"GUARDIAN"}]},{signer:{id:"AA",alert:"GUARDIAN"}},
       {signals:[{severity:"REPORT"}]},{signals:[{severity:"INFO",code:"ADVERSE"}]}]) {
       const alert=(await send({...body,...diff})).event;
       assert.equal(alert.needsReview,true);

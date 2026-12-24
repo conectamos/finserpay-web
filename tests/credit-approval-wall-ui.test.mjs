@@ -120,6 +120,7 @@ function wall(api = {}, props = {}) {
     "./approval-evidence-correction": { default: parts.ApprovalEvidenceCorrection },
     "./approval-signature-reissue": { default: parts.ApprovalSignatureReissue },
     "./auco-credit-reissue": { default: () => null },
+    "./auco-reactivate": { default: () => null },
     "./approval-signed-document-recovery": { default: parts.ApprovalSignedDocumentRecovery },
     "./credit-welcome-voice-result": { default: parts.CreditWelcomeVoiceResult },
     "./approval-welcome-chat": { default: parts.ApprovalWelcomeChat },
