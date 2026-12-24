@@ -107,7 +107,7 @@ async function inspect(id: number) {
   const receipt = openReceipt(row);
   const input = providerInput(row, receipt);
   const deadline = receipt.startedAt + 86_400_000;
-  if (!input || !receipt.face || receipt.folioRedirect || receipt.faceRestart?.manualMismatch || receipt.channel !== "whatsapp" ||
+  if (!input || !receipt.face || receipt.folioRedirect || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.channel !== "whatsapp" ||
       receipt.signed || receipt.identityRejection || receipt.priorRejection || receipt.signatureTimeline ||
       receipt.verifyingSince || receipt.signatureReminder?.status === "UNCERTAIN" ||
       receipt.signatureReminder?.status === "RESERVED" || !receipt.identityAt || !receipt.contactAuthorizedAt ||

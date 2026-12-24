@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
+import { digest, fingerprint, matchesAdministrativeFace, matchesFinalFace, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -154,6 +154,20 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   if (redirect && (redirect.status!=="CANCELLED" || redirect.sourceDocHash===row.docHash ||
       await oldFolioHasFinish(db,redirect.sourceDocHash) ||
       await previousIdentityHasAlert(db,redirect.sourceFaceHash))) return true;
+  if (restart?.mixedCapture) {
+    const {previousFaceHash,previousRevision,mixedCapture}=restart;
+    if (!/^[a-f0-9]{64}$/.test(previousFaceHash)||previousFaceHash===row.faceHash||previousRevision!==3||!restart.previousSealed||
+        restart.manualMismatch||restart.technicalBlockKey||restart.ocrManualKey||restart.expiredRenewal||restart.additionalCapture||redirect||
+        !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||!Number.isSafeInteger(restart.at)||restart.at<=0||
+        !/^[a-f0-9]{64}$/.test(mixedCapture.digest)||mixedCapture.eventKey!==mixedCaptureBlockKey(previousFaceHash)||
+        !Number.isSafeInteger(mixedCapture.noticeAt)||mixedCapture.noticeAt>restart.at||mixedCapture.noticeAt<=0||
+        typeof mixedCapture.reason!=="string"||mixedCapture.reason.trim()!==mixedCapture.reason||mixedCapture.reason.length<8||mixedCapture.reason.length>500) return true;
+    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+      SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
+        AND "eventKey"=$2 AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AS ok
+      FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,previousFaceHash,mixedCapture.eventKey,new Date(mixedCapture.noticeAt));
+    if (prior?.ok!==true) return true;
+  }
   if (restart?.manualMismatch) {
     const { previousFaceHash, previousRevision, manualMismatch }=restart;
     if (!/^[a-f0-9]{64}$/.test(previousFaceHash) || previousFaceHash===row.faceHash ||
@@ -242,7 +256,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
   if(row.state!=="SIGNED"||!row.completedAt) return empty;
   const receipt=openReceipt(row);
   if (lock && (receipt.administrativeFace || receipt.folioRedirect || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.expiredRenewal ||
-      receipt.faceRestart?.manualMismatch || receipt.finalFace)) {
+      receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.finalFace)) {
     await lockAucoNotices(db,[row.faceHash,row.docHash,receipt.folioRedirect?.sourceDocHash,
       receipt.folioRedirect?.sourceFaceHash,receipt.faceRestart?.previousFaceHash,
       receipt.faceRestart?.additionalCapture?.previousFaceHash]);
@@ -256,6 +270,7 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     digest(Buffer.from(signed.bytes,"base64"))!==signed.sha||
     digest(Buffer.from(original.bytes,"base64"))!==original.sha||
     (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
+    (receipt.faceRestart?.mixedCapture && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.administrativeFace && !matchesAdministrativeFace(row,receipt,receipt.administrativeFace.digest)) ||
     (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||

@@ -106,9 +106,16 @@ function notice(raw: string): AucoNotice | null {
   const captureOnly = face && status === "BLOCKED" && typeof body.message === "string" &&
     captureFailures.has(body.message.toUpperCase()) && quiet &&
     (body.errorMessages == null || (Array.isArray(body.errorMessages) && body.errorMessages.every(isCaptureError)));
+  const blockedAlert = face && status === "BLOCKED" && (flagged || !empty(signals) ||
+    (Array.isArray(body.errorMessages) && body.errorMessages.some(error=>isMap(error) &&
+      (error.alert!=null || !empty(error.alerts) || !empty(error.signals)))));
   let eventKey: string;
   if (captureOnly && processHash && finished !== null) {
     eventKey = captureBlockKey(processHash, finished);
+  } else if (blockedAlert && processHash) {
+    // A later Guardian warning must not deduplicate against a prior generic
+    // BLOCKED notice retained for an explicitly authorized fresh capture.
+    eventKey = sha("finser.auco.blocked-face-alert.v1:"+processHash+":"+(finished?"1":"0"));
   } else if (face && status === "VALIDATED" && processHash) {
     // Preserve a distinct alert even when the manual decision was already received.
     const clean = finished === true && quiet &&

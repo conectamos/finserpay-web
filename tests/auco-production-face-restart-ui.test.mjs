@@ -181,6 +181,83 @@ test("el límite de dos procesos impide otra validación o cambio de destino y n
   assert.match(reminder.dialog().description, /sin repetir la validación facial/);
 });
 
+test("la segunda captura administrativa exige motivo y autorización de una identidad nueva al mismo WhatsApp", async () => {
+  const ui = mount();
+  await ui.reply({ ...offer, requiresCentralReason: true });
+  ui.click("Nuevo intento de validación");
+  assert.match(ui.dialog().title, /Administración Central/);
+  assert.match(ui.dialog().description, /fallos de la validación anterior.*mismo WhatsApp terminado en 0054.*consumirá otro proceso/);
+  assert.match(ui.dialog().description, /folio quedará pendiente.*AUCO apruebe esta nueva validación.*segundo y último proceso/);
+  assert.equal(ui.radio("alternate"), undefined);
+  assert.equal(ui.phone().type, "text");
+  assert.equal(ui.dialog().confirmDisabled, true);
+  ui.dialog().onConfirm();
+  assert.equal(ui.requests.length, 1);
+  ui.phone().onChange({ currentTarget: { value: "breve" } });
+  ui.render();
+  assert.equal(ui.consent().disabled, true);
+  assert.equal(ui.dialog().confirmDisabled, true);
+  ui.phone().onChange({ currentTarget: { value: "  Revisados los fallos, cliente autoriza una nueva captura.  " } });
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled, true);
+  assert.match(ui.snapshot(), /cuenta de Administración Central.*motivo en la auditoría/);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled, false);
+  const stale = ui.dialog().onConfirm;
+  ui.phone().onChange({ currentTarget: { value: "  Captura nueva autorizada tras revisar las fotos.  " } });
+  ui.render();
+  assert.equal(ui.dialog().confirmDisabled, true);
+  stale();
+  assert.equal(ui.requests.length, 1);
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  const confirm = ui.dialog().onConfirm;
+  confirm();
+  confirm();
+  ui.render();
+  assert.deepEqual(ui.requests.map(request => request.options.method), ["GET", "POST"]);
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), {
+    proof: offer.proof, confirm: true, reason: "Captura nueva autorizada tras revisar las fotos.",
+  });
+  await ui.reply(sent);
+  assert.deepEqual(ui.updates, [sent.message]);
+  assert.equal(ui.button("Nuevo intento de validación"), undefined);
+});
+
+test("una oferta administrativa inválida o cancelada no inicia otra captura", async () => {
+  for (const [props, fields] of [
+    [{}, { requiresCentralReason: "true" }],
+    [{}, { requiresCentralReason: true, allowAlternatePhone: true }],
+    [{}, { requiresCentralReason: true, firstPaymentChange: { previous: "2027-01-02", next: "2027-01-17" } }],
+    [{ signature: true }, { requiresCentralReason: true }],
+    [{ redirectFolio: true }, { requiresCentralReason: true }],
+  ]) {
+    const ui = mount(props);
+    await ui.reply({ ...offer, ...fields });
+    assert.equal(ui.dialog(), undefined);
+    assert.equal(ui.button("Nuevo intento de validación"), undefined);
+    assert.equal(ui.button("Enviar recordatorio de firma"), undefined);
+    assert.equal(ui.button("Cambiar WhatsApp del folio"), undefined);
+    assert.equal(ui.requests.length, 1);
+  }
+  const ui = mount();
+  await ui.reply({ ...offer, requiresCentralReason: true });
+  ui.click("Nuevo intento de validación");
+  ui.phone().onChange({ currentTarget: { value: "Cliente autorizó otra captura." } });
+  ui.render();
+  ui.consent().onChange({ currentTarget: { checked: true } });
+  ui.render();
+  const stale = ui.dialog().onConfirm;
+  ui.dialog().onCancel();
+  ui.render();
+  stale();
+  assert.equal(ui.requests.length, 1);
+  ui.click("Nuevo intento de validación");
+  assert.equal(ui.phone().value, "");
+  assert.equal(ui.dialog().confirmDisabled, true);
+});
+
 test("Aprobaciones ofrece el intento adicional en el borrador AUCO que requiere revisión", () => {
   assert.match(source, /const aucoReview = showAucoDraft && detail.signature.status === "TECHNICAL_ERROR" && detail.signature.rawStatus === "REVIEW"/);
   assert.match(source, /\{offerAucoAction && <AnalystAucoFaceRestart\s+key=\{detail.id .* detail.signature.aucoIssue \+ "-" \+ aucoOfferRevision\} draftId=\{detail.id\}/);

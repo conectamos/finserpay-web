@@ -124,6 +124,7 @@ function aucoGuidance(signature: OperationalCaseDetail["signature"]) {
 
 type FaceRestartOffer = {
   suffix: string; proof: string; signal: AbortSignal; url: string; allowAlternatePhone: boolean;
+  requiresCentralReason: boolean;
   firstPaymentChange?: { previousLabel: string; nextLabel: string; next: string };
 };
 type FaceRestartProps = {
@@ -233,6 +234,8 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
   const [useAlternate, setUseAlternate] = useState(false);
   const [phone, setPhone] = useState("");
   const [sameCustomer, setSameCustomer] = useState(false);
+  const [centralConfirmation, setCentralConfirmation] = useState({ reason: "", confirmed: false });
+  const currentCentralConfirmation = useRef<typeof centralConfirmation | null>(null);
   const [message, setMessage] = useState("");
   const [uncertainOutcome, setUncertainOutcome] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -242,6 +245,8 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
   const editingNumber = Boolean(redirectFolio || useAlternate);
   const validPhone = /^3[0-9]{9}$/.test(phone);
   const destinationReady = (redirectFolio || offer?.allowAlternatePhone) && validPhone && sameCustomer;
+  const centralReady = centralConfirmation.reason.trim().length >= 8 && centralConfirmation.reason.trim().length <= 500 &&
+    centralConfirmation.confirmed;
   const busy = phase === "destination" || phase === "confirm" || phase === "sending" || phase === "consulting";
   const needsCheck = uncertainOutcome && (phase === "check" || phase === "consulting");
 
@@ -270,6 +275,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
             typeof data.suffix !== "string" || !/^\d{4}$/.test(data.suffix) ||
             typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
             Number(data.proof.slice(0, 13)) <= Date.now()) throw new Error();
+        const requiresCentralReason = data.requiresCentralReason === true;
+        if ((data.requiresCentralReason !== undefined && typeof data.requiresCentralReason !== "boolean") ||
+            (requiresCentralReason && (signature || redirectFolio || data.allowAlternatePhone === true ||
+              data.firstPaymentChange !== undefined))) throw new Error();
         let firstPaymentChange: FaceRestartOffer["firstPaymentChange"];
         if (data.firstPaymentChange !== undefined) {
           const change = data.firstPaymentChange;
@@ -283,6 +292,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
         setOffer({
           suffix: data.suffix, proof: data.proof, signal: request.signal, url,
           allowAlternatePhone: !signature && !redirectFolio && data.allowAlternatePhone === true,
+          requiresCentralReason,
           firstPaymentChange,
         });
       } catch {
@@ -308,6 +318,15 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
     setUseAlternate(false);
     setPhone("");
     setSameCustomer(false);
+    const next = { reason: "", confirmed: false };
+    currentCentralConfirmation.current = next;
+    setCentralConfirmation(next);
+  }
+
+  function editCentralConfirmation(next: typeof centralConfirmation) {
+    if (currentCentralConfirmation.current !== centralConfirmation || phase !== "confirm" || submitted.current) return;
+    currentCentralConfirmation.current = next;
+    setCentralConfirmation(next);
   }
 
   function start() {
@@ -358,6 +377,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
     const signal = active.current?.signal;
     if (disabled || !offer || phase !== "confirm" || !signal || offer.signal !== signal || signal.aborted || submitted.current) return;
     if (editingNumber && !destinationReady) return;
+    if (offer.requiresCentralReason && (!centralReady || currentCentralConfirmation.current !== centralConfirmation)) return;
     if (Number(offer.proof.slice(0, 13)) <= Date.now()) {
       clearDestination();
       setPhase("check");
@@ -370,6 +390,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
       proof: offer.proof, confirm: true,
       ...(useAlternate && { alternatePhone: phone, sameCustomer: true }),
       ...(offer.firstPaymentChange && { confirmedFirstPaymentDate: offer.firstPaymentChange.next }),
+      ...(offer.requiresCentralReason && { reason: centralConfirmation.reason.trim() }),
     };
     try {
       const response = await fetch(url, {
@@ -457,19 +478,39 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
       disabled={disabled || phase === "consulting"} onClick={() => void consult()}>Consultar solicitud</Button>}
     {phase === "checked" && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
     {(phase === "confirm" || phase === "sending") && <ConfirmDialog open
-      title={title}
+      title={offer.requiresCentralReason ? "Autorizar una nueva validación como Administración Central" : title}
       description={(redirectFolio
         ? `AUCO anulará el enlace de firma del WhatsApp terminado en ${offer.suffix}. El folio original quedará en el expediente. El cliente recibirá una nueva validación facial en el WhatsApp terminado en ${phone.slice(-4)} y deberá tomar nuevas fotos. Después de verificar la identidad, AUCO enviará el folio para firma a ese chat. La nueva validación y el envío pueden consumir procesos adicionales.`
         : signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
+        : offer.requiresCentralReason
+        ? `Se conservarán los fallos de la validación anterior en el expediente. AUCO enviará al mismo WhatsApp terminado en ${offer.suffix} una nueva validación facial, que consumirá otro proceso. El folio quedará pendiente hasta que AUCO apruebe esta nueva validación y FINSER PAY verifique la identidad.`
         : offer.firstPaymentChange
         ? `La fecha del primer pago cambia del ${offer.firstPaymentChange.previousLabel} al ${offer.firstPaymentChange.nextLabel}. Confirma que el cliente aceptó la nueva fecha y autorizó repetir la captura. AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix}. El cliente deberá fotografiar ambas caras de la cédula y tomarse una selfie.`
         : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`)
         + (signature && !redirectFolio ? "" : " Esta invitación corresponde al segundo y último proceso de validación facial permitido para esta solicitud. El cliente podrá usar los intentos de captura que AUCO ofrezca dentro del proceso.")}
       confirmLabel={offer.firstPaymentChange ? "Confirmar aceptación y enviar" : "Confirmar y enviar"}
+      confirmDisabled={offer.requiresCentralReason && !centralReady}
       busy={phase === "sending" || disabled}
       onCancel={cancel}
-      onConfirm={() => void send()} />}
+      onConfirm={() => void send()}>
+      {offer.requiresCentralReason && <fieldset className="mt-3 space-y-3" disabled={phase === "sending" || disabled}>
+        <label className="block space-y-1">
+          <span className="font-semibold">Motivo de la autorización administrativa</span>
+          <Input type="text" required minLength={8} maxLength={500} autoComplete="off"
+            value={centralConfirmation.reason}
+            aria-invalid={Boolean(centralConfirmation.reason) && (centralConfirmation.reason.trim().length < 8 || centralConfirmation.reason.trim().length > 500)}
+            onChange={event => editCentralConfirmation({ reason: event.currentTarget.value, confirmed: false })} />
+          <span className={styles.muted}>Se registrará tu cuenta de Administración Central y el motivo en la auditoría.</span>
+        </label>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" required checked={centralConfirmation.confirmed}
+            disabled={centralConfirmation.reason.trim().length < 8 || centralConfirmation.reason.trim().length > 500}
+            onChange={event => editCentralConfirmation({ ...centralConfirmation, confirmed: event.currentTarget.checked })} />
+          <span>Confirmo que revisé los fallos anteriores y que el mismo cliente autorizó una nueva captura al WhatsApp registrado para AUCO. La firma exige la nueva identidad aprobada.</span>
+        </label>
+      </fieldset>}
+    </ConfirmDialog>}
   </div>;
 }
 

@@ -477,6 +477,11 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
   assert.equal((await request("POST", { suffix: signature, body: alternateBody })).status, 400);
   const dateBody = JSON.stringify(confirmedDate);
   assert.equal((await request("POST", { suffix: signature, body: dateBody })).status, 400);
+  const mixedBody=JSON.stringify({proof,confirm:true,reason:"Cliente autorizó otro intento después de revisar las fotos."});
+  assert.equal((await request("POST",{body:mixedBody})).status,403);
+  assert.equal((await request("POST",{suffix:signature,body:mixedBody})).status,400);
+  assert.equal((await request("POST",{body:JSON.stringify({proof,confirm:true,reason:"corto"})})).status,400);
+  assert.equal((await request("POST",{body:JSON.stringify({proof,confirm:true,reason:"Motivo válido",alternatePhone})})).status,400);
   assert.deepEqual(calls, []);
   assert.deepEqual(await (await request("GET")).json(), {
     available: true, suffix: "0000", proof, allowAlternatePhone: true,
@@ -492,8 +497,10 @@ test("la ruta de reintento exige sesión nominal, origen y confirmación ligados
   nominal = { ...nominal, aliadoAccesoCodigo: "CENTRAL" };
   assert.equal((await request("GET")).status, 200);
   assert.equal((await request("POST")).status, 200);
+  assert.equal((await request("POST",{body:mixedBody})).status,200);
   assert.deepEqual(calls, [["inspect", 71, 17, false], ["inspect", 71, 17, true],
-    ["restart", 71, 17, proof, undefined, undefined, true]]);
+    ["restart", 71, 17, proof, undefined, undefined, true],
+    ["restart",71,17,proof,undefined,undefined,true,"Cliente autorizó otro intento después de revisar las fotos."]]);
   calls.length = 0;
   assert.deepEqual(await (await request("GET", { suffix: signature })).json(), { available: true, suffix: "0001", proof });
   assert.deepEqual(await (await request("POST", { suffix: signature })).json(), { state: "SIGN_PENDING" });
@@ -583,7 +590,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let finalBlockChecks = 0;
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
   let expectedExpired, expiredProviderReady, expiredReads;
-  let mismatchProof;
+  let mismatchProof,mixedProof,mixedReads;
   let finalFaceProof;
   let currentPrepared = prepared;
   let reservationDate;
@@ -606,6 +613,8 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     expiredProviderReady = true;
     expiredReads = 0;
     mismatchProof = null;
+    mixedProof = null;
+    mixedReads = 0;
     finalFaceProof = null;
     duringAuthorization = undefined;
     clockOffset = 0;
@@ -634,6 +643,15 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   }
   const api = {
     async inspectFinalFaceApproval() { return finalFaceProof; },
+    async inspectMixedCaptureRestart(input,contactAt,noticeAt) {
+      mixedReads++;
+      assert.equal(input.code,oldFace);
+      assert.equal(input.phone,receipt.phone);
+      assert.equal(input.documentNumber,receipt.documentNumber);
+      assert.equal(contactAt,receipt.contactAuthorizedAt);
+      assert.ok(noticeAt>=contactAt);
+      return mixedProof;
+    },
     async inspectManualMismatchRestart(input, contactAt) {
       assert.equal(input.code, oldFace);
       assert.equal(input.phone, receipt.phone);
@@ -745,6 +763,85 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   const addManualNotice = hash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
     VALUES ($1,'veriface',$2,'VALIDATED',true,true)`, [record.digest("finser.auco.manual-face.v1:" + hash), hash]);
+
+  const mixedReason="Administración Central revisó las capturas y confirmó una nueva validación";
+  const mixedInspect=()=>service.inspectAucoFaceRestart(id,actor,true);
+  const mixedRestart=(proof,reason=mixedReason,phone)=>service.restartAucoFace(id,actor,proof,phone,undefined,true,reason);
+  async function setupMixed() {
+    const row=await setup();
+    await db.exec('DELETE FROM "AucoWebhookInbox"');
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash",status,finished,"needsReview")
+      VALUES ($1,'veriface',$2,'BLOCKED',true,true)`,[record.mixedCaptureBlockKey(row.faceHash),row.faceHash]);
+    mixedProof=record.digest("resultado exacto de las tres capturas fallidas");
+    return row;
+  }
+
+  await t.test("el nuevo intento mixto exige decisión nominal, prueba en vivo, límite y aprobación automática propia",async()=>{
+    const before=await setupMixed();
+    assert.equal((await inspect()).available,false);
+    const offer=await mixedInspect();
+    assert.equal(offer.available,true);
+    assert.equal(offer.requiresCentralReason,true);
+    assert.equal(offer.allowAlternatePhone,undefined);
+    assert.equal(offer.suffix,receipt.phone.slice(-4));
+    await assert.rejects(restart(offer.proof),/solicitud cambió/);
+    await assert.rejects(mixedRestart(offer.proof,"corto"),/solicitud cambió/);
+    await assert.rejects(mixedRestart(offer.proof,mixedReason,alternatePhone),/solicitud cambió/);
+    assert.equal(calls.length,0);
+    const results=await Promise.allSettled([mixedRestart(offer.proof),mixedRestart(offer.proof)]);
+    assert.equal(results.filter(item=>item.status==="fulfilled").length,1);
+    assert.equal(calls.length,1);
+    assert.ok(mixedReads>=3);
+    const fresh=await processRow(),value=record.openReceipt(fresh);
+    assert.equal(fresh.state,"FACE_PENDING");
+    assert.equal(fresh.docHash,null);
+    assert.equal(value.identityAt,undefined);
+    assert.equal(value.finalFace,undefined);
+    assert.equal(value.destination.phone,receipt.phone);
+    assert.equal(value.faceRestart.previousSealed,before.sealed);
+    assert.equal(value.faceRestart.mixedCapture.reason,mixedReason);
+    assert.equal(value.faceRestart.mixedCapture.digest,mixedProof);
+    assert.equal(record.matchesMixedCaptureRestart(fresh,value),true);
+    assert.equal(await evidence.hasAlerts(prisma,fresh,value.faceRestart),false);
+    assert.equal((await mixedInspect()).reason,evidence.aucoFaceLimitMessage);
+
+    const {transition}=await load("auco/flow");
+    const proof={digest:record.digest("aprobación automática de la segunda captura"),approvedAt:Date.now()};
+    let noticeAt=null,sent=0;
+    const pdf=Buffer.from("%PDF-mixed-test");
+    const ports={whatsapp:true,authorize:async()=>{},alerted:target=>evidence.hasAlerts(prisma,target,value.faceRestart),
+      finalFaceNoticeAt:()=>Promise.resolve(noticeAt),save:(target,state,data)=>evidence.writeReceipt(prisma,target,state,data),
+      api:{getFace:async()=>assert.fail("No se usa aprobación sin aviso"),createFace:async()=>assert.fail("No se vuelve a crear"),
+        inspectFinalFaceApproval:async(input,contactAt,at,parts,complete)=>{
+          assert.equal(input.code,value.face);assert.equal(input.phone,value.destination.phone);
+          assert.equal(parts,undefined);assert.equal(complete,true);assert.equal(at,noticeAt);return proof;
+        },uploadDocument:async()=>{sent++;return {code:"E".repeat(10),signerId:"AA"}}},
+      verify:async()=>assert.fail("Aún no firmado")};
+    const preparedDraft={...prepared,render:async()=>({folio:value.snapshot.aucoFolio,fileName:"folio.pdf",bytes:pdf,sha256:record.digest(pdf),position:[]})};
+    const pending=await transition({row:fresh,receipt:value,draft:preparedDraft,action:"refresh",actorId:actor},ports);
+    assert.equal(pending.state,"FACE_PENDING");assert.equal(sent,0);
+    noticeAt=proof.approvedAt;
+    await addCleanApproval(fresh,noticeAt);
+    const signed=await transition({row:fresh,receipt:value,draft:preparedDraft,action:"refresh",actorId:actor},ports);
+    assert.equal(signed.state,"SIGN_PENDING");assert.equal(sent,1);
+    await addHistoricalInvalidation(before.faceHash);
+    assert.equal(await evidence.hasAlerts(prisma,await processRow(),value.faceRestart),true);
+  });
+
+  await t.test("una alerta anterior tardía o una prueba modificada evita enviar la segunda captura",async()=>{
+    const before=await setupMixed();
+    let offer=await mixedInspect();
+    duringAuthorization=()=>addHistoricalInvalidation(before.faceHash);
+    await assert.rejects(mixedRestart(offer.proof),/solicitud cambió/);
+    assert.deepEqual(await processRow(),before);assert.equal(calls.length,0);
+    await setupMixed();
+    offer=await mixedInspect();
+    duringAuthorization=()=>{mixedProof=record.digest("resultado cambiado después de reservar")};
+    await assert.rejects(mixedRestart(offer.proof),error=>error.code==="AUCO_FACE_RESTART_UNCERTAIN");
+    assert.equal(calls.length,0);
+    const held=await processRow();assert.equal(held.state,"REVIEW");assert.equal(held.faceHash,null);
+    assert.equal(await evidence.aucoFaceLimitReached(prisma,id),true);
+  });
 
   await t.test("Administración Central puede reemplazar una primera validación manual con fallos de coincidencia", async () => {
     const before = await setup({}, "BLOCKED");

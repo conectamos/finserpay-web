@@ -45,7 +45,7 @@ function canReplace(row: Selected, receipt?: Receipt) {
   return row.state === "FACE_PENDING" && receipt?.channel === "whatsapp" && !!receipt.contactAuthorizedAt &&
     !!receipt.face && !receipt.folioRedirect && !receipt.faceRestart?.ocrManualKey &&
     !receipt.faceRestart?.technicalBlockKey && !receipt.faceRestart?.expiredRenewal &&
-    !receipt.faceRestart?.manualMismatch && !receipt.identityAt &&
+    !receipt.faceRestart?.manualMismatch && !receipt.faceRestart?.mixedCapture && !receipt.identityAt &&
     !receipt.signature && !receipt.verifyingSince && !receipt.original &&
     !receipt.signed && receipt.fingerprint === fingerprint(row) && Date.now() < receipt.startedAt + 86400000;
 }

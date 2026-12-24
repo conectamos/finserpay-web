@@ -160,6 +160,10 @@ export async function transition(input:{
   };
   const checkFace=async()=>{
     if(!receipt.face) throw Error("AUCO_ORDER");
+    if (receipt.faceRestart?.mixedCapture && (receipt.administrativeFace || receipt.manualFace || receipt.portalFace || receipt.surnameReview || receipt.partialFace)) {
+      if (row.state!=="REVIEW") await move("REVIEW");
+      return false;
+    }
     if (receipt.administrativeFace) {
       const proof = receipt.contactAuthorizedAt
         ? await readProvider(ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face }, receipt.contactAuthorizedAt))
@@ -175,10 +179,10 @@ export async function transition(input:{
       const noticeAt = await ports.finalFaceNoticeAt?.(row) ?? null;
       if (previousFinal || noticeAt !== null) {
         const contactAt = receipt.contactAuthorizedAt;
-        const parts = ports.exactFaceName ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName);
+        const parts = ports.exactFaceName || receipt.faceRestart?.mixedCapture ? undefined : finalFaceNameParts(receipt.snapshot, receipt.fullName);
         const proof = contactAt && noticeAt !== null && (!previousFinal || previousFinal.noticeAt === noticeAt)
           ? await readProvider(ports.api.inspectFinalFaceApproval({ ...person, code: receipt.face }, contactAt, noticeAt, parts,
-              !!receipt.destination?.approvedReconciliation))
+              !!receipt.destination?.approvedReconciliation || !!receipt.faceRestart?.mixedCapture))
           : null;
         const finalFace = previousFinal ?? (proof && noticeAt !== null ? { ...proof, noticeAt } : null);
         if (finalFace && matchesFinalFace(row,
@@ -193,6 +197,12 @@ export async function transition(input:{
         if (row.state !== "REVIEW") await move("REVIEW");
         return false;
       }
+    }
+    // The authorized fresh capture after mixed failures can advance only
+    // from its own canonical automatic approval and complete evidence.
+    if (receipt.faceRestart?.mixedCapture) {
+      if (row.state!=="FACE_PENDING" && row.state!=="REVIEW") await move("REVIEW");
+      return false;
     }
     if (receipt.portalFace) {
       const proof = receipt.contactAuthorizedAt ? await readProvider(ports.api.inspectPortalApprovedFace(
