@@ -1269,6 +1269,7 @@ test("un borrador obsoleto se libera antes de iniciar otra validacion", async ()
 
   assert.ok(cancelledGuard >= 0);
   assert.ok(notFoundBranch > cancelledGuard);
+  assert.match(loadDraft, /if \(result.status === 404 && !recoveringProfile\) return \{ result, assigned: null \}/);
   assert.match(
     loadDraft,
     /if\s*\(result\.status\s*===\s*404\)\s*\{[\s\S]*cancelPendingDraftAutosave\(true\);[\s\S]*setDraftId\(null\);[\s\S]*setDraftStatus\("idle"\);[\s\S]*setDraftErrorMessage\(""\);[\s\S]*replaceDraftInUrl\(null\);[\s\S]*updateDraftResumeHydration\(false\);[\s\S]*return;/

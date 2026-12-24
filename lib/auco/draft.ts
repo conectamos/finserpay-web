@@ -6,7 +6,7 @@ import { readCreditImeiConfirmation } from "@/lib/credit-imei-confirmation";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
 import { buildDraftCredit, type DraftRow } from "@/lib/firmaseguro-draft-credit-builder";
 import prisma from "@/lib/prisma";
-import { isAdminRole } from "@/lib/roles";
+import { isAdminRole, isSellerRole } from "@/lib/roles";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import { canActAsAllySalesAdmin, canOperateSolicitud, isDirectSalesProfile } from "@/lib/solicitud-operation-access";
 import { aucoSigner, buildAucoFolio, type AucoDraft } from "./folio";
@@ -17,10 +17,13 @@ import type { Prepared } from "./flow";
 type AuthorizedDraft = DraftRow & AucoDraft & {imei:string|null};
 export async function readActor() {
   const user = await getSessionUser();
-  if (!user) throw Error("AUCO_FORBIDDEN");
+  if (!user) throw Error("AUCO_AUTH_REQUIRED");
   const admin = isAdminRole(user.rolNombre);
   const central = admin && isFinserPayCentralAlly(user.aliadoAccesoCodigo);
   const seller = admin ? null : await getSellerSessionUser(user);
+  if (!admin && !seller && user.activo === true && user.sedeAccesoActiva === true && user.aliadoAccesoActivo === true &&
+      user.rolNombre.trim() && isSellerRole(user.rolNombre))
+    throw Error("AUCO_SELLER_SESSION_REQUIRED");
   if (!admin && !isDirectSalesProfile(seller?.tipoPerfil)) throw Error("AUCO_FORBIDDEN");
   return {
     central, admin: canActAsAllySalesAdmin(user), userId: user.id,

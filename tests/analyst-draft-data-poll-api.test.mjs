@@ -76,7 +76,7 @@ function fixture({ user = { id: 4, rolNombre: "VENDEDOR", aliadoId: 7 },
       queries.push(query);
       return (await db.query(query, values)).rows;
     } } },
-    "@/lib/roles": { isAdminRole: (role) => role === "ADMIN" },
+    "@/lib/roles": { isAdminRole: (role) => role === "ADMIN", isSellerRole: (role) => !["ADMIN", "ANALISTA_APROBACION"].includes(role) },
     "@/lib/seller-auth": { getSellerSessionUser: async () => seller },
     "@/lib/solicitud-operation-access": { isDirectSalesProfile, canOperateSolicitud: () => false },
     "@/lib/solicitudes": { SolicitudCanonicalMutationError: class extends Error {} },
@@ -143,12 +143,23 @@ test("una solicitud vencida, cerrada o vinculada a crédito no devuelve revision
 });
 
 test("sin sesión o perfil comercial no lee ninguna fila", async () => {
-  for (const [user,seller,status] of [
-    [null,null,401], [{ id: 4, rolNombre: "ANALISTA_APROBACION" },null,403],
+  const baseUser = { id: 4, rolNombre: "USUARIO", aliadoId: 7, activo: true, sedeAccesoActiva: true, aliadoAccesoActivo: true };
+  for (const [user,seller,status,code] of [
+    [null,null,401,"AUTH_REQUIRED"], [baseUser,null,403,"SELLER_SESSION_REQUIRED"],
+    [{ ...baseUser, rolNombre: "ANALISTA_APROBACION" },null,403,undefined],
+    [{ ...baseUser, sedeAccesoActiva: false },null,403,undefined],
+    [{ ...baseUser, aliadoAccesoActivo: false },null,403,undefined],
+    [baseUser,{ id: 80, tipoPerfil: "ADMIN" },403,undefined],
   ]) {
     const f = fixture({ user, seller });
-    assert.equal((await f.route.GET(request(11))).status, status);
+    for (const req of [request(11), new Request("https://finser.test/api/creditos/borradores?id=11")]) {
+      const response = await f.route.GET(req);
+      assert.equal(response.status, status);
+      assert.equal((await response.json()).code, code);
+      if (code) assert.match(response.headers.get("cache-control"), /private, no-store/);
+    }
     assert.equal(f.queries.length, 0);
+    assert.equal(f.getMaintenance(), 0);
   }
 });
 

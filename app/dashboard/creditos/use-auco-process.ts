@@ -3,30 +3,97 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { canConsultAucoStatus, isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
 
+export class AucoReadError extends Error {
+  constructor(readonly status: number | null, readonly code?: string, message?: string) {
+    super(message || (status === 401 || (status === 403 && code === "SELLER_SESSION_REQUIRED")
+      ? "Confirma tu perfil para continuar con la solicitud."
+      : "No se pudo comprobar el proveedor de la solicitud."));
+  }
+  get sessionRequired() {
+    return this.status === 401 || (this.status === 403 && this.code === "SELLER_SESSION_REQUIRED");
+  }
+  get transient() {
+    return this.status === null || this.status === 408 || this.status === 429 ||
+      (this.status >= 500 && this.status < 600);
+  }
+}
+
+type RecoverReadOptions = {
+  signal: AbortSignal;
+  recoverSession?: () => Promise<boolean>;
+  onSessionRequired?: () => void;
+  retryDelays?: readonly number[];
+};
+
+// Retry only reads. After confirming the seller, repeat the entire read
+// operation, including the draft if this is the initial restore.
+export async function recoverAucoRead<T>(read: () => Promise<T>, options: RecoverReadOptions): Promise<T> {
+  const { signal, recoverSession, onSessionRequired, retryDelays = [] } = options;
+  let recovered = false;
+  let retries = 0;
+  while (!signal.aborted) {
+    try {
+      const result = await read();
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (signal.aborted || !(error instanceof AucoReadError)) throw error;
+      if (error.sessionRequired && recoverSession && !recovered) {
+        onSessionRequired?.();
+        recovered = true;
+        if (await recoverSession() && !signal.aborted) continue;
+      } else if (error.transient && retries < retryDelays.length) {
+        const delay = retryDelays[retries++];
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            window.clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, delay);
+          signal.addEventListener("abort", finish, { once: true });
+        });
+        continue;
+      }
+      throw error;
+    }
+  }
+  signal.throwIfAborted();
+  throw Error("No se pudo comprobar el proveedor de la solicitud.");
+}
+
 export async function readProvider(draftId:number,signal?:AbortSignal):Promise<AucoSummary|null> {
   const res=await fetch("/api/creditos/borradores/"+draftId+"/auco",{
     method:"GET",cache:"no-store",mode:"same-origin",credentials:"same-origin",redirect:"error",
     signal:signal?AbortSignal.any([signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000),
+  }).catch(error => {
+    if (signal?.aborted) throw error;
+    throw new AucoReadError(null);
   });
-  if(!res.ok) throw Error("No se pudo comprobar el proveedor de la solicitud.");
+  if(!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new AucoReadError(res.status, typeof data?.code === "string" ? data.code : undefined);
+  }
   const data=await res.json();
   if(data?.provider==="LEGACY")return null;
   if(!isAucoSummary(data)) throw Error("No se pudo confirmar el estado de AUCO.");
   return data;
 }
 
-type Status={id:number;process:AucoSummary|null;unavailable:boolean};
-export function useAucoProcess(id:number|null,watch:boolean) {
+type Status={id:number;process:AucoSummary|null;unavailable:boolean;error?:string};
+export function useAucoProcess(id:number|null,watch:boolean,recoverSession?: (id:number) => Promise<boolean>,paused=false) {
   const [status,setStatus]=useState<Status|null>(null);
+  const [retryKey,setRetryKey]=useState(0);
   const latest=useRef<Status|null>(null);
   const refreshAttempt=useRef<{key:string;at:number;count:number}|null>(null);
   const publish=useCallback((next:Status)=>{latest.current=next;setStatus(next)},[]);
   const selected=status?.id===id?status:null;
   const stopped=selected?.process?.identityRejected===true || selected?.process?.withdrawalPending===true;
-  const update=useCallback((process:AucoSummary)=>{
+  const update=useCallback((process:AucoSummary, fromRead=false)=>{
     if(!id||!isAucoSummary(process))return;
     const old=latest.current;
     if (old?.id === id) {
+      if (old.error && !fromRead) return;
       if (!old.process && !old.unavailable) return;
       if (old.process?.identityRejected || old.process?.withdrawalPending) return;
       if (old.process && (old.process.processUuid !== process.processUuid || old.process.revision > process.revision)) return;
@@ -34,16 +101,26 @@ export function useAucoProcess(id:number|null,watch:boolean) {
     publish({id,process,unavailable:false});
   },[id,publish]);
   useEffect(()=>{
-    if(!id||stopped)return;
+    if(!id||stopped||paused)return;
     let cancelled=false;
     let timeout:number|undefined;
     let review:AucoSummary|null=null;
+    let sessionRecoveryAttempted=false;
     const controller=new AbortController();
     async function check(current:number){
       let again=true;
       try {
-        let process=await readProvider(current,controller.signal);
+        let process=await recoverAucoRead(() => readProvider(current,controller.signal), {
+          signal: controller.signal,
+          recoverSession: recoverSession && !sessionRecoveryAttempted ? () => {
+            sessionRecoveryAttempted=true;
+            return recoverSession(current);
+          } : undefined,
+          onSessionRequired: () => publish({id:current,process:latest.current?.id===current?latest.current.process:null,unavailable:true,
+            error:"Confirma tu perfil para continuar con la solicitud."}),
+        });
         if(cancelled)return;
+        sessionRecoveryAttempted=false;
         // A new capture or signature may resume the same WhatsApp process.
         // Only accept a changed decision from a newer, matching revision.
         if (review && !process?.withdrawalPending && (!process || process.channel !== "whatsapp" || process.processUuid !== review.processUuid ||
@@ -54,8 +131,9 @@ export function useAucoProcess(id:number|null,watch:boolean) {
         }
         review=process && (canConsultAucoStatus(process) || process.manualRedirectPending) ? process : null;
         const old=latest.current?.id===current ? latest.current : null;
-        if(process) update(process);
-        else publish(old?.process?{...old,unavailable:true}:{id:current,process:null,unavailable:false});
+        if(process) update(process,true);
+        else if(old?.process) throw Error("No se pudo confirmar el proveedor de la solicitud.");
+        else publish({id:current,process:null,unavailable:false});
         if (watch && !process?.withdrawalPending && process?.manualRedirectPending===true && latest.current?.id===current &&
             latest.current.process===process && (!old?.process?.channel || old.process.channel===process.channel) &&
             (!old?.process || old.process.revision!==process.revision || old.process.state===process.state)) {
@@ -85,14 +163,18 @@ export function useAucoProcess(id:number|null,watch:boolean) {
           }
         }
         again=Boolean(watch && process && !process.withdrawalPending && (review || !["SIGNED","BLOCKED","REVIEW"].includes(process.state)));
-      } catch {
+      } catch (error) {
         if(cancelled)return;
-        publish({id:current,process:latest.current?.id===current?latest.current.process:null,unavailable:true});
+        const terminal = error instanceof AucoReadError && !error.transient;
+        if (terminal) again=false;
+        publish({id:current,process:latest.current?.id===current?latest.current.process:null,unavailable:true,
+          error:terminal ? error.message : latest.current?.id===current ? latest.current.error : undefined});
       }
       if(!cancelled&&again)timeout=window.setTimeout(()=>void check(current),5000);
     }
     void check(id);
     return ()=>{cancelled=true;controller.abort();window.clearTimeout(timeout)};
-  },[id,watch,update,stopped,publish]);
-  return {process:selected?.process??null,waiting:Boolean(id&&(!selected||selected.unavailable)),update};
+  },[id,watch,update,stopped,publish,recoverSession,paused,retryKey]);
+  return {process:selected?.process??null,waiting:Boolean(id&&(paused||!selected||selected.unavailable)),
+    error:selected?.error, retry:()=>setRetryKey(value=>value+1),update};
 }
