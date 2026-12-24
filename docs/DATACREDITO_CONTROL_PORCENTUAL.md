@@ -27,6 +27,30 @@ El contador pertenece al aliado y a la versión de secuencia. El orden correspon
 - El mismo ID conserva el rechazo. Un intento de crear otra solicitud para el mismo aliado, ambiente y huella HMAC de documento durante los 15 días posteriores al rechazo devuelve la decisión anterior. Esta ventana sigue la vigencia de los borradores y debe validarse antes de activar. Mantener estable la clave de huellas durante ese período o planificar su rotación con compatibilidad.
 - Tras un fallo local previo al envío cabe reintentar bajo las reglas vigentes. Si el resultado es ambiguo, conciliar antes de autorizar cualquier reintento operativo. Las autorizaciones de TX06, de TX07 con vigencia cerrada y de resultado ambiguo conservan la posición y generan un intento trazable. Una caída entre el despacho y la confirmación impide deducir la facturación únicamente del estado local.
 
+## Autorización de una consulta individual
+
+En **Aliados → detalle del aliado → Control de consultas DataCrédito**, la
+administración central puede buscar una cédula y autorizar de manera expresa una
+nueva consulta cuando existe un rechazo porcentual vigente sin evaluación.
+Debe verificar la solicitud rechazada e indicar el motivo de la autorización.
+Se conserva la decisión original para auditoría.
+
+La autorización aplica al documento, al aliado y al ambiente de proveedor de la
+solicitud rechazada, una única vez y dentro de la vigencia original del rechazo.
+El asesor debe iniciar una nueva solicitud con el consentimiento del titular.
+La autorización permite superar el reparto porcentual de esa consulta. Los
+controles normales de identidad, consentimiento, cupos, reutilización y
+disponibilidad del proveedor siguen vigentes; la decisión financiera continúa
+a cargo de las reglas de precalificación aplicables.
+
+Se vincula la autorización a la nueva solicitud, se registra su uso al reservar
+la evaluación y se conserva su trazabilidad. Una vez reservada, la autorización
+queda utilizada incluso si se produce un fallo antes del envío al proveedor.
+Este control no concede automáticamente otro intento. La consulta individual no avanza
+la secuencia porcentual y puede generar un consumo cuando el proveedor confirma
+la respuesta. El reporte conserva el rechazo original y registra por separado
+la operación posterior y sus resultados.
+
 ## Auditoría y tablero
 
 Los registros nuevos se agrupan por aliado, ambiente y fecha de recepción de la solicitud, desde el inicio del primer día hasta el inicio del día siguiente al último en Bogotá. No se reconstruyen eventos históricos. El tablero de precalificación se calcula por separado de los indicadores de cartera, FPD 3, 7 y 15 y de las aprobaciones históricas.
@@ -39,6 +63,7 @@ Los registros nuevos se agrupan por aliado, ambiente y fecha de recepción de la
 | `CreditoBorrador` y `DataCreditoAssessment` | Copia privada de la política y plazo, vínculo con la solicitud, tarifa de la reserva y marca de seguimiento. En modo inactivo el tablero utiliza el estado y la evidencia de la evaluación original |
 | `DataCreditoPercentageDecision` | Con control activo al ingresar, solicitud, aliado, sede, usuario, asesor, actor, ambiente, huella, configuración capturada, posición, motivos, fechas y resultado de precalificación |
 | `DataCreditoPercentageAttempt` | Evaluación, reserva, primer envío, confirmación, finalización, resultado, motivo y tarifa en cada intento |
+| `DataCreditoPercentageAuthorization` | Rechazo original, documento mediante huella, aliado, ambiente, administrador, motivo, vigencia y solicitud y evaluación posteriores, si se reservan |
 
 Las decisiones `WAITING` aún no han consumido posición. `REUSED` indica una evaluación existente. `BYPASS` se calcula en el informe para reservas de solicitudes inactivas. Solo se escribe como decisión si la solicitud entró con control activo y se suspendió el reparto antes de asignar la posición. `QUERY` y `REJECT` son los dos resultados del reparto activo.
 
@@ -57,6 +82,12 @@ La configuración del porcentaje conserva cualquier tarifa registrada. El tabler
 ## Conservación de la evidencia
 
 La tarea existente de depuración borra en la misma transacción los intentos vinculados a evaluaciones vencidas y, al agotarse los intentos vigentes, la decisión con su huella y el contexto adicional del borrador. Las decisiones sin evaluación, incluidos los rechazos internos, vencen según `DATACREDITO_RETENTION_DAYS` capturado al ingreso, con 90 días por defecto y un intervalo de 15 a 730. Se cuenta desde la decisión o, si sigue pendiente, desde la recepción. Los intentos huérfanos se depuran por antigüedad. El proceso conserva los contadores por aliado y versión, el historial administrativo y el borrador comercial según su propio ciclo de vida.
+
+Las autorizaciones individuales conservan su registro a partir de la fecha de
+autorización, según el plazo de retención aplicable. Al vincular la solicitud y
+reservar la evaluación, conservan la mayor de las fechas de retención de esos
+registros, sin extender la vigencia de los 15 días para autorizar una consulta.
+La depuración elimina el registro y su huella una vez alcanzado ese plazo.
 
 El tablero porcentual refleja la evidencia aún conservada. Un período anterior al plazo puede mostrar totales parciales tras la depuración. Las posiciones ya depuradas no se reasignan. Confirmar el plazo con el responsable de la política de reclamaciones antes de activar aliados.
 

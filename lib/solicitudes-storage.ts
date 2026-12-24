@@ -13,7 +13,7 @@ import {
   assertSolicitudBlacklistDocumentsLocked,
   collectSolicitudBlacklistDocuments,
 } from "@/lib/solicitud-blacklist-locks";
-import { capturePercentageSettings, findPercentageRejection, readPercentageIntake, type PercentageIdentity } from "@/lib/datacredito/percentage-control-storage";
+import { bindPercentageAuthorization, capturePercentageSettings, findPercentageAuthorization, findPercentageRejection, readPercentageIntake, type PercentageIdentity } from "@/lib/datacredito/percentage-control-storage";
 import { ensureDataCreditoSchema, getDataCreditoRetentionDays } from "@/lib/datacredito/storage";
 import { activeRiskExceptionSql } from "@/lib/datacredito/risk-exception-display-sql";
 import { activePaidCreditCaseSql } from "@/lib/datacredito/paid-credit-case-display-sql";
@@ -1093,9 +1093,13 @@ export async function reserveSolicitudForIdentity(input: {
     // Check open drafts first. A concurrent rejection atomically replaces the
     // open blocker with a closed decision. Reading in reverse order can miss both.
     const blockingDraft = input.solicitudId ? null : await findBlockingSolicitudByDocument(transaction, document);
+    let authorizationSourceSolicitudId: number | null = null;
     if (input.percentageIdentity) {
       const rejected = await findPercentageRejection(transaction, input.percentageIdentity);
-      if (rejected) return { id: rejected, reused: true, percentageRejected: true };
+      if (rejected) {
+        authorizationSourceSolicitudId = await findPercentageAuthorization(transaction, input.percentageIdentity, rejected, input.solicitudId);
+        if (!authorizationSourceSolicitudId) return { id: rejected, reused: true, percentageRejected: true };
+      }
     }
     if (input.solicitudId) {
       const selected = await transaction.$queryRawUnsafe<ActiveDraftOwnerRow[]>(
@@ -1192,9 +1196,14 @@ export async function reserveSolicitudForIdentity(input: {
       }
     }
 
-    const intake = input.percentageIdentity
+    const currentIntake = input.percentageIdentity
       ? await readPercentageIntake(transaction, input.percentageIdentity, getDataCreditoRetentionDays())
       : null;
+    // An individually authorized draft is always tracked for evidence even if
+    // the ordinary percentage policy was subsequently disabled or paused.
+    const intake = currentIntake && authorizationSourceSolicitudId
+      ? { ...currentIntake, active: true }
+      : currentIntake;
     const rows = await transaction.$queryRawUnsafe<Array<{ id: number }>>(
       `
         INSERT INTO "CreditoBorrador" (
@@ -1230,7 +1239,10 @@ export async function reserveSolicitudForIdentity(input: {
     if (!rows[0]) throw new Error("SOLICITUD_RESERVATION_FAILED");
     await assignNewDraft(transaction, rows[0].id);
     if (input.percentageIdentity && intake?.active) {
-      await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity, intake);
+      await capturePercentageSettings(transaction, rows[0].id, input.percentageIdentity, intake, authorizationSourceSolicitudId);
+      if (authorizationSourceSolicitudId) {
+        await bindPercentageAuthorization(transaction, authorizationSourceSolicitudId, rows[0].id, input.percentageIdentity);
+      }
     }
     return { id: rows[0].id, reused: false };
   });

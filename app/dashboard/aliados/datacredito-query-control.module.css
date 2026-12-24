@@ -47,7 +47,57 @@
 .dates, .stats { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .dates button { grid-column: 1 / -1; justify-self: end; }
 .stats dd { font-size: 1rem; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.individual {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding-block: 20px;
+  border-block: 1px solid var(--fp-border);
+}
+.individual h4 { margin: 0; }
+.individual form { display: grid; gap: 8px; min-width: 0; }
+.individualSearch {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+.individualSummary {
+  display: grid;
+  gap: 8px;
+  border-radius: var(--fp-radius-md);
+  padding: 12px;
+  background: var(--fp-bg);
+}
+.individualSummary dl {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.individualSummary dt { color: var(--fp-muted); font-size: .8125rem; }
+.individualSummary dd {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.individual textarea { min-width: 0; width: 100%; resize: vertical; }
+.control .individualAcknowledgement {
+  display: flex;
+  min-height: 44px;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+}
+.control .individualAcknowledgement input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: var(--fp-graphite);
+}
+.individualReason { overflow-wrap: anywhere; }
 @media (max-width: 440px) {
   .dates { grid-template-columns: 1fr; }
   .actions button { width: 100%; }
+  .individualSearch, .individualSummary dl { grid-template-columns: 1fr; }
 }

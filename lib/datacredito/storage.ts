@@ -1719,6 +1719,8 @@ export async function purgeExpiredDataCreditoAssessments() {
   await ensureDataCreditoSchema();
   const now = new Date();
   return prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe(`
+      DELETE FROM "DataCreditoPercentageAuthorization" WHERE "retainedUntil" <= CURRENT_TIMESTAMP`);
     await transaction.$executeRawUnsafe(
       `DELETE FROM "DataCreditoPercentageAttempt" t
        USING "DataCreditoAssessment" a

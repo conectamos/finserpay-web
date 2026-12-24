@@ -5,6 +5,7 @@ import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, Input, StatusPill } from "@/app/_components/finser-ui";
 import type { ControlSettings } from "@/lib/datacredito/percentage-control";
 import type { percentageReport } from "@/lib/datacredito/percentage-control-report";
+import DataCreditoIndividualQueryControl from "./datacredito-individual-query-control";
 import styles from "./datacredito-query-control.module.css";
 
 type Stats = Awaited<ReturnType<typeof percentageReport>>;
@@ -143,6 +144,8 @@ export default function QueryControl({ allyId, name, busy }: { allyId: number; n
           </div>
         </fieldset>
       </form>
+      <DataCreditoIndividualQueryControl key={allyId} allyId={allyId} name={name}
+        busy={disabled || Boolean(confirmation)} />
       <h4>Estadísticas del aliado</h4>
       <form className={styles.dates} onSubmit={event => { event.preventDefault(); setFilter({ ...range }); }}>
         <label>Desde<Input required min="2000-01-01" type="date" value={range.from} max={range.to}

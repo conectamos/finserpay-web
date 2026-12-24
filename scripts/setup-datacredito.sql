@@ -1479,6 +1479,71 @@ CREATE TABLE IF NOT EXISTS "DataCreditoPercentageDecision" (
 );
 ALTER TABLE "DataCreditoPercentageDecision"
   ADD COLUMN IF NOT EXISTS "retentionDays" integer NOT NULL DEFAULT 90 CHECK ("retentionDays" BETWEEN 15 AND 730);
+-- A granted exception is kept separately from the original, immutable rejection.
+ALTER TABLE "DataCreditoPercentageDecision"
+  ADD COLUMN IF NOT EXISTS "authorizationSourceSolicitudId" integer;
+CREATE TABLE IF NOT EXISTS "DataCreditoPercentageAuthorization" (
+  "sourceSolicitudId" integer PRIMARY KEY,
+  "mutationId" uuid NOT NULL UNIQUE,
+  "allyId" integer NOT NULL,
+  "environment" text NOT NULL,
+  "documentHash" text NOT NULL,
+  "actorUserId" integer NOT NULL,
+  "reason" text NOT NULL CHECK (length("reason") BETWEEN 10 AND 500),
+  "authorizedAt" timestamptz NOT NULL DEFAULT clock_timestamp(),
+  "expiresAt" timestamptz NOT NULL,
+  "retainedUntil" timestamptz NOT NULL,
+  "targetSolicitudId" integer UNIQUE,
+  "consumedAt" timestamptz,
+  "assessmentId" uuid UNIQUE,
+  CHECK ("expiresAt">"authorizedAt" AND "expiresAt"<="retainedUntil"),
+  CHECK ("targetSolicitudId" IS NULL OR "targetSolicitudId"<>"sourceSolicitudId"),
+  CHECK (("consumedAt" IS NULL)=("assessmentId" IS NULL)),
+  CHECK ("consumedAt" IS NULL OR ("targetSolicitudId" IS NOT NULL AND "consumedAt"<"expiresAt"))
+);
+CREATE INDEX IF NOT EXISTS "DataCreditoPercentageAuthorization_retention_idx"
+  ON "DataCreditoPercentageAuthorization" ("retainedUntil");
+CREATE OR REPLACE FUNCTION "FinserProtectPercentageAuthorization"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE required_retention timestamptz;
+BEGIN
+  IF TG_OP='DELETE' THEN
+    IF OLD."retainedUntil" <= CURRENT_TIMESTAMP THEN RETURN OLD; END IF;
+    RAISE EXCEPTION 'Percentage authorization still retained';
+  END IF;
+  IF (to_jsonb(NEW)-ARRAY['targetSolicitudId','consumedAt','assessmentId','retainedUntil'])
+      IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['targetSolicitudId','consumedAt','assessmentId','retainedUntil'])
+     OR (OLD."targetSolicitudId" IS NOT NULL AND NEW."targetSolicitudId" IS DISTINCT FROM OLD."targetSolicitudId")
+     OR (OLD."consumedAt" IS NOT NULL AND (NEW."consumedAt" IS DISTINCT FROM OLD."consumedAt" OR NEW."assessmentId" IS DISTINCT FROM OLD."assessmentId"))
+  THEN RAISE EXCEPTION 'Immutable percentage authorization'; END IF;
+  -- Keep the authorization evidence for the retention period of the later
+  -- request and its assessment. Only those two verified transitions can extend
+  -- retention; they cannot extend the window in which a query is authorized.
+  IF OLD."targetSolicitudId" IS NULL AND NEW."targetSolicitudId" IS NOT NULL THEN
+    IF NEW."consumedAt" IS NOT NULL THEN RAISE EXCEPTION 'Percentage authorization must bind before consumption'; END IF;
+    SELECT p."receivedAt"+make_interval(days=>p."retentionDays") INTO required_retention
+    FROM "DataCreditoPercentageDecision" p
+    WHERE p."solicitudId"=NEW."targetSolicitudId" AND p."authorizationSourceSolicitudId"=OLD."sourceSolicitudId"
+      AND p."allyId"=OLD."allyId" AND p.environment=OLD.environment AND p."documentHash"=OLD."documentHash"
+      AND p.decision='WAITING';
+    IF required_retention IS NULL THEN RAISE EXCEPTION 'Percentage authorization target unavailable'; END IF;
+  ELSIF OLD."consumedAt" IS NULL AND NEW."consumedAt" IS NOT NULL THEN
+    SELECT a."retainedUntil" AT TIME ZONE 'UTC' INTO required_retention
+    FROM "DataCreditoAssessment" a JOIN "DataCreditoPercentageDecision" p ON p."assessmentId"=a.id
+    WHERE a.id=NEW."assessmentId" AND a."percentageSolicitudId"=OLD."targetSolicitudId" AND a."percentageTracked" IS TRUE
+      AND a.status='PENDING' AND a."aliadoId"=OLD."allyId" AND a."providerEnvironment"=OLD.environment
+      AND a."documentHash"=OLD."documentHash"
+      AND p."solicitudId"=OLD."targetSolicitudId" AND p."authorizationSourceSolicitudId"=OLD."sourceSolicitudId"
+      AND p.decision='BYPASS' AND p.reason='FINSER_INDIVIDUAL_AUTHORIZATION';
+    IF required_retention IS NULL THEN RAISE EXCEPTION 'Percentage authorization assessment unavailable'; END IF;
+  END IF;
+  IF NEW."retainedUntil" IS DISTINCT FROM GREATEST(OLD."retainedUntil",required_retention) THEN
+    RAISE EXCEPTION 'Immutable percentage authorization retention';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "PercentageAuthorization_protect" ON "DataCreditoPercentageAuthorization";
+CREATE TRIGGER "PercentageAuthorization_protect" BEFORE UPDATE OR DELETE ON "DataCreditoPercentageAuthorization"
+  FOR EACH ROW EXECUTE FUNCTION "FinserProtectPercentageAuthorization"();
 CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_report_idx"
   ON "DataCreditoPercentageDecision" ("allyId","environment","receivedAt");
 CREATE INDEX IF NOT EXISTS "DataCreditoPercentageDecision_replay_idx"
@@ -1529,6 +1594,11 @@ BEGIN
     OR (OLD."decision" = 'REJECT' AND NEW IS DISTINCT FROM OLD) THEN
     RAISE EXCEPTION 'Immutable percentage decision';
   END IF;
+  IF NEW."authorizationSourceSolicitudId" IS NOT NULL AND
+      (NEW.decision NOT IN ('WAITING','REUSED','BYPASS') OR
+       (NEW.decision='BYPASS' AND NEW.reason IS DISTINCT FROM 'FINSER_INDIVIDUAL_AUTHORIZATION')) THEN
+    RAISE EXCEPTION 'Individual authorization requires its own bypass';
+  END IF;
   RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS "PercentageControlAudit_protect" ON "DataCreditoPercentageControlAudit";
@@ -1537,6 +1607,34 @@ CREATE TRIGGER "PercentageControlAudit_protect" BEFORE UPDATE OR DELETE ON "Data
 DROP TRIGGER IF EXISTS "PercentageDecision_protect" ON "DataCreditoPercentageDecision";
 CREATE TRIGGER "PercentageDecision_protect" BEFORE UPDATE OR DELETE ON "DataCreditoPercentageDecision"
   FOR EACH ROW EXECUTE FUNCTION "FinserProtectPercentageDecision"();
+
+-- One reservation consumes the grant together with the original quota and
+-- pending evaluation. A missing/expired/used grant prevents another attempt.
+CREATE OR REPLACE FUNCTION "FinserConsumePercentageAuthorization"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE source_id integer; applied integer;
+BEGIN
+  SELECT p."authorizationSourceSolicitudId" INTO source_id
+  FROM "DataCreditoPercentageDecision" p WHERE p."solicitudId"=NEW."solicitudId";
+  IF source_id IS NULL THEN RETURN NEW; END IF;
+  UPDATE "DataCreditoPercentageAuthorization" g
+  SET "consumedAt"=clock_timestamp(), "assessmentId"=NEW."assessmentId",
+    "retainedUntil"=GREATEST(g."retainedUntil",a."retainedUntil" AT TIME ZONE 'UTC')
+  FROM "DataCreditoPercentageDecision" p JOIN "DataCreditoAssessment" a ON a.id=p."assessmentId"
+  WHERE g."sourceSolicitudId"=source_id AND g."targetSolicitudId"=NEW."solicitudId"
+    AND g."consumedAt" IS NULL AND g."expiresAt">clock_timestamp()
+    AND p."solicitudId"=NEW."solicitudId" AND p."authorizationSourceSolicitudId"=source_id
+    AND p."allyId"=g."allyId" AND p.environment=g.environment AND p."documentHash"=g."documentHash"
+    AND p.decision='BYPASS' AND p.reason='FINSER_INDIVIDUAL_AUTHORIZATION'
+    AND p."assessmentId"=NEW."assessmentId" AND a."documentHash"=g."documentHash"
+    AND a."aliadoId"=g."allyId" AND a."providerEnvironment"=g.environment
+    AND a."percentageSolicitudId"=g."targetSolicitudId" AND a."percentageTracked" IS TRUE AND a.status='PENDING';
+  GET DIAGNOSTICS applied=ROW_COUNT;
+  IF applied<>1 THEN RAISE EXCEPTION 'Percentage authorization unavailable'; END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "PercentageAttempt_consume_authorization" ON "DataCreditoPercentageAttempt";
+CREATE TRIGGER "PercentageAttempt_consume_authorization" BEFORE INSERT ON "DataCreditoPercentageAttempt"
+  FOR EACH ROW EXECUTE FUNCTION "FinserConsumePercentageAuthorization"();
 
 -- Covers normal completion, local compensation, failures and stale PENDING recovery atomically.
 CREATE OR REPLACE FUNCTION "FinserFinishPercentageAttempt"() RETURNS trigger LANGUAGE plpgsql AS $$

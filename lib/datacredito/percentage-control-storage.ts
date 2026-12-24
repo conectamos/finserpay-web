@@ -14,9 +14,35 @@ export async function findPercentageRejection(db: Database, identity: Percentage
     SELECT "solicitudId" FROM "DataCreditoPercentageDecision"
     WHERE "allyId"=$1 AND "environment"=$2 AND "documentHash"=$3
       AND "decision"='REJECT' AND "decidedAt">clock_timestamp()-interval '15 days'
-    ORDER BY "decidedAt" DESC LIMIT 1`,
+    ORDER BY "decidedAt" DESC,"solicitudId" DESC LIMIT 1`,
     identity.aliadoId, identity.providerEnvironment, identity.documentHash);
   return match?.solicitudId ?? null;
+}
+
+// A grant may open one new draft, or let that exact draft be resumed. The
+// latter does not grant another paid inquiry; reservation checks it separately.
+export async function findPercentageAuthorization(db: Database, identity: PercentageIdentity,
+  sourceSolicitudId: number, targetSolicitudId?: number | null) {
+  const [grant] = await db.$queryRawUnsafe<Array<{ sourceSolicitudId: number }>>(`
+    SELECT "sourceSolicitudId" FROM "DataCreditoPercentageAuthorization"
+    WHERE "sourceSolicitudId"=$1 AND "allyId"=$2 AND environment=$3 AND "documentHash"=$4
+      AND (($5::integer IS NULL AND "targetSolicitudId" IS NULL AND "consumedAt" IS NULL AND "expiresAt">clock_timestamp())
+        OR ($5::integer IS NOT NULL AND "targetSolicitudId"=$5))
+    FOR UPDATE`, sourceSolicitudId, identity.aliadoId, identity.providerEnvironment, identity.documentHash, targetSolicitudId ?? null);
+  return grant?.sourceSolicitudId ?? null;
+}
+
+export async function bindPercentageAuthorization(db: Database, sourceSolicitudId: number, targetSolicitudId: number,
+  identity: PercentageIdentity) {
+  const updated = await db.$executeRawUnsafe(`
+    UPDATE "DataCreditoPercentageAuthorization" g SET "targetSolicitudId"=$2,
+      "retainedUntil"=GREATEST(g."retainedUntil",p."receivedAt"+make_interval(days=>p."retentionDays"))
+    FROM "DataCreditoPercentageDecision" p
+    WHERE g."sourceSolicitudId"=$1 AND g."targetSolicitudId" IS NULL AND g."consumedAt" IS NULL
+      AND g."expiresAt">clock_timestamp() AND g."allyId"=$3 AND g.environment=$4 AND g."documentHash"=$5
+      AND p."solicitudId"=$2 AND p."authorizationSourceSolicitudId"=$1 AND p."allyId"=$3 AND p.environment=$4 AND p."documentHash"=$5
+      AND p.decision='WAITING'`, sourceSolicitudId, targetSolicitudId, identity.aliadoId, identity.providerEnvironment, identity.documentHash);
+  if (updated !== 1) throw new Error("PERCENTAGE_AUTHORIZATION_BIND_CONFLICT");
 }
 
 // Read the policy under the same lock as admin updates. Persist this small,
@@ -37,20 +63,20 @@ export async function readPercentageIntake(db: Database, identity: PercentageIde
 }
 
 export async function capturePercentageSettings(db: Database, solicitudId: number, identity: PercentageIdentity,
-  intake: Awaited<ReturnType<typeof readPercentageIntake>>) {
+  intake: Awaited<ReturnType<typeof readPercentageIntake>>, authorizationSourceSolicitudId: number | null = null) {
   // Disabled requests use only the existing draft and assessment records.
   if (!intake.active) return;
   const count = await db.$executeRawUnsafe(`
     INSERT INTO "DataCreditoPercentageDecision"
       ("solicitudId","allyId","sedeId","userId","sellerId","actorUserId","environment","documentHash",
-       "enabled","queryPercentage","version","sequenceVersion","retentionDays")
+       "enabled","queryPercentage","version","sequenceVersion","retentionDays","authorizationSourceSolicitudId")
     SELECT d.id,s."aliadoId",d."sedeId",d."usuarioId",d."vendedorId",$4,$2,$3,
-      TRUE,$6,$7,$8,$9
+      $10,$6,$7,$8,$9,$11
     FROM "CreditoBorrador" d JOIN "Sede" s ON s.id=d."sedeId"
     WHERE d.id=$5 AND s."aliadoId"=$1 AND d.estado='ABIERTO' AND d."creditoId" IS NULL
       AND d."percentageContext"->>'active'='true'`,
     identity.aliadoId, identity.providerEnvironment, identity.documentHash, identity.actorUserId, solicitudId,
-    intake.queryPercentage, intake.version, intake.sequenceVersion, intake.retentionDays);
+    intake.queryPercentage, intake.version, intake.sequenceVersion, intake.retentionDays, intake.enabled, authorizationSourceSolicitudId);
   if (count !== 1) throw new Error("PERCENTAGE_DRAFT_MISMATCH");
 }
 
@@ -64,8 +90,9 @@ export async function assignPercentageSlot(db: Database, input: SlotInput): Prom
   const [row] = await db.$queryRawUnsafe<Array<{
     matches: boolean; decision: string; enabled: boolean; queryPercentage: number;
     sequenceVersion: number; canRetry: boolean; ready: boolean;
+    authorizationSourceSolicitudId: number | null;
   }>>(`
-    SELECT p.decision,p.enabled,p."queryPercentage",p."sequenceVersion",
+    SELECT p.decision,p.enabled,p."queryPercentage",p."sequenceVersion",p."authorizationSourceSolicitudId",
       (to_regclass('"DataCreditoPercentageAttempt_pending_key"') IS NOT NULL AND EXISTS (
         SELECT 1 FROM pg_trigger WHERE tgname='PercentageAttempt_finish'
         AND tgrelid=to_regclass('"DataCreditoAssessment"') AND tgenabled IN ('O','A'))) AS ready,
@@ -92,6 +119,27 @@ export async function assignPercentageSlot(db: Database, input: SlotInput): Prom
   // Only drafts with a positive, server-side activation snapshot enter this path.
   if (!row?.ready) throw new Error("PERCENTAGE_CONTROL_NOT_READY");
   if (!row.matches) throw new Error("PERCENTAGE_OWNER_MISMATCH");
+  if (row.authorizationSourceSolicitudId != null) {
+    // The one grant is consumed by the attempt-insert trigger in the same
+    // transaction as the quota reservation and assessment. Never fall through
+    // to the normal sequence, even when the authorization has expired/purged.
+    if (row.decision !== "WAITING") return "BLOCKED";
+    const [grant] = await db.$queryRawUnsafe<Array<{ allowed: boolean }>>(`
+      SELECT true AS allowed FROM "DataCreditoPercentageAuthorization" g
+      WHERE g."sourceSolicitudId"=$1 AND g."targetSolicitudId"=$2 AND g."allyId"=$3
+        AND g.environment=$4 AND g."documentHash"=$5 AND g."consumedAt" IS NULL AND g."expiresAt">clock_timestamp()
+        AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='PercentageAttempt_consume_authorization'
+          AND tgrelid=to_regclass('"DataCreditoPercentageAttempt"') AND tgenabled IN ('O','A'))
+      FOR UPDATE`, row.authorizationSourceSolicitudId, input.solicitudId, input.aliadoId, input.providerEnvironment, input.documentHash);
+    if (!grant?.allowed) return "BLOCKED";
+    const recorded = await db.$executeRawUnsafe(`
+      UPDATE "DataCreditoPercentageDecision" SET decision='BYPASS', reason='FINSER_INDIVIDUAL_AUTHORIZATION',
+        "decidedAt"=clock_timestamp(),"unitPriceCop"=(SELECT "unitPriceCop" FROM "DataCreditoPercentageControl" WHERE "allyId"=$2)
+      WHERE "solicitudId"=$1 AND decision='WAITING' AND "authorizationSourceSolicitudId"=$3`,
+      input.solicitudId, input.aliadoId, row.authorizationSourceSolicitudId);
+    if (recorded !== 1) throw new Error("PERCENTAGE_AUTHORIZATION_SLOT_CONFLICT");
+    return "ALLOW";
+  }
   if (row.decision === "REJECT") return "REJECT";
   if (row.decision !== "WAITING") {
     return row.canRetry && ["QUERY","BYPASS"].includes(row.decision) ? "ALLOW" : "BLOCKED";
