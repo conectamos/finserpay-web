@@ -247,6 +247,7 @@ function getAssessmentConflictMessage(payload: JsonRecord, response: Response) {
     ASSESSMENT_CONSUMED_ELSEWHERE: "La consulta vigente ya se utilizó en otro crédito. Retoma el crédito existente antes de continuar.",
     ASSESSMENT_REUSE_NOT_FOUND: "No se encontró una consulta vigente para reutilizar. No se realizó una nueva consulta a DataCrédito.",
     ASSESSMENT_RECOVERY_NOT_ALLOWED: "Esta solicitud no admite una nueva evaluación en su estado actual. Retoma la solicitud existente.",
+    EARLY_REQUERY_TARGET_MISMATCH: "La liberación anticipada de esta cédula está asignada a otra solicitud. Retoma la solicitud autorizada.",
     EVALUATION_IN_PROGRESS: "Ya existe una evaluación en proceso para esta cédula. Espera su resultado antes de continuar.",
     SOLICITUD_OPERATION_IN_PROGRESS: "La solicitud tiene una operación en proceso. Espera a que termine antes de continuar.",
     SOLICITUD_PLATAFORMA_DIFERENTE: "La solicitud corresponde a otra plataforma. Retómala desde su plataforma original.",
@@ -518,6 +519,7 @@ function TechnicalErrorPanel({
   const requiresReview = conflictCode === "ASSESSMENT_REQUIRES_REVIEW";
   const administrativelyRejected = conflictCode === "ADMINISTRATIVE_REJECTION";
   const responseRequiresReview = conflictCode === "NO_EVALUABLE_INFORMATION";
+  const earlyRequeryTargetMismatch = conflictCode === "EARLY_REQUERY_TARGET_MISMATCH";
   const conciseOutcome = administrativelyRejected || responseRequiresReview;
   const evaluationInProgress = conflictCode === "EVALUATION_IN_PROGRESS";
   const operationInProgress = conflictCode === "SOLICITUD_OPERATION_IN_PROGRESS";
@@ -576,7 +578,7 @@ function TechnicalErrorPanel({
             id="datacredito-technical-error-title"
             className="text-xl font-black text-[var(--fp-graphite)]"
           >
-            {administrativelyRejected ? "Solicitud rechazada" : responseRequiresReview ? "Solicitud pendiente de revisión" : requiresReview ? "Consulta pendiente de revisión" : evaluationInProgress ? "Consulta en proceso" : operationInProgress ? "Solicitud en proceso" : conflictMessage ? "La consulta requiere atención" : "No se pudo evaluar"}
+            {administrativelyRejected ? "Solicitud rechazada" : responseRequiresReview ? "Solicitud pendiente de revisión" : requiresReview ? "Consulta pendiente de revisión" : earlyRequeryTargetMismatch ? "Consulta asignada a otra solicitud" : evaluationInProgress ? "Consulta en proceso" : operationInProgress ? "Solicitud en proceso" : conflictMessage ? "La consulta requiere atención" : "No se pudo evaluar"}
           </h2>
           <p className="mt-2 text-sm leading-6 text-[var(--fp-muted)]">
             {administrativelyRejected
@@ -609,7 +611,7 @@ function TechnicalErrorPanel({
         </div>
       </div>
       <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-        {responseRequiresReview || administrativelyRejected ? (
+        {responseRequiresReview || administrativelyRejected || earlyRequeryTargetMismatch ? (
           <Link href={solicitudWallHref} className="fp-ui-button is-secondary focus-visible:outline focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-[var(--fp-lime)]">
             Volver a solicitudes
           </Link>
@@ -1235,7 +1237,7 @@ export default function DatacreditoPrequalificationGate({
 
   const submitAssessment = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION") return;
+    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
     if (financialTermsRecovery && financialReuseUnavailable) return;
     if (view === "daily-limit-reached") {
       // Reabre la explicación mediante una lectura, nunca una consulta pagada.
@@ -1368,7 +1370,7 @@ export default function DatacreditoPrequalificationGate({
   };
 
   const retryTechnicalFailure = () => {
-    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION") return;
+    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
     if (retryMode === "bootstrap") {
       void loadInitialState();
       return;

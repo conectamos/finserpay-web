@@ -3,6 +3,22 @@
 const claimsOnlyCommit = process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT;
 const aucoAdminReviewCommit = process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT;
 const percentageAuthorizationCommit = process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT;
+const earlyRequeryCommit = process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT;
+if (earlyRequeryCommit !== undefined) {
+  if (!/^[a-f0-9]{40}$/.test(earlyRequeryCommit) || earlyRequeryCommit !== process.env.RAILWAY_GIT_COMMIT_SHA ||
+      !/^[a-f0-9]{40}$/.test(claimsOnlyCommit ?? "") || !/^[a-f0-9]{40}$/.test(aucoAdminReviewCommit ?? "") ||
+      !/^[a-f0-9]{40}$/.test(percentageAuthorizationCommit ?? "")) {
+    throw new Error("La publicación de reconsulta individual no corresponde al commit autorizado.");
+  }
+  const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+  await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+  const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+  await verifyAucoAdminReviewRelease();
+  const { ensureDataCreditoEarlyRequerySchema } = await import("./ensure-datacredito-early-requery-schema.mjs");
+  await ensureDataCreditoEarlyRequerySchema();
+  console.log("Esquema de reconsulta individual DataCredito preparado. Esquemas anteriores verificados. Ejecuciones financieras bloqueadas.");
+  process.exit(0);
+}
 if (percentageAuthorizationCommit !== undefined) {
   if (!/^[a-f0-9]{40}$/.test(percentageAuthorizationCommit) || percentageAuthorizationCommit !== process.env.RAILWAY_GIT_COMMIT_SHA ||
       !/^[a-f0-9]{40}$/.test(claimsOnlyCommit ?? "") || !/^[a-f0-9]{40}$/.test(aucoAdminReviewCommit ?? "")) {

@@ -49,6 +49,14 @@ const schemaCheck = `
     )
   ) AS ready`;
 
+export async function verifyDataCreditoPercentageAuthorizationSchema(client) {
+  await client.query(`SELECT "sourceSolicitudId", "mutationId", "allyId", environment, "documentHash",
+    "actorUserId", reason, "authorizedAt", "expiresAt", "retainedUntil", "targetSolicitudId",
+    "consumedAt", "assessmentId" FROM public."DataCreditoPercentageAuthorization" LIMIT 0`);
+  const { rows } = await client.query(schemaCheck);
+  if (rows.length !== 1 || rows[0].ready !== true) throw new Error("PERCENTAGE_AUTHORIZATION_SCHEMA_NOT_READY");
+}
+
 // This narrowly scoped release prepares the schema and does not authorize an
 // actual query, create a draft, or run the general financial predeployment.
 export async function ensureDataCreditoPercentageAuthorizationSchema(env = process.env, createClient = config => new Client(config)) {
@@ -67,11 +75,7 @@ export async function ensureDataCreditoPercentageAuthorizationSchema(env = proce
     await client.query("SET LOCAL lock_timeout = '10s'");
     await client.query("SET LOCAL statement_timeout = '120s'");
     await client.query(sql);
-    await client.query(`SELECT "sourceSolicitudId", "mutationId", "allyId", environment, "documentHash",
-      "actorUserId", reason, "authorizedAt", "expiresAt", "retainedUntil", "targetSolicitudId",
-      "consumedAt", "assessmentId" FROM public."DataCreditoPercentageAuthorization" LIMIT 0`);
-    const { rows } = await client.query(schemaCheck);
-    if (rows.length !== 1 || rows[0].ready !== true) throw new Error("PERCENTAGE_AUTHORIZATION_SCHEMA_NOT_READY");
+    await verifyDataCreditoPercentageAuthorizationSchema(client);
     await client.query("COMMIT");
     begun = false;
   } catch (error) {

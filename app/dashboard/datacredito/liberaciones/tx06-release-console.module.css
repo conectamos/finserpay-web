@@ -55,6 +55,9 @@
 .eligibility[data-tone="positive"] > svg { color: var(--fp-client-green); }
 .eligibility[data-tone="warning"] { background: var(--fp-amber-soft); border-color: var(--fp-amber); }
 .eligibility[data-tone="warning"] > svg { color: var(--fp-amber); }
+.requeryHeading { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.requeryHeading h3 { color: var(--fp-graphite); font-size: 18px; font-weight: 750; }
+.requeryDescription { color: var(--fp-muted); font-size: 14px; line-height: 1.6; margin-bottom: 16px; }
 .authorizationForm { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 24px; align-items: start; margin-top: 24px; }
 .authorizationForm > button { margin-top: 28px; min-height: 44px; }
 .surnameField { display: grid; gap: 8px; font-size: 14px; font-weight: 650; }
@@ -71,10 +74,10 @@
 .rejectionBody > p, .rejectionRecorded > p { font-size: 13px; line-height: 1.6; margin-top: 8px; }
 .rejectionBody > p { color: var(--fp-muted); }
 .reviewHistoryLink { display: inline-flex; align-items: center; min-height: 44px; margin-top: 4px; font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
-.rejectionForm { display: grid; gap: 10px; margin-top: 20px; }
-.rejectionForm > label:first-child { font-size: 14px; font-weight: 650; }
-.rejectionForm textarea { width: 100%; min-height: 96px; resize: vertical; padding: 12px; font: inherit; }
-.rejectionForm > button { justify-self: start; margin-top: 8px; }
+.rejectionForm, .requeryForm { display: grid; gap: 10px; margin-top: 20px; }
+.rejectionForm > label:first-child, .requeryForm > label:first-child { font-size: 14px; font-weight: 650; }
+.rejectionForm textarea, .requeryForm textarea { width: 100%; min-height: 96px; resize: vertical; padding: 12px; font: inherit; }
+.rejectionForm > button, .requeryForm > button { justify-self: start; margin-top: 8px; }
 .rejectionAcknowledgement { display: flex; align-items: flex-start; gap: 12px; min-height: 44px; font-size: 13px; line-height: 1.6; cursor: pointer; }
 .rejectionAcknowledgement input { width: 18px; height: 18px; flex-shrink: 0; margin-top: 3px; accent-color: var(--fp-graphite); }
 .rejectionRecorded { padding-top: 20px; }
@@ -112,5 +115,5 @@
   .authorizationForm { grid-template-columns: minmax(0,1fr); gap: 16px; }
   .authorizationForm > button { margin-top: 0; }
   .rejectionSection, .rejectionRecorded { margin-left: 20px; margin-right: 20px; }
-  .rejectionForm > button { justify-self: stretch; }
+  .rejectionForm > button, .requeryForm > button { justify-self: stretch; }
 }

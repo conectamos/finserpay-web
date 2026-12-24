@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export const metadata = {
   title: "Liberar consultas DataCrédito | FINSER PAY",
   description:
-    "Autorización central de nuevos intentos por TX06 o resultado técnico incierto",
+    "Autorización central de nuevos intentos técnicos y consultas individuales DataCrédito",
 };
 
 export default async function DataCreditoReleasePage() {

@@ -694,6 +694,46 @@ nuevo. Las solicitudes cerradas permanecen cerradas. Las pruebas de replay usan
 PostgreSQL embebido e incluyen casos sin autorización, estados o códigos distintos,
 puntaje presente, reservas y créditos; sólo el caso expresamente autorizado vence.
 
+### Reconsulta anticipada individual desde Administración Central
+
+En **Liberar consulta DataCrédito**, Central puede buscar la cédula exacta y
+autorizar una consulta nueva antes de vencer la vigencia normal. El registro
+individual admite una autorización por cédula y ambiente del proveedor durante
+cada periodo móvil de 15 días, compartida por todos los aliados y plataformas.
+Los flujos existentes para corrección TX06 y resultado técnico incierto mantienen
+sus condiciones específicas.
+
+La opción contempla respuestas aceptadas sin información evaluable (incluidos
+los códigos de transacción ausentes y el marcador `TX-`) y decisiones terminales evaluadas, siempre
+que la consulta original siga vigente y se pueda comprobar que no está en uso.
+La autorización exige motivo, confirmación del posible cobro y el registro del
+administrador responsable. Se retira la vigencia reutilizable de la evaluación
+original y de sus reutilizaciones, conservando su respuesta, puntaje, decisión,
+historial y consumo. La autorización queda registrada de manera independiente.
+
+Los créditos vinculados, las evaluaciones reservadas o consumidas y las
+solicitudes con operaciones avanzadas impiden la liberación. Una solicitud
+abierta compatible puede volver a pedir la consulta en el primer paso. Una
+solicitud cerrada exige crear una nueva. La siguiente consulta requiere que el
+asesor obtenga nuevamente el consentimiento del titular y realice el envío
+manual; se aplican los controles de cupo y el filtro porcentual vigentes. La
+autorización se consume en la reserva de la nueva evaluación, dentro de la
+transacción de base de datos. El resultado nuevo se determina con los datos del
+proveedor y la política aplicable. Si la reserva falla localmente antes del
+despacho a DataCrédito, se conserva la compensación de cupo y la recuperación
+normal sin crear una segunda autorización individual. Un error posterior al
+despacho queda sujeto al bloqueo de resultado incierto y a revisión.
+
+La autorización disponible vence en la fecha de vigencia original. El registro
+de la autorización y su consumo queda protegido por los controles de retención.
+La publicación específica usa `FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT`, fijada al
+SHA autorizado, conserva los controles administrativos y porcentuales anteriores
+y prepara únicamente el esquema de la reconsulta, sin ejecutar los procesos
+financieros generales de predespliegue.
+La prueba integral nativa se activa con `DATACREDITO_EARLY_NATIVE=1` y
+`npm run test:datacredito`; crea un clúster PostgreSQL temporal local con datos
+sintéticos para comprobar la migración, las autorizaciones y las reservas.
+
 ## Autorización interna excepcional individual
 
 Una autorización expresa de riesgo puede permitir continuar una solicitud concreta

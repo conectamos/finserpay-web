@@ -8,6 +8,7 @@ import prisma from "@/lib/prisma";
 import { buildDataCreditoAdminRiskSummary } from "@/lib/datacredito/admin-report";
 import { serializeDataCreditoDailyQuota } from "@/lib/datacredito/daily-quota";
 import { assignPercentageSlot, linkPercentageAttempt } from "@/lib/datacredito/percentage-control-storage";
+import { earlyRequeryMatchesTarget, earlyRequerySchemaReady, findActiveEarlyRequeryAuthorization } from "@/lib/datacredito/early-requery-storage";
 import { syncDataCreditoBranchDailyQuotaUsage } from "@/lib/datacredito/branch-quota";
 import { boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId } from "@/lib/datacredito/draft-approval";
 import {
@@ -175,6 +176,7 @@ export type DataCreditoAssessmentReservation =
     }
   | { kind: "IN_PROGRESS" }
   | { kind: "PERCENTAGE_REJECTED" }
+  | { kind: "EARLY_REQUERY_TARGET_MISMATCH" }
   | { kind: "RATE_LIMITED" }
   | {
       kind: "DAILY_QUOTA_EXHAUSTED";
@@ -1096,6 +1098,7 @@ async function verifyDataCreditoSchema() {
   await verifyDataCreditoPolicyProfileSchema();
   await verifyDataCreditoDailyQuotaSchema();
   await verifyDataCreditoBranchDailyQuotaSchema();
+  if (!await earlyRequerySchemaReady(prisma)) throw schemaNotReady();
   // The percentage trigger is verified only for drafts with an active policy.
   // Its absence must not disable ordinary inquiries, the wall or retention.
   const tableRows = await prisma.$queryRawUnsafe<
@@ -1719,6 +1722,8 @@ export async function purgeExpiredDataCreditoAssessments() {
   await ensureDataCreditoSchema();
   const now = new Date();
   return prisma.$transaction(async (transaction) => {
+    await transaction.$executeRawUnsafe(`
+      DELETE FROM "DataCreditoEarlyRequeryAuthorization" WHERE "retainedUntil" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')`);
     await transaction.$executeRawUnsafe(`
       DELETE FROM "DataCreditoPercentageAuthorization" WHERE "retainedUntil" <= CURRENT_TIMESTAMP`);
     await transaction.$executeRawUnsafe(
@@ -2759,6 +2764,14 @@ export async function reserveDataCreditoAssessment(
       );
       if (activeRows.length) {
         return { kind: "IN_PROGRESS" };
+      }
+
+      // The early-release ledger is scoped globally to the document and
+      // provider, and may be bound to a specific existing solicitud. The
+      // assessment INSERT trigger records the reservation in this transaction.
+      const earlyAuthorization = await findActiveEarlyRequeryAuthorization(transaction, input);
+      if (!earlyRequeryMatchesTarget(earlyAuthorization, input.solicitudId)) {
+        return { kind: "EARLY_REQUERY_TARGET_MISMATCH" };
       }
 
       const recentCount = await countRecentDataCreditoAssessments(

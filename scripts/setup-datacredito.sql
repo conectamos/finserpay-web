@@ -1658,4 +1658,143 @@ CREATE TRIGGER "PercentageAttempt_finish" AFTER UPDATE OF "status" ON "DataCredi
   FOR EACH ROW WHEN (OLD."percentageTracked" IS TRUE AND OLD."status"='PENDING' AND NEW."status"<>'PENDING')
   EXECUTE FUNCTION "FinserFinishPercentageAttempt"();
 -- END PERCENTAGE CONTROL
+-- BEGIN INDIVIDUAL EARLY REQUERY
+-- One documented early inquiry per document/provider in any fifteen-day period.
+-- The original provider result and reservation remain immutable evidence.
+CREATE TABLE IF NOT EXISTS "DataCreditoEarlyRequeryAuthorization" (
+  "assessmentId" uuid PRIMARY KEY,
+  "mutationId" uuid NOT NULL UNIQUE,
+  "documentHash" char(64) NOT NULL,
+  "providerEnvironment" varchar(32) NOT NULL,
+  "actorUserId" integer NOT NULL,
+  "reason" text NOT NULL CHECK (length(btrim("reason")) BETWEEN 10 AND 300),
+  "riskAcknowledged" boolean NOT NULL CHECK ("riskAcknowledged"),
+  "authorizedAt" timestamp(3) NOT NULL,
+  "originalExpiresAt" timestamp(3) NOT NULL,
+  "expiresAt" timestamp(3) NOT NULL,
+  "retainedUntil" timestamp(3) NOT NULL,
+  "familyAssessmentIds" uuid[] NOT NULL,
+  "targetSolicitudId" integer,
+  "consumedAt" timestamp(3),
+  "consumedSolicitudId" integer,
+  "newAssessmentId" uuid UNIQUE,
+  CHECK ("authorizedAt" < "expiresAt" AND "expiresAt" = "originalExpiresAt"
+    AND "expiresAt" <= "authorizedAt" + interval '15 days' AND "retainedUntil" >= "authorizedAt" + interval '15 days'),
+  CHECK ("assessmentId" = ANY("familyAssessmentIds")),
+  CHECK (("consumedAt" IS NULL) = ("newAssessmentId" IS NULL)
+    AND ("consumedAt" IS NULL) = ("consumedSolicitudId" IS NULL)),
+  CHECK ("consumedAt" IS NULL OR ("consumedAt" >= "authorizedAt" AND "consumedAt" < "expiresAt"
+    AND ("targetSolicitudId" IS NULL OR "consumedSolicitudId" = "targetSolicitudId")))
+);
+CREATE INDEX IF NOT EXISTS "DataCreditoEarlyRequeryAuthorization_document_idx"
+  ON "DataCreditoEarlyRequeryAuthorization" ("documentHash", "providerEnvironment", "authorizedAt" DESC);
+CREATE INDEX IF NOT EXISTS "DataCreditoEarlyRequeryAuthorization_retention_idx"
+  ON "DataCreditoEarlyRequeryAuthorization" ("retainedUntil");
+
+CREATE OR REPLACE FUNCTION "FinserProtectEarlyRequeryAuthorization"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE required_retention timestamp(3);
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF OLD."retainedUntil" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') THEN RETURN OLD; END IF;
+    RAISE EXCEPTION 'Early requery authorization still retained';
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('datacredito-document:' || NEW."providerEnvironment" || ':' || NEW."documentHash", 0));
+    IF NEW."consumedAt" IS NOT NULL OR EXISTS (
+      SELECT 1 FROM "DataCreditoEarlyRequeryAuthorization" a
+      WHERE a."documentHash" = NEW."documentHash" AND a."providerEnvironment" = NEW."providerEnvironment"
+        AND a."authorizedAt" > NEW."authorizedAt" - interval '15 days'
+    ) THEN RAISE EXCEPTION 'Early requery authorization already exists'; END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM "DataCreditoAssessment" root
+      WHERE root.id = NEW."assessmentId" AND root."reusedFromAssessmentId" IS NULL
+        AND root."documentHash" = NEW."documentHash" AND root."providerEnvironment" = NEW."providerEnvironment"
+        AND root."expiresAt" = NEW."originalExpiresAt" AND root."expiresAt" > NEW."authorizedAt"
+        AND root."expiresAt" > (statement_timestamp() AT TIME ZONE 'UTC')
+        AND root."retainedUntil" > NEW."authorizedAt" AND root."providerStatus" = 'ACCEPTED'
+        AND ((root.status IN ('APROBADO','RECHAZADO') AND root."transactionCode" = '01'
+          AND root."errorCode" IS NULL AND root.score IS NOT NULL AND root.decision = root.status AND root.offer IS NOT NULL)
+          OR (root.status = 'NO_EVALUADO' AND root."errorCode" = 'NO_EVALUABLE_INFORMATION'
+            AND (root."transactionCode" IS NULL OR root."transactionCode" IN ('-','TX-','07'))
+            AND root.score IS NULL AND root.decision IS NULL AND root.offer IS NULL AND root."durationMs" >= 0))
+    ) OR EXISTS (
+      SELECT 1 FROM unnest(NEW."familyAssessmentIds") AS listed(id)
+      WHERE NOT EXISTS (SELECT 1 FROM "DataCreditoAssessment" assessment WHERE assessment.id=listed.id
+        AND COALESCE(assessment."reusedFromAssessmentId",assessment.id)=NEW."assessmentId")
+    ) OR EXISTS (
+      SELECT 1 FROM "DataCreditoAssessment" pending
+      WHERE pending."documentHash"=NEW."documentHash" AND pending."providerEnvironment"=NEW."providerEnvironment" AND pending.status='PENDING'
+    ) OR EXISTS (
+      SELECT 1 FROM "DataCreditoAssessment" family
+      WHERE COALESCE(family."reusedFromAssessmentId",family.id) = NEW."assessmentId"
+        AND (NOT (family.id = ANY(NEW."familyAssessmentIds"))
+          OR family."documentHash" IS DISTINCT FROM NEW."documentHash"
+          OR family."providerEnvironment" IS DISTINCT FROM NEW."providerEnvironment"
+          OR family.status = 'PENDING' OR family."claimedAt" IS NOT NULL OR family."claimTokenHash" IS NOT NULL
+          OR family."claimExpiresAt" IS NOT NULL OR family."consumedAt" IS NOT NULL OR family."creditId" IS NOT NULL
+          OR family."retainedUntil" > NEW."retainedUntil")
+    ) THEN RAISE EXCEPTION 'Early requery source unavailable'; END IF;
+    RETURN NEW;
+  END IF;
+  IF (to_jsonb(NEW) - ARRAY['consumedAt','consumedSolicitudId','newAssessmentId','retainedUntil'])
+    IS DISTINCT FROM (to_jsonb(OLD) - ARRAY['consumedAt','consumedSolicitudId','newAssessmentId','retainedUntil'])
+    OR OLD."consumedAt" IS NOT NULL OR NEW."consumedAt" IS NULL
+  THEN RAISE EXCEPTION 'Immutable early requery authorization'; END IF;
+  SELECT assessment."retainedUntil" INTO required_retention
+  FROM "DataCreditoAssessment" assessment JOIN "CreditoBorrador" draft ON draft.id=NEW."consumedSolicitudId"
+    JOIN "Sede" sede ON sede.id=draft."sedeId"
+  WHERE assessment.id = NEW."newAssessmentId" AND assessment.status='PENDING' AND assessment."reusedFromAssessmentId" IS NULL
+    AND assessment."documentHash"=OLD."documentHash" AND assessment."providerEnvironment"=OLD."providerEnvironment"
+    AND assessment."percentageSolicitudId"=draft.id AND assessment."createdAt">=OLD."authorizedAt"
+    AND (OLD."targetSolicitudId" IS NULL OR OLD."targetSolicitudId"=draft.id)
+    AND assessment."userId"=draft."usuarioId" AND assessment."sellerId" IS NOT DISTINCT FROM draft."vendedorId"
+    AND assessment."sedeId"=draft."sedeId" AND assessment."aliadoId" IS NOT DISTINCT FROM sede."aliadoId"
+    AND draft.estado='ABIERTO' AND draft."currentStep"=1 AND draft."creditoId" IS NULL
+    AND draft."creditRiskExceptionId" IS NULL AND NULLIF(to_jsonb(draft)->>'manualSaleAuthorizationId','') IS NULL
+    AND NULLIF(btrim(COALESCE(draft.imei,'')),'') IS NULL
+    AND assessment.platform=UPPER(COALESCE(NULLIF(draft.plataforma,''),NULLIF(draft.payload->>'plataformaDispositivo','')))
+    AND assessment."documentLast4"=RIGHT(regexp_replace(COALESCE(draft."clienteDocumento",''),'[^0-9]','','g'),4)
+    AND draft."dataCreditoAssessmentId" IS NULL AND NULLIF(draft.payload->>'dataCreditoAssessmentId','') IS NULL
+    AND COALESCE(draft."expiresAt",draft."createdAt"+interval '15 days') > CURRENT_TIMESTAMP;
+  IF required_retention IS NULL OR NEW."retainedUntil" IS DISTINCT FROM GREATEST(OLD."retainedUntil", required_retention)
+  THEN RAISE EXCEPTION 'Early requery reservation unavailable'; END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "EarlyRequeryAuthorization_protect" ON "DataCreditoEarlyRequeryAuthorization";
+CREATE TRIGGER "EarlyRequeryAuthorization_protect" BEFORE INSERT OR UPDATE OR DELETE ON "DataCreditoEarlyRequeryAuthorization"
+  FOR EACH ROW EXECUTE FUNCTION "FinserProtectEarlyRequeryAuthorization"();
+
+-- Also enforce the grant in the database when a compatible older client reserves.
+CREATE OR REPLACE FUNCTION "FinserConsumeEarlyRequeryAuthorization"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE grant_row "DataCreditoEarlyRequeryAuthorization"%ROWTYPE;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('datacredito-document:' || NEW."providerEnvironment" || ':' || NEW."documentHash", 0));
+  SELECT * INTO grant_row FROM "DataCreditoEarlyRequeryAuthorization" grant_record
+    WHERE grant_record."documentHash"=NEW."documentHash" AND grant_record."providerEnvironment"=NEW."providerEnvironment"
+      AND grant_record."consumedAt" IS NULL AND grant_record."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')
+    ORDER BY grant_record."authorizedAt" DESC LIMIT 1 FOR UPDATE;
+  IF FOUND THEN
+    UPDATE "DataCreditoEarlyRequeryAuthorization"
+    SET "consumedAt"=date_trunc('milliseconds',statement_timestamp() AT TIME ZONE 'UTC'), "consumedSolicitudId"=NEW."percentageSolicitudId", "newAssessmentId"=NEW.id,
+      "retainedUntil"=GREATEST("retainedUntil",NEW."retainedUntil")
+    WHERE "assessmentId"=grant_row."assessmentId";
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS "EarlyRequeryAuthorization_consume" ON "DataCreditoAssessment";
+CREATE TRIGGER "EarlyRequeryAuthorization_consume" AFTER INSERT ON "DataCreditoAssessment"
+  FOR EACH ROW WHEN (NEW.status='PENDING' AND NEW."reusedFromAssessmentId" IS NULL)
+  EXECUTE FUNCTION "FinserConsumeEarlyRequeryAuthorization"();
+
+-- Restore only the recorded family windows after the policy TTL backfill.
+-- Do not manufacture evidence or sweep later paid inquiries into the family.
+UPDATE "DataCreditoAssessment" family
+SET "expiresAt"=LEAST(family."expiresAt",grant_record."authorizedAt")
+FROM "DataCreditoEarlyRequeryAuthorization" grant_record
+WHERE family.id=ANY(grant_record."familyAssessmentIds")
+  AND COALESCE(family."reusedFromAssessmentId",family.id)=grant_record."assessmentId"
+  AND family."documentHash"=grant_record."documentHash"
+  AND family."providerEnvironment"=grant_record."providerEnvironment"
+  AND family."expiresAt">grant_record."authorizedAt";
+-- END INDIVIDUAL EARLY REQUERY
 COMMIT;

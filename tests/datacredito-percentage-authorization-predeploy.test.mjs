@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ensureDataCreditoPercentageAuthorizationSchema, percentageControlSql } from "../scripts/ensure-datacredito-percentage-authorization-schema.mjs";
+import { ensureDataCreditoEarlyRequerySchema, earlyRequeryControlSql } from "../scripts/ensure-datacredito-early-requery-schema.mjs";
 
 const sha = "a".repeat(40);
 const env = { DATABASE_URL: "postgresql://runtime:isolated@db.example:5432/example" };
@@ -27,6 +28,11 @@ function isolatedPredeploy(t) {
       export async function ensureDataCreditoPercentageAuthorizationSchema() {
         if (process.env.FAIL_SCHEMA) throw Error('percentage failed');
         console.log('percentage prepared');
+      }`,
+    "ensure-datacredito-early-requery-schema.mjs": `console.log('requery imported');
+      export async function ensureDataCreditoEarlyRequerySchema() {
+        if (process.env.FAIL_SCHEMA) throw Error('requery failed');
+        console.log('requery prepared');
       }`,
     "ensure-aliado-redescuento-schema.mjs": "throw Error('unexpected financial hook');",
     "ensure-datacredito-schema.mjs": "throw Error('unexpected full DataCredito migration');",
@@ -130,4 +136,77 @@ test("applies only the percentage schema, under timeouts and one transaction, ch
     assert.deepEqual(invalid.calls.slice(-2), ["ROLLBACK", "end"]);
   }
   await assert.rejects(ensureDataCreditoPercentageAuthorizationSchema({}, () => assert.fail("must not create client")), /incompleta/);
+});
+
+test("the early requery release verifies previous pins, uses only the scoped schema and refuses invalid commits", t => {
+  const run = isolatedPredeploy(t);
+  const configured = { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: sha,
+    FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "d".repeat(40) };
+  const success = run(configured);
+  assert.equal(success.status, 0, success.stderr);
+  assert.deepEqual(success.stdout.trim().split(/\r?\n/).slice(0, 6), [
+    "claims imported", "claims verified", "auco imported", "auco verified", "requery imported", "requery prepared",
+  ]);
+  assert.match(success.stdout, /Ejecuciones financieras bloqueadas/);
+  for (const invalid of [
+    { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "" }, { RAILWAY_GIT_COMMIT_SHA: "f".repeat(40) },
+    { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "" }, { FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT: "bad" },
+    { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "bad" },
+  ]) {
+    const failed = run({ ...configured, ...invalid });
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /commit autorizado/);
+    assert.equal(failed.stdout, "");
+  }
+  for (const [flag, lastLine] of [["FAIL_CLAIMS", "claims imported"], ["FAIL_AUCO", "auco imported"], ["FAIL_SCHEMA", "requery imported"]]) {
+    const failed = run({ ...configured, [flag]: "1" });
+    assert.notEqual(failed.status, 0);
+    assert.equal(failed.stdout.trim().split(/\r?\n/).at(-1), lastLine);
+    assert.doesNotMatch(failed.stdout, /Ejecuciones financieras bloqueadas/);
+  }
+});
+
+test("requery deployment verifies the previous percentage controls and executes only the marked requery block atomically", async () => {
+  const source = readFileSync(new URL("../scripts/setup-datacredito.sql", import.meta.url), "utf8");
+  const block = earlyRequeryControlSql(source);
+  assert.match(block, /CREATE TABLE IF NOT EXISTS "DataCreditoEarlyRequeryAuthorization"/);
+  assert.doesNotMatch(block, /CREATE TABLE IF NOT EXISTS "DataCreditoPercentageAuthorization"/);
+  for (const invalid of ["", "-- BEGIN INDIVIDUAL EARLY REQUERY\n-- END INDIVIDUAL EARLY REQUERY", source + "\n" + source]) {
+    assert.throws(() => earlyRequeryControlSql(invalid), /inequívoco/);
+  }
+  function client(failure) {
+    const calls = [];
+    return { calls, create: config => {
+      assert.equal(config.connectionString, env.DATABASE_URL);
+      return {
+        connect: async () => undefined,
+        end: async () => { calls.push("end"); },
+        query: async sql => {
+          calls.push(sql);
+          if (failure === "ddl" && sql === block) throw Error("DDL failed");
+          if (sql.includes("WITH required_tables")) return { rows: [{ ready: failure !== "percentage" }] };
+          if (sql.includes("WITH required_triggers")) return { rows: [{ ready: failure !== "requery" }] };
+          return { rows: [] };
+        },
+      };
+    } };
+  }
+  const valid = client();
+  await ensureDataCreditoEarlyRequerySchema(env, valid.create);
+  assert.deepEqual(valid.calls.slice(0, 4), ["BEGIN", "SET LOCAL search_path = public", "SET LOCAL lock_timeout = '10s'", "SET LOCAL statement_timeout = '120s'"]);
+  assert.match(valid.calls[4], /SELECT .*"sourceSolicitudId"/);
+  assert.match(valid.calls[5], /PercentageAuthorization_protect/);
+  assert.match(valid.calls[6], /SELECT "percentageSolicitudId", "retainedUntil"/);
+  assert.equal(valid.calls[7], block);
+  assert.match(valid.calls[8], /FROM public\."DataCreditoEarlyRequeryAuthorization" LIMIT 0$/);
+  assert.match(valid.calls[9], /EarlyRequeryAuthorization_consume/);
+  assert.match(valid.calls[9], /EarlyRequeryAuthorization_protect/);
+  assert.deepEqual(valid.calls.slice(-2), ["COMMIT", "end"]);
+  for (const failure of ["percentage", "ddl", "requery"]) {
+    const invalid = client(failure);
+    await assert.rejects(ensureDataCreditoEarlyRequerySchema(env, invalid.create), /No fue posible preparar y verificar/);
+    assert.deepEqual(invalid.calls.slice(-2), ["ROLLBACK", "end"]);
+    if (failure === "percentage") assert.ok(!invalid.calls.includes(block));
+  }
+  await assert.rejects(ensureDataCreditoEarlyRequerySchema({}, () => assert.fail("must not create client")), /incompleta/);
 });

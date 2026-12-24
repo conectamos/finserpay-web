@@ -870,6 +870,14 @@ export async function POST(request: Request) {
     }
 
     if (reservation.kind === "PERCENTAGE_REJECTED") return internalRejectionResponse(correlationId);
+    if (reservation.kind === "EARLY_REQUERY_TARGET_MISMATCH") {
+      return technicalResponse({
+        correlationId,
+        code: "EARLY_REQUERY_TARGET_MISMATCH",
+        error: "La liberación anticipada de esta cédula está asignada a otra solicitud. Continúa desde esa solicitud autorizada.",
+        status: 409,
+      });
+    }
     if (reservation.kind === "REUSED") {
       await attachDataCreditoToSolicitud({
         percentageControlled,

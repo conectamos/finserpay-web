@@ -22,6 +22,7 @@ const read = file => readFile(new URL("../" + file, import.meta.url), "utf8");
 const source = await read("lib/datacredito/storage.ts");
 const setup = await read("scripts/setup-datacredito.sql");
 const migration = setup.slice(setup.indexOf("-- BEGIN PERCENTAGE CONTROL"), setup.indexOf("-- END PERCENTAGE CONTROL"));
+const earlyRequeryMigration = setup.slice(setup.indexOf("-- BEGIN INDIVIDUAL EARLY REQUERY"), setup.indexOf("-- END INDIVIDUAL EARLY REQUERY"));
 const quota = source.slice(source.indexOf("async function reserveDataCreditoDailyQuota"), source.indexOf("async function insertPendingDataCreditoAssessment"));
 const reserveQuota = new Function("syncDataCreditoBranchDailyQuotaUsage",
   stripTypeScriptTypes(quota) + ";return reserveDataCreditoDailyQuota")(syncDataCreditoBranchDailyQuotaUsage);
@@ -136,7 +137,7 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
       INSERT INTO "Sede" VALUES (1);
       INSERT INTO "Usuario" VALUES (1);
     `);
-    await upgrade.query(setup.replace(migration,""));
+    await upgrade.query(setup.replace(migration,"").replace(earlyRequeryMigration,""));
     await upgrade.query(`
       INSERT INTO "DataCreditoAssessment" (id,"documentHash","documentLast4","surnameHash",platform,"providerEnvironment",
         status,score,decision,offer,"policyVersion","policyRevisionId","consentVersion","consentHash","consentAt",
@@ -167,6 +168,8 @@ test("PostgreSQL aislado · reparto real, bloqueo, reinicio, duplicados, cupos, 
   await query(base);
   await query(migration);
   await query(migration);
+  await query(earlyRequeryMigration);
+  await query(earlyRequeryMigration);
   const configure = (ally,enabled,queryPercentage,expectedVersion,unitPriceCop=null,mutationId=randomUUID()) =>
     tx(client => changeSettings(client,ally,77,{ enabled, queryPercentage, expectedVersion, unitPriceCop, mutationId, reason:"Prueba aislada" }));
   // El panel actual omite el precio, incluso al desactivar o reintentar.

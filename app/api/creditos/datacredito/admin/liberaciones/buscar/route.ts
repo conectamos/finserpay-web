@@ -3,6 +3,9 @@ import { NextResponse } from "next/server";
 import { getDataCreditoPublicConfig } from "@/lib/datacredito";
 import { getDataCreditoCentralAdmin, getDataCreditoRetryReleaseActor } from "@/lib/datacredito/admin-access";
 import { getDataCreditoAdministrativeRejectionCandidate } from "@/lib/datacredito/admin-rejection-storage";
+import { lookupEarlyRequery, type EarlyRequeryCandidate } from "@/lib/datacredito/admin-early-requery-storage";
+import { CreditApprovalError } from "@/lib/credit-approval";
+import { readApprovalRequest } from "@/lib/credit-approval-http";
 import {
   DataCreditoAdminRetryError,
   findDataCreditoAdminRetryCandidate,
@@ -39,11 +42,9 @@ export async function POST(request: Request) {
 
   const correlationId = randomUUID();
   try {
-    const body = (await request.json().catch(() => null)) as Record<
-      string,
-      unknown
-    > | null;
-    if (!body || Array.isArray(body)) {
+    const input = await readApprovalRequest(request, { maxBytes: 1024 });
+    if (!input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some(key => key !== "documentNumber")) {
       return json(
         {
           ok: false,
@@ -54,6 +55,7 @@ export async function POST(request: Request) {
         400
       );
     }
+    const body = input as Record<string, unknown>;
 
     const result = await findDataCreditoAdminRetryCandidate({
       documentNumber: body.documentNumber,
@@ -84,9 +86,32 @@ export async function POST(request: Request) {
       ? { eligible: false, eligibilityCode: "CENTRAL_ADMIN_REQUIRED",
           eligibilityMessage: "La liberación por resultado incierto requiere al administrador central y la aceptación del posible nuevo cobro." }
       : {};
-    return json({ ok: true, result: { ...result, ...retryAccess, adminRejection }, correlationId });
+    // The individual requery is a Central-only capability, independent of the
+    // technical release available to nominal approval analysts.
+    let earlyRequery: EarlyRequeryCandidate | null = null;
+    let earlyRequeryError: string | undefined;
+    if (centralAccess.ok && centralAccess.user.id === access.user.id) {
+      try {
+        earlyRequery = await lookupEarlyRequery({
+          documentNumber: body.documentNumber,
+          providerEnvironment: getDataCreditoPublicConfig().environment,
+          actorUserId: centralAccess.user.id,
+        });
+      } catch (error) {
+        earlyRequeryError = "No se pudo verificar la autorización de una nueva consulta. Vuelve a buscar la cédula.";
+        console.error("[datacredito-early-requery-search]", {
+          correlationId,
+          errorType: error instanceof Error ? error.name : "UnknownError",
+        });
+      }
+    }
+    return json({ ok: true, result: {
+      ...result, ...retryAccess, adminRejection,
+      ...(centralAccess.ok && centralAccess.user.id === access.user.id
+        ? { earlyRequery, earlyRequeryError } : {}),
+    }, correlationId });
   } catch (error) {
-    if (error instanceof DataCreditoAdminRetryError) {
+    if (error instanceof DataCreditoAdminRetryError || error instanceof CreditApprovalError) {
       return json(
         {
           ok: false,

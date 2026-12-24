@@ -98,7 +98,7 @@ export async function assignPercentageSlot(db: Database, input: SlotInput): Prom
         AND tgrelid=to_regclass('"DataCreditoAssessment"') AND tgenabled IN ('O','A'))) AS ready,
       (p."allyId"=$2 AND p."environment"=$3 AND p."documentHash"=$4 AND p."sedeId"=$5 AND
        p."userId"=$6 AND p."sellerId" IS NOT DISTINCT FROM $7::integer) AS matches,
-      (p.result='NO_EVALUADO' AND EXISTS (
+      ((p.result='NO_EVALUADO' AND EXISTS (
         SELECT 1 FROM "DataCreditoPercentageAttempt" t WHERE t."assessmentId"=p."assessmentId"
           AND t."solicitudId"=p."solicitudId" AND t.result='NO_EVALUADO'
           AND ((t."dispatchAt" IS NULL AND t."confirmedAt" IS NULL AND t.reason IS DISTINCT FROM 'PROVIDER_OUTCOME_AMBIGUOUS')
@@ -112,6 +112,15 @@ export async function assignPercentageSlot(db: Database, input: SlotInput): Prom
                        AND original."reusedFromAssessmentId" IS NULL AND original."expiresAt"<=CURRENT_TIMESTAMP
                    )) OR
                  (a.action='OPS_AMBIGUOUS_RETRY_AUTHORIZED' AND a.outcome='AUTHORIZED_WITH_RISK_ACK'))))
+      )) OR (p."authorizationSourceSolicitudId" IS NULL AND p.result IN ('APROBADO','RECHAZADO','NO_EVALUADO')
+        AND EXISTS (SELECT 1 FROM "DataCreditoEarlyRequeryAuthorization" g
+          WHERE g."documentHash"=p."documentHash" AND g."providerEnvironment"=p.environment
+            AND g."targetSolicitudId"=p."solicitudId" AND g."consumedAt" IS NULL
+            AND g."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')
+            AND p."assessmentId"=ANY(g."familyAssessmentIds"))
+        AND EXISTS (SELECT 1 FROM "DataCreditoPercentageAttempt" t
+          WHERE t."solicitudId"=p."solicitudId" AND t."assessmentId"=p."assessmentId" AND t.result=p.result)
+        AND NOT EXISTS (SELECT 1 FROM "DataCreditoPercentageAttempt" t WHERE t."solicitudId"=p."solicitudId" AND t.result='PENDING')
       )) AS "canRetry"
     FROM "DataCreditoPercentageDecision" p WHERE p."solicitudId"=$1 FOR UPDATE OF p`,
     input.solicitudId, input.aliadoId, input.providerEnvironment, input.documentHash,

@@ -110,6 +110,7 @@ test('preflight exige metadata presente y no nula antes de acceder a decisiones 
       DataCreditoStorageConfigurationError: SchemaError,
       verifyDataCreditoPolicyProfileSchema: async () => {}, verifyDataCreditoDailyQuotaSchema: async () => {},
       verifyDataCreditoBranchDailyQuotaSchema: async () => {},
+      earlyRequerySchemaReady: async () => true,
       prisma: { $queryRawUnsafe: async sql => {
         if (sql.includes('PercentageAttempt_finish')) return [{ ready: true }];
         if (sql.includes('FROM pg_attribute')) return columns;

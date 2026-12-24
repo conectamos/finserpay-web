@@ -29,7 +29,7 @@ function assertReleaseAccessBeforeInput(contents, label) {
   const post = exportedFunction(contents, "POST");
   const access = post.indexOf("getDataCreditoRetryReleaseActor(");
   const params = post.indexOf("context.params");
-  const body = post.indexOf("request.json(");
+  const body = Math.max(post.indexOf("request.json("), post.indexOf("readApprovalRequest(request"));
   assert.ok(access >= 0, `${label}: falta autenticación acotada de liberación`);
   if (params >= 0) {
     assert.ok(access < params, `${label}: no debe leer params antes de autenticar`);

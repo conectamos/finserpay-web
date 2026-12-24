@@ -947,6 +947,27 @@ test("manual correction cannot reopen review, pending, consumed or identity-conf
   assert.equal(consumed.requests.length, 0);
 });
 
+test("an early requery assigned to another solicitud leads to the wall and blocks a duplicate submission", async () => {
+  const harness = createGateHarness({
+    responses: [{ status: 409, body: { ok: false, code: "EARLY_REQUERY_TARGET_MISMATCH" } }],
+    callbacks: ["submitAssessment", "retryTechnicalFailure"],
+  });
+  await harness.functions.submitAssessment({ preventDefault() {} });
+  assert.equal(harness.state.conflictCode, "EARLY_REQUERY_TARGET_MISMATCH");
+  assert.match(harness.state.conflictMessage, /asignada a otra solicitud/);
+  const html = renderTechnicalErrorState(harness);
+  assert.match(html, /Consulta asignada a otra solicitud/);
+  assert.match(html, /Volver a solicitudes/);
+  for (const unexpected of ["Corregir datos", "Revisar disponibilidad", "Continuar solicitud", "Revisar resultado guardado"]) {
+    assert.doesNotMatch(html, new RegExp(unexpected));
+  }
+  await harness.functions.retryTechnicalFailure();
+  await harness.functions.submitAssessment({ preventDefault() {} });
+  assert.equal(harness.state.view, "technical-error");
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.approvals.length, 0);
+});
+
 
 const safeNoEvaluableMessage = "La respuesta de DataCrédito no contiene datos válidos suficientes para evaluar esta solicitud. Solicita revisión de la respuesta guardada antes de repetir la consulta.";
 function assertSavedResponseReviewPanel(harness) {

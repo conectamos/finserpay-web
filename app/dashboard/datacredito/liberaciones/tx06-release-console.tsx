@@ -28,6 +28,7 @@ import {
   PageHeader,
   StatusPill,
 } from "@/app/_components/finser-ui";
+import type { EarlyRequeryCandidate } from "@/lib/datacredito/admin-early-requery-storage";
 import styles from "./tx06-release-console.module.css";
 
 type ReleaseActor = {
@@ -55,6 +56,8 @@ type ReleaseLookupResult = {
   authorizedAt: string | null;
   requiresNewSolicitud: boolean;
   retryKind?: "TX06_SURNAME" | "AMBIGUOUS_PROVIDER" | null;
+  earlyRequery?: EarlyRequeryCandidate | null;
+  earlyRequeryError?: string;
   adminRejection?: {
     canReject: boolean;
     eligible: boolean;
@@ -83,6 +86,17 @@ type PendingRejection = {
   solicitudId: number;
   reason: string;
   mutationId: string;
+};
+
+type PendingRequery = {
+  assessmentId: string;
+  documentLabel: string;
+  documentNumber: string;
+  reason: string;
+  mutationId: string;
+  requiresNewSolicitud: boolean;
+  draftId: number | null;
+  expiresAt: string;
 };
 
 type ReleaseMutationResult = Partial<ReleaseLookupResult> & {
@@ -257,6 +271,13 @@ export default function Tx06ReleaseConsole({
   const [rejecting, setRejecting] = useState(false);
   const [pendingRejection, setPendingRejection] = useState<PendingRejection | null>(null);
   const lastRejectionMutationRef = useRef<{ signature: string; mutationId: string } | null>(null);
+  const [requeryReason, setRequeryReason] = useState("");
+  const [requeryRisk, setRequeryRisk] = useState(false);
+  const [requeryIdentityVerified, setRequeryIdentityVerified] = useState(false);
+  const [requeryError, setRequeryError] = useState("");
+  const [authorizingRequery, setAuthorizingRequery] = useState(false);
+  const [pendingRequery, setPendingRequery] = useState<PendingRequery | null>(null);
+  const lastRequeryMutationRef = useRef<{ signature: string; mutationId: string } | null>(null);
   const submittingRef = useRef(false);
   const lastMutationRef = useRef<{
     signature: string;
@@ -267,8 +288,9 @@ export default function Tx06ReleaseConsole({
   const mutationErrorRef = useRef<HTMLDivElement>(null);
   const successRef = useRef<HTMLDivElement>(null);
   const rejectionDecisionRef = useRef<HTMLElement>(null);
-  const mutationBusy = authorizing || rejecting;
-  const confirmationOpen = Boolean(pendingAuthorization || pendingRejection);
+  const requeryAuthorizationRef = useRef<HTMLDivElement>(null);
+  const mutationBusy = authorizing || rejecting || authorizingRequery;
+  const confirmationOpen = Boolean(pendingAuthorization || pendingRejection || pendingRequery);
 
   useEffect(() => {
     if (successNotice) {
@@ -286,6 +308,10 @@ export default function Tx06ReleaseConsole({
     if (lookupResult?.adminRejection?.decision) rejectionDecisionRef.current?.focus();
   }, [lookupResult?.adminRejection?.decision]);
 
+  useEffect(() => {
+    if (lookupResult?.earlyRequery?.authorization) requeryAuthorizationRef.current?.focus();
+  }, [lookupResult?.earlyRequery?.authorization]);
+
   function resetResultForDocument(nextDocument: string) {
     if (mutationBusy || confirmationOpen || submittingRef.current) return;
     setDocumentNumber(nextDocument);
@@ -302,6 +328,7 @@ export default function Tx06ReleaseConsole({
     setPendingAuthorization(null);
     lastMutationRef.current = null;
     resetRejection();
+    resetRequery();
   }
 
   function resetRejection() {
@@ -310,6 +337,15 @@ export default function Tx06ReleaseConsole({
     setRejectionError("");
     setPendingRejection(null);
     lastRejectionMutationRef.current = null;
+  }
+
+  function resetRequery() {
+    setRequeryReason("");
+    setRequeryRisk(false);
+    setRequeryIdentityVerified(false);
+    setRequeryError("");
+    setPendingRequery(null);
+    lastRequeryMutationRef.current = null;
   }
 
   async function searchDocument(event: FormEvent<HTMLFormElement>) {
@@ -337,6 +373,7 @@ export default function Tx06ReleaseConsole({
     setPendingAuthorization(null);
     lastMutationRef.current = null;
     resetRejection();
+    resetRequery();
     setSearching(true);
 
     try {
@@ -367,6 +404,7 @@ export default function Tx06ReleaseConsole({
   function prepareAuthorization(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!lookupResult?.eligible || lookupResult.alreadyAuthorized || mutationBusy || confirmationOpen ||
+      lookupResult.earlyRequery?.authorization?.status === "AVAILABLE" ||
       (analystMode && lookupResult.retryKind === "AMBIGUOUS_PROVIDER")) {
       return;
     }
@@ -452,6 +490,11 @@ export default function Tx06ReleaseConsole({
           actor: result.actor || current.actor,
           eligible: false,
           alreadyAuthorized: true,
+          ...(current.earlyRequery && { earlyRequery: {
+            ...current.earlyRequery,
+            eligible: false,
+            eligibilityMessage: "Ya se autorizó una liberación técnica. Actualiza la búsqueda para revisar la consulta vigente.",
+          } }),
           eligibilityMessage:
             result.eligibilityMessage ||
             "Esta consulta ya fue liberada para un nuevo intento.",
@@ -495,6 +538,7 @@ export default function Tx06ReleaseConsole({
     const review = lookupResult?.adminRejection;
     if (!lookupResult || !review?.canReject || !review.eligible || review.decision ||
       !review.solicitudId || mutationBusy || confirmationOpen || submittingRef.current ||
+      lookupResult.earlyRequery?.authorization?.status === "AVAILABLE" ||
       documentNumber !== searchedDocument) return;
 
     const reason = rejectionReason.trim().replace(/\s+/g, " ");
@@ -556,6 +600,11 @@ export default function Tx06ReleaseConsole({
         return {
           ...current,
           eligible: false,
+          ...(current.earlyRequery && { earlyRequery: {
+            ...current.earlyRequery,
+            eligible: false,
+            eligibilityMessage: "Se registró un rechazo administrativo. Actualiza la búsqueda para revisar la consulta vigente.",
+          } }),
           adminRejection: {
             ...current.adminRejection,
             eligible: false,
@@ -580,17 +629,104 @@ export default function Tx06ReleaseConsole({
     window.setTimeout(() => document.getElementById("dc-rejection-reason")?.focus(), 0);
   }
 
+  function prepareRequery(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const requery = lookupResult?.earlyRequery;
+    if (analystMode || !requery?.eligible || requery.authorization || mutationBusy || confirmationOpen ||
+      submittingRef.current || documentNumber !== searchedDocument) return;
+
+    const reason = requeryReason.trim().replace(/\s+/g, " ");
+    if (reason.length < 10 || reason.length > 300) {
+      setRequeryError("Escribe un motivo de entre 10 y 300 caracteres.");
+      return;
+    }
+    if (!requeryIdentityVerified) {
+      setRequeryError("Confirma que verificaste la identidad del titular.");
+      return;
+    }
+    if (!requeryRisk) {
+      setRequeryError("Acepta el posible nuevo cobro para revisar la autorización.");
+      return;
+    }
+
+    const signature = JSON.stringify([requery.assessmentId, searchedDocument, reason]);
+    if (lastRequeryMutationRef.current?.signature !== signature) {
+      lastRequeryMutationRef.current = { signature, mutationId: crypto.randomUUID() };
+    }
+    setRequeryReason(reason);
+    setRequeryError("");
+    setMutationError("");
+    setPendingRequery({
+      assessmentId: requery.assessmentId,
+      documentLabel: requery.documentLabel,
+      documentNumber: searchedDocument,
+      reason,
+      mutationId: lastRequeryMutationRef.current.mutationId,
+      requiresNewSolicitud: requery.requiresNewSolicitud,
+      draftId: requery.draftId,
+      expiresAt: requery.expiresAt,
+    });
+  }
+
+  async function authorizeRequery() {
+    const pending = pendingRequery;
+    if (!pending || submittingRef.current) return;
+    submittingRef.current = true;
+    setAuthorizingRequery(true);
+    setMutationError("");
+    try {
+      const result = await postForResult<EarlyRequeryCandidate>(
+        `/api/creditos/datacredito/admin/evaluaciones/${encodeURIComponent(pending.assessmentId)}/autorizar-reconsulta`,
+        {
+          documentNumber: pending.documentNumber,
+          reason: pending.reason,
+          riskAcknowledged: true,
+          identityVerified: true,
+          confirmed: true,
+          mutationId: pending.mutationId,
+        },
+        {
+          fallback: "No se pudo autorizar la nueva consulta.",
+          network: "No fue posible conectar con el servicio. Se conserva el motivo para reintentar.",
+          timeout: "No se recibió confirmación en 15 segundos. Reintenta con los mismos datos para evitar duplicados.",
+        }
+      );
+      if (result.assessmentId !== pending.assessmentId || result.documentLabel !== pending.documentLabel ||
+        !result.authorization || !["AVAILABLE", "USED", "EXPIRED"].includes(result.authorization.status)) {
+        throw new Error("No se recibió una confirmación válida para esta consulta. Conservamos el motivo para que puedas comprobar el resultado y reintentar.");
+      }
+      setLookupResult(current => current?.earlyRequery?.assessmentId === pending.assessmentId
+        ? { ...current, earlyRequery: result, earlyRequeryError: undefined }
+        : current);
+      resetRequery();
+    } catch (error) {
+      setPendingRequery(null);
+      setMutationError(error instanceof Error ? error.message : "No se pudo autorizar la nueva consulta.");
+    } finally {
+      submittingRef.current = false;
+      setAuthorizingRequery(false);
+    }
+  }
+
+  function cancelRequery() {
+    if (authorizingRequery || submittingRef.current) return;
+    setPendingRequery(null);
+    window.setTimeout(() => document.getElementById("dc-requery-reason")?.focus(), 0);
+  }
+
+  const requery = analystMode ? undefined : lookupResult?.earlyRequery;
+  const activeRequery = lookupResult?.earlyRequery?.authorization?.status === "AVAILABLE";
   const canAuthorize = Boolean(
-    lookupResult?.eligible && !lookupResult.alreadyAuthorized &&
+    lookupResult?.eligible && !lookupResult.alreadyAuthorized && !activeRequery &&
     !(analystMode && lookupResult.retryKind === "AMBIGUOUS_PROVIDER")
   );
   const ambiguousRetry = lookupResult?.retryKind === "AMBIGUOUS_PROVIDER";
   const administrativeRejection = lookupResult?.adminRejection?.decision;
   const canReviewRejection = Boolean(lookupResult?.adminRejection?.canReject &&
-    lookupResult.adminRejection.eligible && lookupResult.adminRejection.solicitudId && !administrativeRejection);
+    lookupResult.adminRejection.eligible && lookupResult.adminRejection.solicitudId && !administrativeRejection && !activeRequery);
   const eligibilityTone = lookupResult?.alreadyAuthorized
     ? ("positive" as const)
-    : lookupResult?.eligible
+    : lookupResult?.eligible && !activeRequery
       ? ("warning" as const)
       : ("neutral" as const);
   const actorName = lookupResult
@@ -624,8 +760,8 @@ export default function Tx06ReleaseConsole({
           <span><ShieldCheck size={17} aria-hidden="true" />Operación auditada</span>
           <Badge tone="neutral">{analystMode ? "TX06 sin puntaje"
             : lookupResult?.adminRejection?.canReject
-              ? "TX06 · Error técnico · Revisión TX07"
-              : "TX06 · Error técnico"}</Badge>
+              ? "Liberación técnica · Nueva consulta · Revisión TX07"
+              : "Liberación técnica · Nueva consulta"}</Badge>
         </div>
 
         <Card className={styles.searchCard}>
@@ -679,6 +815,7 @@ export default function Tx06ReleaseConsole({
             <details>
               <summary>Condiciones de liberación<ChevronDown size={16} aria-hidden="true" /></summary>
               <p>Permite corregir el apellido en respuestas TX06 sin puntaje. La administración central también puede liberar un error técnico de resultado incierto después de aceptar el posible nuevo cobro.</p>
+              {!analystMode ? <p>La administración central puede autorizar una sola nueva consulta individual durante la vigencia de la evaluación cuando se cumplen las condiciones de seguridad. El historial de la consulta anterior se conserva. El vendedor debe verificar la identidad, obtener un consentimiento nuevo y realizar la consulta antes del vencimiento.</p> : null}
               <p>
                 La liberación no cambia un rechazo, una aprobación ni un puntaje, y
                 no consulta al proveedor en este momento. El vendedor deberá usar el
@@ -777,9 +914,11 @@ export default function Tx06ReleaseConsole({
                   <StatusPill tone={eligibilityTone}>
                     {lookupResult.alreadyAuthorized
                       ? "Liberación autorizada"
+                      : activeRequery
+                        ? "Autorización individual"
                       : lookupResult.eligible
-                        ? "Elegible"
-                        : "No elegible"}
+                        ? "Elegible para liberación técnica"
+                        : "Liberación técnica no elegible"}
                   </StatusPill>
                 </div>
               </div>
@@ -814,6 +953,84 @@ export default function Tx06ReleaseConsole({
                 </DetailValue>
               </dl>
 
+              {!analystMode && (lookupResult.earlyRequery !== undefined || lookupResult.earlyRequeryError) ? (
+                <section className={styles.authorization} aria-labelledby="dc-requery-title">
+                  <div className={styles.requeryHeading}>
+                    <h3 id="dc-requery-title">Autorizar una nueva consulta</h3>
+                    {requery?.authorization ? (
+                      <StatusPill tone={requery.authorization.status === "AVAILABLE" ? "positive" : "neutral"}>
+                        {requery.authorization.status === "AVAILABLE" ? "Disponible"
+                          : requery.authorization.status === "USED" ? "Utilizada" : "Vencida"}
+                      </StatusPill>
+                    ) : null}
+                  </div>
+                  {!requery ? (
+                    lookupResult.earlyRequeryError ? (
+                      <p role="alert" className={styles.fieldError}>{lookupResult.earlyRequeryError}</p>
+                    ) : <p className={styles.requeryDescription}>No hay una nueva consulta individual disponible para esta cédula.</p>
+                  ) : (
+                    <>
+                      <p className={styles.requeryDescription}>Una sola consulta adicional para esta cédula durante la vigencia original, hasta el {dateTime(requery.expiresAt)}. La consulta anterior conservará su resultado e historial.</p>
+                      {requery.authorization ? (
+                        <div ref={requeryAuthorizationRef} role="status" tabIndex={-1} className={styles.eligibility}
+                          data-tone={requery.authorization.status === "AVAILABLE" ? "positive" : "neutral"}>
+                          {requery.authorization.status === "AVAILABLE" ? <CircleCheckBig size={20} aria-hidden="true" /> : <ShieldCheck size={20} aria-hidden="true" />}
+                          <div>
+                            <strong>{requery.authorization.status === "AVAILABLE" ? "Nueva consulta habilitada"
+                              : requery.authorization.status === "USED" ? "Autorización utilizada" : "Autorización vencida"}</strong>
+                            <p>Autorizada el {dateTime(requery.authorization.authorizedAt)}. Vence el {dateTime(requery.authorization.expiresAt)}.</p>
+                            {requery.authorization.status === "AVAILABLE" ? (
+                              <p>{requery.authorization.targetSolicitudId ? `Retoma la solicitud #${requery.authorization.targetSolicitudId}. `
+                                : requery.requiresNewSolicitud ? "Crea una solicitud nueva. " : "Retoma la solicitud original. "}
+                                El asesor debe verificar la identidad y obtener un consentimiento nuevo antes de realizar la consulta. La consulta consumirá el cupo normal.</p>
+                            ) : requery.authorization.status === "USED" ? (
+                              <p>El intento adicional quedó reservado{requery.authorization.targetSolicitudId || requery.draftId ? ` en la solicitud #${requery.authorization.targetSolicitudId || requery.draftId}` : ""}.</p>
+                            ) : <p>El plazo de autorización terminó.</p>}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className={styles.eligibility} data-tone={requery.eligible ? "warning" : "neutral"}>
+                          <LockKeyholeOpen size={20} aria-hidden="true" />
+                          <div>
+                            <strong>{requery.eligible ? "Puede autorizarse una nueva consulta" : "Nueva consulta individual no disponible"}</strong>
+                            <p>{requery.eligibilityMessage}</p>
+                            {requery.eligible ? <p>{requery.requiresNewSolicitud ? "El asesor deberá crear una solicitud nueva." : requery.draftId ? `El asesor deberá retomar la solicitud #${requery.draftId}.` : "El asesor deberá retomar la solicitud original."}</p> : null}
+                          </div>
+                        </div>
+                      )}
+                      {requery.eligible && !requery.authorization ? (
+                        <form className={styles.requeryForm} onSubmit={prepareRequery} noValidate>
+                          <label htmlFor="dc-requery-reason">Motivo de la nueva consulta</label>
+                          <textarea id="dc-requery-reason" className="fp-ui-input" value={requeryReason}
+                            onChange={event => { setRequeryReason(event.target.value); setRequeryError(""); }}
+                            minLength={10} maxLength={300} rows={3} disabled={mutationBusy || confirmationOpen}
+                            aria-invalid={Boolean(requeryError)}
+                            aria-describedby={requeryError ? "dc-requery-help dc-requery-error" : "dc-requery-help"} />
+                          <p id="dc-requery-help" className={styles.fieldHelp}>Entre 10 y 300 caracteres. El motivo, tu usuario y la fecha quedarán registrados.</p>
+                          <label className={styles.rejectionAcknowledgement}>
+                            <input id="dc-requery-identity" type="checkbox" checked={requeryIdentityVerified}
+                              onChange={event => { setRequeryIdentityVerified(event.target.checked); setRequeryError(""); }}
+                              disabled={mutationBusy || confirmationOpen} />
+                            <span>Verifiqué la cédula y el primer apellido del titular. El asesor deberá obtener un consentimiento nuevo antes de consultar.</span>
+                          </label>
+                          <label className={styles.rejectionAcknowledgement}>
+                            <input id="dc-requery-risk" type="checkbox" checked={requeryRisk}
+                              onChange={event => { setRequeryRisk(event.target.checked); setRequeryError(""); }}
+                              disabled={mutationBusy || confirmationOpen} />
+                            <span>Acepto que se autorice un único intento que puede generar un nuevo cobro y consumirá el cupo normal.</span>
+                          </label>
+                          {requeryError ? <p id="dc-requery-error" role="alert" className={styles.fieldError}>{requeryError}</p> : null}
+                          <Button type="submit" disabled={mutationBusy || confirmationOpen}>
+                            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                            Revisar nueva consulta
+                          </Button>
+                        </form>
+                      ) : null}
+                    </>
+                  )}
+                </section>
+              ) : null}
+
               <div className={styles.authorization}>
                 <div
                   id="tx06-action-help"
@@ -824,10 +1041,12 @@ export default function Tx06ReleaseConsole({
                   <div><strong>
                     {lookupResult.alreadyAuthorized
                       ? "Nuevo intento ya autorizado"
+                      : activeRequery
+                        ? "Hay una autorización individual disponible"
                       : lookupResult.eligible
                         ? "Puede autorizarse un nuevo intento"
-                        : "Esta consulta no puede liberarse"}
-                  </strong><p>{lookupResult.eligibilityMessage}</p></div>
+                        : "Esta consulta no permite una liberación técnica"}
+                  </strong><p>{activeRequery ? "La autorización individual permite un intento adicional durante su vigencia." : lookupResult.eligibilityMessage}</p></div>
                 </div>
 
                 {canAuthorize ? (
@@ -975,6 +1194,17 @@ export default function Tx06ReleaseConsole({
         busy={authorizing}
         onCancel={cancelConfirmation}
         onConfirm={() => void authorizeRetry()}
+      />
+      <ConfirmDialog
+        open={Boolean(pendingRequery)}
+        title="Autorizar una nueva consulta DataCrédito"
+        description={pendingRequery
+          ? `Vas a habilitar ${pendingRequery.documentLabel} para una sola consulta adicional, como máximo hasta el ${dateTime(pendingRequery.expiresAt)}. Motivo registrado: ${pendingRequery.reason}. ${pendingRequery.requiresNewSolicitud ? "El asesor deberá crear una solicitud nueva. " : pendingRequery.draftId ? `El asesor deberá retomar la solicitud #${pendingRequery.draftId}. ` : "El asesor deberá retomar la solicitud original. "}La próxima consulta requiere el consentimiento nuevo del titular y consumirá cupo normal; puede generar un nuevo cobro. La consulta anterior conserva su resultado. Esta autorización no realiza una consulta al proveedor.`
+          : "Confirma la autorización individual y la aceptación del posible nuevo cobro."}
+        confirmLabel="Autorizar una nueva consulta"
+        busy={authorizingRequery}
+        onCancel={cancelRequery}
+        onConfirm={() => void authorizeRequery()}
       />
       <ConfirmDialog
         open={Boolean(pendingRejection)}
