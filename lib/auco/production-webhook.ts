@@ -121,6 +121,10 @@ function notice(raw: string): AucoNotice | null {
     const clean = finished === true && quiet &&
       (body.message == null || body.message === "") && body.errorMessages == null;
     eventKey = clean ? manualFaceKey(processHash) : sha("finser.auco.manual-face-alert.v1:" + processHash);
+  } else if (!face && processHash && (status === "REJECT" || status === "REJECTED") &&
+      (flagged || body.alert != null || !empty(body.alerts) || !empty(signals))) {
+    // An adverse signal must survive deduplication against an earlier rejection.
+    eventKey = sha(JSON.stringify(["finser.auco.rejected-document-alert.v1",processHash,status,participant]));
   } else {
     eventKey = sha(JSON.stringify(["auco-v1", kind, processHash ?? sha(raw), status, finished, participant, needsReview]));
   }

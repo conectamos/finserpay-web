@@ -1,5 +1,5 @@
 import type { Prisma } from "@/app/generated/prisma/client";
-import { digest, openReceipt, type Row } from "./record";
+import { digest, matchesSignatureReactivation, openReceipt, type Row } from "./record";
 import { hasAlerts } from "./evidence";
 import type { readInitialAucoCreditDocument } from "./credit-close";
 
@@ -23,8 +23,10 @@ export async function originalSource(db: Db, creditId: number, initial: Initial)
   if (!receipt.original || digest(Buffer.from(receipt.original.bytes, "base64")) !== receipt.original.sha ||
       !receipt.signed || receipt.signed.bytes !== initial.signedDocumentBase64 ||
       !receipt.face || !receipt.identityAt || !receipt.signature ||
-      ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture || receipt.folioRedirect) &&
-        await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect))) throw Error("AUCO_SOURCE");
+      (receipt.signatureReactivation && !matchesSignatureReactivation(row,receipt)) ||
+      ((receipt.faceRestart?.technicalBlockKey || receipt.faceRestart?.additionalCapture || receipt.faceRestart?.mixedCapture ||
+        receipt.folioRedirect || receipt.signatureReactivation) &&
+        await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices))) throw Error("AUCO_SOURCE");
   return { row, receipt, original: receipt.original };
 }
 

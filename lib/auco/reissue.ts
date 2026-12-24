@@ -152,7 +152,8 @@ async function advance(ctx:Context, operation:Operation, reserve?:(receipt: Rece
       if(!reserve || state!=="FACE_RESERVED")throw new ReissueError(stale);
       return reserve(data);
     },
-    alerted:async row=>await hasAlerts(prisma,source.row,source.receipt.faceRestart,source.receipt.folioRedirect) || await hasAlerts(prisma,row),
+    alerted:async row=>await hasAlerts(prisma,source.row,source.receipt.faceRestart,source.receipt.folioRedirect,
+      source.receipt.administrativeFace,source.receipt.signatureReactivation?.notices) || await hasAlerts(prisma,row),
     verify:verifyAucoPdf,
   });
 }

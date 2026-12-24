@@ -15,6 +15,7 @@ const record = await load("auco/record");
 const contract = await load("credit-amortization-contract");
 const evidence = await load("auco/evidence");
 const flow = await load("auco/flow");
+const {aucoRequestJoin} = await load("auco/solicitud-state");
 const { calculateFrenchAmortization } = await load("credit-amortization");
 const source = readFileSync(new URL("../lib/auco/document-recovery.ts", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: {
@@ -209,6 +210,97 @@ test("conciliación del mismo folio en revisión con PostgreSQL efímero y AUCO 
     const saved=await processRow();
     assert.equal(record.openReceipt(saved).recheckedBy,27);
     assert.equal(saved.docHash,row.docHash);
+  });
+
+  await t.test("la firma reactivada conserva ambos rechazos y permite continuar solo con el mismo PDF verificado", async()=>{
+    const trail={signed:true,review:false,priorRejection:true,
+      rejectedAt:identityAt+100,lastRejectedAt:identityAt+200,
+      reactivatedAt:identityAt+300,notifiedAt:identityAt+400,readAt:identityAt+500,signedAt:identityAt+600};
+    const provider={...ports.api,
+      async getDocument(input) {
+        assert.equal(input.forReactivation,true);
+        return {...await ports.api.getDocument(input),signerStatus:"REJECT"};
+      },
+      async getRoadmap() { calls.push("roadmap"); return trail; },
+    };
+    const addRejection=async(row,status,participant)=>{
+      const eventKey=record.digest(JSON.stringify(["auco-v1","document",row.docHash,status,null,participant,true]));
+      await db.query(`INSERT INTO "AucoWebhookInbox"
+        ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+        VALUES ($1,'document',$2,$3,NULL,true,$4)`,
+        [eventKey,row.docHash,status,new Date(identityAt+250)]);
+      return eventKey;
+    };
+    const setupReactivation=async()=>{
+      const row=await setup({},"BLOCKED");
+      await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1 WHERE status='FINISH'`,
+        [record.digest(JSON.stringify(["auco-v1","document",row.docHash,"FINISH",null,"",false]))]);
+      await addRejection(row,"REJECT","");
+      await addRejection(row,"REJECTED",signature.signerId);
+      return row;
+    };
+    for (const override of [
+      {api:{...provider,getRoadmap:async()=>({signed:true,review:false,priorRejection:true,
+        rejectedAt:trail.rejectedAt,readAt:trail.readAt,signedAt:trail.signedAt})}},
+      {api:{...provider,getDocument:async()=>({status:"CREATED",signerStatus:"REJECT"})}},
+      {api:{...provider,getDocument:async input=>({...await provider.getDocument(input),url:undefined})}},
+      {api:{...provider,getDocument:async input=>({...await provider.getDocument(input),hash:"!invalid!"})}},
+      {api:{...provider,getRoadmap:async()=>({...trail,notifiedAt:trail.reactivatedAt-1})}},
+      {verify:async()=>null},
+    ]) {
+      const row=await setupReactivation();
+      assert.equal(await run(row,{api:provider,...override}),null);
+      await assertNoWrite(row);
+    }
+    {
+      const row=await setup();
+      assert.equal(await run(row,{api:{...ports.api,getDocument:async input=>({
+        ...await ports.api.getDocument(input),signerStatus:"REJECT",hash:"synthetic-final-hash",
+      })}}),null);
+      await assertNoWrite(row);
+    }
+    {
+      const row=await setupReactivation();
+      await db.exec('DELETE FROM "AucoWebhookInbox" WHERE status=\'FINISH\'');
+      assert.equal(await run(row,{api:provider}),null);
+      await assertNoWrite(row);
+    }
+    {
+      const row=await setupReactivation();
+      const result=await run(row,{api:provider,
+        verify:async()=> {
+          await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview")
+            VALUES ($1,'document',$2,'REJECT',NULL,true)`,[record.digest("alerta posterior"),row.docHash]);
+          return signedBytes;
+        },
+      });
+      assert.equal(result,null);
+      await assertNoWrite(row);
+    }
+    const row=await setupReactivation();
+    const result=await run(row,{api:provider});
+    assert.equal(result?.state,"SIGNED");
+    const saved=await processRow();
+    const receipt=record.openReceipt(saved);
+    assert.equal(saved.docHash,row.docHash);
+    assert.equal(saved.faceHash,row.faceHash);
+    assert.equal(receipt.signatureReactivation.notices.length,2);
+    assert.equal(receipt.signatureReactivation.reactivatedAt,trail.reactivatedAt);
+    assert.equal(receipt.signatureReactivation.providerSignerStatus,"REJECT");
+    assert.deepEqual(receipt.original,original);
+    assert.equal(record.matchesSignatureReactivation(saved,receipt),true);
+    assert.equal(await evidence.hasAlerts(prisma,saved),true);
+    assert.equal(await evidence.hasAlerts(prisma,saved,undefined,undefined,undefined,receipt.signatureReactivation.notices),false);
+    const notices=(await db.query(`SELECT * FROM "AucoWebhookInbox" WHERE status IN ('REJECT','REJECTED')`)).rows;
+    assert.equal(notices.length,2);
+    assert.ok(notices.every(notice=>notice.needsReview));
+    const phase=async()=> (await db.query(`SELECT auco.phase FROM "CreditoBorrador" draft
+      ${aucoRequestJoin(true,"draft",true)}`)).rows[0].phase;
+    assert.equal(await phase(),"SIGNED");
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
+      VALUES ($1,'document',$2,'REJECT',NULL,true,$3)`,[record.digest("nueva alerta"),row.docHash,new Date(receipt.signed.at+1)]);
+    assert.equal(await evidence.hasAlerts(prisma,saved,undefined,undefined,undefined,receipt.signatureReactivation.notices),true);
+    assert.equal(await phase(),"REVIEW");
   });
 
   await t.test("no puede suplir una aprobación, una firma pendiente ni una validación de integridad", async () => {
