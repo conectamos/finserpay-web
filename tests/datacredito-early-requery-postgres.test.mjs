@@ -107,7 +107,11 @@ async function fixture(t) {
     $queryRawUnsafe: async (sql, ...args) => (await client.query(sql, utcArguments(args))).rows,
     $executeRawUnsafe: async (sql, ...args) => (await client.query(sql, utcArguments(args))).rowCount,
   });
+  let beforeNextTransaction;
   const tx = async fn => {
+    const before = beforeNextTransaction;
+    beforeNextTransaction = undefined;
+    if (before) await before();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -139,7 +143,11 @@ async function fixture(t) {
     const require = name => {
       if (name === "server-only") return {};
       if (name === "@/lib/prisma") return { default: prisma };
-      if (name === "@/lib/solicitudes-storage") return { ensureSolicitudSchema: async () => {} };
+      if (name === "@/lib/solicitudes-storage") return {
+        ensureSolicitudSchema: async () => {},
+        lockSolicitudIdentityMutation: async (database, kind, value) => database.$executeRawUnsafe(
+          'SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))', `solicitud:${hash(`${kind}:${value}`)}`),
+      };
       if (name.startsWith("node:") || name === "pg") return nodeRequire(name);
       const target = name.startsWith("@/") ? path.resolve(project, name.slice(2))
         : name.startsWith(".") ? path.resolve(path.dirname(full), name) : null;
@@ -199,7 +207,8 @@ async function fixture(t) {
   const grant = async root => (await rows("DataCreditoEarlyRequeryAuthorization", 'WHERE "assessmentId"=$1', [root.id]))[0];
   const current = async root => (await rows("DataCreditoAssessment", 'WHERE id=$1', [root.id]))[0];
   return { pool, prisma, tx, migration, rows, insert, assessment, draft, lookupInput, authorizationInput,
-    reserveInput, storage, percentage, operations, grant, current };
+    reserveInput, storage, percentage, operations, grant, current,
+    beforeTransaction: callback => { beforeNextTransaction = callback; } };
 }
 
 const approval = { status: "APROBADO", score: 640, decision: "APROBADO", transactionCode: "01", errorCode: null,
@@ -529,5 +538,189 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
     assert.equal((await grant(original)).newAssessmentId, second.assessment.id);
     const attempts = await rows("DataCreditoPercentageAttempt", 'WHERE "solicitudId"=$1', [target.id]);
     assert.equal(attempts.length, 2);
+  });
+
+  // Historical non-evaluable response and subsequent open canonical request.
+  // This is the shape written by markSolicitudDataCreditoTechnicalError when
+  // a seller encounters the existing provider review block.
+  async function canonicalCase(document, { sourceReason = "DESISTIDA", targetChanges = {}, payloadChanges = {}, rootChanges = {},
+    omitSource = false, duplicateMarkers = true } = {}) {
+    let historical = await assessment(document, { platform: "IPHONE", transactionCode: "-", ...rootChanges });
+    const targetCreatedAt = new Date(historical.createdAt.getTime() + 60_000);
+    let source = omitSource ? undefined : await draft(document, historical, {
+      estado: "CERRADO", closedReason: sourceReason, closedAt: targetCreatedAt,
+      ...(sourceReason === "EXPIRADA" ? { expiresAt: targetCreatedAt } : {}),
+    });
+    if (source) {
+      [historical] = (await pool.query('UPDATE "DataCreditoAssessment" SET "percentageSolicitudId"=$2 WHERE id=$1 RETURNING *',
+        [historical.id, source.id])).rows;
+    }
+    const canonical = await draft(document, historical, {
+      dataCreditoAssessmentId: null, dataCreditoStatus: "NO_EVALUADO",
+      dataCreditoErrorCode: "ASSESSMENT_REQUIRES_REVIEW", createdAt: targetCreatedAt, updatedAt: targetCreatedAt,
+      payload: { solicitudOrigen: "DATACREDITO", clienteDocumento: document, clientePrimerApellido: "PRUEBA",
+        plataformaDispositivo: "IPHONE", wizardStep: 1, dataCreditoStatus: "NO_EVALUADO",
+        dataCreditoErrorCode: "ASSESSMENT_REQUIRES_REVIEW", ...payloadChanges }, ...targetChanges,
+    });
+    if (source && sourceReason === "DUPLICADA" && duplicateMarkers) {
+      [source] = (await pool.query(`UPDATE "CreditoBorrador" SET payload=payload||jsonb_build_object(
+        'supersededBySolicitudId',$2::integer,'supersededByUserId',$3::integer,'supersededBySellerId',$4::integer,
+        'supersededReason','SAME_OWNER_LOWER_PRIORITY') WHERE id=$1 RETURNING *`,
+        [source.id, canonical.id, canonical.usuarioId, canonical.vendedorId])).rows;
+    }
+    return { historical, source, canonical };
+  }
+
+  await t.test("la solicitud canónica única de revisión retoma la cédula con autorización ligada a su id", async () => {
+    for (const [i, sourceReason] of ["DESISTIDA", "DUPLICADA", "EXPIRADA"].entries()) {
+      const document = `90000007${i}`;
+      const surname = i === 0 ? "CORREGIDO" : "PRUEBA";
+      const { historical, source, canonical } = await canonicalCase(document, {
+        sourceReason, payloadChanges: { clientePrimerApellido: surname },
+      });
+      await f.insert("AucoFactoryProcess", { draftId: canonical.id, state: "READY", revision: 0 });
+      const candidate = await operations.lookupEarlyRequery(lookupInput(document));
+      assert.equal(candidate.assessmentId, historical.id);
+      assert.equal(candidate.eligible, true, sourceReason);
+      assert.equal(candidate.requiresNewSolicitud, false);
+      assert.equal(candidate.draftId, canonical.id);
+      const input = authorizationInput(document, historical);
+      const result = await operations.authorizeEarlyRequery(input);
+      assert.equal(result.authorization.status, "AVAILABLE");
+      assert.equal(result.authorization.targetSolicitudId, canonical.id);
+      assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [source.id]), [source]);
+      const retired = await current(historical);
+      assert.equal(retired.expiresAt.toISOString(), result.authorization.authorizedAt);
+      assert.deepEqual({ ...retired, expiresAt: historical.expiresAt }, historical);
+      const [reset] = await rows("CreditoBorrador", 'WHERE id=$1', [canonical.id]);
+      assert.equal(reset.estado, "ABIERTO");
+      assert.equal(reset.currentStep, 1);
+      assert.equal(reset.dataCreditoStatus, "PENDING");
+      assert.equal(reset.dataCreditoErrorCode, "ASSESSMENT_RETRY_AUTHORIZED");
+      assert.equal(reset.dataCreditoAssessmentId, null);
+      assert.equal(reset.payload.clientePrimerApellido, surname);
+      assert.equal((await grant(historical)).consumedAt, null);
+      const wrong = await storage.reserveDataCreditoAssessment(reserveInput(document, source));
+      assert.notEqual(wrong.kind, "CREATED");
+      assert.equal((await grant(historical)).consumedAt, null);
+      const reservation = await storage.reserveDataCreditoAssessment(reserveInput(document, canonical, {
+        ...storage.buildDataCreditoIdentityHashes({ documentNumber: document, firstSurname: surname }),
+      }));
+      assert.equal(reservation.kind, "CREATED");
+      assert.equal((await grant(historical)).consumedSolicitudId, canonical.id);
+      assert.equal((await grant(historical)).newAssessmentId, reservation.assessment.id);
+      assert.ok(reservation.assessment.consentAt > historical.consentAt);
+      assert.equal((await current(historical)).surnameHash, historical.surnameHash);
+      if (surname !== "PRUEBA") assert.notEqual(reservation.assessment.surnameHash, historical.surnameHash);
+      assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [source.id]), [source]);
+    }
+  });
+
+  await t.test("una canónica sólo es liberable si conserva dueño, identidad, etapa y trazabilidad segura", async () => {
+    const blocked = [
+      { targetChanges: { usuarioId: 10, vendedorId: 6, sedeId: 20 } },
+      { targetChanges: { vendedorId: 6 } },
+      { targetChanges: { plataforma: "ANDROID" } },
+      { targetChanges: { currentStep: 2 } },
+      { payloadChanges: { wizardStep: 2 } },
+      { targetChanges: { imei: "TEST-ONLY" } },
+      { payloadChanges: { clientePrimerApellido: "" } },
+      { payloadChanges: { clienteDocumento: "900000999" } },
+      { targetChanges: { dataCreditoErrorCode: "EVALUATION_ERROR" } },
+      { payloadChanges: { dataCreditoErrorCode: "EVALUATION_ERROR" } },
+      { targetChanges: { dataCreditoStatus: "PENDING" } },
+      { sourceReason: "FINALIZADA" },
+      { sourceReason: "DUPLICADA", duplicateMarkers: false },
+      { omitSource: true },
+      { rootChanges: approval },
+      { targetChanges: { createdAt: new Date(Date.now() - 2 * 86400000) } },
+    ];
+    for (const [i, changes] of blocked.entries()) {
+      const document = String(900000080 + i);
+      const { historical, canonical } = await canonicalCase(document, changes);
+      assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).eligible, false, `caso ${i}`);
+      await assert.rejects(operations.authorizeEarlyRequery(authorizationInput(document, historical)));
+      assert.equal(await grant(historical), undefined);
+      assert.deepEqual(await current(historical), historical);
+      assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [canonical.id]), [canonical]);
+    }
+    for (const [i, proof] of ["extraDraft", "advancedAuco", "activeVeriff", "priorAssessment"].entries()) {
+      const document = String(900000100 + i);
+      const { historical, canonical } = await canonicalCase(document);
+      if (proof === "extraDraft") await draft(document, historical, { dataCreditoAssessmentId: null,
+        payload: { ...canonical.payload } });
+      if (proof === "advancedAuco") await f.insert("AucoFactoryProcess", { draftId: canonical.id, state: "READY", revision: 1 });
+      if (proof === "activeVeriff") await f.insert("VeriffIdentityValidation", { draftId: canonical.id });
+      if (proof === "priorAssessment") {
+        const before = new Date(historical.createdAt.getTime() - 16 * 86400000);
+        await assessment(document, { platform: "IPHONE", transactionCode: "-", percentageSolicitudId: canonical.id,
+          createdAt: before, updatedAt: before, consentAt: before,
+          expiresAt: new Date(before.getTime() + 15 * 86400000) });
+      }
+      assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).eligible, false, proof);
+      await assert.rejects(operations.authorizeEarlyRequery(authorizationInput(document, historical)));
+      assert.equal(await grant(historical), undefined);
+      assert.deepEqual(await current(historical), historical);
+    }
+  });
+
+  await t.test("si desaparece la canónica entre la vista previa y la transacción, la autorización se cancela", async () => {
+    const document = "900000120";
+    const { historical, source, canonical } = await canonicalCase(document);
+    assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).draftId, canonical.id);
+    // Simulate another committed operation after the service preview, before its
+    // transactional locks are acquired. The service must revalidate the target.
+    f.beforeTransaction(() => pool.query(`UPDATE "CreditoBorrador" SET estado='CERRADO',"closedReason"='DESISTIDA',
+      "closedAt"=now() WHERE id=$1`, [canonical.id]));
+    await assert.rejects(operations.authorizeEarlyRequery(authorizationInput(document, historical)),
+      error => error.code === "STATE_CHANGED");
+    assert.deepEqual(await current(historical), historical);
+    assert.equal(await grant(historical), undefined);
+    assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [source.id]), [source]);
+    assert.equal((await rows("CreditoBorrador", 'WHERE id=$1', [canonical.id]))[0].estado, "CERRADO");
+  });
+
+  await t.test("la canónica WAITING conserva el porcentaje configurado y sólo consume si se reserva una consulta", async () => {
+    for (const [i, queryPercentage] of [0, 100].entries()) {
+      const document = String(900000110 + i);
+      const { historical, source, canonical } = await canonicalCase(document);
+      const reserve = reserveInput(document, canonical, { percentageControlled: true });
+      const identity = { ...reserve, actorUserId: canonical.usuarioId };
+      await pool.query('UPDATE "DataCreditoPercentageControl" SET "queryPercentage"=$1,version=$2,"sequenceVersion"=$2 WHERE "allyId"=1',
+        [queryPercentage, i + 2]);
+      await f.tx(async db => {
+        const intake = await f.percentage.readPercentageIntake(db, identity, 90);
+        assert.equal(intake.active, true);
+        await db.$executeRawUnsafe('UPDATE "CreditoBorrador" SET "percentageContext"=$2::jsonb WHERE id=$1', canonical.id, JSON.stringify(intake));
+        await f.percentage.capturePercentageSettings(db, canonical.id, identity, intake);
+        // The technical response marks the snapshot without assigning a slot.
+        await db.$executeRawUnsafe(`UPDATE "DataCreditoPercentageDecision" SET result='NO_EVALUADO',
+          reason='ASSESSMENT_REQUIRES_REVIEW' WHERE "solicitudId"=$1 AND decision='WAITING'`, canonical.id);
+      });
+      const [waiting] = await rows("DataCreditoPercentageDecision", 'WHERE "solicitudId"=$1', [canonical.id]);
+      assert.equal(waiting.decision, "WAITING");
+      assert.equal(waiting.assessmentId, null);
+      assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).eligible, true);
+      const authorization = await operations.authorizeEarlyRequery(authorizationInput(document, historical));
+      assert.equal(authorization.authorization.targetSolicitudId, canonical.id);
+      assert.deepEqual(await rows("DataCreditoPercentageDecision", 'WHERE "solicitudId"=$1', [canonical.id]), [waiting]);
+      const quotasBefore = await rows("DataCreditoDailyQuotaUsage", 'ORDER BY "allyId","businessDate"');
+      const reservation = await storage.reserveDataCreditoAssessment(reserve);
+      const [decision] = await rows("DataCreditoPercentageDecision", 'WHERE "solicitudId"=$1', [canonical.id]);
+      if (queryPercentage === 0) {
+        assert.equal(reservation.kind, "PERCENTAGE_REJECTED");
+        assert.equal(decision.decision, "REJECT");
+        assert.equal((await grant(historical)).consumedAt, null);
+        assert.equal((await rows("DataCreditoPercentageAttempt", 'WHERE "solicitudId"=$1', [canonical.id])).length, 0);
+        assert.deepEqual(await rows("DataCreditoDailyQuotaUsage", 'ORDER BY "allyId","businessDate"'), quotasBefore);
+      } else {
+        assert.equal(reservation.kind, "CREATED");
+        assert.equal(reservation.tracked, true);
+        assert.equal(decision.decision, "QUERY");
+        assert.equal((await grant(historical)).newAssessmentId, reservation.assessment.id);
+        assert.equal((await grant(historical)).consumedSolicitudId, canonical.id);
+      }
+      assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [source.id]), [source]);
+    }
   });
 });

@@ -713,8 +713,12 @@ historial y consumo. La autorización queda registrada de manera independiente.
 
 Los créditos vinculados, las evaluaciones reservadas o consumidas y las
 solicitudes con operaciones avanzadas impiden la liberación. Una solicitud
-abierta compatible puede volver a pedir la consulta en el primer paso. Una
-solicitud cerrada exige crear una nueva. La siguiente consulta requiere que el
+abierta compatible puede volver a pedir la consulta en el primer paso. Si la
+solicitud original está cerrada, se puede retomar la única solicitud canónica
+ya abierta por revisión de esa respuesta no evaluable, previa comprobación de
+su identidad, titularidad, trazabilidad del cierre y ausencia de nuevos intentos.
+En los demás casos elegibles con solicitud cerrada debe crearse una nueva.
+La siguiente consulta requiere que el
 asesor obtenga nuevamente el consentimiento del titular y realice el envío
 manual; se aplican los controles de cupo y el filtro porcentual vigentes. La
 autorización se consume en la reserva de la nueva evaluación, dentro de la

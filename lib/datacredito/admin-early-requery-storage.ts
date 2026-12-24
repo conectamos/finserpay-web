@@ -3,9 +3,9 @@ import "server-only";
 import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
 import { lockSolicitudOperationMutation } from "@/lib/firmaseguro-storage";
-import { ensureSolicitudSchema } from "@/lib/solicitudes-storage";
+import { ensureSolicitudSchema, lockSolicitudIdentityMutation } from "@/lib/solicitudes-storage";
 import {
-  ensureDataCreditoSchema, hmacDataCreditoValue, isDataCreditoAuditConfigured,
+  ensureDataCreditoSchema, hmacDataCreditoValue, isDataCreditoAuditConfigured, normalizeDataCreditoSurname,
   type DataCreditoAssessmentRow,
 } from "./storage";
 import { earlyRequerySchemaReady, type EarlyRequeryAuthorizationRow } from "./early-requery-storage";
@@ -20,10 +20,16 @@ type Draft = {
   id: number; estado: string; closedReason: string | null; currentStep: number;
   linkedAssessmentId: string | null; linked: boolean; documentMatches: boolean; platform: string;
   userId: number; sellerId: number | null; sedeId: number; aliadoId: number | null;
-  expiresAt: Date; protected: boolean;
+  createdAt: Date; expiresAt: Date; protected: boolean;
+  status: string | null; errorCode: string | null;
+  payloadOrigin: string | null; payloadStatus: string | null; payloadErrorCode: string | null;
+  payloadDocumentMatches: boolean; payloadPlatform: string | null; firstSurname: string | null;
+  supersededBySolicitudId: string | null; supersededByUserId: string | null;
+  supersededBySellerId: string | null; supersededSellerKnown: boolean; supersededReason: string | null;
+  priorInquiry: boolean;
   percentageControlled: boolean; percentageDecision: string | null; percentageResult: string | null;
   percentageAssessmentId: string | null; percentageAuthorizationSourceId: number | null;
-  percentageAttemptFinal: boolean;
+  percentageReason: string | null; percentageAttemptFinal: boolean; percentageOwnerMatches: boolean;
 };
 
 export type EarlyRequeryCandidate = {
@@ -55,6 +61,8 @@ function fail(code: string, status: number, message: string): never {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CLOSED_REASONS = new Set(["DESISTIDA", "DESISTIDO", "RECHAZADA", "RECHAZADO"]);
+const RELEASED_CLOSED_REASONS = new Set(["DESISTIDA", "DESISTIDO", "EXPIRADA_15_DIAS", "EXPIRADA"]);
+const REVIEW_ERROR = "ASSESSMENT_REQUIRES_REVIEW";
 
 function scope(input: LookupInput) {
   if (typeof input.documentNumber !== "string" || !/^\d{3,13}$/.test(input.documentNumber.trim())) {
@@ -128,6 +136,15 @@ async function loadAssessmentState(db: Database, input: Scope, lock = false) {
       regexp_replace(COALESCE(d."clienteDocumento",''),'[^0-9]','','g')=$1 AS "documentMatches",
       UPPER(COALESCE(NULLIF(d.plataforma,''),NULLIF(d.payload->>'plataformaDispositivo',''))) AS platform,
       d."usuarioId" AS "userId",d."vendedorId" AS "sellerId",d."sedeId",s."aliadoId",
+      d."createdAt",d."dataCreditoStatus" AS status,d."dataCreditoErrorCode" AS "errorCode",
+      d.payload->>'solicitudOrigen' AS "payloadOrigin",d.payload->>'dataCreditoStatus' AS "payloadStatus",
+      d.payload->>'dataCreditoErrorCode' AS "payloadErrorCode",d.payload->>'clientePrimerApellido' AS "firstSurname",
+      UPPER(NULLIF(d.payload->>'plataformaDispositivo','')) AS "payloadPlatform",
+      regexp_replace(COALESCE(d.payload->>'clienteDocumento',''),'[^0-9]','','g')=$1 AS "payloadDocumentMatches",
+      d.payload->>'supersededBySolicitudId' AS "supersededBySolicitudId",
+      d.payload->>'supersededByUserId' AS "supersededByUserId",d.payload->>'supersededBySellerId' AS "supersededBySellerId",
+      COALESCE(d.payload ? 'supersededBySellerId',false) AS "supersededSellerKnown",
+      d.payload->>'supersededReason' AS "supersededReason",
       COALESCE(d."expiresAt",d."createdAt"+interval '15 days') AS "expiresAt",
       (d."creditoId" IS NOT NULL OR d."creditRiskExceptionId" IS NOT NULL
         OR NULLIF(to_jsonb(d)->>'manualSaleAuthorizationId','') IS NOT NULL
@@ -138,12 +155,24 @@ async function loadAssessmentState(db: Database, input: Scope, lock = false) {
         OR NULLIF(btrim(d.payload->>'deviceUid'),'') IS NOT NULL
         OR NULLIF(d.payload->>'administrativeRejectionId','') IS NOT NULL
         OR NULLIF(d.payload->>'veriffValidationId','') IS NOT NULL
+        OR NULLIF(d.payload->>'creditRiskExceptionId','') IS NOT NULL OR NULLIF(d.payload->>'manualSaleAuthorizationId','') IS NOT NULL
+        OR d.payload->>'creditAuthorizationSource'='INTERNAL_EXCEPTION'
+        OR d.payload->>'contratoAceptado'='true' OR d.payload->>'pagareAceptado'='true' OR d.payload->>'cartaAceptada'='true'
+        OR EXISTS (SELECT 1 FROM unnest(ARRAY['firmaSeguroDraftFolio','firmaSeguroReissueProcessUuid','financialTermsSeal',
+          'contratoSelfieDataUrl','contratoCedulaFrenteDataUrl','contratoCedulaRespaldoDataUrl','iphoneSelfieCedulaDataUrl',
+          'contratoFotoDataUrl','cedulaFrenteDataUrl','cedulaRespaldoDataUrl','fotoEntregaDataUrl','fotoRemisionDataUrl']) AS evidence(key)
+          WHERE NULLIF(btrim(d.payload->>evidence.key),'') IS NOT NULL)
         OR COALESCE(d.payload->>'wizardStep','1')<>'1'
         OR (d."dataCreditoAssessmentId" IS NOT NULL AND NULLIF(d.payload->>'dataCreditoAssessmentId','') IS NOT NULL
-          AND d."dataCreditoAssessmentId"::text<>d.payload->>'dataCreditoAssessmentId')) AS protected,
+          AND d."dataCreditoAssessmentId"::text<>d.payload->>'dataCreditoAssessmentId')) IS TRUE AS protected,
+      (EXISTS(SELECT 1 FROM "DataCreditoAssessment" a WHERE a."percentageSolicitudId"=d.id)
+        OR EXISTS(SELECT 1 FROM "DataCreditoPercentageAttempt" attempt WHERE attempt."solicitudId"=d.id)
+        OR EXISTS(SELECT 1 FROM "DataCreditoPercentageAuthorization" grant_record WHERE grant_record."targetSolicitudId"=d.id)) AS "priorInquiry",
       COALESCE(d."percentageContext"->>'active'='true',false) AS "percentageControlled",
-      p.decision AS "percentageDecision",p.result AS "percentageResult",p."assessmentId"::text AS "percentageAssessmentId",
+      p.decision AS "percentageDecision",p.result AS "percentageResult",p.reason AS "percentageReason",p."assessmentId"::text AS "percentageAssessmentId",
       p."authorizationSourceSolicitudId" AS "percentageAuthorizationSourceId",
+      (p."allyId"=s."aliadoId" AND p."sedeId"=d."sedeId" AND p."userId"=d."usuarioId"
+        AND p."sellerId" IS NOT DISTINCT FROM d."vendedorId" AND p.environment=$4 AND p."documentHash"=$5) IS TRUE AS "percentageOwnerMatches",
       (EXISTS(SELECT 1 FROM "DataCreditoPercentageAttempt" t WHERE t."solicitudId"=d.id
         AND t."assessmentId"=p."assessmentId" AND t.result=p.result AND t.result IN ('NO_EVALUADO','APROBADO','RECHAZADO'))
         AND NOT EXISTS(SELECT 1 FROM "DataCreditoPercentageAttempt" t WHERE t."solicitudId"=d.id AND t.result='PENDING')) AS "percentageAttemptFinal"
@@ -152,9 +181,10 @@ async function loadAssessmentState(db: Database, input: Scope, lock = false) {
     WHERE d."dataCreditoAssessmentId"::text IN (SELECT jsonb_array_elements_text($2::jsonb))
       OR d.payload->>'dataCreditoAssessmentId' IN (SELECT jsonb_array_elements_text($2::jsonb))
       OR d.id::text IN (SELECT jsonb_array_elements_text($3::jsonb))
-      OR (d.estado='ABIERTO' AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>CURRENT_TIMESTAMP
+      OR (d.estado='ABIERTO' AND (COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>CURRENT_TIMESTAMP
+        OR NULLIF(to_jsonb(d)->>'identitySigningReachedAt','') IS NOT NULL OR NULLIF(to_jsonb(d)->>'withdrawalRequestedAt','') IS NOT NULL)
         AND regexp_replace(COALESCE(d."clienteDocumento",''),'[^0-9]','','g')=$1)
-    ORDER BY d.id ${lock ? "FOR UPDATE OF d" : ""}`, input.documentNumber, familyIds, sourceDraftIds);
+    ORDER BY d.id ${lock ? "FOR UPDATE OF d" : ""}`, input.documentNumber, familyIds, sourceDraftIds, input.providerEnvironment, input.documentHash);
   const [authorization] = await db.$queryRawUnsafe<EarlyRequeryAuthorizationRow[]>(`
     SELECT * FROM "DataCreditoEarlyRequeryAuthorization" WHERE "documentHash"=$1 AND "providerEnvironment"=$2
       AND ("assessmentId"=$3::uuid OR "authorizedAt">$4::timestamp-interval '15 days')
@@ -172,30 +202,79 @@ async function loadAssessmentState(db: Database, input: Scope, lock = false) {
         OR m."solicitudId"::text IN (SELECT jsonb_array_elements_text($3::jsonb)))
       OR EXISTS (SELECT 1 FROM "FirmaSeguroProcess" f WHERE f."draftId"::text IN (SELECT jsonb_array_elements_text($3::jsonb)))
       OR EXISTS (SELECT 1 FROM "VeriffIdentityValidation" v WHERE v."draftId"::text IN (SELECT jsonb_array_elements_text($3::jsonb)))
-    ) AS blocked`, familyIds, root.id, JSON.stringify(drafts.filter(d => d.linked).map(d => d.id)));
-  const [tables] = await db.$queryRawUnsafe<Array<{ aucoExists: boolean; paidCaseExists: boolean }>>(`
+    ) AS blocked`, familyIds, root.id, JSON.stringify(drafts.map(d => d.id)));
+  const [tables] = await db.$queryRawUnsafe<Array<{ aucoExists: boolean; paidCaseExists: boolean; dispatchExists: boolean }>>(`
     SELECT to_regclass('"AucoFactoryProcess"') IS NOT NULL AS "aucoExists",
-      to_regclass('"PaidCreditCaseAuthorization"') IS NOT NULL AS "paidCaseExists"`);
-  const draftIds = JSON.stringify(drafts.filter(d => d.linked).map(d => d.id));
+      to_regclass('"PaidCreditCaseAuthorization"') IS NOT NULL AS "paidCaseExists",
+      to_regclass('"FirmaSeguroDraftDispatch"') IS NOT NULL AS "dispatchExists"`);
+  const draftIds = JSON.stringify(drafts.map(d => d.id));
   // A READY AUCO assignment is initialized at draft creation. Once identity or
   // signature work has started, the entire family must stay authoritative.
   const [auco] = tables?.aucoExists ? await db.$queryRawUnsafe<Array<{ blocked: boolean }>>(`
     SELECT EXISTS (SELECT 1 FROM "AucoFactoryProcess" a WHERE a."draftId"::text IN (SELECT jsonb_array_elements_text($1::jsonb))
-      AND (a.state<>'READY' OR a.revision<>0 OR a."faceHash" IS NOT NULL OR a."docHash" IS NOT NULL)) AS blocked`, draftIds) : [];
+      AND (a.state<>'READY' OR a.revision<>0 OR a."faceHash" IS NOT NULL OR a."docHash" IS NOT NULL
+        OR NULLIF(to_jsonb(a)->>'ticketHash','') IS NOT NULL OR NULLIF(to_jsonb(a)->>'mobileHash','') IS NOT NULL
+        OR NULLIF(to_jsonb(a)->>'sealed','') IS NOT NULL)) AS blocked`, draftIds) : [];
   const [paidCase] = tables?.paidCaseExists ? await db.$queryRawUnsafe<Array<{ blocked: boolean }>>(`
     SELECT EXISTS (SELECT 1 FROM "PaidCreditCaseAuthorization" a WHERE a."rootAssessmentId"=$1::uuid
       OR a."assessmentId"::text IN (SELECT jsonb_array_elements_text($2::jsonb))
       OR a."solicitudId"::text IN (SELECT jsonb_array_elements_text($3::jsonb))) AS blocked`, root.id, familyIds, draftIds) : [];
+  const [dispatch] = tables?.dispatchExists ? await db.$queryRawUnsafe<Array<{ blocked: boolean }>>(`
+    SELECT EXISTS (SELECT 1 FROM "FirmaSeguroDraftDispatch" f WHERE f."draftId"::text IN (SELECT jsonb_array_elements_text($1::jsonb))) AS blocked`, draftIds) : [];
+  // The normal resume path also considers an earlier, non-released closed
+  // request a blocker. Do not authorize a replacement that cannot be resumed.
+  const [closedBlocker] = drafts.some(d => !d.linked) ? await db.$queryRawUnsafe<Array<{ blocked: boolean }>>(`
+    SELECT EXISTS(SELECT 1 FROM "CreditoBorrador" d WHERE d.estado='CERRADO' AND d."creditoId" IS NULL
+      AND regexp_replace(COALESCE(d."clienteDocumento",''),'[^0-9]','','g')=$1
+      AND (d."dataCreditoAssessmentId" IS NOT NULL OR UPPER(COALESCE(d.payload->>'solicitudOrigen',''))='DATACREDITO'
+        OR NULLIF(d.payload->>'dataCreditoStatus','') IS NOT NULL OR NULLIF(d.payload->>'dataCreditoAssessmentId','') IS NOT NULL)
+      AND COALESCE(d."closedReason",'') NOT IN ('DESISTIDA','DESISTIDO','EXPIRADA_15_DIAS','EXPIRADA','DUPLICADA')) AS blocked`, input.documentNumber) : [];
   return { now: time.now, root, family, assessments, drafts, authorization: authorization ?? null,
-    competing: competing?.blocked !== false || auco?.blocked === true || paidCase?.blocked === true };
+    competing: competing?.blocked !== false || auco?.blocked === true || paidCase?.blocked === true || dispatch?.blocked === true,
+    replacementBlocked: closedBlocker?.blocked === true };
 }
 
 type State = NonNullable<Awaited<ReturnType<typeof loadAssessmentState>>>;
 
+function sameAssessmentOwner(draft: Draft, assessment: Assessment) {
+  return draft.documentMatches && draft.platform === assessment.platform && draft.userId === assessment.userId &&
+    draft.sellerId === assessment.sellerId && draft.sedeId === assessment.sedeId && draft.aliadoId === assessment.aliadoId;
+}
+
+function duplicatePointsToTarget(source: Draft, target: Draft) {
+  return source.supersededReason === "SAME_OWNER_LOWER_PRIORITY" && source.supersededBySolicitudId === String(target.id) &&
+    source.supersededByUserId === String(target.userId) && source.supersededSellerKnown &&
+    source.supersededBySellerId === (target.sellerId === null ? null : String(target.sellerId));
+}
+
+function isNewerDraft(target: Draft, source: Draft) {
+  // Solicitudes canonicalization orders equally advanced drafts by creation, then id.
+  return target.createdAt > source.createdAt || (target.createdAt.getTime() === source.createdAt.getTime() && target.id > source.id);
+}
+
+function isUnqueriedReplacement(target: Draft, root: Assessment, family: Assessment[], now: Date) {
+  const surname = normalizeDataCreditoSurname(target.firstSurname);
+  return root.status === "NO_EVALUADO" && target.estado === "ABIERTO" && target.currentStep === 1 && target.expiresAt > now &&
+    target.createdAt >= root.createdAt && !target.linked && !target.protected && target.linkedAssessmentId === null && !target.priorInquiry &&
+    target.status === "NO_EVALUADO" && target.errorCode === REVIEW_ERROR && target.payloadOrigin === "DATACREDITO" &&
+    target.payloadStatus === "NO_EVALUADO" && target.payloadErrorCode === REVIEW_ERROR && target.payloadDocumentMatches &&
+    target.payloadPlatform === target.platform && surname.length <= 80 && /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+)*$/u.test(surname) &&
+    family.some(assessment => sameAssessmentOwner(target, assessment));
+}
+
+function replacementPercentageEligible(target: Draft) {
+  if (target.percentageAuthorizationSourceId !== null || target.percentageAssessmentId !== null || target.priorInquiry) return false;
+  if (!target.percentageControlled) return target.percentageDecision === null;
+  return target.percentageOwnerMatches && target.percentageDecision === "WAITING" &&
+    ((target.percentageResult === "NO_EVALUADO" && target.percentageReason === REVIEW_ERROR) ||
+      (target.percentageResult === null && target.percentageReason === null));
+}
+
 function candidate(state: State): EarlyRequeryCandidate {
   const { now, root, family, assessments, drafts, authorization } = state;
   const linked = drafts.filter(d => d.linked);
-  const open = linked.filter(d => d.estado === "ABIERTO");
+  const unlinked = drafts.filter(d => !d.linked);
+  const open = drafts.filter(d => d.estado === "ABIERTO");
   const target = open.length === 1 ? open[0] : null;
   const result: EarlyRequeryCandidate = {
     assessmentId: authorization?.assessmentId ?? root.id, documentLabel: `•••• ${root.documentLast4}`,
@@ -216,16 +295,39 @@ function candidate(state: State): EarlyRequeryCandidate {
       (!family.includes(a) && a.expiresAt > now && (protectedAssessment(a) || ["APROBADO", "RECHAZADO"].includes(a.status) || a.durationMs !== null)))) {
     return { ...result, eligibilityMessage: "Existe una evaluación, aprobación utilizada, crédito u otra operación vigente para esta cédula." };
   }
+  if (open.length > 1) return { ...result, eligibilityMessage: "Hay más de una solicitud abierta para esta cédula. Debe resolverse el trámite duplicado antes de liberar la consulta." };
+  if (state.competing || drafts.some(d => d.protected || d.currentStep !== 1)) {
+    return { ...result, eligibilityMessage: "Una solicitud relacionada tiene validaciones, autorizaciones o avances que impiden liberar la consulta de forma segura." };
+  }
+  if (!linked.length) return { ...result, eligibilityMessage: "No se pudo verificar la solicitud histórica que originó la consulta." };
+
+  // A seller can start a new canonical request after the old one was released.
+  // Its review error did not dispatch a query. Retain the closed evidence and
+  // bind the grant to this existing open request; do not create or reopen one.
+  const replacement = target !== null && !target.linked;
+  if (unlinked.length && (!replacement || unlinked.length !== 1 || !isUnqueriedReplacement(target, root, family, now))) {
+    return { ...result, eligibilityMessage: "La solicitud abierta no coincide con el trámite original o ya registra otro intento de consulta." };
+  }
+  if (replacement && linked.some(d => d.closedReason === "DUPLICADA" && !duplicatePointsToTarget(d, target))) {
+    return { ...result, eligibilityMessage: "La solicitud anterior figura duplicada, pero no se pudo verificar su referencia a la solicitud abierta." };
+  }
+  if (replacement && state.replacementBlocked) {
+    return { ...result, eligibilityMessage: "Hay un trámite cerrado que todavía impide retomar la solicitud abierta según los controles de la fábrica." };
+  }
   const safeDrafts = linked.length > 0 && linked.every(d => {
     const assessment = family.find(a => a.id === d.linkedAssessmentId);
-    return assessment && d.documentMatches && d.currentStep === 1 && !d.protected && d.platform === assessment.platform &&
-      d.userId === assessment.userId && d.sellerId === assessment.sellerId && d.sedeId === assessment.sedeId && d.aliadoId === assessment.aliadoId &&
-      ((d.estado === "ABIERTO" && d.expiresAt > now) || (d.estado === "CERRADO" && CLOSED_REASONS.has(d.closedReason || "")));
+    if (!assessment || !sameAssessmentOwner(d, assessment)) return false;
+    if (replacement) return d.estado === "CERRADO" && isNewerDraft(target, d) && sameAssessmentOwner(target, assessment) &&
+      (RELEASED_CLOSED_REASONS.has(d.closedReason || "") || (d.closedReason === "DUPLICADA" && duplicatePointsToTarget(d, target)));
+    return (d.estado === "ABIERTO" && d.expiresAt > now) || (d.estado === "CERRADO" && CLOSED_REASONS.has(d.closedReason || ""));
   });
-  if (state.competing || !safeDrafts || open.length > 1 || drafts.some(d => !d.linked)) {
-    return { ...result, eligibilityMessage: "Hay solicitudes relacionadas, autorizaciones o validaciones en un estado que no permite una nueva consulta segura." };
+  if (!safeDrafts) {
+    return { ...result, eligibilityMessage: "La solicitud histórica no coincide con el trámite abierto o su cierre no permite una liberación segura." };
   }
-  if (target && (target.percentageAuthorizationSourceId !== null || (!target.percentageControlled && target.percentageDecision !== null) || (target.percentageControlled &&
+  if (replacement && !replacementPercentageEligible(target)) {
+    return { ...result, eligibilityMessage: "La solicitud abierta tiene un intento o autorización porcentual incompatible con una nueva consulta." };
+  }
+  if (target && !replacement && (target.percentageAuthorizationSourceId !== null || (!target.percentageControlled && target.percentageDecision !== null) || (target.percentageControlled &&
     (!target.percentageAttemptFinal || !["QUERY", "BYPASS"].includes(target.percentageDecision || "") ||
       target.percentageAssessmentId !== target.linkedAssessmentId)))) {
     return { ...result, eligibilityMessage: "La solicitud abierta tiene una autorización porcentual individual o reutilizada. Debe resolverse su trámite antes de usar una nueva solicitud.", requiresNewSolicitud: true };
@@ -257,6 +359,7 @@ export async function authorizeEarlyRequery(input: AuthorizeInput): Promise<Earl
   return prisma.$transaction(async db => {
     // Existing seller operations take the solicitud lock before the document lock.
     for (const draft of preliminary.drafts) await lockSolicitudOperationMutation(db, draft.id);
+    await lockSolicitudIdentityMutation(db, "document", identity.documentNumber);
     await db.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtextextended($1::text,0::bigint))",
       `datacredito-document:${identity.providerEnvironment}:${identity.documentHash}`);
     await requireCentral(db, identity.actorUserId, true);
@@ -268,7 +371,7 @@ export async function authorizeEarlyRequery(input: AuthorizeInput): Promise<Earl
     const duplicateMutation = await db.$queryRawUnsafe<Array<{ exists: boolean }>>(`
       SELECT EXISTS(SELECT 1 FROM "DataCreditoEarlyRequeryAuthorization" WHERE "mutationId"=$1::uuid) AS "exists"`, mutationId);
     if (duplicateMutation[0]?.exists) fail("STATE_CHANGED", 409, "Ese identificador de operación ya fue utilizado. Vuelve a buscar la cédula.");
-    if (current.root.id !== assessmentId || current.root.id !== preliminary.root.id ||
+    if (current.root.id !== assessmentId || current.root.id !== preliminary.root.id || current.drafts.length !== preliminary.drafts.length ||
         current.drafts.some(draft => !preliminary.drafts.some(original => original.id === draft.id))) {
       fail("STATE_CHANGED", 409, "La consulta o la solicitud cambió. Vuelve a buscar la cédula.");
     }
@@ -276,6 +379,10 @@ export async function authorizeEarlyRequery(input: AuthorizeInput): Promise<Earl
     current.now = authorizationTime.now;
     const selected = candidate(current);
     if (!selected.eligible) fail("NOT_ELIGIBLE", 409, selected.eligibilityMessage);
+    const preview = candidate(preliminary);
+    if (!preview.eligible || preview.draftId !== selected.draftId || preview.requiresNewSolicitud !== selected.requiresNewSolicitud) {
+      fail("STATE_CHANGED", 409, "La solicitud que recibiría la liberación cambió. Vuelve a buscar la cédula.");
+    }
     const targetId = selected.requiresNewSolicitud ? null : selected.draftId;
     const ids = JSON.stringify(current.family.map(a => a.id));
     const retention = new Date(Math.max(current.now.getTime() + 15 * 24 * 60 * 60 * 1000,
