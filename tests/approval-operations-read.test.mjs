@@ -136,7 +136,7 @@ test("una alerta del proceso AUCO prevalece frente a FACE_PENDING en la consulta
       CREATE TABLE "AucoFactoryProcess" ("draftId" int, "state" text, "faceHash" text, "docHash" text,
         "updatedAt" timestamptz, "completedAt" timestamptz);
       CREATE TABLE "AucoWebhookInbox" ("needsReview" boolean, "processHash" text, kind text, status text,
-        finished boolean, "eventKey" text);
+        finished boolean, "eventKey" text, "receivedAt" timestamptz NOT NULL DEFAULT now());
       INSERT INTO "CreditoBorrador" ("id","estado","currentStep") VALUES (72,'ABIERTO',4);
       INSERT INTO "AucoFactoryProcess" ("draftId","state","faceHash") VALUES (72,'FACE_PENDING','face-test');
       INSERT INTO "AucoWebhookInbox" VALUES (true,'unrelated'), (false,'face-test');

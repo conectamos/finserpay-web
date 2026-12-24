@@ -286,7 +286,8 @@ test("setup SQL instala auditoría inmutable e idempotente compatible con el esq
     // The remaining setup also installs percentage controls and its assessment
     // trigger. Supply those existing parent tables in this isolated database.
     await installDb.exec(`CREATE TABLE "Aliado" ("id" INTEGER PRIMARY KEY);
-      CREATE TABLE "DataCreditoAssessment" ("id" UUID PRIMARY KEY,"status" VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+      CREATE TABLE "DataCreditoAssessment" ("id" UUID PRIMARY KEY,"reusedFromAssessmentId" UUID,
+        "documentHash" VARCHAR(64),"providerEnvironment" VARCHAR(32),"expiresAt" TIMESTAMP(3),"status" VARCHAR(24) NOT NULL DEFAULT 'PENDING',
         "offer" JSONB,"transactionCode" VARCHAR(32),"providerStatus" VARCHAR(64),"errorCode" VARCHAR(64),
         "retainedUntil" TIMESTAMP(3) NOT NULL);`);
     await installDb.exec(block);await installDb.exec(block);

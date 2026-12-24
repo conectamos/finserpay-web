@@ -522,10 +522,10 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return null;
   }
 
-  async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false):
+  async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false, confirmedContact = false):
     Promise<{ digest: string; approvedAt: number } | null> {
     if (!validFinalFaceWindow(input,contactAt,noticeAt)) return null;
-    return finalFaceEvidence(await readFace(input),input,contactAt,noticeAt,nameParts,requireCompleteCapture);
+    return finalFaceEvidence(await readFace(input),input,contactAt,noticeAt,nameParts,requireCompleteCapture,confirmedContact);
   }
 
   // The only reader permitted to observe a different WhatsApp. It still binds
@@ -536,7 +536,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const data = await readBoundFace(input);
     const phone = explicitColombianWhatsapp(data.phone);
     if (!phone || phone === input.phone) return null;
-    const proof = finalFaceEvidence(data,{...input,phone},contactAt,noticeAt,nameParts,true);
+    const proof = finalFaceEvidence(data,{...input,phone},contactAt,noticeAt,nameParts,true,true);
     return proof ? { phone, ...proof } : null;
   }
 
@@ -545,7 +545,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       Number.isSafeInteger(noticeAt) && noticeAt >= contactAt && noticeAt <= Date.now() + 60_000;
   }
 
-  function finalFaceEvidence(data: Json, input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false) {
+  function finalFaceEvidence(data: Json, input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false, confirmedContact = false) {
     const latest = Date.now() + 60_000;
     const empty = (value: unknown) => value == null || (Array.isArray(value) && value.length === 0);
     const informational = (value: unknown) => {
@@ -571,7 +571,23 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         !empty(success.attempt.errorMessages) || attempts.some(({ attempt, at }, index) =>
           !quiet(attempt) || !Number.isSafeInteger(at) || at < contactAt || (index > 0 && at <= attempts[index - 1].at))) return null;
     let captureRefs: string[] | undefined;
-    if (requireCompleteCapture) {
+    // A contact reconciliation is a separate, authenticated action. AUCO can
+    // request just a new front and selfie. The earlier reverse is bound to
+    // the history, never substituted into the successful attempt as OCR.
+    const prior = attempts.length === 2 ? attempts[0].attempt : null;
+    const priorErrors = prior?.errorMessages;
+    const recapturedPair = requireCompleteCapture && confirmedContact && input.channel === "whatsapp" &&
+      (data.finish === true || data.finished === true) && prior?.successful === false &&
+      Array.isArray(priorErrors) && priorErrors.length === 2 &&
+      priorErrors.some(e => object(e).key === "ID_FRONT" && object(e).error === "error_identification_not_document") &&
+      priorErrors.some(e => object(e).key === "FACE" && object(e).error === "error_face_not_found");
+    if (recapturedPair && success.attempt.identificationCardBack == null) {
+      const refs = [success.attempt.identificationCardFront, success.attempt.photo, prior.identificationCardBack];
+      if (!refs.every(hasFaceImage)) return null;
+      const paths = refs.map(value => { const url = new URL(String(value)); return url.origin + url.pathname; });
+      if (new Set(paths).size !== paths.length) return null;
+      captureRefs = ["contact-recapture-v1", ...paths];
+    } else if (requireCompleteCapture) {
       const complete = faceEvidence(data,input.documentNumber);
       const photos = [success.attempt.identificationCardFront,success.attempt.identificationCardBack,success.attempt.photo];
       if ((data.code!==undefined && data.code!==input.code) || typeof complete === "string" || complete.approvedAt !== success.at || !photos.every(hasFaceImage)) return null;
@@ -602,6 +618,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         !matchesFinalApprovalName(first, input.name, nameParts) || !matchesFinalApprovalName(last, input.name, nameParts) ||
         [globalOcr, lastOcr].some(ocr => !matchesOcrNumber(ocr.documentNumber, input.documentNumber))) return null;
 
+    if (recapturedPair && (first.value !== canonicalName(input.name) || last.value !== canonicalName(input.name))) return null;
     const corroboratesFinal = (value: unknown) => {
       if (value == null) return true;
       const reading = object(value);
@@ -619,7 +636,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         // Names read during a failed capture cannot qualify the final result.
         const reading = object(value);
         const unreadFront = field === "identificationCardData" && reading.documentNumber == null &&
-          failedCapture?.key === "ID_FRONT" && failedCapture.error === "error_identification_not_document";
+          (recapturedPair || (failedCapture?.key === "ID_FRONT" && failedCapture.error === "error_identification_not_document"));
         if (!quiet(reading) || (!unreadFront && !matchesOcrNumber(reading.documentNumber, input.documentNumber))) return null;
       }
     }

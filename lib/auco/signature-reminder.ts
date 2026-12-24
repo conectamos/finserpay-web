@@ -114,7 +114,7 @@ async function inspect(id: number) {
     if (await finalFaceNoticeAt(prisma, row) !== noticeAt) return invalid;
     const proof = await api.inspectFinalFaceApproval({ ...person, code: face }, contactAuthorizedAt, noticeAt,
       receipt.faceRestart?.mixedCapture?undefined:finalFaceNameParts(receipt.snapshot, receipt.fullName),
-      !!receipt.destination?.approvedReconciliation||!!receipt.faceRestart?.mixedCapture);
+      !!receipt.destination?.approvedReconciliation||!!receipt.faceRestart?.mixedCapture, !!receipt.destination?.approvedReconciliation);
     if (!matchesFinalFace(row, receipt, proof)) return invalid;
   } else if (receipt.portalFace) {
     if (!await hasPortalFaceNotice(prisma, row, receipt.portalFace)) return invalid;
