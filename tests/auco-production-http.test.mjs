@@ -305,6 +305,14 @@ for (const redirected of [false,true]) test(redirected
       assert.equal(saved.destination.changes[0].analystId,22);
       assert.equal(saved.destination.changes[0].previousFaceHash,digest("veriface:FACE123456789000"));
       assert.equal(saved.snapshot.clienteTelefono,draft.payload.clienteTelefono);
+      const exhausted=await (await manage()).json();
+      assert.equal(exhausted.canSend,false);
+      assert.equal(exhausted.reason,evidence.aucoFaceLimitMessage);
+      assert.equal(exhausted.proof,"");
+      await assert.rejects(evidence.writeReceipt(adapter,live,"FACE_RESERVED",{...saved,face:undefined}),/AUCO_FACE_LIMIT/);
+      assert.deepEqual((await adapter.$queryRawUnsafe('SELECT * FROM "AucoFactoryProcess"'))[0],live);
+      assert.equal(await evidence.aucoFaceLimitReached(adapter,draft.id),true);
+      assert.deepEqual(events,["identity","replacement"]);
       const [unchanged]=await adapter.$queryRawUnsafe('SELECT * FROM "CreditoBorrador"');
       assert.deepEqual(unchanged.payload,JSON.parse(JSON.stringify(draft.payload)));
       assert.notEqual(saved.destination.reference,live.processUuid);

@@ -137,6 +137,16 @@ test("el legado oculta AUCO y una firma bloqueada muestra la razón sin permitir
   }
 });
 
+test("un destino sin procesos de validación restantes muestra el límite y no ofrece otro envío", async () => {
+  const ui = harness();
+  await ui.reply({ ...ready, canSend: false, proof: "",
+    reason: "Esta solicitud ya alcanzó el límite de dos procesos de validación de identidad en AUCO." });
+  assert.match(ui.snapshot(), /límite de dos procesos de validación de identidad/);
+  assert.equal(ui.button("Gestionar envío"), undefined);
+  assert.equal(ui.find("form"), undefined);
+  assert.equal(ui.requests.length, 1);
+});
+
 test("el envío exige celular colombiano, autorización actual y un único POST por caso", async () => {
   const ui = harness();
   const get = ui.requests[0];
@@ -146,7 +156,7 @@ test("el envío exige celular colombiano, autorización actual y un único POST 
   assert.match(ui.snapshot(), /terminado en 0001/);
   assert.ok(!ui.snapshot().includes(proof));
   ui.click("Gestionar envío");
-  for (const warning of [/nuevos procesos/, /desvinculará/, /anulación/, /venta no cambia/, /titular sintético/i, /validación facial/, /mismo chat/]) {
+  for (const warning of [/nuevos procesos/, /máximo de dos procesos de validación facial/, /desvinculará/, /anulación/, /venta no cambia/, /titular sintético/i, /validación facial/, /mismo chat/]) {
     assert.match(ui.snapshot(), warning);
   }
   for (const value of ["300000002", "2000000002", "+573000000002", "30000000022", "300 000002"]) {

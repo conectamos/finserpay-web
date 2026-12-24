@@ -5,7 +5,7 @@ import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys, webhook, origin } from "./config";
 import { authorizeAdvisor, prepare } from "./draft";
-import { aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
+import { aucoFaceLimitReached, aucoFaceLimitMessage, aucoPhase, finalFaceNoticeAt, getAucoEvidenceForDraft, hasAlerts, hasPortalFaceNotice, lockAucoNotices, writeReceipt } from "./evidence";
 import { transition, summary, type Action } from "./flow";
 import { digest, matchesAdministrativeFace, openReceipt, matchesGrant, type Row, type PdfReview, type Receipt } from "./record";
 import { verifyAucoPdf } from "./verify";
@@ -99,6 +99,9 @@ function destinationProof(row:Row,phone:string) {
 
 async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
   if(!productionAucoEnabled() || ["BLOCKED","REVIEW","SIGNED"].includes(row.state)) return {};
+  if (["READY","SHARED"].includes(row.state) && await aucoFaceLimitReached(prisma,row.draftId)) {
+    return {qrAvailable:false,whatsappAvailable:false};
+  }
   const keys=productionKeys();
   const qrAvailable=Boolean(keys.sdk) && receipt?.channel!=="whatsapp";
   if(receipt||row.state!=="READY"||!keys.whatsapp) {
@@ -430,6 +433,7 @@ export async function handleAuco(request:Request,id?:number) {
     if(reason==="AUCO_SELLER_SESSION_REQUIRED")return Response.json({code:"SELLER_SESSION_REQUIRED",
       error:"Confirma nuevamente tu PIN para recuperar la sesión comercial y continuar con esta solicitud."},{status:403,headers});
     if(reason==="AUCO_FORBIDDEN")return failure(403);
+    if(reason==="AUCO_FACE_LIMIT")return Response.json({code:reason,error:aucoFaceLimitMessage},{status:409,headers});
     if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
     if(reason==="AUCO_WITHDRAWAL_PENDING")return Response.json({
       code:reason,error:withdrawalMessage,

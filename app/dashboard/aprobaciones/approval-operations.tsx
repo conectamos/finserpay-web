@@ -458,13 +458,14 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, reco
     {phase === "checked" && <Button variant="secondary" disabled={disabled} onClick={refreshOptions}>Actualizar opciones</Button>}
     {(phase === "confirm" || phase === "sending") && <ConfirmDialog open
       title={title}
-      description={redirectFolio
+      description={(redirectFolio
         ? `AUCO anulará el enlace de firma del WhatsApp terminado en ${offer.suffix}. El folio original quedará en el expediente. El cliente recibirá una nueva validación facial en el WhatsApp terminado en ${phone.slice(-4)} y deberá tomar nuevas fotos. Después de verificar la identidad, AUCO enviará el folio para firma a ese chat. La nueva validación y el envío pueden consumir procesos adicionales.`
         : signature
         ? `AUCO enviará un recordatorio del mismo folio pendiente al WhatsApp terminado en ${offer.suffix}. El cliente podrá continuar con la firma sin repetir la validación facial.`
         : offer.firstPaymentChange
         ? `La fecha del primer pago cambia del ${offer.firstPaymentChange.previousLabel} al ${offer.firstPaymentChange.nextLabel}. Confirma que el cliente aceptó la nueva fecha y autorizó repetir la captura. AUCO enviará una nueva validación al WhatsApp terminado en ${offer.suffix}. El cliente deberá fotografiar ambas caras de la cédula y tomarse una selfie.`
-        : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`}
+        : `AUCO enviará una nueva validación al WhatsApp terminado en ${useAlternate ? phone.slice(-4) : offer.suffix} para esta misma solicitud y usará una validación adicional. El cliente deberá tomar de nuevo las fotos del documento y la selfie. Después de verificar la identidad, AUCO enviará el folio para firma al mismo chat.`)
+        + (signature && !redirectFolio ? "" : " Esta invitación corresponde al segundo y último proceso de validación facial permitido para esta solicitud. El cliente podrá usar los intentos de captura que AUCO ofrezca dentro del proceso.")}
       confirmLabel={offer.firstPaymentChange ? "Confirmar aceptación y enviar" : "Confirmar y enviar"}
       busy={phase === "sending" || disabled}
       onCancel={cancel}

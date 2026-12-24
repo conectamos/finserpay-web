@@ -118,7 +118,7 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
   const readbacks = [];
   let locked = false, beforeReserve, duringCancel, cancellationConfirmed, newInvitation;
   let preflightConflict, documentResult, signatureTrail;
-  async function setup() {
+  async function setup(used = 0) {
     calls.length = 0;
     readbacks.length = 0;
     transactionQueries.length = 0;
@@ -134,7 +134,14 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id, draft.usuarioId, draft.sedeId, draft.clienteDocumento, draft.imei, draft.payload]);
     await db.query('INSERT INTO "AucoFactoryProcess" ("draftId") VALUES ($1)', [id]);
-    return evidence.writeReceipt(prisma, await processRow(), "SIGN_PENDING", receipt);
+    let row = await processRow();
+    for (let index = 0; index < used; index++) {
+      const capture = { ...receipt, face: undefined, original: undefined, signature: undefined, identityAt: undefined };
+      row = await evidence.writeReceipt(prisma, row, "FACE_RESERVED", capture);
+      row = await evidence.writeReceipt(prisma, row, "FACE_PENDING",
+        { ...capture, face: index === used - 1 ? receipt.face : "Q".repeat(16) });
+    }
+    return evidence.writeReceipt(prisma, row, "SIGN_PENDING", receipt);
   }
   const finish = docHash => db.query(`INSERT INTO "AucoWebhookInbox"
     ("eventKey","kind","processHash","status","finished","needsReview")
@@ -286,6 +293,26 @@ test("el cambio de WhatsApp de un folio AUCO pendiente conserva la solicitud, el
     assert.equal((await inspect()).available, false);
     await assert.rejects(send(offer.proof), error => error.status === 409);
     assert.deepEqual(calls, ["cancelar", "validar"]);
+  });
+
+  await t.test("agotadas las dos reservas, nunca se cancela el folio pendiente ni se solicita otra validación", async () => {
+    const exhausted = await setup(2);
+    const offer = await inspect();
+    assert.equal(offer.available, false);
+    assert.equal(offer.reason, evidence.aucoFaceLimitMessage);
+    assert.equal(offer.proof, undefined);
+    await assert.rejects(send(String(Date.now()+60_000)+"."+"a".repeat(64)), error => error.status === 409);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await processRow(), exhausted);
+
+    const original = await setup(1);
+    const pending = await inspect();
+    assert.equal(pending.available, true);
+    beforeReserve = () => db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)',
+      [id, original.revision+100, "FACE_RESERVED"]);
+    await assert.rejects(send(pending.proof), error => error.status === 409);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await processRow(), original);
   });
 
   await t.test("una cancelación incierta mantiene el folio previo en revisión y no inicia una validación", async () => {

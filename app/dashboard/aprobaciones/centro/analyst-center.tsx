@@ -170,7 +170,7 @@ export function AnalystAucoDestination({ draftId, clientName }: { draftId: numbe
     {destination.status === "ready" && (destination.reason ? <p role="status">{destination.reason}</p> : editing &&
       <form aria-label="Enviar validación por WhatsApp" onSubmit={event => { event.preventDefault(); void send(); }}>
         <p>AUCO iniciará una nueva validación facial. Si la aprueba, enviará el folio de seis páginas para firmar al mismo chat. El número de la venta no cambia.</p>
-        <p className={styles.aucoWarning}>El envío puede consumir nuevos procesos. FINSER PAY desvinculará la validación anterior si existe. Esto no garantiza la anulación del enlace en AUCO. Usa solo el mensaje nuevo. Si la firma ya se envió, no se puede cambiar el destino aquí.</p>
+        <p className={styles.aucoWarning}>El envío puede consumir nuevos procesos. Cada solicitud admite un máximo de dos procesos de validación facial de AUCO, incluida la invitación inicial. FINSER PAY desvinculará la validación anterior si existe. Esto no garantiza la anulación del enlace en AUCO. Usa solo el mensaje nuevo. Si la firma ya se envió, no se puede cambiar el destino aquí.</p>
         <label className={styles.aucoPhone}>Celular de WhatsApp
           <Input type="tel" inputMode="numeric" pattern="3[0-9]{9}" required autoComplete="off" value={phone}
             aria-describedby="auco-phone-help" aria-invalid={!!phone && !validPhone}

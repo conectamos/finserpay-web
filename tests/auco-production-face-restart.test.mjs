@@ -1072,134 +1072,48 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     return { first, incomplete, prior, approvedKey, technical, manual };
   }
 
-  await t.test("una captura aprobada incompleta admite un solo intento adicional después del recobro por OCR", async () => {
-    const { first, incomplete, prior, approvedKey, technical, manual } = await setupAdditionalCapture();
-    clockOffset = 25 * 60 * 60 * 1000;
-    const offer = await inspect();
-    assert.equal(offer.available, true);
-    assert.equal(offer.suffix, prior.destination.phone.slice(-4));
-    assert.equal(offer.allowAlternatePhone, undefined);
-    await assert.rejects(restartAlternate(offer.proof), /solicitud cambió/);
-    assert.equal(calls.length, 0);
-
-    const attempts = await Promise.allSettled([restart(offer.proof), restart(offer.proof)]);
-    assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
-    assert.equal(attempts.find(result => result.status === "fulfilled").value.state, "FACE_PENDING");
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].phone, prior.destination.phone);
-    assert.notEqual(calls[0].reference, prior.destination.reference);
-    const latest = await processRow();
-    const captured = record.openReceipt(latest);
-    assert.equal(latest.state, "FACE_PENDING");
-    assert.equal(latest.docHash, null);
-    assert.equal(latest.processUuid, first.processUuid);
-    assert.equal(captured.identityAt, undefined);
-    assert.equal(captured.signature, undefined);
-    assert.deepEqual(captured.snapshot, prior.snapshot);
-    const { additionalCapture, ...previousRestart } = captured.faceRestart;
-    assert.deepEqual(previousRestart, prior.faceRestart);
-    assert.equal(additionalCapture.previousFaceHash, incomplete.faceHash);
-    assert.equal(additionalCapture.previousReference, prior.destination.reference);
-    assert.equal(additionalCapture.previousRevision, incomplete.revision);
-    assert.equal(additionalCapture.previousSealed, incomplete.sealed);
-    assert.equal(additionalCapture.approvedEventKey, approvedKey);
-    assert.equal(additionalCapture.actorId, actor);
-    assert.equal(additionalCapture.at, captured.contactAuthorizedAt);
-    const notices = await db.query(`SELECT "eventKey" FROM "AucoWebhookInbox" ORDER BY "receivedAt"`);
-    assert.deepEqual(notices.rows.map(row => row.eventKey), [technical, manual, approvedKey]);
-    assert.equal(await evidence.hasAlerts(prisma, latest, captured.faceRestart), false);
-
-    await addCleanApproval(latest, captured.contactAuthorizedAt + 1);
-    await evidence.writeReceipt(prisma, latest, "REVIEW", captured);
-    assert.equal((await inspect()).available, false);
-    await assert.rejects(restart(offer.proof), /solicitud cambió/);
-    assert.equal(calls.length, 1);
-    await addHistoricalInvalidation(incomplete.faceHash);
-    assert.equal(await evidence.hasAlerts(prisma, latest, captured.faceRestart), true);
-  });
-
-  await t.test("la fecha de pago posterior requiere confirmación exacta y se actualiza con la reserva", async () => {
-    const { incomplete, prior } = await setupAdditionalCapture();
-    clockOffset = 25 * 60 * 60 * 1000;
+  await t.test("agotadas dos reservas, una captura aprobada incompleta conserva el expediente y no ofrece un tercer proceso", async () => {
+    const { incomplete, prior, approvedKey, technical, manual } = await setupAdditionalCapture();
     const originalDraft = await draftRow();
-    const unchanged = await inspect();
-    assert.equal(unchanged.available, true);
-    assert.equal(unchanged.firstPaymentChange, undefined);
-    const previous = prior.snapshot.fechaPrimerPago;
-    await assert.rejects(restartWithDate(unchanged.proof, previous), /solicitud cambió/);
-    const next = recomputeTerms(1);
-    const amendedSnapshot = currentPrepared.snapshot;
-    const offer = await inspect();
-    assert.equal(offer.available, true);
-    assert.equal(offer.allowAlternatePhone, undefined);
-    assert.equal(offer.firstPaymentChange.previous, previous);
-    assert.equal(offer.firstPaymentChange.next, next);
-    assert.deepEqual(Object.keys(offer.firstPaymentChange).sort(), ["next", "previous"]);
-    const { financialTermsSeal: originalSeal } = prior.snapshot;
-    const { financialTermsSeal: currentSeal } = amendedSnapshot;
-    assert.notEqual(originalSeal.checksum, currentSeal.checksum);
-    assert.deepEqual(currentSeal.snapshot, { ...originalSeal.snapshot, fechaPrimerPago: next });
-
-    await assert.rejects(restart(offer.proof), /solicitud cambió/);
-    await assert.rejects(restartWithDate(offer.proof, previous), /solicitud cambió/);
-    await assert.rejects(restartWithDate(unchanged.proof, next), /solicitud cambió/);
-    const anotherDate = recomputeTerms(2);
-    await assert.rejects(restartWithDate(offer.proof, anotherDate), /solicitud cambió/);
-    assert.equal(calls.length, 0);
-    assert.deepEqual(await processRow(), incomplete);
-    assert.deepEqual(await draftRow(), originalDraft);
-
-    recomputeTerms(1);
-    duringAuthorization = () => { reservationDate = anotherDate; };
-    await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
-    assert.equal(calls.length, 0);
-    assert.deepEqual(await processRow(), incomplete);
-    assert.deepEqual(await draftRow(), originalDraft);
-    duringAuthorization = undefined;
-    recomputeTerms(1);
-    const results = await Promise.allSettled([restartWithDate(offer.proof, next), restartWithDate(offer.proof, next)]);
-    assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
-    assert.equal(results.find(result => result.status === "fulfilled").value.state, "FACE_PENDING");
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].phone, prior.destination.phone);
-    const amendedDraft = await draftRow();
-    assert.deepEqual(amendedDraft.payload, { ...originalDraft.payload, fechaPrimerPago: next });
-    const row = await processRow();
-    assert.equal(row.docHash, null);
-    const updated = record.openReceipt(row);
-    assert.equal(updated.fingerprint, record.fingerprint(amendedDraft));
-    assert.notEqual(updated.fingerprint, prior.fingerprint);
-    assert.deepEqual(updated.snapshot, amendedSnapshot);
-    assert.equal(updated.identityAt, undefined);
-    const archived = updated.faceRestart.additionalCapture;
-    assert.equal(archived.previousSealed, incomplete.sealed);
-    assert.deepEqual(record.openReceipt({ ...incomplete, sealed: archived.previousSealed }), prior);
-    assert.deepEqual(archived.firstPaymentChange, {
-      previous, next, priorChecksum: originalSeal.checksum, newChecksum: currentSeal.checksum,
-    });
-    await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
-    assert.equal(calls.length, 1);
-  });
-
-  await t.test("la recaptura rechaza una fecha anterior, montos distintos y fechas fuera de ese caso", async () => {
-    for (const [label, offset, changes] of [
-      ["fecha retroactiva", -1],
-      ["precio", 1, { valorVenta: draft.payload.valorEquipoTotal + 1000 }],
-      ["cuota inicial", 1, { cuotaInicial: draft.payload.cuotaInicial - 1000 }],
-      ["tasa", 1, { tasaInteresEa: 35 }],
-    ]) {
-      const { incomplete } = await setupAdditionalCapture();
+    const history = await db.query('SELECT * FROM "AucoFactoryAudit" ORDER BY revision');
+    assert.equal(history.rows.filter(row => row.state === "FACE_RESERVED").length, 2);
+    const assertExhausted = async () => {
       const offer = await inspect();
-      assert.equal(offer.available, true);
-      const beforeDraft = await draftRow();
-      const next = recomputeTerms(offset, changes);
-      assert.equal((await inspect()).available, false, label);
-      await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/, label);
+      assert.equal(offer.available, false);
+      assert.equal(offer.reason, evidence.aucoFaceLimitMessage);
+      assert.equal(offer.proof, undefined);
       assert.equal(calls.length, 0);
       assert.deepEqual(await processRow(), incomplete);
-      assert.deepEqual(await draftRow(), beforeDraft);
-    }
+      assert.deepEqual(await draftRow(), originalDraft);
+      assert.deepEqual((await db.query('SELECT * FROM "AucoFactoryAudit" ORDER BY revision')).rows, history.rows);
+      assert.deepEqual(record.openReceipt(incomplete), prior);
+    };
+    await assertExhausted();
+    clockOffset = 25 * 60 * 60 * 1000;
+    recomputeTerms(1);
+    await assertExhausted();
+    const forgedProof = String(Date.now() + 60_000) + "." + "a".repeat(64);
+    await assert.rejects(restart(forgedProof), /solicitud cambió/);
+    await assert.rejects(restartAlternate(forgedProof), /solicitud cambió/);
+    const notices = await db.query('SELECT "eventKey" FROM "AucoWebhookInbox" ORDER BY "receivedAt"');
+    assert.deepEqual(notices.rows.map(row => row.eventKey), [technical, manual, approvedKey]);
+    await assertExhausted();
+  });
 
+  await t.test("la reserva vuelve a comprobar el límite después de una oferta anterior", async () => {
+    const before = await setup();
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    duringAuthorization = () => db.query(
+      'INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)',
+      [id, before.revision + 1, "FACE_RESERVED"]);
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await processRow(), before);
+    assert.equal((await inspect()).reason, evidence.aucoFaceLimitMessage);
+  });
+
+  await t.test("la recaptura ordinaria rechaza una fecha distinta y no cambia la venta", async () => {
     const ordinary = await setup();
     const offer = await inspect();
     await assert.rejects(restartWithDate(offer.proof, prepared.snapshot.fechaPrimerPago), /solicitud cambió/);
@@ -1210,67 +1124,42 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     assert.deepEqual(await processRow(), ordinary);
   });
 
-  await t.test("la captura adicional conserva los bloqueos por evidencia, borrador alterado y avisos concurrentes", async () => {
-    for (const [label, change] of [
-      ["respuesta sin evidencia suficiente", () => { incompleteReady = false; }],
-      ["aprobación con alerta", () => db.exec(`UPDATE "AucoWebhookInbox" SET "needsReview"=true WHERE status='APPROVED'`)],
-      ["aprobaciones duplicadas", () => db.query(`INSERT INTO "AucoWebhookInbox"
-        ("eventKey","kind","processHash","status","finished","needsReview","receivedAt")
-        SELECT $1,kind,"processHash",status,finished,"needsReview","receivedAt"
-        FROM "AucoWebhookInbox" WHERE status='APPROVED'`, [record.digest("aprobación duplicada")])],
-      ["borrador modificado", () => db.exec(`UPDATE "CreditoBorrador" SET "payload"="payload" || '{"clienteTelefono":"3100000008"}'::jsonb`)],
-      ["borrador vencido", () => db.exec(`UPDATE "CreditoBorrador" SET "expiresAt"=now()-interval '1 minute'`)],
-      ["WhatsApp de captura cambiado", async () => {
-        const row = await processRow();
-        const previous = record.openReceipt(row);
-        const sealed = record.sealReceipt(row, { ...previous, destination: { ...previous.destination, phone: "+573100000008" } });
-        await db.query('UPDATE "AucoFactoryProcess" SET sealed=$1', [sealed]);
-      }],
-    ]) {
-      await setupAdditionalCapture();
-      const offer = await inspect();
-      assert.equal(offer.available, true);
-      await change();
-      const prior = await processRow();
-      assert.equal((await inspect()).available, false, label);
-      await assert.rejects(restart(offer.proof), /solicitud cambió/, label);
-      assert.equal(calls.length, 0);
-      assert.deepEqual(await processRow(), prior);
+  // Restore a synthetic third invitation created before the new limit. This
+  // exercises the historical evidence paths without dispatching a new process.
+  async function setupHistoricalAdditionalCapture(withNewDate = false) {
+    const { incomplete, prior, approvedKey } = await setupAdditionalCapture();
+    const at = Date.now();
+    const nextDate = withNewDate ? recomputeTerms(1) : undefined;
+    let change;
+    if (nextDate) {
+      const originalDraft = await draftRow();
+      await db.query('UPDATE "CreditoBorrador" SET payload=$1 WHERE id=$2',
+        [{ ...originalDraft.payload, fechaPrimerPago: nextDate }, id]);
+      change = { previous: prior.snapshot.fechaPrimerPago, next: nextDate,
+        priorChecksum: prior.snapshot.financialTermsSeal.checksum,
+        newChecksum: currentPrepared.snapshot.financialTermsSeal.checksum };
     }
-
-    const { incomplete } = await setupAdditionalCapture();
-    const offer = await inspect();
-    await db.query(`UPDATE "AucoWebhookInbox" SET "eventKey"=$1 WHERE status='APPROVED'`, [record.digest("aviso diferente")]);
-    await assert.rejects(restart(offer.proof), /solicitud cambió/, "la prueba anterior está ligada al aviso de aprobación original");
+    const captured = {
+      actorId: prior.actorId, channel: "whatsapp", startedAt: at, contactAuthorizedAt: at,
+      fingerprint: record.fingerprint(await draftRow()),
+      snapshot: nextDate ? currentPrepared.snapshot : prior.snapshot,
+      phone: prior.phone, email: prior.email, fullName: prior.fullName, documentNumber: prior.documentNumber,
+      destination: { ...prior.destination, reference: crypto.randomUUID() },
+      faceRestart: { ...prior.faceRestart, additionalCapture: {
+        actorId: actor, at, previousFaceHash: incomplete.faceHash, previousReference: prior.destination.reference,
+        previousRevision: incomplete.revision, previousSealed: incomplete.sealed, approvedEventKey: approvedKey,
+        ...(change ? { firstPaymentChange: change } : {}),
+      } },
+    };
+    const revision = incomplete.revision + 1;
+    const sealed = record.sealReceipt({ ...incomplete, state: "FACE_RESERVED", revision }, captured);
+    await db.query('UPDATE "AucoFactoryProcess" SET state=$1, revision=$2, sealed=$3, "faceHash"=NULL WHERE "draftId"=$4',
+      ["FACE_RESERVED", revision, sealed, id]);
+    await db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)', [id, revision, "FACE_RESERVED"]);
+    const pending = await evidence.writeReceipt(prisma, await processRow(), "FACE_PENDING", { ...captured, face: "D".repeat(16) });
     assert.equal(calls.length, 0);
-    assert.deepEqual(await processRow(), incomplete);
-
-    for (const source of ["first", "incomplete"]) {
-      const rows = await setupAdditionalCapture();
-      const offer = await inspect();
-      assert.equal(offer.available, true);
-      duringAuthorization = () => addHistoricalInvalidation(rows[source].faceHash);
-      await assert.rejects(restart(offer.proof), /solicitud cambió/);
-      assert.equal(calls.length, 0);
-      assert.deepEqual(await processRow(), rows.incomplete);
-      assert.equal((await inspect()).available, false);
-    }
-  });
-
-  await t.test("el intento adicional no acepta un código reutilizado de ninguna de las dos capturas previas", async () => {
-    for (const previousCode of [oldFace, newFace]) {
-      await setupAdditionalCapture();
-      const { proof } = await inspect();
-      providerCode = previousCode;
-      await assert.rejects(restart(proof), error => error.code === "AUCO_FACE_RESTART_UNCERTAIN");
-      const row = await processRow();
-      assert.equal(row.state, "REVIEW");
-      assert.equal(row.faceHash, null);
-      assert.equal(row.docHash, null);
-      assert.equal((await inspect()).available, false);
-      assert.equal(calls.length, 1);
-    }
-  });
+    return { incomplete, pending, nextDate };
+  }
 
   await t.test("la decisión manual del nuevo intento exige ambas capturas anteriores sin alertas nuevas", async () => {
     const hooks = await load("auco/production-webhook");
@@ -1280,11 +1169,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       "./record": record, "./evidence": evidence, "./production-webhook": hooks,
     });
     for (const [withAlert, withNewDate] of [[false, false], [true, false], [false, true]]) {
-      const { incomplete } = await setupAdditionalCapture();
-      const next = withNewDate ? recomputeTerms(1) : undefined;
-      const { proof } = await inspect();
-      assert.equal((await (next ? restartWithDate(proof, next) : restart(proof))).state, "FACE_PENDING");
-      const row = await processRow();
+      const { incomplete, pending: row, nextDate: next } = await setupHistoricalAdditionalCapture(withNewDate);
       const value = record.openReceipt(row);
       const key = hooks.manualFaceKey(row.faceHash);
       await db.query(`INSERT INTO "AucoWebhookInbox"
@@ -1339,14 +1224,12 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
           assert.equal(record.openReceipt(await processRow()).snapshot.fechaPrimerPago, next);
         }
       }
-      assert.equal(calls.length, 1);
+      assert.equal(calls.length, 0);
     }
   });
 
   await t.test("la revisión del portal deja constancia nominal y reserva un solo folio", async () => {
-    const { incomplete } = await setupAdditionalCapture();
-    await restart((await inspect()).proof);
-    const pending = await processRow();
+    const { incomplete, pending } = await setupHistoricalAdditionalCapture();
     const captured = record.openReceipt(pending);
     const at = Date.now();
     const eventKey = await addCleanApproval(pending, at);
@@ -1445,7 +1328,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       assert.equal((await restart(view.proof)).state, "FACE_PENDING");
       const again = await inspect();
       assert.equal(again.available, false);
-      assert.match(again.reason, /Ya se solicitó/);
+      assert.equal(again.reason,evidence.aucoFaceLimitMessage);
       await assert.rejects(restart(view.proof));
       assert.equal(calls.length, 1);
       assert.equal(calls[0].phone, receipt.phone);
