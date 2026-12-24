@@ -2,9 +2,9 @@ import "server-only";
 import { isDeepStrictEqual } from "node:util";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import prisma from "@/lib/prisma";
-import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, hasReactivationFinish, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, reactivationRejectNotices } from "./evidence";
+import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, hasReactivationFinish, historicalEmailFinishNoticeAt, lockAucoNotices, oldFolioHasFinish, previousIdentityHasAlert, reactivationRejectNotices } from "./evidence";
 import { transition, summary, type Prepared } from "./flow";
-import { digest, fingerprint, matchesAdministrativeFace, matchesSignatureReactivation, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, fingerprint, matchesAdministrativeFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 
 type VersionedDraft = Parameters<typeof fingerprint>[0] & { draftVersion: string; processVersion: string };
 
@@ -64,10 +64,14 @@ export async function recoverSignedDocument(
       row.creditoId !== null || row.completedAt || receipt.channel !== "whatsapp" ||
       !receipt.contactAuthorizedAt || !receipt.face || !identityAt || !Number.isSafeInteger(identityAt) ||
       !Number.isSafeInteger(startedAt) || identityAt < startedAt || Date.now() >= deadline ||
-      receipt.signed || receipt.signatureReactivation || receipt.ticket || receipt.mobile || !original || !signature ||
+      receipt.signed || receipt.historicalEmailSignature || receipt.signatureReactivation || receipt.ticket || receipt.mobile || !original || !signature ||
       !/^[\w-]{2}$/.test(signature.signerId) || receipt.fingerprint !== draft.fingerprint ||
       !isDeepStrictEqual(receipt, openReceipt(row))) return null;
   const reactivation=await reactivationRejectNotices(prisma,row,receipt);
+  const emailReview=ports.historicalEmailAuthorization;
+  if (emailReview && (row.state!=="REVIEW" || reactivation || !finalFace ||
+      await historicalEmailFinishNoticeAt(prisma,row,receipt)!==emailReview.finishNoticeAt ||
+      await hasAlerts(prisma,row,receipt.faceRestart,folioRedirect,administrativeFace))) return null;
   if (row.state==="BLOCKED" && !analystCheck && !reactivation) return null;
   if (portalFace && (!receipt.faceRestart?.additionalCapture || identityAt !== portalFace.lastAttemptAt ||
       receipt.manualFace || receipt.surnameReview || receipt.partialFace || receipt.identityRejection || folioRedirect ||
@@ -133,6 +137,9 @@ export async function recoverSignedDocument(
       (portalFace && !isDeepStrictEqual(completed.portalFace, portalFace)) ||
       (administrativeFace && !isDeepStrictEqual(completed.administrativeFace, administrativeFace)) ||
       (finalFace && !isDeepStrictEqual(completed.finalFace, finalFace)) ||
+      (emailReview && (!isDeepStrictEqual(completed.historicalEmailSignature,emailReview) ||
+        !matchesHistoricalEmailSignature({...row,revision:row.revision+1},completed) ||
+        await historicalEmailFinishNoticeAt(prisma,row,receipt)!==emailReview.finishNoticeAt)) ||
       (reactivation && (!matchesSignatureReactivation({...row,revision:row.revision+1},completed) ||
         !completed.signatureReactivation || !await hasReactivationFinish(prisma,row,completed.signatureReactivation)))) return null;
   if (ports.recheckedBy !== undefined) {
@@ -158,13 +165,14 @@ export async function recoverSignedDocument(
     ) SELECT * FROM changed`, ...args, current.draftVersion, current.processVersion, sealed, completedAt);
   const restart=receipt.faceRestart;
   const historicalRestart = restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture || administrativeFace;
-  const [updated] = reactivation || folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
+  const [updated] = emailReview || reactivation || folioRedirect || historicalRestart || finalFace ? await prisma.$transaction(async tx => {
     await lockAucoNotices(tx, [row.faceHash, row.docHash, folioRedirect?.sourceDocHash, folioRedirect?.sourceFaceHash,
       restart?.previousFaceHash, restart?.additionalCapture?.previousFaceHash]);
     if (folioRedirect && (await oldFolioHasFinish(tx, folioRedirect.sourceDocHash) ||
         await previousIdentityHasAlert(tx, folioRedirect.sourceFaceHash))) return [];
-    if ((historicalRestart || reactivation) && await hasAlerts(tx,row,restart,folioRedirect,administrativeFace,reactivation??undefined)) return [];
+    if ((historicalRestart || reactivation || emailReview) && await hasAlerts(tx,row,restart,folioRedirect,administrativeFace,reactivation??undefined)) return [];
     if (reactivation && (!completed.signatureReactivation || !await hasReactivationFinish(tx,row,completed.signatureReactivation))) return [];
+    if (emailReview && await historicalEmailFinishNoticeAt(tx,row,receipt)!==emailReview.finishNoticeAt) return [];
     if (portalFace && !await hasPortalFaceNotice(tx,row,portalFace)) return [];
     if (finalFace && await finalFaceNoticeAt(tx,row) !== finalFace.noticeAt) return [];
     return commit(tx);

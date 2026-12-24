@@ -12,6 +12,7 @@ import ts from "typescript";
 import { verifyVisible } from "../scripts/auco-visible.mjs";
 
 const signer = { name: "CLIENTE SINTETICO", identification: "1000000000", code: "DEMO_01009" };
+const expectedEmail = "persona@correo.co";
 const stamp = "0123456789abcdef".repeat(4);
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const policy = "six-photo-v2";
@@ -44,6 +45,7 @@ async function specimen(variant) {
   }
   if(variant) {
     const a4 = variant === "a4-extended";
+    const emailCertificate = variant.startsWith("email-");
     doc.addPage({size:a4 ? "A4" : "LETTER",margin:0}).font(font).fontSize(12);
     doc.text("Certificado de firma",100,44);
     const small = variant === "letter-small-shifted";
@@ -56,7 +58,24 @@ async function specimen(variant) {
     doc.text("Autenticidad",titleX,titleY);
     doc.text(signer.name,nameX,nameY);
     if (variant === "certificate-cc-mismatch") doc.text("Cédula: 1000000001",nameX,nameY+32);
-    if (variant === "caption-in-footer") doc.text("Foto",nameX,metadataY+60);
+    if (emailCertificate) {
+      const authY = nameY + 16;
+      doc.fontSize(10).text("Autenticado con:",nameX,authY);
+      doc.text("Correo electrónico",nameX,authY+14);
+      doc.text("Teléfono",nameX,authY+27);
+      if (variant !== "email-missing-otp") {
+        doc.text("Código OTP", variant === "email-otp-outside-auth" ? 410 : nameX,
+          variant === "email-otp-after-hash" ? authY+94 : authY+40);
+      }
+      if (variant !== "email-missing-photo-method") doc.text("Fotografía",nameX,authY+53);
+      if (variant !== "email-missing-hash") doc.text("Hash de firmante:",nameX,authY+79);
+      doc.fontSize(9).text("E-mail",410,nameY);
+      doc.text(variant === "email-mismatch" ? "otra@correo.co" :
+        variant === "email-whitespace" ? "persona @correo.co" :
+        variant === "email-unicode" ? "pérsona@correo.co" : expectedEmail,451,
+        variant === "email-value-other-row" ? nameY+20 : nameY);
+      if (variant === "email-mismatch") doc.text(expectedEmail,410,metadataY+60);
+    } else if (variant === "caption-in-footer") doc.text("Foto",nameX,metadataY+60);
     else if (a4 || variant === "caption-separated-rows") {
       doc.text("Reconocimiento",nameX,nameY+16);
       doc.text("facial",nameX+140,nameY+(a4 ? 16 : 33));
@@ -68,7 +87,9 @@ async function specimen(variant) {
       doc.text(signer.code,235,metadataY);
     } else doc.text("Número de documento: "+signer.code,50,metadataY);
     doc.fontSize(9).text("Hash del documento: "+stamp,50,metadataY+31);
-    if (variant === "letter-portrait") {
+    if (emailCertificate) {
+      doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
+    } else if (variant === "letter-portrait") {
       doc.image(png, 63.3, 183.3, { width: 94.1, height: 167 });
     } else if (variant === "letter-short") {
       doc.image(png, 63.3, 178, { width: 90.6, height: 161 });
@@ -150,6 +171,24 @@ test("exige un solo retrato visible y sin distorsión dentro de Autenticidad", a
   }
 });
 
+test("el certificado para firma por correo exige el email exacto y los métodos dentro de Autenticado con", async () => {
+  const original = await specimen();
+  const signed = await specimen("email-valid");
+  const result = await verifyVisible(original, signed, { ...signer, expectedEmail });
+  assert.equal(result.emailAuthenticated, true);
+  assert.equal(result.certificatePhoto, true);
+  assert.equal(result.markedPages, 6);
+  assert.equal((await verifyVisible(original, signed, { ...signer, expectedEmail: expectedEmail.toUpperCase() })).emailAuthenticated, true);
+  assert.equal((await verifyVisible(original, signed, signer)).emailAuthenticated, undefined);
+  await assert.rejects(verifyVisible(original,signed,{...signer,expectedEmail:"otra@correo.co"}),/REVIEW/);
+  await assert.rejects(verifyVisible(original,signed,{...signer,expectedEmail:"OTRA@CORREO.CO"}),/REVIEW/);
+  await assert.rejects(verifyVisible(original,await specimen("email-unicode"),{...signer,expectedEmail:"PÉRSONA@CORREO.CO"}),/REVIEW/);
+  for (const variant of ["email-missing-otp", "email-otp-outside-auth", "email-otp-after-hash",
+    "email-missing-photo-method", "email-missing-hash", "email-mismatch", "email-value-other-row", "email-whitespace"]) {
+    await assert.rejects(verifyVisible(original, await specimen(variant), { ...signer, expectedEmail }), /REVIEW/, variant);
+  }
+});
+
 const code = ts.transpileModule(readFileSync("lib/auco/verify.ts","utf8"),{compilerOptions:{
   target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS
 }}).outputText;
@@ -171,7 +210,12 @@ function simulate(cryptoResult,visualResult) {
     invocations.push({exe,args,env:options.env});
     const child=new EventEmitter();
     child.stdout=Object.assign(new EventEmitter(),{setEncoding(){}});
-    child.stdin=Object.assign(new EventEmitter(),{end(){
+    child.stdin=Object.assign(new EventEmitter(),{end(input){
+      if (calls === 1) {
+        let offset = 0;
+        for (let i=0;i<2;i++) offset += 4 + input.readUInt32BE(offset);
+        invocations.at(-1).metadata = JSON.parse(input.subarray(offset+4).toString("utf8"));
+      }
       child.stdout.emit("data",JSON.stringify(calls++?visualResult:cryptoResult));
       child.emit("close",0);
     }});
@@ -199,7 +243,7 @@ test("el verificador solo descarga en producción con política completa y sin e
   assert.equal(copy.requests.length,9);
   assert.ok(copy.requests.every(([,r,c,h])=>r==="error"&&c==="omit"&&!h));
   assert.equal(copy.invocations.length,2);
-  assert.doesNotMatch(JSON.stringify(copy.invocations),/CLIENTE SINTETICO|1000000000|DEMO_01009|documents\.auco/);
+  assert.doesNotMatch(JSON.stringify(copy.invocations.map(({exe,args,env})=>({exe,args,env}))),/CLIENTE SINTETICO|1000000000|DEMO_01009|documents\.auco/);
 });
 test("ninguna evidencia parcial permite autorizar la firma",async()=>{
   for(const patch of [{integrity:"REVIEW"},{timestampChecked:false},{operatorChecked:false},{coverage:"PARTIAL"},
@@ -212,4 +256,23 @@ test("ninguna evidencia parcial permite autorizar la firma",async()=>{
     {certificatePhoto:false},{signerMatched:false},{signedSha256:"wrong"}]){
     assert.equal(await simulate(proof,{...appearance,...patch}).run(url,original,signer.code,policy,signer),null);
   }
+});
+
+test("la extensión para correo solo autoriza si el proceso visible acredita el método y recibe el email por stdin", async () => {
+  const rejected = simulate(proof, appearance);
+  const reviews = [];
+  assert.equal(await rejected.run(url, original, signer.code, policy, signer, reason => reviews.push(reason), expectedEmail), null);
+  assert.deepEqual(reviews, ["CERTIFICATE_LAYOUT"]);
+  assert.equal(rejected.invocations[1].metadata.expectedEmail, expectedEmail);
+  const accepted = simulate(proof, { ...appearance, emailAuthenticated: true });
+  assert.deepEqual(await accepted.run(url, original, signer.code, policy, signer, undefined, expectedEmail), signed);
+  assert.doesNotMatch(JSON.stringify(accepted.invocations.map(({exe,args,env})=>({exe,args,env}))), /persona@correo\.co/);
+  const standard = simulate(proof, appearance);
+  assert.deepEqual(await standard.run(url, original, signer.code, policy, signer), signed);
+  assert.equal(standard.invocations[1].metadata.expectedEmail, undefined);
+  const malformed = simulate(proof, { ...appearance, emailAuthenticated: true });
+  for (const email of ["", "incorrecto", "a@b", "uno@correo.co\n", null]) {
+    assert.equal(await malformed.run(url, original, signer.code, policy, signer, undefined, email), null);
+  }
+  assert.equal(malformed.requests.length, 0);
 });

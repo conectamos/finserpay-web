@@ -3,7 +3,7 @@ import type { originalIdentityProof } from "./original-identity";
 import type { AucoSummary } from "./summary";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
-import { areReactivationRejectNotices, digest, finalFaceNameParts, matchesAdministrativeFace, matchesFinalFace, matchesGrant, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview, type ReactivationRejectNotice } from "./record";
+import { areReactivationRejectNotices, digest, finalFaceNameParts, historicalEmailProofDigest, matchesAdministrativeFace, matchesFinalFace, matchesGrant, matchesHistoricalEmailSignature, matchesManualFace, matchesPortalFace, newGrant, partialNameParts, type Receipt, type Row, type Phase, type PdfReview, type ReactivationRejectNotice, type HistoricalEmailSignatureReview } from "./record";
 import { origin } from "./config";
 import QRCode from "qrcode";
 
@@ -22,11 +22,12 @@ type Port={
   originalIdentity?:typeof originalIdentityProof;
   finishConfirmed?:(row:Row)=>Promise<boolean>;
   reactivationNotices?:ReactivationRejectNotice[];
+  historicalEmailAuthorization?:HistoricalEmailSignatureReview;
   recheckedBy?:number;
   save:(row:Row,state:Phase,receipt:Receipt)=>Promise<Row>;
   authorize:()=>Promise<void>;
   alerted:(row:Row)=>Promise<boolean>;
-  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer,onReview?:(reason:PdfReview)=>void)=>Promise<Buffer|null>;
+  verify:(url:string,original:Buffer,code:string,policy:"six-photo-v2",signer:Signer,onReview?:(reason:PdfReview)=>void,expectedEmail?:string)=>Promise<Buffer|null>;
 };
 
 export function summary(row:Row,receipt?:Receipt):AucoSummary {
@@ -322,6 +323,33 @@ export async function transition(input:{
   if(row.state!=="SIGN_PENDING") return current();
   const {original,signature}=receipt;
   if(!original||!signature||!receipt.identityAt) return move("REVIEW");
+  const emailReview=ports.historicalEmailAuthorization;
+  if (emailReview) {
+    if (!whatsapp || !receipt.finalFace || !ports.finishConfirmed || ports.reactivationNotices ||
+        receipt.signatureReactivation || receipt.historicalEmailSignature || receipt.priorRejection ||
+        receipt.identityRejection || !signature.signerId || emailReview.email!==receipt.email ||
+        emailReview.sourceRevision!==row.revision || !await ports.finishConfirmed(row)) return move("REVIEW");
+    const inspected=await readProvider(ports.api.inspectHistoricalEmailSignature({...person,...signature,
+      phone,email:receipt.email,originalSha256:original.sha},receipt.identityAt));
+    if (!inspected || inspected.digest!==emailReview.digest || historicalEmailProofDigest(row,receipt,emailReview)!==emailReview.digest ||
+        historicalEmailProofDigest(row,receipt,inspected)!==inspected.digest) return move("REVIEW");
+    if (!await checkFace()) return current();
+    const source=Buffer.from(original.bytes,"base64");
+    if (digest(source)!==original.sha || !await originalMatches()) return move("REVIEW");
+    delete receipt.pdfReview;
+    const pdf=await ports.verify(inspected.url,source,signature.code,"six-photo-v2",draft.signer,
+      reason=>{receipt.pdfReview=reason;},receipt.email);
+    if (!pdf || !await originalMatches() || !await ports.finishConfirmed(row) || await ports.alerted(row)) return move("REVIEW");
+    delete receipt.pdfReview;
+    const signed={bytes:pdf.toString("base64"),sha:digest(pdf),at:Date.now()};
+    if (!matchesHistoricalEmailSignature({...row,revision:row.revision+1},
+      {...receipt,signed,historicalEmailSignature:emailReview})) return move("REVIEW");
+    receipt.signed=signed;
+    receipt.historicalEmailSignature=emailReview;
+    delete receipt.ticket;
+    delete receipt.verifyingSince;
+    return move("SIGNED");
+  }
   const result=await readProvider(ports.api.getDocument({...person,...signature,phone,email:receipt.email,originalSha256:original.sha,
     ...(ports.reactivationNotices?{forReactivation:true}:{})}));
   if(!result)return current();

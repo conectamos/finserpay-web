@@ -19,10 +19,11 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
-  const routePath = approvedContact ? path.replace("revision-administrativa", "confirmar-contacto-aprobado") : path;
+  const routePath = historicalEmail ? path.replace("revision-administrativa","confirmar-firma-correo") :
+    approvedContact ? path.replace("revision-administrativa", "confirmar-contacto-aprobado") : path;
   const source = readFileSync(new URL("../" + routePath, import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -56,6 +57,16 @@ function routes({ user = authorized, actor = { id: 7 }, available = true, approv
       confirmAucoApprovedContact: async (...args) => {
         calls.push(["confirm", ...args]);
         return { state: "SIGN_PENDING" };
+      },
+    },
+    "@/lib/auco/historical-email-signature": {
+      inspectAucoHistoricalEmail: async (...args)=>{
+        calls.push(["inspect",...args]);
+        return available ? {available:true,emailMasked:"m***@demo.local",proof}:{available:false};
+      },
+      confirmAucoHistoricalEmail:async(...args)=>{
+        calls.push(["confirm",...args]);
+        return {state:"SIGNED",signed:true};
       },
     },
   };
@@ -166,4 +177,30 @@ test("el contacto aprobado requiere administrador nominal, consentimiento y núm
   }
   assert.equal((await invalid.GET(request(undefined, {}, "?phone=3100001234"), context("8916"))).status, 400);
   assert.deepEqual(invalid.calls, []);
+});
+
+test("la firma histórica por correo exige administrador nominal y confirmación del correo original",async()=>{
+  const body={confirm:true,proof,email:"mail@demo.local",reason:"  Cliente autorizó correo original.  "};
+  const api=routes({historicalEmail:true});
+  const offer=await api.GET(request(),context("8920"));
+  assert.equal(offer.status,200);
+  assert.deepEqual(await offer.json(),{available:true,emailMasked:"m***@demo.local",proof});
+  const result=await api.POST(request(body),context("8920"));
+  assert.deepEqual(await result.json(),{state:"SIGNED",signed:true});
+  assert.deepEqual(api.calls,[["inspect",8920,7],["confirm",8920,7,proof,body.email,"Cliente autorizó correo original."]]);
+  for(const user of [null,{...authorized,id:8},{...authorized,rolNombre:"ANALISTA_APROBACION"},
+    {...authorized,aliadoAccesoCodigo:"OTRO"}]) {
+    const restricted=routes({historicalEmail:true,user});
+    assert.equal((await restricted.GET(request(),context("8920"))).status,403);
+    assert.equal((await restricted.POST(request(body),context("8920"))).status,403);
+    assert.deepEqual(restricted.calls,[]);
+  }
+  const invalid=routes({historicalEmail:true});
+  assert.equal((await invalid.POST(request(body,{origin:"https://other.invalid"}),context("8920"))).status,403);
+  for(const data of [{...body,confirm:false},{...body,email:"invalido"},{...body,proof:"invalido"},
+    {...body,reason:"corto"},{...body,actorId:7}]) {
+    assert.equal((await invalid.POST(request(data),context("8920"))).status,400);
+  }
+  assert.equal((await invalid.GET(request(undefined,{},"?email=mail@demo.local"),context("8920"))).status,400);
+  assert.deepEqual(invalid.calls,[]);
 });
