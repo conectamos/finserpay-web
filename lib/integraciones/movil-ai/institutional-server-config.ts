@@ -61,11 +61,20 @@ type DriverPool={connect():Promise<DriverClient>}
 export type InstitutionPoolFactory=(config:PoolConfig)=>DriverPool
 const defaultFactory:InstitutionPoolFactory=config=>new Pool(config) as unknown as DriverPool
 /** Lazy connect. Authentication, role membership and both institutional RLS tables are checked on every checkout. */
-export function createInstitutionScopedPool(config:InstitutionDatabaseConfig,role:InstitutionDbRole,factory:InstitutionPoolFactory=defaultFactory):SqlPool{
+export function createInstitutionScopedPool(config:InstitutionDatabaseConfig,role:InstitutionDbRole,factory:InstitutionPoolFactory=defaultFactory,options:{requireTlsBeforeRole?:boolean;onTlsCheck?:(verified:boolean)=>void}={}):SqlPool{
   const pool=factory({connectionString:config.url,ssl:{rejectUnauthorized:true,...(config.ca?{ca:config.ca}:{})},max:role==='finser_movil_capture_runtime'?8:3,connectionTimeoutMillis:5000,idleTimeoutMillis:30_000,application_name:role,options:'-c timezone=UTC -c statement_timeout=10000 -c lock_timeout=5000'})
   return {connect:async()=>{
     const client=await pool.connect();try{
       await client.query('RESET ROLE')
+      if(options.requireTlsBeforeRole===true){
+        // PostgreSQL may mask pg_stat_ssl after SET ROLE: read the actual same
+        // backend's encrypted state while the authenticated session login is effective.
+        const tls=(await client.query(`SELECT session_user::text AS login,current_user::text AS effective,
+          EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted`)).rows[0]
+        const verified=tls?.login===config.loginRole&&tls.effective===config.loginRole&&tls.encrypted===true
+        options.onTlsCheck?.(verified)
+        if(!verified)throw unavailable()
+      }
       const login=(await client.query(`SELECT session_user::text AS login,NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole AND NOT r.rolcreatedb AS limited,
         pg_has_role(session_user,$1,'MEMBER') AS allowed,pg_has_role(session_user,$2,'MEMBER') AS other_role
         FROM pg_catalog.pg_roles r WHERE r.rolname=session_user`,[role,otherRole(role)])).rows[0]

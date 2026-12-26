@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { ArchiveDiagnostic } from './consent-archive-diagnostics'
 
 /** Separate path and key from the upstream WhatsApp decision and the financing execution routes. */
 export const archiveEndpoint = Object.freeze({ channel: 'movil-consent-archive-to-finser', path: '/api/mfin/consent-archive' })
@@ -27,18 +28,23 @@ export function signArchiveDelivery(key: ArchiveSigningKey, payload: unknown, no
     'x-mfin-key-id':key.id,'x-mfin-timestamp':at,'x-mfin-nonce':nonce,'x-mfin-signature':signature(key,at,nonce,body)})}
 }
 
-export function verifyArchiveDelivery<T>(delivery:ArchiveDelivery,resolver:(keyId:string)=>ArchiveSigningKey|null,validate:(value:unknown)=>T|null,now:Date):{payload:T;transportDigest:string}|null{
+export function verifyArchiveDelivery<T>(delivery:ArchiveDelivery,resolver:(keyId:string)=>ArchiveSigningKey|null,validate:(value:unknown)=>T|null,now:Date,diagnostic?:ArchiveDiagnostic):{payload:T;transportDigest:string}|null{
+  let authenticated=false
+  const get=(name:string)=>delivery.headers.get(name)??''
+  const intended=get('x-mfin-channel')===archiveEndpoint.channel&&keyIdPattern.test(get('x-mfin-key-id'))
   try{
     if(delivery.method!=='POST'||delivery.path!==archiveEndpoint.path||delivery.body.length<2||delivery.body.length>maxBody||!Number.isFinite(now.getTime()))return null
-    const get=(name:string)=>delivery.headers.get(name)??''
-    if(get('content-type')!=='application/json'||get('x-mfin-channel')!==archiveEndpoint.channel)return null
+    if(get('content-type')!=='application/json'||get('x-mfin-channel')!==archiveEndpoint.channel){if(intended)diagnostic?.('transport-headers-rejected');return null}
     const keyId=get('x-mfin-key-id'),at=get('x-mfin-timestamp'),nonce=get('x-mfin-nonce'),mac=get('x-mfin-signature')
-    if(!keyIdPattern.test(keyId)||!timestamp(at)||Math.abs(now.getTime()-Date.parse(at))>maxSkew||!noncePattern.test(nonce)||!digestPattern.test(mac))return null
+    if(!keyIdPattern.test(keyId)||!timestamp(at)||!noncePattern.test(nonce)||!digestPattern.test(mac)){if(intended)diagnostic?.('transport-headers-rejected');return null}
+    if(Math.abs(now.getTime()-Date.parse(at))>maxSkew){diagnostic?.('transport-clock-rejected');return null}
     const key=resolver(keyId)
-    if(!key||key.id!==keyId||!validKey(key)||!timingSafeEqual(Buffer.from(signature(key,at,nonce,delivery.body),'hex'),Buffer.from(mac,'hex')))return null
+    if(!key||key.id!==keyId||!validKey(key)||!timingSafeEqual(Buffer.from(signature(key,at,nonce,delivery.body),'hex'),Buffer.from(mac,'hex'))){diagnostic?.('transport-mac-rejected');return null}
+    authenticated=true;diagnostic?.('transport-authenticated')
     const json=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(delivery.body),value:unknown=JSON.parse(json)
-    if(JSON.stringify(value)!==json)return null
+    if(JSON.stringify(value)!==json){diagnostic?.('transport-json-rejected');return null}
     const payload=validate(value)
-    return payload?{payload,transportDigest:hash(delivery.body)}:null
-  }catch{return null}
+    if(!payload){diagnostic?.('transport-submission-rejected');return null}
+    return {payload,transportDigest:hash(delivery.body)}
+  }catch{if(authenticated)diagnostic?.('transport-json-rejected');else if(intended)diagnostic?.('transport-mac-rejected');return null}
 }

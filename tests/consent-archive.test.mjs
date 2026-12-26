@@ -14,6 +14,7 @@ const { archiveEndpoint, signArchiveDelivery }=await jiti.import('../lib/integra
 const { createConsentArchivePost }=await jiti.import('../lib/integraciones/movil-ai/consent-archive/consent-archive-http.ts');
 const { parseArchiveInstitutionConfiguration }=await jiti.import('../lib/integraciones/movil-ai/consent-archive/consent-archive-server-config.ts');
 const { createArchiveInstitutionPost }=await jiti.import('../lib/integraciones/movil-ai/consent-archive/consent-archive-server-instance.ts');
+const { createArchiveDiagnostic }=await jiti.import('../lib/integraciones/movil-ai/consent-archive/consent-archive-diagnostics.ts');
 const now = new Date(), at = (offset) => new Date(now.getTime() + offset).toISOString();
 const hash = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
 const ref = (kind, c) => 'MFIN-' + (kind ? kind + '-' : '') + c.repeat(32);
@@ -205,7 +206,8 @@ test('archive runtime configuration is independently gated, requires separate ke
 test('archive server composes authenticated official case reader and distinct verified archive writer, then replays exact receipt',async t=>{
     const db=new PGlite();t.after(()=>db.close());
     await db.exec(await readFile(new URL('../scripts/movil-ai-mfin/consent-archive-schema.sql',import.meta.url),'utf8'));
-    let readerConnections=0,writerConnections=0,readerChecks=0,writerChecks=0;
+    let readerConnections=0,writerConnections=0,readerChecks=0,writerChecks=0,forceWriterFailure=false,readerEncrypted=true;
+    const observed=[],diagnostic=createArchiveDiagnostic(message=>observed.push(JSON.parse(message)));
     const answer=row=>({rows:[row],rowCount:1});
     const factory=config=>{
         assert.equal(config.ssl.rejectUnauthorized,true);assert.equal(new X509Certificate(config.ssl.ca).fingerprint256.replaceAll(':','').toLowerCase(),fixturePin);
@@ -214,27 +216,59 @@ test('archive server composes authenticated official case reader and distinct ve
         else{assert.equal(config.application_name,'finser_movil_consent_archive_writer');assert.match(config.connectionString,/^postgresql:\/\/finser_movil_consent_archive_writer_login:/);}
         return {async connect(){
             if(reader)readerConnections++;else writerConnections++;
+            let readerRole='finser_mfin_runtime_login';
             return {async query(sql,parameters=[]){
                 if(reader){
-                    if(sql==='RESET ROLE'||sql==='SET ROLE finser_movil_capture_runtime')return {rows:[],rowCount:0};
+                    if(sql==='RESET ROLE'){readerRole='finser_mfin_runtime_login';return {rows:[],rowCount:0};}
+                    if(sql==='SET ROLE finser_movil_capture_runtime'){readerRole='finser_movil_capture_runtime';return {rows:[],rowCount:0};}
+                    if(sql.includes('pg_stat_ssl')){
+                        readerChecks++;assert.equal(readerRole,'finser_mfin_runtime_login');
+                        return answer({encrypted:readerRole==='finser_mfin_runtime_login'?readerEncrypted:null,effective:readerRole,login:'finser_mfin_runtime_login'});
+                    }
                     if(sql.includes('AS other_role'))return answer({login:'finser_mfin_runtime_login',limited:true,allowed:true,other_role:false});
                     if(sql.includes('principal_installed'))return answer({role:'finser_movil_capture_runtime',limited:true,case_rls:true,assessment_rls:true,draft_rls:true,receipt_rls:true,preexisting_rls:true,principal_installed:true});
-                    if(sql.includes('pg_stat_ssl')){readerChecks++;return answer({encrypted:true,role:'finser_movil_capture_runtime',login:'finser_mfin_runtime_login',archiveWriter:false});}
+                    if(sql.includes('archiveWriter'))return answer({role:readerRole,login:'finser_mfin_runtime_login',archiveWriter:false});
                     assert.match(sql,/current_institutional_principal/);assert.deepEqual(parameters,[submission.actorRef,'fixture-operator',submission.caseRef,now.toISOString()]);
                     return answer({value:{actorRef:submission.actorRef,fingerprint:fixtureFingerprint,scope,validUntil:at(120_000)}});
                 }
                 if(sql.includes('pg_stat_ssl')){writerChecks++;return answer({login:'finser_movil_consent_archive_writer_login',limited:true,encrypted:true,member:true,sole:true});}
+                if(forceWriterFailure&&sql.includes('SELECT record FROM finser_movil_capture.consent_archive_entry'))throw Object.assign(Error('fixture secret from database'),{code:'42501'});
                 const result=await db.query(sql,[...parameters]);return {rows:result.rows,rowCount:result.affectedRows??null};
             },release(){}};
         }};
     };
-    const post=createArchiveInstitutionPost(archiveEnvironment(),{mode:'fixture',poolFactory:factory,now:()=>now});
+    const post=createArchiveInstitutionPost(archiveEnvironment(),{mode:'fixture',poolFactory:factory,now:()=>now,diagnostic});
     const send=async(input=submission)=>{const signed=envelope(input);const response=await post(new Request('https://fixture.invalid'+archiveEndpoint.path,{method:'POST',headers:signed.headers,body:Buffer.from(signed.body)}));return {http:response.status,payload:await response.json()};};
     const first=await send();assert.equal(first.http,200);assert.equal(first.payload.status,'registered');
     const replay=await send();assert.deepEqual(replay,{http:200,payload:{status:'duplicate',archiveRef:first.payload.archiveRef}});
     assert.equal(readerConnections,2);assert.equal(writerConnections,2);assert.equal(readerChecks,2);assert.equal(writerChecks,2);
     const foreign=await send({...submission,actorRef:ref('O','a')});assert.equal(foreign.http,403);assert.equal(writerConnections,2);
+    assert.ok(observed.some(entry=>entry.stage==='transport-authenticated')&&observed.some(entry=>entry.stage==='principal-verified')&&observed.some(entry=>entry.stage==='store-registered')&&observed.some(entry=>entry.stage==='store-duplicate'));
+    assert.ok(observed.some(entry=>entry.stage==='case-pins-rejected'));
+    readerEncrypted=false;
+    const insecure=await send();assert.equal(insecure.http,403);assert.equal(writerConnections,2);
+    assert.ok(observed.some(entry=>entry.stage==='reader-tls-rejected'));
+    readerEncrypted=true;
+    forceWriterFailure=true;
+    const failed=await send();assert.equal(failed.http,403);
+    assert.ok(observed.some(entry=>entry.stage==='store-transaction-error'&&entry.sqlState==='42501'));
+    assert.ok(!JSON.stringify(observed).includes('fixture secret'));
+    assert.ok(!JSON.stringify(observed).includes(submission.caseRef));
     await db.exec('SET ROLE finser_movil_consent_archive_writer');await db.exec("SELECT set_config('finser_movil_capture.ally_id','101',false)");
     const {rows}=await db.query('SELECT archive_ref,record FROM finser_movil_capture.consent_archive_entry');
     assert.equal(rows.length,1);assert.equal(rows[0].archive_ref,first.payload.archiveRef);assert.equal(rows[0].record.holderBinding,null);assert.equal(validArchiveRecordDigest(rows[0].record),true);
+});
+
+test('anonymous diagnostic requests stay silent and an invalid signed origin never opens the case or writer',async()=>{
+    const seen=[],diagnostic=createArchiveDiagnostic(message=>seen.push(JSON.parse(message))),{rows,store}=collectingStore();
+    let caseLookups=0;
+    const strict=handler(store,{diagnostic,authority:{...authority,async verifyCase(...args){caseLookups++;return authority.verifyCase(...args)}}});
+    const post=createConsentArchivePost({enabled:true,handler:strict,diagnostic});
+    const anonymous=await post(new Request('https://fixture.invalid'+archiveEndpoint.path,{method:'POST',body:'{}'}));
+    assert.equal(anonymous.status,403);assert.equal(seen.length,0);
+    const signed=envelope(submission,{...attestation(),signature:'A'.repeat(86)});
+    assert.equal((await post(new Request('https://fixture.invalid'+archiveEndpoint.path,{method:'POST',headers:signed.headers,body:Buffer.from(signed.body)}))).status,403);
+    assert.equal(caseLookups,0);assert.equal(rows.length,0);
+    assert.deepEqual(seen.map(entry=>entry.stage),['transport-authenticated','origin-rejected']);
+    assert.ok(!JSON.stringify(seen).includes(submission.caseRef));
 });

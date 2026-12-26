@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 // the relative import becomes ../approved-financial-acts.
 import { approvedFinserReuseAct, REUSE_CONSENT_DIGEST } from '../approved-financial-acts'
 import { verifyArchiveDelivery, type ArchiveSigningKey, type ArchiveDelivery } from './consent-archive-transport'
+import type { ArchiveDiagnostic } from './consent-archive-diagnostics'
 
 const hashPattern=/^[a-f0-9]{64}$/
 const keyIdPattern=/^[A-Za-z0-9_-]{1,64}$/
@@ -113,24 +114,30 @@ export function validArchiveRecordDigest(record:ConsentArchiveRecord){
 /** Authenticates one record-only channel, verifies the independently trusted source and case, and appends.
  * The handler has no credit provider, delivery, identity-collection, case mutation or activation capability. */
 export function createConsentArchiveHandler(config:{enabled?:boolean;mode:'institutional'|'fixture';resolveTransportKey:(keyId:string)=>ArchiveSigningKey|null;
-  authority:ArchiveAuthority;store:ConsentArchiveStore;now?:()=>Date}){
+  authority:ArchiveAuthority;store:ConsentArchiveStore;now?:()=>Date;diagnostic?:ArchiveDiagnostic}){
   const blocked=():ArchiveResult=>({status:'blocked'})
-  const clock=config.now??(()=>new Date()),sourceMode=config.mode==='institutional'?'institutional-verified':'fixture'
+  const clock=config.now??(()=>new Date()),sourceMode=config.mode==='institutional'?'institutional-verified':'fixture',diagnostic=config.diagnostic
   return {async handle(delivery:ArchiveDelivery):Promise<ArchiveResult>{
     if(config.enabled!==true)return {status:'disabled'}
+    let authenticated=false
     try{
-      const checkedAt=clock(),verified=verifyArchiveDelivery(delivery,config.resolveTransportKey,parseArchivePayload,checkedAt)
+      const checkedAt=clock(),verified=verifyArchiveDelivery(delivery,config.resolveTransportKey,parseArchivePayload,checkedAt,diagnostic)
       if(!verified)return blocked()
+      authenticated=true
       const {submission,attestation}=verified.payload,event=originalEvent(submission)
-      if(!event||Date.parse(submission.source.receivedAt)>checkedAt.getTime())return blocked()
+      if(!event||Date.parse(submission.source.receivedAt)>checkedAt.getTime()){diagnostic?.('source-time-rejected');return blocked()}
       const submissionDigest=archiveDigest(submission)
       const source=await config.authority.verifyOriginal(submission,event,attestation)
+      const sourceCheckedAt=clock()
+      if(!source||source.source!==sourceMode||source.submissionDigest!==submissionDigest||source.eventRef!==event.eventRef||source.originalSignatureVerified!==true||
+        source.nativeReceiptVerified!==true||!digest(source.verificationDigest)||!verifiedAt(source.verifiedAt,sourceCheckedAt)){diagnostic?.('origin-rejected');return blocked()}
+      diagnostic?.('origin-verified')
       const authority=await config.authority.verifyCase(submission,event)
       const now=clock()
-      if(!source||!authority||source.source!==sourceMode||authority.source!==sourceMode||source.submissionDigest!==submissionDigest||authority.submissionDigest!==submissionDigest||
-        source.eventRef!==event.eventRef||source.originalSignatureVerified!==true||source.nativeReceiptVerified!==true||!digest(source.verificationDigest)||!digest(authority.verificationDigest)||
+      if(!authority||authority.source!==sourceMode||authority.submissionDigest!==submissionDigest||!digest(authority.verificationDigest)||
         !verifiedAt(source.verifiedAt,now)||!verifiedAt(authority.verifiedAt,now)||authority.caseRef!==submission.caseRef||authority.scopeRef!==submission.scopeRef||authority.actorRef!==submission.actorRef||
-        authority.referralRef!==submission.referralRef||!validScope(authority.scope)||authority.binding!==undefined&&!validHolderBinding(authority.binding,now))return blocked()
+        authority.referralRef!==submission.referralRef||!validScope(authority.scope)||authority.binding!==undefined&&!validHolderBinding(authority.binding,now)){diagnostic?.('case-rejected');return blocked()}
+      diagnostic?.('case-verified')
       const archiveRef='MFIN-E-'+archiveDigest(['finser-consent-archive-v1',submission.caseRef,event.eventRef]).slice(0,32)
       const body:Omit<ConsentArchiveRecord,'recordDigest'>={schemaVersion:1,purpose:approvedFinserReuseAct.purpose,archiveRef,event,act:approvedFinserReuseAct,
         submission,submissionDigest,scope:authority.scope,originAttestation:attestation,
@@ -138,7 +145,9 @@ export function createConsentArchiveHandler(config:{enabled?:boolean;mode:'insti
           nonce:delivery.headers.get('x-mfin-nonce')!,signature:delivery.headers.get('x-mfin-signature')!,payloadDigest:verified.transportDigest,receivedAt:checkedAt.toISOString()},
         sourceVerificationDigest:source.verificationDigest,caseVerificationDigest:authority.verificationDigest,
         sourceVerifiedAt:source.verifiedAt,caseVerifiedAt:authority.verifiedAt,holderBinding:authority.binding??null,archivedAt:now.toISOString()}
-      return await config.store.append({...body,recordDigest:archiveDigest(body)})
-    }catch{return blocked()}
+      const result=await config.store.append({...body,recordDigest:archiveDigest(body)})
+      diagnostic?.(result.status==='registered'?'store-registered':result.status==='duplicate'?'store-duplicate':'store-blocked')
+      return result
+    }catch(error){if(authenticated)diagnostic?.('handler-error',error);return blocked()}
   }}
 }

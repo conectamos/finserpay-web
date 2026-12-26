@@ -3,6 +3,7 @@ import { Pool } from 'pg'
 import { createInstitutionScopedPool, type InstitutionDatabaseConfig, type InstitutionEnvironment, type InstitutionPoolFactory } from '../institutional-server-config'
 import type { SqlClient, SqlPool } from '../postgres-store'
 import type { ArchiveSigningKey } from './consent-archive-transport'
+import type { ArchiveDiagnostic } from './consent-archive-diagnostics'
 
 if(typeof window!=='undefined')throw Error('Consent archive server-only')
 const writerLogin='finser_movil_consent_archive_writer_login',writerRole='finser_movil_consent_archive_writer',runtimeLogin='finser_mfin_runtime_login'
@@ -82,39 +83,43 @@ export function parseArchiveInstitutionConfiguration(env:InstitutionEnvironment,
 const defaultFactory:InstitutionPoolFactory=config=>new Pool(config) as unknown as ReturnType<InstitutionPoolFactory>
 
 /** Exact institutional runtime reader role, additionally checks the actual encrypted server connection. */
-export function createArchiveCaseReader(config:InstitutionDatabaseConfig,factory:InstitutionPoolFactory=defaultFactory):SqlPool{
-  const base=createInstitutionScopedPool(config,'finser_movil_capture_runtime',factory)
+export function createArchiveCaseReader(config:InstitutionDatabaseConfig,factory:InstitutionPoolFactory=defaultFactory,diagnostic?:ArchiveDiagnostic):SqlPool{
+  const base=createInstitutionScopedPool(config,'finser_movil_capture_runtime',factory,{requireTlsBeforeRole:true,onTlsCheck:verified=>diagnostic?.(verified?'reader-tls-verified':'reader-tls-rejected')})
   return {async connect(){
-    const client=await base.connect()
+    let client:SqlClient
+    try{client=await base.connect()}catch(error){diagnostic?.('reader-connect-error',error);throw unavailable()}
     try{
-      const checked=await client.query<{encrypted:boolean;role:string;login:string;archiveWriter:boolean}>('SELECT (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS encrypted,current_user::text AS role,session_user::text AS login,pg_has_role(session_user,\'finser_movil_consent_archive_writer\',\'MEMBER\') AS "archiveWriter"')
-      if(checked.rows[0]?.encrypted!==true||checked.rows[0]?.role!=='finser_movil_capture_runtime'||checked.rows[0]?.login!==config.loginRole||checked.rows[0]?.archiveWriter!==false)throw unavailable()
+      const checked=await client.query<{role:string;login:string;archiveWriter:boolean}>('SELECT current_user::text AS role,session_user::text AS login,pg_has_role(session_user,\'finser_movil_consent_archive_writer\',\'MEMBER\') AS "archiveWriter"')
+      if(checked.rows[0]?.role!=='finser_movil_capture_runtime'||checked.rows[0]?.login!==config.loginRole||checked.rows[0]?.archiveWriter!==false){diagnostic?.('reader-check-rejected');throw unavailable()}
+      diagnostic?.('reader-ready')
       return client
-    }catch{client.release();throw unavailable()}
+    }catch(error){diagnostic?.('reader-connect-error',error);client.release();throw unavailable()}
   }}
 }
 
 /** Separate dedicated LOGIN with TLS certificate and hostname validation plus an exact sole NOLOGIN membership. */
-export function createArchiveWriterPool(config:InstitutionDatabaseConfig,factory:InstitutionPoolFactory=defaultFactory):SqlPool{
+export function createArchiveWriterPool(config:InstitutionDatabaseConfig,factory:InstitutionPoolFactory=defaultFactory,diagnostic?:ArchiveDiagnostic):SqlPool{
   const pool=factory({connectionString:config.url,ssl:{rejectUnauthorized:true,ca:config.ca},max:2,connectionTimeoutMillis:5_000,idleTimeoutMillis:30_000,
     application_name:writerRole,options:'-c timezone=UTC -c statement_timeout=10000 -c lock_timeout=5000'})
   return {async connect(){
-    const client=await pool.connect()
+    let client:Awaited<ReturnType<ReturnType<InstitutionPoolFactory>['connect']>>
+    try{client=await pool.connect()}catch(error){diagnostic?.('writer-connect-error',error);throw unavailable()}
     try{
       await client.query('RESET ROLE')
       const {rows:[login]}=await client.query(`SELECT session_user::text AS login,r.rolcanlogin AND NOT(r.rolinherit OR r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication) AS limited,
         (SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS encrypted,pg_has_role(session_user,$1,'MEMBER') AS member,
         (SELECT count(*)=1 FROM pg_auth_members m WHERE m.member=r.oid) AS sole FROM pg_catalog.pg_roles r WHERE r.rolname=session_user`,[writerRole])
-      if(login?.login!==config.loginRole||login.limited!==true||login.encrypted!==true||login.member!==true||login.sole!==true)throw unavailable()
+      if(login?.login!==config.loginRole||login.limited!==true||login.encrypted!==true||login.member!==true||login.sole!==true){diagnostic?.('writer-login-rejected');throw unavailable()}
       await client.query('SET ROLE finser_movil_consent_archive_writer')
       const {rows:[role]}=await client.query(`SELECT current_user::text AS role,NOT(r.rolcanlogin OR r.rolinherit OR r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication) AS limited,
         row_security_active('finser_movil_capture.consent_archive_entry') AS active,has_table_privilege(current_user,'finser_movil_capture.consent_archive_entry','SELECT') AS readable,
         has_table_privilege(current_user,'finser_movil_capture.consent_archive_entry','INSERT') AS appendable,
         NOT has_table_privilege(current_user,'finser_movil_capture.consent_archive_entry','UPDATE,DELETE,TRUNCATE') AS immutable
         FROM pg_catalog.pg_roles r WHERE r.rolname=current_user`)
-      if(role?.role!==writerRole||role.limited!==true||role.active!==true||role.readable!==true||role.appendable!==true||role.immutable!==true)throw unavailable()
+      if(role?.role!==writerRole||role.limited!==true||role.active!==true||role.readable!==true||role.appendable!==true||role.immutable!==true){diagnostic?.('writer-role-rejected');throw unavailable()}
+      diagnostic?.('writer-ready')
       const wrapped:SqlClient={query:async<T extends Record<string,unknown>>(sql:string,parameters?:readonly unknown[])=>{const result=await client.query(sql,parameters);return {rows:result.rows as T[],rowCount:result.rowCount}},release:()=>client.release()}
       return wrapped
-    }catch{client.release(true);throw unavailable()}
+    }catch(error){diagnostic?.('writer-connect-error',error);client.release(true);throw unavailable()}
   }}
 }
