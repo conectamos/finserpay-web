@@ -6,6 +6,8 @@ const FACE = new Set(["APPROVED", "BLOCKED", "VALIDATED", "INVALIDATED"]);
 const DOCUMENT = new Set(["CREATE", "NOTIFICATION", "FINISH", "REJECT", "REJECTED", "BLOCKED", "EXPIRED"]);
 const NO_CODE = new Set(["BLOCKED", "REJECTED", "REJECT"]);
 const RECEIVED = new Set(["CREATE", "NOTIFICATION", "FINISH", "APPROVED"]);
+const reviewableGuardianSignals = new Set(["ALERT_FACE","ALERT_EMAIL_CHANGED","ALERT_PHONE_CHANGED","ALERT_EMAIL",
+  "ALERT_PHONE","ALERT_DEVICE","ALERT_IP","ALERT_LOCATION"]);
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const captureFailures = new Map([
   ["ERROR_IDENTIFICATION_NOT_DOCUMENT", ["ID_FRONT", "ID_BACK"]],
@@ -119,8 +121,21 @@ function notice(raw: string): AucoNotice | null {
   const blockedAlert = face && status === "BLOCKED" && (flagged || !empty(signals) ||
     (Array.isArray(body.errorMessages) && body.errorMessages.some(error=>isMap(error) &&
       (error.alert!=null || !empty(error.alerts) || !empty(error.signals)))));
+  // Do not merge an explicit fraud-list hit, unknown signal, or malformed
+  // alert into the ordinary Guardian notice that a manual decision may clear.
+  const reviewableSignal = (value:unknown) => informational(value) || isMap(value) &&
+    value.severity==="ALERT" && typeof value.code==="string" && reviewableGuardianSignals.has(value.code) &&
+    Object.keys(value).every(key=>key==="code"||key==="severity");
+  const adverseFace = face && (status==="BLOCKED"||status==="VALIDATED") && (body.alert!=null || !empty(body.alerts) ||
+    (signals!=null && (!Array.isArray(signals)||!signals.every(reviewableSignal))) ||
+    (body.finished!==undefined && body.finished!==finished) ||
+    (status==="VALIDATED" && !empty(body.errorMessages)) ||
+    (Array.isArray(body.errorMessages) && body.errorMessages.some(error => isMap(error) &&
+      (error.alert!=null || !empty(error.alerts) || !empty(error.signals)))));
   let eventKey: string;
-  if (captureOnly && processHash && finished !== null) {
+  if (adverseFace && processHash) {
+    eventKey=sha("finser.auco.face-adverse.v1:"+processHash+":"+status+":"+(finished?"1":"0"));
+  } else if (captureOnly && processHash && finished !== null) {
     eventKey = captureBlockKey(processHash, finished);
   } else if (blockedAlert && processHash) {
     // A later Guardian warning must not deduplicate against a prior generic

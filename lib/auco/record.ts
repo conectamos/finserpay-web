@@ -116,7 +116,7 @@ export type Receipt = {
   // Administración Central cotejó una decisión VALIDATED, o AUCO confirmó
   // una aprobación de Guardián vinculada a los avisos autenticados.
   administrativeFace?: {
-    digest: string; actorId?: number; source?: "AUCO"; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
+    digest: string; actorId?: number; source?: "AUCO" | "AUCO_VALIDATED"; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
     guardianReview?: GuardianFaceReview;
     centralPortalReview?: true;
     guardianPortalReview?: true;
@@ -403,6 +403,12 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
       decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
+  if (decision.source === "AUCO_VALIDATED") {
+    return !receipt.directFace && decision.actorId === undefined && decision.attributed === undefined &&
+      decision.guardianReview === undefined && decision.centralPortalReview === undefined &&
+      decision.guardianPortalReview === undefined && Number.isSafeInteger(decision.sourceRevision) &&
+      decision.sourceRevision >= 2 && providerValidatedContact(row, receipt) && proof === decision.digest;
+  }
   const providerDecision = decision.source === "AUCO";
   if (providerDecision) {
     if (decision.actorId !== undefined || decision.attributed !== undefined || !decision.guardianReview) return false;
@@ -451,6 +457,35 @@ export function isInitialWhatsappContact(row: Pick<Row,"processUuid">, receipt: 
     consent.authorizedPhone === destination.phone && destination.phone !== receipt.phone &&
     /^\+573\d{9}$/.test(receipt.phone) && /^\+573\d{9}$/.test(destination.phone) &&
     /^[a-f0-9]{64}$/.test(consent.destinationProof);
+}
+
+// The final provider decision belongs to the current invitation, including a
+// previously authorized alternate destination or legitimate new capture.
+export function providerValidatedContact(row:Pick<Row,"processUuid"|"faceHash">,receipt:Receipt) {
+  const contactAt=receipt.contactAuthorizedAt, destination=receipt.destination, restart=receipt.faceRestart;
+  if (receipt.channel!=="whatsapp" || !receipt.face || !row.faceHash ||
+      digest("veriface:"+receipt.face)!==row.faceHash || !contactAt || !Number.isSafeInteger(contactAt) ||
+      contactAt<receipt.startedAt || !Number.isSafeInteger(receipt.actorId) || receipt.actorId<=0 ||
+      !/^\+573\d{9}$/.test(destination?.phone??receipt.phone) || receipt.folioRedirect || destination?.approvedReconciliation) return false;
+  if (!restart) {
+    if (isInitialWhatsappContact(row,receipt)) return true;
+    const change=destination?.changes?.[0];
+    return !!destination && !destination.initialAuthorization && destination.changes.length===1 && !!change &&
+      destination.reference!==row.processUuid && destination.phone!==receipt.phone &&
+      change.previousPhone===receipt.phone && change.previousReference===row.processUuid &&
+      change.previousFaceHash===undefined && change.previousActorId===undefined && change.previousContactAt===undefined &&
+      change.at===contactAt && receipt.startedAt===contactAt && change.analystId===receipt.actorId;
+  }
+  // A fresh capture after mixed facial errors has an existing, stricter mandate.
+  if (restart.mixedCapture || !destination || !Array.isArray(destination.changes)) return false;
+  const active=restart.additionalCapture??restart;
+  return Number.isSafeInteger(active.actorId) && active.actorId>0 && active.at===contactAt && contactAt===receipt.startedAt &&
+    Number.isSafeInteger(active.previousRevision) && active.previousRevision>=2 && !!active.previousSealed &&
+    /^[a-f0-9]{64}$/.test(active.previousFaceHash) && active.previousFaceHash!==row.faceHash &&
+    !!active.previousReference && destination.reference!==active.previousReference && destination.reference!==row.processUuid &&
+    destination.changes.every(change => Number.isSafeInteger(change.analystId) && change.analystId>0 &&
+      Number.isSafeInteger(change.at) && change.at<=contactAt && /^\+573\d{9}$/.test(change.previousPhone) &&
+      !!change.previousReference && change.previousReference!==destination.reference && change.previousFaceHash!==row.faceHash);
 }
 
 export function matchesPortalFace(row: Row, receipt: Receipt, proof: PortalFaceProof | null) {

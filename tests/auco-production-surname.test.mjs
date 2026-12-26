@@ -359,6 +359,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
         parts.map((s,i)=>i ? "$"+i+s : s).join(""), ...params) } },
       "./config": config, "./analyst-surname": service, "./reissue": { reconcileReissue: async()=>{} },
       "./identity-rejection": { rejectInvalidatedIdentity: async () => null },
+      "./provider-validated-face": { resumeProviderValidatedFace: async () => null },
       "./draft": { prepare: async()=>prepared, authorizeAdvisor: async()=>initial.actorId },
       "./verify": { verifyAucoPdf: async()=>Buffer.from("%PDF-checked-test") },
       "./original-identity": { originalIdentityProof: async (draftId, expected) => {

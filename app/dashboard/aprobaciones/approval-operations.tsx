@@ -12,6 +12,7 @@ import AucoCreditReissue from "./auco-credit-reissue";
 import AucoReactivate from "./auco-reactivate";
 import AucoInbox from "./auco-inbox";
 import AucoHistory from "./auco-history";
+import AucoCaptureViewer from "./auco-capture-viewer";
 import AucoWithdrawal from "./auco-withdrawal";
 import { aucoTools, controlLabels, isAucoControl, planAucoOperations, type AucoControl, type AucoTool } from "@/lib/auco/operations-control";
 import { AnalystAucoAdministrativeReview, AnalystAucoDestination, AnalystAucoPortalEvidence, AnalystAucoSurnameReview } from "./centro/analyst-center";
@@ -1836,6 +1837,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
               {plan?.guidance && !diagnosticUncertain && <p>{plan.guidance}</p>}
             </div>
           </div>
+          {control?.central && !paused && !aucoDocument && <AucoCaptureViewer key={`${detail.id}-${control.revision}`} draftId={detail.id} disabled={controlsDisabled} />}
           {plan && plan.tools.length>0 && <section aria-label="Herramientas de recuperación" className="mt-5 space-y-3 border-t border-[var(--fp-border)] pt-4">
             <h3 className="font-semibold">Opciones de gestión</h3>
             <p className={styles.muted}>Selecciona una opción para comprobar si está disponible. La consulta no envía mensajes.</p>

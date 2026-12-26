@@ -82,8 +82,93 @@ function mock() {
     inspectPortal(input = person, start = contactAt, end = noticeAt, b = blocked, v = validated) {
       return client.inspectGuardianPortalFace(input, start, end, b, v);
     },
+    inspectProvider(input = person, start = contactAt, end = noticeAt, parts, requireKnownGuardianSignal=false) {
+      return client.inspectProviderValidatedFace(input, start, end, parts, requireKnownGuardianSignal);
+    },
   };
 }
+
+test("GET VALIDATED acredita decisión del proveedor sin aviso, autor ni tres fotografías en un intento", async () => {
+  const f = mock();
+  const ocr = { documentNumber: person.documentNumber, fullName: "PERSONA OTRA APELLIDO DISTINTO" };
+  const attempt = { date: f.contactAt + 1000, successful: false, similarity: 5,
+    photo: "https://evidence.invalid/photo?old",
+    errorMessages: [{ key: "FACE", error: "flow_error_not_similarity" }],
+    signals: [{ code: "ALERT_DEVICE", severity: "ALERT" }, { code: "NEW_INFORMATION", severity: "INFO" }],
+    identificationCardData: ocr };
+  const data = { ...f.record, ocrData: ocr, attempts: [attempt] };
+  f.set(data);
+  const proof = await f.inspectProvider();
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(await f.inspectProvider(person, f.contactAt, f.noticeAt + 200), proof);
+  f.set({ ...data, attempts: [{ ...attempt, photo: "https://evidence.invalid/photo?rotated" }] });
+  assert.equal(await f.inspectProvider(), proof);
+  f.set({ ...data, emailValidated: keys.creator });
+  assert.notEqual(await f.inspectProvider(), proof);
+  for (const name of ["PERSONA FICTICIA", "APELLIDO PRUEBA", "FICTICIA PRUEBA"]) {
+    const reading = { documentNumber: person.documentNumber, name };
+    f.set({ ...data, ocrData: reading, attempts: [{ ...attempt, identificationCardData: reading }] });
+    assert.match(await f.inspectProvider(), /^[a-f0-9]{64}$/);
+  }
+  f.set({ ...data, attempts: [] });
+  assert.match(await f.inspectProvider(), /^[a-f0-9]{64}$/);
+  assert.equal(await f.inspectProvider(undefined,undefined,undefined,undefined,true),null);
+  f.set({ ...data,finish:undefined,finished:undefined });
+  assert.equal(await f.inspectProvider(undefined,undefined,undefined,undefined,true),proof);
+  f.set({ ...data,attempts:[{...attempt,signals:[{code:"NEW_INFORMATION",severity:"INFO"}]}] });
+  assert.match(await f.inspectProvider(),/^[a-f0-9]{64}$/);
+  assert.equal(await f.inspectProvider(undefined,undefined,undefined,undefined,true),null);
+});
+
+test("GET VALIDATED mantiene el bloqueo con identidad contradictoria, fraude, REPORT o estado no final", async () => {
+  const f = mock();
+  const data = f.record;
+  const attempt = f.attempt;
+  const negatives = [
+    { status: "BLOCKED" }, { status: "INVALIDATED" }, { status: "APPROVED" }, { finish: false }, {finished:false},
+    { hash: "" }, { emailValidated: 7 }, { ocrData: null, attempts: [{ ...attempt, identificationCardData: null }] },
+    { ocrData: { ...f.ocr, documentNumber: "2222222222" } },
+    { attempts: [{ ...attempt, identificationCardData: { ...f.ocr, documentNumber: "2222222222" } }] },
+    { attempts: [{ date: f.contactAt + 500, identificationCardData: { documentNumber: "2222222222" } }, attempt] },
+    { attempts: [{ ...attempt, identificationCardData: { documentNumber: person.documentNumber, name: "OTRA PERSONA" } }] },
+    { ocrData: { documentNumber: person.documentNumber, name: "INEXISTENTE" }, attempts: [] },
+    { ocrData: { ...f.ocr, fullName: "NOMBRE CONTRADICTORIO" } },
+    { attempts: [{ ...attempt, date: f.contactAt - 1 }] },
+    ...["REPORT_FACE", "REPORT_DECEASED", "ALERT_IDENTITY_MISMATCH", "ALERT_IDENTIFICATION_NOT_FOUND",
+      "NEW_ALERT"].map(code => ({ signals: [{ code, severity: "ALERT" }] })),
+    { attempts: [{ ...attempt, signals: [{ code: "ALERT_PHONE", severity: "REPORT" }] }] },
+    { attempts: [{ ...attempt, signals: [{ code: "REPORT_PHONE", severity: "INFO" }] }] },
+  ];
+  for (const change of negatives) {
+    f.set({ ...data, ...change });
+    assert.equal(await f.inspectProvider(), null, JSON.stringify(change));
+  }
+  f.set({ ...data, phone: "+573000000001" });
+  await assert.rejects(f.inspectProvider(), { code: "AUCO_FACE_CONTACT_MISMATCH" });
+  f.set({ ...data, name: "PERSONA DISTINTA" });
+  await assert.rejects(f.inspectProvider(), /AUCO_MISMATCH/);
+});
+
+test("visor devuelve evidencia del proceso vinculada y metadatos sin exponer OCR ni credenciales en el fingerprint", async () => {
+  const f = mock();
+  const capture = await f.client.readFaceCaptures(person);
+  assert.equal(capture.status, "VALIDATED");
+  assert.match(capture.providerFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(capture.attempts[0].number, 1);
+  assert.equal(capture.attempts[0].date, new Date(f.attempt.date).toISOString());
+  assert.equal(capture.attempts[0].images.front, f.attempt.identificationCardFront);
+  assert.deepEqual(Array.from(capture.attempts[0].signalCodes), ["ALERT_FACE", "ALERT_PHONE"]);
+  assert.equal("identificationCardData" in capture.attempts[0], false);
+  f.set({ ...f.record, attempts: [{ ...f.attempt, photo: "https://evidence.invalid/photo?rotated" }] });
+  assert.equal((await f.client.readFaceCaptures(person)).providerFingerprint, capture.providerFingerprint);
+  f.set({ ...f.record, attempts: [{ ...f.attempt, photo: "https://evidence.invalid/new?rotated" }] });
+  assert.notEqual((await f.client.readFaceCaptures(person)).providerFingerprint, capture.providerFingerprint);
+  f.set({ ...f.record, attempts: [{ ...f.attempt, photo: "http://evidence.invalid/new" }] });
+  assert.equal((await f.client.readFaceCaptures(person)).attempts[0].images.selfie, undefined);
+  f.set({ ...f.record, phone: "+573000000001" });
+  await assert.rejects(f.client.readFaceCaptures(person), { code: "AUCO_FACE_CONTACT_MISMATCH" });
+});
 
 test("inspector administrativo reconoce las alertas revisadas sobre evidencia biométrica exitosa y ligada al titular", async () => {
   const f = mock();

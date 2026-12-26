@@ -546,6 +546,188 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return null;
   }
 
+  // Only these Guardian associations can be cleared by the provider's manual
+  // decision. A block-list match or civil-registry conflict remains a stop.
+  const clearableGuardianSignals = new Set([
+    "ALERT_FACE", "ALERT_EMAIL_CHANGED", "ALERT_PHONE_CHANGED", "ALERT_EMAIL",
+    "ALERT_PHONE", "ALERT_DEVICE", "ALERT_IP", "ALERT_LOCATION",
+  ]);
+  function providerSignals(value: unknown): [string, string][] | null {
+    if (value == null) return [];
+    if (!Array.isArray(value) || value.length > 100) return null;
+    const signals: [string, string][] = [];
+    for (const item of value) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const signal = object(item);
+      if (!matches(signal.code, /^[A-Z][A-Z0-9_]{0,79}$/) ||
+          !matches(signal.severity, /^(?:INFO|ALERT|REPORT)$/) ||
+          signal.alert != null || !noFaceIssues(signal.alerts) ||
+          !noFaceIssues(signal.signals) || !noFaceIssues(signal.errorMessages)) return null;
+      signals.push([signal.code, signal.severity]);
+    }
+    return signals.sort();
+  }
+
+  function providerSignalCleared([code, severity]: [string, string]) {
+    if (severity === "REPORT" || /REPORT|FRAUD|DECEASED|IDENTITY_MISMATCH|IDENTIFICATION_NOT_FOUND|FACE_MISMATCH/.test(code)) return false;
+    return severity === "INFO" || (severity === "ALERT" && clearableGuardianSignals.has(code));
+  }
+
+  function providerErrors(value: unknown, requireCleared: boolean) {
+    if (value == null) return [];
+    if (!Array.isArray(value) || value.length > 100) return null;
+    const errors: [string, string, [string, string][]][] = [];
+    for (const item of value) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const error = object(item);
+      const signals = providerSignals(error.signals);
+      if (!matches(error.key, /^[A-Z][A-Z0-9_]{0,79}$/) ||
+          !matches(error.error, /^[a-z][a-z0-9_]{0,119}$/) ||
+          signals === null || error.alert != null || !noFaceIssues(error.alerts) ||
+          !noFaceIssues(error.errorMessages)) return null;
+      if (requireCleared && (!signals.every(providerSignalCleared) ||
+          (!captureError(error) && !(error.key === "FACE" && /^(?:flow_error_not_similarity|error_not_similarity)$/.test(error.error))))) return null;
+      errors.push([error.key, error.error, signals]);
+    }
+    return errors.sort();
+  }
+
+  function providerReadingNameMatches(name: FinalApprovalName, expected: string, nameParts?: AucoNameParts) {
+    const actual = name.value ?? [name.given, name.surname].filter(Boolean).join(" ");
+    const registered = canonicalName(expected);
+    if (actual === registered) return true;
+    const words = nameParts ? [...nameParts.given, ...nameParts.surnames].map(canonicalName) : registered.split(" ");
+    const simple = (word: string) => Array.from(word).length > 1 && !nameParticles.has(word) &&
+      /^[\p{Script=Latin}\p{M}]+$/u.test(word);
+    const readWords = actual.split(" ");
+    if (words.length !== 4 || words.join(" ") !== registered || !words.every(simple) ||
+        readWords.length > 4 || !readWords.every(simple)) return false;
+    return new Set(words.filter(word => readWords.includes(word))).size >= 2;
+  }
+
+  // A final, authenticated GET is authoritative for the provider's manual
+  // decision. It does not establish individual photo acceptance or attribute
+  // the decision to anyone when AUCO omits emailValidated.
+  async function inspectProviderValidatedFace(input: FaceQuery, contactAt: number, observedAt: number,
+    nameParts?: AucoNameParts, requireKnownGuardianSignal = false): Promise<string | null> {
+    if (!Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+        !Number.isSafeInteger(observedAt) || observedAt < contactAt || observedAt > Date.now() + 60_000) return null;
+    const data = await readFace(input);
+    if (data.status !== "VALIDATED" ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        typeof data.hash !== "string" || !data.hash.trim() || data.hash.length > 512 ||
+        (data.emailValidated != null && data.emailValidated !== "" &&
+          (!matches(data.emailValidated, mail) || data.emailValidated.length > 254))) return null;
+    const createdAt = data.createdAt == null ? null : attemptTime(data.createdAt);
+    if (createdAt !== null && (!Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000 ||
+        createdAt > observedAt + 60_000)) return null;
+    if (data.attempts != null && (!Array.isArray(data.attempts) || data.attempts.length > 3)) return null;
+    const attempts = (Array.isArray(data.attempts) ? data.attempts.map(item => {
+      const attempt = object(item);
+      return { attempt, at: attemptTime(attempt.date) };
+    }) : []).sort((a, b) => a.at - b.at);
+    if (attempts.some(({ attempt, at }, index) => !Number.isSafeInteger(at) || at < contactAt ||
+        at > observedAt + 60_000 || (createdAt !== null && at < createdAt) ||
+        (index > 0 && at <= attempts[index - 1].at) ||
+        (attempt.successful != null && typeof attempt.successful !== "boolean") ||
+        (attempt.similarity != null && (typeof attempt.similarity !== "number" ||
+          !Number.isFinite(attempt.similarity) || attempt.similarity < 0 || attempt.similarity > 100)))) return null;
+
+    const finalNames: FinalApprovalName[] = [];
+    let finalDocumentRead = false;
+    let hasKnownGuardianSignal = false;
+    const metadata = (value: Json) => {
+      const signals = providerSignals(value.signals);
+      const errors = providerErrors(value.errorMessages, true);
+      if (signals === null || errors === null || value.alert != null ||
+          !noFaceIssues(value.alerts) || !signals.every(providerSignalCleared)) return null;
+      if ([...signals,...errors.flatMap(error=>error[2])].some(([code,severity])=>
+        severity==="ALERT" && clearableGuardianSignals.has(code))) hasKnownGuardianSignal=true;
+      return [signals, errors];
+    };
+    const reading = (value: unknown, final: boolean) => {
+      if (value == null) return null;
+      if (typeof value !== "object" || Array.isArray(value)) return false;
+      const ocr = object(value);
+      const meta = metadata(ocr);
+      if (!meta) return false;
+      const number = ocr.documentNumber;
+      const identified = matchesOcrNumber(number, input.documentNumber);
+      if (number != null && number !== "" && !identified) return false;
+      if (final && identified) finalDocumentRead = true;
+      const hasName = [ocr.name, ocr.fullName, ocr.givenNames, ocr.surname].some(field => field != null);
+      const parsed = readFinalApprovalName(ocr);
+      if (final && hasName) {
+        if (!parsed || !providerReadingNameMatches(parsed, input.name, nameParts) ||
+            finalNames.some(previous => !finalApprovalNamesAgree(previous, parsed))) return false;
+        finalNames.push(parsed);
+      }
+      // Earlier failed OCR cannot establish identity. Its nonempty document
+      // number must still agree, and only bounded, normalized fields are bound.
+      const fields = [ocr.name, ocr.fullName, ocr.givenNames, ocr.surname].map(field =>
+        typeof field === "string" && field.length <= 120 ? canonicalName(field) : null);
+      return [identified ? input.documentNumber : null, fields, meta];
+    };
+    const processMeta = metadata(data);
+    const rootReadings = [reading(data.ocrData, true), reading(data.identificationCardData, true)];
+    if (!processMeta || rootReadings.includes(false)) return null;
+    const history = [];
+    for (const [index, { attempt, at }] of attempts.entries()) {
+      const meta = metadata(attempt);
+      const final = index === attempts.length - 1;
+      const ocr = [reading(attempt.ocrData, final), reading(attempt.identificationCardData, final)];
+      if (!meta || ocr.includes(false)) return null;
+      history.push([at, attempt.successful ?? null, attempt.similarity ?? null, ocr, meta]);
+    }
+    if (!finalDocumentRead || !finalNames.length || (requireKnownGuardianSignal && !hasKnownGuardianSignal)) return null;
+    return createHash("sha256").update(JSON.stringify([
+      "finser.auco.provider-validated-face.v1", creator, input.reference, input.code, input.channel ?? "web",
+      input.phone ?? null, input.documentNumber, canonicalName(input.name), contactAt, createdAt,
+      data.hash, data.emailValidated || null, rootReadings, processMeta, history,
+    ])).digest("hex");
+  }
+
+  // Read-only source for an authorized capture viewer. Provider URLs never
+  // leave the backend and must be fetched only by the bounded image proxy.
+  async function readFaceCaptures(input: FaceQuery) {
+    const data = await readFace(input);
+    if (!matches(data.status, /^(?:INPROGRESS|BLOCKED|APPROVED|VALIDATED|INVALIDATED|EXPIRED)$/) ||
+        (data.attempts != null && (!Array.isArray(data.attempts) || data.attempts.length > 3))) return null;
+    const raw = (Array.isArray(data.attempts) ? data.attempts.map(object) : []);
+    raw.sort((left, right) => {
+      const a = attemptTime(left.date), b = attemptTime(right.date);
+      return Number.isFinite(a) && Number.isFinite(b) ? a - b : 0;
+    });
+    const attempts = raw.map((attempt, index) => {
+      const at = attemptTime(attempt.date);
+      const signals = providerSignals(attempt.signals) ?? [];
+      const errors = providerErrors(attempt.errorMessages, false) ?? [];
+      const images: { front?: string; back?: string; selfie?: string } = {};
+      for (const [role, value] of [["front", attempt.identificationCardFront], ["back", attempt.identificationCardBack],
+        ["selfie", attempt.photo]] as const) {
+        if (typeof value === "string" && hasFaceImage(value)) images[role] = value;
+      }
+      return {
+        number: index + 1, date: Number.isFinite(at) ? new Date(at).toISOString() : null,
+        successful: typeof attempt.successful === "boolean" ? attempt.successful : null,
+        similarity: typeof attempt.similarity === "number" && Number.isFinite(attempt.similarity) &&
+          attempt.similarity >= 0 && attempt.similarity <= 100 ? attempt.similarity : null,
+        errorCodes: [...new Set(errors.map(([, error]) => error))],
+        signalCodes: [...new Set([...signals, ...errors.flatMap(([, , nested]) => nested)]
+          .map(([code]) => code))], images,
+      };
+    });
+    const providerFingerprint = createHash("sha256").update(JSON.stringify([
+      "finser.auco.capture-manifest.v1", creator, input.reference, input.code, input.documentNumber,
+      canonicalName(input.name), input.channel ?? "web", input.phone ?? null, data.status, data.hash ?? null,
+      attempts.map(({ images, ...attempt }) => [attempt, Object.entries(images).map(([role, value]) => {
+        const url = new URL(value);
+        return [role, url.origin + url.pathname];
+      })]),
+    ])).digest("hex");
+    return { status: data.status, providerFingerprint, attempts };
+  }
+
   async function inspectFinalFaceApproval(input: FaceQuery, contactAt: number, noticeAt: number, nameParts?: AucoNameParts, requireCompleteCapture = false, confirmedContact = false):
     Promise<{ digest: string; approvedAt: number } | null> {
     if (!validFinalFaceWindow(input,contactAt,noticeAt)) return null;
@@ -1978,7 +2160,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace, inspectGuardianManualFace, inspectGuardianPortalFace,
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectCentralPortalValidatedMismatch, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
-    inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
+    inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation,
+    inspectProviderValidatedFace, readFaceCaptures };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

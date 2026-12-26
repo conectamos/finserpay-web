@@ -47,7 +47,7 @@ function mount(props = {}, renderComponent = (exports, input) => exports.Analyst
     "@/app/_components/finser-confirm-dialog": { default: "ConfirmDialog" },
     "@/app/_components/finser-support-link": { default: "SupportLink" },
     "./approval-operations.module.css": { default: {} }, "./auco-credit-reissue": {},
-    "./auco-reactivate": {}, "./auco-withdrawal": {}, "./auco-history": {}, "./auco-inbox": {}, "@/lib/auco/operations-control":aucoControl,
+    "./auco-reactivate": {}, "./auco-withdrawal": {}, "./auco-history": {}, "./auco-inbox": {}, "./auco-capture-viewer": {}, "@/lib/auco/operations-control":aucoControl,
     "./credit-welcome-voice-result": {}, "./centro/analyst-center": {},
   };
   const exports = {};

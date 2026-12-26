@@ -156,7 +156,8 @@ async function runScheduledTask(
     }
     if (taskName === "auco-webhook-recovery") {
       const { runAucoWebhookRecovery } = await import("@/lib/auco/webhook-recovery");
-      const summary = await runAucoWebhookRecovery(process.env.AUCO_RECOVERY_FROM_UTC, process.env.AUCO_GUARDIAN_RECOVERY_FROM_UTC);
+      const summary = await runAucoWebhookRecovery(process.env.AUCO_RECOVERY_FROM_UTC, process.env.AUCO_GUARDIAN_RECOVERY_FROM_UTC,
+        process.env.AUCO_PROVIDER_VALIDATED_RECOVERY_FROM_UTC);
       if (summary.selected) logCron("Revisión de avisos AUCO.", summary);
       completed = true;
       return;
@@ -343,7 +344,8 @@ async function tick() {
   void runScheduledTask("mora-extension-whatsapp", `mora-extension-whatsapp:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("mora-extension-compliance", `mora-extension-compliance:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   void runScheduledTask("draft-signature-recovery", `draft-signature-recovery:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
-  if (process.env.AUCO_PRODUCTION_ENABLED === "true" && process.env.AUCO_RECOVERY_FROM_UTC) {
+  if (process.env.AUCO_PRODUCTION_ENABLED === "true" &&
+      (process.env.AUCO_RECOVERY_FROM_UTC || process.env.AUCO_PROVIDER_VALIDATED_RECOVERY_FROM_UTC)) {
     void runScheduledTask("auco-webhook-recovery", `auco-webhook-recovery:${Math.floor(Date.now() / CHECK_INTERVAL_MS)}`);
   }
 

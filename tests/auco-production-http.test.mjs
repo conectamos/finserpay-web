@@ -189,6 +189,7 @@ for (const [redirected,initialAlternate,sameNumber,emailSelected,emailWithWebhoo
     const modules={
       "node:crypto":crypto, "server-only":{}, "@/lib/prisma":{default:prisma},
       "./reissue":{reconcileReissue:async()=>{}},
+      "./provider-validated-face":{resumeProviderValidatedFace:async()=>null},
       "@/lib/firmaseguro-storage":{tryAcquireSolicitudOperationLock:async()=>({release:async()=>{}})},
       "./client":{createAucoCreditClient:()=>api},"./config":config,"./flow":flow,"./record":record,
       "./evidence":{...evidence,aucoPhase:id=>evidence.aucoPhase(id,adapter),
