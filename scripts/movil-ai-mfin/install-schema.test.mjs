@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installPreexistingReuseSchema } from "./install-preexisting-reuse-schema.mjs";
+import { installConsentArchiveSchema, readArchiveLoginPlan, archiveLogin } from "./install-consent-archive-schema.mjs";
 import { PGlite } from "@electric-sql/pglite";
 import { installMfinSchema, verifySchemaInstallEnvironment } from "./install-schema.mjs";
 
@@ -79,4 +80,19 @@ test("reuse migration keeps the credit capture act strictly risk-only", async t 
   assert.match(receiptKind.rows[0].value, /historical-assessment-consent/);
   const count = await db.query('SELECT count(*)::int AS value FROM finser_movil_capture.capture_case');
   assert.equal(count.rows[0].value,0);
+});
+
+test('archive upgrade coexists with the full historical institutional schemas and denies privileged functions',async t=>{
+  const db=new PGlite();t.after(()=>db.close());await db.exec(fixture);
+  await db.transaction(tx=>installMfinSchema(tx,commit));
+  await db.query('UPDATE finser_movil_capture.install_manifest SET manifest_sha256=$1 WHERE id=1',['a8ea59bd2e78a39b4999d47f5b5ae10c70d33bbca97877c68cbfdd33389383b9']);
+  await db.transaction(tx=>installPreexistingReuseSchema(tx,commit));
+  await db.query('UPDATE finser_movil_capture.reuse_consent_install_manifest SET manifest_sha256=$1 WHERE id=1',['0b9eb9d77b4472aec7757ebb4c16bde6cc8d30304931b89dbe92037fe8b31be2']);
+  const owner='postgresql://owner:fixture@postgres.railway.internal/railway';
+  const plan=readArchiveLoginPlan({FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED:'true',FINSER_MFIN_CONSENT_ARCHIVE_ENABLED:'false',FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED:'false',
+    FINSER_MFIN_ARCHIVE_WRITER_LOGIN_ROLE:archiveLogin,FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL:`postgresql://${archiveLogin}:${'q'.repeat(43)}@postgres.railway.internal/railway`},owner);
+  const result=await db.transaction(tx=>installConsentArchiveSchema(tx,commit,plan));
+  assert.equal(result.installed,true);
+  await db.exec('CREATE FUNCTION finser_movil_capture.unsafe_fixture() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$');
+  await assert.rejects(db.transaction(tx=>installConsentArchiveSchema(tx,commit,plan)));
 });

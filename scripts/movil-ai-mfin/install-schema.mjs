@@ -7,6 +7,7 @@ import { installDedicatedLogins, readDedicatedLoginPlan } from "./provision-data
 import { openVerifiedDatabaseTls, normalizeCaFingerprint } from "./database-ca.mjs";
 import { readInstallPrincipalGrant, verifyAndRegisterInstallPrincipal } from "./register-principal-on-install.mjs";
 import { installPreexistingReuseSchema } from "./install-preexisting-reuse-schema.mjs";
+import { installConsentArchiveSchema, readArchiveLoginPlan, verifyArchiveWriterTls } from "./install-consent-archive-schema.mjs";
 
 export const migrations = [
   "capture-schema.sql",
@@ -45,7 +46,12 @@ export function verifySchemaInstallEnvironment(env) {
         "FINSER_MFIN_PREEXISTING_RETURN_ENABLED",
         "FINSER_MFIN_PREEXISTING_QUOTE_ENABLED",
         "FINSER_MFIN_PRINCIPAL_PROVISIONING_ENABLED",
+        "FINSER_MFIN_CONSENT_ARCHIVE_ENABLED",
+        "FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED",
       ].some(name => env[name] === "true")) throw unavailable();
+  if(env.FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED==='true'&&(
+    env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='false'||env.FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED!=='false'||
+    env.FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED==='true'||env.FINSER_MFIN_REUSE_SCHEMA_INSTALL_ENABLED==='true'||env.FINSER_MFIN_SCHEMA_REGISTER_PRINCIPAL_ENABLED==='true'))throw unavailable();
   return commit;
 }
 
@@ -106,6 +112,8 @@ export async function installSchemaFromRailway(env = process.env) {
   const loginPlan = env.FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED === "true" ? readDedicatedLoginPlan(env, url) : null;
   const reuseUpgrade=env.FINSER_MFIN_REUSE_SCHEMA_INSTALL_ENABLED === "true";
   if(reuseUpgrade&&(loginPlan||env.FINSER_MFIN_SCHEMA_REGISTER_PRINCIPAL_ENABLED==='true'))throw unavailable();
+  const archiveUpgrade=env.FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED==='true';
+  const archivePlan=archiveUpgrade?readArchiveLoginPlan(env,url):null;
   normalizeCaFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256);
   const { Client } = (await import("pg")).default;
   const bootstrap = new Client({ connectionString: url, application_name: "finser-mfin-public-ca-read", connectionTimeoutMillis: 10_000 });
@@ -136,12 +144,20 @@ export async function installSchemaFromRailway(env = process.env) {
         query: (sql, params) => client.query(sql, params),
         exec: sql => client.query(sql),
       };
-      const result = await installMfinSchema(tx, commit);
-      const logins = loginPlan ? await installDedicatedLogins(tx, loginPlan) : null;
-      const reuse = reuseUpgrade ? await installPreexistingReuseSchema(tx, commit) : null;
+      // Archive upgrade verifies the documented base and reuse migrations itself.
+      // It cannot enter the base installer or create the legacy login set.
+      const archive=archivePlan?await installConsentArchiveSchema(tx,commit,archivePlan):null;
+      const result = archive?{installed:false,verified:true,manifest:archive.priorBaseManifest}:await installMfinSchema(tx, commit);
+      const logins = !archive&&loginPlan ? await installDedicatedLogins(tx, loginPlan) : null;
+      const reuse = !archive&&reuseUpgrade ? await installPreexistingReuseSchema(tx, commit) : null;
       await client.query("COMMIT");
       schemaCommitted = true;
-      console.log(JSON.stringify({ ...result, logins, reuse, gate: "disabled", schemaOnly: true }));
+      console.log(JSON.stringify({ ...result, logins, reuse, archive, gate: "disabled", schemaOnly: true }));
+      if(archive){
+        const archiveLoginVerification=await verifyArchiveWriterTls({env,ownerUrl:url,tls,createClient:config=>new Client(config)});
+        console.log(JSON.stringify({gate:'disabled',archiveLoginVerification}));
+        return {...result,logins,reuse,archive,archiveLoginVerification,principal:null};
+      }
       const principal = await verifyAndRegisterInstallPrincipal({ env, ownerUrl: url, ca: tls.caPem, grant, createClient: config => new Client(config) });
       console.log(JSON.stringify({ gate: "disabled", principal }));
       return { ...result, logins, reuse, principal };

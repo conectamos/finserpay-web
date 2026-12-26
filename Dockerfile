@@ -55,6 +55,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/database-ca.mjs \
   /app/scripts/movil-ai-mfin/register-principal-on-install.mjs \
   /app/scripts/movil-ai-mfin/install-preexisting-reuse-schema.mjs \
+  /app/scripts/movil-ai-mfin/install-consent-archive-schema.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
   /app/scripts/movil-ai-mfin/*.sql \
   ./scripts/movil-ai-mfin/
