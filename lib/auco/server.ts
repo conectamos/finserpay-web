@@ -135,7 +135,8 @@ async function delivery(row:Row,receipt?:ReturnType<typeof openReceipt>) {
 }
 
 type Wake = { kind:"document"|"veriface"; hash:string; invalidationOnly?:boolean; manualEventKey?:string;
-  recovery?:{ revision:number; eventKey:string | null } } |
+  recovery?:{ revision:number; eventKey:string | null };
+  providerValidatedPoll?:{ revision:number; fromUtc:string } } |
   {kind:"recheck"; actor:number; reportContactMismatch?:()=>void};
 
 async function finishConfirmed(row:Row,receipt?:Receipt) {
@@ -164,6 +165,11 @@ async function finishConfirmed(row:Row,receipt?:Receipt) {
 // never as a substitute for the sealed administrative decision.
 async function resolveLateAdministrativeNotice(row:Row,receipt:Receipt,keys:ReturnType<typeof productionKeys>) {
   const decision=receipt.administrativeFace;
+  if (decision?.source==="AUCO_VALIDATED") {
+    const { resolveLateProviderValidatedNotice }=await import("./provider-validated-face");
+    await resolveLateProviderValidatedNotice(row,receipt,createAucoCreditClient(keys));
+    return;
+  }
   if (decision?.guardianReview) return;
   if (!row.faceHash || !receipt.face || !receipt.contactAuthorizedAt || !decision ||
       !matchesAdministrativeFace(row,receipt,decision.digest)) return;
@@ -216,7 +222,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
   let lock=await tryAcquireSolicitudOperationLock(id);
   // The advisor may be polling AUCO when the approval webhook arrives. A
   // manual notice can wait for that read, but provider writes never retry.
-  if (system && system.kind !== "recheck" && !system.recovery) {
+  if (system && system.kind !== "recheck" && !system.recovery && !system.providerValidatedPoll) {
     for (const delay of system.manualEventKey ? [150, 400, 900, 1800, 3000, 6000, 9000] : [150, 400, 900, 1800]) {
       if (lock) break;
       await new Promise(resolve=>setTimeout(resolve,delay));
@@ -230,6 +236,25 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         (system.kind==="veriface"?row.faceHash:row.docHash)!==system.hash) throw Error("AUCO_CONFLICT");
     if (row.withdrawalPending && system && system.kind!=="recheck") return paused(row);
     const receipt=row.sealed?openReceipt(row):undefined;
+    const providerPoll=system?.kind==="veriface"?system.providerValidatedPoll:undefined;
+    if (providerPoll) {
+      if (action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
+          !receipt.face || !receipt.contactAuthorizedAt || receipt.identityRejection || receipt.folioRedirect ||
+          receipt.signature || receipt.original || receipt.signed || row.docHash || row.completedAt ||
+          row.revision!==providerPoll.revision || digest("veriface:"+receipt.face)!==row.faceHash ||
+          receipt.startedAt<Date.parse(providerPoll.fromUtc) || Date.now()>=receipt.startedAt+86_400_000 ||
+          !(["FACE_PENDING","REVIEW","BLOCKED"].includes(row.state) ||
+            (row.state==="FACE_APPROVED" && receipt.administrativeFace?.source==="AUCO_VALIDATED")))
+        throw Error("AUCO_CONFLICT");
+      const [open]=await prisma.$queryRaw<{id:number}[]>`
+        SELECT d.id FROM public."CreditoBorrador" d JOIN public."AucoFactoryProcess" p ON p."draftId"=d.id
+        WHERE d.id=${id} AND d.estado='ABIERTO' AND d."creditoId" IS NULL AND d."currentStep"=4
+          AND d."withdrawalRequestedAt" IS NULL AND d."closedAt" IS NULL AND d."closedReason" IS NULL
+          AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
+          AND p."updatedAt" BETWEEN greatest(${providerPoll.fromUtc}::timestamptz,now()-interval '24 hours') AND now()
+          AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId" AND a.state='SIGN_RESERVED')`;
+      if (!open) throw Error("AUCO_CONFLICT");
+    }
     if (system && system.kind !== "recheck" && system.recovery) {
       // Re-check the active correlation *after* acquiring the normal operation
       // lock. No queued read may replay a reservation or authorize a manual OK.
@@ -354,6 +379,23 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
       finishConfirmed:target=>finishConfirmed(target,receipt),recheckedBy,
       originalIdentity:async(id,expected)=>(await import("./original-identity")).originalIdentityProof(id,expected),
     } satisfies Parameters<typeof transition>[1];
+    if (action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" && row.faceHash && !row.docHash &&
+        (!system || system.kind==="recheck" || system.kind==="veriface") &&
+        ["FACE_PENDING","REVIEW","BLOCKED"].includes(row.state)) {
+      const { resumeProviderValidatedFace }=await import("./provider-validated-face");
+      const resumed=await resumeProviderValidatedFace(row,receipt,draft,api,ports.authorize,ports.reportContactMismatch);
+      if (resumed) return await transition({...resumed,draft,action,actorId},{
+        ...ports,
+        alerted:target=>hasAlerts(prisma,target,resumed.receipt.faceRestart,undefined,resumed.receipt.administrativeFace),
+        finishConfirmed:target=>finishConfirmed(target,resumed.receipt),
+      });
+    }
+    // The bounded poll only reconciles provider-validated decisions. It must
+    // never introduce a different dispatch or a new biometric invitation.
+    if (providerPoll) {
+      return row.state==="FACE_APPROVED" && receipt?.administrativeFace?.source==="AUCO_VALIDATED"
+        ? await transition({row,receipt,draft,action,actorId},ports) : summary(row,receipt);
+    }
     // A fresh manual notice or a named analyst recheck can resolve a hold.
     // For a redirected folio, an advisor refresh can also pick up the same
     // authenticated notice if the webhook could not acquire the operation lock.
@@ -442,7 +484,7 @@ export async function reconcileAuco(hash:string,kind:"document"|"veriface",inval
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
-      AND (NOT ${guardianWake}::boolean OR "docHash" IS NULL)
+      AND (NOT ${guardianWake}::boolean OR "docHash" IS NULL OR "state" IN ('SIGN_PENDING','REVIEW','BLOCKED','SIGNED'))
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
         OR ("state" IN ('REVIEW','BLOCKED') AND ${kind}::text='veriface' AND "docHash" IS NULL)
         OR ("state" IN ('REVIEW','BLOCKED') AND "docHash" IS NOT NULL
@@ -466,6 +508,18 @@ export async function recoverAucoNotice(item: {
     kind:item.kind, hash:item.hash, recovery:{revision:item.revision, eventKey:item.eventKey},
   });
   return result.revision !== item.revision;
+}
+
+export async function recoverProviderValidatedFace(item:{draftId:number;revision:number;hash:string},fromUtc:string) {
+  if (!productionAucoEnabled() || !Number.isSafeInteger(item.draftId) || item.draftId<=0 ||
+      !Number.isSafeInteger(item.revision) || item.revision<2 || !/^[a-f0-9]{64}$/.test(item.hash) ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(fromUtc) ||
+      !Number.isFinite(Date.parse(fromUtc)) || new Date(fromUtc).toISOString()!==fromUtc ||
+      Date.parse(fromUtc)>Date.now()) return false;
+  const result=await mutate(item.draftId,"refresh",undefined,{
+    kind:"veriface",hash:item.hash,providerValidatedPoll:{revision:item.revision,fromUtc},
+  });
+  return result.revision!==item.revision;
 }
 
 const aucoPdfReviewMessage: Record<PdfReview, string> = {

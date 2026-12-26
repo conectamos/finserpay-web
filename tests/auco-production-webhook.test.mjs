@@ -131,6 +131,19 @@ test("el aviso de validación manual conserva cualquier alerta concurrente", asy
   }
 });
 
+test("avisos de fraude y señales desconocidas no se deduplican como alertas revisables por una aprobación manual", async () => {
+  for (const status of ["BLOCKED", "VALIDATED"]) {
+    const received={...face,status,finish:true,signals:[{severity:"ALERT",code:"ALERT_DEVICE"}]};
+    const reviewed=(await send(received)).event;
+    for (const signals of [[{severity:"REPORT",code:"REPORT_FACE"}],[{severity:"ALERT",code:"ALERT_IDENTITY_MISMATCH"}],
+      [{severity:"ALERT",code:"UNKNOWN"}],[{severity:"ALERT"}]]) {
+      const adverse=(await send({...received,signals})).event;
+      assert.notEqual(adverse.eventKey,reviewed.eventKey);
+      assert.equal(adverse.needsReview,true);
+    }
+  }
+});
+
 test("una alerta anidada nunca se pierde al deduplicar una aprobación o invalidación",async()=>{
   for(const body of [face, {...face,status:"INVALIDATED"},signed]) {
     const clean = (await send(body)).event;
@@ -210,7 +223,7 @@ test("solo un aviso VALIDATED nuevo y final lleva su clave autenticada a la conc
   }}),callback=>callbacks.push(callback),(...args)=>wakes.push(args));
   const manual={...face,status:"VALIDATED"};
   const {event}=await send(manual);
-  for(const notice of [face, {...manual,signals:[{severity:"ALERT"}]}, manual, manual, signed]) {
+  for(const notice of [face, {...manual,signals:[{severity:"ALERT",code:"ALERT_DEVICE"}]}, manual, manual, signed]) {
     assert.equal((await endpoint(post(notice))).status,200);
   }
   for(const callback of callbacks) await callback();

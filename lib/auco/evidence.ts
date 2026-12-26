@@ -155,6 +155,30 @@ export async function administrativeFaceNoticesClear(db:Db,row:Row) {
   return notice?.ok===true;
 }
 
+// Only notices whose meanings are known may be reconciled against an
+// authoritative final manual decision. Invalidations and unclassified holds
+// remain blocking even if an unrelated message arrived later.
+export function providerValidatedNoticeKeys(row:Pick<Row,"faceHash">): readonly string[] {
+  const hash = row.faceHash;
+  if (!hash || !/^[a-f0-9]{64}$/.test(hash)) return [];
+  return [digest("finser.auco.capture-block.v1:"+hash+":1"),
+    digest(JSON.stringify(["auco-v1","veriface",hash,"BLOCKED",true,"",true])),
+    digest("finser.auco.blocked-face-alert.v1:"+hash+":1"),
+    digest("finser.auco.manual-face.v1:"+hash), digest("finser.auco.manual-face-alert.v1:"+hash)];
+}
+
+export async function providerValidatedNoticesClear(db:Db,row:Row) {
+  const keys=providerValidatedNoticeKeys(row);
+  if (keys.length!==5) return false;
+  const [notice]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT count(*)=count(*) FILTER (WHERE kind='veriface' AND finished IS TRUE AND NOT "needsReview" AND
+      ((status='BLOCKED' AND "eventKey" IN ($2,$3,$4)) OR (status='VALIDATED' AND "eventKey" IN ($5,$6))))
+      AND (count(*) FILTER (WHERE status='BLOCKED')=0 OR count(*) FILTER (WHERE status='VALIDATED')=0 OR
+        max("receivedAt") FILTER (WHERE status='BLOCKED')<min("receivedAt") FILTER (WHERE status='VALIDATED')) AS ok
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,row.faceHash,...keys);
+  return notice?.ok===true;
+}
+
 // Keep both authenticated Guardian notices. Their exact keys and arrival
 // times are recorded in the sealed decision when the approved case resolves them.
 export async function guardianFaceNoticesClear(db:Db,row:Row,review:GuardianFaceReview) {
@@ -318,6 +342,12 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
     if (prior?.ok!==true) return true;
   }
   if (administrativeFace) {
+    if (administrativeFace.source === "AUCO_VALIDATED") {
+      if (redirect || restart?.mixedCapture || administrativeFace.actorId !== undefined || administrativeFace.attributed !== undefined ||
+          administrativeFace.guardianReview !== undefined || administrativeFace.centralPortalReview !== undefined ||
+          administrativeFace.guardianPortalReview !== undefined || !Number.isSafeInteger(administrativeFace.sourceRevision) ||
+          administrativeFace.sourceRevision<2 || !await providerValidatedNoticesClear(db,row)) return true;
+    } else {
     if ((restart && !restart.manualMismatch) || redirect) return true;
     const providerDecision = administrativeFace.source === "AUCO";
     if (providerDecision) {
@@ -339,6 +369,7 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
       if (restart || (!providerDecision && administrativeFace.attributed !== true) ||
           !await guardianFaceNoticesClear(db,row,administrativeFace.guardianReview)) return true;
     } else if (!await administrativeFaceNoticesClear(db,row)) return true;
+    }
   }
   if (!reactivation) {
     const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`

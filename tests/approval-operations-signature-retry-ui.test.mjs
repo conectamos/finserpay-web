@@ -78,7 +78,7 @@ function harness(firstOutcome, { refreshFails = false } = {}) {
       if (name === "@/app/_components/finser-support-link") return { default: "FinserSupportLink" };
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "@/lib/auco/operations-control") return aucoControl;
-      if (["./auco-history","./auco-withdrawal","./auco-inbox"].includes(name)) return { default:name };
+      if (["./auco-history","./auco-withdrawal","./auco-inbox","./auco-capture-viewer"].includes(name)) return { default:name };
       if (name === "./auco-credit-reissue" || name === "./auco-reactivate") return { default: () => null };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination" };
       if (name === "./approval-operations.module.css") return { default: new Proxy({}, { get: (_, key) => String(key) }) };

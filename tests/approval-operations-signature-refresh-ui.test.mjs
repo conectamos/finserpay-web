@@ -95,7 +95,7 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
       if (name === "./credit-welcome-voice-result") return { default: () => null };
       if (name === "./auco-credit-reissue") return { default: "AucoCreditReissue" };
       if (name === "@/lib/auco/operations-control") return aucoControl;
-      if (["./auco-history","./auco-withdrawal","./auco-inbox"].includes(name)) return { default:name };
+      if (["./auco-history","./auco-withdrawal","./auco-inbox","./auco-capture-viewer"].includes(name)) return { default:name };
       if (name === "./auco-reactivate") return { default: "AucoReactivate" };
       if (name === "./centro/analyst-center") return { AnalystAucoDestination: "AnalystAucoDestination", AnalystAucoSurnameReview: "AnalystAucoSurnameReview",
         AnalystAucoPortalEvidence: "AnalystAucoPortalEvidence", AnalystAucoAdministrativeReview: "AnalystAucoAdministrativeReview" };

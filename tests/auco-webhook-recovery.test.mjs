@@ -52,12 +52,15 @@ test("el barrido de Guardián retoma únicamente avisos autenticados de nuevas s
              ($3,'veriface',$2,'VALIDATED',true,true,now()-interval '40 seconds')`,
       [record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"),faceHash,record.digest("finser.auco.manual-face-alert.v1:"+faceHash)]);
   }
-  const calls=[];
-  const prisma={$queryRawUnsafe:async (q,...v)=>(await db.query(q,v)).rows};
+  const calls=[], providerPolls=[];
+  let providerBucket=1;
+  const prisma={$queryRawUnsafe:async (q,...v)=>(await db.query(
+    q.includes('"hasDecision"')?q.replace("mod(floor(extract(epoch FROM now())/30)::bigint,4)",String(providerBucket)):q,v)).rows};
   const {runAucoWebhookRecovery:run}=evaluate("webhook-recovery",{
     "server-only":{},"@/lib/prisma":{default:prisma},
     "./config":{productionAucoEnabled:()=>true,productionKeys:()=>({whatsapp:true})},
-    "./server":{recoverAucoNotice:async()=>assert.fail("No mezclar decisiones"),reconcileAuco:async (...args)=>calls.push(args)}
+    "./server":{recoverAucoNotice:async()=>assert.fail("No mezclar decisiones"),reconcileAuco:async (...args)=>calls.push(args),
+      recoverProviderValidatedFace:async(...args)=>{providerPolls.push(args);return true;}}
   });
   assert.equal((await run(start)).selected,0);
   assert.equal((await run(start,start)).selected,1);
@@ -69,6 +72,28 @@ test("el barrido de Guardián retoma únicamente avisos autenticados de nuevas s
   await db.query(`UPDATE "AucoWebhookInbox" SET "needsReview"=false WHERE "processHash"=$1`,[hash]);
   await db.query(`UPDATE "AucoFactoryProcess" SET state='FACE_APPROVED',revision=4 WHERE "draftId"=1`);
   assert.equal((await run(start,start)).selected,1);
+  assert.equal(providerPolls.length,0);
+  // The independent release cutoff includes a current validation with no
+  // callback, but cannot enroll an old inactive invitation or a new invalidation.
+  await db.query(`UPDATE "AucoFactoryProcess" SET state='REVIEW',revision=3 WHERE "draftId"=1`);
+  await db.query('DELETE FROM "AucoWebhookInbox" WHERE "processHash"=$1',[hash]);
+  assert.deepEqual({...await run(undefined,undefined,start)},{selected:1,advanced:1,pending:0});
+  assert.equal(providerPolls.length,1);
+  assert.deepEqual({...providerPolls[0][0]},{draftId:1,revision:3,hash});
+  assert.equal(providerPolls[0][1],start);
+  await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview","receivedAt")
+    VALUES ($1,'veriface',$2,'VALIDATED',true,true,now()-interval '40 seconds')`,[record.digest("finser.auco.manual-face.v1:"+hash),hash]);
+  assert.equal((await run(undefined,undefined,start)).selected,1);
+  await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+    VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`,[record.digest("invalidación tardía"),hash]);
+  assert.equal((await run(undefined,undefined,start)).selected,0);
+  // A previously created draft can have a fresh active invitation.
+  providerBucket=2;
+  assert.equal((await run(undefined,undefined,start)).selected,1);
+  assert.equal(providerPolls.at(-1)[0].draftId,2);
+  await db.query(`UPDATE "AucoFactoryProcess" SET "updatedAt"=now()-interval '2 days' WHERE "draftId"=2`);
+  assert.equal((await run(undefined,undefined,start)).selected,0);
+  assert.equal((await run(undefined,undefined,new Date(Date.now()+86400000).toISOString())).selected,0);
 });
 
 test("el barrido solo delega un FINISH reactivado con autorización vigente, sin enviar nada", async t => {

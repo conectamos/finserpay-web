@@ -96,7 +96,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   const decision = { digest: digest("manual-test"), firstAttemptAt: receipt.startedAt + 1000,
     lastAttemptAt: receipt.startedAt + 3000 };
   let locked = false, sends, reads, verified, finished, invalidPdf, lost, changed, concurrent, trail;
-  let redirectSession, advisorChecks;
+  let redirectSession, advisorChecks, providerValidatedProof, providerValidatedRace, providerValidatedReads;
   const destinationPhone = () => redirectSession ? redirectPhone : receipt.phone;
   const alert = status => db.query(`
     INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
@@ -146,6 +146,23 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
         return { digest: digest("manual-redirect-test"), firstAttemptAt: contactAt, lastAttemptAt: contactAt };
       }
       return changed ? changed(reads) : decision;
+    },
+    async inspectProviderValidatedFace(input,contactAt,observedAt) {
+      providerValidatedReads++;
+      assert.ok(locked);
+      const active=await current(), value=openReceipt(active);
+      assert.equal(input.code,value.face);
+      assert.equal(input.phone,value.destination?.phone??value.phone);
+      assert.equal(input.documentNumber,value.documentNumber);
+      assert.equal(input.reference,value.destination?.reference??active.processUuid);
+      assert.equal(contactAt,value.contactAuthorizedAt);
+      assert.ok(observedAt>=contactAt);
+      if (providerValidatedRace) {
+        const race=providerValidatedRace;
+        providerValidatedRace=undefined;
+        await race();
+      }
+      return providerValidatedProof;
     },
     async getFace() { return { status: "REVIEW" }; },
     async inspectFinalFaceApproval() { return null; },
@@ -252,7 +269,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   }
   const server = compile("lib/auco/server");
   modules["./server"] = modules["@/lib/auco/server"] = server;
-  for (const name of ["manual-face", "identity-rejection", "document-recovery", "folio-redirect", "admin-face-review"]) {
+  for (const name of ["manual-face", "identity-rejection", "document-recovery", "folio-redirect", "admin-face-review","provider-validated-face"]) {
     modules["./" + name] = compile("lib/auco/" + name);
   }
   const route = compile("app/api/auco/webhook/route");
@@ -271,6 +288,9 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     finished = invalidPdf = lost = false;
     changed = concurrent = trail = null;
     redirectSession = undefined;
+    providerValidatedProof=null;
+    providerValidatedRace=undefined;
+    providerValidatedReads=0;
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
       VALUES ($1,$2,$3,'ABIERTO',4,$4,$5,$6)`, [id,draft.usuarioId,draft.sedeId,draft.clienteDocumento,draft.imei,draft.payload]);
@@ -312,6 +332,69 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   }
   const recheck = () => server.recheckAucoReview(id, actor);
   const verifiedDraft = () => evidence.getAucoEvidenceForDraft(id, prisma);
+
+  await t.test("VALIDATED autenticado recupera el mismo proceso con o sin aviso y conserva una sola firma",async()=>{
+    const proof=digest("decisión final autenticada");
+    await setup("FACE_PENDING");
+    providerValidatedProof=proof;
+    assert.equal((await recheck()).state,"SIGN_PENDING");
+    assert.equal(sends,1);
+    const approved=openReceipt(await current());
+    assert.equal(approved.administrativeFace.source,"AUCO_VALIDATED");
+    assert.equal(approved.administrativeFace.digest,proof);
+    assert.equal(approved.administrativeFace.actorId,undefined);
+    assert.equal(approved.administrativeFace.reviewedAt,approved.identityAt);
+    assert.ok(providerValidatedReads>=2);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM "AucoWebhookInbox"')).rows[0].n,0);
+    await post(manual);
+    assert.equal((await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1',[manualKey])).rows[0].needsReview,false);
+    assert.equal((await current()).state,"SIGN_PENDING");
+    assert.equal(sends,1);
+    finished=true;
+    await post({code:signature.code,status:"FINISH"});
+    assert.equal((await current()).state,"SIGNED");
+    assert.equal((await verifiedDraft()).signed,true);
+
+    const poll=await setup("FACE_PENDING");
+    await db.query(`UPDATE "CreditoBorrador" SET "createdAt"=now()-interval '5 days'`);
+    await db.query(`UPDATE "AucoFactoryProcess" SET "createdAt"=now()-interval '5 days'`);
+    providerValidatedProof=proof;
+    const cutoff=new Date(Date.now()-60_000).toISOString();
+    const pollItem={draftId:id,revision:poll.revision,hash:poll.faceHash};
+    assert.equal(await server.recoverProviderValidatedFace(pollItem,cutoff),true);
+    assert.equal((await current()).state,"SIGN_PENDING");
+    assert.equal(sends,1);
+    await assert.rejects(server.recoverProviderValidatedFace(pollItem,cutoff),/AUCO_CONFLICT/);
+    assert.equal(sends,1);
+
+    await setup("REVIEW");
+    providerValidatedProof=proof;
+    await post(manual);
+    assert.equal((await current()).state,"SIGN_PENDING");
+    assert.equal(openReceipt(await current()).administrativeFace.source,"AUCO_VALIDATED");
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM "AucoWebhookInbox" WHERE "needsReview"')).rows[0].n,0);
+    assert.equal(sends,1);
+
+    await setup("REVIEW");
+    providerValidatedProof=proof;
+    await alert("INVALIDATED");
+    assert.equal((await recheck()).state,"REVIEW");
+    assert.equal(providerValidatedReads,0);
+    assert.equal(sends,0);
+
+    await setup("REVIEW");
+    providerValidatedProof=proof;
+    providerValidatedRace=()=>alert("INVALIDATED");
+    assert.equal((await recheck()).state,"REVIEW");
+    assert.equal(sends,0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM "AucoWebhookInbox" WHERE "needsReview"')).rows[0].n,2);
+
+    await setup("FACE_PENDING",{startedAt:Date.now()-86_400_001,contactAuthorizedAt:Date.now()-86_400_001});
+    providerValidatedProof=proof;
+    await recheck();
+    assert.equal(providerValidatedReads,0);
+    assert.equal(sends,0);
+  });
 
   await t.test("la actualización autenticada de fábrica recupera un aviso pendiente solo tras cambiar el WhatsApp", async () => {
     async function readFactory() {

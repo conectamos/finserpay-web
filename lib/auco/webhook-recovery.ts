@@ -1,7 +1,7 @@
 import "server-only";
 import prisma from "@/lib/prisma";
 import { productionAucoEnabled, productionKeys } from "./config";
-import { reconcileAuco, recoverAucoNotice } from "./server";
+import { reconcileAuco, recoverAucoNotice, recoverProviderValidatedFace } from "./server";
 
 function validCutoff(fromUtc?: string): fromUtc is string {
   return !!fromUtc && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(fromUtc) &&
@@ -12,13 +12,13 @@ function validCutoff(fromUtc?: string): fromUtc is string {
 // arrival or last state transition. Duplicates never move that timestamp.
 // One 30-second tick per window, at increasing intervals for at most 24 h.
 // No mutation of the event or synthetic notification is needed after a crash.
-export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?: string) {
+export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?: string, providerValidatedFromUtc?:string) {
   const report = { selected: 0, advanced: 0, pending: 0 };
   // Opt in only for new applications. A recent webhook or a later edit must
   // never enroll a pre-release draft in automatic dispatch.
-  if (!validCutoff(fromUtc)) return report;
+  if (!validCutoff(fromUtc) && !validCutoff(providerValidatedFromUtc)) return report;
   if (!productionAucoEnabled() || !productionKeys().whatsapp) return report;
-  const items = await prisma.$queryRawUnsafe<Parameters<typeof recoverAucoNotice>[0][]>(`
+  const items = validCutoff(fromUtc) ? await prisma.$queryRawUnsafe<Parameters<typeof recoverAucoNotice>[0][]>(`
     WITH candidates AS (
       SELECT p."draftId", p.revision, w."eventKey",
         CASE WHEN p."docHash" IS NULL THEN 'veriface' ELSE 'document' END AS kind,
@@ -58,7 +58,7 @@ export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?:
     SELECT "draftId", revision, kind, hash, "eventKey" FROM candidates
     WHERE floor(extract(epoch FROM now()-anchor) / 30) IN (1,3,7,15,31,63,127,255,511,1023,2047)
       AND ("eventKey" IS NOT NULL OR anchor <= now()-interval '90 seconds')
-    ORDER BY ("eventKey" IS NULL), anchor, "draftId" LIMIT 5`, fromUtc);
+    ORDER BY ("eventKey" IS NULL), anchor, "draftId" LIMIT 5`, fromUtc) : [];
   report.selected = items.length;
   for (const item of items) {
     try {
@@ -73,7 +73,7 @@ export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?:
   // Retry a verified manual AUCO decision even if the original callback lost
   // its request lock. Automatic retry covers only applications created after
   // this feature is enabled. Older drafts remain available for explicit recheck.
-  if (validCutoff(guardianFromUtc)) {
+  if (validCutoff(fromUtc) && validCutoff(guardianFromUtc)) {
     const guardian = await prisma.$queryRawUnsafe<{draftId:number; hash:string; eventKey:string}[]>(`
       SELECT p."draftId",p."faceHash" AS hash,v."eventKey"
       FROM public."AucoFactoryProcess" p
@@ -107,6 +107,51 @@ export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?:
       } catch {
         report.pending++;
       }
+    }
+  }
+  // Provider decisions may be finalized without a webhook. Poll only recent,
+  // opted-in drafts. The selected item is rechecked under the operation lock
+  // and can reconcile VALIDATED alone, including an incomplete callback.
+  if (validCutoff(providerValidatedFromUtc) && Date.parse(providerValidatedFromUtc)<=Date.now()) {
+    const candidates=await prisma.$queryRawUnsafe<{draftId:number;revision:number;hash:string}[]>(`
+      WITH candidate AS (
+        SELECT p."draftId",p.revision,p."faceHash" AS hash,
+          greatest(p."updatedAt",max(w."receivedAt")) AS anchor,
+          COALESCE(bool_or(w.status='VALIDATED'),false) AS "hasDecision"
+        FROM public."AucoFactoryProcess" p
+        JOIN public."CreditoBorrador" d ON d.id=p."draftId"
+        LEFT JOIN public."AucoWebhookInbox" w ON w."processHash"=p."faceHash"
+        WHERE p."creditoId" IS NULL AND p."completedAt" IS NULL AND p."docHash" IS NULL
+          AND p."faceHash" IS NOT NULL AND p."mobileHash" IS NULL AND p."ticketHash" IS NULL
+          AND p.state IN ('FACE_PENDING','REVIEW','BLOCKED','FACE_APPROVED')
+          AND d.estado='ABIERTO' AND d."currentStep"=4 AND d."creditoId" IS NULL AND d."withdrawalRequestedAt" IS NULL
+          AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
+          AND p."updatedAt" BETWEEN greatest($1::timestamptz,now()-interval '24 hours') AND now()
+          AND mod(p."draftId"::bigint,4)=mod(floor(extract(epoch FROM now())/30)::bigint,4)
+          AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId" AND a.state='SIGN_RESERVED')
+          AND NOT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" n WHERE n."processHash"=p."faceHash"
+            AND (n.kind='veriface' AND n.finished IS TRUE AND (
+              (n.status='BLOCKED' AND n."eventKey" IN (
+                encode(sha256(convert_to('finser.auco.capture-block.v1:'||p."faceHash"||':1','UTF8')),'hex'),
+                encode(sha256(convert_to('["auco-v1","veriface","'||p."faceHash"||'","BLOCKED",true,"",true]','UTF8')),'hex'),
+                encode(sha256(convert_to('finser.auco.blocked-face-alert.v1:'||p."faceHash"||':1','UTF8')),'hex')))
+              OR (n.status='VALIDATED' AND n."eventKey" IN (
+                encode(sha256(convert_to('finser.auco.manual-face.v1:'||p."faceHash",'UTF8')),'hex'),
+                encode(sha256(convert_to('finser.auco.manual-face-alert.v1:'||p."faceHash",'UTF8')),'hex'))))) IS NOT TRUE)
+        GROUP BY p."draftId",p.revision,p."faceHash",p."updatedAt"
+      )
+      SELECT "draftId",revision,hash FROM (
+        SELECT *,row_number() OVER (PARTITION BY "hasDecision" ORDER BY
+          hashtextextended("draftId"::text,floor(extract(epoch FROM now())/120)::bigint),"draftId") AS turn
+        FROM candidate WHERE anchor<=now()-interval '30 seconds'
+      ) ranked
+      ORDER BY turn,"hasDecision" DESC LIMIT 10`,providerValidatedFromUtc);
+    report.selected+=candidates.length;
+    for (const item of candidates) {
+      try {
+        if (await recoverProviderValidatedFace(item,providerValidatedFromUtc)) report.advanced++;
+        else report.pending++;
+      } catch { report.pending++; }
     }
   }
   return report;
