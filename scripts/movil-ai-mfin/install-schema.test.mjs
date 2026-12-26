@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { installMfinSchema, verifySchemaInstallEnvironment, verifyDatabaseTls } from "./install-schema.mjs";
@@ -55,12 +56,15 @@ test("unknown or partial institutional schema is rejected", async t => {
 
 test("database TLS must match the private hostname and pass a separate verified SQL connection", async () => {
   const pem = await readFile(new URL("./tls-fixture.pem", import.meta.url), "utf8");
-  const source = { query: async () => ({ rows: [{ database: "railway", role: "owner", ssl: "on", certificate: pem }] }) };
-  const url = "postgresql://owner:fixture@postgres.railway.internal:5432/railway";
+  const sourceFor = certificate => ({ query: async () => ({ rows: [{ database: "railway", role: "owner", ssl: "on", certificate }] }) });
+  const source = sourceFor("Certificate chain\n" + pem + "\nsubject=CN=postgres.railway.internal\n");
+  const url = "postgresql://owner:fixture@postgres.railway.internal:5432/railway?sslmode=disable";
   let ended = false;
   const checked = await verifyDatabaseTls(source, url, config => {
     assert.equal(config.ssl.rejectUnauthorized, true);
-    assert.equal(config.ssl.ca, pem);
+    assert.equal(new X509Certificate(config.ssl.ca).fingerprint256, new X509Certificate(pem).fingerprint256);
+    assert.equal(config.host, "postgres.railway.internal");
+    assert.equal("connectionString" in config, false);
     return {
       connect: async () => {},
       query: async () => ({ rows: [{ database: "railway", role: "owner", encrypted: true }] }),
@@ -76,4 +80,13 @@ test("database TLS must match the private hostname and pass a separate verified 
     query: async () => ({ rows: [{ database: "railway", role: "owner", encrypted: false }] }),
     end: async () => {},
   })));
+  for (const malformed of [
+    "No certificate",
+    pem + "\n-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
+    pem + "\n-----BEGIN OTHER-----\nfixture\n-----END OTHER-----",
+  ]) {
+    await assert.rejects(verifyDatabaseTls(sourceFor(malformed), url, () => {
+      throw Error("No probe on invalid PEM");
+    }));
+  }
 });

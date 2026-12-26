@@ -105,23 +105,34 @@ export async function verifyDatabaseTls(client, connectionString, createClient) 
       ELSE NULL END AS certificate`)).rows;
   const pem = source?.certificate;
   if (source?.ssl !== "on" || typeof pem !== "string" || pem.length > 65_536 ||
-      /PRIVATE KEY/.test(pem)) throw unavailable();
-  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+      /PRIVATE KEY|\0/.test(pem)) throw new Error("El certificado público de PostgreSQL no está disponible.");
+  const block = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+  const certificates = pem.match(block);
   if (!certificates?.length || certificates.length > 8 ||
-      pem.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, "").trim()) throw unavailable();
-  const leaf = new X509Certificate(certificates[0]);
+      /-----(?:BEGIN|END) [^-\r\n]+-----/.test(pem.replace(block, ""))) {
+    throw new Error("El archivo TLS no contiene una cadena de certificados públicos PEM admitida.");
+  }
+  const chain = certificates.map(value => new X509Certificate(value));
+  const leaf = chain[0];
+  const publicCertificatePem = chain.map(value => value.toString().trim()).join("\n") + "\n";
   if (!leaf.checkHost(target.hostname) || Date.parse(leaf.validFrom) > Date.now() ||
-      Date.parse(leaf.validTo) <= Date.now()) throw unavailable();
+      Date.parse(leaf.validTo) <= Date.now()) throw new Error("El certificado PostgreSQL no acredita el nombre privado o la vigencia.");
   const probe = createClient({
-    connectionString, ssl: { ca: pem, rejectUnauthorized: true },
+    host: target.hostname, port: Number(target.port || "5432"), database: decodeURIComponent(target.pathname.slice(1)),
+    user: decodeURIComponent(target.username), password: decodeURIComponent(target.password),
+    ssl: { ca: publicCertificatePem, rejectUnauthorized: true },
     application_name: "finser-mfin-tls-probe", connectionTimeoutMillis: 5000,
   });
-  await probe.connect();
+  try { await probe.connect(); } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]{3,60}$/.test(error.code) ? ` (${error.code})` : "";
+    await probe.end().catch(() => undefined);
+    throw new Error(`No se pudo acreditar la conexión TLS de PostgreSQL${code}.`);
+  }
   try {
     const [verified] = (await probe.query(`SELECT current_database() AS database, current_user AS role,
       EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted`)).rows;
     if (verified?.database !== source.database || verified?.role !== source.role || verified?.encrypted !== true) throw unavailable();
-    return { publicCertificatePem: pem, fingerprint: leaf.fingerprint256, hostnameVerified: true, encrypted: true };
+    return { publicCertificatePem, fingerprint: leaf.fingerprint256, hostnameVerified: true, encrypted: true };
   } finally {
     await probe.end();
   }
