@@ -93,7 +93,7 @@ function guardianReviewNotices(row: Candidate, receipt: Receipt, contactAt: numb
   return { blockedEventKey, validatedEventKey, blockedAt, validatedAt };
 }
 
-async function inspect(id: number) {
+async function inspect(id: number, guardianOnly = false) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -119,7 +119,7 @@ async function inspect(id: number) {
       !reviewableHistory(row, receipt) ||
       await hasAlerts(prisma, { ...row, faceHash: null }, receipt.faceRestart)) return null;
   const guardianReview = guardianReviewNotices(row, receipt, contactAt, deadline);
-  if (!guardianReview && !reviewableNotices(row.notices, row.faceHash, contactAt, deadline)) return null;
+  if (!guardianReview && (guardianOnly || !reviewableNotices(row.notices, row.faceHash, contactAt, deadline))) return null;
 
   const draft = await prepare(id, receipt);
   const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
@@ -165,6 +165,72 @@ export async function inspectAucoAdministrativeReview(id: number, actorId: numbe
     ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
+type Reviewer = { source: "CENTRAL"; actorId: number; reason: string } | { source: "AUCO" };
+
+async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Reviewer) {
+  const id = candidate.row.draftId;
+  const { row, receipt, evidenceDigest, guardianReview } = candidate;
+  const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
+  return prisma.$transaction(async tx => {
+    const restart = receipt.faceRestart;
+    await lockAucoNotices(tx,[restart?.previousFaceHash, row.faceHash]);
+    const [live] = await tx.$queryRawUnsafe<Candidate[]>(query + " FOR UPDATE OF p,d", id);
+    const reviewedAt = Date.now();
+    if (!live || !isDeepStrictEqual(live, row) || reviewedAt >= expiresAt ||
+        await hasAlerts(tx, { ...row, faceHash: null }, restart)) throw conflict();
+    // Preserve the original notices and the source of the review in the receipt.
+    if (guardianReview) {
+      // Resolve only the authenticated block and its final manual decision.
+      const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
+        UPDATE public."AucoWebhookInbox" SET "needsReview"=false
+        WHERE "processHash"=$1 AND kind='veriface' AND finished IS TRUE AND "needsReview"
+          AND (("eventKey"=$2 AND status='BLOCKED') OR ("eventKey"=$3 AND status='VALIDATED'))
+        RETURNING "eventKey"`, row.faceHash, guardianReview.blockedEventKey, guardianReview.validatedEventKey);
+      if (resolved.length !== 2 || !resolved.some(notice => notice.eventKey === guardianReview.blockedEventKey) ||
+          !resolved.some(notice => notice.eventKey === guardianReview.validatedEventKey)) throw conflict();
+    } else if (live.notices[0]?.needsReview === true) {
+      const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
+        UPDATE public."AucoWebhookInbox" SET "needsReview"=false
+        WHERE "processHash"=$1 AND "eventKey"=$2 AND kind='veriface' AND status='VALIDATED'
+          AND finished IS TRUE AND "needsReview" RETURNING "eventKey"`, row.faceHash, live.notices[0].eventKey);
+      if (resolved.length !== 1 || resolved[0].eventKey !== live.notices[0].eventKey) throw conflict();
+    }
+    const next: Receipt = { ...receipt, identityAt: reviewedAt,
+      ...(reviewer.source === "CENTRAL" ? { recheckedBy: reviewer.actorId } : {}),
+      administrativeFace: { digest: evidenceDigest, sourceRevision: row.revision, reviewedAt,
+        ...(reviewer.source === "CENTRAL" ? { actorId: reviewer.actorId, attributed: true as const, reason: reviewer.reason }
+          : { source: "AUCO" as const, reason: "Decisión manual de AUCO consultada y verificada contra sus avisos autenticados." }),
+        ...(guardianReview ? { guardianReview } : {}) } };
+    const sealed = sealReceipt(target, next);
+    if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
+        await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
+    const [saved] = await tx.$queryRawUnsafe<{ revision: number }[]>(`
+      WITH approved AS (
+        UPDATE public."AucoFactoryProcess" SET state='FACE_APPROVED', revision=revision+1, sealed=$3,
+          "updatedAt"=clock_timestamp()
+        WHERE "draftId"=$1 AND revision=$2 AND state IN ('BLOCKED','REVIEW')
+          AND "creditoId" IS NULL AND "docHash" IS NULL RETURNING "draftId", revision, state
+      ), audited AS (
+        INSERT INTO public."AucoFactoryAudit" ("draftId",revision,state)
+        SELECT "draftId",revision,state FROM approved
+      ) SELECT revision FROM approved`, id, row.revision, sealed);
+    if (saved?.revision !== target.revision) throw conflict();
+    return { row: { ...target, sealed }, receipt: next };
+  });
+}
+
+// Called only under the existing request operation lock. An authenticated
+// VALIDATED notice wakes an authoritative read of the same active process.
+export async function resumeGuardianFromAuco(expected: Row, eventKey?: string) {
+  const candidate = await inspect(expected.draftId, true);
+  const review = candidate?.guardianReview;
+  if (!candidate || !review || (eventKey !== undefined && review.validatedEventKey !== eventKey) ||
+      candidate.row.revision !== expected.revision || candidate.row.sealed !== expected.sealed ||
+      candidate.row.faceHash !== expected.faceHash || candidate.row.processUuid !== expected.processUuid) return null;
+  await confirmOrganization(candidate.keys);
+  return saveReview(candidate, candidate.deadline, { source: "AUCO" });
+}
+
 export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string, guardianAcknowledged = false) {
   if (!validId(id) || !validId(actorId) || !/^\d{13}\.[a-f0-9]{64}$/.test(proof) ||
       !/^[A-Za-z0-9_-]{16}$/.test(portalCode) || typeof reason !== "string") throw conflict();
@@ -180,51 +246,7 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
         !timingSafeEqual(Buffer.from(proof), Buffer.from(reviewProof(candidate, actorId, expiresAt))) ||
         !timingSafeEqual(Buffer.from(digest("veriface:" + portalCode)), Buffer.from(candidate.row.faceHash))) throw conflict();
     await confirmOrganization(candidate.keys);
-    const { row, receipt, evidenceDigest, guardianReview } = candidate;
-    const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
-    await prisma.$transaction(async tx => {
-      const restart = receipt.faceRestart;
-      await lockAucoNotices(tx,[restart?.previousFaceHash, row.faceHash]);
-      const [live] = await tx.$queryRawUnsafe<Candidate[]>(query + " FOR UPDATE OF p,d", id);
-      const reviewedAt = Date.now();
-      if (!live || !isDeepStrictEqual(live, row) || reviewedAt >= expiresAt ||
-          await hasAlerts(tx, { ...row, faceHash: null }, restart)) throw conflict();
-      // A missing notice remains missing. The separate sealed administrative
-      // decision records the reviewer; no provider webhook is synthesized.
-      if (guardianReview) {
-        // Keep the original notices. The sealed Central decision records why
-        // precisely these two historical alerts were reviewed and resolved.
-        const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
-          UPDATE public."AucoWebhookInbox" SET "needsReview"=false
-          WHERE "processHash"=$1 AND kind='veriface' AND finished IS TRUE AND "needsReview"
-            AND (("eventKey"=$2 AND status='BLOCKED') OR ("eventKey"=$3 AND status='VALIDATED'))
-          RETURNING "eventKey"`, row.faceHash, guardianReview.blockedEventKey, guardianReview.validatedEventKey);
-        if (resolved.length !== 2 || !resolved.some(notice => notice.eventKey === guardianReview.blockedEventKey) ||
-            !resolved.some(notice => notice.eventKey === guardianReview.validatedEventKey)) throw conflict();
-      } else if (live.notices[0]?.needsReview === true) {
-        const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
-          UPDATE public."AucoWebhookInbox" SET "needsReview"=false
-          WHERE "processHash"=$1 AND "eventKey"=$2 AND kind='veriface' AND status='VALIDATED'
-            AND finished IS TRUE AND "needsReview" RETURNING "eventKey"`, row.faceHash, live.notices[0].eventKey);
-        if (resolved.length !== 1 || resolved[0].eventKey !== live.notices[0].eventKey) throw conflict();
-      }
-      const next: Receipt = { ...receipt, identityAt: reviewedAt, recheckedBy: actorId,
-        administrativeFace: { digest: evidenceDigest, actorId, sourceRevision: row.revision, attributed: true,
-          reviewedAt, reason: normalizedReason, ...(guardianReview ? { guardianReview } : {}) } };
-      if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
-          await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
-      const [saved] = await tx.$queryRawUnsafe<{ revision: number }[]>(`
-        WITH approved AS (
-          UPDATE public."AucoFactoryProcess" SET state='FACE_APPROVED', revision=revision+1, sealed=$3,
-            "updatedAt"=clock_timestamp()
-          WHERE "draftId"=$1 AND revision=$2 AND state IN ('BLOCKED','REVIEW')
-            AND "creditoId" IS NULL AND "docHash" IS NULL RETURNING "draftId", revision, state
-        ), audited AS (
-          INSERT INTO public."AucoFactoryAudit" ("draftId",revision,state)
-          SELECT "draftId",revision,state FROM approved
-        ) SELECT revision FROM approved`, id, row.revision, sealReceipt(target, next));
-      if (saved?.revision !== target.revision) throw conflict();
-    });
+    await saveReview(candidate, expiresAt, { source: "CENTRAL", actorId, reason: normalizedReason });
   } finally { await lock.release(); }
   return recheckAucoReview(id, actorId);
 }

@@ -237,6 +237,21 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   await insertNotice(faceHash,"INVALIDATED",record.digest("invalidación después de decisión"));
   await assert.rejects(output.confirmAucoAdministrativeReview(id,actor,staleGuardian.proof,code,reason,true),/evidencia cambió/);
   assert.equal(rechecks,0);
+  // AUCO is the source of a current, successfully validated manual decision.
+  // No local reviewer is attributed when the authenticated notice triggers it.
+  await guardianSetup();
+  const pending = await current();
+  const eventKey = hooks.guardianManualFaceKey(faceHash);
+  assert.equal(await output.resumeGuardianFromAuco(pending,record.digest("otro evento")),null);
+  const automatic = await output.resumeGuardianFromAuco(pending,eventKey);
+  assert.equal(automatic.row.state,"FACE_APPROVED");
+  assert.equal(automatic.row.sealed,(await current()).sealed);
+  assert.equal(automatic.receipt.administrativeFace.source,"AUCO");
+  assert.equal(automatic.receipt.administrativeFace.actorId,undefined);
+  assert.equal(automatic.receipt.administrativeFace.attributed,undefined);
+  assert.ok((await notices()).rows.every(item=>!item.needsReview));
+  assert.equal(await evidence.hasAlerts(prisma,automatic.row,undefined,undefined,automatic.receipt.administrativeFace),false);
+  assert.equal(await output.resumeGuardianFromAuco(pending,eventKey),null);
 
   for (const hash of [faceHash, previousFaceHash]) {
     await setup();

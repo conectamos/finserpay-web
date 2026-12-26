@@ -150,6 +150,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     async getFace() { return { status: "REVIEW" }; },
     async inspectFinalFaceApproval() { return null; },
     async inspectManualMismatchRestart() { return null; },
+    async inspectGuardianManualFace() { return null; },
     async uploadDocument(input) {
       sends++;
       assert.ok(locked);
@@ -188,6 +189,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     "server-only": {}, "node:util": await import("node:util"), "node:crypto": crypto,
     "next/server": { after: fn => after.push(fn) },
     "@/lib/credit-amortization-contract": contract, "@/lib/prisma": { default: prisma },
+    "@/lib/credit-approval-errors": await load("credit-approval-errors"),
     "@/lib/firmaseguro-storage": { tryAcquireSolicitudOperationLock: async () => {
       assert.equal(locked, false);
       locked = true;
@@ -248,7 +250,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
   }
   const server = compile("lib/auco/server");
   modules["./server"] = modules["@/lib/auco/server"] = server;
-  for (const name of ["manual-face", "identity-rejection", "document-recovery", "folio-redirect"]) {
+  for (const name of ["manual-face", "identity-rejection", "document-recovery", "folio-redirect", "admin-face-review"]) {
     modules["./" + name] = compile("lib/auco/" + name);
   }
   const route = compile("app/api/auco/webhook/route");
@@ -744,6 +746,33 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     }
   });
 
+  await t.test("una validación manual de Guardián concilia por webhook y envía un único folio", async t => {
+    await setup("FACE_PENDING");
+    const signals = [{code:"ALERT_FACE",severity:"ALERT"}];
+    const proof = digest("guardian-live-proof");
+    const readsGuardian = t.mock.method(api,"inspectGuardianManualFace",async (input,contactAt,noticeAt,blocked,validated) => {
+      assert.equal(input.code,receipt.face);
+      assert.equal(input.phone,receipt.phone);
+      assert.equal(contactAt,receipt.contactAuthorizedAt);
+      assert.ok(noticeAt>=contactAt);
+      assert.equal(blocked,digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
+      assert.equal(validated,hooks.guardianManualFaceKey(faceHash));
+      return proof;
+    });
+    await post({...manual,status:"BLOCKED",signals});
+    assert.equal((await current()).state,"REVIEW");
+    assert.equal(sends,0);
+    await post({...manual,signals});
+    const row=await current(), saved=openReceipt(row);
+    assert.equal(row.state,"SIGN_PENDING");
+    assert.equal(saved.administrativeFace.source,"AUCO");
+    assert.equal(saved.administrativeFace.actorId,undefined);
+    assert.equal(saved.administrativeFace.digest,proof);
+    assert.equal(sends,1);
+    assert.ok(readsGuardian.mock.callCount()>=2);
+    await post({...manual,signals});
+    assert.equal(sends,1);
+  });
   await t.test("se conserva el bloqueo ante contradicciones, una solicitud cerrada o un aviso concurrente", async () => {
     for (const change of [
       () => alert("INVALIDATED"), () => alert("BLOCKED"), () => alert("VALIDATED"),

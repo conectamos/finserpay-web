@@ -27,6 +27,50 @@ function evaluate(name, dependencies) {
   return exports;
 }
 
+test("el barrido de Guardián retoma únicamente avisos autenticados de nuevas solicitudes", async t => {
+  const db = new PGlite();
+  t.after(()=>db.close());
+  await db.exec(`
+    CREATE TABLE "Credito" (id integer PRIMARY KEY);
+    CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, estado text DEFAULT 'ABIERTO',
+      "currentStep" integer DEFAULT 4, "creditoId" integer, "withdrawalRequestedAt" timestamptz,
+      "expiresAt" timestamptz, "createdAt" timestamptz DEFAULT now());
+    INSERT INTO "CreditoBorrador" (id) VALUES (1),(2);`);
+  await db.exec(read("scripts/setup-auco-webhook.sql"));
+  await db.exec(read("scripts/setup-auco-factory.sql"));
+  const hash = record.digest("veriface:"+"A".repeat(16));
+  const key = record.digest("finser.auco.manual-face-alert.v1:"+hash);
+  const block = record.digest("finser.auco.blocked-face-alert.v1:"+hash+":1");
+  const other = record.digest("veriface:"+"B".repeat(16));
+  const start = new Date(Date.now()-60000).toISOString();
+  await db.query(`UPDATE "CreditoBorrador" SET "createdAt"=now()-interval '2 days' WHERE id=2`);
+  for (const [id,faceHash] of [[1,hash],[2,other]]) {
+    await db.query(`INSERT INTO "AucoFactoryProcess" ("draftId",state,revision,"faceHash",sealed,"updatedAt")
+      VALUES ($1,'REVIEW',3,$2,'mock',now()-interval '40 seconds')`,[id,faceHash]);
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview","receivedAt")
+      VALUES ($1,'veriface',$2,'BLOCKED',true,true,now()-interval '45 seconds'),
+             ($3,'veriface',$2,'VALIDATED',true,true,now()-interval '40 seconds')`,
+      [record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"),faceHash,record.digest("finser.auco.manual-face-alert.v1:"+faceHash)]);
+  }
+  const calls=[];
+  const prisma={$queryRawUnsafe:async (q,...v)=>(await db.query(q,v)).rows};
+  const {runAucoWebhookRecovery:run}=evaluate("webhook-recovery",{
+    "server-only":{},"@/lib/prisma":{default:prisma},
+    "./config":{productionAucoEnabled:()=>true,productionKeys:()=>({whatsapp:true})},
+    "./server":{recoverAucoNotice:async()=>assert.fail("No mezclar decisiones"),reconcileAuco:async (...args)=>calls.push(args)}
+  });
+  assert.equal((await run(start)).selected,0);
+  assert.equal((await run(start,start)).selected,1);
+  assert.deepEqual(calls,[[hash,"veriface",false,key]]);
+  await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
+    VALUES ($1,'veriface',$2,'INVALIDATED',true,true)`,[record.digest("alerta nueva"),hash]);
+  assert.equal((await run(start,start)).selected,0);
+  await db.query(`DELETE FROM "AucoWebhookInbox" WHERE "processHash"=$1 AND "eventKey" NOT IN ($2,$3)`,[hash,key,block]);
+  await db.query(`UPDATE "AucoWebhookInbox" SET "needsReview"=false WHERE "processHash"=$1`,[hash]);
+  await db.query(`UPDATE "AucoFactoryProcess" SET state='FACE_APPROVED',revision=4 WHERE "draftId"=1`);
+  assert.equal((await run(start,start)).selected,1);
+});
+
 test("el barrido solo delega un FINISH reactivado con autorización vigente, sin enviar nada", async t => {
   t.mock.method(globalThis, "fetch", () => assert.fail("No acceder a la red"));
   const db = new PGlite();

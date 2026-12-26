@@ -650,7 +650,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
   if (phase === "idle") return <div className="mt-3 space-y-2">
     {approvedEmailSignature && <p role="status">AUCO registró la firma del mismo folio por el correo <strong>{eligible.emailMasked}</strong>. Administración Central puede confirmar la autorización del cliente y verificar el PDF.</p>}
     {approvedContact && <p role="status">AUCO aprobó la identidad con el WhatsApp terminado en <strong>{eligible.suffix}</strong>. El contacto autorizado en la solicitud termina en <strong>{eligible.registeredSuffix}</strong>. Administración Central debe confirmar el contacto aprobado para continuar.</p>}
-    {guardianReview && <p role="status">AUCO registra una validación aprobada manualmente y mantiene las alertas del rostro y del teléfono asociado a otro registro. Administración Central debe confirmar que revisó y aclaró ambas alertas y comprobó la identidad y el WhatsApp autorizado del titular.</p>}
+    {guardianReview && <p role="status">AUCO registra una validación aprobada manualmente con alertas de asociación de rostro o teléfono con otro registro. Administración Central debe confirmar que aclaró todas las alertas presentes y comprobó la identidad y el WhatsApp autorizado del titular.</p>}
     <Button variant={approvedContact || approvedEmailSignature ? "primary" : "secondary"} disabled={disabled}
       onClick={() => { invalidateForm(); setPhase("editing"); }}>
       {approvedEmailSignature ? "Confirmar firma por correo" : approvedContact ? "Confirmar WhatsApp aprobado en AUCO" : guardianReview ? "Confirmar revisión de alertas del Guardián" : "Confirmar aprobación manual de AUCO"}
@@ -670,7 +670,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
         : approvedContact
         ? "Confirma el número completo del WhatsApp asociado por AUCO a la validación aprobada. La identidad ya cuenta con aprobación de AUCO y tu revisión quedará registrada con tu cuenta de Administración Central."
         : guardianReview
-        ? "Abre la validación vigente en AUCO. Revisa las asociaciones del rostro y del teléfono con otro registro y explica cómo verificaste al titular y aclaraste ambas alertas. Copia el código del proceso. Tu revisión quedará registrada con tu cuenta de Administración Central."
+        ? "Abre la validación vigente en AUCO. Revisa las alertas de asociación de rostro o teléfono y explica cómo verificaste al titular y aclaraste las alertas presentes. Copia el código del proceso. Tu revisión quedará registrada con tu cuenta de Administración Central."
         : "Abre la validación vigente en AUCO y copia su código. Tu revisión quedará registrada con tu cuenta de Administración Central."}</p>
       {approvedEmailSignature ? <label className={styles.aucoPhone}>Correo electrónico registrado
         <Input type="email" required autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={254}
@@ -692,7 +692,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
         <Input type="text" required minLength={8} maxLength={500} autoComplete="off"
           disabled={disabled} value={reason} aria-invalid={Boolean(reason) && !validReason}
           onChange={event => { invalidateForm(); setReason(event.currentTarget.value); setConfirmed(false); }} />
-        <span>{approvedEmailSignature ? "Describe cómo confirmaste que el mismo cliente autorizó y completó la firma por correo." : approvedContact ? "Describe cómo confirmaste que ese WhatsApp corresponde al mismo cliente." : guardianReview ? "Explica cómo comprobaste el rostro y el WhatsApp del titular y cómo aclaraste las dos alertas antes de aprobar en AUCO." : "Describe el resultado de tu revisión de identidad."}</span>
+        <span>{approvedEmailSignature ? "Describe cómo confirmaste que el mismo cliente autorizó y completó la firma por correo." : approvedContact ? "Describe cómo confirmaste que ese WhatsApp corresponde al mismo cliente." : guardianReview ? "Explica cómo comprobaste el rostro y el WhatsApp del titular y cómo aclaraste las alertas presentes antes de aprobar en AUCO." : "Describe el resultado de tu revisión de identidad."}</span>
       </label>
       <label className={styles.aucoConsent}>
         <input type="checkbox" required checked={confirmed} disabled={disabled || !validEvidence || !validReason}
@@ -704,7 +704,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
           : approvedContact
           ? "Confirmo que este WhatsApp pertenece al mismo cliente y que autorizó recibir allí el folio, la firma y el código de verificación (OTP)."
           : guardianReview
-          ? "Confirmo que el rostro y el WhatsApp pertenecen al titular, que aclaré ambas alertas del Guardián y que aprobé manualmente la validación de este mismo proceso en AUCO."
+          ? "Confirmo que el rostro y el WhatsApp pertenecen al titular, que aclaré todas las alertas presentes del Guardián y que aprobé manualmente la validación de este mismo proceso en AUCO."
           : "Confirmo que revisé la identidad de la clienta o el cliente en este mismo proceso y que aprobé manualmente la validación en AUCO pese a los fallos de similitud facial."}</span>
       </label>
       {approvedEmailSignature ? <p>Se comprobará la validación facial existente, la firma del mismo folio, la autenticación del cliente y la integridad del certificado.</p>

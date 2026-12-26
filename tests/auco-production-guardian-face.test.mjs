@@ -82,7 +82,7 @@ function mock() {
   };
 }
 
-test("inspector administrativo reconoce solamente dos alertas revisadas sobre evidencia biométrica exitosa y ligada al titular", async () => {
+test("inspector administrativo reconoce las alertas revisadas sobre evidencia biométrica exitosa y ligada al titular", async () => {
   const f = mock();
   const proof = await f.inspect();
   assert.match(proof, /^[a-f0-9]{64}$/);
@@ -95,6 +95,18 @@ test("inspector administrativo reconoce solamente dos alertas revisadas sobre ev
   assert.notEqual(await f.inspect(), proof, "el cambio de evidencia no conserva la prueba");
   f.set({ ...f.record, emailValidated: keys.creator });
   assert.notEqual(await f.inspect(), proof, "la decisión posterior de un revisor distinto o acreditado cambia la prueba");
+  for (const signal of [f.signalFace, f.signalPhone]) {
+    f.set({ ...f.record, attempts: [{ ...f.attempt, signals: [signal] }] });
+    const singleProof = await f.inspect();
+    assert.match(singleProof, /^[a-f0-9]{64}$/);
+    assert.notEqual(singleProof, proof, "la prueba identifica exactamente las alertas presentes");
+    assert.equal((await f.client.getFace(person)).status, "REVIEW");
+    assert.equal(await f.client.inspectManualFace(person), null);
+    f.set({ ...f.record, attempts: [{ ...f.attempt, photo: "https://evidence.invalid/photo?rotated", signals: [signal] }] });
+    assert.equal(await f.inspect(), singleProof);
+  }
+  f.set(f.record);
+  assert.equal(await f.inspect(), proof, "se conserva la prueba de los procesos históricos con ambas alertas");
 });
 
 test("inspector administrativo falla ante invalidación, falta de evidencia, errores, alertas extra o diferencias de identidad y contacto", async () => {
@@ -111,7 +123,9 @@ test("inspector administrativo falla ante invalidación, falta de evidencia, err
     { attempts: [{ ...f.attempt, errorMessages: [{ key: "FACE", error: "error_not_similarity" }] }] },
     { attempts: [{ ...f.attempt, date: f.contactAt - 1 }] },
     { attempts: [{ ...f.attempt, date: f.noticeAt + 60001 }] },
-    { attempts: [{ ...f.attempt, signals: [f.signalFace] }] },
+    { attempts: [{ ...f.attempt, signals: [] }] },
+    { attempts: [{ ...f.attempt, signals: [{ ...f.signalFace, severity: "INFO" }] }] },
+    { attempts: [{ ...f.attempt, signals: [{ code: "ALERT_LIVENESS", severity: "ALERT" }] }] },
     { attempts: [{ ...f.attempt, signals: [f.signalFace, f.signalFace] }] },
     { attempts: [{ ...f.attempt, signals: [...f.attempt.signals, { code: "ALERT_LIVENESS", severity: "ALERT" }] }] },
     { attempts: [{ ...f.attempt, signals: [f.signalFace, { ...f.signalPhone, severity: "INFO" }] }] },

@@ -113,10 +113,10 @@ export type Receipt = {
     priorIdentityAt?: number;
     captureBlockKey?: string;
   };
-  // Administración Central cotejó la decisión VALIDATED de una recaptura
-  // fallida. Conserva el juicio humano sin atribuirle una coincidencia facial.
+  // Administración Central cotejó una decisión VALIDATED, o AUCO confirmó
+  // una aprobación de Guardián vinculada a los avisos autenticados.
   administrativeFace?: {
-    digest: string; actorId: number; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
+    digest: string; actorId?: number; source?: "AUCO"; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
     guardianReview?: GuardianFaceReview;
   };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
@@ -396,17 +396,22 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       !Number.isSafeInteger(receipt.startedAt) || receipt.startedAt <= 0 ||
       !contactAt || !Number.isSafeInteger(contactAt) || contactAt < receipt.startedAt ||
       !Number.isSafeInteger(row.revision) || decision.sourceRevision >= row.revision ||
-      !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0 ||
       !Number.isSafeInteger(decision.reviewedAt) || decision.reviewedAt < contactAt ||
       decision.reviewedAt >= receipt.startedAt + 86_400_000 || decision.reviewedAt > Date.now() + 60_000 ||
       receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
       decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
+  const providerDecision = decision.source === "AUCO";
+  if (providerDecision) {
+    if (decision.actorId !== undefined || decision.attributed !== undefined || !decision.guardianReview) return false;
+  } else if (decision.source !== undefined || typeof decision.actorId !== "number" ||
+      !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0) return false;
   if (decision.guardianReview !== undefined) {
     const review = decision.guardianReview;
     return !restart && isInitialWhatsappContact(row, receipt) &&
-      decision.attributed === true && decision.sourceRevision === 3 &&
-      (row.revision !== decision.sourceRevision + 1 || receipt.recheckedBy === decision.actorId) &&
+      decision.sourceRevision === 3 &&
+      (providerDecision || (decision.attributed === true &&
+        (row.revision !== decision.sourceRevision + 1 || receipt.recheckedBy === decision.actorId))) &&
       isGuardianFaceReview(row, review) && review.blockedAt >= contactAt &&
       review.validatedAt <= decision.reviewedAt && proof === decision.digest;
   }

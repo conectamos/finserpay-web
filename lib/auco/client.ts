@@ -819,7 +819,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   // Evidence for a specifically authorized administrative review of Guardian.
   // This never changes getFace: ordinary approval must continue to hold alerts.
   // The caller must have independently checked the authenticated inbox and
-  // recorded a named administrator's confirmation of both associations.
+  // recorded a named administrator's confirmation of the associations present.
   async function inspectGuardianManualFace(input: FaceQuery, contactAt: number, noticeAt: number,
     blockedAlertKey: string, validatedAlertKey: string): Promise<string | null> {
     if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
@@ -847,14 +847,13 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         attempt.alert != null || !noFaceIssues(attempt.alerts) ||
         typeof attempt.similarity !== "number" || !Number.isFinite(attempt.similarity) ||
         attempt.similarity <= 0 || attempt.similarity > 100 ||
-        !Array.isArray(attempt.signals) || attempt.signals.length !== 2) return null;
+        !Array.isArray(attempt.signals) || attempt.signals.length < 1 || attempt.signals.length > 2) return null;
     const signals = attempt.signals.map(object);
     if (!signals.every(signal => signal.severity === "ALERT" &&
         (signal.code === "ALERT_FACE" || signal.code === "ALERT_PHONE") &&
-        Object.keys(signal).every(key => key === "code" || key === "severity")) ||
-        !signals.some(signal => signal.code === "ALERT_FACE") ||
-        !signals.some(signal => signal.code === "ALERT_PHONE")) return null;
-    const codes = ["ALERT_FACE", "ALERT_PHONE"];
+        Object.keys(signal).every(key => key === "code" || key === "severity"))) return null;
+    const codes = signals.map(signal => String(signal.code)).sort();
+    if (new Set(codes).size !== codes.length) return null;
 
     const reading = (value: unknown) => {
       if (value == null) return null;

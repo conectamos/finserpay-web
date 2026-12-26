@@ -1,18 +1,22 @@
 import "server-only";
 import prisma from "@/lib/prisma";
 import { productionAucoEnabled, productionKeys } from "./config";
-import { recoverAucoNotice } from "./server";
+import { reconcileAuco, recoverAucoNotice } from "./server";
+
+function validCutoff(fromUtc?: string): fromUtc is string {
+  return !!fromUtc && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(fromUtc) &&
+    Number.isFinite(Date.parse(fromUtc)) && new Date(fromUtc).toISOString() === fromUtc;
+}
 
 // The inbox is the durable input. Derive retry windows from the original
 // arrival or last state transition. Duplicates never move that timestamp.
 // One 30-second tick per window, at increasing intervals for at most 24 h.
 // No mutation of the event or synthetic notification is needed after a crash.
-export async function runAucoWebhookRecovery(fromUtc?: string) {
+export async function runAucoWebhookRecovery(fromUtc?: string, guardianFromUtc?: string) {
   const report = { selected: 0, advanced: 0, pending: 0 };
   // Opt in only for new applications. A recent webhook or a later edit must
   // never enroll a pre-release draft in automatic dispatch.
-  if (!fromUtc || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(fromUtc) ||
-      !Number.isFinite(Date.parse(fromUtc)) || new Date(fromUtc).toISOString() !== fromUtc) return report;
+  if (!validCutoff(fromUtc)) return report;
   if (!productionAucoEnabled() || !productionKeys().whatsapp) return report;
   const items = await prisma.$queryRawUnsafe<Parameters<typeof recoverAucoNotice>[0][]>(`
     WITH candidates AS (
@@ -64,6 +68,45 @@ export async function runAucoWebhookRecovery(fromUtc?: string) {
       // Lock contention, transient errors or changed evidence are not permission
       // to replay a write. The next window will re-select the authoritative row.
       report.pending++;
+    }
+  }
+  // Retry a verified manual AUCO decision even if the original callback lost
+  // its request lock. Automatic retry covers only applications created after
+  // this feature is enabled. Older drafts remain available for explicit recheck.
+  if (validCutoff(guardianFromUtc)) {
+    const guardian = await prisma.$queryRawUnsafe<{draftId:number; hash:string; eventKey:string}[]>(`
+      SELECT p."draftId",p."faceHash" AS hash,v."eventKey"
+      FROM public."AucoFactoryProcess" p
+      JOIN public."CreditoBorrador" d ON d.id=p."draftId"
+      JOIN public."AucoWebhookInbox" v ON v."processHash"=p."faceHash"
+        AND v.kind='veriface' AND v.status='VALIDATED' AND v.finished IS TRUE
+        AND v."eventKey"=encode(sha256(convert_to('finser.auco.manual-face-alert.v1:'||p."faceHash",'UTF8')),'hex')
+      JOIN public."AucoWebhookInbox" b ON b."processHash"=p."faceHash"
+        AND b.kind='veriface' AND b.status='BLOCKED' AND b.finished IS TRUE
+        AND b."eventKey"=encode(sha256(convert_to('finser.auco.blocked-face-alert.v1:'||p."faceHash"||':1','UTF8')),'hex')
+      WHERE p."creditoId" IS NULL AND p."completedAt" IS NULL AND p."docHash" IS NULL
+        AND p."mobileHash" IS NULL AND p."ticketHash" IS NULL
+        AND d.estado='ABIERTO' AND d."creditoId" IS NULL AND d."currentStep"=4 AND d."withdrawalRequestedAt" IS NULL
+        AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
+        AND d."createdAt" BETWEEN $1::timestamptz AND now() AND p."createdAt" BETWEEN $1::timestamptz AND now()
+        AND b."receivedAt"<v."receivedAt" AND v."receivedAt" BETWEEN now()-interval '24 hours' AND now()
+        AND ((p.state IN ('FACE_PENDING','REVIEW','BLOCKED') AND p.revision IN (2,3) AND v."needsReview" AND b."needsReview")
+          OR (p.state='FACE_APPROVED' AND p.revision=4 AND NOT v."needsReview" AND NOT b."needsReview"))
+        AND (SELECT count(*) FROM public."AucoWebhookInbox" n WHERE n."processHash"=p."faceHash")=2
+        AND NOT EXISTS (SELECT 1 FROM public."AucoFactoryAudit" a WHERE a."draftId"=p."draftId" AND a.state='SIGN_RESERVED')
+        AND floor(extract(epoch FROM now()-greatest(p."updatedAt",v."receivedAt"))/30) IN (1,3,7,15,31,63,127,255,511,1023,2047)
+      ORDER BY v."receivedAt",p."draftId" LIMIT 5`, guardianFromUtc);
+    report.selected += guardian.length;
+    for (const item of guardian) {
+      try {
+        await reconcileAuco(item.hash,"veriface",false,item.eventKey);
+        const [done] = await prisma.$queryRawUnsafe<{advanced:boolean}[]>(`
+          SELECT "docHash" IS NOT NULL AS advanced FROM public."AucoFactoryProcess" WHERE "draftId"=$1`,item.draftId);
+        if (done?.advanced) report.advanced++;
+        else report.pending++;
+      } catch {
+        report.pending++;
+      }
     }
   }
   return report;

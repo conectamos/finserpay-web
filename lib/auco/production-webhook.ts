@@ -23,6 +23,9 @@ export function captureBlockKey(hash: string, finished: boolean) {
 export function manualFaceKey(hash: string) {
   return sha("finser.auco.manual-face.v1:" + hash);
 }
+export function guardianManualFaceKey(hash: string) {
+  return sha("finser.auco.manual-face-alert.v1:" + hash);
+}
 type Json = Record<string, unknown>;
 type Settings = Record<string, string | undefined>;
 
@@ -127,7 +130,7 @@ function notice(raw: string): AucoNotice | null {
     // Preserve a distinct alert even when the manual decision was already received.
     const clean = finished === true && cleanSignals &&
       (body.message == null || body.message === "") && empty(body.errorMessages);
-    eventKey = clean ? manualFaceKey(processHash) : sha("finser.auco.manual-face-alert.v1:" + processHash);
+    eventKey = clean ? manualFaceKey(processHash) : guardianManualFaceKey(processHash);
   } else if (face && status === "INVALIDATED" && processHash &&
       (!cleanSignals || !empty(body.errorMessages) || (body.message != null && body.message !== ""))) {
     // A terminal status alone cannot explain a contradictory or unknown signal.

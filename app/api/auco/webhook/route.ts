@@ -1,4 +1,4 @@
-import { manualFaceKey, receiveAucoWebhook } from "@/lib/auco/production-webhook";
+import { guardianManualFaceKey, manualFaceKey, receiveAucoWebhook } from "@/lib/auco/production-webhook";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,10 +22,10 @@ export async function POST(request: Request) {
       after(async()=>{
         try {
           const { reconcileAuco }=await import("@/lib/auco/server");
-          // Only a newly inserted clean manual decision wakes the automatic path.
-          // Older notices require a named recheck in Gestionar firma.
+          // Only the first arrival of a final manual decision wakes this path.
+          // A Guardian decision also requires the prior block and a live proof.
           if (inserted===1 && event.kind==="veriface" && event.status==="VALIDATED" &&
-              event.finished===true && event.eventKey===manualFaceKey(hash)) {
+              event.finished===true && (event.eventKey===manualFaceKey(hash) || event.eventKey===guardianManualFaceKey(hash))) {
             await reconcileAuco(hash,event.kind,false,event.eventKey);
           } else await reconcileAuco(hash,event.kind,retryInvalidation);
         } catch {

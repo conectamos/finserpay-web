@@ -355,6 +355,28 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
     // For a redirected folio, an advisor refresh can also pick up the same
     // authenticated notice if the webhook could not acquire the operation lock.
     const manualEventKey=system?.kind==="veriface"?system.manualEventKey:undefined;
+    const guardianEventKey = row.faceHash ? digest("finser.auco.manual-face-alert.v1:" + row.faceHash) : null;
+    if (action==="refresh" && keys.whatsapp && receipt?.channel==="whatsapp" &&
+        guardianEventKey && (manualEventKey===guardianEventKey || (recheckedBy && !manualEventKey)) && !row.docHash &&
+        (row.state==="REVIEW" || row.state==="BLOCKED") && !receipt.administrativeFace) {
+      const [guardianNotice] = await prisma.$queryRaw<{eventKey:string}[]>`
+        SELECT v."eventKey" FROM public."AucoWebhookInbox" v
+        WHERE v."processHash"=${row.faceHash} AND v.kind='veriface' AND v.status='VALIDATED'
+          AND v.finished AND v."needsReview" AND v."eventKey"=${guardianEventKey}
+          AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" b
+            WHERE b."processHash"=v."processHash" AND b.kind='veriface' AND b.status='BLOCKED'
+              AND b.finished AND b."needsReview" AND b."receivedAt"<v."receivedAt"
+              AND b."eventKey"=${digest("finser.auco.blocked-face-alert.v1:"+row.faceHash+":1")})`;
+      if (guardianNotice) {
+        const { resumeGuardianFromAuco } = await import("./admin-face-review");
+        const resumed = await resumeGuardianFromAuco(row, guardianNotice.eventKey);
+        if (resumed) return await transition({...resumed,draft,action,actorId},{
+          ...ports,
+          alerted:target=>hasAlerts(prisma,target,resumed.receipt.faceRestart,undefined,resumed.receipt.administrativeFace),
+          finishConfirmed:target=>finishConfirmed(target,resumed.receipt),
+        });
+      }
+    }
     const manualRedirect=redirect?.status==="CANCELLED" && row.docHash===null;
     const retryManualNotice=manualRedirect && !system;
     if ((!redirect || manualRedirect) && (manualEventKey || recheckedBy || retryManualNotice) &&
@@ -410,11 +432,14 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
 export async function reconcileAuco(hash:string,kind:"document"|"veriface",invalidationOnly=false,manualEventKey?:string) {
   if(!productionAucoEnabled()||!/^[a-f0-9]{64}$/.test(hash))return;
   if (manualEventKey!==undefined && (kind!=="veriface" || invalidationOnly ||
-      manualEventKey!==digest("finser.auco.manual-face.v1:"+hash))) return;
+      (manualEventKey!==digest("finser.auco.manual-face.v1:"+hash) &&
+        manualEventKey!==digest("finser.auco.manual-face-alert.v1:"+hash)))) return;
+  const guardianWake = manualEventKey===digest("finser.auco.manual-face-alert.v1:"+hash);
   const rows=await prisma.$queryRaw<{draftId:number}[]>`
     SELECT "draftId" FROM public."AucoFactoryProcess"
     WHERE "creditoId" IS NULL AND (("faceHash"=${hash} AND ${kind}::text='veriface')
       OR ("docHash"=${hash} AND ${kind}::text='document'))
+      AND (NOT ${guardianWake}::boolean OR "docHash" IS NULL)
       AND ("state" IN ('FACE_PENDING','FACE_APPROVED','SIGN_PENDING')
         OR ("state" IN ('REVIEW','BLOCKED') AND ${kind}::text='veriface' AND "docHash" IS NULL)
         OR ("state" IN ('REVIEW','BLOCKED') AND "docHash" IS NOT NULL
