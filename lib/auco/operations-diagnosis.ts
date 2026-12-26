@@ -14,7 +14,9 @@ export type AucoOperationsDiagnosis = {
 };
 
 type Database = Pick<typeof prisma, "$queryRawUnsafe">;
-type Selected = Row & Parameters<typeof fingerprint>[0] & { issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean; reservations:number };
+type Selected = Row & Parameters<typeof fingerprint>[0] & {
+  issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean; reservations: number; guardianNotice: boolean;
+};
 const diagnosis = (code: string, title: string, detail: string, action: AucoOperationsDiagnosis["action"]): AucoOperationsDiagnosis =>
   ({ code, title, detail, action });
 const notFound = () => new OperationalCaseReadError("CASE_NOT_FOUND", "Expediente AUCO no encontrado.", 404);
@@ -73,7 +75,14 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
   const [row] = await db.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
       d.payload, d."currentStep" AS step, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
-      ${aucoFaceReservationCountSql('p."draftId"')} AS reservations, ${aucoInboxIssueSql} AS issue
+      ${aucoFaceReservationCountSql('p."draftId"')} AS reservations, ${aucoInboxIssueSql} AS issue,
+      (SELECT count(*)=2
+        AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
+          AND "eventKey"=encode(sha256(convert_to('finser.auco.blocked-face-alert.v1:'||p."faceHash"||':1','UTF8')),'hex'))=1
+        AND count(*) FILTER (WHERE kind='veriface' AND status='VALIDATED' AND finished IS TRUE AND "needsReview"
+          AND "eventKey"=encode(sha256(convert_to('finser.auco.manual-face-alert.v1:'||p."faceHash",'UTF8')),'hex'))=1
+        AND min("receivedAt") FILTER (WHERE status='BLOCKED')<max("receivedAt") FILTER (WHERE status='VALIDATED')
+        FROM public."AucoWebhookInbox" WHERE "processHash"=p."faceHash") AS "guardianNotice"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND p."creditoId" IS NULL AND d."creditoId" IS NULL AND d.estado='ABIERTO'
       AND d."currentStep" IN (3,4,5) AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()`, id);
@@ -84,8 +93,16 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
   } catch { /* Preserve the hold and never return a partial receipt. */ }
   const approved = !!row.faceHash && !row.docHash && !row.withdrawalPending && !row.issue &&
     !receipt?.identityAt && await finalFaceNoticeAt(db,row)!==null;
-  const result = await explain(db,row,receipt,approved,item.signature.status==="SIGNED");
-  return {...result,control:projectAucoControl(row,receipt,result.code,approved,AUCO_FACE_RESERVATION_LIMIT,central)};
+  const guardianCandidate = row.guardianNotice && row.issue==="ALERT" && row.revision===3 && row.reservations===1 &&
+    row.step===4 && !row.docHash && !row.withdrawalPending && ["REVIEW","BLOCKED"].includes(row.state) &&
+    !!receipt && receipt.channel==="whatsapp" && !receipt.signatureDelivery && !receipt.identityAt &&
+    !receipt.identityRejection && !receipt.faceRestart && !receipt.original && !receipt.signature &&
+    receipt.fingerprint===fingerprint(row);
+  const result = guardianCandidate
+    ? diagnosis("AUCO_ALERT","AUCO informó una aprobación manual",
+      "Revalida con AUCO la aprobación y la captura de esta misma solicitud antes de enviar el folio.", "revalidate")
+    : await explain(db,row,receipt,approved,item.signature.status==="SIGNED");
+  return {...result,control:projectAucoControl(row,receipt,result.code,approved,AUCO_FACE_RESERVATION_LIMIT,central,guardianCandidate)};
 }
 
 async function explain(db: Database,row:Selected,receipt:Receipt|undefined,approved:boolean,verified:boolean):Promise<AucoOperationsDiagnosis> {

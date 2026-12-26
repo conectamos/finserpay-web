@@ -156,7 +156,7 @@ async function runScheduledTask(
     }
     if (taskName === "auco-webhook-recovery") {
       const { runAucoWebhookRecovery } = await import("@/lib/auco/webhook-recovery");
-      const summary = await runAucoWebhookRecovery(process.env.AUCO_RECOVERY_FROM_UTC);
+      const summary = await runAucoWebhookRecovery(process.env.AUCO_RECOVERY_FROM_UTC, process.env.AUCO_GUARDIAN_RECOVERY_FROM_UTC);
       if (summary.selected) logCron("Revisión de avisos AUCO.", summary);
       completed = true;
       return;

@@ -102,8 +102,9 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   }
   async function notice(status, options = {}) {
     const { kind = "veriface", hash = baseRow.faceHash, key = record.digest(status), finished = true,
-      advisory = true } = options;
-    await pg.query('INSERT INTO "AucoWebhookInbox" VALUES ($1,$2,$3,$4,$5,$6)', [key, kind, status, hash, finished, advisory]);
+      advisory = true, receivedAt = new Date() } = options;
+    await pg.query('INSERT INTO "AucoWebhookInbox" VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [key, kind, status, hash, finished, advisory, receivedAt]);
   }
   async function expect(code, action, central = false) {
     const result = await readAucoOperationsDiagnosis(id, prisma, central);
@@ -150,6 +151,27 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   await set();
   await notice("VALIDATED");
   await expect("AUCO_ALERT", "support");
+  const guardianBlocked = record.digest("finser.auco.blocked-face-alert.v1:" + baseRow.faceHash + ":1");
+  const guardianValidated = record.digest("finser.auco.manual-face-alert.v1:" + baseRow.faceHash);
+  const guardianBlock = receivedAt => notice("BLOCKED", { key: guardianBlocked, receivedAt });
+  const guardianDecision = receivedAt => notice("VALIDATED", { key: guardianValidated, receivedAt });
+  const blockedAt = new Date(contactAt + 500);
+  const validatedAt = new Date(contactAt + 1000);
+  await set();
+  await guardianBlock(blockedAt);
+  assert.equal((await expect("AUCO_ALERT", "support")).check, null);
+  await guardianDecision(validatedAt);
+  assert.deepEqual((await expect("AUCO_ALERT", "revalidate", true)).tools, ["guardian"]);
+  const guardian = await expect("AUCO_ALERT", "revalidate");
+  assert.equal(guardian.check, "face");
+  assert.equal(guardian.identity, "NOTICE");
+  assert.deepEqual(guardian.tools, []);
+  await notice("BLOCKED", { key: record.digest("otra alerta") });
+  assert.equal((await expect("AUCO_ALERT", "support")).check, null);
+  await set();
+  await guardianBlock(validatedAt);
+  await guardianDecision(blockedAt);
+  assert.equal((await expect("AUCO_ALERT", "support")).check, null);
   await set();
   await notice("BLOCKED", { key: hooks.captureBlockKey(baseRow.faceHash, true) });
   assert.ok((await expect("TECHNICAL_CAPTURE_BLOCK", "capture")).tools.includes("capture"));

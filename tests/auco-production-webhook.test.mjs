@@ -200,7 +200,7 @@ function route(env,db,after,reconcileAuco) {
   }});
   return exports.POST;
 }
-test("solo un aviso VALIDATED nuevo, final y limpio lleva su clave a la conciliación",async()=>{
+test("solo un aviso VALIDATED nuevo y final lleva su clave autenticada a la conciliación",async()=>{
   const callbacks=[],wakes=[];
   const seen=new Set();
   const endpoint=route({...config,NEXT_RUNTIME:"nodejs"},()=>({$executeRaw:async(_parts,key)=>{
@@ -216,7 +216,7 @@ test("solo un aviso VALIDATED nuevo, final y limpio lleva su clave a la concilia
   for(const callback of callbacks) await callback();
   assert.deepEqual(wakes,[
     [event.processHash,"veriface",false],
-    [event.processHash,"veriface",false],
+    [event.processHash,"veriface",false,hooks.guardianManualFaceKey(event.processHash)],
     [event.processHash,"veriface",false,hooks.manualFaceKey(event.processHash)],
     [(await send(signed)).event.processHash,"document",false],
   ]);

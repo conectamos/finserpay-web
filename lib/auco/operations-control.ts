@@ -48,11 +48,12 @@ export function isAucoControl(data:unknown, id:number):data is AucoControl {
 export function projectAucoControl(row: {
   draftId:number; revision:number; state:Phase; docHash:string|null; faceHash:string|null;
   withdrawalPending:boolean; reservations:number; issue:OperationalSignature["aucoIssue"];
-}, receipt:Receipt|undefined, code:string, approvedNotice:boolean, limit:number, central:boolean):AucoControl {
+}, receipt:Receipt|undefined, code:string, approvedNotice:boolean, limit:number, central:boolean, guardianCandidate=false):AucoControl {
   const doc = !!row.docHash;
   const signed = code === "SIGNED";
   const active = receipt?.reactivationRequest?.status;
   const identity:AucoControl["identity"] = receipt?.identityRejection ? "INVALIDATED"
+    : row.issue === "ALERT" && guardianCandidate ? "NOTICE"
     : row.issue === "INVALIDATION" || row.issue === "ALERT" && !doc ? "REVIEW"
     : receipt?.identityAt ? "RECORDED" : approvedNotice || row.issue === "MANUAL_FACE" ? "NOTICE"
     : row.state === "FACE_PENDING" && !row.issue ? "PENDING"
@@ -112,6 +113,12 @@ export function planAucoOperations(c:AucoControl, code:string, manualChecked=fal
   if (code==="IDENTITY_INVALIDATION") return c.hasDocument ? cannot("Revisa la invalidación con AUCO.")
     : {check:"face",tools:[],mixedOnly:false,guidance:"Solo se puede comprobar la decisión de AUCO."};
   if (code==="AUCO_ALERT") {
+    const canCheck = !c.hasDocument && c.signature==="NONE" && c.identity==="NOTICE" && c.channel==="WHATSAPP" &&
+      c.revision===3 && c.reservations===1 && ["REVIEW","BLOCKED"].includes(c.phase);
+    if (canCheck) {
+      return {check:"face",tools:c.central?["guardian"]:[],mixedOnly:false,
+        guidance:"AUCO informó una aprobación manual. Revalida la misma captura para confirmar el resultado y continuar."};
+    }
     // The authorized endpoint must identify the specific mixed technical block.
     // A general alert alone cannot authorize a recapture or an identity decision.
     const mixedOnly = !c.hasDocument && c.signature==="NONE" && c.identity==="REVIEW" && c.reservations===1 &&

@@ -156,7 +156,7 @@ export async function administrativeFaceNoticesClear(db:Db,row:Row) {
 }
 
 // Keep both authenticated Guardian notices. Their exact keys and arrival
-// times are recorded in the sealed decision when Central resolves them.
+// times are recorded in the sealed decision when the approved case resolves them.
 export async function guardianFaceNoticesClear(db:Db,row:Row,review:GuardianFaceReview) {
   if (!isGuardianFaceReview(row, review)) return false;
   const [notice] = await db.$queryRawUnsafe<{ok:boolean}[]>(`
@@ -319,8 +319,13 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
   }
   if (administrativeFace) {
     if ((restart && !restart.manualMismatch) || redirect) return true;
+    const providerDecision = administrativeFace.source === "AUCO";
+    if (providerDecision) {
+      if (administrativeFace.actorId !== undefined || administrativeFace.attributed !== undefined ||
+          !administrativeFace.guardianReview) return true;
+    } else if (administrativeFace.source !== undefined) return true;
     if (administrativeFace.guardianReview !== undefined) {
-      if (restart || administrativeFace.attributed !== true ||
+      if (restart || (!providerDecision && administrativeFace.attributed !== true) ||
           !await guardianFaceNoticesClear(db,row,administrativeFace.guardianReview)) return true;
     } else if (!await administrativeFaceNoticesClear(db,row)) return true;
   }

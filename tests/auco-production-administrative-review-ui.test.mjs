@@ -145,10 +145,11 @@ test("la revisión de alertas exige una oferta específica de AUCO, con motivo y
   }
   const view = harness({guardianReview:true,guardianOffer:true});
   await view.open();
-  assert.match(view.contents(), /rostro y del teléfono asociado a otro registro/);
+  assert.match(view.contents(), /alertas de asociación de rostro o teléfono con otro registro/);
   view.button("Confirmar revisión de alertas del Guardián").props.onClick();
   view.render();
-  assert.match(view.contents(), /rostro y el WhatsApp pertenecen al titular.*aclaré ambas alertas/);
+  assert.match(view.contents(), /rostro y el WhatsApp pertenecen al titular.*aclaré todas las alertas presentes/);
+  assert.doesNotMatch(view.contents(), /ambas alertas|las dos alertas/);
   view.input(props => props.maxLength === 16).props.onChange({ currentTarget: { value: "X".repeat(16) } });
   view.render();
   view.input(props => props.maxLength === 500).props.onChange({ currentTarget: { value: "Verifiqué el rostro y el WhatsApp del titular y aclaré ambas alertas en AUCO." } });

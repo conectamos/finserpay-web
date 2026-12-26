@@ -11,8 +11,8 @@ const doc = { ...face, revision: 6, state: "SIGN_PENDING", docHash: "private-doc
 const capture = { channel: "whatsapp", face: "private-face-code" };
 const signing = { ...capture, identityAt: 12, original: { bytes: "private-pdf" },
   signature: { code: "private-document-code", signerId: "private-signer" } };
-const project = (row, receipt, code, central = false, approved = false) =>
-  projectAucoControl(row, receipt, code, approved, 2, central);
+const project = (row, receipt, code, central = false, approved = false, guardianCandidate = false) =>
+  projectAucoControl(row, receipt, code, approved, 2, central, guardianCandidate);
 const plan = (control, code, checked = false) => planAucoOperations(Object.freeze(control), code, checked);
 const roles = [false, true];
 const protectedTools = ["contact", "manual", "guardian", "portal", "email"];
@@ -129,6 +129,20 @@ test("el bloqueo mixto solo permite consultar elegibilidad y una invalidación s
     const invalidation = plan(alert, "IDENTITY_INVALIDATION");
     assert.deepEqual([invalidation.check, invalidation.tools], ["face", []]);
     assert.equal(plan({ ...alert, hasDocument: true }, "IDENTITY_INVALIDATION").check, null);
+  }
+});
+
+test("un aviso manual de Guardián habilita revalidar la misma captura y conserva la revisión central", () => {
+  for (const central of roles) {
+    const control = project({ ...face, issue: "ALERT" }, capture, "AUCO_ALERT", central, false, true);
+    assert.equal(control.identity, "NOTICE");
+    const recheck = plan(control, "AUCO_ALERT");
+    assert.deepEqual([recheck.check, recheck.mixedOnly, recheck.tools], ["face", false, central ? ["guardian"] : []]);
+    for (const patch of [{ revision: 4 }, { reservations: 2 }, { hasDocument: true }, { phase: "FACE_PENDING" },
+      { paused: true }, { identity: "INVALIDATED" }, { signature: "DISPATCH" }, { channel: "EMAIL" }]) {
+      const unavailable = plan({ ...control, ...patch }, "AUCO_ALERT");
+      assert.deepEqual([unavailable.check, unavailable.tools], [null, []], JSON.stringify(patch));
+    }
   }
 });
 
