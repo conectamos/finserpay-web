@@ -1,5 +1,11 @@
 // This override is scoped to one explicitly selected release commit. A typo or
 // stale flag must stop the deployment before the general financial hooks run.
+const archiveActivationCommit = process.env.FINSER_MFIN_CONSENT_ARCHIVE_ACTIVATE_COMMIT;
+if (archiveActivationCommit || process.env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED === 'true') {
+  const { activateConsentArchiveFromRailway } = await import('./movil-ai-mfin/activate-consent-archive.mjs');
+  await activateConsentArchiveFromRailway();
+  process.exit(0);
+}
 const mfinSchemaCommit = process.env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT;
 if (mfinSchemaCommit) {
   const { verifySchemaInstallEnvironment, installSchemaFromRailway } = await import("./movil-ai-mfin/install-schema.mjs");

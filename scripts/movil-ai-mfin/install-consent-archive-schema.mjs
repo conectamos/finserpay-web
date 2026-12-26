@@ -20,6 +20,12 @@ const fp=value=>value.replaceAll(':','').toLowerCase();
 /** Separate, exact one-login plan. No password is logged, interpolated into SQL or retained in the plan. */
 export function readArchiveLoginPlan(env,ownerUrl){
   if(env.FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED!=='true'||env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='false'||env.FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED!=='false')throw unavailable();
+  const {password}=validateArchiveLoginTarget(env,ownerUrl);
+  return {login:archiveLogin,group:writer,verifier:createScramVerifier(password)};
+}
+
+/** A connection-only verifier shared by schema installation and read-only activation. */
+function validateArchiveLoginTarget(env,ownerUrl){
   const owner=new URL(ownerUrl),target=new URL(env.FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL);
   if(!['postgres:','postgresql:'].includes(target.protocol)||!owner.hostname.endsWith('.railway.internal')||
     target.hostname!==owner.hostname||(target.port||'5432')!==(owner.port||'5432')||target.pathname!==owner.pathname||target.search||target.hash||
@@ -30,7 +36,7 @@ export function readArchiveLoginPlan(env,ownerUrl){
     const other=env[prefix+'_DATABASE_URL'];
     if(other&&decodeURIComponent(new URL(other).password)===password)throw unavailable();
   }
-  return {login:archiveLogin,group:writer,verifier:createScramVerifier(password)};
+  return {password,target};
 }
 
 async function confirmPriorInstallation(tx){
@@ -118,8 +124,7 @@ export async function installConsentArchiveSchema(tx,commit,plan){
 
 /** Post-commit login verification requires the very same authenticated public TLS chain. No receipt or customer write. */
 export async function verifyArchiveWriterTls({env,ownerUrl,tls,createClient}){
-  readArchiveLoginPlan(env,ownerUrl);
-  const target=new URL(env.FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL), database=decodeURIComponent(target.pathname.slice(1));
+  const {target}=validateArchiveLoginTarget(env,ownerUrl),database=decodeURIComponent(target.pathname.slice(1));
   if(!tls?.encrypted||!tls.hostnameVerified||!tls.caPem||!tls.leafFingerprint)throw unavailable();
   let peerVerified=false;
   const client=createClient({host:target.hostname,port:Number(target.port||'5432'),database,user:archiveLogin,password:decodeURIComponent(target.password),
@@ -139,4 +144,33 @@ export async function verifyArchiveWriterTls({env,ownerUrl,tls,createClient}){
     if(after?.effective!==writer||after.login!==archiveLogin||after.access!==true||after.immutable!==true)throw unavailable();
     return {verified:true,encrypted:true,roleVerified:true};
   }finally{await client.end().catch(()=>{});}
+}
+
+/** Activation never installs or changes anything. Only verified existing release, roles, and the exact authorized case. */
+export async function verifyInstalledConsentArchive(tx,approved){
+  const installedRelease='5d5bb53211d9e61fb775e3912bb5195049796112';
+  const installedManifest='e227dede6a6ee75adc6ada6c81d9a7b0bdedc9e033cb8feef8bfe021f8b215db';
+  const artifacts=await Promise.all(migrations.map(async name=>({name,sql:(await readFile(new URL(name,import.meta.url),'utf8')).replace(/\r\n/g,'\n')})));
+  const manifest=sha(JSON.stringify(artifacts.map(({name,sql})=>[name,sha(sql)])));
+  if(manifest!==installedManifest)throw unavailable();
+  await confirmPriorInstallation(tx);
+  const [previous]=(await tx.query('SELECT manifest_sha256,release_commit FROM finser_movil_capture.consent_archive_install_manifest WHERE id=1')).rows;
+  if(previous?.manifest_sha256!==manifest||previous?.release_commit!==installedRelease)throw unavailable();
+  await verifyRolesAndGrants(tx);
+  const [principal]=(await tx.query(`SELECT finser_movil_capture.current_institutional_principal($1,$2,$3,clock_timestamp()) AS value`,[approved.actorRef,approved.operatorKeyId,approved.caseRef])).rows;
+  const p=principal?.value;
+  if(!p||p.actorRef!==approved.actorRef||p.fingerprint!==approved.operatorFingerprint||p.scope?.role!=='seller'||
+    ![p.scope.allyId,p.scope.sedeId,p.scope.userId,p.scope.sellerId].every(value=>Number.isSafeInteger(value)&&value>0))throw unavailable();
+  const [counts]=(await tx.query(`SELECT
+    (SELECT count(*)::int FROM finser_movil_capture.consent_archive_entry) AS archive,
+    (SELECT count(*)::int FROM finser_preinquiry.holder_decision) AS decisions,
+    (SELECT count(*)::int FROM finser_preinquiry.inquiry_dispatch) AS dispatches,
+    (SELECT count(*)::int FROM finser_movil_capture.consent_archive_entry WHERE case_ref=$1 AND scope_ref=$2 AND ally_id=$3
+      AND consent_ref=$4 AND source_event_ref=$5 AND phase='decision' AND decision='granted' AND prior_event_ref IS NULL
+      AND record#>>'{submission,actorRef}'=$6 AND record#>>'{submission,referralRef}'=$7
+      AND record#>>'{scope,sedeId}'=$8 AND record#>>'{scope,userId}'=$9 AND record#>>'{scope,sellerId}'=$10 AND record#>>'{scope,role}'='seller'
+      AND record#>>'{event,consentVersion}'='reuse-finser-v1' AND record#>>'{event,actDigest}'='e47283dc2cc237451c6aa4dc6f38a3c5881d64aacf6cc55c13272664e9128128'
+      AND record->'holderBinding'='null'::jsonb) AS authorized_archive`,[approved.caseRef,approved.scopeRef,p.scope.allyId,approved.consentRef,approved.eventRef,approved.actorRef,approved.referralRef,String(p.scope.sedeId),String(p.scope.userId),String(p.scope.sellerId)])).rows;
+  if(!counts||counts.decisions!==0||counts.dispatches!==0||![0,1].includes(counts.archive)||counts.authorized_archive!==counts.archive)throw unavailable();
+  return {verified:true,manifest,priorBaseManifest:baseManifest,priorReuseManifest:reuseManifest,principalVerified:true,archiveCount:counts.archive,preinquiryDecisionCount:0,preinquiryDispatchCount:0};
 }
