@@ -119,6 +119,7 @@ export type Receipt = {
     digest: string; actorId?: number; source?: "AUCO"; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
     guardianReview?: GuardianFaceReview;
     centralPortalReview?: true;
+    guardianPortalReview?: true;
   };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
   portalFace?: PortalFaceProof & {
@@ -409,11 +410,14 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       !Number.isSafeInteger(decision.actorId) || decision.actorId <= 0) return false;
   if (decision.centralPortalReview !== undefined) {
     return decision.centralPortalReview === true && !providerDecision && !restart &&
-      decision.attributed === undefined && decision.guardianReview === undefined &&
+      decision.attributed === undefined && decision.guardianReview === undefined && decision.guardianPortalReview === undefined &&
       isInitialWhatsappContact(row, receipt) && decision.sourceRevision === 3 &&
       (row.revision !== decision.sourceRevision + 1 || receipt.recheckedBy === decision.actorId) &&
       proof === decision.digest;
   }
+  if (decision.guardianPortalReview !== undefined &&
+      (decision.guardianPortalReview !== true || providerDecision || !decision.guardianReview ||
+        decision.attributed !== true)) return false;
   if (decision.guardianReview !== undefined) {
     const review = decision.guardianReview;
     return !restart && isInitialWhatsappContact(row, receipt) &&

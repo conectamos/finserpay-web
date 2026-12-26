@@ -1309,6 +1309,128 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     ])).digest("hex");
   }
 
+  // The API does not establish that captures from distinct attempts were
+  // accepted together. This proof is only for a nominal Central portal review
+  // that explicitly confirms the accepted front, back and selfie of this code.
+  async function inspectGuardianPortalFace(input: FaceQuery, contactAt: number, noticeAt: number,
+    blockedAlertKey: string, validatedAlertKey: string): Promise<string | null> {
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+        !Number.isSafeInteger(noticeAt) || noticeAt < contactAt || noticeAt > Date.now() ||
+        noticeAt >= contactAt + 86_400_000) return null;
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const faceHash = hash("veriface:" + input.code);
+    if (blockedAlertKey !== hash("finser.auco.blocked-face-alert.v1:" + faceHash + ":1") ||
+        validatedAlertKey !== hash("finser.auco.manual-face-alert.v1:" + faceHash)) return null;
+    const data = await readFace(input);
+    const reviewer = data.emailValidated;
+    if (data.status !== "VALIDATED" || (data.finish !== true && data.finished !== true) ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        (Object.hasOwn(data, "emailValidated") && (!matches(reviewer, mail) || reviewer.length > 254)) ||
+        typeof data.hash !== "string" || !data.hash.trim() ||
+        !quietFaceEvidence(data) || !noFaceIssues(data.errorMessages) ||
+        !Array.isArray(data.attempts) || data.attempts.length < 1 || data.attempts.length > 3) return null;
+
+    const registered = new Set(canonicalName(input.name).split(" ").filter(token =>
+      Array.from(token).length > 1 && !nameParticles.has(token)));
+    const reading = (value: unknown, exact: boolean) => {
+      if (value == null) return null;
+      if (typeof value !== "object" || Array.isArray(value)) return false;
+      const ocr = object(value);
+      if (!quietFaceEvidence(ocr) || !noFaceIssues(ocr.errorMessages)) return false;
+      const fields = [ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
+      if (exact) {
+        if (!independentFaceReading(ocr, input, data.name)) return false;
+      } else {
+        // A technical capture failure can have incomplete or imperfect OCR.
+        // Contradictory identification or insufficient name overlap is never
+        // accepted as evidence from an earlier capture.
+        if (ocr.documentNumber != null && !matchesOcrNumber(ocr.documentNumber, input.documentNumber)) return false;
+        const names = fields.filter(field => field != null);
+        if (names.some(field => typeof field !== "string" || !field.trim())) return false;
+        const matched = new Set(names.flatMap(field => canonicalName(String(field)).split(" "))
+          .filter(token => registered.has(token)));
+        if (names.length > 0 && matched.size < 2) return false;
+      }
+      return [ocr.documentNumber, ...fields];
+    };
+    const rootOcr = reading(data.ocrData, true);
+    const rootCard = reading(data.identificationCardData, true);
+    if (!rootOcr || rootCard === false) return null;
+    const createdAt = data.createdAt === undefined ? null : attemptTime(data.createdAt);
+    if (createdAt !== null && (!Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000)) return null;
+
+    const roles = ["ID_FRONT", "ID_BACK", "FACE"] as const;
+    const pathsSeen = new Set<string>();
+    const accepted = new Map<string, string>();
+    const attempts = [];
+    const ordered = data.attempts.map(object).sort((left, right) => attemptTime(left.date) - attemptTime(right.date));
+    const signalCodes = (value: unknown) => Array.isArray(value)
+      ? value.map(signal => [object(signal).code, object(signal).severity]).sort() : [];
+    let previousAt = contactAt - 1;
+    for (const [index, attempt] of ordered.entries()) {
+      const last = index === ordered.length - 1;
+      const at = attemptTime(attempt.date);
+      if (!Number.isSafeInteger(at) || at <= previousAt || at > noticeAt + 60_000 ||
+          (createdAt !== null && at < createdAt) || attempt.successful !== last ||
+          attempt.alert != null || !noFaceIssues(attempt.alerts)) return null;
+      previousAt = at;
+      const score = attempt.similarity;
+      if (score != null && (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100)) return null;
+      const failedRoles = new Set<string>();
+      const errors: unknown[] = [];
+      if (last) {
+        if (!noFaceIssues(attempt.errorMessages) || !Array.isArray(attempt.signals) ||
+            attempt.signals.length < 1 || attempt.signals.length > 3) return null;
+        const signals = attempt.signals.map(object);
+        if (!signals.every(signal => signal.severity === "ALERT" &&
+            ["ALERT_DEVICE", "ALERT_FACE", "ALERT_PHONE"].includes(String(signal.code)) &&
+            typeof signal.code === "string" &&
+            Object.keys(signal).every(key => key === "code" || key === "severity")) ||
+            new Set(signals.map(signal => signal.code)).size !== signals.length) return null;
+      } else {
+        if (!quietFaceEvidence(attempt) || !Array.isArray(attempt.errorMessages) || !attempt.errorMessages.length) return null;
+        for (const item of attempt.errorMessages) {
+          const error = object(item);
+          const role = captureError(error);
+          if (!role || !quietFaceEvidence(error) || !noFaceIssues(error.errorMessages)) return null;
+          failedRoles.add(String(role));
+          accepted.delete(String(role));
+          errors.push([error.key, error.error, signalCodes(error.signals)]);
+        }
+      }
+      const ocr = reading(attempt.ocrData, last);
+      const card = reading(attempt.identificationCardData, last);
+      if (ocr === false || card === false || (last && !card)) return null;
+      const images = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo];
+      if (images.some(value => value != null && !hasFaceImage(value))) return null;
+      const paths = images.map(value => {
+        if (value == null) return null;
+        const url = new URL(String(value));
+        return url.origin + url.pathname;
+      });
+      if (last && paths.every(path => path === null)) return null;
+      for (const [roleIndex, path] of paths.entries()) {
+        if (path === null) continue;
+        if (pathsSeen.has(path)) return null;
+        pathsSeen.add(path);
+        const role = roles[roleIndex];
+        if (failedRoles.has(role)) continue;
+        if (role === "FACE" && (typeof score !== "number" || score <= 0)) return null;
+        accepted.set(role, path);
+      }
+      attempts.push([at, last, score ?? null, ocr, card, paths, errors, signalCodes(attempt.signals)]);
+    }
+    if (!roles.every(role => accepted.has(role))) return null;
+    // Preserve all capture evidence and the last error-free candidate of each
+    // role. This identifies the review result but does not attest acceptance.
+    return hash(JSON.stringify([
+      "finser.auco.guardian-portal-face.v1", creator, input.reference, input.code, input.phone,
+      input.documentNumber, canonicalName(input.name), data.hash, reviewer ?? null,
+      contactAt, noticeAt, blockedAlertKey, validatedAlertKey, createdAt,
+      rootOcr, rootCard, signalCodes(data.signals), attempts, roles.map(role => accepted.get(role)),
+    ]));
+  }
+
   // This proof identifies the exact portal result for a new, nominal Central
   // review. It does not identify an AUCO reviewer or approve the identity.
   async function inspectCentralPortalValidatedMismatch(input: FaceQuery, contactAt: number): Promise<string | null> {
@@ -1853,7 +1975,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return true;
   }
 
-  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace, inspectGuardianManualFace,
+  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace, inspectGuardianManualFace, inspectGuardianPortalFace,
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectCentralPortalValidatedMismatch, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };

@@ -135,6 +135,14 @@ async function inspect(id: number, guardianOnly = false) {
     ? await api.inspectGuardianManualFace(input, contactAt, guardianReview.validatedAt,
       guardianReview.blockedEventKey, guardianReview.validatedEventKey)
     : await api.inspectManualMismatchRestart(input, contactAt, true);
+  // When photos span attempts or the Guardian alert requires portal review,
+  // only a named Central user may confirm the exact accepted evidence.
+  let guardianPortalReview: true | undefined;
+  if (!evidenceDigest && !guardianOnly && guardianReview) {
+    evidenceDigest = await api.inspectGuardianPortalFace(input, contactAt, guardianReview.validatedAt,
+      guardianReview.blockedEventKey, guardianReview.validatedEventKey);
+    if (evidenceDigest) guardianPortalReview = true;
+  }
   // A decision explicitly reviewed in the AUCO portal may have no webhook
   // and no attributable provider reviewer. Only the original invitation and
   // an empty inbox qualify for this named Central review.
@@ -145,17 +153,17 @@ async function inspect(id: number, guardianOnly = false) {
     if (evidenceDigest) centralPortalReview = true;
   }
   if (!evidenceDigest || !/^[a-f0-9]{64}$/.test(evidenceDigest)) return null;
-  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum, guardianReview, centralPortalReview };
+  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum, guardianReview, guardianPortalReview, centralPortalReview };
 }
 
 type Eligible = NonNullable<Awaited<ReturnType<typeof inspect>>>;
-function reviewProof({ row, receipt, evidenceDigest, checksum, centralPortalReview }: Eligible, actorId: number, expiresAt: number) {
+function reviewProof({ row, receipt, evidenceDigest, checksum, centralPortalReview, guardianPortalReview }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   return `${expiresAt}.${createHmac("sha256",Buffer.from(key,"base64url"))
     .update(JSON.stringify(["finser.auco.admin-review.v1", actorId, expiresAt, row.draftId, row.processUuid, row.revision,
       row.draftVersion, row.processVersion, row.faceHash, receipt.faceRestart?.previousFaceHash,
-      receipt.fingerprint, row.notices, checksum, evidenceDigest, centralPortalReview === true]))
+      receipt.fingerprint, row.notices, checksum, evidenceDigest, centralPortalReview === true, guardianPortalReview === true]))
     .digest("hex")}`;
 }
 
@@ -171,6 +179,7 @@ export async function inspectAucoAdministrativeReview(id: number, actorId: numbe
   if (expiresAt <= Date.now()) return { available: false as const };
   return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt),
     ...(candidate.guardianReview ? { guardianReview: true as const } : {}),
+    ...(candidate.guardianPortalReview ? { guardianPortalReview: true as const } : {}),
     ...(candidate.centralPortalReview ? { centralPortalReview: true as const } : {}),
     ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
@@ -179,8 +188,9 @@ type Reviewer = { source: "CENTRAL"; actorId: number; reason: string } | { sourc
 
 async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Reviewer) {
   const id = candidate.row.draftId;
-  const { row, receipt, evidenceDigest, guardianReview, centralPortalReview } = candidate;
+  const { row, receipt, evidenceDigest, guardianReview, centralPortalReview, guardianPortalReview } = candidate;
   if (centralPortalReview && (reviewer.source !== "CENTRAL" || row.notices.length !== 0 || guardianReview)) throw conflict();
+  if (guardianPortalReview && (reviewer.source !== "CENTRAL" || !guardianReview || centralPortalReview)) throw conflict();
   const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
   return prisma.$transaction(async tx => {
     const restart = receipt.faceRestart;
@@ -212,7 +222,8 @@ async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Revi
         ...(reviewer.source === "CENTRAL" ? { actorId: reviewer.actorId, reason: reviewer.reason,
           ...(centralPortalReview ? { centralPortalReview } : { attributed: true as const }) }
           : { source: "AUCO" as const, reason: "Decisión manual de AUCO consultada y verificada contra sus avisos autenticados." }),
-        ...(guardianReview ? { guardianReview } : {}) } };
+        ...(guardianReview ? { guardianReview } : {}),
+        ...(guardianPortalReview ? { guardianPortalReview } : {}) } };
     const sealed = sealReceipt(target, next);
     if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
         await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
@@ -236,14 +247,15 @@ async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Revi
 export async function resumeGuardianFromAuco(expected: Row, eventKey?: string) {
   const candidate = await inspect(expected.draftId, true);
   const review = candidate?.guardianReview;
-  if (!candidate || !review || (eventKey !== undefined && review.validatedEventKey !== eventKey) ||
+  if (!candidate || !review || candidate.guardianPortalReview || (eventKey !== undefined && review.validatedEventKey !== eventKey) ||
       candidate.row.revision !== expected.revision || candidate.row.sealed !== expected.sealed ||
       candidate.row.faceHash !== expected.faceHash || candidate.row.processUuid !== expected.processUuid) return null;
   await confirmOrganization(candidate.keys);
   return saveReview(candidate, candidate.deadline, { source: "AUCO" });
 }
 
-export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string, guardianAcknowledged = false) {
+export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string,
+  guardianAcknowledged = false, guardianPortalAcknowledged = false) {
   if (!validId(id) || !validId(actorId) || !/^\d{13}\.[a-f0-9]{64}$/.test(proof) ||
       !/^[A-Za-z0-9_-]{16}$/.test(portalCode) || typeof reason !== "string") throw conflict();
   const normalizedReason = reason.trim();
@@ -254,7 +266,8 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
   if (!lock) throw conflict();
   try {
     const candidate = await inspect(id);
-    if (!candidate || !candidate.row.faceHash || guardianAcknowledged !== Boolean(candidate.guardianReview) || expiresAt > candidate.deadline ||
+    if (!candidate || !candidate.row.faceHash || guardianAcknowledged !== Boolean(candidate.guardianReview) ||
+        guardianPortalAcknowledged !== Boolean(candidate.guardianPortalReview) || expiresAt > candidate.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(reviewProof(candidate, actorId, expiresAt))) ||
         !timingSafeEqual(Buffer.from(digest("veriface:" + portalCode)), Buffer.from(candidate.row.faceHash))) throw conflict();
     await confirmOrganization(candidate.keys);

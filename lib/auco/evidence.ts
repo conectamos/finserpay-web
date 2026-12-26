@@ -327,6 +327,12 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
     if (administrativeFace.centralPortalReview !== undefined &&
         (administrativeFace.centralPortalReview !== true || providerDecision || restart ||
           administrativeFace.attributed !== undefined || administrativeFace.guardianReview !== undefined ||
+          administrativeFace.guardianPortalReview !== undefined ||
+          administrativeFace.sourceRevision !== 3 || !Number.isSafeInteger(administrativeFace.actorId) ||
+          (administrativeFace.actorId ?? 0) <= 0)) return true;
+    if (administrativeFace.guardianPortalReview !== undefined &&
+        (administrativeFace.guardianPortalReview !== true || providerDecision || restart ||
+          administrativeFace.attributed !== true || !administrativeFace.guardianReview ||
           administrativeFace.sourceRevision !== 3 || !Number.isSafeInteger(administrativeFace.actorId) ||
           (administrativeFace.actorId ?? 0) <= 0)) return true;
     if (administrativeFace.guardianReview !== undefined) {
