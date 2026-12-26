@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { createHash, X509Certificate } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { installDedicatedLogins, readDedicatedLoginPlan } from "./provision-database-logins.mjs";
+import { openVerifiedDatabaseTls, normalizeCaFingerprint } from "./database-ca.mjs";
+import { readInstallPrincipalGrant, verifyAndRegisterInstallPrincipal } from "./register-principal-on-install.mjs";
 
 export const migrations = [
   "capture-schema.sql",
@@ -93,51 +95,6 @@ export async function installMfinSchema(tx, commit) {
   return { installed: true, verified: true, manifest };
 }
 
-/** Read only the public certificate configured by the internal PostgreSQL server,
- * then prove a separate TLS connection verifies against that certificate. */
-export async function verifyDatabaseTls(client, connectionString, createClient) {
-  const target = new URL(connectionString);
-  const [source] = (await client.query(`SELECT current_database() AS database,
-    current_user AS role, current_setting('ssl') AS ssl,
-    CASE WHEN current_setting('ssl')='on'
-      AND current_setting('ssl_cert_file') ~ '\\.(crt|pem)$'
-      THEN pg_read_file(current_setting('ssl_cert_file'),0,65536)
-      ELSE NULL END AS certificate`)).rows;
-  const pem = source?.certificate;
-  if (source?.ssl !== "on" || typeof pem !== "string" || pem.length > 65_536 ||
-      /PRIVATE KEY|\0/.test(pem)) throw new Error("El certificado público de PostgreSQL no está disponible.");
-  const block = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
-  const certificates = pem.match(block);
-  if (!certificates?.length || certificates.length > 8 ||
-      /-----(?:BEGIN|END) [^-\r\n]+-----/.test(pem.replace(block, ""))) {
-    throw new Error("El archivo TLS no contiene una cadena de certificados públicos PEM admitida.");
-  }
-  const chain = certificates.map(value => new X509Certificate(value));
-  const leaf = chain[0];
-  const publicCertificatePem = chain.map(value => value.toString().trim()).join("\n") + "\n";
-  if (!leaf.checkHost(target.hostname) || Date.parse(leaf.validFrom) > Date.now() ||
-      Date.parse(leaf.validTo) <= Date.now()) throw new Error("El certificado PostgreSQL no acredita el nombre privado o la vigencia.");
-  const probe = createClient({
-    host: target.hostname, port: Number(target.port || "5432"), database: decodeURIComponent(target.pathname.slice(1)),
-    user: decodeURIComponent(target.username), password: decodeURIComponent(target.password),
-    ssl: { ca: publicCertificatePem, rejectUnauthorized: true },
-    application_name: "finser-mfin-tls-probe", connectionTimeoutMillis: 5000,
-  });
-  try { await probe.connect(); } catch (error) {
-    const code = typeof error?.code === "string" && /^[A-Z0-9_]{3,60}$/.test(error.code) ? ` (${error.code})` : "";
-    await probe.end().catch(() => undefined);
-    throw new Error(`No se pudo acreditar la conexión TLS de PostgreSQL${code}.`);
-  }
-  try {
-    const [verified] = (await probe.query(`SELECT current_database() AS database, current_user AS role,
-      EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted`)).rows;
-    if (verified?.database !== source.database || verified?.role !== source.role || verified?.encrypted !== true) throw unavailable();
-    return { publicCertificatePem, fingerprint: leaf.fingerprint256, hostnameVerified: true, encrypted: true };
-  } finally {
-    await probe.end();
-  }
-}
-
 export async function installSchemaFromRailway(env = process.env) {
   const commit = verifySchemaInstallEnvironment(env);
   const url = env.DATABASE_URL;
@@ -146,11 +103,21 @@ export async function installSchemaFromRailway(env = process.env) {
   if (!["postgres:", "postgresql:"].includes(target.protocol) || !target.hostname.endsWith(".railway.internal") ||
       !target.username || !target.password) throw unavailable();
   const loginPlan = env.FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED === "true" ? readDedicatedLoginPlan(env, url) : null;
+  normalizeCaFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256);
   const { Client } = (await import("pg")).default;
-  const client = new Client({ connectionString: url, application_name: "finser-mfin-gate-off-schema-install", connectionTimeoutMillis: 10_000 });
-  await client.connect();
+  const bootstrap = new Client({ connectionString: url, application_name: "finser-mfin-public-ca-read", connectionTimeoutMillis: 10_000 });
+  let verified;
   try {
-    const tls = await verifyDatabaseTls(client, url, config => new Client(config));
+    await bootstrap.connect();
+    verified = await openVerifiedDatabaseTls(bootstrap, url, config => new Client(config), env.FINSER_MFIN_EXPECTED_PG_CA_SHA256);
+  } finally {
+    await bootstrap.end().catch(() => undefined);
+  }
+  const { client, ...tls } = verified;
+  let schemaCommitted = false;
+  console.log(JSON.stringify({ gate: "disabled", publicDatabaseCaVerified: true, tls }));
+  try {
+    const grant = readInstallPrincipalGrant(env);
     await client.query("BEGIN");
     await client.query("SET LOCAL lock_timeout='5s'");
     await client.query("SET LOCAL statement_timeout='120s'");
@@ -169,10 +136,13 @@ export async function installSchemaFromRailway(env = process.env) {
       const result = await installMfinSchema(tx, commit);
       const logins = loginPlan ? await installDedicatedLogins(tx, loginPlan) : null;
       await client.query("COMMIT");
-      console.log(JSON.stringify({ ...result, logins, gate: "disabled", schemaOnly: true, tls }));
-      return { ...result, logins };
+      schemaCommitted = true;
+      console.log(JSON.stringify({ ...result, logins, gate: "disabled", schemaOnly: true }));
+      const principal = await verifyAndRegisterInstallPrincipal({ env, ownerUrl: url, ca: tls.caPem, grant, createClient: config => new Client(config) });
+      console.log(JSON.stringify({ gate: "disabled", principal }));
+      return { ...result, logins, principal };
     } catch {
-      await client.query("ROLLBACK");
+      if (!schemaCommitted) await client.query("ROLLBACK");
       throw unavailable();
     }
   } finally {
