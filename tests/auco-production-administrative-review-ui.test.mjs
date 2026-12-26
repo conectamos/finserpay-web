@@ -17,7 +17,7 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
 const components = { Button: "finser-button", Input: "finser-input" };
 
 function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false,
-  emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
+  guardianReview = false, guardianOffer, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -44,6 +44,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     contactMismatch,
     approvedContact,
     approvedEmailSignature,
+    guardianReview,
     onBusyChange() {},
     onNeedsCheckChange(needsCheck) { pending.push(needsCheck); },
     async onUpdated(signal, message) {
@@ -56,7 +57,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,
         ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: postState }) };
@@ -132,6 +133,34 @@ test("el formulario administrativo exige código, motivo y confirmación y enví
     reason: "Revisé las capturas originales." });
   assert.match(view.contents(), /AUCO aceptó el envío del folio/);
   assert.equal(view.refreshes.length, 1);
+});
+
+test("la revisión de alertas exige una oferta específica de AUCO, con motivo y confirmación del titular", async () => {
+  for (const options of [{ guardianReview: true }, { guardianReview: true, guardianOffer: false }, { guardianReview: false, guardianOffer: true }]) {
+    const view = harness(options);
+    await view.open();
+    assert.equal(view.button("Confirmar revisión de alertas del Guardián"), undefined);
+    assert.equal(view.button("Confirmar aprobación manual de AUCO"), undefined);
+    assert.deepEqual(view.requests.map(item => item.method), ["GET"]);
+  }
+  const view = harness({guardianReview:true,guardianOffer:true});
+  await view.open();
+  assert.match(view.contents(), /rostro y del teléfono asociado a otro registro/);
+  view.button("Confirmar revisión de alertas del Guardián").props.onClick();
+  view.render();
+  assert.match(view.contents(), /rostro y el WhatsApp pertenecen al titular.*aclaré ambas alertas/);
+  view.input(props => props.maxLength === 16).props.onChange({ currentTarget: { value: "X".repeat(16) } });
+  view.render();
+  view.input(props => props.maxLength === 500).props.onChange({ currentTarget: { value: "Verifiqué el rostro y el WhatsApp del titular y aclaré ambas alertas en AUCO." } });
+  view.render();
+  assert.equal(view.button("Confirmar alertas aclaradas y enviar folio").props.disabled, true);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  assert.equal(view.button("Confirmar alertas aclaradas y enviar folio").props.disabled, false);
+  await view.send();
+  assert.deepEqual(view.requests.map(item => item.method), ["GET", "POST"]);
+  assert.deepEqual(view.requests[1].body, { confirm: true, proof: view.proof, portalCode: "X".repeat(16),
+    reason: "Verifiqué el rostro y el WhatsApp del titular y aclaré ambas alertas en AUCO.", guardianAcknowledged: true });
 });
 
 test("una respuesta ambigua no repite el envío y obliga a consultar la solicitud si falla la actualización", async () => {

@@ -15,7 +15,7 @@ const project = (row, receipt, code, central = false, approved = false) =>
   projectAucoControl(row, receipt, code, approved, 2, central);
 const plan = (control, code, checked = false) => planAucoOperations(Object.freeze(control), code, checked);
 const roles = [false, true];
-const protectedTools = ["contact", "manual", "portal", "email"];
+const protectedTools = ["contact", "manual", "guardian", "portal", "email"];
 const faceCodes = ["FACE_NOT_STARTED", "FACE_PENDING", "FACE_REVIEW", "FACE_APPROVED", "FACE_BLOCKED",
   "TECHNICAL_CAPTURE_BLOCK", "FACE_INVITATION_EXPIRED", "MANUAL_FACE", "FACE_PROOF_REVIEW", "NAME_REVIEW",
   "AUCO_FACE_CONTACT_MISMATCH", "AUCO_ALERT", "IDENTITY_INVALIDATION", "PROVIDER_DATA_REVIEW"];
@@ -96,7 +96,7 @@ test("la pausa, la invalidación y los envíos inciertos prevalecen sobre el dia
 });
 
 test("matriz de roles y consumos sin tercera captura, nuevo folio ni acciones de otra etapa", () => {
-  const permitted = ["initial", "capture", "contact", "manual", "portal", "surname", "remind", "redirect", "reactivate", "email"];
+  const permitted = ["initial", "capture", "contact", "manual", "guardian", "portal", "surname", "remind", "redirect", "reactivate", "email"];
   assert.deepEqual(Object.keys(aucoTools).sort(), permitted.sort());
   for (const central of roles) for (const reservations of [0, 1, 2, 3]) {
     for (const phase of Object.keys(controlLabels.phase)) for (const hasDocument of [false, true]) {
@@ -121,10 +121,11 @@ test("el bloqueo mixto solo permite consultar elegibilidad y una invalidación s
   for (const central of roles) {
     const alert = project({ ...face, issue: "ALERT" }, capture, "AUCO_ALERT", central);
     const mixed = plan(alert, "AUCO_ALERT");
-    assert.deepEqual([mixed.check, mixed.mixedOnly, mixed.tools], [null, true, ["capture"]]);
+    assert.deepEqual([mixed.check, mixed.mixedOnly, mixed.tools], [null, true, central ? ["guardian", "capture"] : ["capture"]]);
     for (const patch of [{ reservations: 2 }, { hasDocument: true }, { identity: "RECORDED" }, { phase: "FACE_PENDING" }]) {
       assert.deepEqual(plan({ ...alert, ...patch }, "AUCO_ALERT").tools, [], JSON.stringify(patch));
     }
+    assert.ok(!plan({ ...alert, channel: "EMAIL" }, "AUCO_ALERT").tools.includes("guardian"));
     const invalidation = plan(alert, "IDENTITY_INVALIDATION");
     assert.deepEqual([invalidation.check, invalidation.tools], ["face", []]);
     assert.equal(plan({ ...alert, hasDocument: true }, "IDENTITY_INVALIDATION").check, null);

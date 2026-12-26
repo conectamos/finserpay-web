@@ -816,6 +816,75 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       ...(omittedReviewerNotice ? { captureBlockKey: omittedReviewerNotice.captureBlockKey } : {}) };
   }
 
+  // Evidence for a specifically authorized administrative review of Guardian.
+  // This never changes getFace: ordinary approval must continue to hold alerts.
+  // The caller must have independently checked the authenticated inbox and
+  // recorded a named administrator's confirmation of both associations.
+  async function inspectGuardianManualFace(input: FaceQuery, contactAt: number, noticeAt: number,
+    blockedAlertKey: string, validatedAlertKey: string): Promise<string | null> {
+    if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt <= 0 ||
+        !Number.isSafeInteger(noticeAt) || noticeAt < contactAt || noticeAt > Date.now() ||
+        noticeAt >= contactAt + 86_400_000) return null;
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+    const faceHash = hash("veriface:" + input.code);
+    if (blockedAlertKey !== hash("finser.auco.blocked-face-alert.v1:" + faceHash + ":1") ||
+        validatedAlertKey !== hash("finser.auco.manual-face-alert.v1:" + faceHash)) return null;
+    const data = await readFace(input);
+    const reviewer = data.emailValidated;
+    if (data.status !== "VALIDATED" || (data.finish !== true && data.finished !== true) ||
+        (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
+        (Object.hasOwn(data, "emailValidated") && (!matches(reviewer, mail) || reviewer.length > 254)) ||
+        typeof data.hash !== "string" || !data.hash.trim() ||
+        !quietFaceEvidence(data) || !noFaceIssues(data.errorMessages) ||
+        !Array.isArray(data.attempts) || data.attempts.length !== 1) return null;
+
+    const attempt = object(data.attempts[0]);
+    const at = attemptTime(attempt.date);
+    const createdAt = data.createdAt === undefined ? null : attemptTime(data.createdAt);
+    if (!Number.isSafeInteger(at) || at < contactAt || at > noticeAt + 60_000 ||
+        (createdAt !== null && (!Number.isSafeInteger(createdAt) || createdAt < contactAt - 60_000 || at < createdAt)) ||
+        attempt.successful !== true || !noFaceIssues(attempt.errorMessages) ||
+        attempt.alert != null || !noFaceIssues(attempt.alerts) ||
+        typeof attempt.similarity !== "number" || !Number.isFinite(attempt.similarity) ||
+        attempt.similarity <= 0 || attempt.similarity > 100 ||
+        !Array.isArray(attempt.signals) || attempt.signals.length !== 2) return null;
+    const signals = attempt.signals.map(object);
+    if (!signals.every(signal => signal.severity === "ALERT" &&
+        (signal.code === "ALERT_FACE" || signal.code === "ALERT_PHONE") &&
+        Object.keys(signal).every(key => key === "code" || key === "severity")) ||
+        !signals.some(signal => signal.code === "ALERT_FACE") ||
+        !signals.some(signal => signal.code === "ALERT_PHONE")) return null;
+    const codes = ["ALERT_FACE", "ALERT_PHONE"];
+
+    const reading = (value: unknown) => {
+      if (value == null) return null;
+      const ocr = object(value);
+      if (!independentFaceReading(ocr, input, data.name)) return false;
+      return [ocr.documentNumber, ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
+    };
+    const rootOcr = reading(data.ocrData);
+    const rootCard = reading(data.identificationCardData);
+    const attemptOcr = reading(attempt.ocrData);
+    const attemptCard = reading(attempt.identificationCardData);
+    if (!rootOcr || !attemptCard || rootCard === false || attemptOcr === false) return null;
+    const images = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo];
+    if (!images.every(hasFaceImage)) return null;
+    const paths = images.map(value => {
+      const image = new URL(String(value));
+      return image.origin + image.pathname;
+    });
+    if (new Set(paths).size !== paths.length) return null;
+
+    // Bind the individual review to the exact identity evidence and alert
+    // codes, not to temporary image URLs, and never expose raw OCR or images.
+    return hash(JSON.stringify([
+      "finser.auco.guardian-manual-face.v1", creator, input.reference, input.code, input.phone,
+      input.documentNumber, canonicalName(input.name), data.hash, reviewer ?? null,
+      contactAt, noticeAt, blockedAlertKey, validatedAlertKey, createdAt, at,
+      rootOcr, rootCard, attemptOcr, attemptCard, paths, attempt.similarity, codes,
+    ]));
+  }
+
   async function confirmInvalidatedFace(input: FaceQuery, contactAt = 0) {
     if (input.channel !== "whatsapp" || !Number.isSafeInteger(contactAt) || contactAt < 0) return false;
     const data = await readFace(input);
@@ -1775,7 +1844,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     return true;
   }
 
-  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace,
+  return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace, inspectGuardianManualFace,
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };

@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
+import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, isGuardianFaceReview, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type GuardianFaceReview, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -155,6 +155,23 @@ export async function administrativeFaceNoticesClear(db:Db,row:Row) {
   return notice?.ok===true;
 }
 
+// Keep both authenticated Guardian notices. Their exact keys and arrival
+// times are recorded in the sealed decision when Central resolves them.
+export async function guardianFaceNoticesClear(db:Db,row:Row,review:GuardianFaceReview) {
+  if (!isGuardianFaceReview(row, review)) return false;
+  const [notice] = await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT count(*)=2 AND
+      count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE
+        AND NOT "needsReview" AND "eventKey"=$2
+        AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AND
+      count(*) FILTER (WHERE kind='veriface' AND status='VALIDATED' AND finished IS TRUE
+        AND NOT "needsReview" AND "eventKey"=$4
+        AND date_trunc('milliseconds',"receivedAt")=$5::timestamptz)=1 AS ok
+    FROM public."AucoWebhookInbox" WHERE "processHash"=$1`, row.faceHash,
+    review.blockedEventKey,new Date(review.blockedAt),review.validatedEventKey,new Date(review.validatedAt));
+  return notice?.ok===true;
+}
+
 export async function reactivationRejectNotices(db:Db,row:Row,receipt:Receipt):Promise<ReactivationRejectNotice[]|null> {
   if (!row.docHash || !receipt.signature) return null;
   const notices=await db.$queryRawUnsafe<Array<{eventKey:string; status:ReactivationRejectNotice["status"]; noticeAt:Date}>>(`
@@ -300,7 +317,13 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
       FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,additional.previousFaceHash,additional.approvedEventKey);
     if (prior?.ok!==true) return true;
   }
-  if (administrativeFace && ((restart && !restart.manualMismatch) || redirect || !await administrativeFaceNoticesClear(db,row))) return true;
+  if (administrativeFace) {
+    if ((restart && !restart.manualMismatch) || redirect) return true;
+    if (administrativeFace.guardianReview !== undefined) {
+      if (restart || administrativeFace.attributed !== true ||
+          !await guardianFaceNoticesClear(db,row,administrativeFace.guardianReview)) return true;
+    } else if (!await administrativeFaceNoticesClear(db,row)) return true;
+  }
   if (!reactivation) {
     const [item]=await db.$queryRawUnsafe<{alert:boolean}[]>(`
       SELECT EXISTS (SELECT 1 FROM public."AucoWebhookInbox" WHERE "needsReview"
