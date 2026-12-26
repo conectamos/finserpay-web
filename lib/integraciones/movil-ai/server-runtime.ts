@@ -15,11 +15,13 @@ import {createCasePollHandler} from './callback-poll-http'
 import {createPreexistingReturnHandler} from './preexisting-return-http'
 import {createPreexistingQuoteHandler} from './preexisting-quote-http'
 import {accreditedQuoteSourceRevision} from './individual-official-quote'
+import {isApprovedContinuationActDigest,RISK_CONSENT_DIGEST,REUSE_CONSENT_DIGEST} from './approved-financial-acts'
 
 if(typeof window!=='undefined')throw Error('MFIN capture runtime is server-only')
 
 export interface InstitutionBindings {
   pool:SqlPool;keyring:CaptureKeyring;directory:InstitutionalDirectory;assessments:AssessmentReader;
+  approvedContinuationActDigest?:string;
   resolveIncomingKey:ResolveSigningKey;signingKey:SigningKeyProvider;referenceSecret:Uint8Array;transport:SignedTransport;
   individualProof?:{authorizeCase:(request:IndividualProofRequest)=>Promise<boolean>;readPublishedResult:(caseRef:string,resultRef:string)=>Promise<RiskResult|null>;
     verifyPublishedPlan:(request:IndividualProofRequest,result:RiskResult)=>Promise<{validUntil:string}|null>};
@@ -42,6 +44,9 @@ export function createFinserCaptureRuntime(config:RuntimeConfiguration={}){
   if(config.enabled!==true||!bindings||!finserOrigin||!conectamosOrigin||!movilOrigin&&!pullOnly||
     bindings.approvals.capture!==true||bindings.approvals.privacyAndRetention!==true||bindings.approvals.institutionalAuthentication!==true||bindings.approvals.linkDelivery!==true)return disabledRuntime()
   if(config.callbacksEnabled===true&&config.pollingEnabled===true)return disabledRuntime()
+  const continuationActDigest=bindings.approvedContinuationActDigest??RISK_CONSENT_DIGEST
+  if(!isApprovedContinuationActDigest(continuationActDigest))return disabledRuntime()
+  const reuseOnly=continuationActDigest===REUSE_CONSENT_DIGEST
   if(mode==='institutional'&&(finserOrigin!=='https://finserpay.com'||conectamosOrigin!=='https://conectamos.app')||mode==='fixture'&&![finserOrigin,conectamosOrigin,...(movilOrigin?[movilOrigin]:[])].every(value=>new URL(value).hostname.endsWith('.invalid')))return disabledRuntime()
   try{
     const active=bindings.keyring.activeKey(),link=bindings.signingKey('finser-link-to-conectamos'),callback=bindings.signingKey('finser-form-result-to-movil')
@@ -64,7 +69,7 @@ export function createFinserCaptureRuntime(config:RuntimeConfiguration={}){
       resolveKey:id=>bindings.resolveIncomingKey('movil-individual-proof-to-finser',id),responseKey:()=>bindings.signingKey('finser-individual-proof-to-movil'),
       readCompleted:bindings.preexistingReturn.readCompleted,readQuoteSource:bindings.preexistingQuote.readQuoteSource,engine:bindings.preexistingQuote.engine,now:config.clock}):null
     const continuationService=config.continuationEnabled===true&&bindings.approvals.continuation===true&&bindings.continuation?createContinuationService({enabled:true,origin:finserOrigin,
-      approvedActDigest:'f95d0753f63720d0e7569fc5e9b95d8d81007b0a69075e617fc8aa9d72570ee7',store:createPostgresContinuationStore(bindings.pool),
+      approvedActDigest:continuationActDigest,store:createPostgresContinuationStore(bindings.pool),
       authority:bindings.continuation.authority,delivery:bindings.continuation.delivery,clock:config.clock}):null
     const continued=continuationService&&bindings.continuation?createContinuationHttpHandlers({enabled:true,origin:finserOrigin,service:continuationService,authenticateHolder:bindings.continuation.authenticateHolder}):null
     const issue=continuationService&&bindings.continuation?createContinuationIssueHandler({enabled:true,origin:finserOrigin,service:continuationService,authenticateOperator:bindings.continuation.authenticateOperator,
@@ -74,6 +79,6 @@ export function createFinserCaptureRuntime(config:RuntimeConfiguration={}){
       responseKey:()=>bindings.signingKey('finser-outbox-poll-to-movil'),callbackSigningKey:()=>bindings.signingKey('finser-form-result-to-movil'),
       authorize:async(caseRef,consentRef)=>{const entry=await bindings.directory.lookupCase(caseRef)
         return entry&&await institution.authorizeCallback(entry.scope.allyId,{caseRef,consentRef})?{allyId:entry.scope.allyId,caseRef,consentRef}:null},now:config.clock}):null
-    return {enabled:true as const,formGET:form.GET,formPOST:form.POST,consentPOST:(request:Request)=>new URL(request.url).pathname===internalEndpoints.consent.path?internal(request):Promise.resolve(disabled()),resultPOST:(request:Request)=>resultsEnabled&&new URL(request.url).pathname===internalEndpoints.result.path?internal(request):Promise.resolve(disabled()),individualProofPOST:proof??(async(_request:Request)=>disabled()),preexistingReturnPOST:preexisting??(async(_request:Request)=>disabled()),preexistingQuotePOST:quote??(async(_request:Request)=>disabled()),continuationGET:continued?.GET??(async(_request:Request)=>disabled()),continuationPOST:continued?.POST??(async(_request:Request)=>disabled()),continuationIssuePOST:issue??(async(_request:Request)=>disabled()),outboxPullPOST:pull??(async(_request:Request)=>disabled()),pollCallbacks:callbacks?.pollOnce??(async(_allyId:number):Promise<CallbackPollStatus>=>'disabled')}
+    return {enabled:true as const,formGET:reuseOnly?async(_request:Request)=>disabled():form.GET,formPOST:reuseOnly?async(_request:Request)=>disabled():form.POST,consentPOST:(request:Request)=>!reuseOnly&&new URL(request.url).pathname===internalEndpoints.consent.path?internal(request):Promise.resolve(disabled()),resultPOST:(request:Request)=>!reuseOnly&&resultsEnabled&&new URL(request.url).pathname===internalEndpoints.result.path?internal(request):Promise.resolve(disabled()),individualProofPOST:(!reuseOnly?proof:null)??(async(_request:Request)=>disabled()),preexistingReturnPOST:preexisting??(async(_request:Request)=>disabled()),preexistingQuotePOST:quote??(async(_request:Request)=>disabled()),continuationGET:continued?.GET??(async(_request:Request)=>disabled()),continuationPOST:continued?.POST??(async(_request:Request)=>disabled()),continuationIssuePOST:issue??(async(_request:Request)=>disabled()),outboxPullPOST:pull??(async(_request:Request)=>disabled()),pollCallbacks:callbacks?.pollOnce??(async(_allyId:number):Promise<CallbackPollStatus>=>'disabled')}
   }catch{return disabledRuntime()}
 }

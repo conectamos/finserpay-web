@@ -1,6 +1,6 @@
 import type { KeyObject } from 'node:crypto'
 import { digestOpaque, type BusinessScope } from './capture-service'
-import { APPROVED_INSTITUTIONAL_ACT_DIGEST } from './institutional-authority'
+import { isApprovedContinuationActDigest,RISK_CONSENT_DIGEST } from './approved-financial-acts'
 import {
   providerReceiptSigningBytes, providerSubject, sealVerifiedProviderReceipt,
   type ProviderReceiptMetadata, type ProviderReceiptRecord,
@@ -38,6 +38,7 @@ export type OperatorAccessAppend = {
 
 type IssuerOptions = {
   enabled?: boolean
+  approvedActDigest?: string
   isApproved: () => boolean
   readVerifiedAdmission: (request: Readonly<OperatorAccessRequest>, at: Date) => Promise<VerifiedOperatorAdmission | null>
   signer: { keyId: string; sign: (message: Uint8Array) => Promise<Uint8Array | null> }
@@ -83,14 +84,14 @@ function sameScope(principal: SellerScope, evidence: SellerScope): boolean {
     Number.isSafeInteger(principal[key]) && principal[key] > 0 && principal[key] === evidence[key])
 }
 
-function admissionExpiry(admission: VerifiedOperatorAdmission | null, request: OperatorAccessRequest, at: Date): number {
+function admissionExpiry(admission: VerifiedOperatorAdmission | null, request: OperatorAccessRequest, at: Date, approvedActDigest:string): number {
   if (admission?.source !== 'institutional-verified' ||
       digestOpaque(requestFields(admission.request)) !== digestOpaque(request)) return NaN
   const { principal, evidence } = admission
   if (!principal || !evidence || !sameScope(principal.scope, evidence.scope) ||
       principal.actorRef !== request.principalRef || evidence.actorRef !== principal.actorRef ||
       !matches(principal.fingerprint, hashPattern) || !matches(evidence.bindingDigest, hashPattern) ||
-      evidence.actDigest !== APPROVED_INSTITUTIONAL_ACT_DIGEST || !matches(evidence.authorizationDigest, hashPattern) ||
+      evidence.actDigest !== approvedActDigest || !matches(evidence.authorizationDigest, hashPattern) ||
       evidence.holderVerified !== true || evidence.approvedAssessmentVerified !== true ||
       evidence.specificConsentVerified !== true || evidence.draftBindingVerified !== true ||
       evidence.checkedAt !== at.toISOString()) return NaN
@@ -100,17 +101,18 @@ function admissionExpiry(admission: VerifiedOperatorAdmission | null, request: O
 /** Server-only issuer for the operator-access receipt. This does not expose a signing endpoint. */
 export function createInstitutionalPrincipalIssuer(options: IssuerOptions) {
   const clock = options.clock ?? (() => new Date())
+  const approvedActDigest=options.approvedActDigest??RISK_CONSENT_DIGEST
   return async function issueOperatorAccess(input: unknown): Promise<IssueOutcome> {
     let appendAttempted = false
     try {
-      if (options.enabled !== true || options.isApproved() !== true || options.sealKey.byteLength !== 32) return 'held'
+      if (options.enabled !== true || options.isApproved() !== true || !isApprovedContinuationActDigest(approvedActDigest) || options.sealKey.byteLength !== 32) return 'held'
       const request = requestFields(input)
       const signingKeyId = options.signer.keyId
       if (!request || !matches(signingKeyId, keyPattern) || options.publicKeys.get(signingKeyId)?.asymmetricKeyType !== 'ed25519') return 'held'
 
       const issuedAt = clock()
       const admission = await options.readVerifiedAdmission(Object.freeze(request), new Date(issuedAt))
-      const expiresAt = admissionExpiry(admission, request, issuedAt)
+      const expiresAt = admissionExpiry(admission, request, issuedAt, approvedActDigest)
       if (!admission || !(expiresAt > issuedAt.getTime()) || !(expiresAt > clock().getTime())) return 'held'
 
       const { caseRef, draftRef, keyId } = request

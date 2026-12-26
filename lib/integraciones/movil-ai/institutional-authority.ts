@@ -1,9 +1,10 @@
 import {createHmac} from 'node:crypto'
 import {CONSENT_VERSION,digestOpaque,parseConsentEvent,parseRiskResult,type BusinessScope,type CaptureAuthority,type ConsentEvent,type Conditions,type Offer,type RiskResult,type VerifiedGrant} from './capture-service'
 import {verifyMfinDelivery,type MfinChannel,type MfinEndpoint,type MfinSigningKey} from './authenticated-envelope'
+import {RISK_CONSENT_DIGEST,type FinancialConsentVersion} from './approved-financial-acts'
 
 export type CommercialContext={deviceReference:string;initial:number;perPaymentLimit?:number;paymentFrequency:'QUINCENAL';platform:'ANDROID'|'IPHONE'}
-export type InstitutionalCase={caseRef:string;purpose:typeof CONSENT_VERSION;heldForFinancing:true;consent:ConsentEvent;validUntil:string;scope:BusinessScope;commercial:CommercialContext;
+export type InstitutionalCase={caseRef:string;purpose:FinancialConsentVersion;heldForFinancing:true;consent:ConsentEvent;validUntil:string;scope:BusinessScope;commercial:CommercialContext;
   operator:{scope:BusinessScope;profileType:'VENDEDOR';userActive:boolean;allyActive:boolean;sedeActive:boolean;sellerActive:boolean;assignmentActive:boolean;sessionVerified:boolean;mustChangePin:boolean};
   source:'institutional-verified'|'fixture'}
 export interface InstitutionalDirectory {
@@ -25,7 +26,7 @@ export interface NonceRegistry {
   claim(input:{allyId:number;channel:MfinChannel;keyId:string;nonce:string;payloadDigest:string;expiresAt:string}):Promise<'new'|'same'|'conflict'>
 }
 export type ResolveSigningKey=(channel:MfinChannel,keyId:string)=>MfinSigningKey|null
-export const APPROVED_INSTITUTIONAL_ACT_DIGEST='f95d0753f63720d0e7569fc5e9b95d8d81007b0a69075e617fc8aa9d72570ee7'
+export const APPROVED_INSTITUTIONAL_ACT_DIGEST=RISK_CONSENT_DIGEST
 export const internalEndpoints={consent:{channel:'movil-case-to-finser',path:'/api/mfin/internal/consent'},result:{channel:'finser-assessment-internal',path:'/api/mfin/internal/result'}} as const satisfies Record<string,MfinEndpoint>
 type Operation=keyof typeof internalEndpoints
 type Input={method:string;path:string;headers:Headers;body:Uint8Array}

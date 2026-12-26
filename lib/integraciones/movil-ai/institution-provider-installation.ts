@@ -7,7 +7,7 @@ import type {InstitutionEnvironment} from './institutional-server-config'
 import type {SqlPool} from './postgres-store'
 import {accreditedContinuationRevision,currentApprovedDeploymentRevision,type OfficialCreditClientValidator} from './continuation-institutional-reader'
 import {createInstitutionalProviderRegistry,installationSigningBytes,parseProviderPublicKeys} from './institutional-provider-registry'
-import {APPROVED_INSTITUTIONAL_ACT_DIGEST} from './institutional-authority'
+import {isApprovedContinuationActDigest,REUSE_CONSENT_DIGEST} from './approved-financial-acts'
 import {accreditedQuoteSourceRevision} from './individual-official-quote'
 import type {OfficialIndividualQuoteEngine} from './individual-official-quote'
 
@@ -47,10 +47,10 @@ export function installedInstitutionProviderPorts(config:{environment:Institutio
     const pem=env.FINSER_MFIN_INSTALL_APPROVER_PUBLIC_KEY_PEM,raw=env.FINSER_MFIN_INSTALL_APPROVAL_JSON;if(!keys||!sealKey||!pem||!raw||raw.length>12000)return null
     const approver=createPublicKey(pem);if(approver.asymmetricKeyType!=='ed25519'||[...keys.values()].some(v=>v.export({type:'spki',format:'der'}).equals(approver.export({type:'spki',format:'der'}))))return null
     const value:unknown=JSON.parse(raw);if(!exact(value,['payload','signature'])||typeof value.signature!=='string'||!/^[A-Za-z0-9_-]{86}$/.test(value.signature)||!verify(null,installationSigningBytes(value.payload),approver,Buffer.from(value.signature,'base64url')))return null
-    const payload=value.payload as Approval,a=payload?.installation;if(!payload||payload.source!==source||!payload.expiresAt||!Number.isFinite(Date.parse(payload.expiresAt))||Date.parse(payload.expiresAt)<=config.clock().getTime()||payload.receiptKeysDigest!==providerKeysFingerprint(keys)||a?.accreditedSourceRevision!==accreditedContinuationRevision||a.deploymentRevision!==currentApprovedDeploymentRevision||a.authorizationActDigest!==APPROVED_INSTITUTIONAL_ACT_DIGEST||!hex(payload.officialValidatorArtifactSha256))return null
+    const payload=value.payload as Approval,a=payload?.installation;if(!payload||payload.source!==source||!payload.expiresAt||!Number.isFinite(Date.parse(payload.expiresAt))||Date.parse(payload.expiresAt)<=config.clock().getTime()||payload.receiptKeysDigest!==providerKeysFingerprint(keys)||a?.accreditedSourceRevision!==accreditedContinuationRevision||!isApprovedContinuationActDigest(a.authorizationActDigest)||(a.authorizationActDigest===REUSE_CONSENT_DIGEST?(!/^[a-f0-9]{40}$/.test(env.RAILWAY_GIT_COMMIT_SHA??'')||env.FINSER_MFIN_APPROVED_DEPLOYMENT_REVISION!==env.RAILWAY_GIT_COMMIT_SHA||a.deploymentRevision!==env.RAILWAY_GIT_COMMIT_SHA):a.deploymentRevision!==currentApprovedDeploymentRevision)||!hex(payload.officialValidatorArtifactSha256))return null
     const official=validator(env.FINSER_MFIN_OFFICIAL_VALIDATOR_ARTIFACT_PATH,payload.officialValidatorArtifactSha256);if(!official)return null
     if(!config.continuationKey||!hex(config.continuationKey.fingerprint))return null
-    const registry=createInstitutionalProviderRegistry({pool:config.pool,source,publicKeys:keys,sealKey,clock:config.clock,continuationKey:config.continuationKey,isApproved:()=>Date.parse(payload.expiresAt)>config.clock().getTime()})
+    const registry=createInstitutionalProviderRegistry({pool:config.pool,source,publicKeys:keys,sealKey,clock:config.clock,continuationKey:config.continuationKey,approvedConsentActDigest:a.authorizationActDigest,isApproved:()=>Date.parse(payload.expiresAt)>config.clock().getTime()})
     const quote=env.FINSER_MFIN_PREEXISTING_QUOTE_ENABLED==='true'&&a.officialCotizadorApproved===true?
       officialIndividualEngine(env.FINSER_MFIN_OFFICIAL_INDIVIDUAL_QUOTE_ARTIFACT_PATH,payload.officialIndividualQuoteArtifactSha256):null
     return {source,installation:a,institutional:registry.institutional,preexisting:registry.preexisting,continuation:registry.continuation,validator:{revision:accreditedContinuationRevision,validateCreditClientForm:official},authenticateContinuationOperator:registry.authenticateContinuationOperator,authenticateHolder:registry.authenticateHolder,verifyOfficialIndividualPlan:registry.verifyOfficialIndividualPlan,

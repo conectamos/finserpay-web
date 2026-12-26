@@ -10,9 +10,11 @@ import type {IndividualProofRequest} from './individual-proof-http'
 import type {VerifiedPreexistingReview,PreexistingProofReader} from './preexisting-institutional-reader'
 import type {PreexistingQuoteRequest,TrustedPreexistingQuoteSource} from './preexisting-quote-http'
 import type {PreexistingContinuationReturn} from './preexisting-institutional-reader'
+import {isApprovedContinuationActDigest,RISK_CONSENT_DIGEST,REUSE_CONSENT_DIGEST} from './approved-financial-acts'
+import type {HistoricalAssessmentConsentProof} from './preexisting-dual-consent'
 
 type Source=InstitutionProviderPorts['source']
-export type ProviderReceiptKind='case'|'assessment-review'|'preexisting-review'|'operator-access'|'holder-session'|'draft'|'draft-context'|'individual-plan'|'preexisting-quote-source'
+export type ProviderReceiptKind='case'|'assessment-review'|'preexisting-review'|'operator-access'|'holder-session'|'draft'|'draft-context'|'individual-plan'|'preexisting-quote-source'|'historical-assessment-consent'
 export type ProviderReceiptMetadata={kind:ProviderReceiptKind;caseRef:string;subjectRef:string;allyId:number;issuedAt:string;expiresAt:string;state:'active'|'revoked';source:Source;keyId:string;payloadDigest:string}
 export type ProviderReceiptRecord={metadata:ProviderReceiptMetadata;signature:string;sealed:{nonce:string;tag:string;ciphertext:string}}
 export const providerSubject=(kind:ProviderReceiptKind,value:unknown)=>digestOpaque({purpose:'finser-institutional-subject-v1',kind,value})
@@ -42,7 +44,9 @@ export function openVerifiedProviderReceipt(record:ProviderReceiptRecord,keys:Ma
 }
 type ProviderRow={kind:ProviderReceiptKind;case_ref:string;subject_ref:string;ally_id:string|number;issued_at:Date|string;expires_at:Date|string;state:'active'|'revoked';proof_source:Source;key_id:string;payload_digest:string;signature:string;sealed:ProviderReceiptRecord['sealed']}
 type Receipt<T>={value:T;meta:ProviderReceiptMetadata}
-export function createInstitutionalProviderRegistry(config:{pool:SqlPool;source:Source;publicKeys:Map<string,KeyObject>;sealKey:Uint8Array;clock?:()=>Date;isApproved?:()=>boolean;continuationKey?:{id:string;fingerprint:string}}){
+export function createInstitutionalProviderRegistry(config:{pool:SqlPool;source:Source;publicKeys:Map<string,KeyObject>;sealKey:Uint8Array;clock?:()=>Date;isApproved?:()=>boolean;continuationKey?:{id:string;fingerprint:string};approvedConsentActDigest?:string}){
+  const approvedConsentActDigest=config.approvedConsentActDigest??RISK_CONSENT_DIGEST
+  if(!isApprovedContinuationActDigest(approvedConsentActDigest))throw fail()
   const clock=config.clock??(()=>new Date()),operatorPrincipals=new WeakMap<object,{caseRef:string;subject:string;principalRef:string;request:ContinuationRequest}>(),holderPrincipals=new WeakMap<object,{caseRef:string;subject:string;principalRef:string;holderRef:string;draftRef:string}>()
   async function inTransaction<T>(work:(db:SqlClient)=>Promise<T>):Promise<T>{const db=await config.pool.connect();try{await db.query('BEGIN');const value=await work(db);await db.query('COMMIT');return value}catch{await db.query('ROLLBACK').catch(()=>{});throw fail()}finally{db.release()}}
   type CurrentPrincipal={actorRef:string;scope:BusinessScope;validUntil:string;fingerprint:string}
@@ -64,15 +68,25 @@ export function createInstitutionalProviderRegistry(config:{pool:SqlPool;source:
       const value=openVerifiedProviderReceipt({metadata:m,signature:row.signature,sealed:row.sealed},config.publicKeys,config.sealKey,config.source,clock());return value&&typeof value==='object'?{value:value as T,meta:m}:null
     })}catch{return null}
   }
-  const institutional:TrustedInstitutionalProofs={source:config.source,resolveCase:async caseRef=>{const r=await receipt<VerifiedCaseAuthority>('case',providerSubject('case',{caseRef}),caseRef),p=r?.value;return p&&r&&p.caseRef===caseRef&&p.scope?.allyId===r.meta.allyId&&Date.parse(p.validUntil)<=Date.parse(r.meta.expiresAt)?p:null},resolveReview:async request=>{const r=await receipt<VerifiedExistingReview>('assessment-review',providerSubject('assessment-review',request),request.caseRef),p=r?.value;return p&&r&&same(p.request,request)&&p.scope?.allyId===r.meta.allyId&&Date.parse(p.validUntil)<=Date.parse(r.meta.expiresAt)?p:null}}
-  const preexisting:PreexistingProofReader={resolvePreexistingReview:async request=>{const r=await receipt<VerifiedPreexistingReview>('preexisting-review',providerSubject('preexisting-review',request),request.caseRef),p=r?.value;return p&&r&&same(p.request,request)&&p.scope?.allyId===r.meta.allyId&&Date.parse(p.validUntil)<=Date.parse(r.meta.expiresAt)?p:null},resolveDraftForRead:async request=>draftProof(await draft(request),request)}
+  const institutional:TrustedInstitutionalProofs={source:config.source,resolveCase:async caseRef=>{const r=await receipt<VerifiedCaseAuthority>('case',providerSubject('case',{caseRef}),caseRef),p=r?.value;return p&&r&&p.caseRef===caseRef&&p.consent?.actDigest===approvedConsentActDigest&&p.scope?.allyId===r.meta.allyId&&Date.parse(p.validUntil)<=Date.parse(r.meta.expiresAt)?p:null},resolveReview:async request=>{const r=await receipt<VerifiedExistingReview>('assessment-review',providerSubject('assessment-review',request),request.caseRef),p=r?.value;return p&&r&&same(p.request,request)&&p.scope?.allyId===r.meta.allyId&&Date.parse(p.validUntil)<=Date.parse(r.meta.expiresAt)?p:null}}
+  const preexisting:PreexistingProofReader={resolvePreexistingReview:async request=>{
+    const r=await receipt<VerifiedPreexistingReview>('preexisting-review',providerSubject('preexisting-review',request),request.caseRef),p=r?.value
+    if(!p||!r||!same(p.request,request)||p.scope?.allyId!==r.meta.allyId||p.consent?.actDigest!==approvedConsentActDigest||Date.parse(p.validUntil)>Date.parse(r.meta.expiresAt))return null
+    if(approvedConsentActDigest!==REUSE_CONSENT_DIGEST)return p
+    // The historical proof must come from a separate authenticated receipt. Never accept a copy
+    // asserted by the current review, a recipient click made today, or an untrusted caller.
+    const subject=providerSubject('historical-assessment-consent',{caseRef:request.caseRef,draftRef:request.draftRef,assessmentId:p.assessmentId})
+    const historical=await receipt<HistoricalAssessmentConsentProof>('historical-assessment-consent',subject,request.caseRef),h=historical?.value
+    if(!historical||!h||historical.meta.allyId!==r.meta.allyId||h.source!==p.source||h.caseRef!==request.caseRef||h.draftRef!==request.draftRef||h.assessmentId!==p.assessmentId||h.draftId!==p.draftId||h.holderRef!==p.holderRef||!same(h.scope,p.scope)||h.holderBindingDigest!==p.holderBindingDigest||!utc(h.validUntil)||Date.parse(h.validUntil)>Date.parse(historical.meta.expiresAt)||!utc(h.verifiedAt)||Date.parse(h.verifiedAt)>Date.parse(historical.meta.issuedAt))return null
+    return {...p,historicalConsent:h}
+  },resolveDraftForRead:async request=>draftProof(await draft(request),request)}
   type Access={caseRef:string;draftRef:string;principalRef:string;keyId:string}
   type Holder={caseRef:string;draftRef:string;principalRef:string;holderRef:string;tokenSubject:string}
   type Draft=Omit<VerifiedDraftProof,'request'>&{operatorPrincipalRef:string}
   const access=async(caseRef:string,subject:string)=>receipt<Access>('operator-access',subject,caseRef)
   const holder=async(caseRef:string|null,subject:string)=>receipt<Holder>('holder-session',subject,caseRef)
   const draft=async(request:ContinuationRequest)=>receipt<Draft>('draft',providerSubject('draft',{caseRef:request.caseRef,draftRef:request.draftRef}),request.caseRef)
-  async function draftProof(r:Receipt<Draft>|null,request:ContinuationRequest):Promise<VerifiedDraftProof|null>{if(!r||r.value.caseRef!==request.caseRef||r.value.draftRef!==request.draftRef||r.value.scope?.allyId!==r.meta.allyId||r.value.actorRef!==r.value.operatorPrincipalRef||!utc(r.value.expiresAt)||Date.parse(r.value.expiresAt)>Date.parse(r.meta.expiresAt)||!config.continuationKey)return null
+  async function draftProof(r:Receipt<Draft>|null,request:ContinuationRequest):Promise<VerifiedDraftProof|null>{if(!r||r.value.caseRef!==request.caseRef||r.value.draftRef!==request.draftRef||r.value.scope?.allyId!==r.meta.allyId||r.value.actorRef!==r.value.operatorPrincipalRef||r.value.actDigest!==approvedConsentActDigest||!utc(r.value.expiresAt)||Date.parse(r.value.expiresAt)>Date.parse(r.meta.expiresAt)||!config.continuationKey)return null
     const live=await currentPrincipal(r.value.operatorPrincipalRef,request.caseRef,config.continuationKey.id);if(!live||!same(live.scope,r.value.scope))return null
     const {operatorPrincipalRef:_,...proof}=r.value;return {...proof,operatorKeyId:config.continuationKey.id,operatorKeyFingerprint:config.continuationKey.fingerprint,expiresAt:new Date(Math.min(Date.parse(proof.expiresAt),Date.parse(live.validUntil))).toISOString(),request}}
   async function authenticateContinuationOperator(input:OperatorAuthentication):Promise<unknown|null>{const {caseRef,draftRef,keyId,requestRef,continuationRef}=input,subject=providerSubject('operator-access',{caseRef,draftRef,keyId}),r=await access(caseRef,subject),p=r?.value;if(!p||p.caseRef!==caseRef||p.draftRef!==draftRef||p.keyId!==keyId||!ref(p.principalRef,'O')||!hash(input.signedDigest)||!ref(requestRef,'E')||!ref(continuationRef,'N'))return null

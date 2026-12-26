@@ -1,9 +1,10 @@
 import {createHash,createCipheriv,createDecipheriv,randomBytes} from 'node:crypto'
+import {approvedActDigest,isFinancialConsentVersion,RISK_CONSENT_VERSION,type FinancialConsentVersion} from './approved-financial-acts'
 
-export const CONSENT_VERSION='risk-finser-v1' as const
+export const CONSENT_VERSION=RISK_CONSENT_VERSION
 export const CAPTURE_TTL_MS=20*60_000
 export type Platform='ANDROID'|'IPHONE'
-export type ConsentEvent={eventRef:string;caseRef:string;consentRef:string;consentVersion:typeof CONSENT_VERSION;decision:'granted'|'denied';occurredAt:string;actDigest:string;authorizationDigest:string}
+export type ConsentEvent={eventRef:string;caseRef:string;consentRef:string;consentVersion:FinancialConsentVersion;decision:'granted'|'denied';occurredAt:string;actDigest:string;authorizationDigest:string}
 export type BusinessScope={allyId:number;sedeId:number;userId:number;sellerId:number|null;role:'seller'|'administrator'}
 export type VerifiedGrant={event:ConsentEvent;scope:BusinessScope;validUntil:string}
 export type FormReceipt={eventRef:string;caseRef:string;consentRef:string;formRef:string;occurredAt:string;expiresAt:string;deliveryRef:string;deliveryStatus:'accepted'|'delivered'}
@@ -75,6 +76,12 @@ function localNow(clock:()=>Date):Date{const now=clock();if(!(now instanceof Dat
 export function parseConsentEvent(value:unknown):ConsentEvent{
   const x=exact(value,['eventRef','caseRef','consentRef','consentVersion','decision','occurredAt','actDigest','authorizationDigest'])
   if(!isRef(x.eventRef,'E')||!isRef(x.caseRef,'')||!isRef(x.consentRef,'C')||x.consentVersion!==CONSENT_VERSION||!['granted','denied'].includes(String(x.decision))||!utc(x.occurredAt)||!isHash(x.actDigest)||!isHash(x.authorizationDigest))throw invalid()
+  return x as ConsentEvent
+}
+/** Institutional directory may recognize either act; the capture/credit route above still admits risk only. */
+export function parseInstitutionalConsentEvent(value:unknown):ConsentEvent{
+  const x=exact(value,['eventRef','caseRef','consentRef','consentVersion','decision','occurredAt','actDigest','authorizationDigest'])
+  if(!isRef(x.eventRef,'E')||!isRef(x.caseRef,'')||!isRef(x.consentRef,'C')||!isFinancialConsentVersion(x.consentVersion)||!['granted','denied'].includes(String(x.decision))||!utc(x.occurredAt)||x.actDigest!==approvedActDigest(x.consentVersion)||!isHash(x.authorizationDigest))throw invalid()
   return x as ConsentEvent
 }
 function validScope(value:unknown):value is BusinessScope{

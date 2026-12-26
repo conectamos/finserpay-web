@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { installDedicatedLogins, readDedicatedLoginPlan } from "./provision-database-logins.mjs";
 import { openVerifiedDatabaseTls, normalizeCaFingerprint } from "./database-ca.mjs";
 import { readInstallPrincipalGrant, verifyAndRegisterInstallPrincipal } from "./register-principal-on-install.mjs";
+import { installPreexistingReuseSchema } from "./install-preexisting-reuse-schema.mjs";
 
 export const migrations = [
   "capture-schema.sql",
@@ -103,6 +104,8 @@ export async function installSchemaFromRailway(env = process.env) {
   if (!["postgres:", "postgresql:"].includes(target.protocol) || !target.hostname.endsWith(".railway.internal") ||
       !target.username || !target.password) throw unavailable();
   const loginPlan = env.FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED === "true" ? readDedicatedLoginPlan(env, url) : null;
+  const reuseUpgrade=env.FINSER_MFIN_REUSE_SCHEMA_INSTALL_ENABLED === "true";
+  if(reuseUpgrade&&(loginPlan||env.FINSER_MFIN_SCHEMA_REGISTER_PRINCIPAL_ENABLED==='true'))throw unavailable();
   normalizeCaFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256);
   const { Client } = (await import("pg")).default;
   const bootstrap = new Client({ connectionString: url, application_name: "finser-mfin-public-ca-read", connectionTimeoutMillis: 10_000 });
@@ -135,12 +138,13 @@ export async function installSchemaFromRailway(env = process.env) {
       };
       const result = await installMfinSchema(tx, commit);
       const logins = loginPlan ? await installDedicatedLogins(tx, loginPlan) : null;
+      const reuse = reuseUpgrade ? await installPreexistingReuseSchema(tx, commit) : null;
       await client.query("COMMIT");
       schemaCommitted = true;
-      console.log(JSON.stringify({ ...result, logins, gate: "disabled", schemaOnly: true }));
+      console.log(JSON.stringify({ ...result, logins, reuse, gate: "disabled", schemaOnly: true }));
       const principal = await verifyAndRegisterInstallPrincipal({ env, ownerUrl: url, ca: tls.caPem, grant, createClient: config => new Client(config) });
       console.log(JSON.stringify({ gate: "disabled", principal }));
-      return { ...result, logins, principal };
+      return { ...result, logins, reuse, principal };
     } catch {
       if (!schemaCommitted) await client.query("ROLLBACK");
       throw unavailable();

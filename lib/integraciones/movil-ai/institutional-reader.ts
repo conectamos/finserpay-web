@@ -1,13 +1,14 @@
 import {createHash} from 'node:crypto'
-import {CONSENT_VERSION,digestOpaque,parseConsentEvent,type BusinessScope,type CaptureConsumption,type ConsentEvent,type RiskResult} from './capture-service'
-import {APPROVED_INSTITUTIONAL_ACT_DIGEST,individualConfigurationDigest,minimizePublishedAssessment,type InstitutionalCase,type InstitutionalDirectory,type AssessmentReader,type PublishedAssessment,type CommercialContext} from './institutional-authority'
+import {CONSENT_VERSION,digestOpaque,parseInstitutionalConsentEvent,type BusinessScope,type CaptureConsumption,type ConsentEvent,type RiskResult} from './capture-service'
+import {isFinancialConsentVersion,type FinancialConsentVersion} from './approved-financial-acts'
+import {individualConfigurationDigest,minimizePublishedAssessment,type InstitutionalCase,type InstitutionalDirectory,type AssessmentReader,type PublishedAssessment,type CommercialContext} from './institutional-authority'
 import type {SqlClient,SqlPool} from './postgres-store'
 
 // FINSER's existing internal declaration is distinct from the approved WhatsApp act.
 export const FINSER_INTERNAL_CONSENT_HASH=createHash('sha256').update('Confirmo que el titular, antes de esta consulta, autorizó de manera previa, expresa e informada a FINSER PAY S.A.S. para consultar su información crediticia y financiera en DataCrédito Experian con el fin de evaluar esta solicitud de financiación.','utf8').digest('hex')
 export type ProofSource='institutional-verified'|'fixture'
 export type ExistingAssessmentRequest={caseRef:string;formRef:string;expedientRef:string;resultRef:string}
-export type VerifiedCaseAuthority={source:ProofSource;scope:BusinessScope;accessSedeId:number;caseRef:string;consent:ConsentEvent;commercial:CommercialContext;purpose:typeof CONSENT_VERSION;validUntil:string;authorityDigest:string;sessionVerified:true;heldForFinancing:true}
+export type VerifiedCaseAuthority={source:ProofSource;scope:BusinessScope;accessSedeId:number;caseRef:string;consent:ConsentEvent;commercial:CommercialContext;purpose:FinancialConsentVersion;validUntil:string;authorityDigest:string;sessionVerified:true;heldForFinancing:true}
 export type VerifiedExistingReview={source:ProofSource;assessmentId:string;request:ExistingAssessmentRequest;eventRef:string;scope:BusinessScope;consent:ConsentEvent;consumptionDigest:string;holderEvidenceDigest:string;identityBindingDigest:string;verifiedAt:string;validUntil:string;
   holderVerified:true;authorizationVerified:true;identityBindingVerified:true;assessmentEvidenceVerified:true;
   // Produced inside FINSER by its protected identity matcher with the established audit HMAC. Never persisted or returned.
@@ -39,8 +40,8 @@ function validCommercial(value:CommercialContext){return !!value&&typeof value.d
 function commercialFields(c:CommercialContext):CommercialContext{return {deviceReference:c.deviceReference,initial:c.initial,...(c.perPaymentLimit===undefined?{}:{perPaymentLimit:c.perPaymentLimit}),paymentFrequency:c.paymentFrequency,platform:c.platform}}
 function scopeFields(s:BusinessScope):BusinessScope{return {allyId:s.allyId,sedeId:s.sedeId,userId:s.userId,sellerId:s.sellerId,role:s.role}}
 function validAuthority(caseRef:string,p:VerifiedCaseAuthority|null,source:ProofSource,now:Date):p is VerifiedCaseAuthority{
-  if(!p||p.source!==source||p.caseRef!==caseRef||!ref(caseRef)||!scopeOK(p.scope)||!positive(p.accessSedeId)||p.purpose!==CONSENT_VERSION||p.heldForFinancing!==true||p.sessionVerified!==true||!hex(p.authorityDigest)||!validCommercial(p.commercial)||!within(p.validUntil,now))return false
-  try{const c=parseConsentEvent(p.consent);return c.caseRef===caseRef&&c.actDigest===APPROVED_INSTITUTIONAL_ACT_DIGEST&&Date.parse(c.occurredAt)<=now.getTime()}catch{return false}
+  if(!p||p.source!==source||p.caseRef!==caseRef||!ref(caseRef)||!scopeOK(p.scope)||!positive(p.accessSedeId)||!isFinancialConsentVersion(p.purpose)||p.heldForFinancing!==true||p.sessionVerified!==true||!hex(p.authorityDigest)||!validCommercial(p.commercial)||!within(p.validUntil,now))return false
+  try{const c=parseInstitutionalConsentEvent(p.consent);return c.caseRef===caseRef&&c.consentVersion===p.purpose&&Date.parse(c.occurredAt)<=now.getTime()}catch{return false}
 }
 function sameAuthority(p:VerifiedCaseAuthority,row:AuthorityRow){return p.source===row.proof_source&&same(p.consent,row.consent)&&same(scopeFields(p.scope),row.business_scope)&&p.accessSedeId===row.access_sede_id&&same(commercialFields(p.commercial),row.commercial)&&p.validUntil===iso(row.valid_until)&&p.authorityDigest===row.authority_digest}
 function validReview(r:ExistingAssessmentRequest,p:VerifiedExistingReview|null,b:InstitutionalCase,source:ProofSource,now:Date):p is VerifiedExistingReview{
@@ -61,7 +62,7 @@ async function directoryBinding(client:SqlClient,p:VerifiedCaseAuthority):Promis
   const row=await latest(client,p.caseRef);if(!row||!sameAuthority(p,row))return null
   const operator=(await client.query<{value:OperatorRow|null}>('SELECT finser_movil_capture.current_institutional_operator($1,$2) AS value',[p.caseRef,p.consent.eventRef])).rows[0]?.value
   if(!operator||!activeOperator(operator))return null
-  return {source:p.source,caseRef:p.caseRef,purpose:CONSENT_VERSION,heldForFinancing:true,consent:parseConsentEvent(p.consent),scope:scopeFields(p.scope),commercial:commercialFields(p.commercial),validUntil:p.validUntil,operator:{...operator,scope:scopeFields(p.scope),sessionVerified:true}}
+  return {source:p.source,caseRef:p.caseRef,purpose:p.purpose,heldForFinancing:true,consent:parseInstitutionalConsentEvent(p.consent),scope:scopeFields(p.scope),commercial:commercialFields(p.commercial),validUntil:p.validUntil,operator:{...operator,scope:scopeFields(p.scope),sessionVerified:true}}
 }
 function published(s:SourceRow,p:VerifiedExistingReview,b:InstitutionalCase,now:Date):PublishedAssessment|null{
   const c=s?.consumption
@@ -87,12 +88,12 @@ export function createPostgresInstitutionalReaders(config:{pool:SqlPool;writerPo
     try{return await withScope(writer,p.scope.allyId,async client=>{
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text,1))',[caseRef]);const row=await latest(client,caseRef)
       if(row&&sameAuthority(p,row))return 'already-recorded'
-      const c=parseConsentEvent(p.consent)
-      if(row&&(p.source!==row.proof_source||!same(scopeFields(p.scope),row.business_scope)||p.accessSedeId!==row.access_sede_id||!same(commercialFields(p.commercial),row.commercial)||c.consentRef!==row.consent.consentRef||row.consent.decision!=='granted'||c.decision!=='denied'||Date.parse(c.occurredAt)<=Date.parse(row.consent.occurredAt)))return null
+      const c=parseInstitutionalConsentEvent(p.consent)
+      if(row&&(p.source!==row.proof_source||!same(scopeFields(p.scope),row.business_scope)||p.accessSedeId!==row.access_sede_id||!same(commercialFields(p.commercial),row.commercial)||c.consentRef!==row.consent.consentRef||c.consentVersion!==row.consent.consentVersion||c.actDigest!==row.consent.actDigest||row.consent.decision!=='granted'||c.decision!=='denied'||Date.parse(c.occurredAt)<=Date.parse(row.consent.occurredAt)))return null
       await client.query('INSERT INTO finser_movil_capture.institutional_case_authority(case_ref,ally_id,event_ref,occurred_at,consent,business_scope,access_sede_id,commercial,valid_until,authority_digest,proof_source) VALUES($1,$2,$3,$4::timestamptz,$5::jsonb,$6::jsonb,$7,$8::jsonb,$9::timestamptz,$10,$11)',[caseRef,p.scope.allyId,c.eventRef,c.occurredAt,JSON.stringify(c),JSON.stringify(scopeFields(p.scope)),p.accessSedeId,JSON.stringify(commercialFields(p.commercial)),p.validUntil,p.authorityDigest,p.source]);return 'recorded'
     })}catch{return null}
   }
-  async function review(r:ExistingAssessmentRequest,b:InstitutionalCase){if(!exactRequest(r)||b.consent.decision!=='granted')return null;try{const p=await config.authority.resolveReview(r);return validReview(r,p,b,source,clock())?p:null}catch{return null}}
+  async function review(r:ExistingAssessmentRequest,b:InstitutionalCase){if(!exactRequest(r)||b.purpose!==CONSENT_VERSION||b.consent.decision!=='granted')return null;try{const p=await config.authority.resolveReview(r);return validReview(r,p,b,source,clock())?p:null}catch{return null}}
   async function linked(client:SqlClient,r:ExistingAssessmentRequest,b:InstitutionalCase,p:VerifiedExistingReview):Promise<PublishedAssessment|null>{
     const link=await existingLink(client,r);if(!link||link.consent_event_ref!==b.consent.eventRef||link.assessment_id!==p.assessmentId||link.event_ref!==p.eventRef||link.review_digest!==reviewDigest(p)||link.holder_evidence_digest!==p.holderEvidenceDigest||link.identity_binding_digest!==p.identityBindingDigest||link.consumption_digest!==p.consumptionDigest||iso(link.verified_at)!==p.verifiedAt||iso(link.valid_until)!==p.validUntil||!within(p.validUntil,clock()))return null
     const s=(await client.query<{value:SourceRow|null}>('SELECT finser_movil_capture.review_linked_source($1,$2,$3,$4) AS value',[r.caseRef,r.resultRef,p.identityHashes.documentHash,p.identityHashes.surnameHash])).rows[0]?.value

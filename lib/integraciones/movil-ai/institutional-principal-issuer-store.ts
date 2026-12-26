@@ -1,6 +1,6 @@
 import type { KeyObject } from 'node:crypto'
 import { digestOpaque } from './capture-service'
-import { APPROVED_INSTITUTIONAL_ACT_DIGEST } from './institutional-authority'
+import { isApprovedContinuationActDigest } from './approved-financial-acts'
 import { openVerifiedProviderReceipt, providerSubject } from './institutional-provider-registry'
 import type { OperatorAccessAppend, OperatorAccessRequest, VerifiedOperatorAdmission } from './institutional-principal-issuer'
 import type { SqlClient, SqlPool } from './postgres-store'
@@ -26,7 +26,7 @@ function sameAdmission(current: VerifiedOperatorAdmission | null, expected: Veri
   const { checkedAt: _currentCheckedAt, ...currentEvidence } = current.evidence
   const { checkedAt: _expectedCheckedAt, ...expectedEvidence } = expected.evidence
   return same(current.request, expected.request) && same(current.principal, expected.principal) &&
-    same(currentEvidence, expectedEvidence) && current.evidence.actDigest === APPROVED_INSTITUTIONAL_ACT_DIGEST &&
+    same(currentEvidence, expectedEvidence) && isApprovedContinuationActDigest(current.evidence.actDigest) &&
     current.evidence.holderVerified === true && current.evidence.approvedAssessmentVerified === true &&
     current.evidence.specificConsentVerified === true && current.evidence.draftBindingVerified === true &&
     expiry(current.principal.validUntil) > at.getTime() && expiry(current.evidence.validUntil) > at.getTime()
