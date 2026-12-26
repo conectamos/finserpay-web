@@ -27,6 +27,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 RUN node scripts/build-firmaseguro-portal-probe.mjs
+RUN node scripts/movil-ai-mfin/build-official-validator.mjs
+RUN node scripts/movil-ai-mfin/build-finser-individual-quote-artifact.mjs --source-root /app --output /app/scripts/movil-ai-mfin/official-individual-quote.cjs
 
 FROM public.ecr.aws/docker/library/node:24-bookworm-slim AS runner
 WORKDIR /app
@@ -45,6 +47,14 @@ ENV HOME=/home/node
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
 COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
+COPY --from=builder \
+  /app/scripts/movil-ai-mfin/official-credit-client-validation.cjs \
+  /app/scripts/movil-ai-mfin/official-individual-quote.cjs \
+  /app/scripts/movil-ai-mfin/provision-principal.mjs \
+  /app/scripts/movil-ai-mfin/install-schema.mjs \
+  /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
+  /app/scripts/movil-ai-mfin/*.sql \
+  ./scripts/movil-ai-mfin/
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./
 COPY --from=prisma-deps /app/node_modules/ ./node_modules/

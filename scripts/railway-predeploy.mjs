@@ -1,5 +1,29 @@
 // This override is scoped to one explicitly selected release commit. A typo or
 // stale flag must stop the deployment before the general financial hooks run.
+const mfinSchemaCommit = process.env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT;
+if (mfinSchemaCommit) {
+  const { verifySchemaInstallEnvironment, installSchemaFromRailway } = await import("./movil-ai-mfin/install-schema.mjs");
+  verifySchemaInstallEnvironment(process.env);
+  const previous = [
+    process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT,
+    process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT,
+    process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT,
+    process.env.FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT,
+    process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT,
+  ];
+  if (!previous.includes("e2367aa4a73669339538b9bff38c9115738452f5") ||
+      previous.some(commit => !/^[a-f0-9]{40}$/.test(commit ?? ""))) {
+    throw new Error("La instalación MFIN no corresponde a la base FINSER acreditada.");
+  }
+  const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+  await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+  const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+  await verifyAucoAdminReviewRelease();
+  const { verifyDataCreditoPercentageAuthorizationRelease } = await import("./ensure-datacredito-percentage-authorization-schema.mjs");
+  await verifyDataCreditoPercentageAuthorizationRelease();
+  await installSchemaFromRailway();
+  process.exit(0);
+}
 const claimsOnlyCommit = process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT;
 const aucoAdminReviewCommit = process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT;
 const percentageAuthorizationCommit = process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT;

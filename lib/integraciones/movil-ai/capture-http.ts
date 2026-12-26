@@ -1,0 +1,40 @@
+import {randomBytes} from 'node:crypto'
+
+type Service={submitCapture(input:unknown):Promise<unknown>}
+const maxBytes=4096
+const headers={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()','Cross-Origin-Resource-Policy':'same-origin'}
+function json(body:unknown,status=200){return Response.json(body,{status,headers:{...headers,'Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}})}
+
+async function boundedJson(request:Request):Promise<unknown>{
+  if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type')??'')||!request.body)throw Error('invalid')
+  const contentLength=request.headers.get('content-length');if(contentLength!==null&&(!/^\d+$/.test(contentLength)||Number(contentLength)>maxBytes))throw Error('invalid')
+  const reader=request.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true});let count=0,body=''
+  try{while(true){const chunk=await reader.read();if(chunk.done)break;count+=chunk.value.byteLength;if(count>maxBytes)throw Error('invalid');body+=decoder.decode(chunk.value,{stream:true})}body+=decoder.decode();return JSON.parse(body)}finally{await reader.cancel().catch(()=>{})}
+}
+
+/** No identifier or token crosses GET; the browser reads the fragment, immediately removes it, and posts only to this same-origin FINSER endpoint. */
+export function createCaptureHttpHandlers(service:Service,configuration:{origin:string;path?:string;enabled?:boolean}){
+  const origin=new URL(configuration.origin),path=configuration.path??'/precalificacion/movil-ai'
+  if(origin.protocol!=='https:'||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash||!/^\/[A-Za-z0-9/-]+$/.test(path))throw Error('Capture origin invalid')
+  const available=(request:Request)=>{const url=new URL(request.url);return url.origin===origin.origin&&url.pathname===path&&!url.search&&!url.hash}
+  const rejected=()=>json({status:'unavailable',message:'No pudimos completar la captura protegida. Revisa tus datos o solicita una nueva autorización.'},400)
+  async function GET(request:Request):Promise<Response>{
+    if(configuration.enabled!==true)return json({status:'unavailable'},404)
+    if(request.method!=='GET'||!available(request))return rejected()
+    const nonce=randomBytes(18).toString('base64')
+    const html=`<!doctype html><html lang="es-CO"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>FINSER PAY · Captura protegida</title><style nonce="${nonce}">
+      :root{color-scheme:light;--fp-bg:#f5f6f5;--fp-surface:#fff;--fp-graphite:#18201f;--fp-muted:#5e6663;--fp-border:#dce2df;--fp-lime:#b7e83d;--fp-danger:#9d1c1c;font-family:system-ui,sans-serif;color:var(--fp-graphite);background:var(--fp-bg)}
+      *{box-sizing:border-box}body{margin:0}main{max-width:520px;margin:auto;padding:32px 16px}article{background:var(--fp-surface);border:1px solid var(--fp-border);border-radius:16px;padding:24px}h1{font-size:24px;margin:12px 0}p{line-height:1.5;color:var(--fp-muted)}.brand{font-weight:800;letter-spacing:.08em}.brand i{font-style:normal;color:var(--fp-lime);background:var(--fp-graphite);padding:3px 8px;border-radius:4px}label:not(.check){display:block;font-weight:600;margin:16px 0 6px}input:not([type=checkbox]),select{display:block;width:100%;padding:12px;border:1px solid var(--fp-border);border-radius:8px;font:inherit;background:white}input:focus,select:focus{outline:2px solid var(--fp-graphite);outline-offset:2px}.check{display:flex;gap:12px;align-items:flex-start;line-height:1.4;margin:20px 0}.check input{width:18px;height:18px;flex:none;accent-color:var(--fp-graphite)}button{width:100%;border:0;border-radius:8px;background:var(--fp-graphite);color:white;font:inherit;font-weight:700;padding:14px;cursor:pointer}button:disabled{opacity:.55;cursor:not-allowed}#response{font-weight:600;color:var(--fp-graphite)}
+      </style></head><body><main><article><div class="brand">FINSER <i>PAY</i></div><h1>Captura protegida de datos</h1><p>La autorización específica de WhatsApp debe existir antes de utilizar este formulario. Tus datos de identidad se conservan únicamente en FINSER PAY para revisión de la financiación. <a href="https://finserpay.com/politica-privacidad" target="_blank" rel="noreferrer noopener">Consulta la política de privacidad de FINSER PAY</a>.</p><p>Enviar este formulario no ejecuta por sí mismo una consulta a DataCrédito ni significa que tu crédito esté aprobado. No envíes tu cédula por WhatsApp.</p>
+      <form id="capture" method="post" autocomplete="off"><label for="document">Cédula</label><input id="document" name="documentNumber" type="text" inputmode="numeric" pattern="[0-9]{3,13}" minlength="3" maxlength="13" autocomplete="off" required><label for="surname">Primer apellido</label><input id="surname" name="firstSurname" type="text" maxlength="80" autocomplete="off" required><label for="platform">Equipo</label><select id="platform" name="platform" required><option value="">Selecciona</option><option value="ANDROID">Android</option><option value="IPHONE">iPhone</option></select><label class="check"><input name="holderAttested" type="checkbox" required><span>Declaro que soy titular de los datos y los comparto para la revisión de financiación previamente autorizada. Entiendo que se comprobará mi identidad y el alcance antes de cualquier consulta.</span></label><button id="send" type="submit" disabled>Enviar datos protegidos</button></form><div id="response" role="status" aria-live="polite"></div><noscript><p>Activa JavaScript para utilizar el enlace de un solo uso en este formulario protegido.</p></noscript></article></main>
+      <script nonce="${nonce}">(()=>{'use strict';const form=document.getElementById('capture'),button=document.getElementById('send'),message=document.getElementById('response');let token=location.hash.slice(1);history.replaceState(null,'',location.pathname);if(!/^[A-Za-z0-9_-]{43}$/.test(token)){message.textContent='El enlace no está disponible. Solicita una nueva autorización.';return}button.disabled=false;form.addEventListener('submit',async event=>{event.preventDefault();if(button.disabled||!token)return;button.disabled=true;message.textContent='Procesando captura protegida…';let fields=new FormData(form);try{const response=await fetch(location.pathname,{method:'POST',credentials:'omit',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,documentNumber:String(fields.get('documentNumber')||''),firstSurname:String(fields.get('firstSurname')||''),platform:String(fields.get('platform')||''),holderAttested:fields.get('holderAttested')==='on'})});let result=await response.json();if(!response.ok||result.status!=='captured')throw new Error('unavailable');token='';form.reset();form.hidden=true;message.textContent='Datos recibidos en FINSER PAY. La revisión queda pendiente de verificación por el equipo autorizado.';}catch{message.textContent='No pudimos completar la captura protegida. Revisa tus datos o solicita una nueva autorización.';button.disabled=false;}finally{fields=null}});})();</script></body></html>`
+    return new Response(html,{status:200,headers:{...headers,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`}})
+  }
+  async function POST(request:Request):Promise<Response>{
+    if(configuration.enabled!==true)return json({status:'unavailable'},404)
+    const fetchSite=request.headers.get('sec-fetch-site')
+    if(request.method!=='POST'||!available(request)||request.headers.get('origin')!==origin.origin||fetchSite!==null&&fetchSite!=='same-origin')return rejected()
+    try{await service.submitCapture(await boundedJson(request));return json({status:'captured'})}catch{return rejected()}
+  }
+  return {GET,POST}
+}
