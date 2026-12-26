@@ -85,6 +85,23 @@ test("la decisión de Guardián acreditada por AUCO conserva su origen sin atrib
   assert.equal(record.matchesAdministrativeFace(row,approved,record.digest("cambio")),false);
 });
 
+test("la revisión nominal del portal exige el administrador original y no hereda otras autorizaciones", () => {
+  const { row, receipt, guardianReview, proof } = fixture();
+  const decision = { ...receipt.administrativeFace, centralPortalReview:true, attributed:undefined, guardianReview:undefined };
+  const approved = { ...receipt, administrativeFace:decision };
+  const match = patch => record.matchesAdministrativeFace(row,{ ...approved, administrativeFace:{ ...decision, ...patch } },proof);
+  assert.equal(record.matchesAdministrativeFace(row,approved,proof),true);
+  assert.equal(record.matchesAdministrativeFace({...row,revision:6,state:"SIGNED"},{...approved,recheckedBy:99},proof),true);
+  assert.equal(record.matchesAdministrativeFace(row,{ ...approved,recheckedBy:99 },proof),false);
+  assert.equal(record.matchesAdministrativeFace(row,{ ...approved,faceRestart:{} },proof),false);
+  assert.equal(record.matchesAdministrativeFace(row,{ ...approved,identityRejection:{reason:"INVALIDATED"} },proof),false);
+  assert.equal(record.matchesAdministrativeFace(row,approved,record.digest("cambio")),false);
+  for (const patch of [
+    { centralPortalReview:false }, { actorId:undefined }, { actorId:0 }, { actorId:43 },
+    { attributed:true }, { guardianReview }, { source:"AUCO" }, { sourceRevision:2 },
+  ]) assert.equal(match(patch),false);
+});
+
 test("solo los dos avisos exactos resueltos de Guardián permiten avanzar; nuevos avisos bloquean", async t => {
   const { row, receipt, guardianReview } = fixture();
   const db = new PGlite();

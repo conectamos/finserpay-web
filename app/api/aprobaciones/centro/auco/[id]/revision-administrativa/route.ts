@@ -66,6 +66,7 @@ export async function GET(request: Request, context: Context) {
     return json(offer.available ? {
       available: true, suffix: offer.suffix, proof: offer.proof,
       ...(offer.guardianReview === true ? { guardianReview: true } : {}),
+      ...(offer.centralPortalReview === true ? { centralPortalReview: true } : {}),
       ...(offer.signatureChannel === "email" ? { signatureChannel: "email" } : {}),
     } : { available: false });
   } catch (error) { return analystCenterErrorResponse(error); }
