@@ -102,6 +102,23 @@ test("la revisión nominal del portal exige el administrador original y no hered
   ]) assert.equal(match(patch),false);
 });
 
+test("la revisión nominal de Guardián en portal vincula ambos avisos y no equivale a una aprobación automática", () => {
+  const { row, receipt, guardianReview, proof } = fixture();
+  const decision = { ...receipt.administrativeFace,guardianPortalReview:true };
+  const approved = { ...receipt,administrativeFace:decision };
+  const match = patch => record.matchesAdministrativeFace(row,{ ...approved,administrativeFace:{ ...decision,...patch } },proof);
+  assert.equal(record.matchesAdministrativeFace(row,approved,proof),true);
+  assert.equal(record.matchesAdministrativeFace({...row,revision:6,state:"SIGNED"},{...approved,recheckedBy:99},proof),true);
+  assert.equal(record.matchesAdministrativeFace(row,{ ...approved,recheckedBy:99 },proof),false);
+  assert.equal(record.matchesAdministrativeFace(row,{ ...approved,faceRestart:{} },proof),false);
+  assert.equal(record.matchesAdministrativeFace(row,approved,record.digest("cambio")),false);
+  for (const patch of [
+    { guardianPortalReview:false }, { actorId:undefined }, { actorId:43 }, { attributed:undefined },
+    { guardianReview:undefined }, { centralPortalReview:true }, { source:"AUCO",actorId:undefined,attributed:undefined },
+    { sourceRevision:2 }, { guardianReview:{...guardianReview,blockedEventKey:record.digest("aviso ajeno")} },
+  ]) assert.equal(match(patch),false);
+});
+
 test("solo los dos avisos exactos resueltos de Guardián permiten avanzar; nuevos avisos bloquean", async t => {
   const { row, receipt, guardianReview } = fixture();
   const db = new PGlite();
@@ -126,6 +143,12 @@ test("solo los dos avisos exactos resueltos de Guardián permiten avanzar; nuevo
   await change(guardianReview.validatedEventKey,false);
   assert.equal(await blocked(),false);
   const providerDecision = { ...decision, source:"AUCO", actorId:undefined, attributed:undefined };
+  const portalDecision = { ...decision, guardianPortalReview:true };
+  assert.equal(await evidence.hasAlerts(adapter,row,undefined,undefined,portalDecision),false);
+  for (const patch of [
+    { actorId:undefined }, { attributed:undefined }, { guardianReview:undefined }, { guardianPortalReview:false },
+    { centralPortalReview:true }, { source:"AUCO",actorId:undefined,attributed:undefined },
+  ]) assert.equal(await evidence.hasAlerts(adapter,row,undefined,undefined,{...portalDecision,...patch}),true);
   assert.equal(await evidence.hasAlerts(adapter,row,undefined,undefined,providerDecision),false);
   for (const patch of [
     { actorId:42 }, { attributed:true }, { guardianReview:undefined }, { guardianReview:null },
@@ -136,6 +159,7 @@ test("solo los dos avisos exactos resueltos de Guardián permiten avanzar; nuevo
   await insert(unknown,"APPROVED",guardianReview.validatedAt+1);
   assert.equal(await blocked(),true,"un aviso adicional bloquea aunque no requiera revisión");
   assert.equal(await evidence.hasAlerts(adapter,row,undefined,undefined,providerDecision),true);
+  assert.equal(await evidence.hasAlerts(adapter,row,undefined,undefined,portalDecision),true);
   await db.query('DELETE FROM public."AucoWebhookInbox" WHERE "eventKey"=$1',[unknown]);
   assert.equal(await blocked(),false);
   await db.query('UPDATE public."AucoWebhookInbox" SET "receivedAt"="receivedAt"+interval \'1 millisecond\' WHERE "eventKey"=$1',[guardianReview.validatedEventKey]);

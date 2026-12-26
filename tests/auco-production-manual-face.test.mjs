@@ -152,6 +152,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     async inspectManualMismatchRestart() { return null; },
     async inspectGuardianManualFace() { return null; },
     async inspectCentralPortalValidatedMismatch() { return null; },
+    async inspectGuardianPortalFace() { return null; },
     async uploadDocument(input) {
       sends++;
       assert.ok(locked);
@@ -808,6 +809,74 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     assert.equal(sends,1);
     assert.ok(readsGuardian.mock.callCount()>=2);
     await post({...manual,signals});
+    assert.equal(sends,1);
+  });
+  await t.test("la revisión nominal de Guardián en el portal vuelve a comprobar la misma prueba antes de enviar y firmar", async t => {
+    const signals = [{code:"ALERT_FACE",severity:"ALERT"}];
+    const proof = digest("guardian-portal-live-proof");
+    let liveProof = proof;
+    const portalReads = t.mock.method(api,"inspectGuardianPortalFace",async (input,contactAt,noticeAt,blocked,validated) => {
+      assert.equal(input.code,receipt.face);
+      assert.equal(input.phone,receipt.phone);
+      assert.equal(contactAt,receipt.contactAuthorizedAt);
+      assert.ok(noticeAt>=contactAt);
+      assert.equal(blocked,digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
+      assert.equal(validated,hooks.guardianManualFaceKey(faceHash));
+      return liveProof;
+    });
+    async function nominalGuardianFixture() {
+      await setup("FACE_PENDING");
+      const beforePortalReads = portalReads.mock.callCount();
+      await post({...manual,status:"BLOCKED",signals});
+      await post({...manual,signals});
+      const held = await current();
+      assert.equal(held.state,"REVIEW");
+      assert.equal(held.revision,3);
+      assert.equal(sends,0);
+      assert.equal(portalReads.mock.callCount(),beforePortalReads,"el webhook no usa la prueba nominal");
+      const { rows:notices } = await db.query('SELECT "eventKey",status,"receivedAt" FROM "AucoWebhookInbox" ORDER BY "receivedAt"');
+      const [blocked,validated] = notices;
+      assert.equal(blocked.status,"BLOCKED");
+      assert.equal(validated.status,"VALIDATED");
+      const reviewedAt = Date.now();
+      const guardianReview = { blockedEventKey:blocked.eventKey,validatedEventKey:validated.eventKey,
+        blockedAt:blocked.receivedAt.getTime(),validatedAt:validated.receivedAt.getTime() };
+      const approved = { ...openReceipt(held),identityAt:reviewedAt,recheckedBy:actor,
+        administrativeFace:{digest:proof,actorId:actor,sourceRevision:3,reviewedAt,
+          reason:"Se comprobó la revisión de Guardián en el portal de AUCO",attributed:true,guardianPortalReview:true,guardianReview} };
+      await db.query('UPDATE "AucoWebhookInbox" SET "needsReview"=FALSE');
+      const row = {...held,state:"FACE_APPROVED",revision:held.revision+1};
+      await db.query('UPDATE "AucoFactoryProcess" SET state=$1,revision=$2,sealed=$3',
+        [row.state,row.revision,record.sealReceipt(row,approved)]);
+      await db.query('INSERT INTO "AucoFactoryAudit" ("draftId",revision,state) VALUES ($1,$2,$3)',[id,row.revision,row.state]);
+      assert.equal(record.matchesAdministrativeFace(row,approved,proof),true);
+      return approved;
+    }
+    const approved = await nominalGuardianFixture();
+    assert.equal((await recheck()).state,"SIGN_PENDING");
+    assert.equal(sends,1);
+    await post({...manual,signals});
+    assert.equal(sends,1);
+    finished = true;
+    await post({code:signature.code,status:"FINISH"});
+    assert.equal((await current()).state,"SIGNED");
+    assert.deepEqual(openReceipt(await current()).administrativeFace,approved.administrativeFace);
+    assert.equal((await verifiedDraft()).signedHash,digest(signed));
+    assert.equal(sends,1);
+    for (const result of [null,digest("cambió la revisión")]) {
+      await nominalGuardianFixture();
+      liveProof = result;
+      assert.equal((await recheck()).state,"REVIEW");
+      assert.equal(sends,0);
+      liveProof = proof;
+    }
+    await nominalGuardianFixture();
+    assert.equal((await recheck()).state,"SIGN_PENDING");
+    liveProof = digest("cambió antes de firmar");
+    finished = true;
+    await post({code:signature.code,status:"FINISH"});
+    assert.equal((await current()).state,"REVIEW");
+    assert.equal((await verifiedDraft()).signed,false);
     assert.equal(sends,1);
   });
   await t.test("se conserva el bloqueo ante contradicciones, una solicitud cerrada o un aviso concurrente", async () => {

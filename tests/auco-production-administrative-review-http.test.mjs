@@ -19,7 +19,7 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel, guardianReview, centralPortalReview } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel, guardianReview, centralPortalReview, guardianPortalReview } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
   const routePath = portal ? path.replace("revision-administrativa","evidencia-portal") :
@@ -49,7 +49,7 @@ function routes({ user = authorized, actor = { id: 7 }, available = true, approv
     "@/lib/auco/admin-face-review": {
       inspectAucoAdministrativeReview: async (...args) => {
         calls.push(["inspect", ...args]);
-        return { available, suffix: "1234", proof, signatureChannel, guardianReview, centralPortalReview, email: "private@demo.local" };
+        return { available, suffix: "1234", proof, signatureChannel, guardianReview, centralPortalReview, guardianPortalReview, email: "private@demo.local" };
       },
       confirmAucoAdministrativeReview: async (...args) => {
         calls.push(["confirm", ...args]);
@@ -158,6 +158,16 @@ test("la revisión de Guardián entrega una oferta específica y exige confirmac
   assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:false}),context("42"))).status,400);
   assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:true}),context("42"))).status,200);
   assert.deepEqual(api.calls.at(-1),["confirm",42,7,proof,portalCode,"Revisé las capturas originales.",true]);
+});
+
+test("la revisión de capturas en el portal exige ambas confirmaciones expresas", async () => {
+  const api = routes({ guardianReview: true, guardianPortalReview: true });
+  const offer = await (await api.GET(request(), context("42"))).json();
+  assert.equal(offer.guardianPortalReview, true);
+  assert.equal((await api.POST(request({...confirmation,guardianPortalAcknowledged:true}),context("42"))).status,400);
+  assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:true,guardianPortalAcknowledged:false}),context("42"))).status,400);
+  assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:true,guardianPortalAcknowledged:true}),context("42"))).status,200);
+  assert.deepEqual(api.calls.at(-1),["confirm",42,7,proof,portalCode,"Revisé las capturas originales.",true,true]);
 });
 
 test("la revisión administrativa rechaza origen, identidad, confirmación y cuerpo inválidos antes de mutar", async () => {

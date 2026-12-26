@@ -48,7 +48,8 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const reason = "Revisión presencial del resultado manual";
   const payload = { clienteDocumento: documentNumber, clienteNombre: fullName, clienteTelefono: phone.slice(3) };
   const seal = { checksum: record.digest("condiciones"), snapshot: { documento: documentNumber, folio: "MOCK-FOLIO" } };
-  let receipt, locked = false, currentProof, portalProof, portalReads = 0, duringAuthorization, rechecks = 0;
+  let receipt, locked = false, currentProof, portalProof, portalReads = 0, guardianPortalProof, guardianPortalReads = 0,
+    duringAuthorization, rechecks = 0;
   const notices = () => db.query('SELECT * FROM "AucoWebhookInbox" ORDER BY "eventKey"');
   function insertNotice(hash, status, eventKey, needsReview = true) {
     return db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
@@ -57,6 +58,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false, byEmail = false) {
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
     locked = false; currentProof = providerDigest; portalProof = null; portalReads = 0; duringAuthorization = undefined; rechecks = 0;
+    guardianPortalProof = null; guardianPortalReads = 0;
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
       VALUES ($1,1,1,'ABIERTO',4,$2,'123456789012345',$3)`, [id, documentNumber, payload]);
     const draft = (await db.query('SELECT * FROM "CreditoBorrador"')).rows[0];
@@ -119,6 +121,18 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     assert.equal(blockedKey, record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
     assert.equal(validatedKey, record.digest("finser.auco.manual-face-alert.v1:"+faceHash));
     return currentProof;
+  }, async inspectGuardianPortalFace(input, contactAt, noticeAt, blockedKey, validatedKey) {
+    guardianPortalReads++;
+    assert.equal(input.code, code);
+    assert.equal(input.documentNumber, documentNumber);
+    assert.equal(input.name, fullName);
+    assert.equal(input.phone, receipt.destination?.phone ?? receipt.phone);
+    assert.equal(input.reference, receipt.destination?.reference ?? (await current()).processUuid);
+    assert.equal(contactAt, receipt.contactAuthorizedAt);
+    assert.ok(noticeAt >= contactAt);
+    assert.equal(blockedKey, record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
+    assert.equal(validatedKey, record.digest("finser.auco.manual-face-alert.v1:"+faceHash));
+    return guardianPortalProof;
   } };
   const dependencies = {
     "server-only": {}, "node:crypto": crypto, "node:util": { isDeepStrictEqual },
@@ -142,6 +156,8 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
         const namedPortal = currentProof === null && portalProof !== null;
         assert.equal(value.administrativeFace.attributed,namedPortal ? undefined : true);
         assert.equal(value.administrativeFace.centralPortalReview,namedPortal ? true : undefined);
+        assert.equal(value.administrativeFace.guardianPortalReview,
+          currentProof === null && guardianPortalProof !== null ? true : undefined);
         assert.equal(value.administrativeFace.reason,reason);
         assert.equal(value.administrativeFace.digest,providerDigest);
         assert.equal(value.administrativeFace.sourceRevision,receipt.faceRestart ? 6 : 3);
@@ -236,6 +252,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const guardianOffer = await inspect();
   assert.equal(guardianOffer.guardianReview,true);
   await assert.rejects(confirm(guardianOffer.proof),/evidencia cambió/);
+  await assert.rejects(output.confirmAucoAdministrativeReview(id,actor,guardianOffer.proof,code,reason,true,true),/evidencia cambió/);
   assert.equal(rechecks,0);
   assert.ok((await notices()).rows.every(item=>item.needsReview));
   assert.equal((await output.confirmAucoAdministrativeReview(id,actor,guardianOffer.proof,code,reason,true)).state,"FACE_APPROVED");
@@ -264,6 +281,68 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   assert.ok((await notices()).rows.every(item=>!item.needsReview));
   assert.equal(await evidence.hasAlerts(prisma,automatic.row,undefined,undefined,automatic.receipt.administrativeFace),false);
   assert.equal(await output.resumeGuardianFromAuco(pending,eventKey),null);
+
+  // Distributed photos and the reviewed Guardian device association require
+  // distinct, explicit confirmation of portal acceptance. Neither an automatic
+  // retry nor an acknowledgement intended for simpler Guardian cases suffices.
+  async function guardianPortalSetup() {
+    await guardianSetup();
+    currentProof = null;
+    guardianPortalProof = providerDigest;
+  }
+  await guardianPortalSetup();
+  const heldGuardian = await current();
+  assert.equal(await output.resumeGuardianFromAuco(heldGuardian,eventKey),null);
+  assert.equal(guardianPortalReads,0);
+  const portalGuardianOffer = await inspect();
+  assert.equal(portalGuardianOffer.available,true);
+  assert.equal(portalGuardianOffer.guardianReview,true);
+  assert.equal(portalGuardianOffer.guardianPortalReview,true);
+  assert.equal(portalGuardianOffer.centralPortalReview,undefined);
+  assert.equal(guardianPortalReads,1);
+  assert.equal(await output.resumeGuardianFromAuco(heldGuardian,eventKey),null);
+  assert.equal(guardianPortalReads,1);
+  const confirmGuardianPortal = (proof, reviewedCode=code, reviewer=actor, alertAck=true, portalAck=true) =>
+    output.confirmAucoAdministrativeReview(id,reviewer,proof,reviewedCode,reason,alertAck,portalAck);
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof,code,actor,false,true),/evidencia cambió/);
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof,code,actor,true,false),/evidencia cambió/);
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof,old),/evidencia cambió/);
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof,code,actor+1),/evidencia cambió/);
+  currentProof = providerDigest;
+  // Even identical digests are not interchangeable between proof modes.
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof,code,actor,true,false),/evidencia cambió/);
+  currentProof = null;
+  guardianPortalProof = record.digest("nuevo resultado Guardian");
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof),/evidencia cambió/);
+  guardianPortalProof = providerDigest;
+  assert.equal((await confirmGuardianPortal(portalGuardianOffer.proof)).state,"FACE_APPROVED");
+  const guardianPortalRow = await current(), guardianPortalReceipt = record.openReceipt(guardianPortalRow);
+  assert.equal(guardianPortalReceipt.administrativeFace.guardianPortalReview,true);
+  assert.equal(guardianPortalReceipt.administrativeFace.actorId,actor);
+  assert.equal(guardianPortalReceipt.administrativeFace.attributed,true);
+  assert.equal(guardianPortalReceipt.administrativeFace.source,undefined);
+  assert.equal(guardianPortalReceipt.administrativeFace.guardianReview.validatedEventKey,eventKey);
+  assert.equal(guardianPortalRow.revision,4);
+  assert.equal((await notices()).rows.length,2);
+  assert.ok((await notices()).rows.every(item=>!item.needsReview));
+  assert.equal(rechecks,1);
+  assert.equal(await output.resumeGuardianFromAuco(heldGuardian,eventKey),null);
+  await assert.rejects(confirmGuardianPortal(portalGuardianOffer.proof),/evidencia cambió/);
+
+  await guardianPortalSetup();
+  const stalePortalGuardian = await inspect();
+  await insertNotice(faceHash,"INVALIDATED",record.digest("invalidación durante revisión de capturas"));
+  await assert.rejects(confirmGuardianPortal(stalePortalGuardian.proof),/evidencia cambió/);
+  assert.equal(rechecks,0);
+  assert.equal((await inspect()).available,false);
+
+  await guardianPortalSetup();
+  const racingPortalGuardian = await inspect();
+  duringAuthorization = () => insertNotice(faceHash,"INVALIDATED",record.digest("invalidación antes de guardar capturas"));
+  await assert.rejects(confirmGuardianPortal(racingPortalGuardian.proof),/evidencia cambió/);
+  assert.equal((await current()).state,"REVIEW");
+  assert.equal(rechecks,0);
+  assert.ok((await notices()).rows.every(item=>item.needsReview));
 
   for (const hash of [faceHash, previousFaceHash]) {
     await setup();

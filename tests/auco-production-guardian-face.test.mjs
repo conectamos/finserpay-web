@@ -79,6 +79,9 @@ function mock() {
     inspect(input = person, start = contactAt, end = noticeAt, b = blocked, v = validated) {
       return client.inspectGuardianManualFace(input, start, end, b, v);
     },
+    inspectPortal(input = person, start = contactAt, end = noticeAt, b = blocked, v = validated) {
+      return client.inspectGuardianPortalFace(input, start, end, b, v);
+    },
   };
 }
 
@@ -145,4 +148,82 @@ test("inspector administrativo falla ante invalidación, falta de evidencia, err
   assert.equal(await f.inspect(person, f.contactAt, f.noticeAt, blocked, "b".repeat(64)), null);
   assert.equal(await f.inspect(person, f.contactAt, f.contactAt - 1), null);
   assert.equal(f.calls.length, before, "un par de avisos no autenticado no consulta el proveedor");
+});
+
+test("una recaptura de reverso con revisión de dispositivo produce una prueba distinta para revisión nominal del portal", async () => {
+  const f = mock();
+  const device = { code: "ALERT_DEVICE", severity: "ALERT" };
+  const historical = {
+    ...f.attempt, successful: false, signals: [],
+    identificationCardData: { documentNumber: person.documentNumber, name: "PERSONA FICTICIA APELLIDO ERROR" },
+    errorMessages: [{ key: "ID_BACK", error: "error_identification_not_document" }],
+  };
+  const final = {
+    successful: true, date: f.contactAt + 2000, identificationCardBack: "https://evidence.invalid/newback?q=1",
+    identificationCardData: f.ocr, signals: [device],
+  };
+  const inspect = async (attempts, patch = {}) => {
+    f.set({ ...f.record, ...patch, attempts });
+    return f.inspectPortal();
+  };
+  const proof = await inspect([historical, final]);
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.equal(await f.inspect(), null);
+  assert.equal(await f.client.inspectManualFace(person), null);
+  assert.equal((await f.client.getFace(person)).status, "REVIEW");
+  assert.equal(await inspect([
+    { ...final, identificationCardBack: final.identificationCardBack.replace("q=1", "q=2") }, historical,
+  ]), proof);
+  assert.notEqual(await inspect([historical, final], { hash: "otro-hash" }), proof);
+  assert.notEqual(await inspect([historical, {...final, signals: [device, f.signalFace]}]), proof);
+  assert.notEqual(await inspect([historical, {...final, signals: [f.signalFace, device]}]), proof);
+  assert.equal(await inspect([historical, {...final, signals: [device, f.signalFace]}]),
+    await inspect([historical, {...final, signals: [f.signalFace, device]}]));
+  for (const patch of [{ status: "BLOCKED" }, { status: "INVALIDATED" }, { status: "APPROVED" },
+    { finish: false }, { hash: "" }, { ocrData: null }, { alerts: ["GUARDIAN"] }]) {
+    assert.equal(await inspect([historical, final], patch), null);
+  }
+  for (const attempt of [
+    { ...historical, photo: null },
+    { ...historical, similarity: 0 },
+    { ...historical, signals: [device] },
+    { ...historical, errorMessages: [{ key: "FACE", error: "error_not_similarity" }] },
+    { ...historical, errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_document" }] },
+    { ...historical, identificationCardData: { ...historical.identificationCardData, documentNumber: "9999999999" } },
+    { ...historical, identificationCardData: { ...historical.identificationCardData, name: "OTRO NOMBRE DISTINTO" } },
+  ]) assert.equal(await inspect([attempt, final]), null);
+  for (const attempt of [
+    { ...final, identificationCardBack: null },
+    { ...final, identificationCardBack: historical.photo },
+    { ...final, identificationCardBack: historical.identificationCardBack },
+    { ...final, identificationCardData: null },
+    { ...final, date: historical.date },
+    { ...final, date: f.noticeAt + 60001 },
+    { ...final, signals: [] },
+    { ...final, signals: [device, device] },
+    { ...final, signals: [{ ...device, severity: "REPORT" }] },
+    { ...final, signals: [{ ...device, alert: "GUARDIAN" }] },
+    { ...final, signals: [{ code: "ALERT_LIVENESS", severity: "ALERT" }] },
+  ]) assert.equal(await inspect([historical, attempt]), null);
+
+  // Three chronological captures can retain a role only while no subsequent
+  // attempt reports a technical failure for that role.
+  const middle = {
+    successful: false, date: f.contactAt + 1500, signals: [],
+    identificationCardBack: "https://evidence.invalid/middleback",
+    errorMessages: [{ key: "FACE", error: "error_face_not_found" }],
+  };
+  const last = {
+    successful: true, date: f.contactAt + 3000, photo: "https://evidence.invalid/newselfie", similarity: 91,
+    identificationCardData: f.ocr, signals: [f.signalPhone],
+  };
+  assert.match(await inspect([historical, middle, last]), /^[a-f0-9]{64}$/);
+  assert.equal(await inspect([historical, middle, {...last, photo: null}]), null);
+  f.set(f.record);
+  assert.match(await f.inspectPortal(), /^[a-f0-9]{64}$/);
+  assert.notEqual(await f.inspectPortal(), await f.inspect());
+  const before = f.calls.length;
+  assert.equal(await f.inspectPortal(person, f.contactAt, f.noticeAt, "a".repeat(64), validated), null);
+  assert.equal(await f.inspectPortal(person, f.contactAt, f.noticeAt, blocked, "b".repeat(64)), null);
+  assert.equal(f.calls.length, before);
 });

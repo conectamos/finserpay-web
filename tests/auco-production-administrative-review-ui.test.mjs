@@ -17,7 +17,7 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
 const components = { Button: "finser-button", Input: "finser-input" };
 
 function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false,
-  guardianReview = false, guardianOffer, centralPortalReview, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
+  guardianReview = false, guardianOffer, centralPortalReview, guardianPortalReview, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -57,7 +57,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,centralPortalReview,
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,centralPortalReview,guardianPortalReview,
         ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: postState }) };
@@ -172,6 +172,26 @@ test("la revisión de alertas exige una oferta específica de AUCO, con motivo y
   assert.deepEqual(view.requests.map(item => item.method), ["GET", "POST"]);
   assert.deepEqual(view.requests[1].body, { confirm: true, proof: view.proof, portalCode: "X".repeat(16),
     reason: "Verifiqué el rostro y el WhatsApp del titular y aclaré ambas alertas en AUCO.", guardianAcknowledged: true });
+});
+
+test("la revisión de Guardián por portal exige confirmar las tres capturas aceptadas", async () => {
+  const view = harness({guardianReview:true,guardianOffer:true,guardianPortalReview:true});
+  await view.open();
+  assert.match(view.contents(), /las tres capturas aceptadas en el portal/);
+  view.button("Confirmar revisión de alertas del Guardián").props.onClick();
+  view.render();
+  assert.match(view.contents(), /el frente, el reverso y la selfie como Aceptada/);
+  view.input(props => props.maxLength === 16).props.onChange({ currentTarget: { value: "X".repeat(16) } });
+  view.render();
+  view.input(props => props.maxLength === 500).props.onChange({ currentTarget: { value: "Comprobé las tres capturas y aclaré la alerta del dispositivo." } });
+  view.render();
+  assert.equal(view.button("Confirmar alertas aclaradas y enviar folio").props.disabled, true);
+  view.checkbox().props.onChange({ currentTarget: { checked: true } });
+  view.render();
+  await view.send();
+  assert.deepEqual(view.requests.map(item => item.method), ["GET", "POST"]);
+  assert.equal(view.requests[1].body.guardianAcknowledged, true);
+  assert.equal(view.requests[1].body.guardianPortalAcknowledged, true);
 });
 
 test("una respuesta ambigua no repite el envío y obliga a consultar la solicitud si falla la actualización", async () => {

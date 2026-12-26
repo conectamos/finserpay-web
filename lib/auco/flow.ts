@@ -192,8 +192,11 @@ export async function transition(input:{
       const guardianReview = receipt.administrativeFace.guardianReview;
       const proof = receipt.contactAuthorizedAt
         ? await readProvider(guardianReview
-          ? ports.api.inspectGuardianManualFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
-            guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
+          ? receipt.administrativeFace.guardianPortalReview === true
+            ? ports.api.inspectGuardianPortalFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
+              guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
+            : ports.api.inspectGuardianManualFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
+              guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
           : receipt.administrativeFace.centralPortalReview === true
             ? ports.api.inspectCentralPortalValidatedMismatch({ ...person, code: receipt.face }, receipt.contactAuthorizedAt)
             : ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
