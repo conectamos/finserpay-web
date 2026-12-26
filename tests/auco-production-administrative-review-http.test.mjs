@@ -19,7 +19,7 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel, guardianReview } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel, guardianReview, centralPortalReview } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
   const routePath = portal ? path.replace("revision-administrativa","evidencia-portal") :
@@ -49,7 +49,7 @@ function routes({ user = authorized, actor = { id: 7 }, available = true, approv
     "@/lib/auco/admin-face-review": {
       inspectAucoAdministrativeReview: async (...args) => {
         calls.push(["inspect", ...args]);
-        return { available, suffix: "1234", proof, signatureChannel, guardianReview, email: "private@demo.local" };
+        return { available, suffix: "1234", proof, signatureChannel, guardianReview, centralPortalReview, email: "private@demo.local" };
       },
       confirmAucoAdministrativeReview: async (...args) => {
         calls.push(["confirm", ...args]);
@@ -93,6 +93,13 @@ const request = (body, headers = {}, suffix = "") => new Request(origin + "/api/
     headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin", ...headers },
   });
 const confirmation = { confirm: true, proof, portalCode, reason: "  Revisé las capturas originales.  " };
+
+test("la oferta nominal comunica que el revisor de AUCO no está identificado", async () => {
+  const eligible = routes({ centralPortalReview: true });
+  const offered = await eligible.GET(request(), context("42"));
+  assert.equal(offered.status, 200);
+  assert.deepEqual(await offered.json(), { available: true, suffix: "1234", proof, centralPortalReview: true });
+});
 
 test("la revisión administrativa consulta solo para el administrador nominal de FINSER PAY", async () => {
   const eligible = routes();

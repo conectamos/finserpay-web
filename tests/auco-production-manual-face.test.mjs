@@ -151,6 +151,7 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     async inspectFinalFaceApproval() { return null; },
     async inspectManualMismatchRestart() { return null; },
     async inspectGuardianManualFace() { return null; },
+    async inspectCentralPortalValidatedMismatch() { return null; },
     async uploadDocument(input) {
       sends++;
       assert.ok(locked);
@@ -620,14 +621,16 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
       assert.equal(contactAt, record.contactAuthorizedAt);
       return providerDigest;
     });
-    async function administrativeFixture(firstInvitation = false) {
+    async function administrativeFixture(firstInvitation = false, centralPortalReview = false) {
       if (firstInvitation) await setup("FACE_PENDING");
       else await setupMismatch();
       const blocked = await evidence.writeReceipt(prisma, await current(), "BLOCKED", openReceipt(await current()));
       const reviewedAt = Date.now();
-      const approved = { ...openReceipt(blocked), identityAt: reviewedAt, administrativeFace: {
+      const approved = { ...openReceipt(blocked), identityAt: reviewedAt,
+        ...(centralPortalReview ? { recheckedBy: actor } : {}), administrativeFace: {
         digest: administrativeDigest, actorId: actor, sourceRevision: blocked.revision,
         reviewedAt, reason: "Se revisó la decisión manual y la identidad en AUCO",
+        ...(centralPortalReview ? { centralPortalReview: true } : {}),
       } };
       const target = { ...blocked, state: "FACE_APPROVED", revision: blocked.revision + 1 };
       assert.equal(record.matchesAdministrativeFace(target, approved, administrativeDigest), true);
@@ -660,6 +663,40 @@ test("validación manual en AUCO, fábrica y cierre con PostgreSQL aislado", asy
     assert.deepEqual(openReceipt(await current()).administrativeFace, approved.administrativeFace);
     assert.equal((await verifiedDraft()).signedHash, digest(signed));
     assert.equal(sends, 1);
+
+    const inspectCentral = t.mock.method(api, "inspectCentralPortalValidatedMismatch", async (input, contactAt) => {
+      const row = await current();
+      const record = openReceipt(row);
+      assert.equal(input.code, record.face);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.reference, row.processUuid);
+      assert.equal(contactAt, record.contactAuthorizedAt);
+      return providerDigest;
+    });
+    await administrativeFixture(true,true);
+    const ordinaryReads = inspectAdministrative.mock.callCount();
+    assert.equal((await recheck()).state,"SIGN_PENDING");
+    assert.equal(inspectCentral.mock.callCount(),1);
+    assert.equal(sends,1);
+    await post(manual);
+    const [lateCentralNotice] = (await db.query('SELECT "needsReview" FROM "AucoWebhookInbox" WHERE "eventKey"=$1', [manualKey])).rows;
+    assert.equal(lateCentralNotice.needsReview,false);
+    assert.equal((await current()).state,"SIGN_PENDING");
+    finished=true;
+    await post({code:signature.code,status:"FINISH"});
+    assert.equal((await current()).state,"SIGNED");
+    assert.equal(openReceipt(await current()).administrativeFace.centralPortalReview,true);
+    assert.equal(inspectAdministrative.mock.callCount(),ordinaryReads);
+    assert.equal(sends,1);
+    await administrativeFixture(true,true);
+    providerDigest=digest("resultado diferente");
+    assert.equal((await recheck()).state,"REVIEW");
+    assert.equal(sends,0);
+    providerDigest=administrativeDigest;
+    await administrativeFixture(true,true);
+    await post({...manual,status:"BLOCKED",signals:[{severity:"ALERT"}]},false);
+    assert.equal((await recheck()).state,"REVIEW");
+    assert.equal(sends,0);
 
     // Si AUCO informa un rechazo de la firma, exige FINISH autenticado
     // del documento y la decisión administrativa todavía vigente.

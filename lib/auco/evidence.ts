@@ -324,6 +324,11 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
       if (administrativeFace.actorId !== undefined || administrativeFace.attributed !== undefined ||
           !administrativeFace.guardianReview) return true;
     } else if (administrativeFace.source !== undefined) return true;
+    if (administrativeFace.centralPortalReview !== undefined &&
+        (administrativeFace.centralPortalReview !== true || providerDecision || restart ||
+          administrativeFace.attributed !== undefined || administrativeFace.guardianReview !== undefined ||
+          administrativeFace.sourceRevision !== 3 || !Number.isSafeInteger(administrativeFace.actorId) ||
+          (administrativeFace.actorId ?? 0) <= 0)) return true;
     if (administrativeFace.guardianReview !== undefined) {
       if (restart || (!providerDecision && administrativeFace.attributed !== true) ||
           !await guardianFaceNoticesClear(db,row,administrativeFace.guardianReview)) return true;

@@ -194,8 +194,10 @@ export async function transition(input:{
         ? await readProvider(guardianReview
           ? ports.api.inspectGuardianManualFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
             guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
-          : ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
-            receipt.contactAuthorizedAt, receipt.administrativeFace.attributed === true))
+          : receipt.administrativeFace.centralPortalReview === true
+            ? ports.api.inspectCentralPortalValidatedMismatch({ ...person, code: receipt.face }, receipt.contactAuthorizedAt)
+            : ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
+              receipt.contactAuthorizedAt, receipt.administrativeFace.attributed === true))
         : null;
       if (matchesAdministrativeFace(row, receipt, proof)) return true;
       if (row.state !== "REVIEW") await move("REVIEW");

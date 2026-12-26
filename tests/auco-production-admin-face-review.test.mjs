@@ -48,7 +48,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   const reason = "Revisión presencial del resultado manual";
   const payload = { clienteDocumento: documentNumber, clienteNombre: fullName, clienteTelefono: phone.slice(3) };
   const seal = { checksum: record.digest("condiciones"), snapshot: { documento: documentNumber, folio: "MOCK-FOLIO" } };
-  let receipt, locked = false, currentProof, duringAuthorization, rechecks = 0;
+  let receipt, locked = false, currentProof, portalProof, portalReads = 0, duringAuthorization, rechecks = 0;
   const notices = () => db.query('SELECT * FROM "AucoWebhookInbox" ORDER BY "eventKey"');
   function insertNotice(hash, status, eventKey, needsReview = true) {
     return db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview")
@@ -56,7 +56,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   }
   async function setup(state = "BLOCKED", elapsed = 10000, firstInvitation = false, alternate = false, byEmail = false) {
     await db.exec('TRUNCATE "CreditoBorrador","AucoFactoryProcess","AucoFactoryAudit","AucoWebhookInbox"');
-    locked = false; currentProof = providerDigest; duringAuthorization = undefined; rechecks = 0;
+    locked = false; currentProof = providerDigest; portalProof = null; portalReads = 0; duringAuthorization = undefined; rechecks = 0;
     await db.query(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId",estado,"currentStep","clienteDocumento",imei,payload)
       VALUES ($1,1,1,'ABIERTO',4,$2,'123456789012345',$3)`, [id, documentNumber, payload]);
     const draft = (await db.query('SELECT * FROM "CreditoBorrador"')).rows[0];
@@ -101,6 +101,16 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     assert.equal(input.phone, receipt.destination?.phone ?? receipt.phone);
     assert.equal(contactAt, receipt.contactAuthorizedAt);
     return currentProof;
+  }, async inspectCentralPortalValidatedMismatch(input, contactAt) {
+    portalReads++;
+    assert.equal(input.code, code);
+    assert.equal(input.documentNumber, documentNumber);
+    assert.equal(input.name, fullName);
+    assert.equal(input.reference, receipt.destination?.reference ?? (await current()).processUuid);
+    assert.equal(input.phone, receipt.destination?.phone ?? receipt.phone);
+    assert.equal(contactAt, receipt.contactAuthorizedAt);
+    assert.equal(receipt.faceRestart, undefined);
+    return portalProof;
   }, async inspectGuardianManualFace(input, contactAt, noticeAt, blockedKey, validatedKey) {
     assert.equal(input.code, code);
     assert.equal(input.documentNumber, documentNumber);
@@ -129,7 +139,9 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
         const row = await current(), value = record.openReceipt(row);
         assert.equal(row.state,"FACE_APPROVED");
         assert.equal(value.administrativeFace.actorId,actor);
-        assert.equal(value.administrativeFace.attributed,true);
+        const namedPortal = currentProof === null && portalProof !== null;
+        assert.equal(value.administrativeFace.attributed,namedPortal ? undefined : true);
+        assert.equal(value.administrativeFace.centralPortalReview,namedPortal ? true : undefined);
         assert.equal(value.administrativeFace.reason,reason);
         assert.equal(value.administrativeFace.digest,providerDigest);
         assert.equal(value.administrativeFace.sourceRevision,receipt.faceRestart ? 6 : 3);
@@ -270,6 +282,63 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   assert.equal((await inspect()).available,false);
   await setup("BLOCKED",86_400_001);
   assert.equal((await inspect()).available,false);
+
+  // If AUCO omits both its manual webhook and reviewer, only a named Central
+  // review of the original invitation may record the exact live portal proof.
+  async function portalSetup(elapsed = 10000, firstInvitation = true) {
+    await setup("BLOCKED",elapsed,firstInvitation);
+    currentProof = null;
+    portalProof = providerDigest;
+  }
+  await portalSetup();
+  const portalOffer = await inspect();
+  assert.equal(portalOffer.available,true);
+  assert.equal(portalOffer.centralPortalReview,true);
+  assert.equal(portalOffer.guardianReview,undefined);
+  assert.equal(portalReads,1);
+  assert.equal(await output.resumeGuardianFromAuco(await current()),null);
+  assert.equal(portalReads,1);
+  await assert.rejects(confirm(portalOffer.proof,old),/evidencia cambió/);
+  await assert.rejects(confirm(portalOffer.proof,code,actor+1),/evidencia cambió/);
+  await assert.rejects(confirm("0000000000000."+portalOffer.proof.split(".")[1]),/evidencia cambió/);
+  // The proof binds the specific review mode, even if the digest coincides.
+  currentProof = providerDigest;
+  await assert.rejects(confirm(portalOffer.proof),/evidencia cambió/);
+  currentProof = null;
+  portalProof = record.digest("otra respuesta del proveedor");
+  await assert.rejects(confirm(portalOffer.proof),/evidencia cambió/);
+  portalProof = providerDigest;
+  assert.equal((await confirm(portalOffer.proof)).state,"FACE_APPROVED");
+  const portalRow = await current(), portalReceipt = record.openReceipt(portalRow);
+  assert.equal(portalRow.revision,4);
+  assert.equal(portalReceipt.administrativeFace.centralPortalReview,true);
+  assert.equal(portalReceipt.administrativeFace.attributed,undefined);
+  assert.equal(portalReceipt.administrativeFace.actorId,actor);
+  assert.equal(portalReceipt.administrativeFace.reason,reason);
+  assert.equal((await notices()).rows.length,0);
+  assert.equal(rechecks,1);
+  await assert.rejects(confirm(portalOffer.proof),/evidencia cambió/);
+
+  await portalSetup();
+  const latePortalOffer = await inspect();
+  await insertNotice(faceHash,"VALIDATED",hooks.manualFaceKey(faceHash));
+  await assert.rejects(confirm(latePortalOffer.proof),/evidencia cambió/);
+  assert.equal((await inspect()).available,false);
+  assert.equal(rechecks,0);
+
+  await portalSetup();
+  const racePortalOffer = await inspect();
+  duringAuthorization = () => insertNotice(faceHash,"INVALIDATED",record.digest("aviso durante revisión en portal"));
+  await assert.rejects(confirm(racePortalOffer.proof),/evidencia cambió/);
+  assert.equal((await current()).state,"BLOCKED");
+  assert.equal(rechecks,0);
+
+  await portalSetup(86_400_001);
+  assert.equal((await inspect()).available,false);
+  assert.equal(portalReads,0);
+  await portalSetup(10000,false);
+  assert.equal((await inspect()).available,false);
+  assert.equal(portalReads,0);
 
   // A separate nominal action confirms a reported contact without replacing
   // the approved invitation, creating a second face, or inventing its date.

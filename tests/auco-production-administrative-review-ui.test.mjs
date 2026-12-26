@@ -17,7 +17,7 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
 const components = { Button: "finser-button", Input: "finser-input" };
 
 function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false,
-  guardianReview = false, guardianOffer, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
+  guardianReview = false, guardianOffer, centralPortalReview, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
   const proof = (Date.now() + 300000) + "." + "a".repeat(64);
@@ -57,7 +57,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,centralPortalReview,
         ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: postState }) };
@@ -121,6 +121,16 @@ test("la confirmación administrativa no se ofrece cuando el servidor declara el
   assert.equal(view.button("Confirmar aprobación manual de AUCO"), undefined);
   assert.equal(view.requests.length, 1);
   assert.equal(view.requests[0].method, "GET");
+});
+
+test("la aprobación consultada sin revisor requiere la confirmación nominal del mismo proceso", async () => {
+  const view = harness({ centralPortalReview: true });
+  await view.open();
+  assert.match(view.contents(), /Falta la identificación del revisor/);
+  view.validConfirmation();
+  assert.match(view.contents(), /registra cómo verificaste la identidad pese a los fallos de similitud/);
+  await view.send();
+  assert.equal(view.requests.filter(request => request.method === "POST").length, 1);
 });
 
 test("el formulario administrativo exige código, motivo y confirmación y envía un solo POST", async () => {

@@ -174,9 +174,12 @@ async function resolveLateAdministrativeNotice(row:Row,receipt:Receipt,keys:Retu
         AND status='VALIDATED' AND finished IS TRUE AND "needsReview") AS found`;
   if (!pending?.found || await hasAlerts(prisma,row,receipt.faceRestart,receipt.folioRedirect,decision)) return;
   const api=createAucoCreditClient(keys);
-  const proof=await api.inspectManualMismatchRestart({code:receipt.face,channel:"whatsapp",
+  const input={code:receipt.face,channel:"whatsapp" as const,
     reference:receipt.destination?.reference??row.processUuid,phone:receipt.destination?.phone??receipt.phone,
-    documentNumber:receipt.documentNumber,name:receipt.fullName},receipt.contactAuthorizedAt,decision.attributed===true);
+    documentNumber:receipt.documentNumber,name:receipt.fullName};
+  const proof=decision.centralPortalReview===true
+    ? await api.inspectCentralPortalValidatedMismatch(input,receipt.contactAuthorizedAt)
+    : await api.inspectManualMismatchRestart(input,receipt.contactAuthorizedAt,decision.attributed===true);
   if (!matchesAdministrativeFace(row,receipt,proof)) return;
   await prisma.$transaction(async tx=>{
     await lockAucoNotices(tx,[row.faceHash,row.docHash,receipt.faceRestart?.previousFaceHash]);

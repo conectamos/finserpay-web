@@ -1309,6 +1309,16 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     ])).digest("hex");
   }
 
+  // This proof identifies the exact portal result for a new, nominal Central
+  // review. It does not identify an AUCO reviewer or approve the identity.
+  async function inspectCentralPortalValidatedMismatch(input: FaceQuery, contactAt: number): Promise<string | null> {
+    const proof = await inspectManualMismatchRestart(input, contactAt, false);
+    if (!proof || !/^[a-f0-9]{64}$/.test(proof)) return null;
+    return createHash("sha256").update(JSON.stringify([
+      "finser.auco.central-portal-validated-mismatch.v1", proof,
+    ])).digest("hex");
+  }
+
   // This exact mixed failure sequence may be archived by a named reviewer to
   // request a fresh invitation. It cannot authorize any identity or signature.
   async function inspectMixedCaptureRestart(input: FaceQuery, contactAt: number, noticeAt: number): Promise<string | null> {
@@ -1844,7 +1854,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   return { createFace, getFace, confirmInvalidatedFace, inspectSurname, inspectFaceRestart, inspectFaceInvitation, inspectIncompleteApprovedFace, inspectManualFace, inspectGuardianManualFace,
-    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
+    inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectCentralPortalValidatedMismatch, inspectMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation };
 }

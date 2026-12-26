@@ -319,6 +319,35 @@ test("tres fallos de similitud facial con VALIDATED solo identifican un resultad
 
   const digest = await inspect();
   assert.match(digest, /^[a-f0-9]{64}$/);
+  const inspectPortal = async (patch = {}) => {
+    replies["GET /veriface"] = { ...terminal, ...patch };
+    return client.inspectCentralPortalValidatedMismatch(whatsappFace, contactAt);
+  };
+  const portalDigest = await inspectPortal();
+  assert.match(portalDigest, /^[a-f0-9]{64}$/);
+  assert.notEqual(portalDigest, digest);
+  assert.equal(await inspectPortal({ attempts: [third, second, { ...first, photo: first.photo.replace("old", "latest") }] }), portalDigest);
+  assert.notEqual(await inspectPortal({ hash: "replacement-evidence" }), portalDigest);
+  assert.notEqual(await inspectPortal({ attempts: [first, second, { ...third, similarity: 19 }] }), portalDigest);
+  for (const patch of [
+    { status: "BLOCKED" }, { status: "INVALIDATED" }, { status: "APPROVED" },
+    { emailValidated: keys.creator }, { hash: "" }, { finish: false },
+    { signals: [{ code: "ALERT_FACE", severity: "ALERT" }] },
+    { attempts: [first, { ...second, alerts: ["GUARDIAN"] }, third] },
+    { attempts: [first, second, { ...third, successful: true }] },
+    { attempts: [first, second, { ...third, photo: null }] },
+    { attempts: [first, second] },
+    { ocrData: { ...reading, documentNumber: "987654321" } },
+    { ocrData: { ...reading, name: "ANA PEREZ" } },
+    { createdAt: null },
+  ]) assert.equal(await inspectPortal(patch), null);
+  await assert.rejects(inspectPortal({ phone: "+573000000001" }), /AUCO_MISMATCH/);
+  replies["GET /veriface"] = terminal;
+  await assert.rejects(client.inspectCentralPortalValidatedMismatch({ ...whatsappFace, documentNumber: "987654321" }, contactAt), /AUCO_MISMATCH/);
+  const beforeInvalidProof = calls.length;
+  assert.equal(await client.inspectCentralPortalValidatedMismatch(whatsappFace, 0), null);
+  assert.equal(await client.inspectCentralPortalValidatedMismatch(whatsappFace, Number.NaN), null);
+  assert.equal(calls.length, beforeInvalidProof);
   assert.equal(await client.inspectManualMismatchRestart(whatsappFace, contactAt, true), null);
   await inspect({ emailValidated: keys.creator, signals: [{severity:"INFO", code:"NOTE"}] });
   const attributed = await client.inspectManualMismatchRestart(whatsappFace, contactAt, true);

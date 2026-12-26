@@ -131,22 +131,31 @@ async function inspect(id: number, guardianOnly = false) {
   const api = createAucoCreditClient(keys);
   const input = { code: receipt.face, reference, channel: "whatsapp" as const,
     phone, name: receipt.fullName, documentNumber: receipt.documentNumber };
-  const evidenceDigest = guardianReview
+  let evidenceDigest = guardianReview
     ? await api.inspectGuardianManualFace(input, contactAt, guardianReview.validatedAt,
       guardianReview.blockedEventKey, guardianReview.validatedEventKey)
     : await api.inspectManualMismatchRestart(input, contactAt, true);
+  // A decision explicitly reviewed in the AUCO portal may have no webhook
+  // and no attributable provider reviewer. Only the original invitation and
+  // an empty inbox qualify for this named Central review.
+  let centralPortalReview: true | undefined;
+  if (!evidenceDigest && !guardianOnly && !guardianReview && row.notices.length === 0 &&
+      !receipt.faceRestart && row.revision === 3) {
+    evidenceDigest = await api.inspectCentralPortalValidatedMismatch(input, contactAt);
+    if (evidenceDigest) centralPortalReview = true;
+  }
   if (!evidenceDigest || !/^[a-f0-9]{64}$/.test(evidenceDigest)) return null;
-  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum, guardianReview };
+  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum, guardianReview, centralPortalReview };
 }
 
 type Eligible = NonNullable<Awaited<ReturnType<typeof inspect>>>;
-function reviewProof({ row, receipt, evidenceDigest, checksum }: Eligible, actorId: number, expiresAt: number) {
+function reviewProof({ row, receipt, evidenceDigest, checksum, centralPortalReview }: Eligible, actorId: number, expiresAt: number) {
   const key = process.env.AUCO_PRODUCTION_STORAGE_KEY;
   if (!key) throw Error("AUCO_CONFIGURATION");
   return `${expiresAt}.${createHmac("sha256",Buffer.from(key,"base64url"))
     .update(JSON.stringify(["finser.auco.admin-review.v1", actorId, expiresAt, row.draftId, row.processUuid, row.revision,
       row.draftVersion, row.processVersion, row.faceHash, receipt.faceRestart?.previousFaceHash,
-      receipt.fingerprint, row.notices, checksum, evidenceDigest]))
+      receipt.fingerprint, row.notices, checksum, evidenceDigest, centralPortalReview === true]))
     .digest("hex")}`;
 }
 
@@ -162,6 +171,7 @@ export async function inspectAucoAdministrativeReview(id: number, actorId: numbe
   if (expiresAt <= Date.now()) return { available: false as const };
   return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt),
     ...(candidate.guardianReview ? { guardianReview: true as const } : {}),
+    ...(candidate.centralPortalReview ? { centralPortalReview: true as const } : {}),
     ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
@@ -169,7 +179,8 @@ type Reviewer = { source: "CENTRAL"; actorId: number; reason: string } | { sourc
 
 async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Reviewer) {
   const id = candidate.row.draftId;
-  const { row, receipt, evidenceDigest, guardianReview } = candidate;
+  const { row, receipt, evidenceDigest, guardianReview, centralPortalReview } = candidate;
+  if (centralPortalReview && (reviewer.source !== "CENTRAL" || row.notices.length !== 0 || guardianReview)) throw conflict();
   const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
   return prisma.$transaction(async tx => {
     const restart = receipt.faceRestart;
@@ -198,7 +209,8 @@ async function saveReview(candidate: Eligible, expiresAt: number, reviewer: Revi
     const next: Receipt = { ...receipt, identityAt: reviewedAt,
       ...(reviewer.source === "CENTRAL" ? { recheckedBy: reviewer.actorId } : {}),
       administrativeFace: { digest: evidenceDigest, sourceRevision: row.revision, reviewedAt,
-        ...(reviewer.source === "CENTRAL" ? { actorId: reviewer.actorId, attributed: true as const, reason: reviewer.reason }
+        ...(reviewer.source === "CENTRAL" ? { actorId: reviewer.actorId, reason: reviewer.reason,
+          ...(centralPortalReview ? { centralPortalReview } : { attributed: true as const }) }
           : { source: "AUCO" as const, reason: "Decisión manual de AUCO consultada y verificada contra sus avisos autenticados." }),
         ...(guardianReview ? { guardianReview } : {}) } };
     const sealed = sealReceipt(target, next);
