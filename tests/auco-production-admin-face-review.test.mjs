@@ -101,6 +101,14 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     assert.equal(input.phone, receipt.destination?.phone ?? receipt.phone);
     assert.equal(contactAt, receipt.contactAuthorizedAt);
     return currentProof;
+  }, async inspectGuardianManualFace(input, contactAt, noticeAt, blockedKey, validatedKey) {
+    assert.equal(input.code, code);
+    assert.equal(input.documentNumber, documentNumber);
+    assert.equal(contactAt, receipt.contactAuthorizedAt);
+    assert.ok(noticeAt >= contactAt);
+    assert.equal(blockedKey, record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
+    assert.equal(validatedKey, record.digest("finser.auco.manual-face-alert.v1:"+faceHash));
+    return currentProof;
   } };
   const dependencies = {
     "server-only": {}, "node:crypto": crypto, "node:util": { isDeepStrictEqual },
@@ -202,6 +210,33 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   await setup("BLOCKED",10000,true);
   await insertNotice(faceHash,"INVALIDATED",record.digest("invalidación primera invitación"));
   assert.equal((await inspect()).available,false);
+
+  // A previous Guardian block followed by a current manual validation only
+  // offers a decision after an independent live biometric proof. Central must
+  // explicitly acknowledge the two checked signals.
+  async function guardianSetup() {
+    await setup("REVIEW",10000,true);
+    await insertNotice(faceHash,"BLOCKED",record.digest("finser.auco.blocked-face-alert.v1:"+faceHash+":1"));
+    await insertNotice(faceHash,"VALIDATED",record.digest("finser.auco.manual-face-alert.v1:"+faceHash));
+    await db.query(`UPDATE "AucoWebhookInbox" SET "receivedAt"=CASE WHEN status='BLOCKED' THEN now()-interval '2 seconds' ELSE now()-interval '1 second' END`);
+  }
+  await guardianSetup();
+  const guardianOffer = await inspect();
+  assert.equal(guardianOffer.guardianReview,true);
+  await assert.rejects(confirm(guardianOffer.proof),/evidencia cambió/);
+  assert.equal(rechecks,0);
+  assert.ok((await notices()).rows.every(item=>item.needsReview));
+  assert.equal((await output.confirmAucoAdministrativeReview(id,actor,guardianOffer.proof,code,reason,true)).state,"FACE_APPROVED");
+  assert.equal(rechecks,1);
+  assert.equal((await notices()).rows.length,2);
+  assert.ok((await notices()).rows.every(item=>!item.needsReview));
+  const reviewed = record.openReceipt(await current());
+  assert.equal(reviewed.administrativeFace.guardianReview.validatedEventKey,record.digest("finser.auco.manual-face-alert.v1:"+faceHash));
+  await guardianSetup();
+  const staleGuardian = await inspect();
+  await insertNotice(faceHash,"INVALIDATED",record.digest("invalidación después de decisión"));
+  await assert.rejects(output.confirmAucoAdministrativeReview(id,actor,staleGuardian.proof,code,reason,true),/evidencia cambió/);
+  assert.equal(rechecks,0);
 
   for (const hash of [faceHash, previousFaceHash]) {
     await setup();

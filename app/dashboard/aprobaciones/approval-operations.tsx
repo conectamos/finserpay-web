@@ -1856,9 +1856,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                 onNeedsCheckChange={setChildNeedsCheck} onUpdated={afterAucoAction} />}
               {activeTool==="portal" && <AnalystAucoPortalEvidence draftId={detail.id}
                 showAvailability disabled={toolDisabled} onBusyChange={setToolBusy} onUpdated={afterAucoAction} />}
-              {["contact","manual","email"].includes(activeTool) && <AnalystAucoAdministrativeReview
+              {["contact","manual","guardian","email"].includes(activeTool) && <AnalystAucoAdministrativeReview
                 draftId={detail.id} approvedContact={activeTool==="contact"} contactMismatch={confirmedContactMismatch}
-                showAvailability approvedEmailSignature={activeTool==="email"} disabled={toolDisabled}
+                showAvailability approvedEmailSignature={activeTool==="email"} guardianReview={activeTool==="guardian"} disabled={toolDisabled}
                 onBusyChange={setToolBusy} onNeedsCheckChange={setChildNeedsCheck} onUpdated={afterAucoAction} />}
               {activeTool==="surname" && <AnalystAucoSurnameReview draftId={detail.id} onBusyChange={setToolBusy}
                 onSent={()=>{

@@ -124,8 +124,12 @@ export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, 
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
   if (receipt.faceRestart?.mixedCapture && !receipt.finalFace) return invalid;
   if (receipt.administrativeFace) {
-    const proof = await api.inspectManualMismatchRestart({ ...person, code: face }, contactAuthorizedAt,
-      receipt.administrativeFace.attributed === true);
+    const guardianReview = receipt.administrativeFace.guardianReview;
+    const proof = guardianReview
+      ? await api.inspectGuardianManualFace({ ...person, code: face }, contactAuthorizedAt,
+        guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
+      : await api.inspectManualMismatchRestart({ ...person, code: face }, contactAuthorizedAt,
+        receipt.administrativeFace.attributed === true);
     if (!matchesAdministrativeFace(row, receipt, proof)) return invalid;
   } else if (receipt.finalFace) {
     const { noticeAt } = receipt.finalFace;

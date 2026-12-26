@@ -74,6 +74,7 @@ export const aucoTools = {
   initial:"Validar en otro WhatsApp",
   contact:"Confirmar cambio de WhatsApp",
   manual:"Revisar aprobación manual",
+  guardian:"Revisar alertas aprobadas en AUCO",
   portal:"Comprobar capturas aceptadas",
   surname:"Cotejar apellidos",
   capture:"Consultar segundo proceso",
@@ -115,8 +116,11 @@ export function planAucoOperations(c:AucoControl, code:string, manualChecked=fal
     // A general alert alone cannot authorize a recapture or an identity decision.
     const mixedOnly = !c.hasDocument && c.signature==="NONE" && c.identity==="REVIEW" && c.reservations===1 &&
       remaining && ["REVIEW","BLOCKED"].includes(c.phase);
-    return {check:null,tools:mixedOnly?["capture"]:[],mixedOnly,
-      guidance:"Verifica la alerta en AUCO. Solo un bloqueo técnico recuperable admite otra captura."};
+    const guardianReview = mixedOnly && c.central && c.channel === "WHATSAPP";
+    return {check:null,tools:mixedOnly?(guardianReview?["guardian","capture"]:["capture"]):[],mixedOnly,
+      guidance:guardianReview
+        ? "Si revisaste las alertas del Guardián y aprobaste la validación en AUCO, consulta si puedes registrar esa revisión. Solo un bloqueo técnico recuperable admite otra captura."
+        : "Verifica la alerta en AUCO. Solo un bloqueo técnico recuperable admite otra captura."};
   }
   const tools:AucoTool[]=[];
   if (c.hasDocument) {

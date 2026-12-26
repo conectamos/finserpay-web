@@ -19,7 +19,7 @@ class CreditApprovalError extends Error {
   }
 }
 
-function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel } = {}) {
+function routes({ user = authorized, actor = { id: 7 }, available = true, approvedContact = false, historicalEmail=false, portal=false, signatureChannel, guardianReview } = {}) {
   const calls = [];
   const loadedModule = { exports: {} };
   const routePath = portal ? path.replace("revision-administrativa","evidencia-portal") :
@@ -49,7 +49,7 @@ function routes({ user = authorized, actor = { id: 7 }, available = true, approv
     "@/lib/auco/admin-face-review": {
       inspectAucoAdministrativeReview: async (...args) => {
         calls.push(["inspect", ...args]);
-        return { available, suffix: "1234", proof, signatureChannel, email: "private@demo.local" };
+        return { available, suffix: "1234", proof, signatureChannel, guardianReview, email: "private@demo.local" };
       },
       confirmAucoAdministrativeReview: async (...args) => {
         calls.push(["confirm", ...args]);
@@ -143,6 +143,14 @@ test("la confirmación vincula el administrador, la prueba, el código del porta
   assert.equal(result.headers.get("cache-control"), "private, no-store");
   assert.deepEqual(await result.json(), { state: "SIGN_PENDING" });
   assert.deepEqual(api.calls, [["confirm", 8835, 7, proof, portalCode, "Revisé las capturas originales."]]);
+});
+
+test("la revisión de Guardián entrega una oferta específica y exige confirmación expresa", async () => {
+  const api = routes({ guardianReview: true });
+  assert.equal((await (await api.GET(request(),context("42"))).json()).guardianReview,true);
+  assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:false}),context("42"))).status,400);
+  assert.equal((await api.POST(request({...confirmation,guardianAcknowledged:true}),context("42"))).status,200);
+  assert.deepEqual(api.calls.at(-1),["confirm",42,7,proof,portalCode,"Revisé las capturas originales.",true]);
 });
 
 test("la revisión administrativa rechaza origen, identidad, confirmación y cuerpo inválidos antes de mutar", async () => {

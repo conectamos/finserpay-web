@@ -76,6 +76,23 @@ function reviewableNotices(notices: Notice[], faceHash: string, contactAt: numbe
     receivedAt >= contactAt && receivedAt < deadline && receivedAt <= Date.now();
 }
 
+function guardianReviewNotices(row: Candidate, receipt: Receipt, contactAt: number, deadline: number) {
+  // Require the authenticated block and subsequent manual decision for the
+  // initial invitation. An unmatched or additional alert stays unresolved.
+  if (!row.faceHash || receipt.faceRestart || row.revision !== 3 || row.notices.length !== 2) return null;
+  const blockedEventKey = digest("finser.auco.blocked-face-alert.v1:" + row.faceHash + ":1");
+  const validatedEventKey = digest("finser.auco.manual-face-alert.v1:" + row.faceHash);
+  const blocked = row.notices.find(notice => notice.eventKey === blockedEventKey);
+  const validated = row.notices.find(notice => notice.eventKey === validatedEventKey);
+  if (!blocked || !validated || blocked.status !== "BLOCKED" || validated.status !== "VALIDATED" ||
+      [blocked, validated].some(notice => notice.kind !== "veriface" || notice.finished !== true || notice.needsReview !== true)) return null;
+  const blockedAt = Date.parse(blocked.receivedAt);
+  const validatedAt = Date.parse(validated.receivedAt);
+  if (!Number.isSafeInteger(blockedAt) || !Number.isSafeInteger(validatedAt) ||
+      blockedAt < contactAt || blockedAt >= validatedAt || validatedAt >= deadline || validatedAt > Date.now()) return null;
+  return { blockedEventKey, validatedEventKey, blockedAt, validatedAt };
+}
+
 async function inspect(id: number) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
@@ -99,8 +116,10 @@ async function inspect(id: number) {
       contactAt < receipt.startedAt || contactAt > now || now >= deadline ||
       receipt.snapshot.clienteDocumento !== receipt.documentNumber || receipt.snapshot.clienteNombre !== receipt.fullName ||
       receipt.documentNumber !== row.clienteDocumento || receipt.fingerprint !== fingerprint(row) ||
-      !reviewableHistory(row, receipt) || !reviewableNotices(row.notices, row.faceHash, contactAt, deadline) ||
+      !reviewableHistory(row, receipt) ||
       await hasAlerts(prisma, { ...row, faceHash: null }, receipt.faceRestart)) return null;
+  const guardianReview = guardianReviewNotices(row, receipt, contactAt, deadline);
+  if (!guardianReview && !reviewableNotices(row.notices, row.faceHash, contactAt, deadline)) return null;
 
   const draft = await prepare(id, receipt);
   const seal = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
@@ -110,12 +129,14 @@ async function inspect(id: number) {
       draft.fingerprint !== receipt.fingerprint || draft.signer.identification !== receipt.documentNumber ||
       draft.signer.name !== receipt.fullName || draft.signer.phone !== receipt.phone || draft.signer.email !== receipt.email) return null;
   const api = createAucoCreditClient(keys);
-  // This proof identifies a finished manual decision with three facial
-  // mismatches. It never counts as a successful biometric result.
-  const evidenceDigest = await api.inspectManualMismatchRestart({ code: receipt.face, reference,
-    channel: "whatsapp", phone, name: receipt.fullName, documentNumber: receipt.documentNumber }, contactAt, true);
+  const input = { code: receipt.face, reference, channel: "whatsapp" as const,
+    phone, name: receipt.fullName, documentNumber: receipt.documentNumber };
+  const evidenceDigest = guardianReview
+    ? await api.inspectGuardianManualFace(input, contactAt, guardianReview.validatedAt,
+      guardianReview.blockedEventKey, guardianReview.validatedEventKey)
+    : await api.inspectManualMismatchRestart(input, contactAt, true);
   if (!evidenceDigest || !/^[a-f0-9]{64}$/.test(evidenceDigest)) return null;
-  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum };
+  return { row, receipt, phone, keys, deadline, evidenceDigest, checksum: seal.checksum, guardianReview };
 }
 
 type Eligible = NonNullable<Awaited<ReturnType<typeof inspect>>>;
@@ -140,10 +161,11 @@ export async function inspectAucoAdministrativeReview(id: number, actorId: numbe
   const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return { available: false as const };
   return { available: true as const, suffix: candidate.phone.slice(-4), proof: reviewProof(candidate, actorId, expiresAt),
+    ...(candidate.guardianReview ? { guardianReview: true as const } : {}),
     ...(candidate.receipt.signatureDelivery?.channel === "email" ? { signatureChannel: "email" as const } : {}) };
 }
 
-export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string) {
+export async function confirmAucoAdministrativeReview(id: number, actorId: number, proof: string, portalCode: string, reason: string, guardianAcknowledged = false) {
   if (!validId(id) || !validId(actorId) || !/^\d{13}\.[a-f0-9]{64}$/.test(proof) ||
       !/^[A-Za-z0-9_-]{16}$/.test(portalCode) || typeof reason !== "string") throw conflict();
   const normalizedReason = reason.trim();
@@ -154,11 +176,11 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
   if (!lock) throw conflict();
   try {
     const candidate = await inspect(id);
-    if (!candidate || !candidate.row.faceHash || expiresAt > candidate.deadline ||
+    if (!candidate || !candidate.row.faceHash || guardianAcknowledged !== Boolean(candidate.guardianReview) || expiresAt > candidate.deadline ||
         !timingSafeEqual(Buffer.from(proof), Buffer.from(reviewProof(candidate, actorId, expiresAt))) ||
         !timingSafeEqual(Buffer.from(digest("veriface:" + portalCode)), Buffer.from(candidate.row.faceHash))) throw conflict();
     await confirmOrganization(candidate.keys);
-    const { row, receipt, evidenceDigest } = candidate;
+    const { row, receipt, evidenceDigest, guardianReview } = candidate;
     const target: Row = { ...row, state: "FACE_APPROVED", revision: row.revision + 1 };
     await prisma.$transaction(async tx => {
       const restart = receipt.faceRestart;
@@ -169,7 +191,17 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
           await hasAlerts(tx, { ...row, faceHash: null }, restart)) throw conflict();
       // A missing notice remains missing. The separate sealed administrative
       // decision records the reviewer; no provider webhook is synthesized.
-      if (live.notices[0]?.needsReview === true) {
+      if (guardianReview) {
+        // Keep the original notices. The sealed Central decision records why
+        // precisely these two historical alerts were reviewed and resolved.
+        const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
+          UPDATE public."AucoWebhookInbox" SET "needsReview"=false
+          WHERE "processHash"=$1 AND kind='veriface' AND finished IS TRUE AND "needsReview"
+            AND (("eventKey"=$2 AND status='BLOCKED') OR ("eventKey"=$3 AND status='VALIDATED'))
+          RETURNING "eventKey"`, row.faceHash, guardianReview.blockedEventKey, guardianReview.validatedEventKey);
+        if (resolved.length !== 2 || !resolved.some(notice => notice.eventKey === guardianReview.blockedEventKey) ||
+            !resolved.some(notice => notice.eventKey === guardianReview.validatedEventKey)) throw conflict();
+      } else if (live.notices[0]?.needsReview === true) {
         const resolved = await tx.$queryRawUnsafe<{ eventKey: string }[]>(`
           UPDATE public."AucoWebhookInbox" SET "needsReview"=false
           WHERE "processHash"=$1 AND "eventKey"=$2 AND kind='veriface' AND status='VALIDATED'
@@ -178,7 +210,7 @@ export async function confirmAucoAdministrativeReview(id: number, actorId: numbe
       }
       const next: Receipt = { ...receipt, identityAt: reviewedAt, recheckedBy: actorId,
         administrativeFace: { digest: evidenceDigest, actorId, sourceRevision: row.revision, attributed: true,
-          reviewedAt, reason: normalizedReason } };
+          reviewedAt, reason: normalizedReason, ...(guardianReview ? { guardianReview } : {}) } };
       if (!matchesAdministrativeFace(target, next, evidenceDigest) ||
           await hasAlerts(tx, target, restart, undefined, next.administrativeFace)) throw conflict();
       const [saved] = await tx.$queryRawUnsafe<{ revision: number }[]>(`

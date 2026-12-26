@@ -41,13 +41,17 @@ async function confirmation(request: Request) {
       chunks.push(value);
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length !== 4 ||
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        ![4, 5].includes(Object.keys(data).length) ||
+        (Object.keys(data).length === 5 && data.guardianAcknowledged !== true) ||
+        (Object.keys(data).length === 4 && data.guardianAcknowledged !== undefined) ||
         data.confirm !== true || typeof data.proof !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(data.proof) ||
         typeof data.portalCode !== "string" || !/^[a-zA-Z0-9_-]{16}$/.test(data.portalCode) ||
         typeof data.reason !== "string") throw invalid();
     const reason = data.reason.trim();
     if (reason.length < 8 || reason.length > 500) throw invalid();
-    return { proof: data.proof as string, portalCode: data.portalCode as string, reason };
+    return { proof: data.proof as string, portalCode: data.portalCode as string, reason,
+      guardianAcknowledged: data.guardianAcknowledged === true };
   } catch {
     throw invalid();
   } finally {
@@ -61,6 +65,7 @@ export async function GET(request: Request, context: Context) {
     const offer = await inspectAucoAdministrativeReview(id, actorId);
     return json(offer.available ? {
       available: true, suffix: offer.suffix, proof: offer.proof,
+      ...(offer.guardianReview === true ? { guardianReview: true } : {}),
       ...(offer.signatureChannel === "email" ? { signatureChannel: "email" } : {}),
     } : { available: false });
   } catch (error) { return analystCenterErrorResponse(error); }
@@ -72,8 +77,9 @@ export async function POST(request: Request, context: Context) {
     if (request.headers.get("origin") !== origin || ![null, "same-origin"].includes(request.headers.get("sec-fetch-site"))) {
       throw new CreditApprovalError("INVALID_ORIGIN", "Origen no permitido.", 403);
     }
-    const { proof, portalCode, reason } = await confirmation(request);
-    const result = await confirmAucoAdministrativeReview(id, actorId, proof, portalCode, reason);
+    const { proof, portalCode, reason, guardianAcknowledged } = await confirmation(request);
+    const result = await confirmAucoAdministrativeReview(id, actorId, proof, portalCode, reason,
+      ...(guardianAcknowledged ? [true] as const : []));
     return json({ state: result.state });
   } catch (error) { return analystCenterErrorResponse(error); }
 }

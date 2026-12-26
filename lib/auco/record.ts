@@ -19,6 +19,12 @@ export type SignatureReactivation = {
 export type HistoricalEmailSignatureReview = HistoricalEmailSignatureProof & {
   actorId: number; sourceRevision: number; reviewedAt: number; reason: string; email: string; finishNoticeAt: number;
 };
+export type GuardianFaceReview = {
+  blockedEventKey: string;
+  validatedEventKey: string;
+  blockedAt: number;
+  validatedAt: number;
+};
 export type Receipt = {
   // Local explanation only, scoped to a single transition. Never used as
   // provider evidence, a fraud verdict, or authority to dispatch a contract.
@@ -111,6 +117,7 @@ export type Receipt = {
   // fallida. Conserva el juicio humano sin atribuirle una coincidencia facial.
   administrativeFace?: {
     digest: string; actorId: number; sourceRevision: number; reviewedAt: number; reason: string; attributed?: true;
+    guardianReview?: GuardianFaceReview;
   };
   // The operator reviewed AUCO's accepted captures. No capture or provider URL is stored here.
   portalFace?: PortalFaceProof & {
@@ -370,6 +377,14 @@ export function matchesManualFace(row: Row, receipt: Receipt, proof: {
   return receipt.identityAt === (decision.priorIdentityAt ?? decision.validatedAt);
 }
 
+export function isGuardianFaceReview(row: Pick<Row, "faceHash">, review: GuardianFaceReview) {
+  return !!review && !!row.faceHash &&
+    review.blockedEventKey === digest("finser.auco.blocked-face-alert.v1:" + row.faceHash + ":1") &&
+    review.validatedEventKey === digest("finser.auco.manual-face-alert.v1:" + row.faceHash) &&
+    Number.isSafeInteger(review.blockedAt) && review.blockedAt > 0 &&
+    Number.isSafeInteger(review.validatedAt) && review.validatedAt > review.blockedAt;
+}
+
 export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: string | null) {
   const decision = receipt.administrativeFace;
   const restart = receipt.faceRestart;
@@ -387,6 +402,14 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
       receipt.identityAt !== decision.reviewedAt || typeof decision.reason !== "string" ||
       decision.reason.trim() !== decision.reason || decision.reason.length < 8 || decision.reason.length > 500 ||
       !/^[a-f0-9]{64}$/.test(decision.digest)) return false;
+  if (decision.guardianReview !== undefined) {
+    const review = decision.guardianReview;
+    return !restart && isInitialWhatsappContact(row, receipt) &&
+      decision.attributed === true && decision.sourceRevision === 3 &&
+      (row.revision !== decision.sourceRevision + 1 || receipt.recheckedBy === decision.actorId) &&
+      isGuardianFaceReview(row, review) && review.blockedAt >= contactAt &&
+      review.validatedAt <= decision.reviewedAt && proof === decision.digest;
+  }
   if (!restart) return isInitialWhatsappContact(row,receipt) && decision.sourceRevision === 3 && proof === decision.digest;
   if (!restart.manualMismatch || !receipt.destination ||
       restart.ocrManualKey || restart.technicalBlockKey || restart.expiredRenewal || restart.additionalCapture || restart.mixedCapture ||

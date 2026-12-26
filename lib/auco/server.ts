@@ -164,6 +164,7 @@ async function finishConfirmed(row:Row,receipt?:Receipt) {
 // never as a substitute for the sealed administrative decision.
 async function resolveLateAdministrativeNotice(row:Row,receipt:Receipt,keys:ReturnType<typeof productionKeys>) {
   const decision=receipt.administrativeFace;
+  if (decision?.guardianReview) return;
   if (!row.faceHash || !receipt.face || !receipt.contactAuthorizedAt || !decision ||
       !matchesAdministrativeFace(row,receipt,decision.digest)) return;
   const eventKey=digest("finser.auco.manual-face.v1:"+row.faceHash);

@@ -189,9 +189,13 @@ export async function transition(input:{
       return false;
     }
     if (receipt.administrativeFace) {
+      const guardianReview = receipt.administrativeFace.guardianReview;
       const proof = receipt.contactAuthorizedAt
-        ? await readProvider(ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
-          receipt.contactAuthorizedAt, receipt.administrativeFace.attributed === true))
+        ? await readProvider(guardianReview
+          ? ports.api.inspectGuardianManualFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
+            guardianReview.validatedAt, guardianReview.blockedEventKey, guardianReview.validatedEventKey)
+          : ports.api.inspectManualMismatchRestart({ ...person, code: receipt.face },
+            receipt.contactAuthorizedAt, receipt.administrativeFace.attributed === true))
         : null;
       if (matchesAdministrativeFace(row, receipt, proof)) return true;
       if (row.state !== "REVIEW") await move("REVIEW");
