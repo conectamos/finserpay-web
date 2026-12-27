@@ -57,6 +57,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-preexisting-reuse-schema.mjs \
   /app/scripts/movil-ai-mfin/install-consent-archive-schema.mjs \
   /app/scripts/movil-ai-mfin/activate-consent-archive.mjs \
+  /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
   /app/scripts/movil-ai-mfin/*.sql \
   ./scripts/movil-ai-mfin/
