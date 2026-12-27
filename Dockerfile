@@ -29,6 +29,7 @@ RUN npm run build
 RUN node scripts/build-firmaseguro-portal-probe.mjs
 RUN node scripts/movil-ai-mfin/build-official-validator.mjs
 RUN node scripts/movil-ai-mfin/build-finser-individual-quote-artifact.mjs --source-root /app --output /app/scripts/movil-ai-mfin/official-individual-quote.cjs
+RUN node scripts/movil-ai-mfin/build-holder-record-review.mjs
 
 FROM public.ecr.aws/docker/library/node:24-bookworm-slim AS runner
 WORKDIR /app
@@ -50,6 +51,7 @@ COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
 COPY --from=builder \
   /app/scripts/movil-ai-mfin/official-credit-client-validation.cjs \
   /app/scripts/movil-ai-mfin/official-individual-quote.cjs \
+  /app/scripts/movil-ai-mfin/holder-record-review.cjs \
   /app/scripts/movil-ai-mfin/provision-principal.mjs \
   /app/scripts/movil-ai-mfin/install-schema.mjs \
   /app/scripts/movil-ai-mfin/database-ca.mjs \
@@ -58,6 +60,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-consent-archive-schema.mjs \
   /app/scripts/movil-ai-mfin/activate-consent-archive.mjs \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
+  /app/scripts/movil-ai-mfin/review-holder-record.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
   /app/scripts/movil-ai-mfin/*.sql \
   ./scripts/movil-ai-mfin/

@@ -1,3 +1,9 @@
+// A separate one-case record-only import never reruns the empty-table installer.
+if (process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED === 'true') {
+  const { reviewHolderRecordFromRailway } = await import('./movil-ai-mfin/review-holder-record.mjs');
+  await reviewHolderRecordFromRailway();
+  process.exit(0);
+}
 // This override is scoped to one explicitly selected release commit. A typo or
 // stale flag must stop the deployment before the general financial hooks run.
 if (process.env.FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED === 'true') {
