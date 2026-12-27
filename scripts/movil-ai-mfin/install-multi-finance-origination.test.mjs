@@ -3,6 +3,7 @@ import { X509Certificate } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
+import pg from 'pg';
 import { installMultiFinanceOriginationSchema, prepareMultiFinanceOriginationFromRailway,
   readOriginationStoragePlan,selectsMultiFinanceOriginationRelease, verifyMultiFinanceOriginationRelease } from './install-multi-finance-origination.mjs';
 import { buildApprovedOriginationDocuments } from './build-origination-documents.mjs';
@@ -55,6 +56,14 @@ test('exact approved release only, with every origination/credit operation gate 
     {FINSER_MFIN_DELIVERY_STATUS_INSTALL_ENABLED:'true'}, {FINSER_MFIN_SCHEMA_INSTALL_COMMIT:commit},
     {FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT:commit}, {FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED:'true'},
   ]) assert.throws(()=>verifyMultiFinanceOriginationRelease({...env,...patch}),/no acreditada/);
+});
+
+test('real pg parser decodes policy role names only when the array is explicitly text[]',async()=>{
+  const wire='{finser_movil_origination_owner}';
+  assert.equal(pg.types.getTypeParser(1003)(wire),wire);
+  assert.deepEqual(pg.types.getTypeParser(1009)(wire),['finser_movil_origination_owner']);
+  const installer=await readFile(new URL('./install-multi-finance-origination.mjs',import.meta.url),'utf8');
+  assert.match(installer,/ARRAY\(SELECT pg_get_userbyid\(role_id\)::text FROM unnest\(p\.polroles\) role_id\) AS role_names/);
 });
 
 test('real disposable DB installs six empty tables, independent NOLOGIN roles and durable exact manifest',async t=>{
@@ -110,7 +119,7 @@ test('explicit consolidated storage option installs the exact approved documents
   assert.deepEqual((await db.query('SELECT id FROM public."DataCreditoAssessment"')).rows,[{id:456}]);
 });
 
-function fixtureClients(db,{failManifest=false,peerMismatch=false,storage=false}={}) {
+function fixtureClients(db,{failManifest=false,peerMismatch=false,storage=false,simulateWrongRoleArray=false}={}) {
   const trace=[];
   let session=0;
   const createClient=config=>{
@@ -155,8 +164,12 @@ function fixtureClients(db,{failManifest=false,peerMismatch=false,storage=false}
         }
         trace.push(sql==='BEGIN'||sql==='COMMIT'||sql==='ROLLBACK'?sql:'tls-sql');
         assert.ok(trace.includes('bootstrap-end'));
-        if(failManifest && /^INSERT INTO finser_movil_origination\.install_manifest/.test(sql)) throw Error('internal diagnostic fixture');
+        if(failManifest && /^INSERT INTO finser_movil_origination\.install_manifest/.test(sql)) throw Object.assign(Error('internal diagnostic fixture'),{code:'42501',severity:'ERROR'});
         if(sql.startsWith('-- Candidate') || /^CREATE TABLE finser_movil_origination\.install_manifest/.test(sql)) return db.exec(sql);
+        if(simulateWrongRoleArray&&/AS role_names/.test(sql)){
+          const result=await db.query(sql,args);
+          return {...result,rows:result.rows.map(row=>({...row,role_names:`{${row.role_names.join(',')}}`}))};
+        }
         return db.query(sql,args);
       },
       end:async()=>trace.push('tls-end'),
@@ -175,10 +188,13 @@ test('strict CA and peer verification gate a rollback-safe real schema transacti
   await assert.rejects(prepareMultiFinanceOriginationFromRailway(tlsEnv,rejected),/tls/);
   assert.ok(!rejected.trace.includes('BEGIN'));
   const rollback=fixtureClients(db,{failManifest:true});
-  await assert.rejects(prepareMultiFinanceOriginationFromRailway(tlsEnv,rollback),error=>error.message.includes('transaction')&&!error.message.includes('internal diagnostic fixture'));
+  await assert.rejects(prepareMultiFinanceOriginationFromRailway(tlsEnv,rollback),error=>error.message.includes('manifest-write, SQLSTATE=42501')&&!error.message.includes('internal diagnostic fixture'));
   assert.ok(rollback.trace.includes('tls-identity')&&rollback.trace.includes('ROLLBACK')&&!rollback.trace.includes('COMMIT'));
   assert.equal((await db.query("SELECT to_regnamespace('finser_movil_origination') IS NULL AS absent")).rows[0].absent,true);
   assert.equal((await db.query("SELECT count(*)::int AS roles FROM pg_roles WHERE rolname LIKE 'finser_movil_origination_%'")).rows[0].roles,0);
+  const wrongArray=fixtureClients(db,{simulateWrongRoleArray:true});
+  await assert.rejects(prepareMultiFinanceOriginationFromRailway(tlsEnv,wrongArray),/\(policy-boundary\)/);
+  assert.ok(wrongArray.trace.includes('ROLLBACK')&&!wrongArray.trace.includes('COMMIT'));
   const successful=fixtureClients(db);
   const result=await prepareMultiFinanceOriginationFromRailway(tlsEnv,successful);
   assert.equal(result.schemaOnly,true);assert.equal(result.enabled,false);assert.equal(result.approved,false);assert.equal(result.loginCreated,false);

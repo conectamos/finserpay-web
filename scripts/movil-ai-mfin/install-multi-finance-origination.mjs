@@ -50,7 +50,34 @@ const disabled = [
 ];
 const conflictingInstallCommits = ['FINSER_MFIN_SCHEMA_INSTALL_COMMIT', 'FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT'];
 const commitPattern = /^[a-f0-9]{40}$/;
-const fail = stage => new Error(`Instalación aislada de originación multientidad no acreditada (${stage}).`);
+const safeValidationStages = new Set([
+  'catalog','roles','writer-membership','schema-owner','schema-grants','schema-relations','table-boundary','policy-boundary',
+  'trigger-boundary','table-grants','outside-grants','routine-boundary','outside-routines','pre-role-routines','authorization-documents',
+  'schema-not-empty','release','writer-verifier','storage-provision-gate','database-owner','incomplete-install','manifest-mismatch',
+  'database-target','official-ca','official-database-configuration','writer-target','writer-tls','writer-login',
+]);
+const safeExecutionPhases = new Set([
+  'owner-tls','transaction-begin','transaction-setup','transaction-install','transaction-commit','owner-catalog','schema-lock',
+  'schema-artifact','manifest-read','schema-ddl','manifest-write','preprovision-verification','writer-provision','document-seed',
+  'postflight-verification','writer-tls-post-commit','writer-login-before-role','writer-login-role-assumption','writer-login-after-role',
+]);
+const safeErrors = new WeakSet();
+const fail = stage => {
+  const error=new Error(`Instalación aislada de originación multientidad no acreditada (${stage}).`);
+  if(safeValidationStages.has(stage))safeErrors.add(error);
+  return error;
+};
+function diagnostic(error,phase) {
+  if(safeErrors.has(error))return error;
+  const safePhase=safeExecutionPhases.has(phase)?phase:'transaction-install';
+  const state=typeof error?.code==='string'&&/^[0-9A-Z]{5}$/.test(error.code)&&['ERROR','FATAL','PANIC'].includes(error.severity)?error.code:'unavailable';
+  const safe=new Error(`Instalación aislada de originación multientidad no acreditada (${safePhase}, SQLSTATE=${state}).`);
+  safeErrors.add(safe);
+  return safe;
+}
+async function atPhase(phase,operation) {
+  try{return await operation()}catch(error){throw diagnostic(error,phase)}
+}
 const sha = value => createHash('sha256').update(value, 'utf8').digest('hex');
 const normalizedSql = value => value.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const one = async (tx, sql, args = []) => {
@@ -132,7 +159,7 @@ async function verifyTables(tx, provisioning) {
     throw fail('table-boundary');
   }
   const {rows:policies} = await tx.query(`SELECT c.relname,p.polname,p.polcmd,p.polpermissive,
-    ARRAY(SELECT pg_get_userbyid(role_id) FROM unnest(p.polroles) role_id) AS role_names,
+    ARRAY(SELECT pg_get_userbyid(role_id)::text FROM unnest(p.polroles) role_id) AS role_names,
     p.polqual IS NOT NULL AS has_using,p.polwithcheck IS NOT NULL AS has_check
     FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1`,[schema]);
   if (policies.length!==policyBoundary.length || policyBoundary.some(([name,policy,command,role])=>{
@@ -226,42 +253,52 @@ export async function installMultiFinanceOriginationSchema(tx, {commit,provision
     documents=verifyDocumentPayload(documents);
     if(!/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(verifier??''))throw fail('writer-verifier');
   }else if(documents||verifier)throw fail('storage-provision-gate');
-  const privileges = await one(tx, `SELECT current_user=session_user AND (rolsuper OR rolbypassrls) AND (rolsuper OR rolcreaterole) AS allowed
-    FROM pg_roles WHERE rolname=current_user`);
+  const privileges = await atPhase('owner-catalog',()=>one(tx, `SELECT current_user=session_user AND (rolsuper OR rolbypassrls) AND (rolsuper OR rolcreaterole) AS allowed
+    FROM pg_roles WHERE rolname=current_user`));
   if (privileges.allowed !== true) throw fail('database-owner');
-  await tx.query("SELECT pg_advisory_xact_lock(hashtext('finser-multi-finance-origination-schema-v1'))");
-  const sql = normalizedSql(await readFile(new URL('./multi-finance-origination-schema.sql', import.meta.url),'utf8'));
+  await atPhase('schema-lock',()=>tx.query("SELECT pg_advisory_xact_lock(hashtext('finser-multi-finance-origination-schema-v1'))"));
+  const sql = normalizedSql(await atPhase('schema-artifact',()=>readFile(new URL('./multi-finance-origination-schema.sql', import.meta.url),'utf8')));
   const manifest = sha(sql);
-  const state = await one(tx, `SELECT to_regnamespace($1) IS NOT NULL AS schema_exists,to_regclass($2) IS NOT NULL AS manifest_exists,
-    EXISTS(SELECT 1 FROM pg_roles WHERE rolname=ANY($3::text[])) AS roles_exist`,[schema,manifestTable,[...roles,writerLogin]]);
+  const state = await atPhase('owner-catalog',()=>one(tx, `SELECT to_regnamespace($1) IS NOT NULL AS schema_exists,to_regclass($2) IS NOT NULL AS manifest_exists,
+    EXISTS(SELECT 1 FROM pg_roles WHERE rolname=ANY($3::text[])) AS roles_exist`,[schema,manifestTable,[...roles,writerLogin]]));
   if (state.manifest_exists) {
     if (!state.schema_exists || !state.roles_exist) throw fail('incomplete-install');
-    const previous = await one(tx, `SELECT manifest_sha256,release_commit FROM ${manifestTable} WHERE id=1`);
+    const previous = await atPhase('manifest-read',()=>one(tx, `SELECT manifest_sha256,release_commit FROM ${manifestTable} WHERE id=1`));
     if (previous.manifest_sha256!==manifest || previous.release_commit!==commit) throw fail('manifest-mismatch');
   } else {
     if (state.schema_exists || state.roles_exist) throw fail('incomplete-install');
-    await tx.exec(sql);
-    await tx.exec(`CREATE TABLE ${manifestTable}(id integer PRIMARY KEY CHECK(id=1),manifest_sha256 text NOT NULL,
-      release_commit text NOT NULL,installed_at timestamptz NOT NULL DEFAULT now()); REVOKE ALL ON ${manifestTable} FROM PUBLIC`);
-    await tx.query(`INSERT INTO ${manifestTable}(id,manifest_sha256,release_commit) VALUES(1,$1,$2)`,[manifest,commit]);
+    await atPhase('schema-ddl',()=>tx.exec(sql));
+    await atPhase('manifest-write',async()=>{
+      await tx.exec(`CREATE TABLE ${manifestTable}(id integer PRIMARY KEY CHECK(id=1),manifest_sha256 text NOT NULL,
+        release_commit text NOT NULL,installed_at timestamptz NOT NULL DEFAULT now()); REVOKE ALL ON ${manifestTable} FROM PUBLIC`);
+      await tx.query(`INSERT INTO ${manifestTable}(id,manifest_sha256,release_commit) VALUES(1,$1,$2)`,[manifest,commit]);
+    });
   }
-  const writerExists=(await one(tx,'SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1) AS present',[writerLogin])).present;
+  const writerExists=(await atPhase('owner-catalog',()=>one(tx,'SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1) AS present',[writerLogin]))).present;
   if(provisioning&&!writerExists){
-    await verifyRestrictedRoles(tx,false);
-    await verifyTables(tx,false);
-    await verifyIsolation(tx,false);
-    await verifyEmpty(tx,null);
-    await tx.exec(`CREATE ROLE "${writerLogin}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${verifier}'`);
-    await tx.exec(`GRANT "${writer}" TO "${writerLogin}" WITH INHERIT FALSE, SET TRUE`);
-    await tx.query(`SET LOCAL ROLE "${documentRegistrar}"`);
-    for(const d of documents)await tx.query(`INSERT INTO ${schema}.authorization_document(kind,version,digest,canonical_content) VALUES($1,$2,$3,$4)`,
-      [d.kind,d.version,d.digest,d.canonical_content]);
-    await tx.query('RESET ROLE');
+    await atPhase('preprovision-verification',async()=>{
+      await verifyRestrictedRoles(tx,false);
+      await verifyTables(tx,false);
+      await verifyIsolation(tx,false);
+      await verifyEmpty(tx,null);
+    });
+    await atPhase('writer-provision',async()=>{
+      await tx.exec(`CREATE ROLE "${writerLogin}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${verifier}'`);
+      await tx.exec(`GRANT "${writer}" TO "${writerLogin}" WITH INHERIT FALSE, SET TRUE`);
+    });
+    await atPhase('document-seed',async()=>{
+      await tx.query(`SET LOCAL ROLE "${documentRegistrar}"`);
+      for(const d of documents)await tx.query(`INSERT INTO ${schema}.authorization_document(kind,version,digest,canonical_content) VALUES($1,$2,$3,$4)`,
+        [d.kind,d.version,d.digest,d.canonical_content]);
+      await tx.query('RESET ROLE');
+    });
   }
-  await verifyRestrictedRoles(tx,provisioning);
-  await verifyTables(tx,provisioning);
-  await verifyIsolation(tx,provisioning);
-  const counts = await verifyEmpty(tx,provisioning?documents:null);
+  const counts=await atPhase('postflight-verification',async()=>{
+    await verifyRestrictedRoles(tx,provisioning);
+    await verifyTables(tx,provisioning);
+    await verifyIsolation(tx,provisioning);
+    return verifyEmpty(tx,provisioning?documents:null);
+  });
   return { installed: !state.manifest_exists, verified:true, manifest, counts, loginCreated:provisioning&&!writerExists,
     approvedDocumentsInstalled:provisioning };
 }
@@ -304,28 +341,28 @@ async function verifyProvisionedWriterTls(plan,tls,createClient) {
   const {target,password}=plan;
   if(!tls.encrypted||!tls.hostnameVerified||!tls.caPem||!tls.leafFingerprint)throw fail('writer-tls');
   let peerVerified=false;
-  const client=createClient({host:target.hostname,port:Number(target.port||5432),database:decodeURIComponent(target.pathname.slice(1)),
+  const client=await atPhase('writer-tls-post-commit',()=>createClient({host:target.hostname,port:Number(target.port||5432),database:decodeURIComponent(target.pathname.slice(1)),
     user:writerLogin,password,connectionTimeoutMillis:5000,ssl:{ca:tls.caPem,rejectUnauthorized:true,checkServerIdentity:(host,certificate)=>{
       const error=checkServerIdentity(host,certificate);if(error)return error;
       try{
         if(host!==target.hostname||!certificate.raw||normalizeCaFingerprint(new X509Certificate(certificate.raw).fingerprint256)!==tls.leafFingerprint)throw fail('writer-tls');
         peerVerified=true;
       }catch{return fail('writer-tls')}
-    }}});
+    }}}));
   try{
-    await client.connect();if(!peerVerified)throw fail('writer-tls');
-    const before=await one(client,`SELECT session_user::text AS login,current_user::text AS effective,current_database() AS database,
+    await atPhase('writer-tls-post-commit',()=>client.connect());if(!peerVerified)throw fail('writer-tls');
+    const before=await atPhase('writer-login-before-role',()=>one(client,`SELECT session_user::text AS login,current_user::text AS effective,current_database() AS database,
       EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted,
-      NOT has_schema_privilege(current_user,$1,'USAGE') AS requires_role`,[schema]);
+      NOT has_schema_privilege(current_user,$1,'USAGE') AS requires_role`,[schema]));
     if(before.login!==writerLogin||before.effective!==writerLogin||before.database!==decodeURIComponent(target.pathname.slice(1))||!before.encrypted||!before.requires_role)throw fail('writer-login');
-    await client.query(`SET ROLE "${writer}"`);
-    const after=await one(client,`SELECT session_user::text AS login,current_user::text AS effective,
+    await atPhase('writer-login-role-assumption',()=>client.query(`SET ROLE "${writer}"`));
+    const after=await atPhase('writer-login-after-role',()=>one(client,`SELECT session_user::text AS login,current_user::text AS effective,
       row_security_active($1::regclass) AND row_security_active($2::regclass) AND row_security_active($3::regclass) AS rls,
       NOT has_column_privilege(current_user,$3,'ciphertext','SELECT') AS ciphertext_hidden,
-      NOT has_table_privilege(current_user,$4,'SELECT,INSERT') AS document_hidden`,[`${schema}.invitation`,`${schema}.decision`,`${schema}.capture`,`${schema}.authorization_document`]);
+      NOT has_table_privilege(current_user,$4,'SELECT,INSERT') AS document_hidden`,[`${schema}.invitation`,`${schema}.decision`,`${schema}.capture`,`${schema}.authorization_document`]));
     if(after.login!==writerLogin||after.effective!==writer||!after.rls||!after.ciphertext_hidden||!after.document_hidden)throw fail('writer-login');
     return {verified:true,encrypted:true,roleVerified:true,rlsVerified:true,ciphertextHidden:true};
-  }catch{throw fail('storage-login-verification-after-commit')}
+  }catch(error){throw diagnostic(error,'writer-tls-post-commit')}
   finally{await client.end().catch(()=>{})}
 }
 
@@ -344,29 +381,29 @@ export async function prepareMultiFinanceOriginationFromRailway(env=process.env,
     const { Client } = (await import('pg')).default;
     createClient = config => new Client(config);
   }
-  const bootstrap = createClient({host:target.hostname,port:Number(target.port||5432),database:decodeURIComponent(target.pathname.slice(1)),
-    user:decodeURIComponent(target.username),password:decodeURIComponent(target.password),connectionTimeoutMillis:10_000});
+  const bootstrap = await atPhase('owner-tls',()=>createClient({host:target.hostname,port:Number(target.port||5432),database:decodeURIComponent(target.pathname.slice(1)),
+    user:decodeURIComponent(target.username),password:decodeURIComponent(target.password),connectionTimeoutMillis:10_000}));
   let verified;
   try {
     await bootstrap.connect();
     verified = await openVerifiedDatabaseTls(bootstrap,env.DATABASE_URL,createClient,pin);
-  } catch {
-    throw fail('tls');
+  } catch(error) {
+    throw diagnostic(error,'owner-tls');
   } finally {
     await bootstrap.end().catch(()=>{});
   }
   const {client,...tls} = verified;
   let report;
   try {
-    await client.query('BEGIN');
+    await atPhase('transaction-begin',()=>client.query('BEGIN'));
     try {
-      await client.query("SET LOCAL lock_timeout='5s'");
-      report = await installMultiFinanceOriginationSchema({query:(sql,args)=>client.query(sql,args),exec:sql=>client.query(sql)},
-        plan?{...release,documents,verifier:createScramVerifier(plan.password)}:release);
-      await client.query('COMMIT');
-    } catch {
+      await atPhase('transaction-setup',()=>client.query("SET LOCAL lock_timeout='5s'"));
+      report = await atPhase('transaction-install',()=>installMultiFinanceOriginationSchema({query:(sql,args)=>client.query(sql,args),exec:sql=>client.query(sql)},
+        plan?{...release,documents,verifier:createScramVerifier(plan.password)}:release));
+      await atPhase('transaction-commit',()=>client.query('COMMIT'));
+    } catch(error) {
       await client.query('ROLLBACK').catch(()=>{});
-      throw fail('transaction');
+      throw diagnostic(error,'transaction-install');
     }
   } finally {
     await client.end().catch(()=>{});
