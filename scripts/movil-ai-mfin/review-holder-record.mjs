@@ -5,6 +5,7 @@ import {verifyInstalledConsentArchive} from './install-consent-archive-schema.mj
 
 const require=createRequire(import.meta.url),domain='finser-holder-data-review-v1';
 const installedCommit='14529d03ae8243cede6dee7af5d7ba74f2e8b4a5',installedManifest='27245c851b2a0ed0e9c8b482453c53c462c35acc9920a9e7714346628a7fda21';
+const originalReviewCommit='4ec64b719a9ec1704e47f5aefafcc70f0e5213a4',diagnosticDomain='finser-holder-data-conflict-diagnostic-v1';
 const anchor={draftId:8956,platform:'IPHONE',assessmentCreatedAt:'2026-12-26T05:34:07.707Z',assessmentConsentAt:'2026-12-26T05:34:07.578Z',assessmentUpdatedAt:'2026-12-26T05:34:15.866Z',assessmentExpiresAt:'2027-01-10T05:34:07.707Z'};
 const schema='finser_movil_capture',reviewTable=`${schema}.holder_intake_review_manifest`;
 const disabledFlags=['FINSER_MFIN_CAPTURE_ENABLED','FINSER_MFIN_INSTITUTION_BINDINGS_ENABLED','FINSER_MFIN_VERIFIED_RESULTS_ENABLED','FINSER_MFIN_CALLBACKS_ENABLED','FINSER_MFIN_OUTBOX_POLL_ENABLED','FINSER_MOVIL_CONTINUATION_ENABLED','FINSER_MOVIL_INDIVIDUAL_PROOF_ENABLED','FINSER_MFIN_PREEXISTING_RETURN_ENABLED','FINSER_MFIN_PREEXISTING_QUOTE_ENABLED','FINSER_MFIN_PRINCIPAL_PROVISIONING_ENABLED','FINSER_MFIN_REUSE_SCHEMA_INSTALL_ENABLED','FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED','FINSER_MFIN_SCHEMA_REGISTER_PRINCIPAL_ENABLED','FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED','FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED'];
@@ -22,7 +23,8 @@ const one=async(tx,sql,params=[],stage='read')=>{const {rows}=await tx.query(sql
 const format=(column)=>`to_char(${column},'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 
 export function verifyHolderReviewRelease(env){
-  const commit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT,execute=env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED;
+  const reviewCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT,diagnosticCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_DIAGNOSTIC_COMMIT,diagnostic=!!diagnosticCommit,commit=diagnostic?diagnosticCommit:reviewCommit,execute=env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED;
+  if(diagnostic&&(reviewCommit!==originalReviewCommit||commit===originalReviewCommit||execute!=='false'))throw fail('diagnostic-release');
   if(typeof commit!=='string'||!/^[a-f0-9]{40}$/.test(commit)||commit!==env.RAILWAY_GIT_COMMIT_SHA||!['true','false'].includes(execute)||env.RAILWAY_PROJECT_ID!=='553ba125-2eaa-426a-9dba-f410db05d70c'||env.RAILWAY_ENVIRONMENT_ID!=='80287179-736d-4d4e-85c1-69630c0ee732'||env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='true'||!['true','false'].includes(env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED)||env.FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT||env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT||disabledFlags.some(name=>![undefined,'','false'].includes(env[name])))throw fail('release');
   let b,keys;try{b=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_REVIEW_BINDING_JSON??'');keys=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_KEYS_JSON??'')}catch{throw fail('binding');}
   if(!exact(b,refs)||!ref('',b.caseRef)||!ref('V',b.scopeRef)||!ref('O',b.actorRef)||!/^PILOT-FINANCE-REF-AUTO-TURN-[a-f0-9]{32}$/.test(b.referralRef)||!ref('C',b.consentRef)||!ref('E',b.consentEventRef)||!ref('E',b.archiveRef)||!ref('E',b.requestRef)||!ref('E',b.inviteReceiptRef)||!hash(b.authorizationDigest)||!hash(b.archiveSubmissionDigest)||!hash(b.holderStatusDigest)||!utc(b.holderReceivedAt)||b.fieldCount!==20)throw fail('binding');
@@ -30,7 +32,7 @@ export function verifyHolderReviewRelease(env){
   if(['caseRef','scopeRef','actorRef','referralRef','consentRef'].some(k=>b[k]!==approved[k])||b.consentEventRef!==approved.eventRef||!keyId(approved.operatorKeyId)||!hash(approved.operatorFingerprint)||env.FINSER_MFIN_PUBLIC_ORIGIN!=='https://finserpay.com')throw fail('scope');
   const status=keys?.['finser-holder-data-status-to-movil'];if(!exact(status,['id','secret'])||!keyId(status.id)||!keyId(env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID))throw fail('key');
   const statusKey={id:status.id,secret:key(status.secret)},encryptionKey=key(env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY),providerEnvironment=String(env.DATACREDITO_ENVIRONMENT??'').trim().toLowerCase();if(timingSafeEqual(statusKey.secret,encryptionKey)||!['prod','production'].includes(providerEnvironment))throw fail('provider');
-  return {commit,execute:execute==='true',binding:b,approved,statusKey,encryptionKey,encryptionKeyId:env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID,providerEnvironment};
+  return {commit,diagnostic,execute:execute==='true',binding:b,approved,statusKey,encryptionKey,encryptionKeyId:env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID,providerEnvironment};
 }
 
 function verifyEnvelope(value,b,statusKey){
@@ -39,10 +41,23 @@ function verifyEnvelope(value,b,statusKey){
   if(![p.matchedFieldCount,p.validFieldCount,p.conflictingFieldCount,p.importedMissingCount,p.remainingFieldCount].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=p.fieldCount)||p.matchedFieldCount+p.conflictingFieldCount+p.importedMissingCount>p.validFieldCount||(p.status==='imported')!==(p.importedMissingCount>0)||p.status==='imported'&&p.conflictingFieldCount!==0)return false;
   const expected=createHmac('sha256',statusKey.secret).update(`${domain}\n${canon(p)}`,'utf8').digest('hex');return timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(value.signature,'hex'));
 }
+function finalizeConflictDiagnostic(plan,prior,updatedAt,statusKey,b){
+  if(Object.keys(plan.patch).length!==0||prior.payload.status!=='verified'||prior.payload.importedMissingCount!==0||prior.payload.conflictingFieldCount<1||!Array.isArray(plan.conflicts)||plan.conflicts.length!==prior.payload.conflictingFieldCount)return null;
+  const current=plan.finalize({fields:[],updatedAt});
+  if(!current||!verifyEnvelope(current,b,statusKey)||receiptFields.filter(k=>k!=='observedAt').some(k=>canon(current.payload[k])!==canon(prior.payload[k])))return null;
+  const fields=new Set(['clientePrimerNombre','clientePrimerApellido','clienteTipoDocumento','clienteDocumento','clienteFechaExpedicion','clienteFechaNacimiento','clienteTelefono','clienteCorreo','clienteDepartamento','clienteCiudad','clienteGenero','clienteEstadoCivil','clienteEstrato','clienteDireccion','referenciaFamiliar1Nombre','referenciaFamiliar1Parentesco','referenciaFamiliar1Telefono','referenciaFamiliar2Nombre','referenciaFamiliar2Parentesco','referenciaFamiliar2Telefono']);
+  if(plan.conflicts.some(c=>!exact(c,['field','category'])||!fields.has(c.field)||!['normalization-equivalent','substantive'].includes(c.category))||new Set(plan.conflicts.map(c=>c.field)).size!==plan.conflicts.length)return null;
+  // Bind this classification to the immutable previously accepted review. No
+  // customer values, internal draft IDs, ref identifiers or prior signature are emitted.
+  const priorReviewDigest=createHmac('sha256',statusKey.secret).update(`${diagnosticDomain}:prior\n${canon(prior)}`,'utf8').digest('hex');
+  const payload={version:1,source:diagnosticDomain,priorReviewDigest,conflictingFieldCount:plan.conflicts.length,conflicts:plan.conflicts.map(({field,category})=>({field,category})),equivalenceDoesNotAuthorizeWrite:true,draftStep:1,newCreditCheck:false,identityVerified:false,historicalConsentVerified:false,observedAt:current.payload.observedAt};
+  return {payload,keyId:statusKey.id,signature:createHmac('sha256',statusKey.secret).update(`${diagnosticDomain}\n${canon(payload)}`,'utf8').digest('hex')};
+}
 
 /** All operations occur inside the caller's pinned TLS transaction. No provider calls, no identity/signature or credit state changes. */
 export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArchive=verifyInstalledConsentArchive,anchorOverride=anchor}={}){
   const b=release.binding,pin=release.approved,target=anchorOverride;
+  if(release.diagnostic&&release.execute)throw fail('diagnostic-release');
   await tx.query("SET LOCAL timezone='UTC'");await tx.query("SET LOCAL lock_timeout='5s'");await tx.query("SET LOCAL statement_timeout='30s'");
   await tx.query("SELECT pg_advisory_xact_lock(hashtext('finser-holder-data-review-v1'))");
   const owner=await one(tx,`SELECT r.rolsuper OR r.rolbypassrls AS allowed,NOT row_security_active('${schema}.holder_intake_invitation') AND NOT row_security_active('${schema}.holder_intake_submission') AS unfiltered FROM pg_roles r WHERE r.rolname=current_user`,[],'owner');
@@ -59,9 +74,10 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
     WHERE i.request_ref=$1 AND i.case_ref=$2 AND i.invite_receipt_ref=$3 AND i.scope_ref=$4 AND i.actor_ref=$5 AND i.referral_ref=$6 AND i.ally_id=$7`,[b.requestRef,b.caseRef,b.inviteReceiptRef,b.scopeRef,b.actorRef,b.referralRef,scope.allyId],'intake');
   if(intake.operator_key_id!==pin.operatorKeyId||intake.operator_fingerprint!==pin.operatorFingerprint||intake.submission.fieldCount!==b.fieldCount||intake.submission.receivedAt!==b.holderReceivedAt||['caseRef','scopeRef','actorRef','referralRef','consentRef','consentEventRef','authorizationDigest','archiveRef','archiveSubmissionDigest','requestRef'].some(k=>intake.invite?.[k]!==b[k]))throw fail('intake');
   const currentGrant=await one(tx,`SELECT ${schema}.holder_intake_archive_matches($1::jsonb,$2::jsonb) AS active`,[JSON.stringify(intake.invite),JSON.stringify(scope)],'grant');if(currentGrant.active!==true)throw fail('grant');
-  const bindingDigest=sha(canon(b));
-  if(counts.reviewed){const stored=await one(tx,`SELECT release_commit,binding_digest,record FROM ${reviewTable} WHERE id=1`,[],'review-manifest');if(stored.release_commit!==release.commit||stored.binding_digest!==bindingDigest||!verifyEnvelope(stored.record,b,release.statusKey))throw fail('review-manifest');return {reviewEnvelope:stored.record,reused:true};}
-  if(!release.execute)throw fail('review-disabled');
+  const bindingDigest=sha(canon(b));let previous=null;
+  if(counts.reviewed){const stored=await one(tx,`SELECT release_commit,binding_digest,record FROM ${reviewTable} WHERE id=1`,[],'review-manifest');if(stored.release_commit!==(release.diagnostic?originalReviewCommit:release.commit)||stored.binding_digest!==bindingDigest||!verifyEnvelope(stored.record,b,release.statusKey))throw fail('review-manifest');if(!release.diagnostic)return {reviewEnvelope:stored.record,reused:true};previous=stored.record;}
+  if(release.diagnostic&&!previous)throw fail('diagnostic-manifest');
+  if(!release.execute&&!release.diagnostic)throw fail('review-disabled');
 
   // Follow the official draft operation's lock order: blacklist → operation → document → row.
   const prelim=await one(tx,`SELECT b."clienteDocumento" AS document,b."payload"->>'clienteDocumento' AS payload_document FROM public."CreditoBorrador" b JOIN public."Sede" s ON s.id=b."sedeId" WHERE b.id=$1 AND b."usuarioId"=$2 AND b."vendedorId"=$3 AND b."sedeId"=$4 AND s."aliadoId"=$5 AND b."estado"='ABIERTO'`,[target.draftId,scope.userId,scope.sellerId,scope.sedeId,scope.allyId],'draft');
@@ -73,7 +89,7 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
   const row=await one(tx,`SELECT b."updatedAt"::text AS exact_updated_at,jsonb_build_object('id',b.id,'scope',jsonb_build_object('role','seller','allyId',s."aliadoId",'userId',b."usuarioId",'sellerId',b."vendedorId",'sedeId',b."sedeId"),'assessmentId',b."dataCreditoAssessmentId"::text,'platform',b."plataforma",'state',b."estado",'currentStep',b."currentStep",'updatedAt',${format('b."updatedAt"')},'expiresAt',${format('b."expiresAt"')},'document',b."clienteDocumento",'phone',b."clienteTelefono",'identitySigningReachedAt',${format('b."identitySigningReachedAt"')},'withdrawalRequestedAt',${format('b."withdrawalRequestedAt"')},'creditId',b."creditoId",'closedAt',${format('b."closedAt"')},'payload',b."payload") AS draft,
     jsonb_build_object('id',a.id::text,'scope',jsonb_build_object('role','seller','allyId',a."aliadoId",'userId',a."userId",'sellerId',a."sellerId",'sedeId',a."sedeId"),'providerEnvironment',a."providerEnvironment",'platform',a.platform,'status',a.status,'decision',a.decision,'createdAt',${format('a."createdAt"')},'consentAt',${format('a."consentAt"')},'updatedAt',${format('a."updatedAt"')},'expiresAt',${format('a."expiresAt"')},'retainedUntil',${format('a."retainedUntil"')},'documentHash',a."documentHash",'surnameHash',a."surnameHash",'consumedAt',${format('a."consumedAt"')},'claimedAt',${format('a."claimedAt"')},'claimTokenHash',a."claimTokenHash",'creditId',a."creditId",'reusedFromAssessmentId',a."reusedFromAssessmentId"::text) AS assessment
     FROM public."CreditoBorrador" b JOIN public."DataCreditoAssessment" a ON a.id=b."dataCreditoAssessmentId" JOIN public."Sede" s ON s.id=b."sedeId"
-    WHERE b.id=$1 AND a."claimExpiresAt" IS NULL FOR UPDATE OF b,a`,[target.draftId],'lock-draft');
+    WHERE b.id=$1 AND a."claimExpiresAt" IS NULL ${release.diagnostic?'':'FOR UPDATE OF b,a'}`,[target.draftId],'lock-draft');
   if(!row.draft||!row.assessment||String(row.draft.document??'').replace(/\D/g,'')!==document||!sameScope(row.draft.scope,scope)||!sameScope(row.assessment.scope,scope))throw fail('owner');
   const workflows=await one(tx,`SELECT EXISTS(SELECT 1 FROM public."FirmaSeguroProcess" WHERE "draftId"=$1) AS signature,
     EXISTS(SELECT 1 FROM public."FirmaSeguroDraftDispatch" WHERE "draftId"=$1) AS dispatch,
@@ -85,6 +101,11 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
   let reviewStage='match';const allowedStages=['configuration','assessment-context','intake-binding','intake-receipt','aad','field-schema','identity-hash','draft-merge'];
   const plan=engine.planHolderRecordReview({binding:{...b,...target,scope,providerEnvironment:release.providerEnvironment},record:{invite:intake.invite,inviteReceiptRef:intake.inviteReceiptRef,issuedAt:intake.issuedAt,submission:intake.submission},draft:row.draft,assessment:row.assessment,encryptionKey:release.encryptionKey,encryptionKeyId:release.encryptionKeyId,statusKey:release.statusKey,hashIdentity:engine.hashIdentity,now,diagnostic:stage=>{if(allowedStages.includes(stage))reviewStage=stage;}});if(!plan)throw fail('data-'+reviewStage);
   const fields=Object.keys(plan.patch);let updatedAt=row.draft.updatedAt;
+  if(release.diagnostic){
+    if(!sameScope((await readPrincipal()).scope,scope))throw fail('principal');
+    const diagnosticEnvelope=finalizeConflictDiagnostic(plan,previous,updatedAt,release.statusKey,b);if(!diagnosticEnvelope)throw fail('diagnostic-drift');
+    return {diagnosticEnvelope,reused:true};
+  }
   if(fields.length){
     if(!sameScope((await readPrincipal()).scope,scope))throw fail('principal');
     const patch=JSON.stringify(plan.patch),changed=await one(tx,`UPDATE public."CreditoBorrador" b SET "payload"=b."payload"||$2::jsonb,"clienteTelefono"=CASE WHEN $2::jsonb ? 'clienteTelefono' AND COALESCE(b."clienteTelefono",'')='' THEN $2::jsonb->>'clienteTelefono' ELSE b."clienteTelefono" END,"updatedAt"=clock_timestamp()
@@ -112,7 +133,7 @@ async function reviewHolderRecordFromRailwayInternal(env,{createClient,engine}={
   let result;const client=verified.client;
   try{await client.query(release.execute?'BEGIN':'BEGIN READ ONLY');try{result=await reviewHolderIntakeTransaction({query:(sql,params)=>client.query(sql,params),exec:sql=>client.query(sql)},release,{engine});await client.query('COMMIT');}catch(error){await client.query('ROLLBACK').catch(()=>{});if(/^Revisión de datos protegidos no acreditada \([a-z-]+\)\.$/.test(error?.message??''))throw error;throw fail('transaction');}}
   finally{await client.end().catch(()=>{})}
-  console.log(JSON.stringify({gate:'holder-data-review-record-only',verified:true,publicDatabaseCaVerified:true,readOnly:!release.execute,...result}));return result;
+  console.log(JSON.stringify({gate:release.diagnostic?'holder-data-review-conflict-diagnostic':'holder-data-review-record-only',verified:true,publicDatabaseCaVerified:true,readOnly:!release.execute,...result}));return result;
 }
 
 export async function reviewHolderRecordFromRailway(env=process.env,options={}){

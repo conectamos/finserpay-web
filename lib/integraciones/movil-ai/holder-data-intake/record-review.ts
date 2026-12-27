@@ -1,5 +1,6 @@
 import {createDecipheriv,createHash,createHmac,timingSafeEqual} from 'node:crypto'
 import {CREDIT_CLIENT_FIELD_ORDER,validateCreditClientForm,type CreditClientFormValues} from '../../../credit-client-validation'
+import {getColombiaDepartmentLabel,getColombiaCityOptions} from '../../../colombia-locations'
 import {base64Key,exact,hex,keyId,parseInvite,utc,validateIntakeValues,type IntakeInvite,type IntakeSealedSubmission} from './service'
 
 type Scope={allyId:number;userId:number;sellerId:number;sedeId:number;role:'seller'}
@@ -12,7 +13,8 @@ export type HolderReviewEnvelope={payload:HolderReviewReceipt;keyId:string;signa
 type Patch=Partial<Record<keyof CreditClientFormValues,string>>
 /** Exact public signature of FINSER's buildDataCreditoIdentityHashes. The composition supplies that official implementation. */
 export type OfficialIdentityHasher=(input:{documentNumber:string;firstSurname:string})=>{documentHash:string;documentLast4:string;surnameHash:string}
-export type HolderReviewPlan={/** Protected FINSER-internal values. Never serialize outside the write transaction or log. */ patch:Patch;finalize:(applied:{fields:readonly string[];updatedAt:string})=>HolderReviewEnvelope|null}
+export type HolderConflict={field:keyof CreditClientFormValues;category:'normalization-equivalent'|'substantive'}
+export type HolderReviewPlan={/** Protected FINSER-internal values. Never serialize outside the write transaction or log. */ patch:Patch;conflicts:readonly HolderConflict[];finalize:(applied:{fields:readonly string[];updatedAt:string})=>HolderReviewEnvelope|null}
 const domain='finser-holder-data-review-v1'
 const patchFields=CREDIT_CLIENT_FIELD_ORDER.filter(field=>!['clientePrimerNombre','clientePrimerApellido','clienteTipoDocumento','clienteDocumento'].includes(field))
 const ref=(v:unknown):v is string=>typeof v==='string'&&/^MFIN-E-[a-f0-9]{32}$/.test(v)
@@ -39,6 +41,19 @@ function officialIdentityEqual(field:keyof CreditClientFormValues,existing:unkno
   if(field==='clienteDocumento')return existing.replace(/\D/g,'')===incoming
   if(['clienteTelefono','referenciaFamiliar1Telefono','referenciaFamiliar2Telefono'].includes(field))return existing.replace(/\D/g,'')===incoming
   return normalized(existing)===normalized(incoming)
+}
+// Only documented official aliases/location normalization can explain a
+// conflict as a representation difference. A partial vs whole legal name is
+// deliberately not equated, and no field gets changed based on this result.
+function classifyConflict(field:keyof CreditClientFormValues,existing:unknown,incoming:string,department:string):HolderConflict{
+  let equivalent=false
+  const folded=(v:string)=>v.normalize('NFD').replace(/\p{M}/gu,'').replace(/\s+/g,' ').trim().toLocaleUpperCase('es-CO')
+  if(typeof existing==='string'){
+    if(field==='clienteTipoDocumento'&&incoming==='CEDULA_DE_CIUDADANIA')equivalent=['1','CC','C.C.','CEDULA_DE_CIUDADANIA','CEDULA DE CIUDADANIA'].includes(folded(existing))
+    if(field==='clienteDepartamento')equivalent=folded(existing)===folded(getColombiaDepartmentLabel(incoming))
+    if(field==='clienteCiudad')equivalent=folded(existing)===folded(incoming)&&getColombiaCityOptions(department).some(city=>folded(city)===folded(incoming))
+  }
+  return {field,category:equivalent?'normalization-equivalent':'substantive'}
 }
 function remaining(payload:Record<string,unknown>,now:Date){
   const values=Object.fromEntries(CREDIT_CLIENT_FIELD_ORDER.map(field=>[field,typeof payload[field]==='string'?payload[field]:''])) as CreditClientFormValues
@@ -82,22 +97,22 @@ export function planHolderRecordReview(input:{binding:HolderReviewBinding;record
     const hashes=hashIdentity({documentNumber:fields.clienteDocumento,firstSurname:fields.clientePrimerApellido})
     if(!sameHex(hashes.documentHash,a.documentHash)||!sameHex(hashes.surnameHash,a.surnameHash)||!officialIdentityEqual('clienteDocumento',d.document,fields.clienteDocumento)||!blank(d.payload.clienteDocumento)&&!officialIdentityEqual('clienteDocumento',d.payload.clienteDocumento,fields.clienteDocumento))return rejected()
     stage='draft-merge'
-    let matched=0,conflicts=0;const patch:Patch={}
+    let matched=0;const conflicts:HolderConflict[]=[],patch:Patch={}
     for(const field of CREDIT_CLIENT_FIELD_ORDER){
       const existing=d.payload[field],incoming=fields[field]
-      if(field==='clienteTelefono'&&!blank(d.phone)&&!officialIdentityEqual(field,d.phone,incoming)){conflicts++;continue}
-      if(!blank(existing)){if(officialIdentityEqual(field,existing,incoming))matched++;else conflicts++;continue}
+      if(field==='clienteTelefono'&&!blank(d.phone)&&!officialIdentityEqual(field,d.phone,incoming)){conflicts.push(classifyConflict(field,d.phone,incoming,fields.clienteDepartamento));continue}
+      if(!blank(existing)){if(officialIdentityEqual(field,existing,incoming))matched++;else conflicts.push(classifyConflict(field,existing,incoming,fields.clienteDepartamento));continue}
       if(patchFields.includes(field))patch[field]=incoming
     }
     // Never write any contact data on a conflicting existing record. The review
     // receipt still distinguishes the official conflict without disclosing it.
-    if(conflicts>0)for(const field of Object.keys(patch) as (keyof Patch)[])delete patch[field]
+    if(conflicts.length>0)for(const field of Object.keys(patch) as (keyof Patch)[])delete patch[field]
     const patchKeys=Object.keys(patch).sort(),merged={...d.payload,...patch}
     const remainingCount=remaining(merged,now),remainingOriginal=remaining(d.payload,now)
-    if(remainingCount>remainingOriginal||matched+conflicts+patchKeys.length>sealed.fieldCount)return rejected()
+    if(remainingCount>remainingOriginal||matched+conflicts.length+patchKeys.length>sealed.fieldCount)return rejected()
     const evidence={version:1 as const,source:domain as 'finser-holder-data-review-v1',caseRef:b.caseRef,requestRef:b.requestRef,inviteReceiptRef:b.inviteReceiptRef,consentRef:b.consentRef,consentEventRef:b.consentEventRef,authorizationDigest:b.authorizationDigest,archiveRef:b.archiveRef,archiveSubmissionDigest:b.archiveSubmissionDigest,holderStatusDigest:b.holderStatusDigest,holderReceivedAt:b.holderReceivedAt,
-      assessmentDigest:hmac(statusKey.secret,'assessment',{id:a.id,scope:a.scope,platform:a.platform,createdAt:a.createdAt,updatedAt:a.updatedAt,expiresAt:a.expiresAt}),submissionReceiptDigest:hmac(statusKey.secret,'submission',{requestRef:b.requestRef,receiptRef:sealed.receiptRef,receivedAt:sealed.receivedAt,fieldCount:sealed.fieldCount}),fieldCount:sealed.fieldCount,matchedFieldCount:matched,validFieldCount:sealed.fieldCount,conflictingFieldCount:conflicts,remainingFieldCount:remainingCount,draftStep:1 as const,newCreditCheck:false as const,identityVerified:false as const,historicalConsentVerified:false as const}
-    return {patch,finalize(applied){
+      assessmentDigest:hmac(statusKey.secret,'assessment',{id:a.id,scope:a.scope,platform:a.platform,createdAt:a.createdAt,updatedAt:a.updatedAt,expiresAt:a.expiresAt}),submissionReceiptDigest:hmac(statusKey.secret,'submission',{requestRef:b.requestRef,receiptRef:sealed.receiptRef,receivedAt:sealed.receivedAt,fieldCount:sealed.fieldCount}),fieldCount:sealed.fieldCount,matchedFieldCount:matched,validFieldCount:sealed.fieldCount,conflictingFieldCount:conflicts.length,remainingFieldCount:remainingCount,draftStep:1 as const,newCreditCheck:false as const,identityVerified:false as const,historicalConsentVerified:false as const}
+    return {patch,conflicts:Object.freeze(conflicts.map(value=>Object.freeze(value))),finalize(applied){
       if(!utc(applied.updatedAt)||Date.parse(applied.updatedAt)<Date.parse(d.updatedAt)||Date.parse(applied.updatedAt)>now.getTime()+5000||patchKeys.join('|')!==[...applied.fields].sort().join('|')||(!patchKeys.length&&applied.updatedAt!==d.updatedAt)||patchKeys.length&&Date.parse(applied.updatedAt)===Date.parse(d.updatedAt))return null
       const payload:HolderReviewReceipt={...evidence,draftDigest:hmac(statusKey.secret,'draft',{id:d.id,assessmentId:a.id,prior:d.updatedAt,current:applied.updatedAt,fields:patchKeys}),importedMissingCount:patchKeys.length,observedAt:new Date(Math.max(now.getTime(),Date.parse(applied.updatedAt))).toISOString(),status:patchKeys.length?'imported':'verified'}
       return {payload,keyId:statusKey.id,signature:createHmac('sha256',statusKey.secret).update(`${domain}\n${canonical(payload)}`,'utf8').digest('hex')}
