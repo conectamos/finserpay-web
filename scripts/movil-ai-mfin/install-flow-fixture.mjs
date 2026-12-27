@@ -16,12 +16,41 @@ const disabled=['FINSER_MFIN_CAPTURE_ENABLED','FINSER_MFIN_INSTITUTION_BINDINGS_
   'FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED','FINSER_MFIN_PRINCIPAL_PROVISIONING_ENABLED','FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED',
   'FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_EXECUTE_ENABLED','FINSER_MFIN_HOLDER_IMEI_STATUS_INSTALL_ENABLED']
 
+/** Static condition labels only: no value, key material, scope identifier or
+ * deployment metadata is interpolated into the diagnostic. */
+export function diagnoseFixtureRelease(env){
+  const commit=env[prefix+'RELEASE_COMMIT']
+  const boolean=value=>value==='true'||value==='false'
+  const checks={
+    'release-commit-format':/^[a-f0-9]{40}$/.test(commit??''),
+    'release-commit-not-base':commit!==parent,
+    'release-commit-match':commit===env.RAILWAY_GIT_COMMIT_SHA,
+    'railway-project':env.RAILWAY_PROJECT_ID==='553ba125-2eaa-426a-9dba-f410db05d70c',
+    'railway-environment':env.RAILWAY_ENVIRONMENT_ID==='80287179-736d-4d4e-85c1-69630c0ee732',
+    'railway-service':env.RAILWAY_SERVICE_ID==='1c3af6e8-656e-4746-b097-9f046de1303e',
+    'fixture-install-boolean':boolean(env[prefix+'INSTALL_ENABLED']),
+    'fixture-enabled-boolean':boolean(env[prefix+'ENABLED']),
+    'fixture-approved-boolean':boolean(env[prefix+'APPROVED']),
+    'fixture-institution-boolean':boolean(env[prefix+'INSTITUTION_ENABLED']),
+    'fixture-origin':env[prefix+'ORIGIN']==='https://finserpay.com',
+  }
+  const failedChecks=Object.entries(checks).filter(([,passed])=>!passed).map(([label])=>label)
+  const blockingFlags=disabled.filter(key=>![undefined,'','false'].includes(env[key]))
+  return {passed:failedChecks.length===0&&blockingFlags.length===0,failedChecks,blockingFlags}
+}
+class FixtureReleaseDiagnostic extends Error{
+  constructor(report){
+    // The lists have been constructed exclusively from the constant labels
+    // and disabled gate names above. Never include any environment value.
+    super('Instalación aislada de WhatsApp Flows no acreditada (release). '+JSON.stringify({failedChecks:report.failedChecks,blockingFlags:report.blockingFlags}))
+    this.name='FixtureReleaseDiagnostic'
+  }
+}
+
 export function verifyFixtureRelease(env,now=new Date()){
   const commit=env[prefix+'RELEASE_COMMIT'],installing=env[prefix+'INSTALL_ENABLED']==='true'
-  if(!/^[a-f0-9]{40}$/.test(commit??'')||commit===parent||commit!==env.RAILWAY_GIT_COMMIT_SHA||
-    env.RAILWAY_PROJECT_ID!=='553ba125-2eaa-426a-9dba-f410db05d70c'||env.RAILWAY_ENVIRONMENT_ID!=='80287179-736d-4d4e-85c1-69630c0ee732'||env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||
-    !['true','false'].includes(env[prefix+'INSTALL_ENABLED'])||!['true','false'].includes(env[prefix+'ENABLED'])||!['true','false'].includes(env[prefix+'APPROVED'])||
-    !['true','false'].includes(env[prefix+'INSTITUTION_ENABLED'])||disabled.some(key=>![undefined,'','false'].includes(env[key]))||env[prefix+'ORIGIN']!=='https://finserpay.com')throw fail('release')
+  const diagnostic=diagnoseFixtureRelease(env)
+  if(!diagnostic.passed)throw new FixtureReleaseDiagnostic(diagnostic)
   const enabled=env[prefix+'ENABLED']==='true',approved=env[prefix+'APPROVED']==='true',institution=env[prefix+'INSTITUTION_ENABLED']==='true'
   if(installing&&(enabled||approved||institution)||enabled!==approved||!enabled&&institution)throw fail('gates')
   const expiresAt=env[prefix+'EXPIRES_AT'],until=Date.parse(expiresAt??'')
@@ -244,6 +273,7 @@ export async function prepareFlowFixtureFromRailway(env=process.env,{createClien
     const report={gate:'whatsapp-flow-fixture-only',verified:true,installed:!result.existing,enabled:release.enabled,caVerified:true,encrypted:true,isolatedRole:true,fixtureRows:count,schemaManifest:manifest,creditQueries:0}
     console.log(JSON.stringify(report));return report
   }catch(error){
+    if(error instanceof FixtureReleaseDiagnostic)throw error
     if(/^Instalación aislada de WhatsApp Flows no acreditada \([a-z-]+\)\.$/.test(error?.message??''))throw error
     throw fail(stage)
   }finally{for(const client of [runtime,fixtureAdmin,primary,bootstrap])if(client)await client.end().catch(()=>{})}
