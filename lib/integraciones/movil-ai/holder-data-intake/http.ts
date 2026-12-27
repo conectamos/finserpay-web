@@ -1,5 +1,6 @@
 import {randomBytes} from 'node:crypto'
 import {renderHolderForm} from './form'
+import {MULTI_FINANCE_INITIAL_ACT} from './initial-multi-finance-consent'
 import {createHolderIntakeService,exact,holderInvitePath,holderPath,holderStatusPath,parseInvite,parseStatusRequest} from './service'
 import {boundedJsonBody,holderChannels,signHolderDelivery,verifyHolderDelivery,type HolderKeys} from './transport'
 
@@ -34,7 +35,8 @@ export function createHolderIntakeHandlers(config:{enabled?:boolean;origin:strin
   async function formGET(request:Request){
     if(!enabled||!allowed(request,holderPath,'GET',true))return deny()
     const nonce=randomBytes(18).toString('base64')
-    return new Response(renderHolderForm(nonce),{headers:{...headers,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`}})
+    const form=config.service.multiFinanceInitialConsentEnabled?renderHolderForm(nonce,MULTI_FINANCE_INITIAL_ACT):renderHolderForm(nonce)
+    return new Response(form,{headers:{...headers,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`}})
   }
   async function formPOST(request:Request){
     if(!enabled||!allowed(request,holderPath,'POST',true))return deny()
@@ -42,6 +44,10 @@ export function createHolderIntakeHandlers(config:{enabled?:boolean;origin:strin
     try{const bytes=await boundedJsonBody(request,8192);if(!bytes)return deny(400)
       const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes),data=JSON.parse(text);if(JSON.stringify(data)!==text)return deny(400)
       if(exact(data,['action','token'])&&data.action==='describe'){const result=await config.service.describe(data.token);return result?Response.json(result,{headers}):deny(403)}
+      if(config.service.multiFinanceInitialConsentEnabled&&exact(data,['action','token','version','decision','digest'])&&data.action==='initial-consent'){
+        const result=await config.service.recordInitialConsent(data.token,data.version,data.decision,data.digest)
+        return result?Response.json(result,{headers}):deny(403)
+      }
       if(exact(data,['action','token','fields','holderDeclared','referencesAuthorized'])&&data.action==='submit'){
         const result=await config.service.submit(data.token,data.fields,data.holderDeclared,data.referencesAuthorized)
         return result?Response.json(result,{headers}):deny(422)

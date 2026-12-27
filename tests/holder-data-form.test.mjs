@@ -6,6 +6,7 @@ import { createJiti } from 'jiti'
 const jiti=createJiti(import.meta.url,{fsCache:false})
 const {renderHolderForm}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/form.ts')
 const {validateIntakeValues}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/service.ts')
+const {MULTI_FINANCE_INITIAL_ACT:act}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/initial-multi-finance-consent.ts')
 const identity={clientePrimerNombre:'Ejemplo',clientePrimerApellido:'Ficticio',clienteTipoDocumento:'CEDULA_DE_CIUDADANIA',clienteDocumento:'1234500001',clienteFechaNacimiento:'2000-01-01',clienteFechaExpedicion:'2020-01-01',clienteTelefono:'3000000001',clienteCorreo:'prueba@example.invalid',clienteDepartamento:'BOGOTA_DC',clienteCiudad:'Bogotá',clienteDireccion:'Calle ficticia 01',clienteGenero:'OTRO',clienteEstadoCivil:'SOLTERO',clienteEstrato:'3'}
 const refs={referenciaFamiliar1Nombre:'Persona ficticia Uno',referenciaFamiliar1Parentesco:'Prima',referenciaFamiliar1Telefono:'3000000002',referenciaFamiliar2Nombre:'Persona ficticia Dos',referenciaFamiliar2Parentesco:'Hermano',referenciaFamiliar2Telefono:'3000000003'}
 const token='a'.repeat(43)
@@ -31,10 +32,16 @@ class Input extends Element {
   checkValidity(){return this.matches(':disabled')||!this.customValidity&&(!this.required||(this.type==='checkbox'?this.checked:Boolean(this.value)))}
   reportValidity(){this.reported=true;return this.checkValidity()}
 }
-function setup(fragment='#'+token){
-  const html=renderHolderForm('test-nonce')
+const consentReceipt='MFIN-E-'+ 'b'.repeat(32)
+const consentDescription=(status='pending',overrides={})=>({status:'waiting',initialConsent:{status,receiptRef:status==='pending'?null:consentReceipt,version:act.version,digest:act.digest,...overrides}})
+function setup(fragment='#'+token,{initial=false,description,decisionReply}={}){
+  const html=renderHolderForm('test-nonce',initial?act:undefined)
   const script=html.match(/<script nonce="test-nonce">([\s\S]+)<\/script>/)[1]
   const nodes=Object.fromEntries(['form','send','next','previous','status','feedback','feedbackTitle','formMessage','refs','refAuthorized','holder','steps','progress','progressLabel','stepTitle','municipios','referenceReview'].map(id=>[id,new Element()]))
+  if(initial){
+    for(const id of ['initialConsentStep','initialConsentTitle','initialConsentYes','initialConsentNo','initialConsentError','holderIntroTitle','holderIntroDescription'])nodes[id]=new Element()
+    nodes.initialConsentStep.hidden=true;nodes.initialConsentError.hidden=true;nodes.form.inert=true
+  }
   const steps=Array.from({length:4},()=>new Element());for(const step of steps)step.heading=new Element()
   const labels=Array.from({length:4},()=>{const e=new Element();e.firstElementChild=new Element();return e})
   nodes.steps.children=labels;nodes.send.firstElementChild=new Element();nodes.refs.disabled=true;nodes.refs.hidden=true;nodes.form.hidden=true
@@ -49,12 +56,16 @@ function setup(fragment='#'+token){
   const context={
     document:{getElementById:id=>nodes[id],createElement:()=>new Element()},HTMLInputElement:Input,
     location:{hash:fragment,pathname:'/precalificacion/movil-ai/datos'},history:{replaceState(...args){historyCalls.push(args)}},
-    matchMedia:()=>({matches:true}),fetch:async(path,init)=>{requests.push({path,init,body:JSON.parse(init.body)});return {ok:true,json:async()=>({status:requests.at(-1).body.action==='describe'?'waiting':'received'})}},
+    matchMedia:()=>({matches:true}),fetch:async(path,init)=>{
+      const body=JSON.parse(init.body);requests.push({path,init,body})
+      const data=body.action==='describe'?(initial?description??consentDescription():{status:'waiting'}):body.action==='initial-consent'?decisionReply??{status:body.decision,receiptRef:consentReceipt}:{status:'received'}
+      return {ok:true,json:async()=>data}
+    },
     FormData:class{constructor(form){assert.equal(form,nodes.form)}entries(){return inputs.filter(i=>i.name&&!i.matches(':disabled')).map(i=>[i.name,i.value])[Symbol.iterator]()}}
   }
   vm.runInNewContext(script,context)
   const fill=(values)=>{for(const [name,value] of Object.entries(values))nodes[name].value=value}
-  return {nodes,steps,labels,fill,requests,historyCalls,ready:()=>new Promise(resolve=>setImmediate(resolve))}
+  return {html,nodes,steps,labels,fill,requests,historyCalls,ready:()=>new Promise(resolve=>setImmediate(resolve))}
 }
 
 test('wizard protects fragment and advances only after each valid step, preserving prior values',async()=>{
@@ -76,4 +87,46 @@ test('optional authorized references produce the unchanged 20-field contract',as
 
 test('invalid or missing fragment never sends a request or reveals fields',async()=>{
   const f=setup('#inválido');await f.ready();assert.equal(f.historyCalls.length,1);assert.equal(f.requests.length,0);assert.equal(f.nodes.form.hidden,true);assert.equal(f.nodes.feedbackTitle.textContent,'No pudimos abrir tu formulario')
+})
+
+test('initial consent shows exact named recipients, terms and privacy policies before any data fields',async()=>{
+  const f=setup('#'+token,{initial:true});await f.ready();const {nodes,requests,html}=f
+  const consentHtml=html.match(/<section id="initialConsentStep"[\s\S]*?<\/section>/)[0]
+  for(const recipient of act.recipients)assert.ok(consentHtml.includes(recipient.name))
+  assert.ok(consentHtml.includes(act.text))
+  for(const link of act.privacyLinks){assert.ok(consentHtml.includes(`href="${link.href}"`));assert.ok(consentHtml.includes(link.label))}
+  assert.match(consentHtml,/>No autorizo<\/button>/);assert.match(consentHtml,/>Sí, autorizo /);assert.doesNotMatch(consentHtml,/\bchecked(?:\s|=|>)/)
+  assert.match(html,/<form id="form"[^>]+ hidden inert>/)
+  assert.deepEqual(requests.map(r=>r.body),[{action:'describe',token}]);assert.equal(nodes.initialConsentStep.hidden,false);assert.equal(nodes.form.hidden,true);assert.equal(nodes.form.inert,true)
+  f.fill(identity);nodes.holder.checked=true;await nodes.form.emit('submit');assert.equal(requests.length,1)
+  await nodes.initialConsentYes.emit('click');assert.deepEqual(requests[1].body,{action:'initial-consent',token,version:act.version,decision:'granted',digest:act.digest})
+  assert.equal(nodes.initialConsentStep.hidden,true);assert.equal(nodes.form.hidden,false);assert.equal(nodes.form.inert,false)
+  await nodes.next.emit('click');await nodes.next.emit('click');await nodes.next.emit('click');await nodes.form.emit('submit')
+  assert.deepEqual(requests[2].body,{action:'submit',token,fields:identity,holderDeclared:true,referencesAuthorized:false})
+  assert.equal(nodes.form.hidden,true)
+})
+
+test('explicit denial hides and clears the form, prevents further decisions or submissions',async()=>{
+  const f=setup('#'+token,{initial:true});await f.ready();const {nodes,requests}=f
+  f.fill(identity);nodes.holder.checked=true;await nodes.initialConsentNo.emit('click')
+  assert.deepEqual(requests[1].body,{action:'initial-consent',token,version:act.version,decision:'denied',digest:act.digest})
+  assert.equal(nodes.initialConsentStep.hidden,true);assert.equal(nodes.form.hidden,true);assert.equal(nodes.form.inert,true);assert.equal(nodes.clientePrimerNombre.value,'');assert.equal(nodes.holder.checked,false);assert.equal(nodes.feedbackTitle.textContent,'Registramos tu decisión')
+  await nodes.initialConsentYes.emit('click');await nodes.form.emit('submit');assert.equal(requests.length,2)
+})
+
+test('a fresh describe may resume only the exact recorded decision, without asking again',async()=>{
+  const granted=setup('#'+token,{initial:true,description:consentDescription('granted')});await granted.ready()
+  assert.equal(granted.nodes.form.hidden,false);assert.equal(granted.nodes.form.inert,false);assert.equal(granted.requests.length,1)
+  const denied=setup('#'+token,{initial:true,description:consentDescription('denied')});await denied.ready()
+  assert.equal(denied.nodes.form.hidden,true);assert.equal(denied.nodes.form.inert,true);assert.equal(denied.nodes.feedbackTitle.textContent,'Registramos tu decisión');await denied.nodes.initialConsentYes.emit('click');assert.equal(denied.requests.length,1)
+  for(const description of [consentDescription('granted',{digest:'c'.repeat(64)}),consentDescription('granted',{receiptRef:null}),consentDescription('pending',{receiptRef:consentReceipt}),{status:'waiting'}]){
+    const invalid=setup('#'+token,{initial:true,description});await invalid.ready()
+    assert.equal(invalid.nodes.form.hidden,true);assert.equal(invalid.nodes.form.inert,true);assert.equal(invalid.nodes.initialConsentStep.hidden,true);assert.equal(invalid.nodes.feedbackTitle.textContent,'No pudimos abrir tu formulario');await invalid.nodes.form.emit('submit');assert.equal(invalid.requests.length,1)
+  }
+})
+
+test('uncertain consent response cannot reveal fields or trigger a second attempt',async()=>{
+  const f=setup('#'+token,{initial:true,decisionReply:{status:'denied',receiptRef:consentReceipt}});await f.ready();const {nodes,requests}=f
+  await nodes.initialConsentYes.emit('click');assert.equal(nodes.form.hidden,true);assert.equal(nodes.form.inert,true);assert.equal(nodes.initialConsentError.hidden,false);assert.equal(nodes.initialConsentYes.disabled,true);assert.equal(nodes.initialConsentNo.disabled,true)
+  await nodes.initialConsentYes.emit('click');await nodes.initialConsentNo.emit('click');await nodes.form.emit('submit');assert.equal(requests.length,2)
 })

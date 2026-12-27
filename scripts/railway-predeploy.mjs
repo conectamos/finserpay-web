@@ -1,3 +1,12 @@
+import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-multi-finance-origination.mjs';
+
+// Exact, schema-only installation of the independent new-customer originator.
+// Its selector must run before the previously installed delivery release.
+if (selectsMultiFinanceOriginationRelease(process.env)) {
+  const { prepareMultiFinanceOriginationFromRailway } = await import('./movil-ai-mfin/install-multi-finance-origination.mjs');
+  await prepareMultiFinanceOriginationFromRailway();
+  process.exit(0);
+}
 // The delivery observer is an independent read-only release. Its exact
 // predeploy verifies the bounded case, CA and dedicated reader before startup.
 if (process.env.FINSER_MFIN_DELIVERY_STATUS_RELEASE_COMMIT || process.env.FINSER_MFIN_DELIVERY_STATUS_INSTALL_ENABLED === 'true' || process.env.FINSER_MFIN_DELIVERY_STATUS_STEP5_UPGRADE_ENABLED === 'true' || process.env.FINSER_MFIN_DELIVERY_STATUS_ENABLED === 'true') {

@@ -31,6 +31,7 @@ RUN node scripts/movil-ai-mfin/build-official-validator.mjs
 RUN node scripts/movil-ai-mfin/build-finser-individual-quote-artifact.mjs --source-root /app --output /app/scripts/movil-ai-mfin/official-individual-quote.cjs
 RUN node scripts/movil-ai-mfin/build-holder-record-review.mjs
 RUN node scripts/movil-ai-mfin/build-delivery-status-c02-pin.mjs
+RUN node scripts/movil-ai-mfin/build-origination-documents.mjs
 
 FROM public.ecr.aws/docker/library/node:24-bookworm-slim AS runner
 WORKDIR /app
@@ -64,6 +65,9 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
   /app/scripts/movil-ai-mfin/install-holder-imei-status.mjs \
   /app/scripts/movil-ai-mfin/install-delivery-status.mjs \
+  /app/scripts/movil-ai-mfin/install-multi-finance-origination.mjs \
+  /app/scripts/movil-ai-mfin/origination-documents.json \
+  /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
   /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \
   /app/scripts/movil-ai-mfin/fixture-flow-config.mjs \
   /app/scripts/movil-ai-mfin/review-holder-record.mjs \
@@ -83,6 +87,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/institutional-installation-schema.sql \
   /app/scripts/movil-ai-mfin/institutional-principal-issuer-schema.sql \
   /app/scripts/movil-ai-mfin/institutional-principal-schema.sql \
+  /app/scripts/movil-ai-mfin/multi-finance-origination-schema.sql \
   /app/scripts/movil-ai-mfin/preexisting-institutional-schema.sql \
   /app/scripts/movil-ai-mfin/preexisting-quote-provider-schema.sql \
   /app/scripts/movil-ai-mfin/preexisting-reuse-consent-schema.sql \

@@ -1,6 +1,7 @@
 import {createCipheriv,createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto'
 import {CREDIT_CLIENT_FIELD_ORDER,validateCreditClientForm,type CreditClientFormValues} from '../../../credit-client-validation'
 import {COLOMBIA_DEPARTMENT_OPTIONS} from '../../../colombia-locations'
+import {initialConsentBinding,makeInitialConsentRecord,matchingInitialConsentRecord,MULTI_FINANCE_INITIAL_ACT,validInitialConsentAct,type InitialMultiFinanceConsentStore} from './initial-multi-finance-consent'
 
 export const holderPath='/precalificacion/movil-ai/datos'
 export const holderInvitePath='/api/mfin/holder-data-invite'
@@ -61,8 +62,10 @@ export function validateIntakeValues(raw:unknown,holderDeclared:unknown,referenc
 }
 
 /** Isolation boundary: produces invitations and encrypted custody only. */
-export function createHolderIntakeService(options:{enabled?:boolean;store:IntakeStore;authority:IntakeAuthority;expectedConsentRef:string;expectedConsentEventRef:string;origin:string;tokenKey:Uint8Array;dataKey:Uint8Array;dataKeyId:string;clock?:()=>Date}){
+export function createHolderIntakeService(options:{enabled?:boolean;store:IntakeStore;authority:IntakeAuthority;expectedConsentRef:string;expectedConsentEventRef:string;origin:string;tokenKey:Uint8Array;dataKey:Uint8Array;dataKeyId:string;clock?:()=>Date;multiFinanceInitialConsentStore?:InitialMultiFinanceConsentStore}){
   const now=options.clock??(()=>new Date()),enabled=options.enabled===true&&validAuthority(options.authority)&&opaque(options.expectedConsentRef,'C')&&opaque(options.expectedConsentEventRef,'E')&&validKey(options.tokenKey)&&validKey(options.dataKey)&&!timingSafeEqual(options.tokenKey,options.dataKey)&&keyId(options.dataKeyId)
+  const consentStore=options.multiFinanceInitialConsentStore
+  const multiFinanceInitialConsentEnabled=consentStore!==undefined
   if(options.origin!=='https://finserpay.com'&& !/^https:\/\/[a-z0-9.-]+\.invalid$/.test(options.origin))throw Error('Custodia no disponible.')
   const scoped=(invite:IntakeInvite)=>invite.caseRef===options.authority.caseRef&&invite.scopeRef===options.authority.scopeRef&&invite.actorRef===options.authority.actorRef&&invite.referralRef===options.authority.referralRef&&invite.consentRef===options.expectedConsentRef&&invite.consentEventRef===options.expectedConsentEventRef
   const canonical=(invite:IntakeInvite)=>JSON.stringify(inviteKeys.map(key=>invite[key]))
@@ -72,9 +75,20 @@ export function createHolderIntakeService(options:{enabled?:boolean;store:Intake
     if(!enabled||!base64Key(token))return null
     const current=now(),hash=tokenHashFor(token as string),row=await options.store.readToken(hash,current.toISOString())
     if(!row||row.submission!==null||!scoped(row.invite)||row.tokenHash!==hash||tokenFor(row.invite)!==token||Date.parse(row.invite.expiresAt)<=current.getTime())return null
+    if(multiFinanceInitialConsentEnabled&&(!parseInvite(row.invite)||row.inviteReceiptRef!==eventRef(sha('FINSER-HOLDER-DATA-INVITE-RECEIPT-V1\0'+canonical(row.invite)))||!utc(row.issuedAt)||Date.parse(row.issuedAt)>current.getTime()||Date.parse(row.invite.expiresAt)-Date.parse(row.issuedAt)>holderTtlMs))return null
     return {row,hash,current}
   }
+  async function readInitialConsent(row:IntakeStoredInvitation){
+    if(!consentStore)return null
+    const binding=initialConsentBinding(row),observed=now().toISOString()
+    const record=await consentStore.read(binding,observed)
+    if(binding.invite.expiresAt<=now().toISOString())return null
+    if(record===null)return {status:'pending' as const,receiptRef:null,binding}
+    if(!matchingInitialConsentRecord(record,binding,now().toISOString()))return null
+    return {status:record.decision,receiptRef:record.receiptRef,binding}
+  }
   return {
+    multiFinanceInitialConsentEnabled,
     async invite(invite:IntakeInvite){
       const current=now(),value=parseInvite(invite)
       if(!enabled||!value||!scoped(value)||Date.parse(value.expiresAt)<=current.getTime()||Date.parse(value.expiresAt)>current.getTime()+holderTtlMs)return null
@@ -83,9 +97,32 @@ export function createHolderIntakeService(options:{enabled?:boolean;store:Intake
       const status=await options.store.invite(row)
       return status?{status,requestRef:value.requestRef,inviteReceiptRef,link:options.origin+holderPath+'#'+token,expiresAt:value.expiresAt}:null
     },
-    async describe(token:unknown){const value=await live(token);return value?{status:'waiting' as const}:null},
+    async describe(token:unknown){
+      const value=await live(token);if(!value)return null
+      if(!multiFinanceInitialConsentEnabled)return {status:'waiting' as const}
+      const consent=await readInitialConsent(value.row)
+      if(!consent)return null
+      return {status:'waiting' as const,initialConsent:{status:consent.status,receiptRef:consent.receiptRef,version:MULTI_FINANCE_INITIAL_ACT.version,digest:MULTI_FINANCE_INITIAL_ACT.digest}}
+    },
+    async recordInitialConsent(token:unknown,version:unknown,decision:unknown,digest:unknown){
+      if(!consentStore||!validInitialConsentAct(version,decision,digest))return null
+      const value=await live(token);if(!value)return null
+      const consent=await readInitialConsent(value.row)
+      if(!consent)return null
+      if(consent.status!=='pending')return consent.status===decision&&consent.receiptRef?{status:decision,receiptRef:consent.receiptRef}:null
+      const recordedAt=now().toISOString(),record=makeInitialConsentRecord(consent.binding,decision,recordedAt)
+      if(!matchingInitialConsentRecord(record,consent.binding,recordedAt))return null
+      if(await consentStore.record(record,recordedAt)==='recorded')return {status:decision,receiptRef:record.receiptRef}
+      const latest=await live(token)
+      const prior=latest?await readInitialConsent(latest.row):null
+      return prior?.status===decision&&prior.receiptRef?{status:decision,receiptRef:prior.receiptRef}:null
+    },
     async submit(token:unknown,fields:unknown,declared:unknown,references:unknown){
       const current=await live(token);if(!current)return null
+      if(multiFinanceInitialConsentEnabled){
+        const consent=await readInitialConsent(current.row)
+        if(!consent||consent.status!=='granted'||Date.parse(current.row.invite.expiresAt)<=now().getTime())return null
+      }
       const valid=validateIntakeValues(fields,declared,references,current.current);if(!valid)return null
       const receivedAt=now().toISOString(),receiptRef='MFIN-E-'+randomBytes(16).toString('hex'),iv=randomBytes(12)
       const cipher=createCipheriv('aes-256-gcm',options.dataKey,iv)

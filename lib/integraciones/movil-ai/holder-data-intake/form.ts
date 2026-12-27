@@ -2,6 +2,7 @@ import {COLOMBIA_DEPARTMENT_CITY_OPTIONS,COLOMBIA_DEPARTMENT_OPTIONS} from '../.
 
 type Option={value:string;label:string}
 type Field={name:string;label:string;type:string;maxlength?:number;minlength?:number;options?:Option[];pattern?:string;hint?:string;wide?:boolean}
+export type HolderInitialConsentAct={version:string;digest:string;text:string;recipients:readonly {id:string;name:string}[];privacyLinks:readonly {label:string;href:string}[]}
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!))
 const choice=(name:string,label:string,options:Option[]):Field=>({name,label,type:'select',options})
 const field=(name:string,label:string,type='text',maxlength=180,pattern?:string):Field=>({name,label,type,maxlength,pattern})
@@ -53,9 +54,46 @@ const iconLock='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strok
 const iconShield='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v5c0 5 3 8 8 10 5-2 8-5 8-10V6l-8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>'
 const iconArrow='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>'
 
+const initialConsentStyles=String.raw`
+.initial-consent{margin-top:24px}.initial-consent h2{font-size:22px;letter-spacing:-.02em;line-height:1.3}.initial-consent h2:focus{outline:none}.consent-recipients{display:grid;gap:8px;padding:0;list-style:none;margin:16px 0}.consent-recipients li{border:1px solid var(--fp-border);padding:10px 12px;border-radius:var(--fp-radius-md);font-size:14px;font-weight:650}.consent-text{white-space:pre-wrap;line-height:1.65;color:var(--fp-graphite);font-size:14px;margin:18px 0;padding:16px;background:var(--fp-bg);border-radius:var(--fp-radius-md)}.consent-policies{border-top:1px solid var(--fp-border);padding-top:14px}.consent-policies h3{font-size:14px;margin-bottom:6px}.consent-policies ul{margin:0;padding-left:20px;line-height:1.65;font-size:14px}.consent-actions button{flex:1}.consent-actions .primary{display:inline-flex}.consent-actions .previous:hover:not(:disabled){background:var(--fp-bg)}
+@media(max-width:620px){.initial-consent h2{font-size:20px}.consent-text{padding:12px}.consent-actions{align-items:stretch}}
+`
+
+function privacyLinkUrl(value:string){
+  const url=new URL(value)
+  if(url.protocol!=='https:'||url.username||url.password)throw Error('Enlace de privacidad inválido')
+  return escapeHtml(value)
+}
+
+export type HolderPrivacyNotice={version:string;digest:string;title:string;summary:string;sections:readonly {heading:string;text:string}[];privacyLinks:readonly {label:string;href:string}[];contacts:readonly {label:string;value:string}[]}
+
+function renderPrivacyNotice(notice:HolderPrivacyNotice){
+  return `<section class="consent-policies" aria-labelledby="originPrivacyTitle"><h3 id="originPrivacyTitle">${escapeHtml(notice.title)}</h3><p>${escapeHtml(notice.summary)}</p>${notice.sections.map(section=>`<section><h4>${escapeHtml(section.heading)}</h4><p class="consent-text">${escapeHtml(section.text)}</p></section>`).join('')}<h4>Canales de atención</h4><ul>${notice.contacts.map(contact=>`<li><strong>${escapeHtml(contact.label)}</strong> · ${escapeHtml(contact.value)}</li>`).join('')}</ul><h4>Avisos y políticas de referencia</h4><ul>${notice.privacyLinks.map(link=>`<li><a href="${privacyLinkUrl(link.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)}</a></li>`).join('')}</ul><p class="footer-note">Versión ${escapeHtml(notice.version)}</p></section>`
+}
+
+export function renderOriginationPrivacyNoticePage(nonce:string,notice:HolderPrivacyNotice){
+  return `<!doctype html><html lang="es-CO"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>${escapeHtml(notice.title)} · FINSER PAY</title><style nonce="${nonce}">${styles}${initialConsentStyles}</style></head><body><main><header class="masthead"><img class="brand" src="/branding/finserpay-wordmark-transparent.png" width="142" height="48" alt="FINSER PAY"><div class="secure">${iconLock} Privacidad</div></header><article class="card"><h1>Privacidad de tu financiación</h1>${renderPrivacyNotice(notice)}</article></main></body></html>`
+}
+
+function renderInitialConsent(act:HolderInitialConsentAct,notice?:HolderPrivacyNotice){
+  return `<section id="initialConsentStep" class="initial-consent step" aria-labelledby="initialConsentTitle" hidden>
+    <div class="eyebrow">Paso inicial · Tu decisión</div><h2 id="initialConsentTitle" tabindex="-1">Autorización para revisar tus opciones de financiación</h2>
+    <p>Revisa las entidades que podrán participar en la evaluación y el alcance de la autorización.</p>
+    <ul class="consent-recipients" aria-label="Entidades incluidas">${act.recipients.map(({name})=>`<li>${escapeHtml(name)}</li>`).join('')}</ul>
+    <p class="consent-text">${escapeHtml(act.text)}</p>
+    ${notice?renderPrivacyNotice(notice):`<div class="consent-policies"><h3>Políticas de tratamiento de datos</h3><ul>${act.privacyLinks.map(link=>`<li><a href="${privacyLinkUrl(link.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)}</a></li>`).join('')}</ul></div>`}
+    <p id="initialConsentError" class="form-message" role="alert" hidden></p>
+    <div class="actions consent-actions" role="group" aria-label="Tu decisión sobre la autorización"><button id="initialConsentNo" type="button" class="previous">No autorizo</button><button id="initialConsentYes" type="button" class="primary">Sí, autorizo ${iconArrow}</button></div>
+  </section>`
+}
+
 // Inline script is protected by the response nonce; all values remain only in
 // this page's controls and the existing protected, same-origin POST.
-const clientScript=String.raw`(()=>{
+const legacyDescribeScript=String.raw`  if(!/^[A-Za-z0-9_-]{43}$/.test(token)){token='';unavailable();return}
+  post({action:'describe',token}).then(data=>{if(data.status!=='waiting')throw Error('unavailable');feedback.hidden=true;form.hidden=false;reveal(0,false)}).catch(()=>{token='';unavailable()});
+`
+
+function renderClientScript(initialConsent:boolean){return String.raw`(()=>{
   'use strict';
   let token=location.hash.slice(1);
   history.replaceState(null,'',location.pathname);
@@ -103,30 +141,74 @@ const clientScript=String.raw`(()=>{
   function advance(){if(busy)return;const invalid=firstInvalid(activeStep);if(invalid){rejectField(activeStep,invalid);return}if(activeStep<steps.length-1)reveal(activeStep+1)}
   next.addEventListener('click',advance);previous.addEventListener('click',()=>{if(!busy&&activeStep>0)reveal(activeStep-1)});
   for(const edit of form.querySelectorAll('[data-edit-step]'))edit.addEventListener('click',()=>{if(!busy)reveal(Number(edit.dataset.editStep))});
-  if(!/^[A-Za-z0-9_-]{43}$/.test(token)){token='';unavailable();return}
-  post({action:'describe',token}).then(data=>{if(data.status!=='waiting')throw Error('unavailable');feedback.hidden=true;form.hidden=false;reveal(0,false)}).catch(()=>{token='';unavailable()});
-  form.addEventListener('submit',async event=>{
-    event.preventDefault();if(busy||!token)return;if(activeStep<steps.length-1){advance();return}
+${initialConsent?initialConsentClientScript:legacyDescribeScript}  form.addEventListener('submit',async event=>{
+    event.preventDefault();if(busy||!token${initialConsent?'||!initialConsentGranted':''})return;if(activeStep<steps.length-1){advance();return}
     for(let i=0;i<steps.length;i++){const invalid=firstInvalid(i);if(invalid){rejectField(i,invalid);return}}
     setBusy(true);clearError();const fields=Object.fromEntries(new FormData(form).entries());
     try{const data=await post({action:'submit',token,fields,holderDeclared:holder.checked,referencesAuthorized:auth.checked});if(data.status!=='received')throw Error('unavailable');token='';form.reset();form.hidden=true;showFeedback('¡Listo! Recibimos tus datos.','Nicolás continuará la revisión cuando FINSER PAY verifique tu identidad. Puedes cerrar esta página.','success');feedback.focus()}
     catch{showError('No pudimos confirmar el registro. Revisa tus datos o pídele a Nicolás que confirme el estado antes de reintentar.');setBusy(false)}
   });
-})();`
+})();`}
 
-export function renderHolderForm(nonce:string){
+// Integrate the new consent gate only in the multientidad renderer. The
+// previous form's describe/submit script and HTML remain intact.
+const initialConsentClientScript=String.raw`
+  const consentStep=byId('initialConsentStep'),consentTitle=byId('initialConsentTitle'),consentYes=byId('initialConsentYes'),consentNo=byId('initialConsentNo'),consentError=byId('initialConsentError');
+  let initialConsentGranted=false,consentBusy=false;
+  const validReceiptRef=ref=>typeof ref==='string'&&ref.length>0&&ref.length<=128;
+  const setConsentBusy=value=>{consentBusy=value;consentYes.disabled=value;consentNo.disabled=value;consentStep.setAttribute('aria-busy',String(value))};
+  const hideData=()=>{initialConsentGranted=false;form.hidden=true;form.inert=true};
+  const showUnavailable=()=>{token='';hideData();consentStep.hidden=true;unavailable()};
+  const showDenied=()=>{token='';hideData();form.reset();consentStep.hidden=true;showFeedback('Registramos tu decisión','Respetamos tu decisión. No te pediremos diligenciar los datos de esta solicitud. Si deseas continuar más adelante, habla con Nicolás.','success');feedback.focus()};
+  const showGranted=()=>{
+    initialConsentGranted=true;consentStep.hidden=true;feedback.hidden=true;form.inert=false;form.hidden=false;
+    byId('holderIntroTitle').textContent='Completa tus datos';byId('holderIntroDescription').textContent='Gracias. Completa estos pasos a tu ritmo.';
+    reveal(0,false);form.querySelectorAll('[data-step]')[0].querySelector('h2').focus({preventScroll:true});
+  };
+  function showConsent(){
+    hideData();feedback.hidden=true;consentStep.hidden=false;consentTitle.focus({preventScroll:true});
+  }
+  async function decide(decision){
+    if(consentBusy||!token||consentStep.hidden||initialConsentGranted)return;
+    setConsentBusy(true);consentError.hidden=true;
+    try{
+      const data=await post({action:'initial-consent',token,version:initialConsentBinding.version,decision,digest:initialConsentBinding.digest,...(initialConsentBinding.noticeVersion?{noticeVersion:initialConsentBinding.noticeVersion,noticeDigest:initialConsentBinding.noticeDigest}:{})});
+      if(data.status!==decision||!validReceiptRef(data.receiptRef))throw Error('unavailable');
+      if(decision==='granted')showGranted();else showDenied();
+    }catch{
+      token='';hideData();consentError.textContent='No pudimos confirmar tu decisión. Solicita a Nicolás verificar el estado del formulario antes de continuar.';consentError.hidden=false;
+    }
+  }
+  consentYes.addEventListener('click',()=>decide('granted'));consentNo.addEventListener('click',()=>decide('denied'));
+  if(!/^[A-Za-z0-9_-]{43}$/.test(token)){showUnavailable();return}
+  post({action:'describe',token}).then(data=>{
+    const consent=data.initialConsent;
+    if(data.status!=='waiting'||!consent||consent.version!==initialConsentBinding.version||consent.digest!==initialConsentBinding.digest||initialConsentBinding.noticeVersion&&(consent.noticeVersion!==initialConsentBinding.noticeVersion||consent.noticeDigest!==initialConsentBinding.noticeDigest))throw Error('unavailable');
+    if(consent.status==='pending'&&consent.receiptRef===null)showConsent();
+    else if(consent.status==='granted'&&validReceiptRef(consent.receiptRef))showGranted();
+    else if(consent.status==='denied'&&validReceiptRef(consent.receiptRef))showDenied();
+    else throw Error('unavailable');
+  }).catch(showUnavailable);
+`
+
+export function renderHolderForm(nonce:string,act?:HolderInitialConsentAct,notice?:HolderPrivacyNotice){
   // Static location suggestions are convenience only, not an exhaustive list.
   const cities=JSON.stringify(COLOMBIA_DEPARTMENT_CITY_OPTIONS).replace(/</g,'\\u003c')
-  return `<!doctype html><html lang="es-CO"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>FINSER PAY · Tus datos</title><style nonce="${nonce}">${styles}</style></head><body><main>
+  const privacyHref=notice?'/precalificacion/movil-ai/privacidad':'https://finserpay.com/politica-privacidad'
+  const intro=act?`<div class="intro"><p class="eyebrow">Tu solicitud de financiación</p><h1 id="holderIntroTitle">Revisa tus opciones de financiación</h1><p id="holderIntroDescription" class="description">Hola, soy Nicolás. Primero revisa el alcance de la autorización y decide si deseas completar tus datos.</p><div class="privacy-note">${iconShield}<p>Tu decisión y tus datos se guardarán de forma protegida. Este formulario no inicia estudios crediticios, aprueba financiación ni formaliza una compra. <a href="${privacyHref}" target="_blank" rel="noopener noreferrer">${notice?'Aviso de privacidad de esta solicitud':'Política de privacidad'}</a>.</p></div></div>`:
+    `<div class="intro"><p class="eyebrow">Tu solicitud de financiación</p><h1>Completa tus datos</h1><p class="description">Hola, soy Nicolás. Te acompaño para revisar tu solicitud. Completa estos pasos a tu ritmo.</p><div class="privacy-note">${iconShield}<p>Tu información se guardará de forma protegida, pendiente de verificar tu identidad. Este paso no realiza una nueva consulta a DataCrédito, no aprueba financiación ni formaliza una compra. <a href="https://finserpay.com/politica-privacidad" target="_blank" rel="noopener noreferrer">Política de privacidad</a>.</p></div></div>`
+  const holderDeclaration=act?'Declaro ser titular de los datos y confirmo que la información diligenciada es correcta. Entiendo que FINSER PAY comprobará mi identidad y los datos antes de usar la información.':'Declaro ser titular de los datos y autorizo guardarlos para revisar y completar mi solicitud existente. Entiendo que FINSER PAY comprobará mi identidad y los datos antes de usar la información.'
+  const script=act?`const initialConsentBinding=${JSON.stringify({version:act.version,digest:act.digest,...(notice?{noticeVersion:notice.version,noticeDigest:notice.digest}:{})}).replace(/</g,'\\u003c')};${renderClientScript(true)}`:renderClientScript(false)
+  return `<!doctype html><html lang="es-CO"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>FINSER PAY · Tus datos</title><style nonce="${nonce}">${styles}${act?initialConsentStyles:''}</style></head><body><main>
   <header class="masthead"><img class="brand" src="/branding/finserpay-wordmark-transparent.png" width="142" height="48" alt="FINSER PAY"><div class="secure">${iconLock} Formulario protegido</div></header>
-  <article class="card"><div class="intro"><p class="eyebrow">Tu solicitud de financiación</p><h1>Completa tus datos</h1><p class="description">Hola, soy Nicolás. Te acompaño para revisar tu solicitud. Completa estos pasos a tu ritmo.</p><div class="privacy-note">${iconShield}<p>Tu información se guardará de forma protegida, pendiente de verificar tu identidad. Este paso no realiza una nueva consulta a DataCrédito, no aprueba financiación ni formaliza una compra. <a href="https://finserpay.com/politica-privacidad" target="_blank" rel="noopener noreferrer">Política de privacidad</a>.</p></div></div>
-  <div id="feedback" class="feedback" role="status" aria-live="polite" tabindex="-1"><div class="feedback-icon">${iconShield}</div><div><h2 id="feedbackTitle">Estamos comprobando tu acceso</h2><p id="status">Espera un momento…</p></div></div>
-  <form id="form" autocomplete="off" novalidate hidden>
+  <article class="card">${intro}
+  <div id="feedback" class="feedback" role="status" aria-live="polite" tabindex="-1"><div class="feedback-icon">${iconShield}</div><div><h2 id="feedbackTitle">Estamos comprobando tu acceso</h2><p id="status">Espera un momento…</p></div></div>${act?'\n  '+renderInitialConsent(act,notice):''}
+  <form id="form" autocomplete="off" novalidate hidden${act?' inert':''}>
     <div class="stepper"><div class="stepper-title"><strong id="progressLabel">Paso 1 de 4</strong><span id="stepTitle" aria-live="polite">Tus datos</span></div><progress id="progress" max="4" value="1" aria-label="Progreso del formulario"></progress><ol id="steps" class="steps"><li aria-current="step"><span>1</span> Tus datos</li><li><span>2</span> Ubicación</li><li><span>3</span> Referencias</li><li><span>4</span> Confirmación</li></ol></div>
     <section data-step="0" class="step" aria-labelledby="personalTitle"><h2 id="personalTitle" tabindex="-1">Empecemos por conocerte</h2><p class="subtitle">Escribe los datos tal como aparecen en tu documento de identidad.</p><fieldset aria-label="Datos personales"><div class="fields">${personal.map(renderField).join('')}</div></fieldset></section>
     <section data-step="1" class="step" aria-labelledby="contactTitle" hidden><h2 id="contactTitle" tabindex="-1">¿Cómo podemos contactarte?</h2><p class="subtitle">Indica dónde resides y cómo podemos comunicarnos contigo.</p><fieldset aria-label="Contacto y ubicación"><div class="fields">${contact.slice(0,5).map(renderField).join('')}</div><datalist id="municipios"></datalist><h3>Información complementaria</h3><div class="fields">${contact.slice(5).map(renderField).join('')}</div></fieldset></section>
     <section data-step="2" class="step" aria-labelledby="refsTitle" hidden><h2 id="refsTitle" tabindex="-1">Referencias familiares</h2><p class="subtitle">Este paso es opcional. Si decides incluirlas, asegúrate de contar con su autorización.</p><label class="check"><input type="checkbox" id="refAuthorized"><span>Confirmo que cuento con autorización de mis dos referencias familiares para compartir estos datos con FINSER PAY para revisar mi solicitud.</span></label><fieldset id="refs" class="ref-block" hidden disabled><fieldset><legend>Primera referencia</legend><div class="fields">${references.slice(0,3).map(renderField).join('')}</div></fieldset><fieldset><legend>Segunda referencia</legend><div class="fields">${references.slice(3).map(renderField).join('')}</div></fieldset></fieldset></section>
-    <section data-step="3" class="step" aria-labelledby="reviewTitle" hidden><h2 id="reviewTitle" tabindex="-1">¡Ya casi terminamos!</h2><p class="subtitle">Puedes revisar lo que completaste antes de enviarlo a FINSER PAY.</p><ul class="summary"><li><div><strong>Datos personales</strong><small>Información diligenciada</small></div><button class="edit" type="button" data-edit-step="0">Revisar</button></li><li><div><strong>Contacto y ubicación</strong><small>Información diligenciada</small></div><button class="edit" type="button" data-edit-step="1">Revisar</button></li><li><div><strong>Referencias familiares</strong><small id="referenceReview">Sin referencias adicionales</small></div><button class="edit" type="button" data-edit-step="2">Revisar</button></li></ul><label class="check"><input type="checkbox" id="holder" required><span>Declaro ser titular de los datos y autorizo guardarlos para revisar y completar mi solicitud existente. Entiendo que FINSER PAY comprobará mi identidad y los datos antes de usar la información.</span></label></section>
+    <section data-step="3" class="step" aria-labelledby="reviewTitle" hidden><h2 id="reviewTitle" tabindex="-1">¡Ya casi terminamos!</h2><p class="subtitle">Puedes revisar lo que completaste antes de enviarlo a FINSER PAY.</p><ul class="summary"><li><div><strong>Datos personales</strong><small>Información diligenciada</small></div><button class="edit" type="button" data-edit-step="0">Revisar</button></li><li><div><strong>Contacto y ubicación</strong><small>Información diligenciada</small></div><button class="edit" type="button" data-edit-step="1">Revisar</button></li><li><div><strong>Referencias familiares</strong><small id="referenceReview">Sin referencias adicionales</small></div><button class="edit" type="button" data-edit-step="2">Revisar</button></li></ul><label class="check"><input type="checkbox" id="holder" required><span>${holderDeclaration}</span></label></section>
     <p id="formMessage" class="form-message" role="alert" hidden></p><nav class="actions" aria-label="Navegación del formulario"><button id="previous" type="button" class="previous" disabled>Anterior</button><button id="next" type="button" class="primary">Continuar ${iconArrow}</button><button id="send" type="submit" class="primary" hidden><span>Enviar datos protegidos</span>${iconLock}</button></nav>
-  </form><noscript><p>Activa JavaScript para completar este formulario protegido.</p></noscript></article><p class="footer-note">${iconLock} FINSER PAY · <a href="https://finserpay.com/politica-privacidad" target="_blank" rel="noopener noreferrer">Tratamiento de datos</a></p></main><script nonce="${nonce}">const cityOptions=${cities};${clientScript}</script></body></html>`
+  </form><noscript><p>Activa JavaScript para completar este formulario protegido.</p></noscript></article><p class="footer-note">${iconLock} FINSER PAY · <a href="${privacyHref}" target="_blank" rel="noopener noreferrer">Tratamiento de datos</a></p></main><script nonce="${nonce}">const cityOptions=${cities};${script}</script></body></html>`
 }
