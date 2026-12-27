@@ -60,9 +60,26 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-consent-archive-schema.mjs \
   /app/scripts/movil-ai-mfin/activate-consent-archive.mjs \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
+  /app/scripts/movil-ai-mfin/install-holder-imei-status.mjs \
   /app/scripts/movil-ai-mfin/review-holder-record.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
-  /app/scripts/movil-ai-mfin/*.sql \
+  /app/scripts/movil-ai-mfin/callback-poll-schema.sql \
+  /app/scripts/movil-ai-mfin/capture-dispatch-schema.sql \
+  /app/scripts/movil-ai-mfin/capture-schema.sql \
+  /app/scripts/movil-ai-mfin/consent-archive-schema.sql \
+  /app/scripts/movil-ai-mfin/continuation-institutional-schema.sql \
+  /app/scripts/movil-ai-mfin/continuation-principal-guard.sql \
+  /app/scripts/movil-ai-mfin/continuation-schema.sql \
+  /app/scripts/movil-ai-mfin/holder-data-intake-schema.sql \
+  /app/scripts/movil-ai-mfin/holder-imei-status.sql \
+  /app/scripts/movil-ai-mfin/institutional-binding-schema.sql \
+  /app/scripts/movil-ai-mfin/institutional-installation-schema.sql \
+  /app/scripts/movil-ai-mfin/institutional-principal-issuer-schema.sql \
+  /app/scripts/movil-ai-mfin/institutional-principal-schema.sql \
+  /app/scripts/movil-ai-mfin/preexisting-institutional-schema.sql \
+  /app/scripts/movil-ai-mfin/preexisting-quote-provider-schema.sql \
+  /app/scripts/movil-ai-mfin/preexisting-reuse-consent-schema.sql \
+  /app/scripts/movil-ai-mfin/preinquiry-consent-schema.sql \
   ./scripts/movil-ai-mfin/
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./

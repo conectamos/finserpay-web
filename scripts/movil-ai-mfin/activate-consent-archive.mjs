@@ -42,7 +42,7 @@ export function verifyConsentArchiveActivationEnvironment(env){
 }
 
 /** Reproduce the exact checkout checks of the archive's institutional case reader using its existing login. */
-export async function verifyArchiveRuntimeTls({env,ownerUrl,tls,approved,createClient}){
+export async function verifyArchiveRuntimeTls({env,ownerUrl,tls,approved,createClient,readProbe}){
   let stage='configuration',client,transaction=false;
   try{
     const owner=new URL(ownerUrl),runtime=new URL(env.FINSER_MFIN_RUNTIME_DATABASE_URL),writer=new URL(env.FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL);
@@ -94,8 +94,9 @@ export async function verifyArchiveRuntimeTls({env,ownerUrl,tls,approved,createC
     if(!p||p.actorRef!==approved.actorRef||p.fingerprint!==approved.operatorFingerprint||p.scope?.role!=='seller'||
       ![p.scope.allyId,p.scope.sedeId,p.scope.userId,p.scope.sellerId].every(value=>Number.isSafeInteger(value)&&value>0)||
       typeof p.validUntil!=='string'||!Number.isFinite(Date.parse(p.validUntil))||new Date(p.validUntil).toISOString()!==p.validUntil||Date.parse(p.validUntil)<=Date.now())throw unavailable();
+    if(readProbe){stage='read-probe';if(await readProbe(client)!==true)throw unavailable();}
     await client.query('COMMIT');transaction=false;
-    return {verified:true,encrypted:true,roleVerified:true,rlsVerified:true,principalVerified:true};
+    return {verified:true,encrypted:true,roleVerified:true,rlsVerified:true,principalVerified:true,...(readProbe?{probeVerified:true}:{})};
   }catch{
     if(transaction)await client.query('ROLLBACK').catch(()=>{});
     throw new Error(`Verificación del lector institucional de archivo no acreditada (${stage}).`);
