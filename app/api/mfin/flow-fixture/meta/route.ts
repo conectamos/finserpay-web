@@ -6,5 +6,6 @@ export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
   const configuration = parseFixtureMetaConfiguration(process.env, new Date())
-  return createFixtureMetaFlowHandler({ configuration, getService: getFinserFlowFixtureService })(request)
+  return createFixtureMetaFlowHandler({ configuration, getService: getFinserFlowFixtureService,
+    reportAuthStage: stage => console.info(JSON.stringify({ event: 'finser_flow_fixture_auth', stage })) })(request)
 }

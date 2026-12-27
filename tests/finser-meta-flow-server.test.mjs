@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync } from 'node:crypto'
 import { createJiti } from 'jiti'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -39,6 +39,7 @@ function buildFixture() {
   let serviceCalls = 0
   let state = 'waiting'
   let submitted
+  const authStages = []
   const service = {
     async describeFlow(actual) { return actual === token ? { quote, status: state, basicFields } : null },
     async submitFlow(actual, input) {
@@ -48,11 +49,11 @@ function buildFixture() {
       return { status: state, secureToken: 'not-for-meta' }
     },
   }
-  const handler = createFixtureMetaFlowHandler({ configuration, getService: async () => { serviceCalls++; return service }, clock: () => now })
-  return { handler, get calls() { return serviceCalls }, get submitted() { return submitted } }
+  const handler = createFixtureMetaFlowHandler({ configuration, getService: async () => { serviceCalls++; return service }, clock: () => now, reportAuthStage: stage => authStages.push(stage) })
+  return { handler, authStages, get calls() { return serviceCalls }, get submitted() { return submitted } }
 }
 
-function encrypted(request, key = publicKey) { return encodeFlowLabRequest({ publicKey: key, appSecret, request }) }
+function encrypted(request, key = publicKey, includeTokenSignature = true) { return encodeFlowLabRequest({ publicKey: key, appSecret, request, includeTokenSignature }) }
 function http(wire, url = origin + fixtureMetaFlowPath, extraHeaders = {}, body = wire.rawBody) {
   return new Request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': wire.signature, ...extraHeaders }, body })
 }
@@ -66,8 +67,8 @@ function nextProxyRequest(path, body, extraHeaders = {}) {
   setRequestMeta(incoming, { initURL: `https://${hostname}:${port}${path}` })
   return NextRequestAdapter.fromNodeNextRequest(incoming, new AbortController().signal)
 }
-async function exchange(handler, request, url, headersOverride) {
-  const wire = encrypted(request)
+async function exchange(handler, request, url, headersOverride, includeTokenSignature = true) {
+  const wire = encrypted(request, publicKey, includeTokenSignature)
   const response = await handler(http(wire, url, headersOverride))
   return { response, plain: response.status === 200 ? decodeFlowLabResponse({ body: await response.text(), responseKey: wire.responseKey, responseIv: wire.responseIv }) : null }
 }
@@ -164,6 +165,52 @@ test('HMAC, ciphertext and signed token are verified before opening service', as
   assert.equal(fixture.calls, 0)
 })
 
+test('genuinely absent JWT is compatible with both Meta versions; malformed present JWT and bad outer HMAC never open storage', async () => {
+  for (const version of ['3.0', '4.0']) {
+    const fixture = buildFixture()
+    const action = { version, action: 'INIT', flow_token: token }
+    const legacyWire = encrypted(action, publicKey, false)
+    const invalidOuter = await fixture.handler(http(legacyWire, undefined, { 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) }))
+    assert.equal(invalidOuter.status, 432)
+    const malformedOuter = await fixture.handler(http(legacyWire, undefined, { 'X-Hub-Signature-256': 'malformed' }))
+    assert.equal(malformedOuter.status, 432)
+
+    const corrupt = JSON.parse(legacyWire.rawBody.toString())
+    const ciphertext = Buffer.from(corrupt.encrypted_flow_data, 'base64')
+    ciphertext[0] ^= 1
+    corrupt.encrypted_flow_data = ciphertext.toString('base64')
+    const tampered = Buffer.from(JSON.stringify(corrupt))
+    assert.equal((await fixture.handler(http({ ...legacyWire, rawBody: tampered }))).status, 432)
+    assert.equal((await fixture.handler(http({ ...legacyWire, rawBody: tampered, signature: flowLabHeaderSignature(appSecret, tampered) }))).status, 421)
+
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const payload = Buffer.from(JSON.stringify({ flow_token: 'x'.repeat(43) })).toString('base64url')
+    const wrongTokenJwt = `${header}.${payload}.${createHmac('sha256', appSecret).update(`${header}.${payload}`).digest('base64url')}`
+    for (const signature of [null, 1, {}, '', 'bad', wrongTokenJwt]) {
+      const wire = encrypted({ ...action, flow_token_signature: signature }, publicKey, false)
+      assert.equal((await fixture.handler(http(wire))).status, 432)
+    }
+    const malformedPing = encrypted({ version, action: 'ping', flow_token_signature: 'bad' }, publicKey, false)
+    assert.equal((await fixture.handler(http(malformedPing))).status, 432)
+    assert.equal(fixture.calls, 0)
+    assert.equal(fixture.submitted, undefined)
+
+    const unknown = await exchange(fixture.handler, { ...action, flow_token: 'x'.repeat(43) }, undefined, undefined, false)
+    assert.equal(unknown.response.status, 427)
+    assert.equal(fixture.calls, 1)
+    const accepted = await fixture.handler(http(legacyWire))
+    assert.equal(accepted.status, 200)
+    assert.equal(decodeFlowLabResponse({ body: await accepted.text(), responseKey: legacyWire.responseKey, responseIv: legacyWire.responseIv }).screen, 'QUOTE')
+    assert.equal(fixture.calls, 2)
+    assert.equal(fixture.submitted, undefined)
+    assert.equal(fixture.authStages.filter(stage => stage === 'outer-signature-invalid').length, 3)
+    assert.equal(fixture.authStages.filter(stage => stage === 'token-signature-invalid').length, 7)
+    assert.equal(fixture.authStages.filter(stage => stage === 'token-signature-absent').length, 2)
+    assert.equal(fixture.authStages.filter(stage => stage === 'token-scope-rejected').length, 1)
+    assert.ok(!JSON.stringify(fixture.authStages).includes(token))
+  }
+})
+
 test('body limits and invalid media types are rejected without parsing business input', async () => {
   const fixture = buildFixture()
   const wire = encrypted({ version: '3.0', action: 'ping' })
@@ -211,7 +258,7 @@ test('actual candidate route imports and closes by default without evaluating cr
   assert.equal(result.status, 404)
 })
 
-test('native endpoint integrates with the isolated persistent service and moves only fictitious missing fields', async () => {
+for (const mode of ['jwt-present', '3.0', '4.0']) test(`native endpoint (${mode}) integrates with the isolated persistent service and preserves scope, replay and missing fields`, async () => {
   const { createPersistentFinserFlowFixtureService, fixtureRequiredSample, FixtureError } = await jiti.import('../lib/finser-flow-fixture-service.ts')
   const { createMemoryFixtureStore } = await jiti.import('../lib/finser-flow-fixture-store.ts')
   const scope = { version: 1, fixtureOnly: true, caseRef: 'LAB-WF-ABCDEF123456', requestRef: 'LAB-FLOW-REQ-' + 'a'.repeat(32), recipientRef: 'LAB-RECIPIENT-' + 'b'.repeat(32) }
@@ -221,22 +268,33 @@ test('native endpoint integrates with the isolated persistent service and moves 
   const keys = { token: Buffer.alloc(32, 1), data: Buffer.alloc(32, 2), receipt: Buffer.alloc(32, 3) }
   const service = createPersistentFinserFlowFixtureService({ store, keys, allowedScope: scope, clock })
   const handler = createFixtureMetaFlowHandler({ configuration, getService: () => service, clock })
+  const nativeExchange = (endpoint, request) => exchange(endpoint, mode === 'jwt-present' ? request : { ...request, version: mode }, undefined, undefined, mode === 'jwt-present')
   const launch = await service.launch({ ...scope, expiresAt: '2026-12-27T06:20:00.000Z' })
   const flowToken = launch.flowToken
-  assert.equal((await exchange(handler, { version: '3.0', action: 'INIT', flow_token: 'x'.repeat(43) })).response.status, 427)
-  assert.equal((await exchange(handler, { version: '4.0', action: 'INIT', flow_token: flowToken })).plain.screen, 'QUOTE')
-  const basic = await exchange(handler, { version: '3.0', action: 'data_exchange', flow_token: flowToken, screen: 'QUOTE', data: { operation: 'confirm_quote', quoteId: launch.quote.id, decision: 'confirm' } })
+  const initial = await service.status(scope)
+  assert.equal((await nativeExchange(handler, { version: '3.0', action: 'INIT', flow_token: 'x'.repeat(43) })).response.status, 427)
+  assert.equal((await nativeExchange(handler, { version: '4.0', action: 'INIT', flow_token: flowToken })).plain.screen, 'QUOTE')
+  const basic = await nativeExchange(handler, { version: '3.0', action: 'data_exchange', flow_token: flowToken, screen: 'QUOTE', data: { operation: 'confirm_quote', quoteId: launch.quote.id, decision: 'confirm' } })
   assert.equal(basic.plain.data.showResidence, true)
   const input = { operation: 'submit_basic', quoteId: launch.quote.id, decision: 'confirm', consent: true, residenceConfirmed: true, clienteDepartamento: 'ANTIOQUIA', clienteCiudad: 'Medellín' }
-  const invalid = await exchange(handler, { version: '4.0', action: 'data_exchange', flow_token: flowToken, screen: 'BASIC', data: { ...input, clienteCiudad: 'Bello' } })
+  const request = { version: '4.0', action: 'data_exchange', flow_token: flowToken, screen: 'BASIC', data: input }
+  const wire = encrypted(mode === 'jwt-present' ? request : { ...request, version: mode }, publicKey, mode === 'jwt-present')
+  assert.equal((await handler(http(wire, undefined, { 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) }))).status, 432)
+  const invalid = await nativeExchange(handler, { ...request, data: { ...input, clienteCiudad: 'Bello' } })
   assert.equal(invalid.plain.screen, 'BASIC')
   assert.equal(typeof invalid.plain.data.error_message, 'string')
-  const accepted = await exchange(handler, { version: '4.0', action: 'data_exchange', flow_token: flowToken, screen: 'BASIC', data: input })
+  assert.deepEqual(await service.status(scope), initial)
+  const accepted = await nativeExchange(handler, request)
   assert.deepEqual(accepted.plain, { screen: 'SUCCESS', data: { extension_message_response: { params: { flow_token: flowToken, status: 'received' } } } })
   // The secure token is available exclusively to FINSER's authenticated fixture status method.
   const partial = await service.status(scope)
   assert.equal(partial.receivedCount, 4)
   assert.equal(partial.remainingCount, 10)
+  const replay = await nativeExchange(handler, request)
+  assert.deepEqual(replay.plain, accepted.plain)
+  const conflict = await nativeExchange(handler, { ...request, data: { ...input, contact: 'llamada' } })
+  assert.equal(conflict.plain.screen, 'BASIC')
+  assert.deepEqual(await service.status(scope), partial)
   const protectedDescription = await service.describeFinser(partial.secureToken)
   assert.equal(protectedDescription.fields.length, 10)
   assert.ok(!protectedDescription.fields.some(field => ['clienteDepartamento', 'clienteCiudad', 'clientePrimerNombre', 'clienteCorreo'].includes(field.name)))
@@ -248,9 +306,9 @@ test('native endpoint integrates with the isolated persistent service and moves 
   assert.equal(final.saleClosed, false)
   assert.equal(final.secureToken, undefined)
   simulatedNow = new Date('2026-12-27T06:20:00.000Z')
-  assert.equal((await exchange(handler, { version: '3.0', action: 'INIT', flow_token: flowToken })).response.status, 427)
+  assert.equal((await nativeExchange(handler, { version: '3.0', action: 'INIT', flow_token: flowToken })).response.status, 427)
   const unavailable = createFixtureMetaFlowHandler({ configuration, clock, getService: () => ({ describeFlow: () => { throw new FixtureError('unavailable') }, submitFlow: () => null }) })
-  assert.equal((await exchange(unavailable, { version: '4.0', action: 'INIT', flow_token: flowToken })).response.status, 503)
+  assert.equal((await nativeExchange(unavailable, { version: '4.0', action: 'INIT', flow_token: flowToken })).response.status, 503)
 })
 
 test('the isolated fixture asset allows only selected synthetic residence, without free-text fields', () => {

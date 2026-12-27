@@ -16,6 +16,7 @@ type Secret = string | Uint8Array
 type Key = string | KeyObject
 type FlowRequestHandler = (request: FlowRequest) => FlowResponse | Promise<FlowResponse>
 type FlowHttpResult = { status: number; contentType: 'text/plain'; body: string }
+export type FlowFixtureAuthStage = 'outer-signature-invalid' | 'token-signature-invalid' | 'token-signature-absent' | 'token-signature-valid' | 'token-scope-rejected'
 
 const maximumBodyBytes = 64 * 1024
 const maximumTokenLength = 256
@@ -61,12 +62,12 @@ function validateRequest(value: unknown): asserts value is FlowRequest {
   if (!isRecord(value) || !exactKeys(value, ['version', 'action', 'screen', 'flow_token', 'flow_token_signature', 'data']) ||
       (value.version !== '3.0' && value.version !== '4.0') ||
       typeof value.action !== 'string' || !['INIT', 'BACK', 'data_exchange', 'ping'].includes(value.action)) throw new FlowLabRequestError()
+  if (Object.hasOwn(value, 'flow_token_signature') && typeof value.flow_token_signature !== 'string') throw new FlowLabRequestError(432)
   if (value.action === 'ping') return
   if (!validToken(value.flow_token)) throw new FlowLabRequestError(427)
-  if (typeof value.flow_token_signature !== 'string') throw new FlowLabRequestError(432)
   if ((value.screen !== undefined && typeof value.screen !== 'string') ||
       (value.data !== undefined && !isRecord(value.data))) throw new FlowLabRequestError()
-  // Meta's error notification example can omit `screen`; it must still be encrypted and JWT authenticated.
+  // Meta's error notification can omit `screen`; it must still pass raw request authentication and decryption.
   if (value.action === 'data_exchange' && (!isRecord(value.data) || (!value.screen && typeof value.data.error !== 'string'))) throw new FlowLabRequestError()
 }
 
@@ -109,11 +110,11 @@ function signedFlowToken(token: string, secret: Secret) {
 }
 
 // Synthetic client reproduces the wire format of Meta without calling its services.
-export function encodeFlowLabRequest(options: { publicKey: Key; appSecret: Secret; request: FlowRequest }) {
+export function encodeFlowLabRequest(options: { publicKey: Key; appSecret: Secret; request: FlowRequest; includeTokenSignature?: boolean }) {
   const aesKey = randomBytes(16)
   const iv = randomBytes(16)
   const request = { ...options.request }
-  if (request.flow_token && request.flow_token_signature === undefined) request.flow_token_signature = signedFlowToken(request.flow_token, options.appSecret)
+  if (options.includeTokenSignature !== false && request.flow_token && request.flow_token_signature === undefined) request.flow_token_signature = signedFlowToken(request.flow_token, options.appSecret)
   const encryptedKey = publicEncrypt({ key: options.publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, aesKey)
   const rawBody = Buffer.from(JSON.stringify({
     encrypted_aes_key: encryptedKey.toString('base64'),
@@ -129,14 +130,22 @@ export function decodeFlowLabResponse(options: { body: string; responseKey: Buff
   return value as FlowResponse
 }
 
-export function createFlowLabTransport(options: { privateKey: Key; appSecret: Secret; handle: FlowRequestHandler }) {
+export function createFlowLabTransport(options: { privateKey: Key; appSecret: Secret; handle: FlowRequestHandler; reportAuthStage?: (stage: FlowFixtureAuthStage) => void }) {
   const fail = (status: number): FlowHttpResult => ({ status, contentType: 'text/plain', body: '' })
+  function report(stage: FlowFixtureAuthStage) {
+    // Only closed, non-identifying stage values are reported. Diagnostics must
+    // never change the result or include an exception, signature or token.
+    try { options.reportAuthStage?.(stage) } catch { /* Best-effort diagnostic. */ }
+  }
   return {
     async receive(rawBody: Uint8Array, signature: string | null): Promise<FlowHttpResult> {
       if (rawBody.length > maximumBodyBytes) return fail(413)
       // Always authenticate the original bytes, before parsing or decrypting.
       if (typeof signature !== 'string' || !/^sha256=[a-f0-9]{64}$/.test(signature) ||
-          !sameBytes(Buffer.from(signature, 'utf8'), Buffer.from(flowLabHeaderSignature(options.appSecret, rawBody), 'utf8'))) return fail(432)
+          !sameBytes(Buffer.from(signature, 'utf8'), Buffer.from(flowLabHeaderSignature(options.appSecret, rawBody), 'utf8'))) {
+        report('outer-signature-invalid')
+        return fail(432)
+      }
       let aesKey: Buffer, iv: Buffer, value: unknown
       try {
         const body = json(rawBody)
@@ -147,14 +156,29 @@ export function createFlowLabTransport(options: { privateKey: Key; appSecret: Se
       } catch { return fail(421) }
       try {
         validateRequest(value)
-        if (value.action !== 'ping' && !validTokenSignature(value.flow_token!, value.flow_token_signature!, options.appSecret)) return fail(432)
+        // Meta documents flow_token_signature as an optional additional
+        // verification. The mandatory outer HMAC and the scoped, expiring
+        // provisioned token still secure a request with genuinely absent JWT.
+        if (Object.hasOwn(value, 'flow_token_signature')) {
+          if (!validToken(value.flow_token) || typeof value.flow_token_signature !== 'string' ||
+              !validTokenSignature(value.flow_token, value.flow_token_signature, options.appSecret)) {
+            report('token-signature-invalid')
+            return fail(432)
+          }
+          report('token-signature-valid')
+        } else if (value.action !== 'ping') report('token-signature-absent')
         // Error notifications are acknowledged without re-executing any business action.
         let response: FlowResponse
         if (value.action === 'ping') response = { data: { status: 'active' } }
         else if (value.data && typeof value.data.error === 'string') response = { data: { acknowledged: true } }
         else response = await options.handle(value)
         return { status: 200, contentType: 'text/plain', body: encrypt(response, aesKey, responseVector(iv)).toString('base64') }
-      } catch (error) { return fail(error instanceof FlowLabRequestError ? error.status : 500) }
+      } catch (error) {
+        const status = error instanceof FlowLabRequestError ? error.status : 500
+        if (status === 432) report('token-signature-invalid')
+        if (status === 427) report('token-scope-rejected')
+        return fail(status)
+      }
     },
   }
 }

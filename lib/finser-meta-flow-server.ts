@@ -1,7 +1,7 @@
 import { inspectFixtureMetaConfiguration, type FixtureEnvironment, type FixtureMetaConfiguration } from '../scripts/movil-ai-mfin/fixture-flow-config.mjs'
 import { FixtureError } from './finser-flow-fixture-service'
 import { fixtureRequestOrigin } from './finser-flow-fixture-institution'
-import { createFlowLabTransport, createNativeFlowLabHandler, FlowLabRequestError } from './finser-flow-fixture-transport'
+import { createFlowLabTransport, createNativeFlowLabHandler, FlowLabRequestError, type FlowFixtureAuthStage } from './finser-flow-fixture-transport'
 import type { NativeFlowSubmission } from './finser-flow-fixture-transport'
 
 export const fixtureMetaFlowPath = '/api/mfin/flow-fixture/meta'
@@ -83,11 +83,15 @@ export function createFixtureMetaFlowHandler(options: {
   configuration: FixtureMetaConfiguration | null
   getService: () => FixtureMetaService | null | Promise<FixtureMetaService | null>
   clock?: () => Date
+  reportAuthStage?: (stage: FlowFixtureAuthStage) => void
 }) {
   const config = options.configuration
   const clock = options.clock ?? (() => new Date())
-  const transport = config ? createFlowLabTransport({ privateKey: config.privateKey, appSecret: config.appSecret, handle: async request => {
-    // This callback is reachable only after signature, encryption, JWT and strict envelope validation.
+  function report(stage: FlowFixtureAuthStage) {
+    try { options.reportAuthStage?.(stage) } catch { /* Best-effort diagnostic. */ }
+  }
+  const transport = config ? createFlowLabTransport({ privateKey: config.privateKey, appSecret: config.appSecret, reportAuthStage: report, handle: async request => {
+    // Reachable only after HMAC, decryption, strict envelope validation and verification of any present JWT.
     const service = await Promise.resolve().then(options.getService).catch(() => { throw new FlowLabRequestError(503) })
     if (!service) throw new FlowLabRequestError(503)
     const handler = createNativeFlowLabHandler({ describe: token => describeToken(service, token), submit: (token, input) => submitToken(service, token, input) })
@@ -99,7 +103,10 @@ export function createFixtureMetaFlowHandler(options: {
     const contentEncoding = request.headers.get('content-encoding')
     if (contentEncoding !== null && contentEncoding.toLowerCase() !== 'identity') return deny(400)
     const signature = request.headers.get('x-hub-signature-256')
-    if (signature === null || !/^sha256=[a-f0-9]{64}$/.test(signature)) return deny(432)
+    if (signature === null || !/^sha256=[a-f0-9]{64}$/.test(signature)) {
+      report('outer-signature-invalid')
+      return deny(432)
+    }
     try {
       const body = await boundedBody(request)
       const result = await transport.receive(body, signature)
