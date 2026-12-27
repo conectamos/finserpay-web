@@ -91,6 +91,44 @@ test('post-release parsing errors identify only their exact format stage, before
     {createClient:()=>{calls++;throw Error(marker)}}),/\(fixture-url-format\)/)
   assert.equal(calls,0)
 })
+test('missing runner SQL stops both installation modes before any PostgreSQL client or DDL',async()=>{
+  const current=Date.now()
+  const pem=rootCertificates.find(value=>{
+    const c=new X509Certificate(value)
+    return c.ca&&c.verify(c.publicKey)&&Date.parse(c.validFrom)<=current&&current<Date.parse(c.validTo)
+  })
+  assert.ok(pem)
+  const pin=new X509Certificate(pem).fingerprint256.replaceAll(':','').toLowerCase(),password=Buffer.alloc(32,8).toString('base64url')
+  const env={...releaseConditions,
+    [prefix+'EXPIRES_AT']:new Date(current+3600_000).toISOString(),
+    [prefix+'CASE_REF']:fixtureScope.caseRef,[prefix+'REQUEST_REF']:fixtureScope.requestRef,[prefix+'RECIPIENT_REF']:fixtureScope.recipientRef,
+    DATABASE_URL:'postgresql://fixture_admin:synthetic@postgres.railway.internal:5432/railway',
+    [prefix+'DATABASE_MODE']:'scoped-schema',[prefix+'DATABASE_NAME']:'railway',[prefix+'DATABASE_HOST']:'postgres.railway.internal',
+    FINSER_MFIN_EXPECTED_PG_CA_SHA256:pin,FINSER_MFIN_PG_CA_PEM:pem,[prefix+'PG_CA_SHA256']:pin,[prefix+'PG_CA_PEM']:pem,
+  }
+  let connections=0
+  const calls=[]
+  for(const [mode,databaseName,schemaName] of [
+    ['scoped-schema','railway','finser-flow-fixture-scoped.sql'],
+    ['dedicated-database','finser_flow_fixture_lab','finser-flow-fixture.sql'],
+  ]){
+    const configured={...env,[prefix+'DATABASE_MODE']:mode,
+      [prefix+'DATABASE_URL']:'postgresql://finser_flow_fixture_runtime:'+password+'@postgres.railway.internal:5432/'+databaseName}
+    await assert.rejects(prepareFlowFixtureFromRailway(configured,{
+      createClient:()=>{connections++;throw Error('unexpected-client')},
+      readSchemaFile:async url=>{
+        calls.push(url.pathname.split('/').pop())
+        throw Object.assign(Error('synthetic-private-file-path-marker'),{code:'ENOENT'})
+      },
+    }),error=>{
+      assert.equal(error.message,'Instalación aislada de WhatsApp Flows no acreditada (schema-file).')
+      assert.ok(!error.message.includes('synthetic-private-file-path-marker'))
+      return true
+    })
+    assert.equal(calls.at(-1),schemaName)
+  }
+  assert.equal(connections,0)
+})
 test('scoped schema refuses inherited PUBLIC app grants and rolls back all new roles/schema, then installs exact FORCE RLS in disposable PostgreSQL',async t=>{
   const db=new PGlite();t.after(()=>db.close())
   const query=(sql,args)=>db.query(sql,args)

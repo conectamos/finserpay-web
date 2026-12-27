@@ -11,6 +11,11 @@ function localDependencies(file) {
   const dependencies = new Set();
   const source = ts.createSourceFile(file, readFileSync(new URL(file, root), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const add = value => {
+    if (value && ts.isConditionalExpression(value)) {
+      add(value.whenTrue);
+      add(value.whenFalse);
+      return;
+    }
     if (value && ts.isStringLiteralLike(value) && value.text.startsWith(".")) {
       dependencies.add(path.posix.normalize(path.posix.join(path.posix.dirname(file), value.text)));
     }
@@ -38,6 +43,21 @@ test("Railway runner packages predeploy and every transitive local import and SQ
   }
   const missing = [...visited].filter(file => !runnerPackagesFile(dockerfile, file));
   assert.deepEqual(missing, [], "Predeploy dependencies missing from the production Docker image: " + missing.join(", "));
+});
+
+test("WhatsApp Flow installer and both conditional schema assets are copied into the runner", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  const installer = "scripts/movil-ai-mfin/install-flow-fixture.mjs";
+  const schemas = [
+    "sql/finser-flow-fixture.sql",
+    "sql/finser-flow-fixture-scoped.sql",
+  ];
+  assert.equal(runnerPackagesFile(dockerfile, installer), true);
+  const dependencies = localDependencies(installer);
+  for (const schema of schemas) {
+    assert.ok(dependencies.has(schema), schema);
+    assert.equal(runnerPackagesFile(dockerfile, schema), true, schema);
+  }
 });
 
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {

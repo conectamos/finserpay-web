@@ -61,6 +61,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/activate-consent-archive.mjs \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
   /app/scripts/movil-ai-mfin/install-holder-imei-status.mjs \
+  /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \
   /app/scripts/movil-ai-mfin/review-holder-record.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
   /app/scripts/movil-ai-mfin/callback-poll-schema.sql \
@@ -81,6 +82,10 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/preexisting-reuse-consent-schema.sql \
   /app/scripts/movil-ai-mfin/preinquiry-consent-schema.sql \
   ./scripts/movil-ai-mfin/
+COPY --from=builder \
+  /app/sql/finser-flow-fixture.sql \
+  /app/sql/finser-flow-fixture-scoped.sql \
+  ./sql/
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next/standalone ./
 COPY --from=prisma-deps /app/node_modules/ ./node_modules/

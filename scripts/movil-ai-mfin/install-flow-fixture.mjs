@@ -230,11 +230,12 @@ export async function installScopedFixture(client,release,sql,manifest){
     await client.query('COMMIT')
   }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error}
 }
-export async function prepareFlowFixtureFromRailway(env=process.env,{createClient}={}){
+export async function prepareFlowFixtureFromRailway(env=process.env,{createClient,readSchemaFile=readFile}={}){
   let primary,fixtureAdmin,runtime,bootstrap,stage='release'
   try{
     const release=verifyFixtureRelease(env)
-    let sql=(await readFile(new URL(release.scoped?'../../sql/finser-flow-fixture-scoped.sql':'../../sql/finser-flow-fixture.sql',import.meta.url),'utf8')).replace(/^\uFEFF/,'').replace(/\r\n/g,'\n')
+    stage='schema-file'
+    let sql=(await readSchemaFile(new URL(release.scoped?'../../sql/finser-flow-fixture-scoped.sql':'../../sql/finser-flow-fixture.sql',import.meta.url),'utf8')).replace(/^\uFEFF/,'').replace(/\r\n/g,'\n')
     if(release.scoped)sql=sql.replaceAll('__DATABASE__',release.database).replaceAll('__CASE__',release.scope.caseRef).replaceAll('__REQUEST__',release.scope.requestRef).replaceAll('__RECIPIENT__',release.scope.recipientRef)
     const manifest=sha(sql)
     if(!createClient){const {Client}=(await import('pg')).default;createClient=settings=>new Client(settings)}
