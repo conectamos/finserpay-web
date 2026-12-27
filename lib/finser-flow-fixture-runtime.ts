@@ -1,14 +1,11 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import { Pool } from 'pg'
+import { fixtureKey } from '../scripts/movil-ai-mfin/fixture-flow-config.mjs'
 import { createPersistentFinserFlowFixtureService, fixtureScope, type FinserFlowFixtureService } from './finser-flow-fixture-service'
 import { createPgFixtureStore, FIXTURE_DATABASE, FIXTURE_ROLE } from './finser-flow-fixture-store'
 
 const prefix='FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_'
 type Environment=Record<string,string|undefined>
-function key(raw:string|undefined){
-  if(!raw||!/^[-_A-Za-z0-9]{43}$/.test(raw))return null
-  const bytes=Buffer.from(raw,'base64url');return bytes.length===32&&bytes.toString('base64url')===raw&&!bytes.every(b=>b===0)?bytes:null
-}
 export function parseFixtureDatabaseConfiguration(env:Environment,now:Date){
   if(env[prefix+'ENABLED']!=='true'||env[prefix+'APPROVED']!=='true'||env[prefix+'ORIGIN']!=='https://finserpay.com')return null
   try{
@@ -28,7 +25,7 @@ export function parseFixtureDatabaseConfiguration(env:Environment,now:Date){
       Date.parse(certificate.validFrom)>now.getTime()||Date.parse(certificate.validTo)<=now.getTime()||
       !/^[a-f0-9]{64}$/.test(expected)||createHash('sha256').update(certificate.raw).digest('hex')!==expected||
       ca.replace(/\r\n/g,'\n').trim()!==certificate.toString().trim())return null
-    const token=key(env[prefix+'TOKEN_KEY']),data=key(env[prefix+'DATA_KEY']),receipt=key(env[prefix+'RECEIPT_KEY'])
+    const token=fixtureKey(env[prefix+'TOKEN_KEY']),data=fixtureKey(env[prefix+'DATA_KEY']),receipt=fixtureKey(env[prefix+'RECEIPT_KEY'])
     if(!token||!data||!receipt||new Set([token.toString('hex'),data.toString('hex'),receipt.toString('hex')]).size!==3)return null
     return {scope,keys:{token,data,receipt},expiresAt,store:{database,scoped},pg:{host:url.hostname,port:url.port?Number(url.port):5432,database,user:FIXTURE_ROLE,password:decodeURIComponent(url.password),ssl:{ca:certificate.toString(),rejectUnauthorized:true},max:2,connectionTimeoutMillis:3000,statement_timeout:4000,query_timeout:5000,application_name:'finser-flow-fixture'}}
   }catch{return null}

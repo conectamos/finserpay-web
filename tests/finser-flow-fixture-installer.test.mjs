@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createHash,randomBytes,X509Certificate} from 'node:crypto'
+import {createHash,generateKeyPairSync,randomBytes,X509Certificate} from 'node:crypto'
 import {rootCertificates} from 'node:tls'
 import {readFileSync} from 'node:fs'
 import {PGlite} from '@electric-sql/pglite'
@@ -45,6 +45,44 @@ test('release diagnosis reports malformed, base, mismatched and missing conditio
   assert.deepEqual(base.failedChecks,['release-commit-not-base','release-commit-match'])
   const blocked=diagnoseFixtureRelease({...releaseConditions,FINSER_MFIN_PREEXISTING_RETURN_ENABLED:'0'})
   assert.deepEqual(blocked.blockingFlags,['FINSER_MFIN_PREEXISTING_RETURN_ENABLED'])
+})
+
+test('active release preflight checks the same Meta config and seven distinct fixture keys before any database access',async()=>{
+  const marker='sensitive-fictitious-invalid-value'
+  const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048})
+  const now=new Date()
+  const env={...releaseConditions,[prefix+'INSTALL_ENABLED']:'false',[prefix+'ENABLED']:'true',[prefix+'APPROVED']:'true',[prefix+'INSTITUTION_ENABLED']:'true',
+    [prefix+'ORIGIN']:'https://finserpay.com',[prefix+'EXPIRES_AT']:new Date(now.getTime()+3600_000).toISOString(),
+    [prefix+'META_APP_ID']:'1128613623424831',WHATSAPP_ATTENTION_APP_SECRET:'1'.repeat(32),[prefix+'APP_SECRET']:'${{WHATSAPP_ATTENTION_APP_SECRET}}',
+    [prefix+'PRIVATE_KEY_PEM']:privateKey.export({type:'pkcs8',format:'pem'}),
+    [prefix+'PUBLIC_KEY_SHA256']:createHash('sha256').update(publicKey.export({type:'spki',format:'der'})).digest('hex'),
+  }
+  const names=['TOKEN','DATA','RECEIPT','PROVISION_REQUEST','PROVISION_RECEIPT','STATUS_REQUEST','STATUS_RECEIPT']
+  for(const [index,name] of names.entries()){
+    env[prefix+name+'_KEY']=Buffer.alloc(32,index+1).toString('base64url')
+    if(index>=3)env[prefix+name+'_KEY_ID']='fixture-'+name
+  }
+  // Valid configuration reaches the existing scope gate: no real database is configured.
+  assert.throws(()=>verifyFixtureRelease(env,now),/\(scope\)/)
+  const scenarios=[
+    ['meta-app',{[prefix+'META_APP_ID']:marker}],
+    ['meta-secret',{WHATSAPP_ATTENTION_APP_SECRET:marker}],
+    ['meta-secret',{[prefix+'APP_SECRET']:'2'.repeat(32)}],
+    ['meta-secret',{[prefix+'APP_SECRET']:'${{Other.WRONG_SECRET}}'}],
+    ['meta-key',{[prefix+'PRIVATE_KEY_PEM']:marker}],
+    ['meta-key-pin',{[prefix+'PUBLIC_KEY_SHA256']:'a'.repeat(64)}],
+    ['runtime-key',{[prefix+'TOKEN_KEY']:marker}],
+    ['institution-key-id',{[prefix+'STATUS_REQUEST_KEY_ID']:marker+'\n'}],
+    ['institution-key',{[prefix+'STATUS_RECEIPT_KEY']:marker}],
+    ['reused-key',{[prefix+'STATUS_RECEIPT_KEY']:env[prefix+'TOKEN_KEY']}],
+  ]
+  for(const [stage,change] of scenarios)assert.throws(()=>verifyFixtureRelease({...env,...change},now),error=>{
+    assert.equal(error.message,'Instalación aislada de WhatsApp Flows no acreditada ('+stage+').')
+    assert.ok(!error.message.includes(marker));return true
+  })
+  let connections=0
+  await assert.rejects(prepareFlowFixtureFromRailway({...env,[prefix+'APP_SECRET']:marker},{createClient:()=>{connections++;throw Error(marker)}}),/\(meta-secret\)/)
+  assert.equal(connections,0)
 })
 test('post-release parsing errors identify only their exact format stage, before PostgreSQL access',async()=>{
   // A public CA bundled in Node is sufficient for parser tests. This fixture

@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { FixtureError, fixtureScope, parseFixtureProvision, type FinserFlowFixtureService } from './finser-flow-fixture-service'
+import { fixtureKey } from '../scripts/movil-ai-mfin/fixture-flow-config.mjs'
 
 export const fixtureInstitutionPaths={provision:'/api/mfin/flow-fixture/provision',status:'/api/mfin/flow-fixture/status'} as const
 export const fixtureInstitutionChannels={
@@ -38,9 +39,17 @@ const secureHeaders={'cache-control':'private, no-store, max-age=0','referrer-po
 export function fixtureRequestOrigin(request:Request,path:string){
   try{
     const url=new URL(request.url),host=request.headers.get('host'),forwardedHost=request.headers.get('x-forwarded-host'),proto=request.headers.get('x-forwarded-proto')
-    return request.method==='POST'&&url.pathname===path&&!url.search&&!url.hash&&!url.username&&!url.password&&
-      (host===null||host==='finserpay.com')&&(forwardedHost===null||forwardedHost==='finserpay.com')&&(proto===null||proto==='https')&&
-      (url.origin==='https://finserpay.com'||url.protocol==='http:'&&host==='finserpay.com'&&proto==='https')
+    if(request.method!=='POST'||url.pathname!==path||url.search||url.hash||url.username||url.password||
+      (host!==null&&host!=='finserpay.com')||(forwardedHost!==null&&forwardedHost!=='finserpay.com')||(proto!==null&&proto!=='https'))return false
+    if(url.origin==='https://finserpay.com')return true
+
+    // Next standalone constructs the URL from its own listener and the
+    // forwarded protocol after Railway terminates TLS. Neither an arbitrary
+    // internal hostname nor a proxy header alone proves the public origin.
+    const listenerHost=process.env.HOSTNAME??'0.0.0.0',listenerPort=process.env.PORT??'3000'
+    if(!/^[A-Za-z0-9.-]+$/.test(listenerHost)||!/^[1-9][0-9]{0,4}$/.test(listenerPort)||Number(listenerPort)>65535)return false
+    return (url.protocol==='http:'||url.protocol==='https:')&&url.hostname===listenerHost.toLowerCase()&&url.port===listenerPort&&
+      host==='finserpay.com'&&proto==='https'
   }catch{return false}
 }
 export async function readFixtureBody(request:Request){
@@ -78,9 +87,8 @@ export function parseFixtureInstitutionKeys(operation:Operation,env:Record<strin
   const keys:FixtureEnvelopeKey[]=[]
   for(let i=0;i<names.length;i++){
     const id=env[prefix+names[i]+'_KEY_ID'],raw=env[prefix+names[i]+'_KEY']
-    if(!id||!keyPattern.test(id)||!raw||!/^[-_A-Za-z0-9]{43}$/.test(raw))return null
-    const key=Buffer.from(raw,'base64url')
-    if(key.length!==32||key.toString('base64url')!==raw||key.every(byte=>byte===0))return null
+    const key=fixtureKey(raw)
+    if(!id||!keyPattern.test(id)||!key)return null
     keys.push({channel:channels[i],id,key})
   }
   if(new Set(keys.map(entry=>entry.id)).size!==4||new Set(keys.map(entry=>entry.key.toString('hex'))).size!==4)return null

@@ -62,6 +62,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
   /app/scripts/movil-ai-mfin/install-holder-imei-status.mjs \
   /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \
+  /app/scripts/movil-ai-mfin/fixture-flow-config.mjs \
   /app/scripts/movil-ai-mfin/review-holder-record.mjs \
   /app/scripts/movil-ai-mfin/provision-database-logins.mjs \
   /app/scripts/movil-ai-mfin/callback-poll-schema.sql \

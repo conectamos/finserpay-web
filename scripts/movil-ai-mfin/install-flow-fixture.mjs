@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises'
 import {checkServerIdentity} from 'node:tls'
 import {normalizeCaFingerprint,openVerifiedDatabaseTls} from './database-ca.mjs'
 import {createScramVerifier} from './provision-database-logins.mjs'
+import {inspectFixtureMetaConfiguration,inspectFixtureOperationalKeys} from './fixture-flow-config.mjs'
 
 const prefix='FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_'
 const parent='1922cd4b0db3e2cd296d939742880aa1587508fb'
@@ -59,6 +60,12 @@ export function verifyFixtureRelease(env,now=new Date()){
   if(installing&&(enabled||approved||institution)||enabled!==approved||!enabled&&institution)throw fail('gates')
   const expiresAt=env[prefix+'EXPIRES_AT'],until=Date.parse(expiresAt??'')
   if(!Number.isFinite(until)||new Date(until).toISOString()!==expiresAt||until<=now.getTime()||until-now.getTime()>86400_000)throw fail('expiry')
+  if(enabled){
+    const meta=inspectFixtureMetaConfiguration(env,now)
+    if(!meta.configuration)throw fail(meta.reason)
+    const keys=inspectFixtureOperationalKeys(env,institution)
+    if(keys!=='verified')throw fail(keys)
+  }
   if(!/^LAB-WF-[A-F0-9]{12}$/.test(env[prefix+'CASE_REF']??'')||!/^LAB-FLOW-REQ-[a-f0-9]{32}$/.test(env[prefix+'REQUEST_REF']??'')||
     !/^LAB-RECIPIENT-[a-f0-9]{32}$/.test(env[prefix+'RECIPIENT_REF']??''))throw fail('scope')
   const source=parseReleaseValue('source-url-format',()=>new URL(env.DATABASE_URL))
@@ -255,7 +262,7 @@ export async function prepareFlowFixtureFromRailway(env=process.env,{createClien
       const {rows:[effective]}=await runtime.query("SELECT current_user AS role,session_user AS session_role,row_security_active('flow_fixture.fixture_case') AS rls,(SELECT count(*)::int FROM flow_fixture.fixture_case) AS count")
       await runtime.query('COMMIT')
       if(effective?.role!==group||effective.session_role!==login||effective.rls!==true||effective.count!==count)throw fail('runtime-scoped')
-      const report={gate:'whatsapp-flow-fixture-scoped-only',verified:true,installed:!result.existing,enabled:release.enabled,caVerified:true,encrypted:true,isolatedRole:true,forceRls:true,fixtureRows:count,schemaManifest:manifest,creditQueries:0}
+      const report={gate:'whatsapp-flow-fixture-scoped-only',verified:true,installed:!result.existing,enabled:release.enabled,metaConfiguration:release.enabled?'verified':'disabled',runtimeKeys:release.enabled?'verified':'disabled',caVerified:true,encrypted:true,isolatedRole:true,forceRls:true,fixtureRows:count,schemaManifest:manifest,creditQueries:0}
       console.log(JSON.stringify(report));return report
     }
     stage='cluster-preflight';await primary.query('BEGIN READ ONLY')
@@ -281,7 +288,7 @@ export async function prepareFlowFixtureFromRailway(env=process.env,{createClien
     const rows=(await runtime.query('SELECT count(*)::int AS count FROM flow_fixture.fixture_case')).rows
     await runtime.query('COMMIT')
     if(rows.length!==1||rows[0].count!==count)throw fail('runtime-count')
-    const report={gate:'whatsapp-flow-fixture-only',verified:true,installed:!result.existing,enabled:release.enabled,caVerified:true,encrypted:true,isolatedRole:true,fixtureRows:count,schemaManifest:manifest,creditQueries:0}
+    const report={gate:'whatsapp-flow-fixture-only',verified:true,installed:!result.existing,enabled:release.enabled,metaConfiguration:release.enabled?'verified':'disabled',runtimeKeys:release.enabled?'verified':'disabled',caVerified:true,encrypted:true,isolatedRole:true,fixtureRows:count,schemaManifest:manifest,creditQueries:0}
     console.log(JSON.stringify(report));return report
   }catch(error){
     if(error instanceof FixtureReleaseDiagnostic)throw error

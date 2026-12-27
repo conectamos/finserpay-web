@@ -1,13 +1,11 @@
-import { createHash, createPrivateKey, createPublicKey, type KeyObject } from 'node:crypto'
+import { inspectFixtureMetaConfiguration, type FixtureEnvironment, type FixtureMetaConfiguration } from '../scripts/movil-ai-mfin/fixture-flow-config.mjs'
 import { FixtureError } from './finser-flow-fixture-service'
+import { fixtureRequestOrigin } from './finser-flow-fixture-institution'
 import { createFlowLabTransport, createNativeFlowLabHandler, FlowLabRequestError } from './finser-flow-fixture-transport'
 import type { NativeFlowSubmission } from './finser-flow-fixture-transport'
 
 export const fixtureMetaFlowPath = '/api/mfin/flow-fixture/meta'
-const officialOrigin = 'https://finserpay.com'
 const maximumBodyBytes = 64 * 1024
-const maximumActivationMs = 24 * 60 * 60 * 1000
-const prefix = 'FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_'
 const headers = {
   'Cache-Control': 'private, no-store, max-age=0',
   'Content-Type': 'text/plain',
@@ -48,47 +46,11 @@ function submitToken(service: FixtureMetaService, token: string, input: NativeFl
   })
 }
 
-type FixtureEnvironment = Record<string, string | undefined>
-type Configuration = { origin: string; expiresAtMs: number; appSecret: string; privateKey: KeyObject }
-
-export function parseFixtureMetaConfiguration(env: FixtureEnvironment, now: Date): Configuration | null {
-  if (env[`${prefix}ENABLED`] !== 'true' || env[`${prefix}APPROVED`] !== 'true') return null
-  const origin = env[`${prefix}ORIGIN`]
-  const expiresAt = env[`${prefix}EXPIRES_AT`]
-  const appSecret = env[`${prefix}APP_SECRET`]
-  const privateKeyPem = env[`${prefix}PRIVATE_KEY_PEM`]
-  const expectedFingerprint = env[`${prefix}PUBLIC_KEY_SHA256`]
-  const passphrase = env[`${prefix}PRIVATE_KEY_PASSPHRASE`]
-  if (origin !== officialOrigin || !expiresAt || !appSecret || !privateKeyPem || !expectedFingerprint ||
-      !/^[a-fA-F0-9]{32}$/.test(appSecret) || !/^[a-fA-F0-9]{64}$/.test(expectedFingerprint) ||
-      privateKeyPem.length > 16_384 || (passphrase !== undefined && passphrase.length > 1024)) return null
-  const expiresAtMs = Date.parse(expiresAt)
-  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(now.getTime()) || new Date(expiresAtMs).toISOString() !== expiresAt ||
-      expiresAtMs <= now.getTime() || expiresAtMs - now.getTime() > maximumActivationMs) return null
-  try {
-    const privateKey = createPrivateKey({ key: privateKeyPem, format: 'pem', ...(passphrase ? { passphrase } : {}) })
-    if (privateKey.asymmetricKeyType !== 'rsa' || privateKey.asymmetricKeyDetails?.modulusLength !== 2048) return null
-    const publicKey = createPublicKey(privateKey).export({ type: 'spki', format: 'der' })
-    if (createHash('sha256').update(publicKey).digest('hex') !== expectedFingerprint.toLowerCase()) return null
-    return { origin, expiresAtMs, appSecret, privateKey }
-  } catch { return null }
+export function parseFixtureMetaConfiguration(env: FixtureEnvironment, now: Date): FixtureMetaConfiguration | null {
+  return inspectFixtureMetaConfiguration(env, now).configuration
 }
 
 const deny = (status: number) => new Response(null, { status, headers })
-
-function correctRequest(request: Request, origin: string) {
-  let url: URL
-  try { url = new URL(request.url) } catch { return false }
-  const expectedHost = new URL(origin).host
-  const host = request.headers.get('host')
-  const forwardedHost = request.headers.get('x-forwarded-host')
-  const forwardedProto = request.headers.get('x-forwarded-proto')
-  if (request.method !== 'POST' || url.pathname !== fixtureMetaFlowPath || url.search || url.hash || url.username || url.password ||
-      (host !== null && host !== expectedHost) || (forwardedHost !== null && forwardedHost !== expectedHost) ||
-      (forwardedProto !== null && forwardedProto !== 'https')) return false
-  // Railway terminates TLS and may construct an internal HTTP request. Only the precise public host is accepted.
-  return url.origin === origin || (url.protocol === 'http:' && host === expectedHost && forwardedProto === 'https')
-}
 
 async function boundedBody(request: Request): Promise<Uint8Array> {
   const length = request.headers.get('content-length')
@@ -118,7 +80,7 @@ async function boundedBody(request: Request): Promise<Uint8Array> {
 
 /** Candidate for a dedicated, explicitly authorized synthetic fixture. This handler has no database or provider credentials. */
 export function createFixtureMetaFlowHandler(options: {
-  configuration: Configuration | null
+  configuration: FixtureMetaConfiguration | null
   getService: () => FixtureMetaService | null | Promise<FixtureMetaService | null>
   clock?: () => Date
 }) {
@@ -132,7 +94,7 @@ export function createFixtureMetaFlowHandler(options: {
     return handler(request)
   } }) : null
   return async function POST(request: Request): Promise<Response> {
-    if (!config || !transport || clock().getTime() >= config.expiresAtMs || !correctRequest(request, config.origin)) return deny(404)
+    if (!config || !transport || clock().getTime() >= config.expiresAtMs || !fixtureRequestOrigin(request, fixtureMetaFlowPath)) return deny(404)
     if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') return deny(400)
     const contentEncoding = request.headers.get('content-encoding')
     if (contentEncoding !== null && contentEncoding.toLowerCase() !== 'identity') return deny(400)

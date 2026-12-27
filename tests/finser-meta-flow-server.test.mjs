@@ -3,10 +3,15 @@ import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { createJiti } from 'jiti'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 
 const jiti = createJiti(import.meta.url, { fsCache: false })
 const { createFixtureMetaFlowHandler, parseFixtureMetaConfiguration, fixtureMetaFlowPath } = await jiti.import('../lib/finser-meta-flow-server.ts')
 const { encodeFlowLabRequest, decodeFlowLabResponse, flowLabHeaderSignature } = await jiti.import('../lib/finser-flow-fixture-transport.ts')
+const { fixtureRequestOrigin, fixtureInstitutionPaths } = await jiti.import('../lib/finser-flow-fixture-institution.ts')
+const require = createRequire(import.meta.url)
+const { NextRequestAdapter } = require('next/dist/server/web/spec-extension/adapters/next-request')
+const { setRequestMeta } = require('next/dist/server/request-meta')
 
 const origin = 'https://finserpay.com'
 const now = new Date('2026-12-27T06:00:00.000Z')
@@ -17,6 +22,8 @@ const env = {
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_APPROVED: 'true',
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_ORIGIN: origin,
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_EXPIRES_AT: '2026-12-27T07:00:00.000Z',
+  FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_META_APP_ID: '1128613623424831',
+  WHATSAPP_ATTENTION_APP_SECRET: appSecret,
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_APP_SECRET: appSecret,
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_PRIVATE_KEY_PEM: privateKey.export({ type: 'pkcs8', format: 'pem' }),
   FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_PUBLIC_KEY_SHA256: createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex'),
@@ -49,6 +56,16 @@ function encrypted(request, key = publicKey) { return encodeFlowLabRequest({ pub
 function http(wire, url = origin + fixtureMetaFlowPath, extraHeaders = {}, body = wire.rawBody) {
   return new Request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': wire.signature, ...extraHeaders }, body })
 }
+function nextProxyRequest(path, body, extraHeaders = {}) {
+  const hostname = process.env.HOSTNAME ?? '0.0.0.0', port = process.env.PORT ?? '3000'
+  // Next's standalone router sets this initURL using the internal listener
+  // and x-forwarded-proto even when the Host is the official public domain.
+  const incoming = { method: 'POST', url: path, body, headers: {
+    host: 'finserpay.com', 'x-forwarded-host': 'finserpay.com', 'x-forwarded-proto': 'https', 'content-type': 'application/json', ...extraHeaders,
+  } }
+  setRequestMeta(incoming, { initURL: `https://${hostname}:${port}${path}` })
+  return NextRequestAdapter.fromNodeNextRequest(incoming, new AbortController().signal)
+}
 async function exchange(handler, request, url, headersOverride) {
   const wire = encrypted(request)
   const response = await handler(http(wire, url, headersOverride))
@@ -64,9 +81,16 @@ test('candidate requires explicit short activation, official origin, real key ty
     { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_EXPIRES_AT: now.toISOString() },
     { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_EXPIRES_AT: '2026-12-29T06:00:00.000Z' },
     { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_APP_SECRET: 'incomplete' },
+    { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_APP_SECRET: '2'.repeat(32) },
+    { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_META_APP_ID: 'another-app' },
+    { WHATSAPP_ATTENTION_APP_SECRET: undefined },
     { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_PUBLIC_KEY_SHA256: '2'.repeat(64) },
     { FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_PRIVATE_KEY_PEM: publicKey.export({ type: 'spki', format: 'pem' }) },
   ]) assert.equal(parseFixtureMetaConfiguration({ ...env, ...change }, now), null)
+  for (const value of [undefined, '', '${{WHATSAPP_ATTENTION_APP_SECRET}}']) {
+    const verified = parseFixtureMetaConfiguration({ ...env, FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_APP_SECRET: value }, now)
+    assert.equal(verified?.appSecret, appSecret)
+  }
 })
 
 test('off, expired, wrong host, wrong path or query fail without accessing fixture storage', async () => {
@@ -93,8 +117,33 @@ test('Meta-compatible encrypted health checks for 3.0 and 4.0 do not open storag
     assert.equal(result.response.headers.get('content-type'), 'text/plain')
     assert.deepEqual(result.plain, { data: { status: 'active' } })
   }
-  const proxy = await exchange(fixture.handler, { version: '3.0', action: 'ping' }, 'http://internal:3000' + fixtureMetaFlowPath, { Host: 'finserpay.com', 'X-Forwarded-Host': 'finserpay.com', 'X-Forwarded-Proto': 'https' })
+  const proxy = await exchange(fixture.handler, { version: '3.0', action: 'ping' }, `http://${process.env.HOSTNAME ?? '0.0.0.0'}:${process.env.PORT ?? '3000'}` + fixtureMetaFlowPath, { Host: 'finserpay.com', 'X-Forwarded-Host': 'finserpay.com', 'X-Forwarded-Proto': 'https' })
   assert.equal(proxy.response.status, 200)
+  assert.equal(fixture.calls, 0)
+})
+
+test('Next standalone reconstructed HTTPS accepts only the exact public proxy authority and listener for all fixture POST routes', async () => {
+  const fixture = buildFixture()
+  const wire = encrypted({ version: '4.0', action: 'ping' })
+  const path = fixtureMetaFlowPath
+  const headers = { 'x-hub-signature-256': wire.signature }
+  const valid = nextProxyRequest(path, wire.rawBody, headers)
+  assert.equal(new URL(valid.url).hostname, process.env.HOSTNAME ?? '0.0.0.0')
+  assert.equal(new URL(valid.url).protocol, 'https:')
+  const result = await fixture.handler(valid)
+  assert.equal(result.status, 200)
+  assert.deepEqual(decodeFlowLabResponse({ body: await result.text(), responseKey: wire.responseKey, responseIv: wire.responseIv }), { data: { status: 'active' } })
+  assert.equal((await fixture.handler(nextProxyRequest(path, Buffer.from('{}')))).status, 432)
+  for (const changes of [
+    { host: 'another.example' }, { 'x-forwarded-host': 'another.example' },
+    { 'x-forwarded-host': 'finserpay.com, another.example' }, { 'x-forwarded-proto': 'http' }, { 'x-forwarded-proto': 'https,http' },
+  ]) assert.equal((await fixture.handler(nextProxyRequest(path, wire.rawBody, { ...headers, ...changes }))).status, 404)
+  assert.equal((await fixture.handler(http(wire, 'https://foreign-listener.example:3000' + path, { Host: 'finserpay.com', 'X-Forwarded-Host': 'finserpay.com', 'X-Forwarded-Proto': 'https' }))).status, 404)
+  for (const route of [fixtureInstitutionPaths.provision, fixtureInstitutionPaths.status, '/api/mfin/flow-fixture/protected']) {
+    assert.equal(fixtureRequestOrigin(nextProxyRequest(route, Buffer.from('{}')), route), true)
+    assert.equal(fixtureRequestOrigin(nextProxyRequest(route, Buffer.from('{}'), { host: 'another.example' }), route), false)
+    assert.equal(fixtureRequestOrigin(nextProxyRequest(route + '?q=1', Buffer.from('{}')), route), false)
+  }
   assert.equal(fixture.calls, 0)
 })
 
