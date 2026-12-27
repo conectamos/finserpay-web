@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createHash,randomBytes} from 'node:crypto'
+import {createHash,randomBytes,X509Certificate} from 'node:crypto'
+import {rootCertificates} from 'node:tls'
 import {readFileSync} from 'node:fs'
 import {PGlite} from '@electric-sql/pglite'
 import {diagnoseFixtureRelease,prepareFlowFixtureFromRailway,verifyFixtureRelease,inspectFixtureCluster,inspectScopedFixture,installScopedFixture,verifyFixtureSchema,verifyScopedFixturePrivileges} from '../scripts/movil-ai-mfin/install-flow-fixture.mjs'
@@ -44,6 +45,51 @@ test('release diagnosis reports malformed, base, mismatched and missing conditio
   assert.deepEqual(base.failedChecks,['release-commit-not-base','release-commit-match'])
   const blocked=diagnoseFixtureRelease({...releaseConditions,FINSER_MFIN_PREEXISTING_RETURN_ENABLED:'0'})
   assert.deepEqual(blocked.blockingFlags,['FINSER_MFIN_PREEXISTING_RETURN_ENABLED'])
+})
+test('post-release parsing errors identify only their exact format stage, before PostgreSQL access',async()=>{
+  // A public CA bundled in Node is sufficient for parser tests. This fixture
+  // authorizes no network connection and uses a fixed time within its validity.
+  const pem=rootCertificates.find(value=>{
+    const c=new X509Certificate(value)
+    return c.ca&&c.verify(c.publicKey)&&Date.parse(c.validTo)-Date.parse(c.validFrom)>86400_000
+  })
+  assert.ok(pem)
+  const certificate=new X509Certificate(pem),pin=certificate.fingerprint256.replaceAll(':','').toLowerCase()
+  const now=new Date(Date.parse(certificate.validFrom)+3600_000),marker='synthetic-invalid-private-marker'
+  const password=Buffer.alloc(32,7).toString('base64url')
+  const env={...releaseConditions,
+    [prefix+'EXPIRES_AT']:new Date(now.getTime()+3600_000).toISOString(),
+    [prefix+'CASE_REF']:fixtureScope.caseRef,[prefix+'REQUEST_REF']:fixtureScope.requestRef,[prefix+'RECIPIENT_REF']:fixtureScope.recipientRef,
+    DATABASE_URL:'postgresql://fixture_admin:synthetic@postgres.railway.internal:5432/railway',
+    [prefix+'DATABASE_URL']:'postgresql://finser_flow_fixture_runtime:'+password+'@postgres.railway.internal:5432/railway',
+    [prefix+'DATABASE_MODE']:'scoped-schema',[prefix+'DATABASE_NAME']:'railway',[prefix+'DATABASE_HOST']:'postgres.railway.internal',
+    FINSER_MFIN_EXPECTED_PG_CA_SHA256:pin,FINSER_MFIN_PG_CA_PEM:pem,[prefix+'PG_CA_SHA256']:pin,[prefix+'PG_CA_PEM']:pem,
+  }
+  assert.equal(verifyFixtureRelease(env,now).scoped,true)
+  const scenarios=[
+    ['source-url-format',{DATABASE_URL:marker}],
+    ['fixture-url-format',{[prefix+'DATABASE_URL']:marker}],
+    ['source-url-encoding',{DATABASE_URL:'postgresql://fixture_admin:%ZZ@postgres.railway.internal:5432/railway'}],
+    ['fixture-url-encoding',{[prefix+'DATABASE_URL']:'postgresql://finser_flow_fixture_runtime:%ZZ@postgres.railway.internal:5432/railway'}],
+    ['official-ca-pin-format',{FINSER_MFIN_EXPECTED_PG_CA_SHA256:marker}],
+    ['official-ca-pem-format',{FINSER_MFIN_PG_CA_PEM:marker}],
+    ['official-ca-verification',{FINSER_MFIN_EXPECTED_PG_CA_SHA256:'f'.repeat(64)}],
+    ['fixture-ca-pin-format',{[prefix+'PG_CA_SHA256']:marker}],
+    ['fixture-ca-pem-format',{[prefix+'PG_CA_PEM']:marker}],
+    ['fixture-ca-match',{[prefix+'PG_CA_SHA256']:'f'.repeat(64)}],
+  ]
+  for(const [stage,change] of scenarios){
+    assert.throws(()=>verifyFixtureRelease({...env,...change},now),error=>{
+      assert.equal(error.message,'Instalación aislada de WhatsApp Flows no acreditada ('+stage+').')
+      assert.ok(!error.message.includes(marker));assert.ok(!error.message.includes(password));return true
+    })
+  }
+  // Exercise the outer predeploy wrapper too, with a current valid scope TTL;
+  // the invalid URL fails before any certificate or actual DB connection.
+  let calls=0
+  await assert.rejects(prepareFlowFixtureFromRailway({...env,[prefix+'EXPIRES_AT']:new Date(Date.now()+60_000).toISOString(),[prefix+'DATABASE_URL']:marker},
+    {createClient:()=>{calls++;throw Error(marker)}}),/\(fixture-url-format\)/)
+  assert.equal(calls,0)
 })
 test('scoped schema refuses inherited PUBLIC app grants and rolls back all new roles/schema, then installs exact FORCE RLS in disposable PostgreSQL',async t=>{
   const db=new PGlite();t.after(()=>db.close())

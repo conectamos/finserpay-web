@@ -47,6 +47,10 @@ class FixtureReleaseDiagnostic extends Error{
   }
 }
 
+function parseReleaseValue(stage,operation){
+  try{return operation()}catch{throw fail(stage)}
+}
+
 export function verifyFixtureRelease(env,now=new Date()){
   const commit=env[prefix+'RELEASE_COMMIT'],installing=env[prefix+'INSTALL_ENABLED']==='true'
   const diagnostic=diagnoseFixtureRelease(env)
@@ -57,26 +61,32 @@ export function verifyFixtureRelease(env,now=new Date()){
   if(!Number.isFinite(until)||new Date(until).toISOString()!==expiresAt||until<=now.getTime()||until-now.getTime()>86400_000)throw fail('expiry')
   if(!/^LAB-WF-[A-F0-9]{12}$/.test(env[prefix+'CASE_REF']??'')||!/^LAB-FLOW-REQ-[a-f0-9]{32}$/.test(env[prefix+'REQUEST_REF']??'')||
     !/^LAB-RECIPIENT-[a-f0-9]{32}$/.test(env[prefix+'RECIPIENT_REF']??''))throw fail('scope')
-  const source=new URL(env.DATABASE_URL),target=new URL(env[prefix+'DATABASE_URL'])
+  const source=parseReleaseValue('source-url-format',()=>new URL(env.DATABASE_URL))
+  const target=parseReleaseValue('fixture-url-format',()=>new URL(env[prefix+'DATABASE_URL']))
+  const sourcePassword=parseReleaseValue('source-url-encoding',()=>decodeURIComponent(source.password))
+  const targetUsername=parseReleaseValue('fixture-url-encoding',()=>decodeURIComponent(target.username))
+  const password=parseReleaseValue('fixture-url-encoding',()=>decodeURIComponent(target.password))
   const mode=env[prefix+'DATABASE_MODE']??'dedicated-database',scoped=mode==='scoped-schema'
   const actualDatabase=scoped?env[prefix+'DATABASE_NAME']:database
   if(!['postgres:','postgresql:'].includes(source.protocol)||!['postgres:','postgresql:'].includes(target.protocol)||!source.hostname.endsWith('.railway.internal')||
       !['dedicated-database','scoped-schema'].includes(mode)||!/^[A-Za-z0-9_-]{1,80}$/.test(actualDatabase??'')||
       (scoped?(source.pathname!=='/'+actualDatabase||actualDatabase===database||env[prefix+'DATABASE_HOST']!==source.hostname):source.pathname==='/'+database)||
       target.pathname!=='/'+actualDatabase||target.hostname!==source.hostname||(target.port||'5432')!==(source.port||'5432')||
-      decodeURIComponent(target.username)!==login||target.search||target.hash)throw fail('database')
-  const password=decodeURIComponent(target.password)
+      targetUsername!==login||target.search||target.hash)throw fail('database')
   if(!/^[A-Za-z0-9_-]{43}$/.test(password)||Buffer.from(password,'base64url').length!==32||Buffer.from(password,'base64url').toString('base64url')!==password||
-    password===decodeURIComponent(source.password))throw fail('password')
+    password===sourcePassword)throw fail('password')
   for(const [key,value] of Object.entries(env)){
     if(!key.endsWith('_DATABASE_URL')||key===prefix+'DATABASE_URL'||!value)continue
     try{if(decodeURIComponent(new URL(value).password)===password)throw fail('password')}catch(error){if(error?.message?.startsWith('Instalación aislada'))throw error}
   }
-  const pin=normalizeCaFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256),configured=new X509Certificate(env.FINSER_MFIN_PG_CA_PEM??'')
-  if(!configured.ca||!configured.verify(configured.publicKey)||normalizeCaFingerprint(configured.fingerprint256)!==pin||
-    now.getTime()<Date.parse(configured.validFrom)||now.getTime()>=Date.parse(configured.validTo)||
-    normalizeCaFingerprint(env[prefix+'PG_CA_SHA256'])!==pin||
-    new X509Certificate(env[prefix+'PG_CA_PEM']).fingerprint256!==configured.fingerprint256)throw fail('ca')
+  const pin=parseReleaseValue('official-ca-pin-format',()=>normalizeCaFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256))
+  const configured=parseReleaseValue('official-ca-pem-format',()=>new X509Certificate(env.FINSER_MFIN_PG_CA_PEM??''))
+  const officialCaVerified=parseReleaseValue('official-ca-verification',()=>configured.ca&&configured.verify(configured.publicKey)&&normalizeCaFingerprint(configured.fingerprint256)===pin&&
+    now.getTime()>=Date.parse(configured.validFrom)&&now.getTime()<Date.parse(configured.validTo))
+  if(!officialCaVerified)throw fail('official-ca-verification')
+  const fixturePin=parseReleaseValue('fixture-ca-pin-format',()=>normalizeCaFingerprint(env[prefix+'PG_CA_SHA256']))
+  const fixtureCa=parseReleaseValue('fixture-ca-pem-format',()=>new X509Certificate(env[prefix+'PG_CA_PEM']))
+  if(fixturePin!==pin||fixtureCa.fingerprint256!==configured.fingerprint256)throw fail('fixture-ca-match')
   return {commit,installing,enabled,institution,source,target,pin,scoped,database:actualDatabase,
     scope:{caseRef:env[prefix+'CASE_REF'],requestRef:env[prefix+'REQUEST_REF'],recipientRef:env[prefix+'RECIPIENT_REF']}}
 }
