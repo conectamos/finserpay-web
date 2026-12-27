@@ -229,7 +229,7 @@ function splitTwoNames(value: unknown): readonly [string, string] | null {
   return [words[0], words[1]];
 }
 
-function readFinalApprovalName(ocr: Json) {
+function readFinalApprovalName(ocr: Json, input: FaceQuery, processName: unknown) {
   const fields = [ocr.givenNames, ocr.surname, ocr.name, ocr.fullName];
   if (fields.some(field => field != null && (typeof field !== "string" || !field.trim()))) return null;
   const [given, surname, name, fullName] = fields.map(field => typeof field === "string" ? canonicalName(field) : undefined);
@@ -237,7 +237,13 @@ function readFinalApprovalName(ocr: Json) {
   const value = grouped ?? name ?? fullName;
   if (value && ((name && name !== value) || (given && value !== given && !value.startsWith(given + " ")) ||
       (surname && value !== surname && !value.endsWith(" " + surname)) ||
-      (fullName && fullName !== value && (!grouped || fullName !== surname + " " + given)))) return null;
+      (fullName && fullName !== value && (!grouped || fullName !== surname + " " + given)))) {
+    // AUCO can render Ñ as N only in its grouped OCR fields. Require the
+    // independently exact full name and the bound document before normalizing.
+    if (!given || !verifiedOcrAliases(ocr, input.name, input.documentNumber, processName)) return null;
+    const exact = canonicalName(input.name);
+    return { value: exact, given, surname: exact.slice(given.length + 1) };
+  }
   return { value: value === given || value === surname ? undefined : value, given, surname };
 }
 
@@ -656,7 +662,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       if (number != null && number !== "" && !identified) return false;
       if (final && identified) finalDocumentRead = true;
       const hasName = [ocr.name, ocr.fullName, ocr.givenNames, ocr.surname].some(field => field != null);
-      const parsed = readFinalApprovalName(ocr);
+      const parsed = readFinalApprovalName(ocr, input, data.name);
       if (final && hasName) {
         if (!parsed || !providerReadingNameMatches(parsed, input.name, nameParts) ||
             finalNames.some(previous => !finalApprovalNamesAgree(previous, parsed))) return false;
@@ -814,8 +820,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const finalReadings = [data.ocrData, success.attempt.identificationCardData];
     if (finalReadings.some(reading => reading == null)) return null;
     const [globalOcr, lastOcr] = finalReadings.map(object);
-    const first = readFinalApprovalName(globalOcr);
-    const last = readFinalApprovalName(lastOcr);
+    const first = readFinalApprovalName(globalOcr, input, data.name);
+    const last = readFinalApprovalName(lastOcr, input, data.name);
     if (!first || !last || !finalApprovalNamesAgree(first, last) ||
         !matchesFinalApprovalName(first, input.name, nameParts) || !matchesFinalApprovalName(last, input.name, nameParts) ||
         [globalOcr, lastOcr].some(ocr => !matchesOcrNumber(ocr.documentNumber, input.documentNumber))) return null;
@@ -824,7 +830,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     const corroboratesFinal = (value: unknown) => {
       if (value == null) return true;
       const reading = object(value);
-      const ocr = readFinalApprovalName(reading);
+      const ocr = readFinalApprovalName(reading, input, data.name);
       return quiet(reading) && empty(reading.errorMessages) && !!ocr &&
         (reading.documentNumber == null || matchesOcrNumber(reading.documentNumber, input.documentNumber)) &&
         finalApprovalNamesAgree(first, ocr) && finalApprovalNamesAgree(last, ocr);

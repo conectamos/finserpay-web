@@ -431,6 +431,49 @@ test("una secuencia mixta bloqueada permite comprobar solo la necesidad de una c
   assert.ok(calls.every(call=>call.method==="GET"&&call.headers.Authorization===keys.puk));
 });
 
+test("las aprobaciones final y manual reconocen el alias de Ñ solo con el nombre completo exacto", async () => {
+  const { client, replies, calls, contactAt, approvedNoticeAt, incomplete, approved } = incompleteFaceFixture();
+  const query = { ...whatsappFace, name: "ANA MARIA MUÑOZ LOPEZ" };
+  const parts = { given: ["ANA", "MARIA"], surnames: ["MUÑOZ", "LOPEZ"] };
+  const reading = { givenNames: "ANA MARIA", surname: "MUNOZ LOPEZ", name: "ANA MARIA MUNOZ LOPEZ",
+    fullName: "MUÑOZ LOPEZ ANA MARIA", documentNumber: person.documentNumber };
+  const exact = { ...reading, surname: "MUÑOZ LOPEZ", name: query.name };
+  const capture = { ...whatsappAttempt, ...approved };
+  const response = (root, last = root, status = "APPROVED") => ({
+    ...incomplete, name: query.name, status, ocrData: root,
+    attempts: [{ ...capture, identificationCardData: last }],
+  });
+  const final = async (root, last = root) => {
+    replies["GET /veriface"] = response(root, last);
+    return client.inspectFinalFaceApproval(query, contactAt, approvedNoticeAt, parts, true);
+  };
+  const manual = async (root, last = root) => {
+    replies["GET /veriface"] = response(root, last, "VALIDATED");
+    return client.inspectProviderValidatedFace(query, contactAt, approvedNoticeAt, parts);
+  };
+  const canonical = await final(exact);
+  assert.match(canonical.digest, /^[a-f0-9]{64}$/);
+  assert.equal((await final(reading)).digest, canonical.digest);
+  assert.equal((await final(reading, exact)).digest, canonical.digest);
+  assert.equal((await final({ ...reading, fullName: query.name })).digest, canonical.digest);
+  const manualProof = await manual(reading);
+  assert.match(manualProof, /^[a-f0-9]{64}$/);
+  assert.equal(await manual(reading), manualProof);
+  assert.match(await manual(reading, exact), /^[a-f0-9]{64}$/);
+  for (const contradictory of [
+    { ...reading, fullName: "MUÑOZ OTRO ANA MARIA" },
+    { ...reading, name: "ANA MARIA MUNOZ OTRO" },
+    { ...reading, surname: "MUNOZ OTRO" },
+    { ...reading, documentNumber: "987654321" },
+  ]) {
+    assert.equal(await final(contradictory), null);
+    assert.equal(await final(reading, contradictory), null);
+    assert.equal(await manual(contradictory), null);
+    assert.equal(await manual(reading, contradictory), null);
+  }
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
 test("la aprobación final usa dos componentes exactos del OCR sin depender de fotos", async () => {
   const { client, calls, replies, contactAt, approvedNoticeAt, incomplete } = incompleteFaceFixture();
   const input = { ...whatsappFace, name: "ANA MARIA LOPEZ PEREZ" };
