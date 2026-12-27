@@ -30,6 +30,7 @@ RUN node scripts/build-firmaseguro-portal-probe.mjs
 RUN node scripts/movil-ai-mfin/build-official-validator.mjs
 RUN node scripts/movil-ai-mfin/build-finser-individual-quote-artifact.mjs --source-root /app --output /app/scripts/movil-ai-mfin/official-individual-quote.cjs
 RUN node scripts/movil-ai-mfin/build-holder-record-review.mjs
+RUN node scripts/movil-ai-mfin/build-delivery-status-c02-pin.mjs
 
 FROM public.ecr.aws/docker/library/node:24-bookworm-slim AS runner
 WORKDIR /app
@@ -52,6 +53,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/official-credit-client-validation.cjs \
   /app/scripts/movil-ai-mfin/official-individual-quote.cjs \
   /app/scripts/movil-ai-mfin/holder-record-review.cjs \
+  /app/scripts/movil-ai-mfin/delivery-status-c02-pin.cjs \
   /app/scripts/movil-ai-mfin/provision-principal.mjs \
   /app/scripts/movil-ai-mfin/install-schema.mjs \
   /app/scripts/movil-ai-mfin/database-ca.mjs \
@@ -61,6 +63,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/activate-consent-archive.mjs \
   /app/scripts/movil-ai-mfin/install-holder-data-intake.mjs \
   /app/scripts/movil-ai-mfin/install-holder-imei-status.mjs \
+  /app/scripts/movil-ai-mfin/install-delivery-status.mjs \
   /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \
   /app/scripts/movil-ai-mfin/fixture-flow-config.mjs \
   /app/scripts/movil-ai-mfin/review-holder-record.mjs \
@@ -74,6 +77,8 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/continuation-schema.sql \
   /app/scripts/movil-ai-mfin/holder-data-intake-schema.sql \
   /app/scripts/movil-ai-mfin/holder-imei-status.sql \
+  /app/scripts/movil-ai-mfin/delivery-status-c02-context.sql \
+  /app/scripts/movil-ai-mfin/delivery-status-read-boundary.sql \
   /app/scripts/movil-ai-mfin/institutional-binding-schema.sql \
   /app/scripts/movil-ai-mfin/institutional-installation-schema.sql \
   /app/scripts/movil-ai-mfin/institutional-principal-issuer-schema.sql \

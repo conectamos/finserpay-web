@@ -1388,7 +1388,8 @@ export async function getIphoneEnrollmentReviewForSolicitud(
   ]);
   return readIphoneEnrollmentReviewForSolicitud(input,database);
 }
-async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;document:string;imei:string},database:Database) {
+async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;document:string;imei:string},database:Database,deliveryCreditId?:number) {
+  const linkedCredit=deliveryCreditId!==undefined;
   const rows = await database.$queryRawUnsafe<ReviewWithDraftScopeRow[]>(
     `
       SELECT review."id"::text, review."solicitudId", review."decision",
@@ -1415,17 +1416,24 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
         AND regexp_replace(COALESCE(draft."clienteDocumento", ''), '[^0-9]', '', 'g') = $2
         AND regexp_replace(COALESCE(draft."imei", ''), '[^0-9]', '', 'g') = $3
         AND UPPER(COALESCE(draft."plataforma", '')) = 'IPHONE'
-        AND ${enrollmentSignatureWhere("draft")}
+        AND ${linkedCredit ? `auco."draftId" IS NOT NULL AND auco."state"='SIGNED' AND auco."completedAt" IS NOT NULL AND auco."creditoId"=$5 AND draft."creditoId"=$5 AND draft."estado"='CERRADO' AND draft."closedReason"='FINALIZADA'` : enrollmentSignatureWhere("draft")}
       LIMIT 1
     `,
     input.solicitudId,
     input.document,
     input.imei,
-    getIphoneEnrollmentIdentityKeyVersion()
+    getIphoneEnrollmentIdentityKeyVersion(),
+    ...(linkedCredit?[deliveryCreditId]:[])
   );
   const row = rows[0];
   if (!row) return null;
-  const identityApproved = await hasAuthorizedIdentityForEnrollment(
+  const identityApproved = linkedCredit ? await (async()=>{
+    const { getAucoEvidenceForCredit }=await import("@/lib/auco/evidence");
+    const { verifiedAucoContract }=await import("@/lib/auco/credit-close");
+    return row.aucoAssigned && Boolean(verifiedAucoContract(await getAucoEvidenceForCredit(deliveryCreditId!,database),{
+      draftId:input.solicitudId,creditId:deliveryCreditId!,document:input.document,imei:input.imei,
+    }));
+  })() : await hasAuthorizedIdentityForEnrollment(
     {
       aucoAssigned: row.aucoAssigned, imei: input.imei,
       solicitudId: row.solicitudId,
@@ -1447,6 +1455,15 @@ async function readIphoneEnrollmentReviewForSolicitud(input:{solicitudId:number;
     return null;
   }
   return serializeReview(row);
+}
+
+/** Scoped delivery observer: no ensure/setup or mutable operation. */
+export async function readIphoneEnrollmentReviewForDelivery(input:{solicitudId:number;document:string;imei:string;creditId:number|null},database:Pick<Database,"$queryRawUnsafe">) {
+  if(!Number.isSafeInteger(input.solicitudId)||input.solicitudId<=0||!/^\d{5,15}$/.test(input.document)||!/^\d{15}$/.test(input.imei)||
+    (input.creditId!==null&&(!Number.isSafeInteger(input.creditId)||input.creditId<=0)))return null;
+  const result=await readIphoneEnrollmentReviewForSolicitud(input,database as Database,input.creditId??undefined);
+  if(!result||!/^FINSER-USER:[1-9]\d*$/.test(result.analystExternalId)||result.grantId===null)return null;
+  return result;
 }
 
 /** Reserved namespace: a nominal grant is never a public portal credential. */

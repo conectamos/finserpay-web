@@ -60,6 +60,17 @@ test("WhatsApp Flow installer and both conditional schema assets are copied into
   }
 });
 
+test("delivery status has an exact release branch before legacy hooks and packages its private read artifacts", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  const predeploy = readFileSync(new URL("scripts/railway-predeploy.mjs", root), "utf8");
+  const deliveryBranch = predeploy.indexOf("FINSER_MFIN_DELIVERY_STATUS_RELEASE_COMMIT");
+  assert.ok(deliveryBranch >= 0 && deliveryBranch < predeploy.indexOf("FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_RELEASE_COMMIT"));
+  assert.ok(dockerfile.includes("RUN node scripts/movil-ai-mfin/build-delivery-status-c02-pin.mjs"));
+  for (const file of ["install-delivery-status.mjs", "delivery-status-c02-pin.cjs", "delivery-status-c02-context.sql", "delivery-status-read-boundary.sql"]) {
+    assert.equal(runnerPackagesFile(dockerfile, `scripts/movil-ai-mfin/${file}`), true, file);
+  }
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);
