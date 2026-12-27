@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { createDecipheriv } from 'node:crypto';
+import { createDecipheriv, X509Certificate } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {createJiti} from 'jiti';
 const jiti=createJiti(import.meta.url,{fsCache:false});
 const {createHolderIntakeService,holderPath,holderInvitePath,holderStatusPath,validateIntakeValues,parseInvite}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/service.ts');
 const {createHolderIntakeHandlers}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/http.ts');
 const {holderChannels,signHolderDelivery,verifyHolderDelivery}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/transport.ts');
-const {createHolderIntakeRuntime}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/runtime.ts');
+const {createHolderIntakeRuntime,parseHolderIntakeConfiguration}=await jiti.import('../lib/integraciones/movil-ai/holder-data-intake/runtime.ts');
 const now=new Date('2026-12-27T00:00:00.000Z');
 const ref=(kind,c)=>`MFIN-${kind?kind+'-':''}${c.repeat(32)}`;
 const authority={caseRef:ref('','a'),scopeRef:ref('V','b'),actorRef:ref('O','c'),referralRef:'PILOT-FINANCE-REF-AUTO-TURN-'+'d'.repeat(32),operatorKeyId:'test-principal',operatorFingerprint:'e'.repeat(64)};
@@ -46,6 +47,46 @@ test('signed invitation/status are exact, independent keys and one stable invita
 test('protected form renders without holder data and rejects wrong origin',async()=>{
  const f=fixture(),issued=await f.service.invite(invitation),token=issued.link.split('#')[1];const page=await f.http.formGET(new Request(origin+holderPath));assert.equal(page.status,200);assert.match(page.headers.get('content-security-policy'),/frame-ancestors 'none'/);assert.equal(page.headers.get('referrer-policy'),'no-referrer');const html=await page.text();assert.ok(html.includes('Completa tus datos'));assert.ok(html.includes('history.replaceState'));assert.ok(!html.includes(token));assert.ok(!html.includes(identity.clienteDocumento));
  assert.equal((await f.http.formPOST(requestForm({action:'describe',token},'https://evil.invalid'))).status,403);assert.equal((await f.http.formPOST(requestForm({action:'describe',token}))).status,200);assert.equal((await f.http.formGET(new Request(origin+holderPath+'?token='+token))).status,404);
+});
+test('Railway proxy listener URL is accepted only with canonical host and appropriate HTTPS transport',async()=>{
+ const f=fixture(),publicHost='fixture.invalid',internal='http://0.0.0.0:3000';
+ const proxyHeaders={host:publicHost,'x-forwarded-host':publicHost,'x-forwarded-proto':'https'};
+ const proxyPage=await f.http.formGET(new Request(internal+holderPath,{headers:proxyHeaders}));assert.equal(proxyPage.status,200);
+ const rejected=[{...proxyHeaders,host:'evil.invalid'},{...proxyHeaders,'x-forwarded-host':'evil.invalid'},{...proxyHeaders,'x-forwarded-proto':'http'},{...proxyHeaders,'x-forwarded-proto':'https, http'},{...proxyHeaders,host:'fixture.invalid,evil.invalid'},{'x-forwarded-host':publicHost,'x-forwarded-proto':'https'},{host:publicHost}];
+ for(const headers of rejected)assert.equal((await f.http.formGET(new Request(internal+holderPath,{headers}))).status,404);
+ assert.equal((await f.http.formGET(new Request('https://evil.invalid'+holderPath))).status,404);
+ assert.equal((await f.http.formGET(new Request(origin+holderPath,{headers:{host:'evil.invalid'}}))).status,404);
+ assert.equal((await f.http.formGET(new Request(internal+holderPath+'?invalid=1',{headers:proxyHeaders}))).status,404);
+ const issued=await f.service.invite(invitation),token=issued.link.split('#')[1];
+ const post=(headers)=>new Request(internal+holderPath,{method:'POST',headers:{...proxyHeaders,'Content-Type':'application/json',Origin:origin,'Sec-Fetch-Site':'same-origin',...headers},body:JSON.stringify({action:'describe',token})});
+ assert.equal((await f.http.formPOST(post({}))).status,200);
+ assert.equal((await f.http.formPOST(post({Origin:'https://evil.invalid'}))).status,403);
+ assert.equal((await f.http.formPOST(post({'Sec-Fetch-Site':'cross-site'}))).status,403);
+ assert.equal((await f.http.formPOST(post({'x-forwarded-proto':'http'}))).status,404);
+});
+test('internal listener request reaches scoped HMAC authentication, never trusting a forwarded host alone',async()=>{
+ const f=fixture(),internal='http://localhost:3000',proxy={host:'fixture.invalid','x-forwarded-host':'fixture.invalid','x-forwarded-proto':'https'};
+ const anonymous=new Request(internal+holderInvitePath,{method:'POST',headers:{...proxy,'Content-Type':'application/json'},body:'{}'});
+ assert.equal((await f.http.invitePOST(anonymous)).status,403);assert.equal(f.calls,0);
+ const unsignedStatus=new Request(internal+holderStatusPath,{method:'POST',headers:{...proxy,'Content-Type':'application/json'},body:'{}'});
+ assert.equal((await f.http.statusPOST(unsignedStatus)).status,403);assert.equal(f.calls,0);
+ const signed=()=>signHolderDelivery(holderChannels[0],keys[holderChannels[0]],invitation,now);
+ for(const headers of [{...proxy,host:'evil.invalid'},{...proxy,'x-forwarded-host':'evil.invalid'},{'x-forwarded-host':'fixture.invalid','x-forwarded-proto':'https'},{...proxy,'x-forwarded-proto':'http'}]){
+   const data=signed();for(const [name,value] of Object.entries(headers))data.headers.set(name,value);
+   assert.equal((await f.http.invitePOST(new Request(internal+holderInvitePath,{method:'POST',headers:data.headers,body:data.body}))).status,404);
+ }
+ assert.equal(f.calls,0);
+ const data=signed();for(const [name,value] of Object.entries(proxy))data.headers.set(name,value);
+ assert.equal((await f.http.invitePOST(new Request(internal+holderInvitePath,{method:'POST',headers:data.headers,body:data.body}))).status,200);assert.equal(f.calls,1);
+});
+test('runtime recognizes equivalent default PostgreSQL ports without accepting a different endpoint',async()=>{
+ const fixtureCa=await readFile(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8');
+ const pin=new X509Certificate(fixtureCa).fingerprint256.replaceAll(':','').toLowerCase();
+ const writerPassword=Buffer.alloc(32,30).toString('base64url'),archivePassword=Buffer.alloc(32,31).toString('base64url');
+ const base={FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'true',FINSER_MFIN_PUBLIC_ORIGIN:'https://finserpay.com',FINSER_MFIN_ARCHIVE_CASE_REF:authority.caseRef,FINSER_MFIN_ARCHIVE_SCOPE_REF:authority.scopeRef,FINSER_MFIN_ARCHIVE_ACTOR_REF:authority.actorRef,FINSER_MFIN_ARCHIVE_REFERRAL_REF:authority.referralRef,FINSER_MFIN_ARCHIVE_OPERATOR_KEY_ID:authority.operatorKeyId,FINSER_MFIN_ARCHIVE_OPERATOR_FINGERPRINT:authority.operatorFingerprint,FINSER_MFIN_ARCHIVE_EXPECTED_CONSENT_REF:invitation.consentRef,FINSER_MFIN_ARCHIVE_EXPECTED_EVENT_REF:invitation.consentEventRef,FINSER_MFIN_HOLDER_DATA_KEYS_JSON:JSON.stringify(Object.fromEntries(Object.entries(keys).map(([channel,key])=>[channel,{id:key.id,secret:key.secret.toString('base64url')}]))),FINSER_MFIN_HOLDER_DATA_TOKEN_KEY:tokenKey.toString('base64url'),FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY:dataKey.toString('base64url'),FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID:dataKeyId,FINSER_MFIN_PG_CA_PEM:fixtureCa,FINSER_MFIN_EXPECTED_PG_CA_SHA256:pin,FINSER_MFIN_HOLDER_DATA_DATABASE_URL:`postgresql://finser_movil_holder_intake_writer_login:${writerPassword}@postgres.railway.internal:5432/railway`,FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL:`postgresql://finser_movil_consent_archive_writer_login:${archivePassword}@postgres.railway.internal/railway`};
+ assert.ok(parseHolderIntakeConfiguration(base,now));
+ assert.equal(parseHolderIntakeConfiguration({...base,FINSER_MFIN_HOLDER_DATA_DATABASE_URL:base.FINSER_MFIN_HOLDER_DATA_DATABASE_URL.replace(':5432',':5433')},now),null);
+ assert.equal(parseHolderIntakeConfiguration({...base,FINSER_MFIN_HOLDER_DATA_DATABASE_URL:base.FINSER_MFIN_HOLDER_DATA_DATABASE_URL.replace('postgres.railway.internal','other.railway.internal')},now),null);
 });
 test('authoritative field validation, refs only by declared authorization',()=>{
  assert.equal(validateIntakeValues(identity,true,false,now)?.fieldCount,14);assert.equal(validateIntakeValues({...identity,...references},true,true,now)?.fieldCount,20);

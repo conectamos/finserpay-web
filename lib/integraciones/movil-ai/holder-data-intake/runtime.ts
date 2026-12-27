@@ -43,7 +43,7 @@ export function parseHolderIntakeConfiguration(env:InstitutionEnvironment,now=ne
     const db=new URL(databaseUrl)
     if(!['postgres:','postgresql:'].includes(db.protocol)||decodeURIComponent(db.username)!==loginRole||!base64Key(decodeURIComponent(db.password))||!/^\/[A-Za-z0-9_-]{1,80}$/.test(db.pathname)||db.search||db.hash||!/^[-a-z0-9.]+\.railway\.internal$/i.test(db.hostname))return null
     const existing=env.FINSER_MFIN_ARCHIVE_WRITER_DATABASE_URL;if(!existing)return null
-    const archiveDb=new URL(existing);if(archiveDb.hostname!==db.hostname||archiveDb.port!==db.port||archiveDb.pathname!==db.pathname||decodeURIComponent(db.password)===decodeURIComponent(archiveDb.password))return null
+    const archiveDb=new URL(existing);if(archiveDb.hostname!==db.hostname||(archiveDb.port||'5432')!==(db.port||'5432')||archiveDb.pathname!==db.pathname||decodeURIComponent(db.password)===decodeURIComponent(archiveDb.password))return null
     const ca=verifiedRoot(env.FINSER_MFIN_PG_CA_PEM,env.FINSER_MFIN_EXPECTED_PG_CA_SHA256,now)
     return {origin,authority,expectedConsentRef,expectedConsentEventRef,keys,tokenKey,dataKey,dataKeyId,databaseUrl,ca}
   }catch{return null}

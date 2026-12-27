@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {PGlite} from '@electric-sql/pglite';
-import {installOrVerifyHolderIntake,verifyHolderIntakeRelease} from './install-holder-data-intake.mjs';
+import {holderInstalledSchemaCommit,installOrVerifyHolderIntake,verifyHolderIntakeRelease} from './install-holder-data-intake.mjs';
 import {installConsentArchiveSchema,readArchiveLoginPlan,verifyInstalledConsentArchive} from './install-consent-archive-schema.mjs';
 import {createScramVerifier} from './provision-database-logins.mjs';
 
 const ref=(kind,c)=>`MFIN-${kind?kind+'-':''}${c.repeat(32)}`;
-const commit='9'.repeat(40),archiveCommit='5d5bb53211d9e61fb775e3912bb5195049796112';
+const commit=holderInstalledSchemaCommit,correctiveCommit='9'.repeat(40),archiveCommit='5d5bb53211d9e61fb775e3912bb5195049796112';
 const approved={caseRef:ref('','1'),scopeRef:ref('V','2'),actorRef:ref('O','3'),referralRef:`PILOT-FINANCE-REF-AUTO-TURN-${'4'.repeat(32)}`,
   operatorKeyId:'fixture-principal',operatorFingerprint:'f'.repeat(64),consentRef:ref('C','5'),eventRef:ref('E','6')};
 const scope={role:'seller',allyId:10,sedeId:11,userId:12,sellerId:13};
@@ -19,13 +19,18 @@ const env={RAILWAY_GIT_COMMIT_SHA:commit,RAILWAY_PROJECT_ID:'553ba125-2eaa-426a-
   FINSER_MFIN_ARCHIVE_OPERATOR_KEY_ID:approved.operatorKeyId,FINSER_MFIN_ARCHIVE_OPERATOR_FINGERPRINT:approved.operatorFingerprint,FINSER_MFIN_ARCHIVE_EXPECTED_CONSENT_REF:approved.consentRef,
   FINSER_MFIN_ARCHIVE_EXPECTED_EVENT_REF:approved.eventRef};
 const channels=['movil-holder-data-invite-to-finser','finser-holder-data-invite-receipt-to-movil','movil-holder-data-status-to-finser','finser-holder-data-status-to-movil'];
-const activation={...env,FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT:'',FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT:commit,FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'true',
+const activation={...env,RAILWAY_GIT_COMMIT_SHA:correctiveCommit,FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT:'',FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT:correctiveCommit,FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'true',
   FINSER_MFIN_HOLDER_DATA_KEYS_JSON:JSON.stringify(Object.fromEntries(channels.map((c,i)=>[c,{id:`fixture-${i}`,secret:Buffer.alloc(32,i+1).toString('base64url')}]))),
   FINSER_MFIN_HOLDER_DATA_TOKEN_KEY:Buffer.alloc(32,7).toString('base64url'),FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY:Buffer.alloc(32,8).toString('base64url'),FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID:'fixture-encryption'};
 
 test('install and record-only activation pins are mutually exclusive and broad financial gates fail closed',()=>{
   assert.equal(verifyHolderIntakeRelease(env).installing,true);
   assert.equal(verifyHolderIntakeRelease(activation).installing,false);
+  assert.equal(verifyHolderIntakeRelease(activation).commit,correctiveCommit);
+  assert.equal(verifyHolderIntakeRelease(activation).schemaReleaseCommit,commit);
+  assert.equal(verifyHolderIntakeRelease({...activation,FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'false'}).intakeEnabled,false);
+  assert.throws(()=>verifyHolderIntakeRelease({...activation,FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT:commit}));
+  assert.throws(()=>verifyHolderIntakeRelease({...env,RAILWAY_GIT_COMMIT_SHA:correctiveCommit,FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT:correctiveCommit}));
   for(const patch of [{FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT:'8'.repeat(40)},{FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'true'},{FINSER_MFIN_CAPTURE_ENABLED:'true'},
     {FINSER_MOVIL_CONTINUATION_ENABLED:'true'},{FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED:'true'},{FINSER_MFIN_CONSENT_ARCHIVE_ENABLED:'false'},
     {FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT:commit},{FINSER_MFIN_ARCHIVE_EXPECTED_CONSENT_REF:'different'}])assert.throws(()=>verifyHolderIntakeRelease({...env,...patch}));
@@ -56,5 +61,8 @@ test('holder intake installs only on the existing exact archive and leaves prior
   assert.equal(installed.installed,true);assert.equal(installed.archiveCount,1);assert.equal(installed.invitations,0);assert.equal(installed.submissions,0);
   assert.equal((await verifyInstalledConsentArchive(db,approved)).archiveCount,1);
   await db.exec('BEGIN READ ONLY');try{const ready=await installOrVerifyHolderIntake(db,verifyHolderIntakeRelease(activation));assert.equal(ready.installed,false);assert.equal(ready.manifest,installed.manifest);}finally{await db.exec('ROLLBACK')}
+  await db.exec('BEGIN READ ONLY');try{const ready=await installOrVerifyHolderIntake(db,verifyHolderIntakeRelease({...activation,FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED:'false'}));assert.equal(ready.installed,false);assert.equal(ready.manifest,installed.manifest);}finally{await db.exec('ROLLBACK')}
+  assert.deepEqual((await db.query('SELECT release_commit FROM finser_movil_capture.holder_intake_install_manifest')).rows,[{release_commit:commit}]);
+  await assert.rejects(db.transaction(tx=>installOrVerifyHolderIntake(tx,{...verifyHolderIntakeRelease(activation),schemaReleaseCommit:correctiveCommit})));
   assert.deepEqual((await db.query('SELECT id FROM public."DataCreditoAssessment"')).rows,[{id:456}]);
 });

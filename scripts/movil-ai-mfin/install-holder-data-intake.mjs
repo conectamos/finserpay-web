@@ -9,6 +9,9 @@ const writer='finser_movil_holder_intake_writer',login='finser_movil_holder_inta
 const schema='finser_movil_capture';
 const invitation=`${schema}.holder_intake_invitation`,submission=`${schema}.holder_intake_submission`,manifestTable=`${schema}.holder_intake_install_manifest`;
 const commitPattern=/^[a-f0-9]{40}$/;
+// This schema was already installed and verified on this exact release. The
+// corrective application release must never rewrite its installation proof.
+export const holderInstalledSchemaCommit='14529d03ae8243cede6dee7af5d7ba74f2e8b4a5';
 const keyName=/^[A-Za-z0-9_-]{1,64}$/;
 const digest=/^[a-f0-9]{64}$/;
 const opaque=(kind,value)=>new RegExp(`^MFIN-${kind?kind+'-':''}[a-f0-9]{32}$`).test(value??'');
@@ -29,9 +32,9 @@ function keyBytes(value){
 export function verifyHolderIntakeRelease(env){
   const installCommit=env.FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT,activateCommit=env.FINSER_MFIN_HOLDER_DATA_ACTIVATE_COMMIT;
   const installing=!!installCommit,commit=installing?installCommit:activateCommit;
-  if(!commitPattern.test(commit??'')||commit!==env.RAILWAY_GIT_COMMIT_SHA||installing&&activateCommit||
+  if(!commitPattern.test(commit??'')||commit!==env.RAILWAY_GIT_COMMIT_SHA||installing&&(activateCommit||commit!==holderInstalledSchemaCommit)||
     env.RAILWAY_PROJECT_ID!=='553ba125-2eaa-426a-9dba-f410db05d70c'||env.RAILWAY_ENVIRONMENT_ID!=='80287179-736d-4d4e-85c1-69630c0ee732'||
-    env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED!==(installing?'false':'true')||
+    env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||!(installing?['false']:['false','true']).includes(env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED)||
     env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='true'||env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT||disabledFlags.some(name=>![undefined,'','false'].includes(env[name])))throw fail();
   const approved={caseRef:env.FINSER_MFIN_ARCHIVE_CASE_REF,scopeRef:env.FINSER_MFIN_ARCHIVE_SCOPE_REF,actorRef:env.FINSER_MFIN_ARCHIVE_ACTOR_REF,
     referralRef:env.FINSER_MFIN_ARCHIVE_REFERRAL_REF,operatorKeyId:env.FINSER_MFIN_ARCHIVE_OPERATOR_KEY_ID,operatorFingerprint:env.FINSER_MFIN_ARCHIVE_OPERATOR_FINGERPRINT,
@@ -46,7 +49,7 @@ export function verifyHolderIntakeRelease(env){
     const ids=channels.map(channel=>keys[channel].id);
     if(new Set(ids).size!==ids.length||new Set([...secrets,keyBytes(env.FINSER_MFIN_HOLDER_DATA_TOKEN_KEY),keyBytes(env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY)]).size!==channels.length+2)throw fail();
   }
-  return {installing,commit,approved};
+  return {installing,commit,schemaReleaseCommit:holderInstalledSchemaCommit,intakeEnabled:env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED==='true',approved};
 }
 
 function targetFor(env,ownerUrl){
@@ -83,7 +86,8 @@ async function verifyPermissions(tx){
   if(definers.length!==2||definers.some(p=>p.nspname!==schema||!['current_institutional_principal','holder_intake_archive_matches'].includes(p.proname)))throw fail();
 }
 
-export async function installOrVerifyHolderIntake(tx,{installing,commit,approved,verifier}){
+export async function installOrVerifyHolderIntake(tx,{installing,commit,schemaReleaseCommit,approved,verifier}){
+  if(schemaReleaseCommit!==holderInstalledSchemaCommit||!commitPattern.test(commit??'')||installing&&commit!==schemaReleaseCommit)throw fail();
   const [owner]=(await tx.query(`SELECT (rolsuper OR rolbypassrls) AND (rolsuper OR rolcreaterole) AS allowed FROM pg_roles WHERE rolname=current_user`)).rows;
   if(owner?.allowed!==true)throw fail();
   const archive=await verifyInstalledConsentArchive(tx,approved);
@@ -102,7 +106,7 @@ export async function installOrVerifyHolderIntake(tx,{installing,commit,approved
     await tx.query(`INSERT INTO ${manifestTable}(id,manifest_sha256,release_commit) VALUES(1,$1,$2)`,[manifest,commit]);
   }else{
     const [stored]=(await tx.query(`SELECT manifest_sha256,release_commit FROM ${manifestTable} WHERE id=1`)).rows;
-    if(!state.invitation||!state.submission||!state.roles||stored?.manifest_sha256!==manifest||stored.release_commit!==commit)throw fail();
+    if(!state.invitation||!state.submission||!state.roles||stored?.manifest_sha256!==manifest||stored.release_commit!==schemaReleaseCommit)throw fail();
   }
   await verifyPermissions(tx);
   // The existing archive checks must still pass after the new isolated schema.
@@ -145,6 +149,6 @@ export async function prepareHolderIntakeFromRailway(env=process.env,{createClie
     catch{await client.query('ROLLBACK').catch(()=>{});throw fail()}
   }finally{await client.end().catch(()=>{})}
   const loginVerification=await verifyWriterTls({env,ownerUrl,tls,createClient});
-  const result={gate:'holder-data-record-only',schemaOnly:release.installing,readOnly:!release.installing,verified:true,publicDatabaseCaVerified:true,...report,loginVerification};
+  const result={gate:'holder-data-record-only',schemaOnly:release.installing,readOnly:!release.installing,intakeEnabled:release.intakeEnabled,installedSchemaReleaseCommit:release.schemaReleaseCommit,verified:true,publicDatabaseCaVerified:true,...report,loginVerification};
   console.log(JSON.stringify(result));return result;
 }
