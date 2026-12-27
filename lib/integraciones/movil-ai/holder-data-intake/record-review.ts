@@ -14,8 +14,12 @@ type Patch=Partial<Record<keyof CreditClientFormValues,string>>
 /** Exact public signature of FINSER's buildDataCreditoIdentityHashes. The composition supplies that official implementation. */
 export type OfficialIdentityHasher=(input:{documentNumber:string;firstSurname:string})=>{documentHash:string;documentLast4:string;surnameHash:string}
 export type HolderConflict={field:keyof CreditClientFormValues;category:'normalization-equivalent'|'substantive'}
-export type HolderReviewPlan={/** Protected FINSER-internal values. Never serialize outside the write transaction or log. */ patch:Patch;conflicts:readonly HolderConflict[];finalize:(applied:{fields:readonly string[];updatedAt:string})=>HolderReviewEnvelope|null}
+export type HolderDateResolutionReceipt=Omit<HolderReviewReceipt,'source'|'status'>&{source:'finser-holder-data-date-resolution-v1';status:'imported';priorReviewDigest:string;diagnosticDigest:string;ownerDecisionDigest:string;selectedSource:'form'|'draft';resolvedConflictField:'clienteFechaExpedicion';resolvedConflictCategory:'substantive';correctedFieldCount:0|1}
+export type HolderDateResolutionEnvelope={payload:HolderDateResolutionReceipt;keyId:string;signature:string}
+type DateResolutionPlan={patch:Patch;finalize:(applied:{fields:readonly string[];updatedAt:string})=>HolderDateResolutionEnvelope|null}
+export type HolderReviewPlan={/** Protected FINSER-internal values. Never serialize outside the write transaction or log. */ patch:Patch;conflicts:readonly HolderConflict[];finalize:(applied:{fields:readonly string[];updatedAt:string})=>HolderReviewEnvelope|null;resolveDateExpedition:(proof:{priorReviewDigest:string;diagnosticDigest:string;ownerDecisionDigest:string;selectedSource:'form'|'draft'})=>DateResolutionPlan|null}
 const domain='finser-holder-data-review-v1'
+const resolutionDomain='finser-holder-data-date-resolution-v1'
 const patchFields=CREDIT_CLIENT_FIELD_ORDER.filter(field=>!['clientePrimerNombre','clientePrimerApellido','clienteTipoDocumento','clienteDocumento'].includes(field))
 const ref=(v:unknown):v is string=>typeof v==='string'&&/^MFIN-E-[a-f0-9]{32}$/.test(v)
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v)
@@ -106,6 +110,9 @@ export function planHolderRecordReview(input:{binding:HolderReviewBinding;record
     }
     // Never write any contact data on a conflicting existing record. The review
     // receipt still distinguishes the official conflict without disclosing it.
+    // Keep an internal missing-only candidate for the separately authorized
+    // date-resolution workflow; ordinary review still suppresses every write.
+    const datePatch=conflicts.length===1&&conflicts[0].field==='clienteFechaExpedicion'&&conflicts[0].category==='substantive'?{...patch}:null
     if(conflicts.length>0)for(const field of Object.keys(patch) as (keyof Patch)[])delete patch[field]
     const patchKeys=Object.keys(patch).sort(),merged={...d.payload,...patch}
     const remainingCount=remaining(merged,now),remainingOriginal=remaining(d.payload,now)
@@ -116,6 +123,22 @@ export function planHolderRecordReview(input:{binding:HolderReviewBinding;record
       if(!utc(applied.updatedAt)||Date.parse(applied.updatedAt)<Date.parse(d.updatedAt)||Date.parse(applied.updatedAt)>now.getTime()+5000||patchKeys.join('|')!==[...applied.fields].sort().join('|')||(!patchKeys.length&&applied.updatedAt!==d.updatedAt)||patchKeys.length&&Date.parse(applied.updatedAt)===Date.parse(d.updatedAt))return null
       const payload:HolderReviewReceipt={...evidence,draftDigest:hmac(statusKey.secret,'draft',{id:d.id,assessmentId:a.id,prior:d.updatedAt,current:applied.updatedAt,fields:patchKeys}),importedMissingCount:patchKeys.length,observedAt:new Date(Math.max(now.getTime(),Date.parse(applied.updatedAt))).toISOString(),status:patchKeys.length?'imported':'verified'}
       return {payload,keyId:statusKey.id,signature:createHmac('sha256',statusKey.secret).update(`${domain}\n${canonical(payload)}`,'utf8').digest('hex')}
+    },resolveDateExpedition(proof){
+      if(!datePatch||!hex(proof.priorReviewDigest)||!hex(proof.diagnosticDigest)||!hex(proof.ownerDecisionDigest)||!['form','draft'].includes(proof.selectedSource))return null
+      const missingKeys=Object.keys(datePatch),correctedFieldCount=proof.selectedSource==='form'?1:0
+      if(missingKeys.length===0||missingKeys.includes('clienteFechaExpedicion')||matched+1+missingKeys.length>sealed.fieldCount)return null
+      // All other fields use the original missing-only set. The single date
+      // may change only when the exact owner decision selected the form source.
+      const resolutionPatch:Patch={...datePatch,...(correctedFieldCount?{clienteFechaExpedicion:fields.clienteFechaExpedicion}:{})}
+      const resolutionKeys=Object.keys(resolutionPatch).sort(),resolvedValues={...d.payload,...resolutionPatch}
+      const official=validateCreditClientForm(Object.fromEntries(CREDIT_CLIENT_FIELD_ORDER.map(field=>[field,typeof resolvedValues[field]==='string'?resolvedValues[field]:''])) as CreditClientFormValues,now)
+      const remainingAfter=Object.keys(official.errors).length
+      if(official.errors.clienteFechaExpedicion||official.errors.clienteFechaNacimiento||remainingAfter>remainingOriginal)return null
+      return {patch:resolutionPatch,finalize(applied){
+        if(!utc(applied.updatedAt)||Date.parse(applied.updatedAt)<=Date.parse(d.updatedAt)||Date.parse(applied.updatedAt)>now.getTime()+5000||resolutionKeys.join('|')!==[...applied.fields].sort().join('|'))return null
+        const payload:HolderDateResolutionReceipt={...evidence,source:resolutionDomain,conflictingFieldCount:0,remainingFieldCount:remainingAfter,draftDigest:hmac(statusKey.secret,'draft',{id:d.id,assessmentId:a.id,prior:d.updatedAt,current:applied.updatedAt,fields:resolutionKeys}),importedMissingCount:missingKeys.length,observedAt:new Date(Math.max(now.getTime(),Date.parse(applied.updatedAt))).toISOString(),status:'imported',priorReviewDigest:proof.priorReviewDigest,diagnosticDigest:proof.diagnosticDigest,ownerDecisionDigest:proof.ownerDecisionDigest,selectedSource:proof.selectedSource,resolvedConflictField:'clienteFechaExpedicion',resolvedConflictCategory:'substantive',correctedFieldCount}
+        return {payload,keyId:statusKey.id,signature:createHmac('sha256',statusKey.secret).update(`${resolutionDomain}\n${canonical(payload)}`,'utf8').digest('hex')}
+      }}
     }}
   }catch{return rejected()}
 }

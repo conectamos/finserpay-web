@@ -5,12 +5,15 @@ import {verifyInstalledConsentArchive} from './install-consent-archive-schema.mj
 
 const require=createRequire(import.meta.url),domain='finser-holder-data-review-v1';
 const installedCommit='14529d03ae8243cede6dee7af5d7ba74f2e8b4a5',installedManifest='27245c851b2a0ed0e9c8b482453c53c462c35acc9920a9e7714346628a7fda21';
-const originalReviewCommit='4ec64b719a9ec1704e47f5aefafcc70f0e5213a4',diagnosticDomain='finser-holder-data-conflict-diagnostic-v1';
+const originalReviewCommit='4ec64b719a9ec1704e47f5aefafcc70f0e5213a4',originalDiagnosticCommit='1e68ef2f24cdda451bd69ff695a70524b8aa1e76',diagnosticDomain='finser-holder-data-conflict-diagnostic-v1',resolutionDomain='finser-holder-data-date-resolution-v1';
 const anchor={draftId:8956,platform:'IPHONE',assessmentCreatedAt:'2026-12-26T05:34:07.707Z',assessmentConsentAt:'2026-12-26T05:34:07.578Z',assessmentUpdatedAt:'2026-12-26T05:34:15.866Z',assessmentExpiresAt:'2027-01-10T05:34:07.707Z'};
-const schema='finser_movil_capture',reviewTable=`${schema}.holder_intake_review_manifest`;
+const schema='finser_movil_capture',reviewTable=`${schema}.holder_intake_review_manifest`,resolutionTable=`${schema}.holder_intake_date_resolution_manifest`;
 const disabledFlags=['FINSER_MFIN_CAPTURE_ENABLED','FINSER_MFIN_INSTITUTION_BINDINGS_ENABLED','FINSER_MFIN_VERIFIED_RESULTS_ENABLED','FINSER_MFIN_CALLBACKS_ENABLED','FINSER_MFIN_OUTBOX_POLL_ENABLED','FINSER_MOVIL_CONTINUATION_ENABLED','FINSER_MOVIL_INDIVIDUAL_PROOF_ENABLED','FINSER_MFIN_PREEXISTING_RETURN_ENABLED','FINSER_MFIN_PREEXISTING_QUOTE_ENABLED','FINSER_MFIN_PRINCIPAL_PROVISIONING_ENABLED','FINSER_MFIN_REUSE_SCHEMA_INSTALL_ENABLED','FINSER_MFIN_ROLE_BOOTSTRAP_ENABLED','FINSER_MFIN_SCHEMA_REGISTER_PRINCIPAL_ENABLED','FINSER_MFIN_PREINQUIRY_CONSENT_ENABLED','FINSER_MFIN_CONSENT_ARCHIVE_SCHEMA_INSTALL_ENABLED'];
 const refs=['caseRef','scopeRef','actorRef','referralRef','consentRef','consentEventRef','authorizationDigest','archiveRef','archiveSubmissionDigest','requestRef','inviteReceiptRef','holderStatusDigest','holderReceivedAt','fieldCount'];
 const receiptFields=['version','source','caseRef','requestRef','inviteReceiptRef','consentRef','consentEventRef','authorizationDigest','archiveRef','archiveSubmissionDigest','holderStatusDigest','holderReceivedAt','assessmentDigest','draftDigest','submissionReceiptDigest','fieldCount','matchedFieldCount','validFieldCount','conflictingFieldCount','importedMissingCount','remainingFieldCount','draftStep','newCreditCheck','identityVerified','historicalConsentVerified','observedAt','status'];
+const diagnosticFields=['version','source','priorReviewDigest','conflictingFieldCount','conflicts','equivalenceDoesNotAuthorizeWrite','draftStep','newCreditCheck','identityVerified','historicalConsentVerified','observedAt'];
+const decisionFields=['version','purpose','priorReviewDigest','diagnosticDigest','selectedSource','approvedAt','authorizationDigest','ownerDecisionDigest'];
+const resolutionFields=[...receiptFields,'priorReviewDigest','diagnosticDigest','ownerDecisionDigest','selectedSource','resolvedConflictField','resolvedConflictCategory','correctedFieldCount'];
 const ref=(k,v)=>typeof v==='string'&&new RegExp(`^MFIN-${k?k+'-':''}[a-f0-9]{32}$`).test(v),hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v),keyId=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v),utc=v=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v;
 const exact=(v,keys)=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
 const fail=stage=>Error(`Revisión de datos protegidos no acreditada (${stage}).`);
@@ -23,7 +26,8 @@ const one=async(tx,sql,params=[],stage='read')=>{const {rows}=await tx.query(sql
 const format=(column)=>`to_char(${column},'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 
 export function verifyHolderReviewRelease(env){
-  const reviewCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT,diagnosticCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_DIAGNOSTIC_COMMIT,diagnostic=!!diagnosticCommit,commit=diagnostic?diagnosticCommit:reviewCommit,execute=env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED;
+  const reviewCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT,diagnosticCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_DIAGNOSTIC_COMMIT,resolutionCommit=env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_COMMIT,resolution=!!resolutionCommit,diagnostic=!resolution&&!!diagnosticCommit,commit=resolution?resolutionCommit:diagnostic?diagnosticCommit:reviewCommit,execute=env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED,resolutionExecute=env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_EXECUTE_ENABLED;
+  if(resolution&&(reviewCommit!==originalReviewCommit||diagnosticCommit!==originalDiagnosticCommit||commit===originalReviewCommit||commit===originalDiagnosticCommit||execute!=='false'||!['true','false'].includes(resolutionExecute)))throw fail('resolution-release');
   if(diagnostic&&(reviewCommit!==originalReviewCommit||commit===originalReviewCommit||execute!=='false'))throw fail('diagnostic-release');
   if(typeof commit!=='string'||!/^[a-f0-9]{40}$/.test(commit)||commit!==env.RAILWAY_GIT_COMMIT_SHA||!['true','false'].includes(execute)||env.RAILWAY_PROJECT_ID!=='553ba125-2eaa-426a-9dba-f410db05d70c'||env.RAILWAY_ENVIRONMENT_ID!=='80287179-736d-4d4e-85c1-69630c0ee732'||env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='true'||!['true','false'].includes(env.FINSER_MFIN_HOLDER_DATA_INTAKE_ENABLED)||env.FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT||env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT||disabledFlags.some(name=>![undefined,'','false'].includes(env[name])))throw fail('release');
   let b,keys;try{b=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_REVIEW_BINDING_JSON??'');keys=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_KEYS_JSON??'')}catch{throw fail('binding');}
@@ -32,7 +36,8 @@ export function verifyHolderReviewRelease(env){
   if(['caseRef','scopeRef','actorRef','referralRef','consentRef'].some(k=>b[k]!==approved[k])||b.consentEventRef!==approved.eventRef||!keyId(approved.operatorKeyId)||!hash(approved.operatorFingerprint)||env.FINSER_MFIN_PUBLIC_ORIGIN!=='https://finserpay.com')throw fail('scope');
   const status=keys?.['finser-holder-data-status-to-movil'];if(!exact(status,['id','secret'])||!keyId(status.id)||!keyId(env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID))throw fail('key');
   const statusKey={id:status.id,secret:key(status.secret)},encryptionKey=key(env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY),providerEnvironment=String(env.DATACREDITO_ENVIRONMENT??'').trim().toLowerCase();if(timingSafeEqual(statusKey.secret,encryptionKey)||!['prod','production'].includes(providerEnvironment))throw fail('provider');
-  return {commit,diagnostic,execute:execute==='true',binding:b,approved,statusKey,encryptionKey,encryptionKeyId:env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID,providerEnvironment};
+  let suppliedDiagnostic=null,ownerDecision=null;if(resolution){try{suppliedDiagnostic=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_DIAGNOSTIC_JSON??'');ownerDecision=JSON.parse(env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_DECISION_JSON??'')}catch{throw fail('resolution-proof');}if(!exact(suppliedDiagnostic,['payload','keyId','signature'])||!exact(suppliedDiagnostic.payload,diagnosticFields)||suppliedDiagnostic.keyId!==statusKey.id||!hash(suppliedDiagnostic.signature)||!exact(ownerDecision,decisionFields))throw fail('resolution-proof');}
+  return {commit,diagnostic,resolution,execute:resolution?resolutionExecute==='true':execute==='true',suppliedDiagnostic,ownerDecision,binding:b,approved,statusKey,encryptionKey,encryptionKeyId:env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY_ID,providerEnvironment};
 }
 
 function verifyEnvelope(value,b,statusKey){
@@ -53,6 +58,25 @@ function finalizeConflictDiagnostic(plan,prior,updatedAt,statusKey,b){
   const payload={version:1,source:diagnosticDomain,priorReviewDigest,conflictingFieldCount:plan.conflicts.length,conflicts:plan.conflicts.map(({field,category})=>({field,category})),equivalenceDoesNotAuthorizeWrite:true,draftStep:1,newCreditCheck:false,identityVerified:false,historicalConsentVerified:false,observedAt:current.payload.observedAt};
   return {payload,keyId:statusKey.id,signature:createHmac('sha256',statusKey.secret).update(`${diagnosticDomain}\n${canon(payload)}`,'utf8').digest('hex')};
 }
+function verifyDateDiagnostic(value,prior,statusKey){
+  if(!exact(value,['payload','keyId','signature'])||!exact(value.payload,diagnosticFields)||value.keyId!==statusKey.id||!hash(value.signature)||prior.payload.status!=='verified'||prior.payload.conflictingFieldCount!==1||prior.payload.importedMissingCount!==0)return null;
+  const p=value.payload,priorReviewDigest=createHmac('sha256',statusKey.secret).update(`${diagnosticDomain}:prior\n${canon(prior)}`,'utf8').digest('hex');
+  if(p.version!==1||p.source!==diagnosticDomain||p.priorReviewDigest!==priorReviewDigest||p.conflictingFieldCount!==1||!Array.isArray(p.conflicts)||p.conflicts.length!==1||!exact(p.conflicts[0],['field','category'])||p.conflicts[0].field!=='clienteFechaExpedicion'||p.conflicts[0].category!=='substantive'||p.equivalenceDoesNotAuthorizeWrite!==true||p.draftStep!==1||p.newCreditCheck!==false||p.identityVerified!==false||p.historicalConsentVerified!==false||!utc(p.observedAt)||Date.parse(p.observedAt)<Date.parse(prior.payload.observedAt)||Date.parse(p.observedAt)>Date.now())return null;
+  const expected=createHmac('sha256',statusKey.secret).update(`${diagnosticDomain}\n${canon(p)}`,'utf8').digest('hex');if(!timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(value.signature,'hex')))return null;
+  return {priorReviewDigest,diagnosticDigest:createHmac('sha256',statusKey.secret).update(`${resolutionDomain}:diagnostic\n${canon(value)}`,'utf8').digest('hex')};
+}
+function verifyOwnerDecision(decision,proof,diagnostic){
+  if(!exact(decision,decisionFields)||decision.version!==1||decision.purpose!=='holder-date-source-selection-v1'||decision.priorReviewDigest!==proof.priorReviewDigest||decision.diagnosticDigest!==proof.diagnosticDigest||!['form','draft'].includes(decision.selectedSource)||!utc(decision.approvedAt)||Date.parse(decision.approvedAt)<Date.parse(diagnostic.payload.observedAt)||Date.parse(decision.approvedAt)>Date.now()||!hash(decision.authorizationDigest)||!hash(decision.ownerDecisionDigest))return null;
+  const {ownerDecisionDigest,...approved}=decision;if(sha(canon(approved))!==ownerDecisionDigest)return null;
+  return {...proof,ownerDecisionDigest,selectedSource:decision.selectedSource};
+}
+function verifyResolutionEnvelope(value,prior,proof,statusKey){
+  if(!exact(value,['payload','keyId','signature'])||!exact(value.payload,resolutionFields)||value.keyId!==statusKey.id||!hash(value.signature))return false;
+  const p=value.payload,old=prior.payload;
+  if(p.version!==1||p.source!==resolutionDomain||p.status!=='imported'||p.priorReviewDigest!==proof.priorReviewDigest||p.diagnosticDigest!==proof.diagnosticDigest||p.ownerDecisionDigest!==proof.ownerDecisionDigest||p.selectedSource!==proof.selectedSource||p.resolvedConflictField!=='clienteFechaExpedicion'||p.resolvedConflictCategory!=='substantive'||p.correctedFieldCount!==(proof.selectedSource==='form'?1:0)||p.conflictingFieldCount!==0||p.importedMissingCount<1||!Number.isSafeInteger(p.importedMissingCount)||p.importedMissingCount+p.matchedFieldCount+1>p.validFieldCount||!Number.isSafeInteger(p.remainingFieldCount)||p.remainingFieldCount<0||p.remainingFieldCount>old.remainingFieldCount||!hash(p.draftDigest)||!utc(p.observedAt))return false;
+  for(const k of receiptFields.filter(k=>!['source','status','conflictingFieldCount','importedMissingCount','remainingFieldCount','draftDigest','observedAt'].includes(k)))if(canon(p[k])!==canon(old[k]))return false;
+  const expected=createHmac('sha256',statusKey.secret).update(`${resolutionDomain}\n${canon(p)}`,'utf8').digest('hex');return timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(value.signature,'hex'));
+}
 
 /** All operations occur inside the caller's pinned TLS transaction. No provider calls, no identity/signature or credit state changes. */
 export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArchive=verifyInstalledConsentArchive,anchorOverride=anchor}={}){
@@ -64,7 +88,7 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
   if(owner.allowed!==true||owner.unfiltered!==true)throw fail('owner');
   const archive=await verifyArchive(tx,pin);if(archive.archiveCount!==1||archive.preinquiryDecisionCount!==0||archive.preinquiryDispatchCount!==0)throw fail('archive');
   const install=await one(tx,`SELECT release_commit,manifest_sha256 FROM ${schema}.holder_intake_install_manifest WHERE id=1`,[],'manifest');if(install.release_commit!==installedCommit||install.manifest_sha256!==installedManifest)throw fail('manifest');
-  const counts=await one(tx,`SELECT (SELECT count(*)::int FROM ${schema}.holder_intake_invitation) AS invitations,(SELECT count(*)::int FROM ${schema}.holder_intake_submission) AS submissions,to_regclass($1) IS NOT NULL AS reviewed`,[reviewTable],'counts');if(counts.invitations!==1||counts.submissions!==1)throw fail('counts');
+  const counts=await one(tx,`SELECT (SELECT count(*)::int FROM ${schema}.holder_intake_invitation) AS invitations,(SELECT count(*)::int FROM ${schema}.holder_intake_submission) AS submissions,to_regclass($1) IS NOT NULL AS reviewed,to_regclass($2) IS NOT NULL AS resolved`,[reviewTable,resolutionTable],'counts');if(counts.invitations!==1||counts.submissions!==1)throw fail('counts');
   const readPrincipal=async()=>{const p=(await one(tx,`SELECT ${schema}.current_institutional_principal($1,$2,$3,clock_timestamp()) AS current`,[pin.actorRef,pin.operatorKeyId,pin.caseRef],'principal')).current;if(!p||p.actorRef!==pin.actorRef||p.fingerprint!==pin.operatorFingerprint||!scopeOk(p.scope)||!utc(p.validUntil)||Date.parse(p.validUntil)<=Date.now())throw fail('principal');return p;};
   const principal=await readPrincipal();
   const scope=principal.scope;
@@ -75,8 +99,9 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
   if(intake.operator_key_id!==pin.operatorKeyId||intake.operator_fingerprint!==pin.operatorFingerprint||intake.submission.fieldCount!==b.fieldCount||intake.submission.receivedAt!==b.holderReceivedAt||['caseRef','scopeRef','actorRef','referralRef','consentRef','consentEventRef','authorizationDigest','archiveRef','archiveSubmissionDigest','requestRef'].some(k=>intake.invite?.[k]!==b[k]))throw fail('intake');
   const currentGrant=await one(tx,`SELECT ${schema}.holder_intake_archive_matches($1::jsonb,$2::jsonb) AS active`,[JSON.stringify(intake.invite),JSON.stringify(scope)],'grant');if(currentGrant.active!==true)throw fail('grant');
   const bindingDigest=sha(canon(b));let previous=null;
-  if(counts.reviewed){const stored=await one(tx,`SELECT release_commit,binding_digest,record FROM ${reviewTable} WHERE id=1`,[],'review-manifest');if(stored.release_commit!==(release.diagnostic?originalReviewCommit:release.commit)||stored.binding_digest!==bindingDigest||!verifyEnvelope(stored.record,b,release.statusKey))throw fail('review-manifest');if(!release.diagnostic)return {reviewEnvelope:stored.record,reused:true};previous=stored.record;}
-  if(release.diagnostic&&!previous)throw fail('diagnostic-manifest');
+  if(counts.reviewed){const stored=await one(tx,`SELECT release_commit,binding_digest,record FROM ${reviewTable} WHERE id=1`,[],'review-manifest');if(stored.release_commit!==(release.diagnostic||release.resolution?originalReviewCommit:release.commit)||stored.binding_digest!==bindingDigest||!verifyEnvelope(stored.record,b,release.statusKey))throw fail('review-manifest');if(!release.diagnostic&&!release.resolution)return {reviewEnvelope:stored.record,reused:true};previous=stored.record;}
+  if((release.diagnostic||release.resolution)&&!previous)throw fail('diagnostic-manifest');
+  let resolutionProof=null;if(release.resolution){const diagnosis=verifyDateDiagnostic(release.suppliedDiagnostic,previous,release.statusKey);if(!diagnosis)throw fail('resolution-diagnostic');resolutionProof=verifyOwnerDecision(release.ownerDecision,diagnosis,release.suppliedDiagnostic);if(!resolutionProof)throw fail('resolution-decision');if(counts.resolved){const stored=await one(tx,`SELECT release_commit,binding_digest,record FROM ${resolutionTable} WHERE id=1`,[],'resolution-manifest');if(stored.release_commit!==release.commit||stored.binding_digest!==bindingDigest||!verifyResolutionEnvelope(stored.record,previous,resolutionProof,release.statusKey))throw fail('resolution-manifest');return {resolutionEnvelope:stored.record,reused:true};}}
   if(!release.execute&&!release.diagnostic)throw fail('review-disabled');
 
   // Follow the official draft operation's lock order: blacklist → operation → document → row.
@@ -99,29 +124,36 @@ export async function reviewHolderIntakeTransaction(tx,release,{engine,verifyArc
   if(Object.values(workflows).some(v=>v!==false)||Object.entries(row.draft.payload??{}).some(([k,v])=>/^firmaSeguro.*CorrectionPending$/.test(k)&&v===true))throw fail('workflow');
   const clock=await one(tx,'SELECT clock_timestamp() AS now',[],'clock');const now=new Date(clock.now);
   let reviewStage='match';const allowedStages=['configuration','assessment-context','intake-binding','intake-receipt','aad','field-schema','identity-hash','draft-merge'];
-  const plan=engine.planHolderRecordReview({binding:{...b,...target,scope,providerEnvironment:release.providerEnvironment},record:{invite:intake.invite,inviteReceiptRef:intake.inviteReceiptRef,issuedAt:intake.issuedAt,submission:intake.submission},draft:row.draft,assessment:row.assessment,encryptionKey:release.encryptionKey,encryptionKeyId:release.encryptionKeyId,statusKey:release.statusKey,hashIdentity:engine.hashIdentity,now,diagnostic:stage=>{if(allowedStages.includes(stage))reviewStage=stage;}});if(!plan)throw fail('data-'+reviewStage);
-  const fields=Object.keys(plan.patch);let updatedAt=row.draft.updatedAt;
+  const originalPlan=engine.planHolderRecordReview({binding:{...b,...target,scope,providerEnvironment:release.providerEnvironment},record:{invite:intake.invite,inviteReceiptRef:intake.inviteReceiptRef,issuedAt:intake.issuedAt,submission:intake.submission},draft:row.draft,assessment:row.assessment,encryptionKey:release.encryptionKey,encryptionKeyId:release.encryptionKeyId,statusKey:release.statusKey,hashIdentity:engine.hashIdentity,now,diagnostic:stage=>{if(allowedStages.includes(stage))reviewStage=stage;}});if(!originalPlan)throw fail('data-'+reviewStage);
+  let updatedAt=row.draft.updatedAt;
   if(release.diagnostic){
     if(!sameScope((await readPrincipal()).scope,scope))throw fail('principal');
-    const diagnosticEnvelope=finalizeConflictDiagnostic(plan,previous,updatedAt,release.statusKey,b);if(!diagnosticEnvelope)throw fail('diagnostic-drift');
+    const diagnosticEnvelope=finalizeConflictDiagnostic(originalPlan,previous,updatedAt,release.statusKey,b);if(!diagnosticEnvelope)throw fail('diagnostic-drift');
     return {diagnosticEnvelope,reused:true};
   }
+  let plan=originalPlan;
+  if(release.resolution){const current=finalizeConflictDiagnostic(originalPlan,previous,updatedAt,release.statusKey,b);if(!current||current.payload.priorReviewDigest!==resolutionProof.priorReviewDigest||canon(current.payload.conflicts)!==canon(release.suppliedDiagnostic.payload.conflicts))throw fail('resolution-drift');plan=originalPlan.resolveDateExpedition(resolutionProof);if(!plan)throw fail('resolution-plan');}
+  const allowDateCorrection=release.resolution===true&&resolutionProof.selectedSource==='form',fields=Object.keys(plan.patch);
+  if(release.resolution&&allowDateCorrection!==fields.includes('clienteFechaExpedicion'))throw fail('resolution-field');
   if(fields.length){
     if(!sameScope((await readPrincipal()).scope,scope))throw fail('principal');
     const patch=JSON.stringify(plan.patch),changed=await one(tx,`UPDATE public."CreditoBorrador" b SET "payload"=b."payload"||$2::jsonb,"clienteTelefono"=CASE WHEN $2::jsonb ? 'clienteTelefono' AND COALESCE(b."clienteTelefono",'')='' THEN $2::jsonb->>'clienteTelefono' ELSE b."clienteTelefono" END,"updatedAt"=clock_timestamp()
       WHERE b.id=$1 AND b."usuarioId"=$3 AND b."vendedorId"=$4 AND b."sedeId"=$5 AND b."dataCreditoAssessmentId"=$6::uuid AND b."currentStep"=1 AND b."estado"='ABIERTO' AND b."identitySigningReachedAt" IS NULL AND b."withdrawalRequestedAt" IS NULL AND b."creditoId" IS NULL AND b."closedAt" IS NULL AND b."expiresAt">clock_timestamp() AND b."updatedAt"=$7::timestamptz AND b."payload"=$8::jsonb
-      AND NOT EXISTS(SELECT 1 FROM jsonb_object_keys($2::jsonb) k WHERE COALESCE(b."payload"->>k,'')<>'') AND (NOT ($2::jsonb ? 'clienteTelefono') OR regexp_replace(COALESCE(b."clienteTelefono",''),'[^0-9]','','g') IN ('',$2::jsonb->>'clienteTelefono'))
-      RETURNING ${format('b."updatedAt"')} AS "updatedAt",b."payload",b."currentStep",b."clienteTelefono" AS phone`,[target.draftId,patch,scope.userId,scope.sellerId,scope.sedeId,row.assessment.id,row.exact_updated_at,JSON.stringify(row.draft.payload)],'patch');
+      AND NOT EXISTS(SELECT 1 FROM jsonb_object_keys($2::jsonb) k WHERE COALESCE(b."payload"->>k,'')<>'' AND NOT ($9::boolean AND k='clienteFechaExpedicion'))
+      AND (NOT $9::boolean OR ($2::jsonb ? 'clienteFechaExpedicion' AND COALESCE(b."payload"->>'clienteFechaExpedicion','')<>'' AND b."payload"->>'clienteFechaExpedicion' IS DISTINCT FROM $2::jsonb->>'clienteFechaExpedicion'))
+      AND (NOT ($2::jsonb ? 'clienteTelefono') OR regexp_replace(COALESCE(b."clienteTelefono",''),'[^0-9]','','g') IN ('',$2::jsonb->>'clienteTelefono'))
+      RETURNING ${format('b."updatedAt"')} AS "updatedAt",b."payload",b."currentStep",b."clienteTelefono" AS phone`,[target.draftId,patch,scope.userId,scope.sellerId,scope.sedeId,row.assessment.id,row.exact_updated_at,JSON.stringify(row.draft.payload),allowDateCorrection],'patch');
     if(changed.currentStep!==1||canon(changed.payload)!==canon({...row.draft.payload,...plan.patch})||changed.phone!==(row.draft.phone||plan.patch.clienteTelefono||row.draft.phone))throw fail('patch');updatedAt=changed.updatedAt;
   }
   if(!sameScope((await readPrincipal()).scope,scope))throw fail('principal');
-  const proof=plan.finalize({fields,updatedAt});if(!proof||!verifyEnvelope(proof,b,release.statusKey))throw fail('receipt');
-  await tx.exec(`CREATE TABLE ${reviewTable}(id integer PRIMARY KEY CHECK(id=1),release_commit text NOT NULL CHECK(release_commit ~ '^[a-f0-9]{40}$'),binding_digest text NOT NULL CHECK(binding_digest ~ '^[a-f0-9]{64}$'),record jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT clock_timestamp()); ALTER TABLE ${reviewTable} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${reviewTable} FORCE ROW LEVEL SECURITY; REVOKE ALL ON ${reviewTable} FROM PUBLIC;
-    CREATE FUNCTION ${schema}.deny_holder_intake_review_mutation() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$BEGIN RAISE EXCEPTION 'La evidencia de revisión es inmutable.'; END$$;
-    CREATE TRIGGER holder_intake_review_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON ${reviewTable} FOR EACH STATEMENT EXECUTE FUNCTION ${schema}.deny_holder_intake_review_mutation(); REVOKE ALL ON FUNCTION ${schema}.deny_holder_intake_review_mutation() FROM PUBLIC;`);
-  const acl=await one(tx,`SELECT c.relrowsecurity AND c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee<>c.relowner) AS private FROM pg_class c WHERE c.oid=$1::regclass`,[reviewTable],'review-manifest');if(acl.private!==true)throw fail('review-manifest');
-  await tx.query(`INSERT INTO ${reviewTable}(id,release_commit,binding_digest,record) VALUES(1,$1,$2,$3::jsonb)`,[release.commit,bindingDigest,JSON.stringify(proof)]);
-  return {reviewEnvelope:proof,reused:false};
+  const proof=plan.finalize({fields,updatedAt});if(!proof||!(release.resolution?verifyResolutionEnvelope(proof,previous,resolutionProof,release.statusKey):verifyEnvelope(proof,b,release.statusKey)))throw fail('receipt');
+  const table=release.resolution?resolutionTable:reviewTable,immutable=release.resolution?'deny_holder_intake_date_resolution_mutation':'deny_holder_intake_review_mutation',trigger=release.resolution?'holder_intake_date_resolution_immutable':'holder_intake_review_immutable';
+  await tx.exec(`CREATE TABLE ${table}(id integer PRIMARY KEY CHECK(id=1),release_commit text NOT NULL CHECK(release_commit ~ '^[a-f0-9]{40}$'),binding_digest text NOT NULL CHECK(binding_digest ~ '^[a-f0-9]{64}$'),record jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT clock_timestamp()); ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${table} FORCE ROW LEVEL SECURITY; REVOKE ALL ON ${table} FROM PUBLIC;
+    CREATE FUNCTION ${schema}.${immutable}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$BEGIN RAISE EXCEPTION 'La evidencia de revisión es inmutable.'; END$$;
+    CREATE TRIGGER ${trigger} BEFORE UPDATE OR DELETE OR TRUNCATE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION ${schema}.${immutable}(); REVOKE ALL ON FUNCTION ${schema}.${immutable}() FROM PUBLIC;`);
+  const acl=await one(tx,`SELECT c.relrowsecurity AND c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee<>c.relowner) AS private FROM pg_class c WHERE c.oid=$1::regclass`,[table],'review-manifest');if(acl.private!==true)throw fail('review-manifest');
+  await tx.query(`INSERT INTO ${table}(id,release_commit,binding_digest,record) VALUES(1,$1,$2,$3::jsonb)`,[release.commit,bindingDigest,JSON.stringify(proof)]);
+  return release.resolution?{resolutionEnvelope:proof,reused:false}:{reviewEnvelope:proof,reused:false};
 }
 
 async function reviewHolderRecordFromRailwayInternal(env,{createClient,engine}={}){
@@ -133,7 +165,7 @@ async function reviewHolderRecordFromRailwayInternal(env,{createClient,engine}={
   let result;const client=verified.client;
   try{await client.query(release.execute?'BEGIN':'BEGIN READ ONLY');try{result=await reviewHolderIntakeTransaction({query:(sql,params)=>client.query(sql,params),exec:sql=>client.query(sql)},release,{engine});await client.query('COMMIT');}catch(error){await client.query('ROLLBACK').catch(()=>{});if(/^Revisión de datos protegidos no acreditada \([a-z-]+\)\.$/.test(error?.message??''))throw error;throw fail('transaction');}}
   finally{await client.end().catch(()=>{})}
-  console.log(JSON.stringify({gate:release.diagnostic?'holder-data-review-conflict-diagnostic':'holder-data-review-record-only',verified:true,publicDatabaseCaVerified:true,readOnly:!release.execute,...result}));return result;
+  console.log(JSON.stringify({gate:release.resolution?'holder-data-review-date-resolution':release.diagnostic?'holder-data-review-conflict-diagnostic':'holder-data-review-record-only',verified:true,publicDatabaseCaVerified:true,readOnly:!release.execute,...result}));return result;
 }
 
 export async function reviewHolderRecordFromRailway(env=process.env,options={}){

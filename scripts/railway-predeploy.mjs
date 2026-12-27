@@ -1,5 +1,5 @@
 // A separate one-case record-only import never reruns the empty-table installer.
-if (process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_DIAGNOSTIC_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED === 'true') {
+if (process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_DIAGNOSTIC_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_COMMIT || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_EXECUTE_ENABLED === 'true' || process.env.FINSER_MFIN_HOLDER_DATA_REVIEW_RESOLUTION_EXECUTE_ENABLED === 'true') {
   const { reviewHolderRecordFromRailway } = await import('./movil-ai-mfin/review-holder-record.mjs');
   await reviewHolderRecordFromRailway();
   process.exit(0);
