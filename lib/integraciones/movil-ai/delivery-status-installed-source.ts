@@ -45,14 +45,25 @@ function approval(env:NodeJS.ProcessEnv):ApprovedDeliveryRead{
   return {binding,actorRef:raw.previousImeiBinding.actorRef,operatorKeyId,operatorFingerprint,plan:raw.acceptedPlan as ApprovedDeliveryRead['plan'],validUntil}
 }
 
+/** The historic receipt verifier is independent from current AUCO evidence.
+ * Only an absent issuer registry allows waiting/assignment observation without
+ * historical proof. A configured but invalid registry is a deployment error. */
+export function deliveryHistoricalReceiptOpener(registry:string|undefined,sealKey:Uint8Array){
+  if(registry===undefined)return (_record:Parameters<typeof openVerifiedProviderReceipt>[0],_now:Date):unknown|null=>null
+  const keys=parseProviderPublicKeys(registry)
+  if(!keys)throw invalid()
+  return (record:Parameters<typeof openVerifiedProviderReceipt>[0],now:Date)=>openVerifiedProviderReceipt(record,keys,sealKey,'institutional-verified',now)
+}
+
 /** Construct only a fixed dedicated read-login source. The owner of the DB
  * views is not a web runtime credential; no request-supplied source or DSN
  * exists. All readiness/auth checks fail closed before transport is enabled. */
 export function installedDeliveryStatusRoute(env:NodeJS.ProcessEnv=process.env){
   if(env.FINSER_MFIN_DELIVERY_STATUS_ENABLED!=='true')return createDeliveryStatusRoute(env)
   try{
-    const scope=approval(env),evidenceKey=secret(env.FINSER_MFIN_DELIVERY_STATUS_DIGEST_KEY),sealKey=secret(env.FINSER_MFIN_PROVIDER_RECEIPT_SEAL_KEY),keys=parseProviderPublicKeys(env.FINSER_MFIN_PROVIDER_RECEIPT_PUBLIC_KEYS_JSON)
-    if(!keys||evidenceKey.equals(sealKey)||env.FINSER_MFIN_REFERENCE_SECRET===evidenceKey.toString('base64url')||
+    const scope=approval(env),evidenceKey=secret(env.FINSER_MFIN_DELIVERY_STATUS_DIGEST_KEY),sealKey=secret(env.FINSER_MFIN_PROVIDER_RECEIPT_SEAL_KEY)
+    const openHistoricalReceipt=deliveryHistoricalReceiptOpener(env.FINSER_MFIN_PROVIDER_RECEIPT_PUBLIC_KEYS_JSON,sealKey)
+    if(evidenceKey.equals(sealKey)||env.FINSER_MFIN_REFERENCE_SECRET===evidenceKey.toString('base64url')||
       env.FINSER_MFIN_DELIVERY_STATUS_KEYS_JSON?.includes(evidenceKey.toString('base64url'))||
       env.FINSER_MFIN_CHANNEL_KEYS_JSON?.includes(evidenceKey.toString('base64url'))||env.FINSER_MFIN_VAULT_KEYS_JSON?.includes(evidenceKey.toString('base64url')))throw invalid()
     const pool=new Pool(databaseConfig(env,new Date()))
@@ -76,7 +87,7 @@ export function installedDeliveryStatusRoute(env:NodeJS.ProcessEnv=process.env){
       },
       readIphoneEnrollmentReviewForDelivery:(input,db)=>readIphoneEnrollmentReviewForDelivery(input,db as Parameters<typeof readIphoneEnrollmentReviewForDelivery>[1]),sanitizeIphoneDeliveryEvidenceDataUrl,
       providerSubject:(kind,value)=>providerSubject(kind as ProviderReceiptKind,value),
-      openVerifiedProviderReceipt:(record,now)=>openVerifiedProviderReceipt(record as Parameters<typeof openVerifiedProviderReceipt>[0],keys,sealKey,'institutional-verified',now),
+      openVerifiedProviderReceipt:(record,now)=>openHistoricalReceipt(record as Parameters<typeof openVerifiedProviderReceipt>[0],now),
       digestOpaque,reuseConsentVersion:REUSE_CONSENT_VERSION,reuseConsentDigest:REUSE_CONSENT_DIGEST})
     const canonicalProofReader=createCanonicalDeliveryProofReader({official,digestKey:evidenceKey})
     return createDeliveryStatusRoute(env,createReadOnlyOfficialDeliverySource({pool:restricted,approval:scope,canonicalProofReader}))

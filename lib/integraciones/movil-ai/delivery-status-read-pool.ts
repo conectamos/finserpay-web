@@ -35,6 +35,7 @@ const contextSql='SELECT finser_movil_capture.read_delivery_status_context($1::j
 const boundContextSql='SELECT finser_delivery_read.read_approved_context($1::jsonb,$2,$3,$4,$5::jsonb) AS value'
 const aucoStateSql='SELECT "draftId","creditoId","processUuid",state,revision,"faceHash","docHash" FROM finser_delivery_read."AucoFactoryProcess"'
 const historicStateSql='SELECT kind,subject_ref,issued_at,expires_at,state,payload_digest,signature FROM finser_delivery_read.provider_proof_receipt ORDER BY kind,subject_ref,issued_at'
+const historicLinkStateSql='SELECT case_ref,ally_id,draft_ref,result_ref,assessment_id,draft_id,consent_event_ref,expedient_ref,review_digest,holder_evidence_digest,identity_binding_digest,draft_binding_digest,proof_source,verified_at,valid_until FROM finser_delivery_read.preexisting_assessment_link ORDER BY draft_ref,result_ref'
 
 /** C02's original archive matcher explicitly denies REPEATABLE READ (to
  * avoid stale revocation). Keep READ COMMITTED and the official advisory
@@ -42,7 +43,7 @@ const historicStateSql='SELECT kind,subject_ref,issued_at,expires_at,state,paylo
  * are held through the final context and evidence-source revalidation. */
 export function createDeliveryReadBoundaryPool(pool:Pool,approval:ApprovedDeliveryRead):Pool{
   return {async connect(){
-    const raw=await pool.connect();let active=false,contextArgs:readonly unknown[]|null=null,initialContext:string|null=null,initialAuco:string|null=null,initialHistoric:string|null=null
+    const raw=await pool.connect();let active=false,contextArgs:readonly unknown[]|null=null,initialContext:string|null=null,initialAuco:string|null=null,initialHistoric:string|null=null,initialHistoricLinks:string|null=null
     return {async query<T>(statement:string,parameters:readonly unknown[]=[]):Promise<Result<T>>{
       const trimmed=statement.trim()
       if(trimmed==='BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'){
@@ -55,7 +56,7 @@ export function createDeliveryReadBoundaryPool(pool:Pool,approval:ApprovedDelive
         // receipt material changed during the read. Never re-check credit.
         if(contextArgs&&initialContext!==null){
           const checked=(await raw.query<{value:unknown}>(boundContextSql,contextArgs)).rows[0]?.value
-          if(stableContext(checked)!==initialContext||canonical((await raw.query(aucoStateSql)).rows)!==initialAuco||canonical((await raw.query(historicStateSql)).rows)!==initialHistoric)throw unavailable()
+          if(stableContext(checked)!==initialContext||canonical((await raw.query(aucoStateSql)).rows)!==initialAuco||canonical((await raw.query(historicStateSql)).rows)!==initialHistoric||canonical((await raw.query(historicLinkStateSql)).rows)!==initialHistoricLinks)throw unavailable()
         }
         const result=await raw.query<T>('COMMIT');active=false;return result
       }
@@ -72,6 +73,7 @@ export function createDeliveryReadBoundaryPool(pool:Pool,approval:ApprovedDelive
         initialAuco=canonical(auco)
         if(canonical((await raw.query(aucoStateSql)).rows)!==initialAuco)throw unavailable()
         initialHistoric=canonical((await raw.query(historicStateSql)).rows)
+        initialHistoricLinks=canonical((await raw.query(historicLinkStateSql)).rows)
         return result as Result<T>
       }
       if(initialContext===null)throw unavailable()

@@ -67,9 +67,13 @@ export function createOfficialDeliveryCanonicalPorts(modules:OfficialModules,clo
       // validatePreexistingDualConsent. Reopen the two independent issuer
       // receipts and match the immutable review_digest from that admission.
       // Never recompute chronology from updatedAt after consumption.
-      const s=context.scope,now=clock(),linkResult=await tx.query<Record<string,unknown>>(`SELECT l.result_ref,l.expedient_ref,l.review_digest,l.holder_evidence_digest,l.identity_binding_digest,l.draft_binding_digest,l.verified_at,l.valid_until,l.proof_source,a."consentAt",a."createdAt" FROM finser_movil_capture.preexisting_assessment_link l JOIN public."DataCreditoAssessment" a ON a.id=l.assessment_id WHERE l.case_ref=$1 AND l.ally_id=$2 AND l.draft_id=$3 AND l.draft_ref=$4 AND l.assessment_id=$5::uuid AND l.consent_event_ref=$6 AND l.proof_source='institutional-verified'`,[approval.binding.caseRef,s.allyId,context.draftId,context.draftRef,context.assessmentId,context.consentEventRef])
-      if(linkResult.rows.length!==1)return null;const link=linkResult.rows[0],caseRef=approval.binding.caseRef,draftRef=context.draftRef,resultRef=text(link.result_ref),request={caseRef,draftRef,resultRef}
-      if(!/^MFIN-R-[a-f0-9]{32}$/.test(resultRef)||!hash(link.review_digest)||Date.parse(iso(link.valid_until as Date|string))<=now.getTime())return null
+      // The delivery observation pin has its own opaque draftRef. It is not an
+      // institutional escrow identifier. Resolve the unique real escrow link
+      // by original assessment, physical draft, consent, ally and case, then
+      // verify its own immutable reference in both signed receipt subjects.
+      const s=context.scope,now=clock(),linkResult=await tx.query<Record<string,unknown>>(`SELECT l.draft_ref,l.result_ref,l.expedient_ref,l.review_digest,l.holder_evidence_digest,l.identity_binding_digest,l.draft_binding_digest,l.verified_at,l.valid_until,l.proof_source,a."consentAt",a."createdAt" FROM finser_movil_capture.preexisting_assessment_link l JOIN public."DataCreditoAssessment" a ON a.id=l.assessment_id WHERE l.case_ref=$1 AND l.ally_id=$2 AND l.draft_id=$3 AND l.assessment_id=$4::uuid AND l.consent_event_ref=$5 AND l.proof_source='institutional-verified'`,[approval.binding.caseRef,s.allyId,context.draftId,context.assessmentId,context.consentEventRef])
+      if(linkResult.rows.length!==1)return null;const link=linkResult.rows[0],caseRef=approval.binding.caseRef,draftRef=text(link.draft_ref),resultRef=text(link.result_ref),request={caseRef,draftRef,resultRef}
+      if(!/^MFIN-B-[a-f0-9]{32}$/.test(draftRef)||!/^MFIN-R-[a-f0-9]{32}$/.test(resultRef)||link.proof_source!=='institutional-verified'||!hash(link.review_digest)||Date.parse(iso(link.valid_until as Date|string))<=now.getTime())return null
       const review=await signedReceipt(tx,'preexisting-review',modules.providerSubject('preexisting-review',request),caseRef,s.allyId,now)
       const historic=await signedReceipt(tx,'historical-assessment-consent',modules.providerSubject('historical-assessment-consent',{caseRef,draftRef,assessmentId:context.assessmentId}),caseRef,s.allyId,now)
       if(!review||!historic)return null
@@ -80,7 +84,10 @@ export function createOfficialDeliveryCanonicalPorts(modules:OfficialModules,clo
       if(modules.digestOpaque(verifiedReview)!==link.review_digest||p.holderEvidenceDigest!==link.holder_evidence_digest||p.identityBindingDigest!==link.identity_binding_digest||p.draftBindingDigest!==link.draft_binding_digest||p.expedientRef!==link.expedient_ref||p.verifiedAt!==iso(link.verified_at as Date|string)||p.validUntil!==iso(link.valid_until as Date|string))return null
       const validUntil=new Date(Math.min(...[link.valid_until,h.validUntil,current.validUntil,review.metadata.expiresAt,historic.metadata.expiresAt].map(value=>Date.parse(iso(value as Date|string))))).toISOString()
       if(Date.parse(validUntil)<=now.getTime())return null
-      return {...approval.binding,source:'institutional-verified',draftId:context.draftId,draftRef,assessmentId:context.assessmentId,scope:s,proofDigest:modules.digestOpaque({review:link.review_digest,historical:historic.metadata.payloadDigest}),originalAuthorizationVerified:true,chronologyVerified:true,verifiedUntil:validUntil}
+      // Project to the observation scope only after both official receipts
+      // independently authenticate the stored escrow reference and exact IDs.
+      // The digest commits to both references, without relabeling the receipts.
+      return {...approval.binding,source:'institutional-verified',draftId:context.draftId,draftRef:context.draftRef,assessmentId:context.assessmentId,scope:s,proofDigest:modules.digestOpaque({review:link.review_digest,historical:historic.metadata.payloadDigest,officialDraftRef:draftRef,observationDraftRef:context.draftRef,draftId:context.draftId,assessmentId:context.assessmentId}),originalAuthorizationVerified:true,chronologyVerified:true,verifiedUntil:validUntil}
     },
   }
 }

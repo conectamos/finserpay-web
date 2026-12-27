@@ -5,6 +5,9 @@ import { createRequire } from 'node:module';
 
 const prefix = 'FINSER_MFIN_DELIVERY_STATUS_';
 const parent = 'ee5b8c8a23ebb0c73540ffda3fa125747c103a40';
+const previousContextDigest='5ca10a8f464143505166101b1bb79b85a52fb1c497c3c8b072aa6f5cfab559ca';
+const previousBoundaryDigest='0d9029e7d182218fe081f284184e1a1532b305f0b75b87630045007d3ca42546';
+const previousAssetsDigest='fa63907ad8b8177429d486b0b128498c8c900d1fa2546fb3e3f8793d7253b400';
 const readerRole = 'finser_mfin_delivery_reader_login';
 const boundary = 'finser_delivery_read';
 const pinTable = `${boundary}.scope_pin`;
@@ -46,9 +49,10 @@ function secret(value){
 /** Verify only the expressly approved release and exact case. No secret or
  * source material is ever interpolated into the diagnostics. */
 export function verifyDeliveryStatusRelease(env, now=new Date()) {
-  const commit=env[prefix+'RELEASE_COMMIT'],installing=env[prefix+'INSTALL_ENABLED']==='true',enabled=env[prefix+'ENABLED']==='true';
+  const commit=env[prefix+'RELEASE_COMMIT'],installing=env[prefix+'INSTALL_ENABLED']==='true',enabled=env[prefix+'ENABLED']==='true',upgrading=env[prefix+'STEP5_UPGRADE_ENABLED']==='true';
   if(!/^[a-f0-9]{40}$/.test(commit??'')||commit===parent||commit!==env.RAILWAY_GIT_COMMIT_SHA||
       !['true','false'].includes(env[prefix+'INSTALL_ENABLED'])||!['true','false'].includes(env[prefix+'ENABLED'])||
+      ![undefined,'','false','true'].includes(env[prefix+'STEP5_UPGRADE_ENABLED'])||(upgrading&&(installing||commit==='bdd05fa2d1bda1d5692f891774066450935db0c1'))||
       env.RAILWAY_PROJECT_ID!=='553ba125-2eaa-426a-9dba-f410db05d70c'||env.RAILWAY_ENVIRONMENT_ID!=='80287179-736d-4d4e-85c1-69630c0ee732'||env.RAILWAY_SERVICE_ID!=='1c3af6e8-656e-4746-b097-9f046de1303e'||
       env.FINSER_MFIN_CONSENT_ARCHIVE_ENABLED!=='true'||env.FINSER_MFIN_PUBLIC_ORIGIN!=='https://finserpay.com'||
       env.FINSER_MFIN_SCHEMA_INSTALL_COMMIT||env.FINSER_MFIN_HOLDER_DATA_INSTALL_COMMIT||disabled.some(name=>![undefined,'','false'].includes(env[name])))throw fail('release');
@@ -99,7 +103,25 @@ export function verifyDeliveryStatusRelease(env, now=new Date()) {
   const caPin=normalizedFingerprint(env.FINSER_MFIN_EXPECTED_PG_CA_SHA256);
   if(!caPin||!root.ca||!root.verify(root.publicKey)||normalizedFingerprint(root.fingerprint256)!==caPin||now.getTime()<Date.parse(root.validFrom)||now.getTime()>=Date.parse(root.validTo))throw fail('tls');
   const request={version:1,requestRef:'MFIN-E-00000000000000000000000000000001',...holderBinding,quoteDigest:binding.planDigest,...plan};
-  return {commit,installing,enabled,expiresAt,approved,binding,holderBinding,request,plan,approvalDigest:sha(canonical(approval)),statusKey:{id:oldStatus.id,secret:secret(oldStatus.secret)},ownerUrl,target,password,caPin};
+  return {commit,installing,upgrading,enabled,expiresAt,approved,binding,holderBinding,request,plan,approvalDigest:sha(canonical(approval)),statusKey:{id:oldStatus.id,secret:secret(oldStatus.secret)},ownerUrl,target,password,caPin};
+}
+
+/** Only the two deliberately reviewed source changes from the first installed
+ * release are permitted. Reconstruct its exact original assets before deriving
+ * CREATE OR REPLACE statements from the packaged canonical SQL. */
+function deliveryStatusStep5Upgrade(contextDdl,boundaryDdl){
+  const replaceOne=(text,from,to)=>{if(text.split(from).length!==2)throw fail('upgrade-assets');return text.replace(from,to)};
+  const newOpen='draft."expiresAt">now_at\n      AND (draft."currentStep" IN (2,3,4) OR (draft."currentStep"=5 AND auco."draftId"=draft.id AND auco.state=\'SIGNED\' AND auco."completedAt" IS NOT NULL AND auco."creditoId" IS NULL))';
+  const oldOpen='draft."expiresAt">now_at AND draft."currentStep" IN (2,3,4)';
+  const oldContext=replaceOne(contextDdl,newOpen,oldOpen);
+  const retainedLink='  AND l.assessment_id=((SELECT finser_delivery_read.read_context())->>\'assessmentId\')::uuid';
+  let oldBoundary=replaceOne(boundaryDdl,retainedLink,'  AND l.draft_ref=(SELECT finser_delivery_read.read_context()->>\'draftRef\')\n'+retainedLink);
+  oldBoundary=replaceOne(oldBoundary,"  AND l.consent_event_ref=(SELECT finser_delivery_read.read_context()->>'consentEventRef')\n  AND l.proof_source='institutional-verified';","  AND l.consent_event_ref=(SELECT finser_delivery_read.read_context()->>'consentEventRef');");
+  if(sha(oldContext)!==previousContextDigest||sha(oldBoundary)!==previousBoundaryDigest||sha(canonical({context:sha(oldContext),boundary:sha(oldBoundary)}))!==previousAssetsDigest)throw fail('upgrade-assets');
+  const context=replaceOne(contextDdl,'CREATE FUNCTION finser_movil_capture.read_c02_delivery_status_context(','CREATE OR REPLACE FUNCTION finser_movil_capture.read_c02_delivery_status_context(');
+  const view=boundaryDdl.match(/CREATE VIEW finser_delivery_read\.preexisting_assessment_link WITH \(security_barrier=true\) AS[\s\S]*?;/g);
+  if(view?.length!==1)throw fail('upgrade-assets');
+  return [context,view[0].replace(/^CREATE VIEW/,'CREATE OR REPLACE VIEW')];
 }
 
 /** Production installer dependencies are deliberately loaded only by predeploy;
@@ -143,7 +165,10 @@ export async function installOrVerifyDeliveryStatus(tx,release,dependencies={}){
     await tx.query(`INSERT INTO ${boundary}.installation_manifest VALUES (1,$1,$2,$3,$4)`,[assetsDigest,schemaDigest,release.approvalDigest,sha(canonical(pin))]);
   }
   const manifest=await one(tx,`SELECT assets_digest,schema_digest,approval_digest,pin_digest FROM ${boundary}.installation_manifest WHERE id=1`,[],'manifest');
-  if(manifest.assets_digest!==assetsDigest||manifest.schema_digest!==await installedSchemaDigest(tx)||manifest.approval_digest!==release.approvalDigest)throw fail('manifest');
+  const liveSchemaDigest=await installedSchemaDigest(tx);
+  const needsUpgrade=state.installed&&manifest.assets_digest===previousAssetsDigest&&manifest.assets_digest!==assetsDigest;
+  if((manifest.assets_digest!==assetsDigest&&(!needsUpgrade||!release.upgrading||release.installing))||
+     manifest.schema_digest!==liveSchemaDigest||manifest.approval_digest!==release.approvalDigest)throw fail('manifest');
   const pin=await one(tx,`SELECT payload,operator_key,operator_fingerprint,expires_at FROM ${pinTable} WHERE reader_role=$1::name`,[readerRole],'pin');
   if(!pin.payload||manifest.pin_digest!==sha(canonical(pin.payload))||!exact(pin.payload,['caseRef','scopeRef','referralRef','planDigest','holderBinding','plan','draftRef','assessmentId','resolutionReceiptSignature','expiresAt'])||
      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(pin.payload.assessmentId??'')||!hex(pin.payload.resolutionReceiptSignature)||
@@ -175,7 +200,19 @@ export async function installOrVerifyDeliveryStatus(tx,release,dependencies={}){
     p.prosecdef AS definer FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$2`,[readerRole,boundary]);
   if(routines.rows.length!==functions.length+1||routines.rows.some(row=>row.private_acl!==true||row.definer!==true||
     (functions.includes(row.signature)?row.executable!==true:row.signature!=='bound_case_ref()'||row.executable!==false)))throw fail('function-acl');
-  return {verified:true,installed:!state.installed,exactPin:true,limitedRole:true,manifest:assetsDigest};
+  if(needsUpgrade){
+    const replacements=deliveryStatusStep5Upgrade(contextDdl,boundaryDdl);
+    // The old schema, approval, pin and effective ACLs have all been verified.
+    // Both replacements and the conditional manifest update run in one transaction.
+    for(const statement of replacements)await tx.query(statement);
+    const upgradedSchemaDigest=await installedSchemaDigest(tx);
+    if(upgradedSchemaDigest===liveSchemaDigest)throw fail('upgrade-schema');
+    const updated=await tx.query(`UPDATE ${boundary}.installation_manifest SET assets_digest=$1,schema_digest=$2 WHERE id=1 AND assets_digest=$3 AND schema_digest=$4 AND approval_digest=$5 AND pin_digest=$6`,[assetsDigest,upgradedSchemaDigest,previousAssetsDigest,liveSchemaDigest,manifest.approval_digest,manifest.pin_digest]);
+    if(updated.rowCount!==1)throw fail('upgrade-manifest');
+    const migrated=await one(tx,`SELECT assets_digest,schema_digest,approval_digest,pin_digest FROM ${boundary}.installation_manifest WHERE id=1`,[],'manifest');
+    if(migrated.assets_digest!==assetsDigest||migrated.schema_digest!==upgradedSchemaDigest||migrated.approval_digest!==manifest.approval_digest||migrated.pin_digest!==manifest.pin_digest)throw fail('upgrade-manifest');
+  }
+  return {verified:true,installed:!state.installed,exactPin:true,limitedRole:true,manifest:assetsDigest,...(needsUpgrade?{upgraded:true}:{})};
 }
 
 async function installedSchemaDigest(tx){
@@ -220,7 +257,7 @@ export async function prepareDeliveryStatusFromRailway(env=process.env,dependenc
     if(!tls?.encrypted||!tls.hostnameVerified||!tls.caPem||!tls.leafFingerprint)throw fail('tls');
     let report;
     try{
-      await tls.client.query(release.installing?'BEGIN ISOLATION LEVEL READ COMMITTED':'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
+      await tls.client.query(release.installing||release.upgrading?'BEGIN ISOLATION LEVEL READ COMMITTED':'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
       try{report=await installOrVerifyDeliveryStatus(tls.client,release,dependencies);await tls.client.query('COMMIT');}catch(error){await tls.client.query('ROLLBACK').catch(()=>{});throw error;}
     }finally{await tls.client.end().catch(()=>{});}
     // The scoped runtime helper is intentionally used only after the owner

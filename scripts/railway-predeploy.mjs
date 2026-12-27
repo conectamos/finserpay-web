@@ -1,6 +1,6 @@
 // The delivery observer is an independent read-only release. Its exact
 // predeploy verifies the bounded case, CA and dedicated reader before startup.
-if (process.env.FINSER_MFIN_DELIVERY_STATUS_RELEASE_COMMIT || process.env.FINSER_MFIN_DELIVERY_STATUS_INSTALL_ENABLED === 'true' || process.env.FINSER_MFIN_DELIVERY_STATUS_ENABLED === 'true') {
+if (process.env.FINSER_MFIN_DELIVERY_STATUS_RELEASE_COMMIT || process.env.FINSER_MFIN_DELIVERY_STATUS_INSTALL_ENABLED === 'true' || process.env.FINSER_MFIN_DELIVERY_STATUS_STEP5_UPGRADE_ENABLED === 'true' || process.env.FINSER_MFIN_DELIVERY_STATUS_ENABLED === 'true') {
   const { prepareDeliveryStatusFromRailway } = await import('./movil-ai-mfin/install-delivery-status.mjs');
   await prepareDeliveryStatusFromRailway();
   process.exit(0);

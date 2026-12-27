@@ -82,7 +82,8 @@ BEGIN
     AND regexp_replace(COALESCE(draft."clienteDocumento",''),'[^0-9]','','g') ~ '^[0-9]{5,15}$'
     AND regexp_replace(COALESCE(draft."clienteDocumento",''),'[^0-9]','','g')=regexp_replace(COALESCE(draft.payload->>'clienteDocumento',''),'[^0-9]','','g')
     AND NOT EXISTS(SELECT 1 FROM public."ListaNegraDocumento" black WHERE black."documento"=regexp_replace(COALESCE(draft."clienteDocumento",''),'[^0-9]','','g') AND black.activa)
-    AND (draft.estado='ABIERTO' AND draft."creditoId" IS NULL AND draft."closedAt" IS NULL AND draft."expiresAt">now_at AND draft."currentStep" IN (2,3,4)
+    AND (draft.estado='ABIERTO' AND draft."creditoId" IS NULL AND draft."closedAt" IS NULL AND draft."expiresAt">now_at
+      AND (draft."currentStep" IN (2,3,4) OR (draft."currentStep"=5 AND auco."draftId"=draft.id AND auco.state='SIGNED' AND auco."completedAt" IS NOT NULL AND auco."creditoId" IS NULL))
       AND a."creditId" IS NULL AND a."consumedAt" IS NULL AND a."claimedAt" IS NULL AND a."updatedAt"='2026-12-26 05:34:15.866+00'::timestamptz
       OR draft.estado='CERRADO' AND draft."closedReason"='FINALIZADA' AND draft."closedAt" IS NOT NULL AND draft."closedAt" BETWEEN (plan->>'acceptedAt')::timestamptz AND now_at
       AND c.id=draft."creditoId" AND a."creditId"=c.id AND a."consumedAt" BETWEEN (plan->>'acceptedAt')::timestamptz AND now_at

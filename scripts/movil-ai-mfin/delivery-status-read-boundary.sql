@@ -106,9 +106,9 @@ SELECT l.case_ref,l.ally_id,l.draft_id,l.draft_ref,l.assessment_id,l.consent_eve
 FROM finser_movil_capture.preexisting_assessment_link l WHERE l.case_ref=(SELECT p.payload->>'caseRef' FROM finser_delivery_read.scope_pin p WHERE p.reader_role=session_user)
   AND l.ally_id=((SELECT finser_delivery_read.read_context())#>>'{scope,allyId}')::bigint
   AND l.draft_id=((SELECT finser_delivery_read.read_context())->>'draftId')::integer
-  AND l.draft_ref=(SELECT finser_delivery_read.read_context()->>'draftRef')
   AND l.assessment_id=((SELECT finser_delivery_read.read_context())->>'assessmentId')::uuid
-  AND l.consent_event_ref=(SELECT finser_delivery_read.read_context()->>'consentEventRef');
+  AND l.consent_event_ref=(SELECT finser_delivery_read.read_context()->>'consentEventRef')
+  AND l.proof_source='institutional-verified';
 
 -- Existing receipt RLS remains enforced. This is the only reader function
 -- owned by the previous NOLOGIN runtime role; it sets the ally from the
