@@ -130,6 +130,10 @@ test('production configuration requires explicit exact content pins, disjoint ke
     return {async connect(){return {async query(sql){calls.push(sql);if(sql.includes('pg_stat_ssl'))return {rows:[{login:'finser_movil_origination_writer_login',limited:true,encrypted,member:true,sole:true}]};if(sql.includes('row_security_active'))return {rows:[{role:'finser_movil_origination_writer',limited:true,invitation_rls:true,decision_rls:true,capture_rls:true,no_authority:true,no_revocation:true,writer:true,no_ciphertext:true,immutable:true,no_legacy:true,no_credit:true}]};return {rows:[]}},release(destroy){calls.push(destroy?'destroy':'release')}}}}
   })
   const connection=await buildPool().connect();connection.release();assert.match(calls[0],/RESET ROLE/);assert.match(calls[1],/pg_stat_ssl/);assert.match(calls[2],/SET ROLE finser_movil_origination_writer/);assert.match(calls[3],/row_security_active/)
+  assert.match(calls[3],/count\(\*\)=3 AND bool_and\(NOT has_table_privilege\(current_user,c\.oid/)
+  assert.match(calls[3],/count\(\*\)=2 AND bool_and\(NOT has_table_privilege\(current_user,c\.oid/)
+  assert.match(calls[3],/has_any_column_privilege\(current_user,c\.oid,'SELECT,INSERT,UPDATE,REFERENCES'\)/)
+  assert.doesNotMatch(calls[3],/has_table_privilege\(current_user,'(?:finser_movil_capture\.|public\.)/)
   calls.length=0;await assert.rejects(buildPool(false).connect());assert.equal(calls.length,3);assert.equal(calls[2],'destroy')
 })
 

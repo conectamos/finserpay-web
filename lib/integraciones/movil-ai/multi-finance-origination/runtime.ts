@@ -76,8 +76,16 @@ export function createOriginationPool(config:Pick<OriginationConfiguration,'data
         has_table_privilege(current_user,'finser_movil_origination.invitation','INSERT') AND has_table_privilege(current_user,'finser_movil_origination.decision','INSERT') AND has_table_privilege(current_user,'finser_movil_origination.capture','INSERT') AS writer,
         NOT has_table_privilege(current_user,'finser_movil_origination.capture','SELECT') AND NOT EXISTS(SELECT 1 FROM unnest(ARRAY['key_id','iv','tag','ciphertext']) c WHERE has_column_privilege(current_user,'finser_movil_origination.capture',c,'SELECT')) AS no_ciphertext,
         NOT EXISTS(SELECT 1 FROM unnest(ARRAY['invitation','decision','capture']) t WHERE has_table_privilege(current_user,'finser_movil_origination.'||t,'UPDATE,DELETE,TRUNCATE')) AS immutable,
-        NOT has_table_privilege(current_user,'finser_movil_capture.holder_intake_invitation','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_table_privilege(current_user,'finser_movil_capture.holder_intake_submission','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_table_privilege(current_user,'finser_movil_capture.consent_archive_entry','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS no_legacy,
-        NOT has_table_privilege(current_user,'public."CreditoBorrador"','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_table_privilege(current_user,'public."DataCreditoAssessment"','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS no_credit
+        (SELECT count(*)=3 AND bool_and(NOT has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          AND NOT has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='finser_movil_capture' AND c.relkind IN ('r','p')
+            AND c.relname IN ('holder_intake_invitation','holder_intake_submission','consent_archive_entry')) AS no_legacy,
+        (SELECT count(*)=2 AND bool_and(NOT has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          AND NOT has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='public' AND c.relkind IN ('r','p')
+            AND c.relname IN ('CreditoBorrador','DataCreditoAssessment')) AS no_credit
         FROM pg_catalog.pg_roles r WHERE r.rolname=current_user`)
       if(role?.role!==writerRole||role.limited!==true||role.invitation_rls!==true||role.decision_rls!==true||role.capture_rls!==true||role.no_authority!==true||role.no_revocation!==true||role.writer!==true||role.no_ciphertext!==true||role.immutable!==true||role.no_legacy!==true||role.no_credit!==true)throw unavailable()
       const wrapped:SqlClient={query:async<T extends Record<string,unknown>>(sql:string,parameters?:readonly unknown[])=>{const result=await client.query(sql,parameters);return {rows:result.rows as T[],rowCount:result.rowCount}},release:()=>client.release()}

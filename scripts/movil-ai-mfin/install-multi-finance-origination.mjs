@@ -1,4 +1,4 @@
-import { createHash, X509Certificate } from 'node:crypto';
+import { createHash, createPublicKey, X509Certificate } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { checkServerIdentity } from 'node:tls';
 import { normalizeCaFingerprint, openVerifiedDatabaseTls } from './database-ca.mjs';
@@ -6,6 +6,8 @@ import { createScramVerifier } from './provision-database-logins.mjs';
 
 const prefix = 'FINSER_MFIN_ORIGINATION_';
 const baseCommit = 'fa3224dcceec9ad71c6fff95f03925842f16c8bd';
+export const storageReleaseCommit = '8703be70d9ec76570c1723317f0ca465669d1adc';
+const storageManifest = '0678bba9837f96b2700cd6046077924eb96323a208261256368db9691e222024';
 const schema = 'finser_movil_origination';
 const owner = `${schema}_owner`;
 const writer = `${schema}_writer`;
@@ -13,6 +15,7 @@ const scopeRegistrar = `${schema}_scope_registrar`;
 const documentRegistrar = `${schema}_document_registrar`;
 const roles = [owner, writer, scopeRegistrar, documentRegistrar];
 const writerLogin = `${schema}_writer_login`;
+const scopeRegistrarLogin = `${schema}_scope_registrar_login`;
 const tables = ['scope_authority', 'scope_revocation', 'authorization_document', 'invitation', 'decision', 'capture'];
 const registryTables = tables.slice(0, 3);
 const manifestTable = `${schema}.install_manifest`;
@@ -55,11 +58,17 @@ const safeValidationStages = new Set([
   'trigger-boundary','table-grants','outside-grants','routine-boundary','outside-routines','pre-role-routines','authorization-documents',
   'schema-not-empty','release','writer-verifier','storage-provision-gate','database-owner','incomplete-install','manifest-mismatch',
   'database-target','official-ca','official-database-configuration','writer-target','writer-tls','writer-login',
+  'activation-release','activation-read-only','activation-schema-manifest','activation-storage-missing','activation-storage-manifest',
+  'activation-runtime-gates','activation-runtime-config','unexpected-registrar-login','schema-counts',
+  'registrar-target','registrar-issuer','registrar-provision-gate','registrar-verifier','registrar-owner','registrar-record-change',
+  'registrar-unavailable','registrar-tls','registrar-login',
 ]);
 const safeExecutionPhases = new Set([
   'owner-tls','transaction-begin','transaction-setup','transaction-install','transaction-commit','owner-catalog','schema-lock',
   'schema-artifact','manifest-read','schema-ddl','manifest-write','preprovision-verification','writer-provision','document-seed',
   'postflight-verification','writer-tls-post-commit','writer-login-before-role','writer-login-role-assumption','writer-login-after-role',
+  'activation-owner-verification','activation-writer-read-only',
+  'registrar-provision','registrar-transaction','registrar-tls','registrar-login-before-role','registrar-login-role-assumption','registrar-login-after-role',
 ]);
 const safeErrors = new WeakSet();
 const fail = stage => {
@@ -86,49 +95,62 @@ const one = async (tx, sql, args = []) => {
   return rows[0];
 };
 
-/** An exact release pin selects this schema-only branch. It cannot activate the originator. */
+/** An exact release pin selects installation or a separate read-only activation check. */
 export function selectsMultiFinanceOriginationRelease(env) {
-  return !!env[prefix+'SCHEMA_INSTALL_COMMIT'] ||
-    ['SCHEMA_INSTALL_ENABLED', 'STORAGE_PROVISION_ENABLED', 'ENABLED', 'APPROVED'].some(key => ![undefined, '', 'false'].includes(env[prefix+key]));
+  return !!env[prefix+'SCHEMA_INSTALL_COMMIT'] || !!env[prefix+'ACTIVATION_COMMIT'] ||
+    ['SCHEMA_INSTALL_ENABLED', 'STORAGE_PROVISION_ENABLED', 'REGISTRAR_PROVISION_ENABLED', 'ADMISSION_ENABLED', 'SCOPE_REGISTRATION_ENABLED',
+      'ENABLED', 'APPROVED'].some(key => ![undefined, '', 'false'].includes(env[prefix+key]));
 }
 
 export function verifyMultiFinanceOriginationRelease(env) {
-  const commit = env[prefix+'SCHEMA_INSTALL_COMMIT'];
+  const activating = !!env[prefix+'ACTIVATION_COMMIT'];
+  const commit = env[prefix+(activating?'ACTIVATION_COMMIT':'SCHEMA_INSTALL_COMMIT')];
   const provisioning = env[prefix+'STORAGE_PROVISION_ENABLED']==='true';
+  const registrarProvisioning=env[prefix+'REGISTRAR_PROVISION_ENABLED']==='true';
+  const registrarAdmission=env[prefix+'ADMISSION_ENABLED']==='true';
+  const scopeRegistration=env[prefix+'SCOPE_REGISTRATION_ENABLED']==='true';
   const checks = {
     'release-commit-format': commitPattern.test(commit ?? ''),
     'release-commit-match': commit === env.RAILWAY_GIT_COMMIT_SHA && commit !== baseCommit,
     'railway-project': env.RAILWAY_PROJECT_ID === '553ba125-2eaa-426a-9dba-f410db05d70c',
     'railway-environment': env.RAILWAY_ENVIRONMENT_ID === '80287179-736d-4d4e-85c1-69630c0ee732',
     'railway-service': env.RAILWAY_SERVICE_ID === '1c3af6e8-656e-4746-b097-9f046de1303e',
-    'schema-only': env[prefix+'SCHEMA_INSTALL_ENABLED'] === 'true',
+    'release-mode': activating ? !env[prefix+'SCHEMA_INSTALL_COMMIT'] && env[prefix+'SCHEMA_INSTALL_ENABLED']==='false' &&
+      env[prefix+'STORAGE_PROVISION_ENABLED']==='false' && commit!==storageReleaseCommit : env[prefix+'SCHEMA_INSTALL_ENABLED']==='true',
     'storage-provision-boolean': [undefined,'','false','true'].includes(env[prefix+'STORAGE_PROVISION_ENABLED']),
-    'approved-document-pins': !provisioning || approvedDocuments.every(d=>env[prefix+'APPROVED_'+d.kind.toUpperCase()+'_VERSION']===d.version &&
+    'registrar-controls': ['REGISTRAR_PROVISION_ENABLED','ADMISSION_ENABLED','SCOPE_REGISTRATION_ENABLED'].every(key=>[undefined,'','false','true'].includes(env[prefix+key]))&&
+      (activating||!registrarProvisioning&&!registrarAdmission&&!scopeRegistration),
+    'approved-document-pins': !provisioning&&!activating || approvedDocuments.every(d=>env[prefix+'APPROVED_'+d.kind.toUpperCase()+'_VERSION']===d.version &&
       env[prefix+'APPROVED_'+d.kind.toUpperCase()+'_DIGEST']===d.digest),
-    'originator-disabled': env[prefix+'ENABLED'] === 'false' && env[prefix+'APPROVED'] === 'false',
+    'originator-gates': env[prefix+'ENABLED'] === (activating?'true':'false') && env[prefix+'APPROVED'] === (activating?'true':'false'),
     'no-concurrent-install': conflictingInstallCommits.every(name => !env[name]),
     'financial-gates': disabled.every(name => [undefined, '', 'false'].includes(env[name])),
   };
   const rejected = Object.entries(checks).filter(([,pass]) => !pass).map(([name]) => name);
   if (rejected.length) throw fail(rejected.join(','));
-  return provisioning ? {commit,provisioning:true} : {commit};
+  return activating ? {commit,activating:true,...(registrarProvisioning?{registrarProvisioning:true}:{}),...(registrarAdmission?{registrarAdmission:true}:{}),
+    ...(scopeRegistration?{scopeRegistration:true}:{})} : provisioning ? {commit,provisioning:true} : {commit};
 }
 
-async function verifyRestrictedRoles(tx, provisioning) {
+async function verifyRestrictedRoles(tx, provisioning, allowRegistrarLogin=false) {
   const {rows} = await tx.query(`SELECT r.rolname, r.rolcanlogin,
     NOT(r.rolinherit OR r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication) AS limited,
     (SELECT count(*)::int FROM pg_auth_members m WHERE m.member=r.oid) AS member_of,
     (SELECT count(*)::int FROM pg_auth_members m WHERE m.roleid=r.oid) AS members
-    FROM pg_roles r WHERE r.rolname=ANY($1::text[])`, [[...roles,writerLogin]]);
-  const expectedRoles=provisioning?[...roles,writerLogin]:roles;
-  if (rows.length !== expectedRoles.length || rows.some(r => !expectedRoles.includes(r.rolname) || r.rolcanlogin!==(r.rolname===writerLogin) ||
-    r.limited !== true || r.member_of!==(r.rolname===writerLogin?1:0) || r.members!==(provisioning&&r.rolname===writer?1:0))) {
+    FROM pg_roles r WHERE r.rolname=ANY($1::text[])`, [[...roles,writerLogin,scopeRegistrarLogin]]);
+  const hasRegistrarLogin=rows.some(r=>r.rolname===scopeRegistrarLogin);
+  if(hasRegistrarLogin&&!allowRegistrarLogin)throw fail('unexpected-registrar-login');
+  const memberships=new Map(provisioning?[[writerLogin,writer]]:[]);
+  if(hasRegistrarLogin)memberships.set(scopeRegistrarLogin,scopeRegistrar);
+  const expectedRoles=[...roles,...memberships.keys()];
+  if (rows.length !== expectedRoles.length || rows.some(r => !expectedRoles.includes(r.rolname) || r.rolcanlogin!==memberships.has(r.rolname) ||
+    r.limited !== true || r.member_of!==Number(memberships.has(r.rolname)) || r.members!==Number([...memberships.values()].includes(r.rolname)))) {
     throw fail('roles');
   }
-  if(provisioning){
+  for(const [login,group] of memberships){
     const membership=await one(tx,`SELECT m.admin_option,m.inherit_option,m.set_option FROM pg_auth_members m
       JOIN pg_roles member ON member.oid=m.member JOIN pg_roles parent ON parent.oid=m.roleid
-      WHERE member.rolname=$1 AND parent.rolname=$2`,[writerLogin,writer]);
+      WHERE member.rolname=$1 AND parent.rolname=$2`,[login,group]);
     if(membership.admin_option||membership.inherit_option||!membership.set_option)throw fail('writer-membership');
   }
   const metadata = await one(tx, `SELECT pg_get_userbyid(n.nspowner) AS owner,
@@ -138,10 +160,11 @@ async function verifyRestrictedRoles(tx, provisioning) {
   const {rows:grants} = await tx.query(`SELECT r.rolname,
     has_schema_privilege(r.oid,n.oid,'USAGE') AS usable,has_schema_privilege(r.oid,n.oid,'CREATE') AS creatable
     FROM pg_roles r CROSS JOIN pg_namespace n WHERE r.rolname=ANY($1::text[]) AND n.nspname=$2`, [expectedRoles.slice(1),schema]);
-  if (grants.length !== expectedRoles.length-1 || grants.some(g => g.usable!==(g.rolname!==writerLogin) || g.creatable)) throw fail('schema-grants');
+  if (grants.length !== expectedRoles.length-1 || grants.some(g => g.usable!==!memberships.has(g.rolname) || g.creatable)) throw fail('schema-grants');
+  return hasRegistrarLogin;
 }
 
-async function verifyTables(tx, provisioning) {
+async function verifyTables(tx, provisioning, hasRegistrarLogin=false) {
   const {rows:relations} = await tx.query(`SELECT c.relname,c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname=$1 AND c.relkind IN ('r','p','v','m','f')`,[schema]);
   if (relations.length!==tables.length+1 || relations.some(r=>r.relkind!=='r' || ![...tables,'install_manifest'].includes(r.relname))) throw fail('schema-relations');
@@ -182,8 +205,9 @@ async function verifyTables(tx, provisioning) {
           AND has_column_privilege(r.oid,c.oid,a.attnum,'SELECT') ORDER BY a.attnum) AS readable_columns,
     (SELECT count(*)::int FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) AS column_count
     FROM pg_roles r CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-    WHERE r.rolname=ANY($1::text[]) AND n.nspname=$2 AND c.relname=ANY($3::text[])`,[provisioning?[...roles.slice(1),writerLogin]:roles.slice(1),schema,tables]);
-  if (grants.length !== (roles.length-1+Number(provisioning))*tables.length) throw fail('table-grants');
+    WHERE r.rolname=ANY($1::text[]) AND n.nspname=$2 AND c.relname=ANY($3::text[])`,[
+      [...roles.slice(1),...(provisioning?[writerLogin]:[]),...(hasRegistrarLogin?[scopeRegistrarLogin]:[])],schema,tables]);
+  if (grants.length !== (roles.length-1+Number(provisioning)+Number(hasRegistrarLogin))*tables.length) throw fail('table-grants');
   for (const g of grants) {
     const read = g.rolname === writer && ['invitation','decision'].includes(g.relname);
     const append = g.rolname === writer && !registryTables.includes(g.relname) ||
@@ -196,8 +220,8 @@ async function verifyTables(tx, provisioning) {
   }
 }
 
-async function verifyIsolation(tx, provisioning) {
-  const allRoles=provisioning?[...roles,writerLogin]:roles;
+async function verifyIsolation(tx, provisioning, hasRegistrarLogin=false) {
+  const allRoles=[...roles,...(provisioning?[writerLogin]:[]),...(hasRegistrarLogin?[scopeRegistrarLogin]:[])];
   // The dedicated roles cannot reach any other application relation, including the
   // installation receipt. Public catalog metadata is intentionally excluded.
   const outside = await one(tx, `SELECT EXISTS(SELECT 1 FROM pg_roles r CROSS JOIN pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -221,8 +245,8 @@ async function verifyIsolation(tx, provisioning) {
     AND p.prorettype<>'trigger'::regtype AND has_function_privilege(r.oid,p.oid,'EXECUTE')) AS exposed`,[allRoles,schema]);
   if (outsideDefiner.exposed !== false) throw fail('outside-routines');
   if(provisioning){
-    const beforeRole=await one(tx,`SELECT EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-      WHERE n.nspname=$1 AND has_function_privilege($2,p.oid,'EXECUTE')) AS exposed`,[schema,writerLogin]);
+    const beforeRole=await one(tx,`SELECT EXISTS(SELECT 1 FROM pg_roles r CROSS JOIN pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname=$1 AND r.rolname=ANY($2::text[]) AND has_function_privilege(r.oid,p.oid,'EXECUTE')) AS exposed`,[schema,[writerLogin,...(hasRegistrarLogin?[scopeRegistrarLogin]:[])]]);
     if(beforeRole.exposed)throw fail('pre-role-routines');
   }
 }
@@ -236,9 +260,12 @@ function verifyDocumentPayload(documents) {
   return approvedDocuments.map(expected=>documents.find(d=>d.kind===expected.kind));
 }
 
-async function verifyEmpty(tx,documents) {
+async function verifyCounts(tx,documents,requireEmpty=true) {
   const counts = await one(tx, `SELECT ${tables.map(name=>`(SELECT count(*)::int FROM ${schema}.${name}) AS ${name}`).join(',')}`);
-  if (Object.keys(counts).length !== tables.length || tables.some(name=>counts[name] !== (name==='authorization_document'?(documents?.length??0):0))) throw fail('schema-not-empty');
+  if (Object.keys(counts).length !== tables.length || counts.authorization_document!==(documents?.length??0) ||
+    tables.some(name=>!Number.isSafeInteger(counts[name])||counts[name]<0))throw fail('schema-counts');
+  if(requireEmpty&&tables.some(name=>name!=='authorization_document'&&counts[name]!==0))throw fail('schema-not-empty');
+  if(counts.scope_revocation>counts.scope_authority||counts.invitation>counts.scope_authority||counts.decision>counts.invitation||counts.capture>counts.decision)throw fail('schema-counts');
   if(documents){
     const stored=(await tx.query(`SELECT kind,version,digest,canonical_content FROM ${schema}.authorization_document ORDER BY kind`)).rows;
     verifyDocumentPayload(stored);
@@ -280,7 +307,7 @@ export async function installMultiFinanceOriginationSchema(tx, {commit,provision
       await verifyRestrictedRoles(tx,false);
       await verifyTables(tx,false);
       await verifyIsolation(tx,false);
-      await verifyEmpty(tx,null);
+      await verifyCounts(tx,null);
     });
     await atPhase('writer-provision',async()=>{
       await tx.exec(`CREATE ROLE "${writerLogin}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${verifier}'`);
@@ -297,10 +324,55 @@ export async function installMultiFinanceOriginationSchema(tx, {commit,provision
     await verifyRestrictedRoles(tx,provisioning);
     await verifyTables(tx,provisioning);
     await verifyIsolation(tx,provisioning);
-    return verifyEmpty(tx,provisioning?documents:null);
+    return verifyCounts(tx,provisioning?documents:null);
   });
   return { installed: !state.manifest_exists, verified:true, manifest, counts, loginCreated:provisioning&&!writerExists,
     approvedDocumentsInstalled:provisioning };
+}
+
+async function inspectOriginationStorage(tx, {commit,documents}) {
+  if(!commitPattern.test(commit??'')||commit===baseCommit||commit===storageReleaseCommit)throw fail('activation-release');
+  documents=verifyDocumentPayload(documents);
+  const sql=normalizedSql(await readFile(new URL('./multi-finance-origination-schema.sql',import.meta.url),'utf8'));
+  if(sha(sql)!==storageManifest)throw fail('activation-schema-manifest');
+  const exists=await one(tx,`SELECT to_regclass($1) IS NOT NULL AS present`,[manifestTable]);
+  if(!exists.present)throw fail('activation-storage-missing');
+  const previous=await one(tx,`SELECT count(*)::int AS rows,MAX(manifest_sha256) AS manifest,MAX(release_commit) AS release FROM ${manifestTable}`);
+  if(previous.rows!==1||previous.manifest!==storageManifest||previous.release!==storageReleaseCommit)throw fail('activation-storage-manifest');
+  const registrarLogin=await verifyRestrictedRoles(tx,true,true);
+  await verifyTables(tx,true,registrarLogin);
+  await verifyIsolation(tx,true,registrarLogin);
+  const counts=await verifyCounts(tx,documents,false);
+  return {verified:true,installed:false,manifest:storageManifest,storageReleaseCommit,counts,loginCreated:false,
+    approvedDocumentsInstalled:true,caseAuthorityRegistrar:{loginProvisioned:registrarLogin,registeredCases:counts.scope_authority,
+      separateSignedAuthorityRequired:true,separateCredentialApprovalRequired:!registrarLogin}};
+}
+
+/** Read-only verification of the previously installed exact storage release. */
+export async function verifyOriginationStorageForActivation(tx, options) {
+  const transaction=await one(tx,`SELECT current_setting('transaction_read_only')='on' AS readonly,
+    current_user=session_user AND (rolsuper OR rolbypassrls) AS allowed FROM pg_roles WHERE rolname=current_user`);
+  if(!transaction.readonly||!transaction.allowed)throw fail('activation-read-only');
+  return {...await inspectOriginationStorage(tx,options),readOnly:true};
+}
+
+/** Dedicated registrar bootstrap; the verified owner transaction can only create its LOGIN and sole membership. */
+export async function provisionOriginationRegistrar(tx,{commit,documents,registrarProvisioning,verifier}) {
+  if(registrarProvisioning!==true)throw fail('registrar-provision-gate');
+  if(!/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(verifier??''))throw fail('registrar-verifier');
+  const transaction=await one(tx,`SELECT current_setting('transaction_read_only')='off' AS writable,
+    current_user=session_user AND (rolsuper OR rolbypassrls) AND (rolsuper OR rolcreaterole) AS allowed FROM pg_roles WHERE rolname=current_user`);
+  if(!transaction.writable||!transaction.allowed)throw fail('registrar-owner');
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext('finser-multi-finance-origination-schema-v1'))");
+  const initial=await inspectOriginationStorage(tx,{commit,documents});
+  const created=!initial.caseAuthorityRegistrar.loginProvisioned;
+  if(created){
+    await tx.query(`CREATE ROLE "${scopeRegistrarLogin}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${verifier}'`);
+    await tx.query(`GRANT "${scopeRegistrar}" TO "${scopeRegistrarLogin}" WITH INHERIT FALSE, SET TRUE`);
+  }
+  const verified=await inspectOriginationStorage(tx,{commit,documents});
+  if(!verified.caseAuthorityRegistrar.loginProvisioned||tables.some(name=>verified.counts[name]!==initial.counts[name]))throw fail('registrar-record-change');
+  return {...verified,registrarLoginCreated:created};
 }
 
 function verifyOfficialDatabaseConfiguration(env, now) {
@@ -320,24 +392,90 @@ function verifyOfficialDatabaseConfiguration(env, now) {
   }
 }
 
-export function readOriginationStoragePlan(env,ownerUrl) {
-  if(env[prefix+'STORAGE_PROVISION_ENABLED']!=='true'||env[prefix+'ENABLED']!=='false'||env[prefix+'APPROVED']!=='false')throw fail('storage-provision-gate');
+function readDedicatedOriginationTarget(env,ownerUrl,variable,login,stage) {
   try{
-    const ownerTarget=new URL(ownerUrl),target=new URL(env[prefix+'DATABASE_URL']);
+    const ownerTarget=new URL(ownerUrl),target=new URL(env[variable]);
     const password=decodeURIComponent(target.password),bytes=Buffer.from(password,'base64url');
     if(!['postgres:','postgresql:'].includes(target.protocol)||!ownerTarget.hostname.endsWith('.railway.internal')||
       target.hostname!==ownerTarget.hostname||(target.port||'5432')!==(ownerTarget.port||'5432')||target.pathname!==ownerTarget.pathname||target.search||target.hash||
-      decodeURIComponent(target.username)!==writerLogin||!/^[A-Za-z0-9_-]{43}$/.test(password)||bytes.length!==32||bytes.toString('base64url')!==password||
-      bytes.every(b=>b===0)||password===decodeURIComponent(ownerTarget.password))throw fail('writer-target');
+      decodeURIComponent(target.username)!==login||!/^[A-Za-z0-9_-]{43}$/.test(password)||bytes.length!==32||bytes.toString('base64url')!==password||
+      bytes.every(b=>b===0)||password===decodeURIComponent(ownerTarget.password))throw fail(stage);
     for(const [key,value] of Object.entries(env)){
-      if(!key.endsWith('_DATABASE_URL')||key===prefix+'DATABASE_URL'||!value)continue;
-      if(decodeURIComponent(new URL(value).password)===password)throw fail('writer-target');
+      if(!key.endsWith('_DATABASE_URL')||key===variable||!value)continue;
+      if(decodeURIComponent(new URL(value).password)===password)throw fail(stage);
     }
     return {target,password};
-  }catch{throw fail('writer-target')}
+  }catch{throw fail(stage)}
 }
 
-async function verifyProvisionedWriterTls(plan,tls,createClient) {
+function readOriginationWriterTarget(env,ownerUrl) {
+  return readDedicatedOriginationTarget(env,ownerUrl,prefix+'DATABASE_URL',writerLogin,'writer-target');
+}
+
+export function readOriginationStoragePlan(env,ownerUrl) {
+  if(env[prefix+'STORAGE_PROVISION_ENABLED']!=='true'||env[prefix+'ENABLED']!=='false'||env[prefix+'APPROVED']!=='false')throw fail('storage-provision-gate');
+  return readOriginationWriterTarget(env,ownerUrl);
+}
+
+/** Validate the actual runtime's signed channels and separate vault/token keys before activation. */
+export function validateOriginationActivationRuntime(env,ownerUrl) {
+  if(!verifyMultiFinanceOriginationRelease(env).activating||env.FINSER_MFIN_PUBLIC_ORIGIN!=='https://finserpay.com' ||
+    !/^MFIN-[a-f0-9]{32}$/.test(env.FINSER_MFIN_ARCHIVE_CASE_REF??''))throw fail('activation-runtime-gates');
+  const channels=['movil-multi-finance-invite-to-finser','finser-multi-finance-invite-receipt-to-movil',
+    'movil-multi-finance-status-to-finser','finser-multi-finance-status-to-movil'];
+  const keyId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(value);
+  const exact=(value,keys)=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+  function key(value){
+    if(typeof value!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(value))throw fail('activation-runtime-config');
+    const bytes=Buffer.from(value,'base64url');
+    if(bytes.length!==32||bytes.toString('base64url')!==value||bytes.every(b=>b===0))throw fail('activation-runtime-config');
+    return value;
+  }
+  try{
+    const raw=env[prefix+'KEYS_JSON'];
+    if(!raw||raw.length>32768)throw fail('activation-runtime-config');
+    const keys=JSON.parse(raw);
+    if(!exact(keys,channels)||!keyId(env[prefix+'ENCRYPTION_KEY_ID']))throw fail('activation-runtime-config');
+    const ids=[env[prefix+'ENCRYPTION_KEY_ID']],secrets=[key(env[prefix+'TOKEN_KEY']),key(env[prefix+'ENCRYPTION_KEY'])];
+    for(const channel of channels){
+      const item=keys[channel];if(!exact(item,['id','secret'])||!keyId(item.id))throw fail('activation-runtime-config');
+      ids.push(item.id);secrets.push(key(item.secret));
+    }
+    if(new Set(ids).size!==ids.length||new Set(secrets).size!==secrets.length)throw fail('activation-runtime-config');
+    const legacy=[env.FINSER_MFIN_HOLDER_DATA_TOKEN_KEY,env.FINSER_MFIN_HOLDER_DATA_ENCRYPTION_KEY,env.FINSER_MFIN_ARCHIVE_TRANSPORT_KEY,
+      env.FINSER_MFIN_REFERENCE_SECRET,env.FINSER_MFIN_PROVIDER_RECEIPT_SEAL_KEY];
+    for(const rawLegacy of [env.FINSER_MFIN_HOLDER_DATA_KEYS_JSON,env.FINSER_MFIN_CHANNEL_KEYS_JSON])if(rawLegacy)legacy.push(...Object.values(JSON.parse(rawLegacy)).map(value=>value.secret));
+    if(env.FINSER_MFIN_VAULT_KEYS_JSON)legacy.push(...Object.values(JSON.parse(env.FINSER_MFIN_VAULT_KEYS_JSON).keys));
+    const plan=readOriginationWriterTarget(env,ownerUrl);
+    if(legacy.some(value=>secrets.includes(value))||secrets.includes(plan.password))throw fail('activation-runtime-config');
+    return plan;
+  }catch{throw fail('activation-runtime-config');}
+}
+
+/** Validate only the public admission issuer and the registrar's distinct login access. */
+export function validateOriginationRegistrarRuntime(env,ownerUrl) {
+  const release=verifyMultiFinanceOriginationRelease(env);
+  if(!release.activating||!release.registrarProvisioning&&!release.registrarAdmission&&!release.scopeRegistration)throw fail('registrar-provision-gate');
+  try{
+    const pem=env[prefix+'SCOPE_ISSUER_PUBLIC_KEY_PEM'],digest=env[prefix+'SCOPE_ISSUER_PUBLIC_KEY_SHA256'],keyId=env[prefix+'SCOPE_ISSUER_KEY_ID'];
+    const exclusions=JSON.parse(env[prefix+'LEGACY_EXCLUDED_CASE_REFS_JSON']??'null');
+    if(Object.keys(env).some(name=>name.startsWith(prefix+'SCOPE_ISSUER_')&&name.includes('PRIVATE')&&env[name])||
+      typeof pem!=='string'||pem.length>4096||/PRIVATE KEY|\0/.test(pem)||!/^-----BEGIN PUBLIC KEY-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----$/.test(pem.trim())||
+      !/^[a-f0-9]{64}$/.test(digest??'')||!/^[A-Za-z0-9_-]{1,64}$/.test(keyId??'')||!Array.isArray(exclusions)||exclusions.length<1||exclusions.length>100||
+      new Set(exclusions).size!==exclusions.length||!exclusions.every(value=>typeof value==='string'&&/^MFIN-[a-f0-9]{32}$/.test(value))||
+      !exclusions.includes(env.FINSER_MFIN_ARCHIVE_CASE_REF))throw fail('registrar-issuer');
+    const publicKey=createPublicKey(pem);
+    if(publicKey.asymmetricKeyType!=='ed25519'||createHash('sha256').update(publicKey.export({type:'spki',format:'der'})).digest('hex')!==digest)throw fail('registrar-issuer');
+  }catch{throw fail('registrar-issuer')}
+  const plan=readDedicatedOriginationTarget(env,ownerUrl,prefix+'SCOPE_REGISTRAR_DATABASE_URL',scopeRegistrarLogin,'registrar-target');
+  try{
+    const runtimeKeys=Object.values(JSON.parse(env[prefix+'KEYS_JSON']??'{}')).map(value=>value.secret);
+    if([...runtimeKeys,env[prefix+'TOKEN_KEY'],env[prefix+'ENCRYPTION_KEY']].includes(plan.password))throw fail('registrar-target');
+  }catch{throw fail('registrar-target')}
+  return plan;
+}
+
+async function verifyProvisionedWriterTls(plan,tls,createClient,readOnly=false) {
   const {target,password}=plan;
   if(!tls.encrypted||!tls.hostnameVerified||!tls.caPem||!tls.leafFingerprint)throw fail('writer-tls');
   let peerVerified=false;
@@ -355,15 +493,59 @@ async function verifyProvisionedWriterTls(plan,tls,createClient) {
       EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted,
       NOT has_schema_privilege(current_user,$1,'USAGE') AS requires_role`,[schema]));
     if(before.login!==writerLogin||before.effective!==writerLogin||before.database!==decodeURIComponent(target.pathname.slice(1))||!before.encrypted||!before.requires_role)throw fail('writer-login');
-    await atPhase('writer-login-role-assumption',()=>client.query(`SET ROLE "${writer}"`));
+    if(readOnly)await atPhase('activation-writer-read-only',()=>client.query('BEGIN READ ONLY'));
+    await atPhase('writer-login-role-assumption',()=>client.query(`SET ${readOnly?'LOCAL ':''}ROLE "${writer}"`));
     const after=await atPhase('writer-login-after-role',()=>one(client,`SELECT session_user::text AS login,current_user::text AS effective,
+      current_setting('transaction_read_only')='on' AS readonly,
       row_security_active($1::regclass) AND row_security_active($2::regclass) AND row_security_active($3::regclass) AS rls,
       NOT has_column_privilege(current_user,$3,'ciphertext','SELECT') AS ciphertext_hidden,
       NOT has_table_privilege(current_user,$4,'SELECT,INSERT') AS document_hidden`,[`${schema}.invitation`,`${schema}.decision`,`${schema}.capture`,`${schema}.authorization_document`]));
-    if(after.login!==writerLogin||after.effective!==writer||!after.rls||!after.ciphertext_hidden||!after.document_hidden)throw fail('writer-login');
+    if(after.login!==writerLogin||after.effective!==writer||!after.rls||!after.ciphertext_hidden||!after.document_hidden||readOnly&&!after.readonly)throw fail('writer-login');
+    if(readOnly)await atPhase('activation-writer-read-only',()=>client.query('COMMIT'));
     return {verified:true,encrypted:true,roleVerified:true,rlsVerified:true,ciphertextHidden:true};
-  }catch(error){throw diagnostic(error,'writer-tls-post-commit')}
+  }catch(error){
+    if(readOnly)await client.query('ROLLBACK').catch(()=>{});
+    throw diagnostic(error,readOnly?'activation-writer-read-only':'writer-tls-post-commit');
+  }
   finally{await client.end().catch(()=>{})}
+}
+
+async function verifyProvisionedRegistrarTls(plan,tls,createClient) {
+  const {target,password}=plan;
+  if(!tls.encrypted||!tls.hostnameVerified||!tls.caPem||!tls.leafFingerprint)throw fail('registrar-tls');
+  let peerVerified=false;
+  const client=await atPhase('registrar-tls',()=>createClient({host:target.hostname,port:Number(target.port||5432),database:decodeURIComponent(target.pathname.slice(1)),
+    user:scopeRegistrarLogin,password,connectionTimeoutMillis:5000,ssl:{ca:tls.caPem,rejectUnauthorized:true,checkServerIdentity:(host,certificate)=>{
+      const error=checkServerIdentity(host,certificate);if(error)return error;
+      try{
+        if(host!==target.hostname||!certificate.raw||normalizeCaFingerprint(new X509Certificate(certificate.raw).fingerprint256)!==tls.leafFingerprint)throw fail('registrar-tls');
+        peerVerified=true;
+      }catch{return fail('registrar-tls')}
+    }}}));
+  try{
+    await atPhase('registrar-tls',()=>client.connect());if(!peerVerified)throw fail('registrar-tls');
+    const before=await atPhase('registrar-login-before-role',()=>one(client,`SELECT session_user::text AS login,current_user::text AS effective,current_database() AS database,
+      EXISTS(SELECT 1 FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl) AS encrypted,
+      NOT has_schema_privilege(current_user,$1,'USAGE') AS requires_role`,[schema]));
+    if(before.login!==scopeRegistrarLogin||before.effective!==scopeRegistrarLogin||before.database!==decodeURIComponent(target.pathname.slice(1))||!before.encrypted||!before.requires_role)throw fail('registrar-login');
+    await atPhase('registrar-login-role-assumption',async()=>{await client.query('BEGIN READ ONLY');await client.query(`SET LOCAL ROLE "${scopeRegistrar}"`)});
+    const after=await atPhase('registrar-login-after-role',()=>one(client,`SELECT session_user::text AS login,current_user::text AS effective,
+      current_setting('transaction_read_only')='on' AS readonly,
+      row_security_active($1::regclass) AND row_security_active($2::regclass) AS rls,
+      has_table_privilege(current_user,$1,'INSERT') AND has_table_privilege(current_user,$2,'INSERT') AS append,
+      NOT EXISTS(SELECT 1 FROM unnest($3::text[]) relation WHERE has_table_privilege(current_user,relation,'SELECT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+        OR has_any_column_privilege(current_user,relation,'SELECT,UPDATE,REFERENCES')) AS cannot_read_registry,
+      NOT EXISTS(SELECT 1 FROM unnest($4::text[]) relation WHERE has_table_privilege(current_user,relation,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+        OR has_any_column_privilege(current_user,relation,'SELECT,INSERT,UPDATE,REFERENCES')) AS other_records_hidden`,[
+      `${schema}.scope_authority`,`${schema}.scope_revocation`,[`${schema}.scope_authority`,`${schema}.scope_revocation`],
+      ['authorization_document','invitation','decision','capture'].map(name=>`${schema}.${name}`)]));
+    if(after.login!==scopeRegistrarLogin||after.effective!==scopeRegistrar||!after.readonly||!after.rls||!after.append||!after.cannot_read_registry||!after.other_records_hidden)throw fail('registrar-login');
+    await atPhase('registrar-login-after-role',()=>client.query('COMMIT'));
+    return {verified:true,encrypted:true,roleVerified:true,rlsVerified:true,appendOnly:true,otherRecordsHidden:true};
+  }catch(error){
+    await client.query('ROLLBACK').catch(()=>{});
+    throw diagnostic(error,'registrar-tls');
+  }finally{await client.end().catch(()=>{})}
 }
 
 /** No provider traffic, customer data read, runtime activation or LOGIN creation. */
@@ -371,11 +553,14 @@ export async function prepareMultiFinanceOriginationFromRailway(env=process.env,
   readDocuments=async()=>JSON.parse(await readFile(new URL('./origination-documents.json',import.meta.url),'utf8'))}={}) {
   const release = verifyMultiFinanceOriginationRelease(env);
   const {target,pin} = verifyOfficialDatabaseConfiguration(env,now);
-  let plan,documents;
-  if(release.provisioning){
-    plan=readOriginationStoragePlan(env,env.DATABASE_URL);
+  let plan,documents,registrarPlan;
+  if(release.provisioning||release.activating){
+    plan=release.activating?validateOriginationActivationRuntime(env,env.DATABASE_URL):readOriginationStoragePlan(env,env.DATABASE_URL);
     try{documents=verifyDocumentPayload(await readDocuments())}
     catch{throw fail('authorization-documents')}
+  }
+  if(release.registrarProvisioning||release.registrarAdmission||release.scopeRegistration){
+    registrarPlan=validateOriginationRegistrarRuntime(env,env.DATABASE_URL);
   }
   if (!createClient) {
     const { Client } = (await import('pg')).default;
@@ -393,24 +578,47 @@ export async function prepareMultiFinanceOriginationFromRailway(env=process.env,
     await bootstrap.end().catch(()=>{});
   }
   const {client,...tls} = verified;
-  let report;
+  let report,loginVerification=null,registrarVerification=null;
   try {
-    await atPhase('transaction-begin',()=>client.query('BEGIN'));
+    await atPhase('transaction-begin',()=>client.query(release.activating?'BEGIN READ ONLY':'BEGIN'));
     try {
       await atPhase('transaction-setup',()=>client.query("SET LOCAL lock_timeout='5s'"));
-      report = await atPhase('transaction-install',()=>installMultiFinanceOriginationSchema({query:(sql,args)=>client.query(sql,args),exec:sql=>client.query(sql)},
-        plan?{...release,documents,verifier:createScramVerifier(plan.password)}:release));
+      report = release.activating ? await atPhase('activation-owner-verification',()=>verifyOriginationStorageForActivation(client,{...release,documents})) :
+        await atPhase('transaction-install',()=>installMultiFinanceOriginationSchema({query:(sql,args)=>client.query(sql,args),exec:sql=>client.query(sql)},
+          plan?{...release,documents,verifier:createScramVerifier(plan.password)}:release));
       await atPhase('transaction-commit',()=>client.query('COMMIT'));
     } catch(error) {
       await client.query('ROLLBACK').catch(()=>{});
       throw diagnostic(error,'transaction-install');
     }
+    if(release.activating){
+      // Retest the already installed writer before any optional new registrar DDL.
+      loginVerification=await verifyProvisionedWriterTls(plan,tls,createClient,true);
+      if(registrarPlan){
+        if(release.registrarProvisioning){
+          await atPhase('registrar-transaction',()=>client.query('BEGIN'));
+          try{
+            await atPhase('registrar-transaction',()=>client.query("SET LOCAL lock_timeout='5s'"));
+            report=await atPhase('registrar-provision',()=>provisionOriginationRegistrar(client,{...release,documents,verifier:createScramVerifier(registrarPlan.password)}));
+            await atPhase('registrar-transaction',()=>client.query('COMMIT'));
+          }catch(error){
+            await client.query('ROLLBACK').catch(()=>{});
+            throw diagnostic(error,'registrar-transaction');
+          }
+        }
+        if(!report.caseAuthorityRegistrar.loginProvisioned)throw fail('registrar-unavailable');
+        registrarVerification=await verifyProvisionedRegistrarTls(registrarPlan,tls,createClient);
+      }
+    }
   } finally {
     await client.end().catch(()=>{});
   }
-  const loginVerification=plan?await verifyProvisionedWriterTls(plan,tls,createClient):null;
-  const result = {gate:'multi-finance-origination',schemaOnly:!release.provisioning,storageProvisioned:!!release.provisioning,enabled:false,approved:false,publicDatabaseCaVerified:true,
-    hostnameVerified:tls.hostnameVerified,encrypted:tls.encrypted,...report,loginVerification};
+  if(!release.activating&&plan)loginVerification=await verifyProvisionedWriterTls(plan,tls,createClient);
+  const result = {gate:'multi-finance-origination',schemaOnly:!release.provisioning&&!release.activating,
+    storageProvisioned:!!(release.provisioning||release.activating),activationVerified:!!release.activating,readOnly:!!release.activating&&!release.registrarProvisioning,
+    enabled:!!release.activating,approved:!!release.activating,publicDatabaseCaVerified:true,
+    hostnameVerified:tls.hostnameVerified,encrypted:tls.encrypted,...report,loginVerification,
+    ...(registrarPlan?{registrarVerification,admissionEnabled:!!release.registrarAdmission,scopeRegistrationEnabled:!!release.scopeRegistration}:{})};
   console.log(JSON.stringify(result));
   return result;
 }

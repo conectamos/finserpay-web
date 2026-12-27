@@ -1,7 +1,7 @@
 import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-multi-finance-origination.mjs';
 
-// Exact, schema-only installation of the independent new-customer originator.
-// Its selector must run before the previously installed delivery release.
+// Independently pinned installation or read-only activation verification of
+// the new-customer originator. Its selector precedes the delivery release.
 if (selectsMultiFinanceOriginationRelease(process.env)) {
   const { prepareMultiFinanceOriginationFromRailway } = await import('./movil-ai-mfin/install-multi-finance-origination.mjs');
   await prepareMultiFinanceOriginationFromRailway();
