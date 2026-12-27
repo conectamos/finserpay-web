@@ -1,3 +1,10 @@
+// Independent synthetic WhatsApp Flow release; never evaluate existing credit
+// or C02 branches when this explicitly pinned release is selected.
+if (process.env.FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_RELEASE_COMMIT || process.env.FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_INSTALL_ENABLED === 'true' || process.env.FINSER_MFIN_WHATSAPP_FLOW_FIXTURE_ENABLED === 'true') {
+  const { prepareFlowFixtureFromRailway } = await import('./movil-ai-mfin/install-flow-fixture.mjs');
+  await prepareFlowFixtureFromRailway();
+  process.exit(0);
+}
 // Dedicated, status-only C02 release. Never fall through to any credit hook.
 if (process.env.FINSER_MFIN_HOLDER_IMEI_STATUS_RELEASE_COMMIT || process.env.FINSER_MFIN_HOLDER_IMEI_STATUS_ENABLED === 'true' || process.env.FINSER_MFIN_HOLDER_IMEI_STATUS_INSTALL_ENABLED === 'true') {
   const { prepareHolderImeiStatusFromRailway } = await import('./movil-ai-mfin/install-holder-imei-status.mjs');

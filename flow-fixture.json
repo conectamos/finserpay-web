@@ -1,0 +1,259 @@
+{
+  "version": "7.3",
+  "data_api_version": "4.0",
+  "routing_model": {
+    "QUOTE": [
+      "BASIC",
+      "HELP"
+    ],
+    "BASIC": [],
+    "HELP": []
+  },
+  "screens": [
+    {
+      "id": "QUOTE",
+      "title": "Tu compra",
+      "data": {
+        "quoteId": {
+          "type": "string",
+          "__example__": "LAB-QUOTE-DEMO"
+        },
+        "device": {
+          "type": "string",
+          "__example__": "Equipo ficticio"
+        },
+        "planSummary": {
+          "type": "string",
+          "__example__": "Inicial $500.000 · 24 cuotas quincenales de $80.000"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "${data.device}"
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.planSummary}"
+          },
+          {
+            "type": "TextBody",
+            "text": "Demostración ficticia. Confirma el plan de ejemplo de Nicolás o solicita ayuda."
+          },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "decision",
+            "label": "¿Cómo deseas continuar?",
+            "required": true,
+            "data-source": [
+              {
+                "id": "confirm",
+                "title": "Confirmar opción"
+              },
+              {
+                "id": "change",
+                "title": "Cambiar opción"
+              },
+              {
+                "id": "human",
+                "title": "Solicitar asesor humano"
+              }
+            ]
+          },
+          {
+            "type": "Footer",
+            "label": "Continuar",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "operation": "confirm_quote",
+                "quoteId": "${data.quoteId}",
+                "decision": "${form.decision}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "BASIC",
+      "title": "Datos de prueba",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "quoteId": {
+          "type": "string",
+          "__example__": "LAB-QUOTE-DEMO"
+        },
+        "showResidence": {
+          "type": "boolean",
+          "__example__": true
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Continuemos la demostración"
+          },
+          {
+            "type": "TextBody",
+            "text": "Usa sólo la residencia ficticia indicada o déjala para el formulario de prueba."
+          },
+          {
+            "type": "Dropdown",
+            "name": "clienteDepartamento",
+            "label": "Departamento",
+            "visible": "${data.showResidence}",
+            "required": false,
+            "data-source": [
+              {
+                "id": "ANTIOQUIA",
+                "title": "Antioquia (prueba)"
+              }
+            ]
+          },
+          {
+            "type": "Dropdown",
+            "name": "clienteCiudad",
+            "label": "Ciudad o municipio",
+            "visible": "${data.showResidence}",
+            "required": false,
+            "data-source": [
+              {
+                "id": "Medellín",
+                "title": "Medellín (prueba)"
+              }
+            ]
+          },
+          {
+            "type": "OptIn",
+            "name": "residenceConfirmed",
+            "label": "Confirmo la residencia ficticia para este caso de prueba.",
+            "visible": "${data.showResidence}",
+            "required": false
+          },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "delivery",
+            "label": "Preferencia de entrega",
+            "required": false,
+            "data-source": [
+              {
+                "id": "tienda",
+                "title": "Recoger en tienda"
+              },
+              {
+                "id": "domicilio",
+                "title": "Recibir a domicilio"
+              }
+            ]
+          },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "contact",
+            "label": "Preferencia de contacto",
+            "required": false,
+            "data-source": [
+              {
+                "id": "whatsapp",
+                "title": "WhatsApp"
+              },
+              {
+                "id": "llamada",
+                "title": "Llamada"
+              }
+            ]
+          },
+          {
+            "type": "TextBody",
+            "text": "FINSER PAY recibirá sólo datos ficticios para comprobar esta demostración."
+          },
+          {
+            "type": "OptIn",
+            "name": "consent",
+            "label": "Autorizo el uso de estos datos ficticios para esta prueba.",
+            "required": false,
+            "on-click-action": {
+              "name": "open_url",
+              "url": "https://finserpay.com/politica-privacidad"
+            }
+          },
+          {
+            "type": "RadioButtonsGroup",
+            "name": "decision",
+            "label": "Siguiente paso",
+            "required": true,
+            "data-source": [
+              {
+                "id": "confirm",
+                "title": "Continuar con FINSER PAY"
+              },
+              {
+                "id": "human",
+                "title": "Solicitar asesor humano"
+              }
+            ]
+          },
+          {
+            "type": "Footer",
+            "label": "Confirmar",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "operation": "submit_basic",
+                "quoteId": "${data.quoteId}",
+                "decision": "${form.decision}",
+                "consent": "${form.consent}",
+                "residenceConfirmed": "${form.residenceConfirmed}",
+                "clienteDepartamento": "${form.clienteDepartamento}",
+                "clienteCiudad": "${form.clienteCiudad}",
+                "delivery": "${form.delivery}",
+                "contact": "${form.contact}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "HELP",
+      "title": "Atención de Nicolás",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "quoteId": {
+          "type": "string",
+          "__example__": "LAB-QUOTE-DEMO"
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Solicitud en revisión"
+          },
+          {
+            "type": "TextBody",
+            "text": "La demostración queda en revisión para comprobar la atención de Nicolás."
+          },
+          {
+            "type": "Footer",
+            "label": "Finalizar",
+            "on-click-action": {
+              "name": "data_exchange",
+              "payload": {
+                "operation": "finish_hold",
+                "quoteId": "${data.quoteId}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
