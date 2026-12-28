@@ -20,15 +20,19 @@ try {
       AND convalidated AND conname IN ('CreditHolderAuthorization_provider_process',
       'CreditHolderAuthorization_choices','CreditHolderAuthorization_versions','CreditHolderAuthorization_evidence'))=4 AS validated`);
   if (!verified?.immutable || !verified.restricted || !verified.validated) throw new Error("CREDIT_HOLDER_AUTH_SCHEMA_INVALID");
-  // Native v2 was installed by a separately pinned release. Only verify its
+  // Native welcome templates are installed by a separately pinned release. Only verify their
   // metadata here, never alter its manifest, templates, queue or existing data.
-  if (process.env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE === "finser_bienvenida_plan_v2") {
+  const welcomeTemplate=process.env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE;
+  if (["finser_bienvenida_plan_v2","finser_bienvenida_plan_v4"].includes(welcomeTemplate)) {
     const { rows: [welcome] } = await client.query(`SELECT EXISTS (
       SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public."WhatsAppAutomationMetaOutbox"')
       AND conname='WhatsAppAutomationMetaOutbox_templateName_check' AND convalidated
       AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v2')>0
       AND strpos(pg_get_constraintdef(oid),'finser_permiso_plan_v1')>0
-    ) AS ready`);
+      AND ($1::text<>'finser_bienvenida_plan_v4' OR
+        (strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v4')>0
+          AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_conectamos_v1')>0))
+    ) AS ready`,[welcomeTemplate]);
     if (!welcome?.ready) throw new Error("CREDIT_HOLDER_AUTH_WELCOME_SCHEMA_INVALID");
   }
   console.log("Esquema de autorizaciones del titular preparado correctamente.");

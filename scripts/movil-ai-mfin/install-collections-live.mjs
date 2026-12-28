@@ -240,15 +240,56 @@ export async function upgradeRouting(env){
    await run('question_topics',async()=>(await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db));
    if(env[prefix+'LEARNING_ENABLED']==='true')await run('learning',async()=>(await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db));
    if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await run('commercial',async()=>(await import('./sara-commercial-routing.mjs')).installSaraCommercialRouting(db));
-   if(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v2'){
+   if(['finser_bienvenida_plan_v2','finser_bienvenida_plan_v4'].includes(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE)){
     await run('welcome_schema',async()=>{
      await db.query("SET LOCAL statement_timeout='5000ms'");
-     await (await import('../whatsapp-automation-meta-schema.mjs')).installWelcomeV2Template(db);
+     const {installWelcomeV2Template,installWelcomeV3Templates}=await import('../whatsapp-automation-meta-schema.mjs');
+     await (env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v4'?installWelcomeV3Templates:installWelcomeV2Template)(db);
     });
     await run('welcome_permission_routing',async()=>(await import('./sara-commercial-routing.mjs')).installWelcomePermissionRouting(db));
    }
   });
   console.log('collections-routing verified');
+ }finally{await db.end()}
+}
+
+/** Only the explicitly approved welcome release can extend the live outbox.
+ * This independent route leaves the existing holder and resident selectors intact. */
+export function validateWelcomePlanV3Release(env){
+ const sha=env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT;
+ const generalId=env.WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID;
+ const allyId=env.WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID;
+ const validId=id=>typeof id==='string'&&/^[1-9]\d{4,29}$/.test(id)&&!['2020158952294000','2338416367053944'].includes(id);
+ if(!/^[a-f0-9]{40}$/.test(sha??'')||sha!==env.RAILWAY_GIT_COMMIT_SHA||selectsCollectionsLiveRelease(env)||env[prefix+'ROUTING_COMMIT']||
+    env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE!=='finser_bienvenida_plan_v4'||!validId(generalId)||!validId(allyId)||generalId===allyId||
+    env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta'||env.WHATSAPP_GRAPH_API_VERSION!=='v25.0'||
+    env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848'||
+    !env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()||
+    ['WHATSAPP_ATTENTION_SEND_ENABLED','WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED','WHATSAPP_FINSER_WELCOME_PLAN_ENABLED',
+      'WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED','DAPTA_BIENVENIDA_ENABLED',prefix+'RESIDENT_ENABLED'].some(key=>env[key]!=='true'))
+   throw fail('welcome_v3_release');
+}
+export async function upgradeWelcomePlanV3Templates(env=process.env){
+ validateWelcomePlanV3Release(env);
+ const owner=new URL(env.DATABASE_URL);
+ const cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('welcome_schema',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    const {installWelcomeV3Templates}=await import('../whatsapp-automation-meta-schema.mjs');
+    await installWelcomeV3Templates(db);
+   });
+  });
+  console.log('welcome-plan-v3 verified');
  }finally{await db.end()}
 }
 

@@ -7,8 +7,8 @@ import {
   PRORROGA_ACTIVADA_TEMPLATE_BODY, PRORROGA_ACTIVADA_V2_TEMPLATE_BODY, PRORROGA_ACTIVADA_V3_TEMPLATE_BODY,
   PRORROGA_INCUMPLIDA_TEMPLATE_BODY, VENCEHOY_TEMPLATE_BODY, VENCEHOY_META_TEMPLATE_ID, isWelcomePlanTemplate,
   WELCOME_PLAN_CONTENT, FINSER_WELCOME_PLAN_BUTTON, FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PERMISSION_BODY,
-  FINSER_WELCOME_PERMISSION_BUTTONS, FINSER_WELCOME_PERMISSION_META_ID, FINSER_WELCOME_PLAN_V2_TEMPLATE,
-  FINSER_WELCOME_PLAN_V2_META_ID, type MetaAutomationEnv, type MetaAutomationTemplate,
+  FINSER_WELCOME_PERMISSION_BUTTONS, FINSER_WELCOME_PERMISSION_META_ID, isWelcomePlanSummaryTemplate,
+  welcomePlanMetaId, type MetaAutomationEnv, type MetaAutomationTemplate,
 } from "./whatsapp-automation-meta-config";
 import { AutomationError, createWhatsAppAutomationMetaStore, type AutomationInput, type AutomationRow } from "./whatsapp-automation-meta-storage";
 import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError, MetaRateLimitStorageError } from "./whatsapp-meta-rate-limit";
@@ -36,13 +36,13 @@ function result(row: AutomationRow): MetaAutomationResult {
   return { status: ["accepted","sent","delivered","read"].includes(row.status) ? "accepted" : row.status === "failed" ? "failed" : "unknown",
     code: row.errorCode || (row.wamid ? "META_ACCEPTED" : "META_CONFIRMATION_PENDING"), ...(row.wamid ? {providerMessageId:row.wamid} : {}), outboxId:row.id };
 }
-function metadata(value: unknown, input: Pick<AutomationInput, "template">): TemplateMetadata {
+function metadata(value: unknown, input: Pick<AutomationInput, "template">, env: MetaAutomationEnv): TemplateMetadata {
   const rule = META_AUTOMATION_TEMPLATES[input.template];
   const rows = list(dict(value).data).map(dict).filter(row => row.name === input.template && row.language === rule.language);
   const welcome = isWelcomePlanTemplate(input.template) ? WELCOME_PLAN_CONTENT[input.template] : null;
   const permission = input.template === FINSER_WELCOME_PERMISSION_TEMPLATE;
   if (rows.length !== 1 || rows[0].status !== "APPROVED" || !safeId(rows[0].id)) throw new AutomationError("TEMPLATE_NOT_APPROVED");
-  if ((permission && rows[0].id!==FINSER_WELCOME_PERMISSION_META_ID) || (input.template===FINSER_WELCOME_PLAN_V2_TEMPLATE && rows[0].id!==FINSER_WELCOME_PLAN_V2_META_ID))
+  if ((permission && rows[0].id!==FINSER_WELCOME_PERMISSION_META_ID) || (isWelcomePlanSummaryTemplate(input.template) && rows[0].id!==welcomePlanMetaId(input.template,env)))
     throw new AutomationError("TEMPLATE_CONTENT_CHANGED");
   const format = rows[0].parameter_format;
   if (!(format === "POSITIONAL" || (welcome || permission) && format === "NAMED" || permission && format === undefined)) throw new AutomationError("TEMPLATE_NOT_APPROVED");
@@ -104,7 +104,8 @@ export async function verifyWhatsAppAutomationTemplateReady(template: MetaAutoma
   const env = options.env ?? process.env, at = options.now?.() ?? Date.now();
   if (!Number.isFinite(at) || !META_AUTOMATION_TEMPLATES[template] || !isMetaAutomationConfigured(env, template))
     return { ready: false, code: "META_AUTOMATION_DISABLED" };
-  const key = createHash("sha256").update(String(env.WHATSAPP_ATTENTION_ACCESS_TOKEN)).digest("hex") + ":" + template;
+  const key = createHash("sha256").update(String(env.WHATSAPP_ATTENTION_ACCESS_TOKEN)).digest("hex") + ":" + template
+    + ":" + (isWelcomePlanTemplate(template) ? welcomePlanMetaId(template,env) ?? "" : "");
   let guard: ReturnType<typeof createMetaRateLimitGuard>;
   try {
     const database = options.database ?? (await import("./prisma")).default;
@@ -139,7 +140,7 @@ export async function verifyWhatsAppAutomationTemplateReady(template: MetaAutoma
         await guard.observe(META_AUTOMATION_SCOPE, { status: response.status, code: Number.isSafeInteger(code) ? code : null, headers: response.headers });
         throw new AutomationError("META_TEMPLATE_CHECK_FAILED");
       }
-      metadata(parsed, { template }); return { ready: true, code: "TEMPLATE_APPROVED" };
+      metadata(parsed, { template }, env); return { ready: true, code: "TEMPLATE_APPROVED" };
     } catch (error) {
       return { ready: false, code: error instanceof AutomationError || error instanceof MetaRateLimitError || error instanceof MetaRateLimitStorageError
         ? error.code : "META_TEMPLATE_CHECK_FAILED" };
@@ -232,7 +233,7 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
         if(!reserved.claimed)return result(row); lease=row.leaseToken!;
       }
       const credentialKey=createHash("sha256").update(String(env.WHATSAPP_ATTENTION_ACCESS_TOKEN)).digest("hex");
-      const templateKey=`${credentialKey}:${input.template}`;
+      const templateKey=`${credentialKey}:${input.template}:${isWelcomePlanTemplate(input.template)?welcomePlanMetaId(input.template,env)??"":""}`;
       let template=cache.get(templateKey);
       if(!template || template.expires<=now()) {
         const phone=await graph(META_AUTOMATION_SCOPE.phoneNumberId,{fields:"id,display_phone_number"});
@@ -240,7 +241,7 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
         if(!matches(phone))throw new AutomationError("META_SCOPE_MISMATCH");
         const numbers=await graph(`${META_AUTOMATION_SCOPE.wabaId}/phone_numbers`,{fields:"id,display_phone_number",limit:"100"});
         if(!list(numbers.data).map(dict).some(matches))throw new AutomationError("META_SCOPE_MISMATCH");
-        const value=metadata(await graph(`${META_AUTOMATION_SCOPE.wabaId}/message_templates`,{name:input.template,fields:"id,name,status,category,language,parameter_format,components",limit:"100"}),normalized);
+        const value=metadata(await graph(`${META_AUTOMATION_SCOPE.wabaId}/message_templates`,{name:input.template,fields:"id,name,status,category,language,parameter_format,components",limit:"100"}),normalized,env);
         if(cache.size>=28)cache.clear(); template={value,expires:now()+60000};cache.set(templateKey,template);
       }
       const content=template.value;

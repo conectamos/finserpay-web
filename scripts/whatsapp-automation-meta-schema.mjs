@@ -4,6 +4,8 @@ const expectedV1Templates=["bienvenida","finser_bienvenida_plan_v1","1_dia_falta
 const welcomeV2="finser_bienvenida_plan_v2";
 const permissionTemplate="finser_permiso_plan_v1";
 const expectedV2Templates=[...expectedV1Templates,welcomeV2,permissionTemplate].sort();
+const expectedV3Templates=[...expectedV2Templates,"finser_bienvenida_plan_v4","finser_bienvenida_conectamos_v1"].sort();
+const newerTemplates=expectedV3Templates.filter(name=>!expectedV1Templates.includes(name));
 const sameTemplates=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
 const namesFromCheck=definition=>[...definition.matchAll(/'([^']+)'/g)].map(match=>match[1]).sort();
 
@@ -27,45 +29,58 @@ async function permissionIndex(client) {
 }
 
 function validVersion(current) {
-  return current?.valid&&(sameTemplates(current.names,expectedV2Templates)||sameTemplates(current.names,expectedV1Templates));
+  return current?.valid&&[expectedV1Templates,expectedV2Templates,expectedV3Templates].some(version=>sameTemplates(current.names,version));
+}
+function includesVersion(current,expected) {
+  return sameTemplates(current.names,expected)||sameTemplates(current.names,expectedV3Templates);
 }
 
 /** Run inside the caller's controlled installation transaction. Do not queue
  * an exclusive lock behind a live sender; the caller retries after rollback. */
-export async function installWelcomeV2Template(client) {
+async function installWelcomeTemplates(client,expected) {
   let current=await templateConstraint(client);
   if(!validVersion(current))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
   let indexed=await permissionIndex(client);
-  if(sameTemplates(current.names,expectedV2Templates)&&indexed)return;
+  if(includesVersion(current,expected)&&indexed)return;
   await client.query('LOCK TABLE public."WhatsAppAutomationMetaOutbox" IN ACCESS EXCLUSIVE MODE NOWAIT');
   current=await templateConstraint(client);
   if(!validVersion(current))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
   indexed=await permissionIndex(client);
-  if(!sameTemplates(current.names,expectedV2Templates))await client.query(`ALTER TABLE public."WhatsAppAutomationMetaOutbox"
+  if(!includesVersion(current,expected))await client.query(`ALTER TABLE public."WhatsAppAutomationMetaOutbox"
     DROP CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check",
     ADD CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check"
-    CHECK("templateName" IN (${expectedV2Templates.map(name=>"'"+name+"'").join(",")}))`);
+    CHECK("templateName" IN (${expected.map(name=>"'"+name+"'").join(",")}))`);
   if(!indexed)await client.query(`CREATE INDEX "WhatsAppAutomationMetaOutbox_welcome_permission" ON public."WhatsAppAutomationMetaOutbox"("operationKey","createdAt") WHERE "templateName"='finser_permiso_plan_v1'`);
   const installed=await templateConstraint(client);
-  if(!installed?.valid||!sameTemplates(installed.names,expectedV2Templates))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  if(!validVersion(installed)||!includesVersion(installed,expected))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
   if(!await permissionIndex(client))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_PERMISSION_INDEX");
 }
+export async function installWelcomeV2Template(client) {
+  await installWelcomeTemplates(client,expectedV2Templates);
+}
+export async function installWelcomeV3Templates(client) {
+  await installWelcomeTemplates(client,expectedV3Templates);
+}
 
-export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled=false}={}) {
+export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled=false,welcomeV3Enabled=false}={}) {
   await client.query("SET lock_timeout = '10s'");
   await client.query("SET statement_timeout = '120s'");
   await client.query("SELECT pg_advisory_lock(hashtext('finserpay-whatsapp-automation-meta-schema'))");
   const existing=await templateConstraint(client);
-  // The original installation manifest is immutable. An already-upgraded
-  // outbox must never be downgraded by a legacy schema verification call.
-  if(existing?.names.includes(welcomeV2)) {
-    if(!existing.valid||!sameTemplates(existing.names,expectedV2Templates)) throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  // The original manifest handles all previously supported legacy allowlists.
+  // Any newer template requires an exact validated version, including partial
+  // upgrades, so a legacy verification can never downgrade an upgraded queue.
+  if(existing?.names.some(name=>newerTemplates.includes(name))) {
+    if(!validVersion(existing)) throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
   } else {
     await client.query(await readFile(new URL("./setup-whatsapp-automation-meta.sql",import.meta.url),"utf8"));
   }
-  if(welcomeV2Enabled) {
+  if(welcomeV2Enabled||welcomeV3Enabled) {
     await client.query("BEGIN");
-    try {await installWelcomeV2Template(client);await client.query("COMMIT");}
+    try {
+      await (welcomeV3Enabled?installWelcomeV3Templates:installWelcomeV2Template)(client);
+      await client.query("COMMIT");
+    }
     catch(error){await client.query("ROLLBACK");throw error;}
   }
   const {rows}=await client.query(`SELECT a.attname::text AS name,pg_catalog.format_type(a.atttypid,a.atttypmod) AS type,a.attnotnull AS required
@@ -84,5 +99,6 @@ export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabl
     || !has("f",["conversationId"],'"AttentionConversation"') || !has("f",["messageId"],'"AttentionMessage"'))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_KEYS");
   const templateCheck=keys.find(row=>row.name==="WhatsAppAutomationMetaOutbox_templateName_check"&&row.kind==="c"&&row.valid);
   const templateNames=templateCheck?namesFromCheck(templateCheck.definition):[];
-  if(!(sameTemplates(templateNames,expectedV2Templates)||!welcomeV2Enabled&&sameTemplates(templateNames,expectedV1Templates)))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  if(!(sameTemplates(templateNames,expectedV3Templates)||!welcomeV3Enabled&&sameTemplates(templateNames,expectedV2Templates)
+    ||!welcomeV2Enabled&&!welcomeV3Enabled&&sameTemplates(templateNames,expectedV1Templates)))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
 }

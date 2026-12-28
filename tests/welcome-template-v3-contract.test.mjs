@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { createJiti } from "jiti";
+import { PGlite } from "@electric-sql/pglite";
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
+import { installWhatsAppAutomationMetaSchema, installWelcomeV2Template, installWelcomeV3Templates } from "../scripts/whatsapp-automation-meta-schema.mjs";
+import { validateWelcomePlanV3Release } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+
+const root = path.resolve(import.meta.dirname, "..");
+const jiti = createJiti(import.meta.url, {alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
+const {
+  FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V3_TEMPLATE,
+  FINSER_WELCOME_CONECTAMOS_TEMPLATE, FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_BUTTON,
+  WELCOME_PLAN_CONTENT, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES,
+  isMetaAutomationConfigured, selectedWelcomePlanTemplate, isWelcomePlanTemplate, isWelcomePlanSummaryTemplate,
+} = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const { verifyWhatsAppAutomationTemplateReady } = await jiti.import("../lib/whatsapp-automation-meta.ts");
+const ids = {
+  [FINSER_WELCOME_PLAN_V3_TEMPLATE]:"123456789046001",
+  [FINSER_WELCOME_CONECTAMOS_TEMPLATE]:"123456789046002",
+};
+const env = () => ({
+  WHATSAPP_AUTOMATIONS_PROVIDER:"meta", WHATSAPP_ATTENTION_SEND_ENABLED:"true", WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"true",
+  WHATSAPP_GRAPH_API_VERSION:"v25.0", WHATSAPP_ATTENTION_PHONE_NUMBER_ID:META_AUTOMATION_SCOPE.phoneNumberId,
+  WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:META_AUTOMATION_SCOPE.wabaId, WHATSAPP_ATTENTION_ACCESS_TOKEN:randomUUID(),
+  WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:"true", WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:"true",
+  WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_PLAN_V3_TEMPLATE,
+  WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:ids[FINSER_WELCOME_PLAN_V3_TEMPLATE],
+  WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:ids[FINSER_WELCOME_CONECTAMOS_TEMPLATE],
+});
+const newTemplates = [FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE];
+const abandonedGeneralTemplate = "finser_bienvenida_plan_v3"; // Superseded draft, never enabled.
+
+test("new welcome modes preserve the legacy selector and require both distinct provider IDs", () => {
+  const config = env();
+  for (const name of newTemplates) {
+    assert.equal(isWelcomePlanTemplate(name),true);
+    assert.equal(isWelcomePlanSummaryTemplate(name),true);
+    assert.equal(isMetaAutomationConfigured(config,name),true);
+    assert.equal(META_AUTOMATION_TEMPLATES[name].parameters,WELCOME_PLAN_CONTENT[name].names.length);
+  }
+  assert.equal(isMetaAutomationConfigured(config,FINSER_WELCOME_PERMISSION_TEMPLATE),true);
+  assert.equal(isMetaAutomationConfigured(config,FINSER_WELCOME_PLAN_V2_TEMPLATE),true);
+  assert.equal(isMetaAutomationConfigured(config,FINSER_WELCOME_PLAN_TEMPLATE),false);
+  assert.equal(isWelcomePlanTemplate(abandonedGeneralTemplate),false);
+  assert.equal(selectedWelcomePlanTemplate({...config,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:abandonedGeneralTemplate}),null);
+  assert.equal(selectedWelcomePlanTemplate({...config,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_CONECTAMOS_TEMPLATE}),null);
+  for (const invalid of [undefined,"not numeric",ids[FINSER_WELCOME_PLAN_V3_TEMPLATE]]) {
+    for (const name of newTemplates)
+      assert.equal(isMetaAutomationConfigured({...config,WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:invalid},name),false);
+  }
+  const old = {...config,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_PLAN_V2_TEMPLATE};
+  assert.equal(isMetaAutomationConfigured(old,FINSER_WELCOME_PLAN_V2_TEMPLATE),true);
+  assert.equal(isMetaAutomationConfigured(old,FINSER_WELCOME_PERMISSION_TEMPLATE),true);
+  for (const name of newTemplates) assert.equal(isMetaAutomationConfigured(old,name),false);
+});
+
+test("the isolated predeploy only accepts its exact approved SHA, two distinct IDs and the live welcome configuration",()=>{
+  const release={...env(),FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:"a".repeat(40),RAILWAY_GIT_COMMIT_SHA:"a".repeat(40),
+    FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT:"b".repeat(40),DAPTA_BIENVENIDA_ENABLED:"true",
+    FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED:"true"};
+  assert.doesNotThrow(()=>validateWelcomePlanV3Release(release));
+  for(const changed of [
+    {RAILWAY_GIT_COMMIT_SHA:"c".repeat(40)}, {WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_PLAN_V2_TEMPLATE},
+    {FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT:"c".repeat(40)}, {FINSER_MOVIL_COLLECTIONS_LIVE_INSTALL_ENABLED:"true"},
+    {WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:release.WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID},
+    {WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:"2020158952294000"}, {WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:"false"},
+    {WHATSAPP_ATTENTION_PHONE_NUMBER_ID:"another"}, {DAPTA_BIENVENIDA_ENABLED:"false"}
+  ]) assert.throws(()=>validateWelcomePlanV3Release({...release,...changed}),/welcome_v3_release/);
+});
+
+function providerTemplate(name,format="NAMED") {
+  const content=WELCOME_PLAN_CONTENT[name];
+  const body=format==="NAMED"?content.body:content.names.reduce((copy,key,index)=>copy.replace(`{{${key}}}`,`{{${index+1}}}`),content.body);
+  return {id:ids[name],name,status:"APPROVED",language:"es",category:"UTILITY",parameter_format:format,
+    components:[{type:"HEADER",format:"DOCUMENT"},{type:"BODY",text:body},{type:"BUTTONS",buttons:[FINSER_WELCOME_PLAN_BUTTON]}]};
+}
+async function ready(name,row,configuration=env()) {
+  return verifyWhatsAppAutomationTemplateReady(name,{env:configuration,database:{},rateLimitGuard:unrestrictedMetaRateLimitFixture,
+    fetcher:async()=>new Response(JSON.stringify({data:[row]}),{status:200,headers:{"content-type":"application/json"}})});
+}
+test("Meta approval must match each template ID, exact copy, PDF, language and app button",async()=>{
+  for (const name of newTemplates) {
+    for (const format of ["NAMED","POSITIONAL"]) {
+      assert.deepEqual(await ready(name,providerTemplate(name,format)),{ready:true,code:"TEMPLATE_APPROVED"});
+    }
+    const row=providerTemplate(name);
+    const wrongId=ids[newTemplates.find(candidate=>candidate!==name)];
+    const badBody={...row,components:[row.components[0],{...row.components[1],text:row.components[1].text+" "},row.components[2]]};
+    const badDoc={...row,components:[{type:"HEADER",format:"IMAGE"},...row.components.slice(1)]};
+    const badButton={...row,components:[...row.components.slice(0,2),{type:"BUTTONS",buttons:[{...FINSER_WELCOME_PLAN_BUTTON,url:"https://example.com"}]}]};
+    for (const invalid of [{...row,id:wrongId}, {...row,category:"MARKETING"}, {...row,language:"es_AR"}, {...row,status:"PENDING"}, badBody,badDoc,badButton]) {
+      assert.equal((await ready(name,invalid)).ready,false);
+    }
+  }
+});
+
+test("separated formats expose only their ordered fields and retain the spaced sections",()=>{
+  const general=WELCOME_PLAN_CONTENT[FINSER_WELCOME_PLAN_V3_TEMPLATE];
+  const ally=WELCOME_PLAN_CONTENT[FINSER_WELCOME_CONECTAMOS_TEMPLATE];
+  assert.deepEqual(general.names,["nombre","referencia","imei","inicial","valor_credito","valor_cuota","plazo","total_pagar","fechas_pago","primer_vencimiento"]);
+  assert.deepEqual(ally.names,["nombre","fechas_pago","primer_vencimiento","referencia","inicial","valor_credito","valor_cuota","plazo"]);
+  for(const content of [general,ally]){
+    assert.deepEqual([...content.body.matchAll(/\{\{([a-z_]+)\}\}/g)].map(match=>match[1]),content.names);
+  }
+  assert.match(general.body,/\n\n▪️ Referencia: \*\{\{referencia\}\}\*/);
+  assert.match(general.body,/▪️ IMEI: \*\{\{imei\}\}\*/);
+  assert.match(general.body,/▪️ Total a pagar en cuotas: \*\{\{total_pagar\}\}\*/);
+  assert.match(general.body,/━━━━━━━━━━━━━━━━\n💳 \*MEDIOS DE PAGO\*\n━━━━━━━━━━━━━━━━/);
+  assert.match(general.body,/\n\n\*FINSER PAY\* 💚\nInnovación Financiera$/);
+  assert.match(ally.body,/\n\n- \*Referencia:\* \{\{referencia\}\}/);
+  assert.match(ally.body,/\n\nSi necesitas ayuda/);
+  assert.doesNotMatch(ally.body,/IMEI|Total a pagar/);
+});
+
+test("outbox upgrade installs both new template names without weakening legacy allowlist and permission index",async t=>{
+  const db=new PGlite();t.after(()=>db.close());
+  await db.exec('CREATE TABLE "Sede"(id integer PRIMARY KEY); CREATE TABLE "Usuario"(id integer PRIMARY KEY); CREATE TABLE "Vendedor"(id integer PRIMARY KEY); CREATE TABLE "Credito"(id integer PRIMARY KEY);');
+  await db.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));
+  const client={query:async(sql,params)=>sql.includes("pg_advisory_lock(")?{rows:[]}:sql.startsWith("BEGIN;")?(await db.exec(sql)).at(-1):db.query(sql,params)};
+  await installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled:true});
+  const definition=async()=>(await db.query("SELECT oid,pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname='WhatsAppAutomationMetaOutbox_templateName_check'")).rows[0];
+  const index=async()=>(await db.query("SELECT oid FROM pg_class WHERE relname='WhatsAppAutomationMetaOutbox_welcome_permission'")).rows[0];
+  const before=await definition(),indexBefore=await index();
+  const allowed=definition=>[...definition.def.matchAll(/'([^']+)'/g)].map(match=>match[1]).sort();
+  await db.transaction(tx=>installWelcomeV3Templates(tx));
+  const upgraded=await definition();
+  assert.notEqual(upgraded.oid,before.oid);
+  assert.deepEqual(allowed(upgraded),[...allowed(before),...newTemplates].sort());
+  assert.ok(!allowed(upgraded).includes(abandonedGeneralTemplate));
+  for(const name of [...newTemplates,FINSER_WELCOME_PLAN_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PERMISSION_TEMPLATE]) assert.ok(upgraded.def.includes(`'${name}'`));
+  assert.equal((await index()).oid,indexBefore.oid);
+  await db.transaction(tx=>installWelcomeV3Templates(tx));
+  await db.transaction(tx=>installWelcomeV2Template(tx));
+  await installWhatsAppAutomationMetaSchema(client);
+  assert.deepEqual(await definition(),upgraded);
+  assert.equal((await index()).oid,indexBefore.oid);
+  await db.exec(`ALTER TABLE "WhatsAppAutomationMetaOutbox" DROP CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check";
+    ALTER TABLE "WhatsAppAutomationMetaOutbox" ADD CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check"
+    CHECK("templateName" IN ('bienvenida','${FINSER_WELCOME_CONECTAMOS_TEMPLATE}'));`);
+  const incomplete=await definition();
+  await assert.rejects(installWhatsAppAutomationMetaSchema(client),/WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES/);
+  assert.deepEqual(await definition(),incomplete);
+});

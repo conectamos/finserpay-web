@@ -5,15 +5,16 @@ import { getAucoEvidenceForCredit } from "./auco/evidence";
 import { readInitialAucoCreditDocument } from "./auco/credit-close";
 import { openReceipt, type Row } from "./auco/record";
 import { normalizeColombianMobile } from "./dapta-welcome";
-import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V3_TEMPLATE, FINSER_WELCOME_CONECTAMOS_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, isWelcomePlanSummaryTemplate, isWelcomePlanV3Template, selectedWelcomePlanTemplate, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 import { matchesWelcomePermissionReservation, prepareNativeWelcomePermission, sendNativeWelcomePlan, validateNativeWelcomePermission, validateNativeWelcomePlanAuthority,
-  type NativeWelcomePermissionSource, type NativeWelcomePlanAuthority, type NativeWelcomePlanSource } from "./finser-native-welcome-plan";
+  validWelcomeEquipmentReference, type NativeWelcomePermissionSource, type NativeWelcomePlanAuthority, type NativeWelcomePlanSource } from "./finser-native-welcome-plan";
 import { loadVerifiedWelcomePermission } from "./finser-native-welcome-permission";
 import { isCreditReminderOptedOut } from "./credit-reminder-opt-out";
 import { readFinancingTermsSeal } from "./credit-amortization-contract";
 import { readVerifiedCreditHolderAuthorization, type CreditAuthorizationEvidence } from "./credit-authorizations-storage";
 import { readSignedCreditAuthorizationChecklist } from "./credit-authorizations";
 import { attentionDocumentKey, attentionPhoneOrNull, attentionPhoneSql } from "./atencion-classification";
+import { ALIADO_CONECTAMOS } from "./aliados";
 
 export const WELCOME_WHATSAPP_OPT_IN = "AUTORIZO A FINSER PAY A ENVIARME POR WHATSAPP MI PLAN DE PAGOS Y LOS AVISOS DE MI CRÉDITO";
 const WELCOME_WINDOW_MS = 15 * 60_000;
@@ -27,7 +28,7 @@ type WelcomeDatabase = Pick<typeof import("./prisma").default, "$queryRawUnsafe"
 type Control = { scopeRef: string; pausedAt: Date; revision: string; approval: string };
 type Credit = {
   id: number; folio: string; clienteNombre: string; clienteDocumento: string | null; clienteTipoDocumento: string | null; clienteTelefono: string | null;
-  imei: string; deviceUid: string; referenciaEquipo: string | null; sede: string; createdAt: Date;
+  imei: string; deviceUid: string; referenciaEquipo: string | null; sede: string; allyId: number | null; createdAt: Date;
   contratoAceptadoAt: Date | null; pagareAceptadoAt: Date | null; estado: string; deliverableReady: boolean;
   contratoSnapshot: unknown; planCapitalVigente: unknown; montoCredito: number; valorCuota: number;
   cuotaInicial:number|null; saldoBaseFinanciado:number|null;
@@ -98,6 +99,31 @@ function contractSeal(credit: Credit) {
   return readFinancingTermsSeal((snapshot.financiero as Record<string, unknown>).selloFinanciero);
 }
 
+const normalizedReference = (value: string | null | undefined) => (value ?? "").trim().replace(/\s+/g, " ").toUpperCase();
+
+/** Route only from Credito's persisted Sede → Aliado relation. The final locked
+ * read also protects that Sede and Aliado against concurrent reassignment. */
+async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean): Promise<NonNullable<NativeWelcomePermissionSource["welcomeVariant"]> | null> {
+  const seal = contractSeal(credit)?.snapshot;
+  const live = credit.referenciaEquipo, signed = seal?.referenciaEquipo;
+  const liveNormalized = normalizedReference(live), signedNormalized = normalizedReference(signed);
+  if (liveNormalized && signedNormalized && liveNormalized !== signedNormalized) return null;
+
+  // The private PDF retains its historical equipment fallback. An IMEI or a
+  // missing signed model will never be shown as the reference in WhatsApp.
+  const reference = validWelcomeEquipmentReference(live) && validWelcomeEquipmentReference(signed)
+    && ![credit.imei, credit.deviceUid].map(normalizedReference).includes(liveNormalized) ? live : undefined;
+  const imei = /^\d{15}$/.test(credit.imei) && credit.imei === credit.deviceUid && credit.imei === seal?.imei ? credit.imei : undefined;
+  const general = { kind: "general", allyId: credit.allyId ?? null, ...(reference ? {reference} : {}), ...(imei ? {imei} : {}) } as const;
+  if (credit.allyId == null) return general;
+  if (!Number.isSafeInteger(credit.allyId) || credit.allyId < 1) return null;
+  const [ally] = await db.$queryRawUnsafe<{ id: number; codigo: string | null; nombre: string }[]>(
+    `SELECT a.id,a.codigo,a.nombre FROM public."Aliado" a WHERE a.id=$1 ${lock ? "FOR SHARE OF a" : ""}`, credit.allyId);
+  if (!ally || ally.id !== credit.allyId) return null;
+  if (normalizedReference(ally.codigo) !== ALIADO_CONECTAMOS.codigo || normalizedReference(ally.nombre) !== ALIADO_CONECTAMOS.nombre || !reference) return general;
+  return { kind: "conectamos", allyId: ally.id, reference };
+}
+
 /** The durable signed checklist is a new canonical contact and servicing proof.
  * It never treats a signature invitation channel as consent. */
 async function signedWelcomeSource(db: WelcomeDb, credit: Credit, owner: Control, authorization: CreditAuthorizationEvidence,
@@ -163,28 +189,35 @@ async function signedWelcomeSource(db: WelcomeDb, credit: Credit, owner: Control
 export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, now: Date, env: MetaAutomationEnv, template:WelcomePlanTemplate, lock = false,
   onHold?:(reason:HoldReason)=>void,purpose:WelcomePurpose="origination"): Promise<SourceObservation | null> {
   const held=(reason:HoldReason)=>{onHold?.(reason);return null};
-  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && env.DAPTA_BIENVENIDA_ENABLED!=="true")return held("control_unavailable");
+  const summary = isWelcomePlanSummaryTemplate(template);
+  const v3 = isWelcomePlanV3Template(template);
+  if(summary && env.DAPTA_BIENVENIDA_ENABLED!=="true")return held("control_unavailable");
   const owner = await control(db, env, lock);
   if (!owner) return held("control_unavailable");
   const [credit] = await db.$queryRawUnsafe<Credit[]>(`SELECT c.id,c.folio,c."clienteNombre",c."clienteDocumento",c."clienteTipoDocumento",c."clienteTelefono",
-    c.imei,c."deviceUid",c."referenciaEquipo",s.nombre AS sede,c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt",c.estado,c."deliverableReady",
+    c.imei,c."deviceUid",c."referenciaEquipo",s.nombre AS sede,s."aliadoId" AS "allyId",c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt",c.estado,c."deliverableReady",
     c."contratoSnapshot",c."planCapitalVigente",c."montoCredito",c."cuotaInicial",c."saldoBaseFinanciado",c."valorCuota",c."plazoMeses",c."frecuenciaPago",c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",
     coalesce(nullif(btrim(r."numeroCredito"),''),c.folio) AS "visibleNumber" FROM public."Credito" c JOIN public."Sede" s ON s.id=c."sedeId"
     LEFT JOIN public."CreditSadminRegistration" r ON r."creditoId"=c.id AND r."numeroCreditoConfirmado"=true
-    WHERE c.id=$1 ${lock ? "FOR UPDATE OF c" : ""}`, creditId);
+    WHERE c.id=$1 ${lock ? "FOR UPDATE OF c" : ""} ${lock && v3 ? "FOR SHARE OF s" : ""}`, creditId);
   if (!credit || credit.estado !== "ENTREGABLE" || !credit.deliverableReady || credit.pazYSalvoEmitidoAt || !credit.clienteDocumento || !credit.fechaPrimerPago || !credit.plazoMeses) return held("credit_not_ready");
-  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && !welcomeContractTermsMatch(credit))return held("contract_terms_mismatch");
+  if(summary && !welcomeContractTermsMatch(credit))return held("contract_terms_mismatch");
+  const withVariant = async (source: SourceObservation | null): Promise<SourceObservation | null> => {
+    if (!source || !v3) return source;
+    const welcomeVariant = await loadWelcomeVariant(db,credit,lock);
+    return welcomeVariant ? { ...source, primary: { ...source.primary, welcomeVariant } } : held("contract_terms_mismatch");
+  };
   const signedAuthorization = await readVerifiedCreditHolderAuthorization(creditId, db);
   if (signedAuthorization) {
     // A recorded decline or stale identity must never fall back to the old
     // WhatsApp permission prompt or a previously collected conversation grant.
-    if (purpose === "after-permission" || template !== FINSER_WELCOME_PLAN_V2_TEMPLATE) return held("servicing_opt_in_missing");
+    if (purpose === "after-permission" || !summary) return held("servicing_opt_in_missing");
     const source = await signedWelcomeSource(db, credit, owner, signedAuthorization, now, lock);
-    return source ?? held("contact_unverified");
+    return source ? withVariant(source) : held("contact_unverified");
   }
   if (purpose === "signed-origination") return held("servicing_opt_in_missing");
   const createdAt = iso(credit.createdAt), pausedAt = iso(owner.pausedAt), contractAt = iso(credit.contratoAceptadoAt), pagareAt = iso(credit.pagareAceptadoAt);
-  const window=purpose==="after-permission" && template===FINSER_WELCOME_PLAN_V2_TEMPLATE ? 24*60*60_000 : WELCOME_WINDOW_MS;
+  const window=purpose==="after-permission" && summary ? 24*60*60_000 : WELCOME_WINDOW_MS;
   if (!createdAt || !pausedAt || !contractAt || !pagareAt || createdAt < pausedAt || now.getTime() - Date.parse(createdAt) >= window || Date.parse(createdAt) > now.getTime()) return held("outside_new_credit_window");
   const phone = normalizeColombianMobile(credit.clienteTelefono);
   if (!phone) return held("contact_unverified");
@@ -208,14 +241,14 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
     WHERE b."phoneNumberId"=$1 AND b."wabaId"=$2 AND b."contactId"=$3
     ${lock ? "FOR UPDATE OF c" : ""}`, META_AUTOMATION_SCOPE.phoneNumberId, META_AUTOMATION_SCOPE.wabaId, phone, creditId);
   if(conversations.length>1 || (conversations.length===1 && !conversations[0].matches) ||
-    (!conversations.length && (template!==FINSER_WELCOME_PLAN_V2_TEMPLATE || purpose==="after-permission")))return held("conversation_unverified");
-  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && await isCreditReminderOptedOut(phone,credit.clienteDocumento,db))return held("contact_opted_out");
+    (!conversations.length && (!summary || purpose==="after-permission")))return held("conversation_unverified");
+  if(summary && await isCreditReminderOptedOut(phone,credit.clienteDocumento,db))return held("contact_opted_out");
   const messages = !conversations.length ? [] : await db.$queryRawUnsafe<Grant[]>(`SELECT id AS "messageId","conversationId","metaWamid","sentAt",text,direction,"metaPhoneNumberId" FROM public."AttentionMessage"
     WHERE "conversationId"=$1::uuid AND direction='inbound' ORDER BY "sentAt" DESC,id DESC LIMIT 2`, conversations[0].id);
   const expires=Date.parse(createdAt)+window;
   let permission:{reference:string;grantedAt:string;validUntil:string;reservationFingerprint?:string}|null=null;
   if(purpose==="after-permission"){
-    if(template!==FINSER_WELCOME_PLAN_V2_TEMPLATE)return held("servicing_opt_in_missing");
+    if(!summary)return held("servicing_opt_in_missing");
     permission=await loadVerifiedWelcomePermission(db,{creditId,phone,createdAt,now,lock,env});
     // Meta timestamps are whole seconds. The verified reply references this exact, later-issued prompt WAMID.
     if(!permission || !Number.isFinite(Date.parse(permission.grantedAt)) || Date.parse(permission.grantedAt)<Math.floor(Date.parse(createdAt)/1000)*1000 || permission.grantedAt>now.toISOString()
@@ -224,7 +257,7 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
     const grantedAt=validWelcomeWhatsAppGrant(messages,createdAt,pausedAt,now);
     if(grantedAt)permission={reference:hash({id:messages[0].messageId,wamid:messages[0].metaWamid,conversationId:messages[0].conversationId}),grantedAt,
       validUntil:new Date(Math.min(Date.parse(grantedAt)+OPT_IN_WINDOW_MS,expires)).toISOString()};
-    if(!permission && template!==FINSER_WELCOME_PLAN_V2_TEMPLATE)return held("servicing_opt_in_missing");
+    if(!permission && !summary)return held("servicing_opt_in_missing");
     // An explicit refusal is not a missing grant. A recent unrelated turn must never trigger another prompt for this credit.
     if(!permission && messages.some(m=>/^(?:stop|no[,. ]*gracias|no (?:autorizo|enviar mensajes|me (?:escriban|contacten)|quiero (?:mensajes|el plan)))[.! ]*$/i.test(m.text.trim())))
       return held("contact_opted_out");
@@ -246,11 +279,18 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
   };
   if(purpose==="after-permission" && (!permission?.reservationFingerprint ||
     !matchesWelcomePermissionReservation(primary,permission.reservationFingerprint,env)))return held("contract_terms_mismatch");
-  return {primary,consent:permission ? {reference:permission.reference,creditId,phone,grantedAt:permission.grantedAt,validUntil,
-    channel:"whatsapp",purpose:purpose==="after-permission" ? "send-current-credit-plan-once" : "credit-welcome-and-servicing",revoked:false} : null};
+  return withVariant({primary,consent:permission ? {reference:permission.reference,creditId,phone,grantedAt:permission.grantedAt,validUntil,
+    channel:"whatsapp",purpose:purpose==="after-permission" ? "send-current-credit-plan-once" : "credit-welcome-and-servicing",revoked:false} : null});
 }
 
 type WelcomeResult="unavailable"|"permission_requested"|"accepted"|"failed"|"unknown";
+
+function resolveWelcomeTemplate(source: NativeWelcomePermissionSource, requested: WelcomePlanTemplate): WelcomePlanTemplate | null {
+  if (requested !== FINSER_WELCOME_PLAN_V3_TEMPLATE) return requested;
+  const variant = source.welcomeVariant;
+  return variant?.kind === "conectamos" ? FINSER_WELCOME_CONECTAMOS_TEMPLATE
+    : variant?.kind === "general" ? FINSER_WELCOME_PLAN_V3_TEMPLATE : null;
+}
 
 async function priorPermission(db:WelcomeDb,creditId:number,phone:string){
   const [row]=await db.$queryRawUnsafe<{operationKey:string;confirmed:boolean}[]>(`SELECT "operationKey",
@@ -300,32 +340,44 @@ export async function tryNativeCreditWelcome(creditId: number, env: MetaAutomati
   template:WelcomePlanTemplate=FINSER_WELCOME_PLAN_TEMPLATE,purpose:WelcomePurpose="origination"): Promise<WelcomeResult> {
   // A missing source leaves the preexisting welcome policy in place. Once the
   // new provider flow is selected, propagation of its outcome is final.
-  const onHold=template===FINSER_WELCOME_PLAN_V2_TEMPLATE
+  const summary = isWelcomePlanSummaryTemplate(template);
+  const v3 = isWelcomePlanV3Template(template);
+  const selected = selectedWelcomePlanTemplate(env);
+  const onHold=summary
     ? (reason:HoldReason)=>console.info("[finser-welcome-plan] Held",{reason}) : undefined;
   if(!env.DAPTA_ATTENTION_AGENT_CHANNEL_ID){onHold?.("control_unavailable");return "unavailable"}
-  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && (env.DAPTA_BIENVENIDA_ENABLED!=="true" || !isMetaAutomationConfigured(env,template)))return "unavailable";
+  if(summary && (env.DAPTA_BIENVENIDA_ENABLED!=="true" || !isMetaAutomationConfigured(env,template)))return "unavailable";
+  // In V3 mode only the authority may choose the ally template. Pending
+  // historical buttons continue through their exact V2 proof and copy.
+  if (selected === FINSER_WELCOME_PLAN_V3_TEMPLATE
+    && (purpose === "after-permission" ? template !== FINSER_WELCOME_PLAN_V2_TEMPLATE : template !== FINSER_WELCOME_PLAN_V3_TEMPLATE)) return "unavailable";
+  if (v3 && (selected !== FINSER_WELCOME_PLAN_V3_TEMPLATE || template !== FINSER_WELCOME_PLAN_V3_TEMPLATE || purpose === "after-permission")) return "unavailable";
   const db = database ?? (await import("./prisma")).default;
   const get=(port:WelcomeDb,lock=false)=>loadNativeWelcomeSource(port,creditId,new Date(),env,template,lock,onHold,purpose);
   const source = await get(db).catch(() => {onHold?.("source_read_failed");return null});
   if (!source) return "unavailable";
   if (!source.consent) {
     onHold?.("servicing_opt_in_missing");
-    if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && purpose==="origination")return tryNativeWelcomePermission(creditId,env,fetcher,db);
+    if(summary && purpose==="origination")return tryNativeWelcomePermission(creditId,env,fetcher,db);
     return "unavailable";
   }
+  const resolved = resolveWelcomeTemplate(source.primary,template);
+  if (!resolved || !isMetaAutomationConfigured(env,resolved)) return "unavailable";
   const result = await sendNativeWelcomePlan(creditId, {
     existingReservation: async (key) => (await db.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM public."WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$1 LIMIT 1`, key)).length ? "existing" : "absent",
     loadSource: async (id) => {
       if(id!==creditId)return null;
       const observation=await get(db);
-      return observation?.consent ? {...observation.primary,consent:observation.consent} : null;
+      return observation?.consent && resolveWelcomeTemplate(observation.primary,template)===resolved
+        ? {...observation.primary,consent:observation.consent} : null;
     },
     withAuthoritativeGuard: <T>(authority: NativeWelcomePlanAuthority, send: () => Promise<T>) => db.$transaction(async tx => {
       await tx.$queryRawUnsafe(`SELECT set_config('lock_timeout','3000ms',true)`);
       const fresh = await get(tx,true);
-      if (!fresh?.consent || !validateNativeWelcomePlanAuthority({...fresh.primary,consent:fresh.consent}, authority, new Date())) throw new Error("WELCOME_PLAN_AUTHORITY_REVOKED");
+      if (!fresh?.consent || resolveWelcomeTemplate(fresh.primary,template)!==resolved || authority.template!==resolved
+        || !validateNativeWelcomePlanAuthority({...fresh.primary,consent:fresh.consent}, authority, new Date())) throw new Error("WELCOME_PLAN_AUTHORITY_REVOKED");
       return send();
     }, { isolationLevel: "ReadCommitted", timeout: 30_000, maxWait: 5_000 }),
-  }, { env, fetcher, database: db,template });
+  }, { env, fetcher, database: db,template:resolved });
   return result.status;
 }

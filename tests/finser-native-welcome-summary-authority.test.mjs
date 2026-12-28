@@ -5,13 +5,14 @@ import {createJiti} from 'jiti'
 
 const root=path.resolve(import.meta.dirname,'..')
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
-const {prepareNativeWelcomePlan,nativeWelcomePlanPayload,validateNativeWelcomePlanAuthority,
+const {prepareNativeWelcomePlan,sendNativeWelcomePlan,nativeWelcomePlanPayload,validateNativeWelcomePlanAuthority,validWelcomeEquipmentReference,
   prepareNativeWelcomePermission,nativeWelcomePermissionPayload,validateNativeWelcomePermission,
   welcomePermissionReservationFingerprint,matchesWelcomePermissionReservation}=await jiti.import('../lib/finser-native-welcome-plan.ts')
 const {welcomeContractTermsMatch}=await jiti.import('../lib/finser-native-welcome-authority.ts')
 const {calculateFrenchAmortization}=await jiti.import('../lib/credit-amortization.ts')
 const {createFinancingTermsSeal}=await jiti.import('../lib/credit-amortization-contract.ts')
-const {FINSER_WELCOME_PLAN_TEMPLATE:v1,FINSER_WELCOME_PLAN_V2_TEMPLATE:v2}=await jiti.import('../lib/whatsapp-automation-meta-config.ts')
+const {FINSER_WELCOME_PLAN_TEMPLATE:v1,FINSER_WELCOME_PLAN_V2_TEMPLATE:v2,FINSER_WELCOME_PLAN_V3_TEMPLATE:v3,FINSER_WELCOME_CONECTAMOS_TEMPLATE:con,
+  META_AUTOMATION_SCOPE,WELCOME_PLAN_CONTENT,FINSER_WELCOME_PLAN_BUTTON}=await jiti.import('../lib/whatsapp-automation-meta-config.ts')
 const at=new Date('2026-12-28T00:50:00.000Z')
 const phone='573000000000'
 const render=async()=>Buffer.from('%PDF-1.7 Synthetic document\n%%EOF')
@@ -48,12 +49,12 @@ test('v2 labels are bound to the PDF schedule, including zero initial and a diff
 test('v2 states the actual recurring payment dates, including calendar exceptions and single-payment plans',async()=>{
   const formatDate=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
   const cases=[
-    {frequency:'QUINCENAL',first:'2027-01-17',label:'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',second:'2027-02-02'},
-    {frequency:'SEMANAL',first:'2027-01-04',label:'4 cuotas semanales · Fechas de pago: todos los lunes',second:'2027-01-11'},
-    {frequency:'CATORCENAL',first:'2027-01-02',label:'4 cuotas catorcenales · Fechas de pago: cada 14 días, los sábados',second:'2027-01-16'},
-    {frequency:'MENSUAL',first:'2027-01-31',label:'4 cuotas mensuales · Fechas de pago: día 31 de cada mes (o el último día si el mes es más corto)',second:'2027-02-28'},
-    {frequency:'QUINCENAL',first:'2027-01-02',label:'1 cuota quincenal',single:true},
-    {frequency:'QUINCENAL',first:'2027-01-02',label:'4 cuotas quincenales · Fechas de pago: 2 de enero de 2027 y 2 de febrero de 2027; las demás en el plan adjunto',irregular:true,second:'2027-02-02'},
+    {frequency:'QUINCENAL',first:'2027-01-17',label:'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',general:'Días 02 y 17 de cada mes',message:'los días 02 y 17 de cada mes',second:'2027-02-02'},
+    {frequency:'SEMANAL',first:'2027-01-04',label:'4 cuotas semanales · Fechas de pago: todos los lunes',general:'Todos los lunes',message:'todos los lunes',second:'2027-01-11'},
+    {frequency:'CATORCENAL',first:'2027-01-02',label:'4 cuotas catorcenales · Fechas de pago: cada 14 días, los sábados',general:'Cada 14 días, los sábados',message:'cada 14 días, los sábados',second:'2027-01-16'},
+    {frequency:'MENSUAL',first:'2027-01-31',label:'4 cuotas mensuales · Fechas de pago: día 31 de cada mes (o el último día si el mes es más corto)',general:'El día 31 de cada mes (o el último día si el mes es más corto)',message:'el día 31 de cada mes (o el último día si el mes es más corto)',second:'2027-02-28'},
+    {frequency:'QUINCENAL',first:'2027-01-02',label:'1 cuota quincenal',general:'El 2 de enero de 2027',message:'el 2 de enero de 2027',single:true},
+    {frequency:'QUINCENAL',first:'2027-01-02',label:'4 cuotas quincenales · Fechas de pago: 2 de enero de 2027 y 2 de febrero de 2027; las demás en el plan adjunto',general:'El 2 de enero de 2027 y el 2 de febrero de 2027; las demás en el plan adjunto',message:'el 2 de enero de 2027 y el 2 de febrero de 2027; las demás en el plan adjunto',irregular:true,second:'2027-02-02'},
   ]
   for(const entry of cases){
     const s=source();Object.assign(s.plan,{frecuenciaPago:entry.frequency,fechaPrimerPago:entry.first,fechaProximoPago:entry.first})
@@ -71,6 +72,15 @@ test('v2 states the actual recurring payment dates, including calendar exception
     const body=[s.credit.customerName,...[s.plan.cuotaInicial,s.plan.saldoBaseFinanciado,s.plan.valorCuota].map(v=>currency.format(v)),entry.label,
       currency.format(s.plan.montoCredito),formatDate.format(new Date(entry.first+'T12:00:00Z'))]
     assert.ok(nativeWelcomePlanPayload(proof,{operationKey:'bienvenida:credito:120',phone,body,template:v2},at),entry.label)
+    const reference=s.credit.equipment,plazo=entry.label.split(' · ')[0],costs=[s.plan.cuotaInicial,s.plan.saldoBaseFinanciado,s.plan.valorCuota].map(value=>currency.format(value)),first=formatDate.format(new Date(entry.first+'T12:00:00Z'));
+    const general={...s,welcomeVariant:{kind:'general',allyId:null,reference}},specific={...s,welcomeVariant:{kind:'conectamos',allyId:1,reference}};
+    for(const [routed,template,parameters] of [
+      [general,v3,[s.credit.customerName,reference,'No disponible',...costs,plazo,currency.format(s.plan.montoCredito),entry.general,first]],
+      [specific,con,[s.credit.customerName,entry.message,first,reference,...costs,plazo]],
+    ]){
+      const next=await prepareNativeWelcomePlan(routed,at,render,template);assert.ok(next,entry.message);
+      assert.ok(nativeWelcomePlanPayload(next,{operationKey:'bienvenida:credito:120',phone,body:parameters,template},at),entry.message);
+    }
   }
 })
 
@@ -84,6 +94,78 @@ test('missing summary, changed contractual due date, invalid schedule and revoke
   const legacy=source();delete legacy.plan.cuotaInicial;delete legacy.plan.saldoBaseFinanciado
   assert.ok(await prepareNativeWelcomePlan(legacy,at,render,v1))
 })
+
+function renderedBody(template,body){
+  const content=WELCOME_PLAN_CONTENT[template];
+  return content.body.replace(/\{\{([a-z_]+)\}\}/g,(_,name)=>body[content.names.indexOf(name)]);
+}
+
+test('both V3 layouts use the same canonical plan and operation key with the intended individual sales details',async()=>{
+  const base=source(),reference='iPhone 13 128 GB',imei='000000000000001';
+  base.credit.equipment=reference;
+  const general={...base,welcomeVariant:{kind:'general',allyId:null,reference,imei}},ally={...base,welcomeVariant:{kind:'conectamos',allyId:41,reference}};
+  const costs=[0,400000,143850].map(value=>currency.format(value));
+  const generalBody=[base.credit.customerName,reference,imei,...costs,'4 cuotas quincenales',currency.format(575300),'Días 02 y 17 de cada mes','2 de enero de 2027'];
+  const allyBody=[base.credit.customerName,'los días 02 y 17 de cada mes','2 de enero de 2027',reference,...costs,'4 cuotas quincenales'];
+  const previews=[];
+  for(const [variant,template,body] of [[general,v3,generalBody],[ally,con,allyBody]]){
+    const proof=await prepareNativeWelcomePlan(variant,at,async input=>{previews.push(input);return render()},template);
+    assert.ok(proof);assert.equal(proof.authority.operationKey,'bienvenida:credito:120');
+    assert.ok(validateNativeWelcomePlanAuthority(variant,proof.authority,at));
+    const send={operationKey:'bienvenida:credito:120',phone,body,template};
+    assert.equal(nativeWelcomePlanPayload(proof,send,at).pdf.subarray(0,5).toString(),'%PDF-');
+    assert.equal(nativeWelcomePlanPayload(proof,{...send,template:template===v3?con:v3},at),null);
+    assert.equal(await prepareNativeWelcomePlan(variant,at,render,template===v3?con:v3),null);
+    assert.equal(validateNativeWelcomePlanAuthority(template===v3?ally:general,proof.authority,at),false);
+    const changed=structuredClone(variant);changed.welcomeVariant.allyId=42;
+    assert.equal(validateNativeWelcomePlanAuthority(changed,proof.authority,at),false);
+  }
+  assert.deepEqual(previews[0].plan,previews[1].plan);
+  const generalText=renderedBody(v3,generalBody),allyText=renderedBody(con,allyBody);
+  assert.ok(generalText.includes(`\n\n━━━━━━━━━━━━━━━━\n📋 *RESUMEN DE TU CRÉDITO*\n━━━━━━━━━━━━━━━━\n\n▪️ Referencia: *${reference}*\n▪️ IMEI: *${imei}*\n`));
+  assert.ok(generalText.includes('\n\n📅 *FECHAS DE PAGO*\n\n• Días 02 y 17 de cada mes.\n• Primer vencimiento: *2 de enero de 2027.*\n\n'));
+  assert.ok(allyText.includes('\n\n🗓️ Recuerda que tus fechas de pago son los días 02 y 17 de cada mes.\n*Primer pago:* 2 de enero de 2027\n\n'));
+  assert.ok(allyText.includes(`- *Referencia:* ${reference}\n- *Inicial:* ${costs[0]}\n- *Crédito:* ${costs[1]}\n- *Valor cuota:* ${costs[2]}\n- *Plazo:* 4 cuotas quincenales\n\n`));
+  assert.equal(allyText.includes(imei),false);assert.equal(allyText.includes('*IMEI:*'),false);
+  assert.equal(FINSER_WELCOME_PLAN_BUTTON.text,'APP FINSER PAY');
+});
+
+test('V3 displays availability honestly, rejects invalid reference and IMEI, and validates routing and consent again',async()=>{
+  const base=source();base.welcomeVariant={kind:'general',allyId:2};
+  const proof=await prepareNativeWelcomePlan(base,at,render,v3);assert.ok(proof);
+  const body=[base.credit.customerName,'No disponible','No disponible',...[0,400000,143850].map(value=>currency.format(value)),
+    '4 cuotas quincenales',currency.format(575300),'Días 02 y 17 de cada mes','2 de enero de 2027'];
+  assert.ok(nativeWelcomePlanPayload(proof,{operationKey:'bienvenida:credito:120',phone,body,template:v3},at));
+  assert.equal(validWelcomeEquipmentReference('iPhone 13 128 GB'),true);
+  for(const invalid of ['000000000000001','IMEI 00000-0000000001','<nombre>','iPhone\n13',' iPhone 13 ']){
+    assert.equal(validWelcomeEquipmentReference(invalid),false);
+    const invalidGeneral={...base,credit:{...base.credit,equipment:invalid},welcomeVariant:{kind:'general',allyId:2,reference:invalid}};
+    const invalidAlly={...invalidGeneral,welcomeVariant:{kind:'conectamos',allyId:2,reference:invalid}};
+    assert.equal(await prepareNativeWelcomePlan(invalidGeneral,at,render,v3),null);
+    assert.equal(await prepareNativeWelcomePlan(invalidAlly,at,render,con),null);
+  }
+  for(const tamper of [s=>delete s.welcomeVariant,s=>{s.welcomeVariant.imei='000000000000001'},s=>{s.welcomeVariant.reference=s.credit.equipment},s=>{s.consent.revoked=true},s=>{s.credit.phone='573000000001'}]){
+    const other=structuredClone(base);tamper(other);assert.equal(validateNativeWelcomePlanAuthority(other,proof.authority,at),false);
+  }
+  for(const invalid of ['', '00000000000000', '0000000000000000', 123456789012345]){
+    const other=structuredClone(base);other.welcomeVariant.imei=invalid;
+    assert.equal(await prepareNativeWelcomePlan(other,at,render,v3),null);
+  }
+});
+
+test('historical operation keys block either new layout before source or media work',async()=>{
+  const env={WHATSAPP_AUTOMATIONS_PROVIDER:'meta',WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',
+    WHATSAPP_ATTENTION_PHONE_NUMBER_ID:META_AUTOMATION_SCOPE.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:META_AUTOMATION_SCOPE.wabaId,
+    WHATSAPP_ATTENTION_ACCESS_TOKEN:'synthetic-test-no-network',WHATSAPP_GRAPH_API_VERSION:'v25.0',WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:'true',
+    WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:'true',WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v3,WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:'111111111111111',
+    WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:'222222222222222'};
+  for(const template of [v3,con]){
+    let reads=0;
+    const result=await sendNativeWelcomePlan(120,{existingReservation:async key=>{reads++;assert.equal(key,'bienvenida:credito:120');return 'existing'},
+      loadSource:async()=>assert.fail('read despite prior send'),withAuthoritativeGuard:async()=>assert.fail('network path despite prior send')},{env,template});
+    assert.deepEqual(result,{status:'unknown',code:'WELCOME_PLAN_EXISTING_RESERVATION'});assert.equal(reads,1);
+  }
+});
 
 test('all seven summary terms must match the accepted contract for the same credit',()=>{
   const plan=calculateFrenchAmortization({valorVenta:500000,cuotaInicial:100000,numeroCuotas:4,tasaInteresEa:15,
@@ -135,13 +217,17 @@ test('the contact-only permission proof is short-lived and cannot grant or rende
   assert.equal(validateNativeWelcomePermission(altered,proof,at),false)
 })
 
-test('consent from the later confirmed button authorizes only V2 for the same credit inside the 24-hour window',async()=>{
+test('consent from the later confirmed button authorizes only validated summary formats for the same credit inside the 24-hour window',async()=>{
   const s=source()
   const confirmed=new Date('2026-12-28T02:00:00Z')
   s.consent={...s.consent,purpose:'send-current-credit-plan-once',grantedAt:confirmed.toISOString(),validUntil:'2026-12-29T00:38:00.000Z'}
   s.contact.validUntil=s.consent.validUntil
   assert.ok(await prepareNativeWelcomePlan(s,confirmed,render,v2))
   assert.equal(await prepareNativeWelcomePlan(s,confirmed,render,v1),null)
+  assert.equal(await prepareNativeWelcomePlan(s,confirmed,render,v3),null)
+  assert.equal(await prepareNativeWelcomePlan(s,confirmed,render,con),null)
+  assert.ok(await prepareNativeWelcomePlan({...s,welcomeVariant:{kind:'general',allyId:null}},confirmed,render,v3))
+  assert.ok(await prepareNativeWelcomePlan({...s,welcomeVariant:{kind:'conectamos',allyId:41,reference:s.credit.equipment}},confirmed,render,con))
   const sameSecond=structuredClone(s)
   sameSecond.credit.createdAt='2026-12-28T00:38:00.500Z'
   sameSecond.consent.grantedAt='2026-12-28T00:38:00.000Z'

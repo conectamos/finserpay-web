@@ -180,6 +180,8 @@ export async function resumeWelcomePermissionGrants(options: {env?: MetaAutomati
       const match=operation.exec(row.operationKey), id=match ? Number(match[1]) : 0;
       resumeCursor=row.operationKey;
       if (id>0) {
+        // The permission fingerprint and one-use acceptance belong to the
+        // V2 compatibility flow, even after signed originations switch to V3.
         try { await tryNativeCreditWelcome(id,env,undefined,db,FINSER_WELCOME_PLAN_V2_TEMPLATE,"after-permission"); }
         catch { console.warn("[finser-welcome-permission] Scoped resume unavailable"); }
       }

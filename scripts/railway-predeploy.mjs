@@ -1,3 +1,11 @@
+// Independently pinned welcome-only upgrade. It cannot rerun historical
+// holder, resident, credit or other financial installation paths.
+if (process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT) {
+  const {upgradeWelcomePlanV3Templates}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeWelcomePlanV3Templates(process.env);
+  process.exit(0);
+}
+
 // An independent, exact-commit installation of the immutable holder checklist.
 // Historical release pins and the resident native welcome schema remain untouched.
 const holderAuthorizationReleaseCommit = process.env.FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT;

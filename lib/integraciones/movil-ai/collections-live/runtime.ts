@@ -6,7 +6,7 @@ import {collectionsAccountSummary} from './account-summary'
 import {saraPublicRecovery} from './public-copy'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
-import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
+import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
 
 export const livePath='/api/mfin/collections/live'
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
@@ -217,7 +217,12 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       if(template){
         const {verifyWhatsAppAutomationTemplateReady}=await import('@/lib/whatsapp-automation-meta')
         const plan=await verifyWhatsAppAutomationTemplateReady(template,{env})
-        welcome=plan.ready&&(template!==FINSER_WELCOME_PLAN_V2_TEMPLATE||(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PERMISSION_TEMPLATE,{env})).ready)
+        const requiresPermission=template===FINSER_WELCOME_PLAN_V2_TEMPLATE||template===FINSER_WELCOME_PLAN_V3_TEMPLATE
+        welcome=plan.ready&&(!requiresPermission||(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PERMISSION_TEMPLATE,{env})).ready)
+        if(welcome&&template===FINSER_WELCOME_PLAN_V3_TEMPLATE){
+          welcome=(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_CONECTAMOS_TEMPLATE,{env})).ready
+            &&(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PLAN_V2_TEMPLATE,{env})).ready
+        }
       }
     }catch{/* unavailable */}
     const mode=dispatch?'live':state?.mode==='shadow'?'shadow':'off',ownerLabel=state?.mode==='live'&&match?'movil-exclusive-confirmed':'diana-or-native',dispatcher=dispatch?'finser-resident':'none'

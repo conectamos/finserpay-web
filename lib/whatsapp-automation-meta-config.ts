@@ -43,6 +43,8 @@ export const PRORROGA_ACTIVADA_V3_TEMPLATE_BODY = [
 ].join("\n");
 export const FINSER_WELCOME_PLAN_TEMPLATE = "finser_bienvenida_plan_v1" as const;
 export const FINSER_WELCOME_PLAN_V2_TEMPLATE = "finser_bienvenida_plan_v2" as const;
+export const FINSER_WELCOME_PLAN_V3_TEMPLATE = "finser_bienvenida_plan_v4" as const;
+export const FINSER_WELCOME_CONECTAMOS_TEMPLATE = "finser_bienvenida_conectamos_v1" as const;
 export const FINSER_WELCOME_PERMISSION_TEMPLATE = "finser_permiso_plan_v1" as const;
 export const FINSER_WELCOME_PERMISSION_META_ID = "2338416367053944";
 export const FINSER_WELCOME_PLAN_V2_META_ID = "2020158952294000";
@@ -52,13 +54,26 @@ export const FINSER_WELCOME_PERMISSION_BODY = [
   "Puedes elegir una opción.",
 ].join("\n");
 export const FINSER_WELCOME_PERMISSION_BUTTONS = ["SÍ, ENVIAR MI PLAN", "NO, GRACIAS"] as const;
-export type WelcomePlanTemplate = typeof FINSER_WELCOME_PLAN_TEMPLATE | typeof FINSER_WELCOME_PLAN_V2_TEMPLATE;
-export function isWelcomePlanTemplate(value: unknown): value is WelcomePlanTemplate {
-  return value === FINSER_WELCOME_PLAN_TEMPLATE || value === FINSER_WELCOME_PLAN_V2_TEMPLATE;
+export type WelcomePlanTemplate = typeof FINSER_WELCOME_PLAN_TEMPLATE | typeof FINSER_WELCOME_PLAN_V2_TEMPLATE | typeof FINSER_WELCOME_PLAN_V3_TEMPLATE | typeof FINSER_WELCOME_CONECTAMOS_TEMPLATE;
+export function isWelcomePlanV3Template(value: unknown): value is typeof FINSER_WELCOME_PLAN_V3_TEMPLATE | typeof FINSER_WELCOME_CONECTAMOS_TEMPLATE {
+  return value === FINSER_WELCOME_PLAN_V3_TEMPLATE || value === FINSER_WELCOME_CONECTAMOS_TEMPLATE;
 }
-export function selectedWelcomePlanTemplate(env: MetaAutomationEnv): WelcomePlanTemplate | null {
+export function isWelcomePlanSummaryTemplate(value: unknown): value is Exclude<WelcomePlanTemplate, typeof FINSER_WELCOME_PLAN_TEMPLATE> {
+  return value === FINSER_WELCOME_PLAN_V2_TEMPLATE || isWelcomePlanV3Template(value);
+}
+export function isWelcomePlanTemplate(value: unknown): value is WelcomePlanTemplate {
+  return value === FINSER_WELCOME_PLAN_TEMPLATE || isWelcomePlanSummaryTemplate(value);
+}
+export function selectedWelcomePlanTemplate(env: MetaAutomationEnv): Exclude<WelcomePlanTemplate, typeof FINSER_WELCOME_CONECTAMOS_TEMPLATE> | null {
   const value = env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE ?? FINSER_WELCOME_PLAN_TEMPLATE;
-  return isWelcomePlanTemplate(value) ? value : null;
+  return value === FINSER_WELCOME_PLAN_TEMPLATE || value === FINSER_WELCOME_PLAN_V2_TEMPLATE || value === FINSER_WELCOME_PLAN_V3_TEMPLATE ? value : null;
+}
+/** New IDs are deployment-pinned only after reviewing the exact approved Meta definitions. */
+export function welcomePlanMetaId(template: WelcomePlanTemplate, env: MetaAutomationEnv): string | null {
+  if (template === FINSER_WELCOME_PLAN_V2_TEMPLATE) return FINSER_WELCOME_PLAN_V2_META_ID;
+  const value = template === FINSER_WELCOME_PLAN_V3_TEMPLATE ? env.WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID
+    : template === FINSER_WELCOME_CONECTAMOS_TEMPLATE ? env.WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID : undefined;
+  return typeof value === "string" && /^[1-9]\d{4,29}$/.test(value) && ![FINSER_WELCOME_PLAN_V2_META_ID,FINSER_WELCOME_PERMISSION_META_ID].includes(value) ? value : null;
 }
 export const FINSER_WELCOME_PLAN_NAMES = ["nombre","cantidad_cuotas","frecuencia","valor_primera_cuota","primer_vencimiento"] as const;
 export const FINSER_WELCOME_PLAN_BODY = [
@@ -78,14 +93,45 @@ export const FINSER_WELCOME_PLAN_V2_BODY = [
   "Puedes pagar por Bre-B con la llave 902052909 de FINSER PAY, desde la APP FINSER PAY o en Efecty con el convenio 113950 y tu cédula como referencia.", "",
   "Si tienes preguntas, escríbenos por este chat.",
 ].join("\n");
+export const FINSER_WELCOME_PLAN_V3_NAMES = ["nombre","referencia","imei","inicial","valor_credito","valor_cuota","plazo","total_pagar","fechas_pago","primer_vencimiento"] as const;
+export const FINSER_WELCOME_PLAN_V3_BODY = [
+  "💚 *¡BIENVENIDO A FINSER PAY!*", "",
+  "Hola, *{{nombre}}* 👋", "",
+  "¡Tu crédito ya está activo! Gracias por confiar en nosotros. Adjuntamos tu plan de pagos para que puedas consultar tus próximas cuotas.", "",
+  "━━━━━━━━━━━━━━━━", "📋 *RESUMEN DE TU CRÉDITO*", "━━━━━━━━━━━━━━━━", "",
+  "▪️ Referencia: *{{referencia}}*", "▪️ IMEI: *{{imei}}*",
+  "▪️ Cuota inicial: *{{inicial}}*", "▪️ Valor del crédito: *{{valor_credito}}*", "▪️ Valor de la cuota: *{{valor_cuota}}*",
+  "▪️ Plazo: *{{plazo}}*", "▪️ Total a pagar en cuotas: *{{total_pagar}}*", "",
+  "📅 *FECHAS DE PAGO*", "",
+  "• {{fechas_pago}}.", "• Primer vencimiento: *{{primer_vencimiento}}.*", "",
+  "━━━━━━━━━━━━━━━━", "💳 *MEDIOS DE PAGO*", "━━━━━━━━━━━━━━━━", "",
+  "🟣 *Bre-B*", "Llave: 902052909", "Titular: FINSER PAY", "",
+  "🟡 *Efecty*", "Convenio: 113950", "Referencia: Tu número de cédula.", "",
+  "💬 Si tienes alguna pregunta, estamos para ayudarte a través de este chat.", "",
+  "*FINSER PAY* 💚", "Innovación Financiera",
+].join("\n");
+export const FINSER_WELCOME_CONECTAMOS_NAMES = ["nombre","fechas_pago","primer_vencimiento","referencia","inicial","valor_credito","valor_cuota","plazo"] as const;
+export const FINSER_WELCOME_CONECTAMOS_BODY = [
+  "👋 ¡Hola {{nombre}}!", "",
+  "¡Bienvenido a FINSER PAY! Gracias por confiar en nosotros para financiar tu nuevo celular. Nos alegra acompañarte en esta compra.", "",
+  "🗓️ Recuerda que tus fechas de pago son {{fechas_pago}}.", "*Primer pago:* {{primer_vencimiento}}", "",
+  "- *Referencia:* {{referencia}}", "- *Inicial:* {{inicial}}", "- *Crédito:* {{valor_credito}}",
+  "- *Valor cuota:* {{valor_cuota}}", "- *Plazo:* {{plazo}}", "",
+  "Desde el botón APP FINSER PAY puedes consultar tu crédito y realizar tus pagos. También puedes pagar en Efecty, convenio 113950, usando tu número de cédula como referencia.", "",
+  "Si necesitas ayuda, escríbenos por este chat. ¡Disfruta tu nuevo celular!",
+].join("\n");
 export const WELCOME_PLAN_CONTENT = {
   [FINSER_WELCOME_PLAN_TEMPLATE]: { body: FINSER_WELCOME_PLAN_BODY, names: FINSER_WELCOME_PLAN_NAMES },
   [FINSER_WELCOME_PLAN_V2_TEMPLATE]: { body: FINSER_WELCOME_PLAN_V2_BODY, names: FINSER_WELCOME_PLAN_V2_NAMES },
+  [FINSER_WELCOME_PLAN_V3_TEMPLATE]: { body: FINSER_WELCOME_PLAN_V3_BODY, names: FINSER_WELCOME_PLAN_V3_NAMES },
+  [FINSER_WELCOME_CONECTAMOS_TEMPLATE]: { body: FINSER_WELCOME_CONECTAMOS_BODY, names: FINSER_WELCOME_CONECTAMOS_NAMES },
 } as const;
 export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bienvenida: { language: "es", parameters: 1, imageEnv: null },
   [FINSER_WELCOME_PLAN_TEMPLATE]: { language: "es", parameters: 5, imageEnv: null },
   [FINSER_WELCOME_PLAN_V2_TEMPLATE]: { language: "es", parameters: FINSER_WELCOME_PLAN_V2_NAMES.length, imageEnv: null },
+  [FINSER_WELCOME_PLAN_V3_TEMPLATE]: { language: "es", parameters: FINSER_WELCOME_PLAN_V3_NAMES.length, imageEnv: null },
+  [FINSER_WELCOME_CONECTAMOS_TEMPLATE]: { language: "es", parameters: FINSER_WELCOME_CONECTAMOS_NAMES.length, imageEnv: null },
   [FINSER_WELCOME_PERMISSION_TEMPLATE]: { language: "es", parameters: 0, imageEnv: null },
   "1_dia_falta": { language: "es", parameters: 2, imageEnv: null },
   hoyvence: { language: "es", parameters: 2, imageEnv: null },
@@ -119,8 +165,15 @@ export function isMetaAutomationConfigured(env: MetaAutomationEnv = process.env,
     || !env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()) return false;
   if (isWelcomePlanTemplate(template) || template === FINSER_WELCOME_PERMISSION_TEMPLATE) {
     const requiredVersion = template === FINSER_WELCOME_PERMISSION_TEMPLATE ? FINSER_WELCOME_PLAN_V2_TEMPLATE : template;
-    if (requiredVersion !== selectedWelcomePlanTemplate(env) || env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED !== "true"
+    const selected = selectedWelcomePlanTemplate(env);
+    const selectedMatches = selected === FINSER_WELCOME_PLAN_V3_TEMPLATE ? isWelcomePlanSummaryTemplate(requiredVersion) : requiredVersion === selected;
+    if (!selectedMatches || env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED !== "true"
       || env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED !== "true") return false;
+    if (isWelcomePlanV3Template(template)) {
+      const generalId = welcomePlanMetaId(FINSER_WELCOME_PLAN_V3_TEMPLATE, env);
+      const allyId = welcomePlanMetaId(FINSER_WELCOME_CONECTAMOS_TEMPLATE, env);
+      if (!generalId || !allyId || generalId === allyId) return false;
+    }
   }
   const imageEnv = template && META_AUTOMATION_TEMPLATES[template]?.imageEnv;
   return !imageEnv || Boolean(template && metaAutomationHeaderUrl(env[imageEnv] || "",template));
