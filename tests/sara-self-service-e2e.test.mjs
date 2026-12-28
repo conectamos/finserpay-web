@@ -61,10 +61,12 @@ test('Sara laboratory: payment and general extension guidance for anyone; accoun
     assert.equal(credit.cuotasPendientes,2)
     assert.equal(credit.saldoPendiente,200000)
     assert.equal(credit.capitalLiquidacion,160000)
-    const reply=collectionsAccountSummary([credit],authorized.contactAccess).replaceAll('\u00a0',' ')
+    const reply=collectionsAccountSummary([credit],authorized.contactAccess,'balance').replaceAll('\u00a0',' ')
     assert.match(reply,/200\.000/)
     assert.match(reply,/160\.000/)
-    assert.equal(/últimos 3 recibos/.test(reply),authorized.contactAccess==='primary')
+    assert.doesNotMatch(reply,/recibos|LAB-/)
+    const history=collectionsAccountSummary([credit],authorized.contactAccess,'payment-history')
+    assert.equal(/últimos 3 recibos/.test(history),authorized.contactAccess==='primary')
   }
   assert.equal(primary.canExtend,true)
   assert.equal(extra.canExtend,true)
@@ -100,13 +102,13 @@ test('Sara laboratory: authorized credit list and registered device restriction,
   const [template]=primary.credits
   const listed=await safeReader({...primary,credits:Array.from({length:4},(_,index)=>({...template,id:index+1,folio:`LAB-CREDITO-00${index+1}`}))})
   assert.equal(listed.status,'ready')
-  const listReply=collectionsAccountSummary(listed.context.source.creditos,'primary')
+  const listReply=collectionsAccountSummary(listed.context.source.creditos,'primary','credit-list')
   assert.match(listReply,/figuran 4 créditos/)
   for(let index=1;index<=4;index++)assert.match(listReply,new RegExp(`LAB-CREDITO-00${index}`))
   assert.equal((await safeReader({...primary,credits:primary.credits.concat({...template,id:2,folio:'LAB-OTHER'}),alternateGrantRef:grant,alternateCanExtend:true})).status,'blocked')
   const large=await safeReader({...primary,credits:Array.from({length:50},(_,index)=>({...template,id:index+1,folio:`LAB-CREDITO-${String(index+1).padStart(3,'0')}-${'A'.repeat(45)}`}))})
   assert.equal(large.status,'ready')
-  const short=collectionsAccountSummary(large.context.source.creditos,'primary')
+  const short=collectionsAccountSummary(large.context.source.creditos,'primary','credit-list')
   assert.ok(short.length<=2000)
   assert.match(short,/figuran 50 créditos/)
   const shown=(short.match(/LAB-CREDITO-/g)||[]).length
@@ -124,4 +126,35 @@ test('Sara laboratory: authorized credit list and registered device restriction,
   assert.match(collectionsAccountSummary(unknown.context.source.creditos,'primary'),/no permite confirmar/)
   const malformed=await safeReader({...deviceBundle,credits:[{...template,deviceLock:{mora:'true',robo:false}}]})
   assert.equal(malformed.status,'blocked')
+})
+
+test('Sara laboratory: verified balance topics are specific and never accepted from an unbound or document request',async()=>{
+  const bundle=balanceFixture()
+  const examples={
+    'installment-count':/Te quedan 2 cuotas pendientes\.$/,
+    payoff:/Puedes terminar de pagar tu crédito hoy con \$\s?160\.000/,
+    'next-payment':/Tu próxima cuota es de \$\s?100\.000 y vence el /,
+    'payment-history':/Tu último pago fue de \$\s?100\.000 el 26 de diciembre de 2026/,
+    balance:/Te quedan 2 cuotas pendientes por un total de \$\s?200\.000/,
+    status:/Tu crédito está al día\.$/,
+    'credit-list':/Tienes 1 crédito registrado, al día\.$/,
+  }
+  const digests=[]
+  for(const [topic,pattern] of Object.entries(examples)){
+    const result=await safeReader({...bundle,supportTopic:topic})
+    assert.equal(result.status,'ready',topic)
+    assert.equal(result.supportTopic,topic)
+    digests.push(result.context.source.sourceDigest)
+    const reply=collectionsAccountSummary(result.context.source.creditos,result.contactAccess,result.supportTopic)
+    assert.match(reply,pattern)
+    assert.doesNotMatch(reply,/LAB-CREDITO|folio/)
+    assert.ok(reply.split('\n').length<=3)
+  }
+  assert.equal(new Set(digests).size,digests.length)
+  assert.equal((await safeReader({...bundle,supportTopic:'unknown'})).status,'blocked')
+  assert.equal((await safeReader({...bundle,supportTopic:'balance',nativeDigest:undefined})).status,'blocked')
+  assert.equal((await safeReader({...bundle,supportTopic:'payoff',intent:'receipt'})).status,'blocked')
+  const legacy=await safeReader(bundle)
+  assert.equal(legacy.supportTopic,null)
+  assert.match(collectionsAccountSummary(legacy.context.source.creditos,legacy.contactAccess,legacy.supportTopic),/200\.000/)
 })

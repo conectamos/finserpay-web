@@ -130,12 +130,12 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           }
           prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
         }
-        if(extensions&&credit.canExtend){
+        if(extensions&&credit.canExtend&&credit.supportTopic===null){
           let reply:string|null
           try{reply=await extension(owner,row.inbound_id,false)}catch{continue}
           if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
         }
-        const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess)
+        const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess,credit.supportTopic)
         if(!reply)continue
         prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
       }
@@ -154,8 +154,8 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false) as {inbound_id:string}[]
       for(const row of rows){
         try{
-        const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
-        if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance')await extension(owner,row.inbound_id,true)
+          const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
+          if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance'&&verified.supportTopic===null)await extension(owner,row.inbound_id,true)
         }catch{continue}
       }
     },

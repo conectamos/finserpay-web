@@ -75,6 +75,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-public-info.mjs \
   /app/scripts/movil-ai-mfin/sara-device-state.mjs \
   /app/scripts/movil-ai-mfin/sara-natural-language.mjs \
+  /app/scripts/movil-ai-mfin/sara-question-topics.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \

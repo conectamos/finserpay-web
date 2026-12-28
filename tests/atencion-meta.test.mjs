@@ -808,3 +808,23 @@ test("Sara sends native menus once with no identity data in button IDs",async()=
  assert.ok(payload.interactive.action.buttons.every((x,i)=>x.reply.id==="sara."+input.attemptId+"."+i&&x.reply.title.length<=20));
  }
 });
+
+test("Sara renders only the offered days and the specific commitment as native WhatsApp replies",async()=>{
+ const {saraExtensionOffer,saraExtensionCommitment}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-extension-copy.ts');
+ const one={days:1,expiresOn:'2026-10-03',promiseAmount:107800};
+ const two={days:2,expiresOn:'2026-10-04',promiseAmount:107800};
+ for(const [body,labels] of [
+   [saraExtensionOffer(7,'FC-77','2026-10-02',[one,two]),['PRÓRROGA 1 DÍA','PRÓRROGA 2 DÍAS']],
+   [saraExtensionOffer(7,'FC-77','2026-10-02',[two]),['PRÓRROGA 2 DÍAS']],
+   [saraExtensionCommitment(7,'FC-77',one),['CONFIRMAR PRÓRROGA']],
+ ]){
+   const mock=transportMock();let claims=0;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:'*Sara · FINSER PAY:*\n'+body},async()=>{claims++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(claims,1);
+   assert.equal(payload.type,'interactive');
+   assert.match(payload.interactive.body.text,/\$107\.800/);
+   assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),labels);
+   assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.id),labels.map((_,i)=>'sara.'+input.attemptId+'.'+i));
+ }
+});

@@ -18,6 +18,8 @@ export async function testSaraDeviceState({db,bundle,owner,row}) {
     await installSaraDeviceState(db)
     const {testSaraNaturalLanguage}=await import('./sara-natural-language-fixture.mjs')
     await testSaraNaturalLanguage({db,owner,row,bundle})
+    const {testSaraQuestionTopics}=await import('./sara-question-topics-fixture.mjs')
+    await testSaraQuestionTopics({db,owner,row,bundle})
     const scope=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
     const turn=[...scope,row(10)]
     const digest=async()=>(await db.query('SELECT movil_collections_identity.source_digest($1,$2,$3,$4) AS d',turn)).rows[0].d

@@ -1,53 +1,76 @@
-import type {CreditProjection} from './credit-context'
+import type {BalanceSupportTopic,CreditProjection} from './credit-context'
 
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
-function describeCollectionsAccount(item:CreditProjection){
-  if(item.deviceLock){
-    const {mora,robo}=item.deviceLock
-    const reasons=[mora===true?'mora':'',robo===true?'robo':''].filter(Boolean)
-    const status=reasons.length?`FINSER PAY registra un bloqueo por ${reasons.join(' y ')}.`:mora===false&&robo===false?'En FINSER PAY no figura un bloqueo por mora ni por robo.':'El registro de FINSER PAY no permite confirmar el estado de bloqueo.'
-    return `Crédito ${item.folio}. ${status} El estado del teléfono en tiempo real puede variar.`
-  }
-  let payment='Todavía no figuran abonos registrados.'
-  if(item.ultimoAbono){
-    const last=item.ultimoAbono
-    if(item.pagos.length===1)payment=`El último abono registrado fue de ${cop.format(last.valor)} el ${last.fecha}. En total figura 1 abono.`
-    else payment=`Figuran ${item.pagos.length} abonos. Los más recientes son: ${item.ultimosAbonos.map(p=>cop.format(p.valor)+' el '+p.fecha).join(', ')}.`
-  }
-  if(item.estado==='PAGADO')return `Tu crédito ${item.folio} está pagado. Tu saldo pendiente es ${cop.format(0)}. ${payment}`
-  const remaining=item.cuotasPendientes===1?'Te queda 1 cuota':`Te quedan ${item.cuotasPendientes} cuotas`
-  const installment=cop.format(item.valorCuotaPendiente)
-  const due=item.estado==='MORA'
-    ? `Tienes ${item.cuotasVencidas===1?'1 cuota vencida':item.cuotasVencidas+' cuotas vencidas'} por ${cop.format(item.saldoVencido)}. Tu primera cuota pendiente es de ${installment}, con vencimiento el ${item.fechaVencimiento}.`
-    : `Estás al día. Tu próxima cuota es de ${installment} y vence el ${item.fechaVencimiento}.`
-  const payoff=item.capitalLiquidacion===null?'La liquidación anticipada no está disponible en el portal para este crédito.'
-    :`Para liquidar hoy, el saldo a capital que muestra FINSER PAY es ${cop.format(item.capitalLiquidacion)}. Puedes pagarlo con «Liquidar crédito» en el portal.`
-  return `Crédito ${item.folio}. ${remaining} por un total de ${cop.format(item.saldoPendiente)}. ${due}\n${payment}\n${payoff}`
+const dates=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
+const portal='Portal de clientes: https://finserpay.com/clientes.'
+const spanishDate=(date:string)=>dates.format(new Date(date+'T00:00:00Z'))
+const remaining=(count:number)=>count===0?'No tienes cuotas pendientes':count===1?'Te queda 1 cuota pendiente':`Te quedan ${count} cuotas pendientes`
+const creditStatus=(item:CreditProjection)=>item.estado==='MORA'?'en mora':item.estado==='PAGADO'?'pagado':'al día'
+
+function deviceStatus(item:CreditProjection){
+  const lock=item.deviceLock
+  if(!lock)return null
+  const reasons=[lock.mora===true?'mora':'',lock.robo===true?'robo':''].filter(Boolean)
+  if(reasons.length)return `FINSER PAY registra un bloqueo por ${reasons.join(' y ')}.`
+  if(lock.mora===false&&lock.robo===false)return 'En FINSER PAY no figura un bloqueo por mora ni por robo.'
+  return 'El registro de FINSER PAY no permite confirmar el estado de bloqueo.'
 }
 
-export function collectionsAccountSummary(records:CreditProjection[],contact:'primary'|'additional'){
+function describeCollectionsAccount(item:CreditProjection,topic:BalanceSupportTopic):string|null{
+  switch(topic){
+    case 'installment-count':
+      return remaining(item.cuotasPendientes)+'.'
+    case 'payoff':
+      if(item.estado==='PAGADO')return 'Tu crédito ya está pagado.'
+      return item.capitalLiquidacion===null?'Por ahora no está disponible la liquidación anticipada de tu crédito.':`Puedes terminar de pagar tu crédito hoy con ${cop.format(item.capitalLiquidacion)}.`
+    case 'next-payment':
+      if(item.estado==='PAGADO')return 'Tu crédito está pagado. No tienes cuotas pendientes.'
+      if(!item.fechaVencimiento)return 'Por ahora no figura una próxima fecha de pago.'
+      return item.estado==='MORA'
+        ?`Tu cuota pendiente de ${cop.format(item.valorCuotaPendiente)} venció el ${spanishDate(item.fechaVencimiento)}.`
+        :`Tu próxima cuota es de ${cop.format(item.valorCuotaPendiente)} y vence el ${spanishDate(item.fechaVencimiento)}.`
+    case 'payment-history':
+      if(!item.ultimoAbono)return 'Todavía no figuran pagos registrados.'
+      if(item.pagos.length===1)return `Tu último pago fue de ${cop.format(item.ultimoAbono.valor)} el ${spanishDate(item.ultimoAbono.fecha)}.`
+      return `Tienes ${item.pagos.length} pagos registrados. Los últimos ${item.ultimosAbonos.length}: ${item.ultimosAbonos.map(p=>cop.format(p.valor)+' el '+spanishDate(p.fecha)).join(', ')}.`
+    case 'status':
+      return item.estado==='MORA'?`Tienes ${item.cuotasVencidas===1?'1 cuota vencida':item.cuotasVencidas+' cuotas vencidas'} por ${cop.format(item.saldoVencido)}.`:`Tu crédito está ${creditStatus(item)}.`
+    case 'credit-list':
+      return creditStatus(item)+'.'
+    case 'device-lock':
+      return deviceStatus(item)
+    case 'balance': {
+      if(item.estado==='PAGADO')return `Tu crédito está pagado. Tu saldo pendiente es de ${cop.format(0)}.`
+      const saldo=`${remaining(item.cuotasPendientes)} por un total de ${cop.format(item.saldoPendiente)}.`
+      return item.capitalLiquidacion===null?saldo:saldo+` También puedes liquidarlo hoy por ${cop.format(item.capitalLiquidacion)}.`
+    }
+  }
+}
+
+/** The topic is obtained from the current authorized FINSER turn. A legacy
+ * balance enquiry without a topic still receives a concise balance response. */
+export function collectionsAccountSummary(records:CreditProjection[],contact:'primary'|'additional',supportTopic:BalanceSupportTopic|null=null){
   if(!records.length)return null
-  if(records.some(item=>item.deviceLock!==null)&&contact!=='primary')return null
-  const portal='Portal de clientes: https://finserpay.com/clientes.'
-  const offer=contact==='primary'&&records.length===1&&!records[0].deviceLock&&records[0].pagos.length>0?' Si necesitas tus comprobantes, escríbeme «Mis últimos 3 recibos».':''
-  if(records.length<=3){
-    const details=records.map(describeCollectionsAccount).join('\n\n')+'\n'+portal+offer
-    if(details.length<=2000)return details
+  const topic=supportTopic??(records.some(item=>item.deviceLock!==null)?'device-lock':'balance')
+  if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
+  if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null
+  const descriptions=records.map(item=>describeCollectionsAccount(item,topic))
+  if(descriptions.some(item=>item===null))return null
+  const footer=topic==='device-lock'?'El estado del teléfono en tiempo real puede variar.':
+    topic==='payoff'&&records.some(item=>item.capitalLiquidacion!==null)?'En https://finserpay.com/clientes puedes elegir «Liquidar crédito».':
+    topic==='payment-history'&&contact==='primary'&&records.length===1&&records[0].pagos.length>0?'Si quieres, te envío los últimos 3 recibos.':''
+  if(records.length===1){
+    const reply=topic==='credit-list'
+      ?contact==='primary'?`Tienes 1 crédito registrado, ${creditStatus(records[0])}.`:`El crédito que puedes consultar está ${creditStatus(records[0])}.`
+      :descriptions[0]!
+    return [reply,footer].filter(Boolean).join('\n')
   }
   const heading=`En FINSER PAY figuran ${records.length} créditos.`
-  const lines=records.map(item=>{
-    if(item.deviceLock){
-      const {mora,robo}=item.deviceLock
-      const flags=[mora===true?'mora':'',robo===true?'robo':''].filter(Boolean)
-      return item.folio+': '+(flags.length?'bloqueo registrado por '+flags.join(' y '):mora===false&&robo===false?'sin bloqueo por mora o robo registrado':'estado de bloqueo sin confirmar')+'.'
-    }
-    const status=item.estado==='MORA'?'en mora':item.estado==='PAGADO'?'pagado':'al día'
-    return `${item.folio}: ${status}, ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota pendiente':'cuotas pendientes'}, saldo ${cop.format(item.saldoPendiente)}.`
-  })
-  const full=[heading,...lines,portal].join('\n')
+  const lines=records.map((item,index)=>`${item.folio}: ${descriptions[index]}`)
+  const full=[heading,...lines,footer].filter(Boolean).join('\n')
   if(full.length<=2000)return full
   let text=heading,count=0
-  const tail=(left:number)=>`\nQuedan ${left} créditos por mostrar.\n${portal}`
+  const tail=(left:number)=>'\n'+[ `Quedan ${left} créditos por mostrar.`,footer,portal].filter(Boolean).join('\n')
   for(const line of lines){
     if(text.length+1+line.length+tail(lines.length-count-1).length>2000)break
     text+='\n'+line;count++

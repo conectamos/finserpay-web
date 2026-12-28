@@ -299,6 +299,7 @@ async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conver
 }
 
 import {saraExtensionOptions,validateSaraExtension} from './integraciones/movil-ai/collections-live/sara-extension'
+import {saraExtensionOffer,saraExtensionCommitment,saraExtensionApproved} from './integraciones/movil-ai/collections-live/sara-extension-copy'
 import type {OwnerContext} from './integraciones/movil-ai/collections-live/executor'
 
 // Only resident dispatch may commit. No phone, amount, date or credit ID
@@ -323,7 +324,10 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
   if(!turn?.body)return null
   const body=turn.body.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
   const confirm=/^confirmo prorroga ([12]) dias? por ([0-9]+) el (\d{4}-\d{2}-\d{2})$/.exec(body)
-  if(!confirm&&!turn.isRequest)return null
+  const select=/^(?:prorroga )?([12])(?: dias?)?$/.exec(body)
+  const buttonConfirmation=body==='confirmar prorroga'||body==='si'
+  const menuAction=select!==null||buttonConfirmation
+  if(!confirm&&!turn.isRequest&&!menuAction)return null
   const [profile]=await db.$queryRawUnsafe<{id:number;nombre:string}[]>(`SELECT u.id,u.nombre FROM "Usuario" u JOIN "Rol" r ON r.id=u."rolId"
     JOIN "Sede" s ON s.id=u."sedeId" JOIN "Aliado" a ON a.id=s."aliadoId"
     WHERE u.usuario='svc_sara_prorroga' AND u.activo=false AND u."claveHash"='!NO_LOGIN!' AND r.nombre='SYSTEM_SARA_EXTENSION'
@@ -336,25 +340,41 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
    WHERE "creditoId"=$1 AND status IN ('APPROVED','PENDING') AND (status='PENDING' OR "expiresOn" IS NULL OR "expiresOn">=$2::date) FOR UPDATE`,credit.id,colombiaDateKey(now()))
   const [done]=await db.$queryRawUnsafe<{expires:string}[]>(`SELECT r."expiresOn"::text expires FROM "CreditMoraExceptionRequest" r
     WHERE r."creditoId"=$1 AND r."createdByUserId"=$2 AND r."createIdempotencyKey"=$3::uuid AND r.status='APPROVED'`,credit.id,actor.userId,inbound)
-  if(done)return {text:'Tu prórroga quedó aprobada hasta el '+done.expires+'. Recuerda realizar el pago antes de que termine ese día.'}
+  if(done)return {text:saraExtensionApproved(done.expires)}
   const plan={...credit,abonos:await payments(db,[credit.id],true)}
   const extension={...extensionEligibility(plan,prior[0]||null,now()),compliance:await readMoraProrrogaCompliance(db,credit.id,now())}
   const fin:AttentionFinancial={version:c.version,blockedReason:null,credits:[{id:credit.id,number:credit.folio,state:financialPlan(plan,now())?.estadoPago==='MORA'?'EN_MORA':'AL_DIA',extension,lastPayment:null}]}
   const choices=saraExtensionOptions(fin,credit.id,now()).filter(x=>Number.isSafeInteger(x.promiseAmount))
   if(!choices.length)return {text:'En este momento FINSER no habilita una prórroga de uno o dos días para esta cuota. Puedes revisar tu crédito en https://finserpay.com/clientes.'}
   const phrase=(x:typeof choices[number])=>'Confirmo prórroga '+x.days+(x.days===1?' día':' días')+' por '+x.promiseAmount+' el '+x.expiresOn
-  const offer='Tu cuota '+extension.installmentNumber+' del crédito '+credit.folio+' vence el '+extension.dueDate+'. Si puedes comprometerte a pagar el valor indicado, responde con una de estas frases exactas:\n'+choices.map(phrase).join('\n')+'\nLa prórroga solo queda aprobada cuando recibas la confirmación.'
-  if(!confirm||!turn.direct)return {text:offer}
-  const choice=choices.find(x=>x.days===Number(confirm[1])&&x.expiresOn===confirm[3]&&String(x.promiseAmount)===confirm[2])
-  const [previous]=await db.$queryRawUnsafe<{text:string}[]>(`SELECT o.text FROM movil_collections_live.turn t JOIN "AttentionMetaOutbox" o ON o.id=t.outbox_id
-   WHERE t.conversation_id=$1::uuid AND t.scope_ref=$2 AND t.owner_revision=$3 AND t.action_kind='balance'
+  const installment=choices[0].installmentNumber
+  const offer=saraExtensionOffer(installment,credit.folio,choices[0].installmentDueDate,choices)
+  if((!confirm&&!menuAction)||!turn.direct)return {text:offer}
+  const [previous]=await db.$queryRawUnsafe<{id:string;text:string}[]>(`SELECT o.id,o.text FROM movil_collections_live.turn t JOIN "AttentionMetaOutbox" o ON o.id=t.outbox_id
+   WHERE t.conversation_id=$1::uuid AND t.scope_ref=$2 AND t.owner_revision=$3 AND t.action_kind='balance' AND t.proof_digest=$6
+   AND o."conversationId"=t.conversation_id AND o."actorKey"='SYSTEM_MOVIL'
    AND o.status IN ('delivered','read') AND o."acceptedAt" BETWEEN $4::timestamptz-interval '10 minutes' AND $4::timestamptz
    AND o."acceptedAt">clock_timestamp()-interval '10 minutes'
    AND NOT EXISTS(SELECT FROM "AttentionMessage" m WHERE m."conversationId"=$1::uuid AND m."sentAt">o."acceptedAt" AND m.id<>$5::uuid AND m.id<>o."messageId")
    ${turn.grantRef ? `AND EXISTS (SELECT FROM movil_collections_identity.additional_whatsapp g JOIN "AttentionMessage" origin ON origin.id=t.inbound_id
-     WHERE g.grant_id=$6::uuid AND g.revoked_at IS NULL AND g.can_extend AND origin."sentAt">=g.granted_at)` : ''}
-   ORDER BY o."acceptedAt" DESC LIMIT 1`,c.id,owner.scopeRef,owner.ownerRevision,turn.sent,inbound,...(turn.grantRef?[turn.grantRef]:[]))
-  if(!choice||previous?.text!==offer)return {text:offer}
+     WHERE g.grant_id=$7::uuid AND g.revoked_at IS NULL AND g.can_extend AND origin."sentAt">=g.granted_at)` : ''}
+   ORDER BY o."acceptedAt" DESC LIMIT 1`,c.id,owner.scopeRef,owner.ownerRevision,turn.sent,inbound,owner.proofDigest,...(turn.grantRef?[turn.grantRef]:[]))
+  let choice:typeof choices[number]|undefined
+  if(menuAction){
+    const [context]=await db.$queryRawUnsafe<{parent:string|null}[]>(`SELECT movil_collections_live.extension_button_parent($1,$2,$3,$4::uuid) AS parent`,...args)
+    if(!previous||previous.id!==context?.parent)return {text:offer}
+    if(select){
+      const selected=choices.find(option=>option.days===Number(select[1]))
+      return {text:selected&&previous.text===offer?saraExtensionCommitment(installment,credit.folio,selected):offer}
+    }
+    choice=choices.find(option=>previous.text===saraExtensionCommitment(installment,credit.folio,option))
+  }else if(confirm){
+    // An offer delivered before the menu release may still be within its original ten-minute window.
+    const legacyOffer='Tu cuota '+extension.installmentNumber+' del crédito '+credit.folio+' vence el '+extension.dueDate+'. Si puedes comprometerte a pagar el valor indicado, responde con una de estas frases exactas:\n'+choices.map(phrase).join('\n')+'\nLa prórroga solo queda aprobada cuando recibas la confirmación.'
+    if(previous?.text===legacyOffer||previous?.text===offer)
+      choice=choices.find(option=>option.days===Number(confirm[1])&&option.expiresOn===confirm[3]&&String(option.promiseAmount)===confirm[2])
+  }
+  if(!choice)return {text:offer}
   if(!commit)return {text:'La solicitud está pendiente de verificación. Aún no hay una prórroga confirmada.'}
   const input=validateSaraExtension(fin,{creditId:credit.id,days:choice.days,version:c.version,requestId:inbound,
     installmentNumber:choice.installmentNumber,installmentDueDate:choice.installmentDueDate,promiseAmount:choice.promiseAmount,promiseDate:choice.expiresOn,

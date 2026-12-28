@@ -1,6 +1,7 @@
 import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
+import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
 import { isMetaBusinessUserId, isMetaRecipient, metaRecipientPhone } from "./atencion-meta-identity";
@@ -663,9 +664,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       ? ["Continuar","Pagar cuota","Cambiar cédula"]
       : text.includes("Ya revisé tu información") ? ["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]
       : text.includes("Cuéntame, ¿qué necesitas") ? ["Cuántas cuotas debo","Quiero mi recibo","Quiero una prórroga"]
-      : text.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : [];
+      : text.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : saraExtensionLabels(text.slice("*Sara · FINSER PAY:*\n".length));
     if(!labels.length)return sendText(input,beforeSend);
-    // Titles only request ordinary intents. No button authorizes or confirms a financial change.
+    // The receiver verifies the prior delivered terms, inbound context and current credit under lock.
     return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:labels.map((title,index)=>({
       type:"reply",reply:{id:"sara."+input.attemptId+"."+index,title}
     }))}}},beforeSend);

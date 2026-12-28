@@ -8,8 +8,13 @@ export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:u
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
 type AppliedPayment={fecha:string;valor:number}
 type DeviceLock={mora:boolean|null;robo:boolean|null}
+export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'balance'|'status'|'credit-list'|'device-lock'
+const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','balance','status','credit-list','device-lock']
+function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
+  return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
+}
 export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valorCuotaPendiente:number;ultimoAbono:AppliedPayment|null;ultimosAbonos:AppliedPayment[];deviceLock:DeviceLock|null;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
-type Context={status:'ready';contactAccess:'primary'|'additional';canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
+type Context={status:'ready';contactAccess:'primary'|'additional';canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
 const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
@@ -101,8 +106,13 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
         let grantRef:string|null=null
         let canExtend=true
-        const deviceRequested=!!bundle&&typeof bundle==='object'&&'supportTopic' in bundle&&bundle.supportTopic==='device-lock'
-        if(deviceRequested)fields.push('supportTopic')
+        let supportTopic:BalanceSupportTopic|null=null
+        if(bundle&&typeof bundle==='object'&&'supportTopic' in bundle){
+          if(!isBalanceSupportTopic(bundle.supportTopic)||!nativeDigest||!('intent' in bundle)||bundle.intent!=='balance')return unavailable('support-topic')
+          supportTopic=bundle.supportTopic
+          fields.push('supportTopic')
+        }
+        const deviceRequested=supportTopic==='device-lock'
         if(bundle&&typeof bundle==='object'&&'alternateGrantRef' in bundle){
           if(typeof bundle.alternateGrantRef!=='string'||!uuid.test(bundle.alternateGrantRef)||!nativeDigest||
             !('credits' in bundle)||!Array.isArray(bundle.credits)||bundle.credits.length!==1||
@@ -129,8 +139,8 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
         const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
-        const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,observedAt,requestRef]))
-        return{status:'ready',contactAccess:grantRef?'additional':'primary',canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:!grantRef&&input.nativeReceiptFlag===true,verified:false}}}
+        const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef]))
+        return{status:'ready',contactAccess:grantRef?'additional':'primary',canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:!grantRef&&input.nativeReceiptFlag===true,verified:false}}}
       }catch{return unavailable('read-error')}
     }
   }
