@@ -107,7 +107,7 @@ test("individual exposes field and posts it through preview and creation; server
   const field = h.find(node => node.props?.label === "Número de crédito en SADMIN");
   field.props.onChange("000INDIVIDUAL"); await h.flush();
   for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "INDIVIDUAL@Example.Test"],
-    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "PREFIERO_NO_DECIR"]]) {
+    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "PREFIERO_NO_DECIR"], ["Producto", "ANDROID"]]) {
     h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
   }
   button(h, "Validar crédito").props.onClick(); await h.flush();
@@ -116,8 +116,9 @@ test("individual exposes field and posts it through preview and creation; server
   assert.equal(requests[0].rows.length, 1); assert.equal(requests[0].rows[0].numeroCreditoSadmin, "000INDIVIDUAL");
   assert.equal(requests[0].welcomeOnCreate, undefined);
   assert.equal(requests[1].welcomeOnCreate, true);
+  assert.equal(requests[0].inputMode, "single"); assert.equal(requests[1].inputMode, "single");
   for (const [key, value] of Object.entries({ direccion: "Carrera 10 #20-30", correo: "INDIVIDUAL@Example.Test",
-    fechaNacimiento: "1990-01-15", sexo: "PREFIERO_NO_DECIR" })) {
+    fechaNacimiento: "1990-01-15", sexo: "PREFIERO_NO_DECIR", plataforma: "ANDROID" })) {
     assert.equal(requests[0].rows[0][key], value); assert.equal(requests[1].rows[0][key], value);
   }
   assert.match(h.text(), /No se creó ningún crédito/); assert.match(h.text(), /ya tiene un crédito/);
@@ -129,6 +130,59 @@ test("individual exposes field and posts it through preview and creation; server
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
   assert.match(h.text(), /1 crédito\(s\) creados/);
   assert.equal(requests.at(-1).rows[0].numeroCreditoSadmin, "000INDIVIDUAL2");
+});
+
+test("individual requires an explicit product and changing it requires another validation", async () => {
+  const requests = [];
+  const h = mount(async (_url, options) => {
+    if (!options?.body) return Response.json(catalog);
+    const body = JSON.parse(options.body); requests.push(body);
+    return Response.json(body.commit ? created(body.rows) : preview(body.rows));
+  });
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
+  h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("PRODUCTO-TEST"); await h.flush();
+  const product = () => h.find(node => node.props?.label === "Producto");
+  assert.equal(product().props.value, "");
+  assert.equal(product().props.required, true);
+  assert.deepEqual(Array.from(product().props.options, option => option.value), ["ANDROID", "IPHONE"]);
+  assert.equal(button(h, "Validar crédito").props.disabled, true);
+  assert.match(h.text(), /Selecciona el producto del crédito/);
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(requests.length, 0);
+
+  product().props.onChange("ANDROID"); await h.flush();
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(requests[0].rows[0].plataforma, "ANDROID");
+  assert.equal(button(h, "Crear crédito").props.disabled, false);
+
+  product().props.onChange("IPHONE"); await h.flush();
+  assert.equal(button(h, "Crear crédito").props.disabled, true);
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(requests[1].rows[0].plataforma, "IPHONE");
+  button(h, "Crear crédito").props.onClick(); await h.flush();
+  const confirmation = h.find(node => node.type === "ConfirmDialog");
+  assert.match(confirmation.props.description, /Producto seleccionado: iPhone/);
+  confirmation.props.onConfirm(); await h.flush();
+  assert.equal(requests[2].inputMode, "single");
+  assert.equal(requests[2].rows[0].plataforma, "IPHONE");
+});
+
+test("CSV accepts explicit product headers without changing the historical template order", async () => {
+  const requests = [];
+  const h = mount(async (_url, options) => {
+    if (!options?.body) return Response.json(catalog);
+    const body = JSON.parse(options.body); requests.push(body);
+    return Response.json(preview(body.rows));
+  });
+  await h.flush();
+  const [header, values] = csv.split("\n");
+  for (const productHeader of ["PRODUCTO", "PLATAFORMA"]) {
+    await upload(h, `${header};${productHeader}\n${values};IPHONE`);
+    button(h, "Validar archivo").props.onClick(); await h.flush();
+    assert.equal(requests.at(-1).inputMode, "bulk");
+    assert.equal(requests.at(-1).rows[0].plataforma, "IPHONE");
+    assert.equal(requests.at(-1).rows[0].numeroCreditoSadmin, "000ABC");
+  }
 });
 
 async function waitFor(h, predicate) {
@@ -181,6 +235,8 @@ test("Excel template helps prepare CSV with exact IMEI and leading zeros through
   assert.equal(requests[1].rows[0].imei, "001234567890128");
   assert.equal(requests[1].sadminConfirmed, true);
   assert.equal(requests[1].welcomeOnCreate, undefined, "A one-row CSV remains a historical import without welcome");
+  assert.equal(requests[1].inputMode, "bulk");
+  assert.equal(requests[1].rows[0].plataforma, undefined, "Historical CSV without product remains compatible");
   assert.deepEqual(requests[1].rows, requests[0].rows);
 });
 
@@ -389,7 +445,7 @@ test("individual pending form sends complete customer values and no SADMIN attes
   await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
   for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "PENDING@Example.Test"],
-    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "FEMENINO"]]) {
+    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "FEMENINO"], ["Producto", "IPHONE"]]) {
     h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
   }
   button(h, "Validar crédito").props.onClick(); await h.flush();
@@ -400,6 +456,7 @@ test("individual pending form sends complete customer values and no SADMIN attes
     assert.equal(body.sadminMode, "PENDING"); assert.equal(body.sadminConfirmed, false); assert.equal(body.rows[0].numeroCreditoSadmin, "");
     assert.equal(body.rows[0].direccion, "Carrera 10 #20-30"); assert.equal(body.rows[0].correo, "PENDING@Example.Test");
     assert.equal(body.rows[0].fechaNacimiento, "1990-01-15"); assert.equal(body.rows[0].sexo, "FEMENINO");
+    assert.equal(body.inputMode, "single"); assert.equal(body.rows[0].plataforma, "IPHONE");
   }
   assert.match(h.text(), /creados en FINSER PAY; pendientes de creación en SADMIN/);
   assert.doesNotMatch(h.text(), /Confirmado en SADMIN/);
@@ -415,6 +472,7 @@ test("switching SADMIN mode invalidates previously validated CSV and individual 
   button(h, "Validar archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear créditos").props.disabled, false);
   button(h, "Crédito individual").props.onClick(); await h.flush();
   h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
+  h.find(node => node.props?.label === "Producto").props.onChange("ANDROID"); await h.flush();
   button(h, "Validar crédito").props.onClick(); await h.flush(); assert.equal(button(h, "Crear crédito").props.disabled, false);
   button(h, "Crear crédito").props.onClick(); await h.flush(); assert.equal(h.find(node => node.type === "ConfirmDialog").props.open, true);
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
@@ -487,6 +545,7 @@ test("individual defaults to quincenal, recalculates the first payment after act
   assert.equal(frequencyControl().props.value, "QUINCENAL");
   assert.match(content(frequencyControl()), /Quincenal \(días 02 y 17\)/);
   field("Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
+  field("Producto").props.onChange("ANDROID"); await h.flush();
   field("Fecha").props.onChange("2026-09-05"); await h.flush();
   assert.equal(field("Fecha del primer pago").props.value, "2026-09-17");
   button(h, "Validar crédito").props.onClick(); await h.flush();

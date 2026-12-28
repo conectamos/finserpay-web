@@ -53,6 +53,7 @@ type MassCreditInputRow = {
   imei: string;
   inicial: string;
   plazo: string;
+  plataforma?: string;
   referencia: string;
   sede: string;
   telefono: string;
@@ -81,6 +82,7 @@ type ValidationRow = {
     imei: string;
     inicial: number;
     plazo: number;
+    plataforma?: "ANDROID" | "IPHONE" | null;
     referencia: string;
     sede: string;
     telefono: string;
@@ -170,6 +172,7 @@ const FIELD_LABELS: Record<FieldKey, string> = {
   imei: "IMEI",
   inicial: "INICIAL",
   plazo: "PLAZO",
+  plataforma: "PRODUCTO",
   referencia: "REFERENCIA",
   sede: "SEDE",
   telefono: "TELEFONO",
@@ -226,6 +229,8 @@ const HEADER_ALIASES: Record<string, FieldKey> = {
   imei: "imei",
   inicial: "inicial",
   plazo: "plazo",
+  plataforma: "plataforma",
+  producto: "plataforma",
   referencia: "referencia",
   sede: "sede",
   tel: "telefono",
@@ -249,6 +254,11 @@ const GENDER_OPTIONS = [
   { value: "FEMENINO", label: "Femenino" },
   { value: "OTRO", label: "Otro" },
   { value: "PREFIERO_NO_DECIR", label: "Prefiero no decirlo" },
+];
+
+const PRODUCT_OPTIONS = [
+  { value: "ANDROID", label: "Android" },
+  { value: "IPHONE", label: "iPhone" },
 ];
 
 function normalizeHeader(value: string) {
@@ -340,6 +350,7 @@ function defaultManualRow(): MassCreditInputRow {
     fechaPago: getQuincenalFirstPaymentDateObject(localDate.toISOString().slice(0, 10)).toISOString().slice(0, 10),
     frecuencia: "QUINCENAL",
     inicial: "0",
+    plataforma: "",
   };
 }
 
@@ -399,11 +410,11 @@ function csvCell(value: unknown) {
   return /[;"\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-async function postRows(rows: MassCreditInputRow[], commit: boolean, requestId?: string, temporaryImeiConfirmed = false, sadminMode: SadminMode = "EXISTING", welcomeOnCreate = false) {
+async function postRows(rows: MassCreditInputRow[], inputMode: InputMode, commit: boolean, requestId?: string, temporaryImeiConfirmed = false, sadminMode: SadminMode = "EXISTING", welcomeOnCreate = false) {
   const response = await fetch("/api/creditos/masivos", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ commit, rows, requestId, sadminMode, sadminConfirmed: commit && sadminMode === "EXISTING", temporaryImeiConfirmed, ...(commit && welcomeOnCreate ? { welcomeOnCreate: true } : {}) }),
+    body: JSON.stringify({ commit, rows, inputMode, requestId, sadminMode, sadminConfirmed: commit && sadminMode === "EXISTING", temporaryImeiConfirmed, ...(commit && welcomeOnCreate ? { welcomeOnCreate: true } : {}) }),
   });
   const data = (await response.json().catch(() => null)) as ValidationResponse | null;
 
@@ -510,11 +521,13 @@ export default function MassCreditImportConsole() {
     return (catalog?.vendedores || []).filter((vendedor) => sedeIds.has(vendedor.sedeId));
   }, [availableSedes, catalog?.vendedores, selectedAliado, selectedSede]);
 
+  const manualProduct = PRODUCT_OPTIONS.find((option) => option.value === manualRow.plataforma);
   const canCreate =
     Boolean(validation) &&
     validation?.summary.invalid === 0 &&
     validation?.summary.total === activeRows.length &&
     activeRows.length > 0 &&
+    (mode === "bulk" || Boolean(manualProduct)) &&
     !validation?.commit;
 
   const bulkStage = validation?.commit
@@ -541,11 +554,13 @@ export default function MassCreditImportConsole() {
     ? mode === "bulk"
       ? "Carga un archivo CSV para continuar."
       : "Completa los datos del crédito para continuar."
-    : mode === "bulk" && activeRows.length > MAX_IMPORT_ROWS
-      ? `El lote supera el límite de ${MAX_IMPORT_ROWS} registros.`
-      : loading
-        ? "Hay un proceso en curso."
-        : "";
+    : mode === "single" && !manualProduct
+      ? "Selecciona el producto del crédito (iPhone o Android)."
+      : mode === "bulk" && activeRows.length > MAX_IMPORT_ROWS
+        ? `El lote supera el límite de ${MAX_IMPORT_ROWS} registros.`
+        : loading
+          ? "Hay un proceso en curso."
+          : "";
 
   const createDisabledReason = validation?.commit
     ? "Este lote ya fue creado."
@@ -710,7 +725,7 @@ export default function MassCreditImportConsole() {
     try {
       setLoading("validate");
       setNotice("");
-      const data = await postRows(activeRows, false, undefined, temporaryImeiForRequest, sadminMode);
+      const data = await postRows(activeRows, mode, false, undefined, temporaryImeiForRequest, sadminMode);
       setModeValidation(mode, data);
       setPreviewFilter(data.summary.invalid ? "errors" : "all");
       setNotice(
@@ -733,11 +748,11 @@ export default function MassCreditImportConsole() {
       setLoading("create");
       setNotice("");
       const welcomeOnCreate = mode === "single";
-      const payload = JSON.stringify({ rows: activeRows, temporaryImeiConfirmed: temporaryImeiForRequest, sadminMode, ...(welcomeOnCreate ? { welcomeOnCreate: true } : {}) });
+      const payload = JSON.stringify({ rows: activeRows, inputMode: mode, temporaryImeiConfirmed: temporaryImeiForRequest, sadminMode, ...(welcomeOnCreate ? { welcomeOnCreate: true } : {}) });
       if (pendingRequests.current[mode]?.payload !== payload) {
         pendingRequests.current[mode] = { payload, id: crypto.randomUUID() };
       }
-      const data = await postRows(activeRows, true, pendingRequests.current[mode]!.id, temporaryImeiForRequest, sadminMode, welcomeOnCreate);
+      const data = await postRows(activeRows, mode, true, pendingRequests.current[mode]!.id, temporaryImeiForRequest, sadminMode, welcomeOnCreate);
       setModeValidation(mode, data);
       setPreviewFilter(data.summary.invalid ? "errors" : "all");
       setNotice(data.commit
@@ -993,7 +1008,16 @@ export default function MassCreditImportConsole() {
                 />
               </FormSection>
 
-              <FormSection title="Equipo" fieldClassName={singleStyles.equipmentFields}>
+              <FormSection title="Equipo" description="Selecciona el producto para la liquidación al aliado.">
+                <ManualSelect
+                  label="Producto"
+                  placeholder="Selecciona iPhone o Android"
+                  value={manualRow.plataforma || ""}
+                  onChange={(value) => updateManualField("plataforma", value)}
+                  options={PRODUCT_OPTIONS}
+                  disabled={Boolean(loading)}
+                  required
+                />
                 <ManualField label="Referencia" value={manualRow.referencia} onChange={(value) => updateManualField("referencia", value)} />
                 <ManualField label="IMEI" inputMode="numeric" value={manualRow.imei} onChange={(value) => updateManualField("imei", value)} />
               </FormSection>
@@ -1209,7 +1233,7 @@ export default function MassCreditImportConsole() {
       <ConfirmDialog
         open={confirmOpen}
         title="Confirmar creación de créditos"
-        description={`Se crearán ${validation?.summary.valid || activeRows.length} crédito(s) por ${money(totalAmount)}, distribuidos en ${involvedAllies} aliado(s) y ${involvedStores} sede(s). ${sadminMode === "PENDING" ? "Se crearán en FINSER PAY y aparecerán en Aprobaciones de SADMIN como pendientes de creación. El administrador deberá registrar el número real y confirmar su creación en SADMIN." : "Al confirmar, declaras que los créditos y sus codeudores ya existen en SADMIN y que verificaste cada número contra ese sistema. Se guardará tu confirmación con el crédito y su solicitud en FINSER PAY."}${temporaryImeiForRequest ? " Los IMEI de todo el lote son temporales y quedarán pendientes de corrección administrativa posterior." : ""}${mode === "single" ? " Al guardar el crédito individual se enviará la bienvenida por WhatsApp al celular registrado del cliente." : ""}`}
+        description={`Se crearán ${validation?.summary.valid || activeRows.length} crédito(s) por ${money(totalAmount)}, distribuidos en ${involvedAllies} aliado(s) y ${involvedStores} sede(s). ${sadminMode === "PENDING" ? "Se crearán en FINSER PAY y aparecerán en Aprobaciones de SADMIN como pendientes de creación. El administrador deberá registrar el número real y confirmar su creación en SADMIN." : "Al confirmar, declaras que los créditos y sus codeudores ya existen en SADMIN y que verificaste cada número contra ese sistema. Se guardará tu confirmación con el crédito y su solicitud en FINSER PAY."}${temporaryImeiForRequest ? " Los IMEI de todo el lote son temporales y quedarán pendientes de corrección administrativa posterior." : ""}${mode === "single" ? ` Producto seleccionado: ${manualProduct?.label || ""}. Al guardar el crédito individual se enviará la bienvenida por WhatsApp al celular registrado del cliente.` : ""}`}
         confirmLabel={sadminMode === "PENDING" ? "Crear y dejar pendiente en SADMIN" : "Confirmar SADMIN y crear"}
         busy={loading === "create"}
         onCancel={() => setConfirmOpen(false)}
@@ -1371,6 +1395,7 @@ function ManualSelect({
   onChange,
   options,
   placeholder,
+  required = false,
   value,
 }: {
   className?: string;
@@ -1380,12 +1405,13 @@ function ManualSelect({
   onChange: (value: string) => void;
   options: Array<{ key?: string; label: string; value: string }>;
   placeholder: string;
+  required?: boolean;
   value: string;
 }) {
   return (
     <label className={className || "grid gap-1.5"}>
       <span className="text-xs font-bold text-[#475467]">{label}</span>
-      <Select aria-describedby={describedBy} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled}>
+      <Select aria-describedby={describedBy} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} required={required}>
         <option value="">{placeholder}</option>
         {options.map((option) => (
           <option key={option.key || option.value} value={option.value}>{option.label}</option>
