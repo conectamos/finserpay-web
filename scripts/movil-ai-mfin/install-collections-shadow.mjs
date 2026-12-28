@@ -9,6 +9,13 @@ const role='movil_collections_shadow_reader';
 const baseCommit='848e30f1ae14d136a01ad263a1cd20fe44fc8f7b';
 const expectedSchemaHash='f7cff569372568c4ee16f1e539526cce32559b45de894e664e9ef81eb863cad9';
 const fail=stage=>Error(`Instalación institucional de cartera en observación no acreditada (${stage}).`);
+// Only fixed stage names and SQLSTATE are emitted. Never propagate SQL,
+// parameters, connection details, native error messages or driver stacks.
+const sqlState=error=>typeof error?.code==='string'&&/^[0-9A-Z]{5}$/.test(error.code)?error.code:'UNKNOWN';
+const stageFailure=(stage,error)=>{
+  if(/^Instalación institucional de cartera en observación no acreditada \([a-z_]+\)\.$/.test(error?.message??''))return error;
+  return fail(`${stage}_${sqlState(error)}`);
+};
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const parse=(operation,stage)=>{try{return operation()}catch{throw fail(stage)}};
 export function selectsCollectionsShadowRelease(env){
@@ -95,23 +102,30 @@ export async function prepareCollectionsShadowFromRailway(env=process.env,depend
   const sql=content.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,'');
   const makeClient=dependencies.createClient??(config=>new pg.Client(config));
   const ownerClient=makeClient(tlsConfig(release.owner,release.caPem));
-  let readerCreated=false;
+  let readerCreated=false,stage='owner_connect';
   try{
-    await ownerClient.connect();await encryptedSession(ownerClient,decodeURIComponent(release.owner.username));
+    await ownerClient.connect();stage='owner_tls';await encryptedSession(ownerClient,decodeURIComponent(release.owner.username));
+    stage='owner_begin';
     await ownerClient.query(release.installing?'BEGIN':'BEGIN READ ONLY');
     try{
-      await ownerClient.query("SET LOCAL lock_timeout='3 seconds'");
+      stage='owner_lock_timeout';
+      await ownerClient.query("SET LOCAL lock_timeout='3000ms'");
       if(release.installing){
+        stage='owner_schema_install';
         await ownerClient.query(sql);
+        stage='owner_role_read';
         const existing=(await ownerClient.query('SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname=$1',[role])).rows[0];
         if(!existing)throw fail('role_missing');
         if(!existing.rolcanlogin){
+          stage='owner_role_password';
           const verifier=createScramVerifier(release.password);
           if(!/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(verifier))throw fail('role_password');
+          stage='owner_role_login';
           await ownerClient.query(`ALTER ROLE "${role}" LOGIN PASSWORD '${verifier}'`);
           readerCreated=true;
         }
         if(release.register){
+          stage='owner_scope_register';
           const a=release.scope;
           await ownerClient.query(`INSERT INTO movil_collections_shadow.scope
             (scope_ref,sender,phone_number_id,waba_id,workspace_id,agent_id,agent_channel_id,feed_enabled,approved_at,valid_until,observe_since,owner_approval_digest)
@@ -119,10 +133,13 @@ export async function prepareCollectionsShadowFromRailway(env=process.env,depend
             ON CONFLICT (scope_ref) DO NOTHING`,[a.scopeRef,a.sender,a.phoneNumberId,a.wabaId,a.workspaceId,a.agentId,a.agentChannelId,a.feedEnabled,a.approvedAt,a.validUntil,a.observeSince,a.ownerApprovalDigest]);
         }
       }
+      stage='owner_role_boundary';
       await boundary(ownerClient);
+      stage='owner_scope_count';
       const scopeCount=(await ownerClient.query('SELECT count(*)::integer AS n FROM movil_collections_shadow.scope')).rows[0]?.n;
       if(scopeCount!==(release.scope?1:0))throw fail('scope_count');
       if(release.scope){
+        stage='owner_scope_verify';
         const a=release.scope;
         const matches=(await ownerClient.query(`SELECT EXISTS(SELECT 1 FROM movil_collections_shadow.scope s WHERE
           s.scope_ref=$1 AND s.sender=$2 AND s.phone_number_id=$3 AND s.waba_id=$4 AND s.workspace_id=$5 AND s.agent_id=$6
@@ -131,22 +148,24 @@ export async function prepareCollectionsShadowFromRailway(env=process.env,depend
           [a.scopeRef,a.sender,a.phoneNumberId,a.wabaId,a.workspaceId,a.agentId,a.agentChannelId,a.feedEnabled,a.approvedAt,a.validUntil,a.observeSince,a.ownerApprovalDigest])).rows[0]?.matched;
         if(matches!==true)throw fail('scope_mismatch');
       }
+      stage='owner_commit';
       await ownerClient.query('COMMIT');
     }catch(error){await ownerClient.query('ROLLBACK').catch(()=>{});throw error}
   }catch(error){
-    if(/^Instalación institucional de cartera en observación no acreditada \([a-z_]+\)\.$/.test(error?.message??''))throw error;
-    throw fail('installation');
+    throw stageFailure(stage,error);
   }finally{await ownerClient.end().catch(()=>{})}
   const reader=makeClient(tlsConfig(release.target,release.caPem));
   try{
-    await reader.connect();await encryptedSession(reader,role);await boundary(reader);
+    stage='reader_connect';await reader.connect();stage='reader_tls';await encryptedSession(reader,role);stage='reader_role_boundary';await boundary(reader);
+    stage='reader_scope_probe';
     const check=await reader.query('SELECT * FROM movil_collections_shadow.read_scope($1)',[release.scope?.scopeRef??'MCOL-S-00000000000000000000000000000000']);
     if(check.rows.length!==(release.scope?1:0)||release.scope&&check.rows[0]?.feed_enabled!==release.scope.feedEnabled)throw fail('unexpected_scope');
     // Probe an unregistered scope only; predeploy reads no real event metadata.
     const absentScope=release.scope?.scopeRef==='MCOL-S-00000000000000000000000000000000'?'MCOL-S-ffffffffffffffffffffffffffffffff':'MCOL-S-00000000000000000000000000000000';
+    stage='reader_feed_probe';
     const feed=await reader.query('SELECT * FROM movil_collections_shadow.read_turns($1,NULL::timestamptz,NULL::uuid,clock_timestamp())',[absentScope]);
     if(feed.rows.length)throw fail('unexpected_scope');
-  }catch{throw fail('reader_probe')}
+  }catch(error){throw stageFailure(stage,error)}
   finally{await reader.end().catch(()=>{})}
   const summary={gate:'collections-shadow-only',enabled:release.activating,schemaInstalled:release.installing,schemaDigest:expectedSchemaHash,scopeRows:release.scope?1:0,readerCreated,readerTlsVerified:true,rawTableAccess:false,customerDataRead:false,messagesSent:0};
   console.log(JSON.stringify(summary));return summary;
