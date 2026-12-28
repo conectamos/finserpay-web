@@ -33,7 +33,7 @@ test('v2 labels are bound to the PDF schedule, including zero initial and a diff
   let scheduled
   const proof=await prepareNativeWelcomePlan(s,at,async input=>{scheduled=input.plan.installments.map(i=>i.valorProgramado);return render()},v2)
   assert.ok(proof);assert.deepEqual(scheduled,[143850,143850,143850,143750])
-  const body=[s.credit.customerName,...[0,400000,143850].map(v=>currency.format(v)),'4 cuotas quincenales',currency.format(575300),'2 de enero de 2027']
+  const body=[s.credit.customerName,...[0,400000,143850].map(v=>currency.format(v)),'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',currency.format(575300),'2 de enero de 2027']
   const input={operationKey:'bienvenida:credito:120',phone,body,template:v2}
   assert.ok(nativeWelcomePlanPayload(proof,input,at))
   assert.equal(nativeWelcomePlanPayload(proof,{...input,template:v1},at),null)
@@ -43,6 +43,35 @@ test('v2 labels are bound to the PDF schedule, including zero initial and a diff
     assert.equal(validateNativeWelcomePlanAuthority(other,proof.authority,at),false,key)
   }
   assert.ok(validateNativeWelcomePlanAuthority(s,proof.authority,at))
+})
+
+test('v2 states the actual recurring payment dates, including calendar exceptions and single-payment plans',async()=>{
+  const formatDate=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
+  const cases=[
+    {frequency:'QUINCENAL',first:'2027-01-17',label:'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',second:'2027-02-02'},
+    {frequency:'SEMANAL',first:'2027-01-04',label:'4 cuotas semanales · Fechas de pago: todos los lunes',second:'2027-01-11'},
+    {frequency:'CATORCENAL',first:'2027-01-02',label:'4 cuotas catorcenales · Fechas de pago: cada 14 días, los sábados',second:'2027-01-16'},
+    {frequency:'MENSUAL',first:'2027-01-31',label:'4 cuotas mensuales · Fechas de pago: día 31 de cada mes (o el último día si el mes es más corto)',second:'2027-02-28'},
+    {frequency:'QUINCENAL',first:'2027-01-02',label:'1 cuota quincenal',single:true},
+    {frequency:'QUINCENAL',first:'2027-01-02',label:'4 cuotas quincenales · Fechas de pago: 2 de enero de 2027 y 2 de febrero de 2027; las demás en el plan adjunto',irregular:true,second:'2027-02-02'},
+  ]
+  for(const entry of cases){
+    const s=source();Object.assign(s.plan,{frecuenciaPago:entry.frequency,fechaPrimerPago:entry.first,fechaProximoPago:entry.first})
+    if(entry.single)Object.assign(s.plan,{plazoMeses:1,montoCredito:143850,saldoBaseFinanciado:100000})
+    if(entry.irregular){
+      const dates=['2027-01-02','2027-02-02','2027-02-17','2027-03-02']
+      s.plan.planCapitalVigente={version:'CAPITAL_REDUCCION_PLAZO_V1',revision:1,totalAbonadoAlCorte:0,abonosAlCorte:[],saldoCapitalAlCorte:400000,numeroCuotasOriginal:4,
+        parametros:{capitalPendiente:400000,tasaPeriodo:0,cuotaCredito:143850,fianzaCuota:0,seguroCuota:0,numeroProximaCuota:1,fuente:'Calendario irregular ficticio'},
+        cuotas:dates.map((fechaVencimiento,index)=>({numero:index+1,fechaVencimiento,valorProgramado:index===3?143750:143850,valorAbonadoAlCorte:0,eliminada:false,
+          capital:100000,interes:index===3?43750:43850,fianza:0,seguro:0,saldoCapital:(3-index)*100000}))}
+    }
+    let dates
+    const proof=await prepareNativeWelcomePlan(s,at,async input=>{dates=input.plan.installments.map(i=>i.fechaVencimiento);return render()},v2)
+    assert.ok(proof,entry.label);assert.equal(dates[0],entry.first);if(entry.second)assert.equal(dates[1],entry.second)
+    const body=[s.credit.customerName,...[s.plan.cuotaInicial,s.plan.saldoBaseFinanciado,s.plan.valorCuota].map(v=>currency.format(v)),entry.label,
+      currency.format(s.plan.montoCredito),formatDate.format(new Date(entry.first+'T12:00:00Z'))]
+    assert.ok(nativeWelcomePlanPayload(proof,{operationKey:'bienvenida:credito:120',phone,body,template:v2},at),entry.label)
+  }
 })
 
 test('missing summary, changed contractual due date, invalid schedule and revoked consent prevent PDF generation',async()=>{

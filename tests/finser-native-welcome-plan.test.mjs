@@ -102,7 +102,7 @@ async function fixture(t,{enabled=true,template=newTemplate,version=FINSER_WELCO
   const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',maximumFractionDigits:2});
   const firstDate=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}).format(new Date('2027-01-02T12:00:00Z'));
   const body=version===FINSER_WELCOME_PLAN_V2_TEMPLATE
-    ? [data.credit.customerName,cop.format(100000),cop.format(500000),cop.format(143850),'4 cuotas quincenales',cop.format(575400),firstDate]
+    ? [data.credit.customerName,cop.format(100000),cop.format(500000),cop.format(143850),'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',cop.format(575400),firstDate]
     : [data.credit.customerName,'4','quincenales',cop.format(143850),firstDate];
   const input={operationKey:'bienvenida:credito:123',template:version,phone,body,welcomePlanProof:proof};
   return {send,input,proof,db,requests,env,get uploads(){return uploads},get messages(){return messages},get guards(){return guards}};

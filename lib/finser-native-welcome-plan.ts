@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { buildCreditPaymentPlan, type CreditPaymentPlanInput } from "./credit-payment-plan";
+import { addPaymentFrequency } from "./credit-factory";
 import type { CreditPaymentPlanPdfInput } from "./credit-payment-plan-pdf";
 import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 import type { MetaAutomationOptions, MetaAutomationResult } from "./whatsapp-automation-meta";
@@ -67,6 +68,31 @@ function validSource(source:NativeWelcomePlanSource,now:Date,template:WelcomePla
 
 const pesos=new Intl.NumberFormat("es-CO",{style:"currency",currency:"COP",maximumFractionDigits:2});
 const colombiaDate=new Intl.DateTimeFormat("es-CO",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"});
+const weekday=new Intl.DateTimeFormat("es-CO",{weekday:"long",timeZone:"UTC"});
+const atNoon=(value:string)=>new Date(value+"T12:00:00Z");
+
+function paymentDatesLabel(frequency:NativeWelcomePlanSource["plan"]["frecuenciaPago"], installments:ReturnType<typeof buildCreditPaymentPlan>["installments"]) {
+  if(installments.length<2)return ""; // The first (and only) due date is already in the message.
+  const first=atNoon(installments[0].fechaVencimiento);
+  const followsCalendar=installments.every((row,index)=>{
+    const monthly=frequency==="MENSUAL";
+    const anchor=monthly?first:atNoon(installments[Math.max(0,index-1)].fechaVencimiento);
+    const periods=monthly?index:index===0?0:1;
+    return addPaymentFrequency(anchor,frequency,periods).toISOString().slice(0,10)===row.fechaVencimiento;
+  });
+  if(!followsCalendar){
+    const next=installments.slice(0,2).map(row=>colombiaDate.format(atNoon(row.fechaVencimiento))).join(" y ");
+    return ` · Fechas de pago: ${next}${installments.length>2?"; las demás en el plan adjunto":""}`;
+  }
+  if(frequency==="QUINCENAL")return " · Fechas de pago: 02 y 17 de cada mes";
+  const weekDay=weekday.format(first);
+  const pluralDay=["sábado","domingo"].includes(weekDay)?`${weekDay}s`:weekDay;
+  if(frequency==="SEMANAL")return ` · Fechas de pago: todos los ${pluralDay}`;
+  if(frequency==="CATORCENAL")return ` · Fechas de pago: cada 14 días, los ${pluralDay}`;
+  const day=first.getUTCDate();
+  return ` · Fechas de pago: día ${String(day).padStart(2,"0")} de cada mes${day>28?" (o el último día si el mes es más corto)":""}`;
+}
+
 function sourceFingerprint(source:NativeWelcomePlanSource,planDigest:string){
   return digest(JSON.stringify({scopeRef:source.scopeRef,ownerApprovedAt:source.ownerApprovedAt,cutoverAt:source.cutoverAt,credit:source.credit,contact:source.contact,consent:source.consent,planDigest}));
 }
@@ -88,7 +114,7 @@ function summaryBody(source:NativeWelcomePermissionSource,installments:ReturnTyp
   if(!Number.isSafeInteger(scheduled) || scheduled!==cents(montoCredito) || first.fechaVencimiento!==plan.fechaPrimerPago || cents(first.valorProgramado)!==cents(valorCuota)
     || installments.slice(0,-1).some(item=>cents(item.valorProgramado)!==cents(valorCuota))) return null;
   const cadence=installments.length===1 ? {SEMANAL:"semanal",CATORCENAL:"catorcenal",QUINCENAL:"quincenal",MENSUAL:"mensual"}[plan.frecuenciaPago] : frequencies[plan.frecuenciaPago];
-  const plazo=`${installments.length} ${installments.length===1 ? "cuota" : "cuotas"} ${cadence}`;
+  const plazo=`${installments.length} ${installments.length===1 ? "cuota" : "cuotas"} ${cadence}${paymentDatesLabel(plan.frecuenciaPago,installments)}`;
   return [source.credit.customerName,pesos.format(cuotaInicial),pesos.format(saldoBaseFinanciado),pesos.format(valorCuota),plazo,
     pesos.format(montoCredito),colombiaDate.format(new Date(first.fechaVencimiento+"T12:00:00Z"))];
 }
