@@ -146,6 +146,11 @@ test('consolidated installer with real PG18/TLS creates shadow only, three isola
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(admin,true);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(admin,true,true);
 
-    await admin.query('ROLLBACK');
+    const {testLearningContention}=await import('./sara-daily-learning-native-fixture.mjs')
+    await testLearningContention(admin,async()=>{
+      const worker=createClient({user:roles[0].role,password:roles[0].password,database:'postgres',ssl:{ca:pem,rejectUnauthorized:true}})
+      await worker.connect()
+      return worker
+    },scope)
  }finally{await admin?.end().catch(()=>{});if(server&&server.exitCode===null){try{pgCommand('pg_ctl',['-D',data,'stop','-m','fast','-w']);}catch{server.kill();}}}
 });

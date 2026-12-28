@@ -1289,6 +1289,7 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
           event.currentTarget.closest("details")?.removeAttribute("open");
           navigate(target);
         }}><Icon aria-hidden="true" size={17} />{label}{target === "agenda" && agendaCount > 0 && <span className={styles.navCount}>{agendaCount}</span>}</button>)}
+      {currentActor.central && currentActor.admin && <Link href="/dashboard/atencion/aprendizaje"><Sparkles aria-hidden="true" size={17} />Aprendizaje de Sara</Link>}
       {!currentActor.central && <Link href="/dashboard/aprobaciones/centro"><ArrowLeft aria-hidden="true" size={17} />Centro del analista</Link>}
     </div>
   </details>;

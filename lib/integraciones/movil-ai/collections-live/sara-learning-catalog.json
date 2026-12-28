@@ -1,0 +1,80 @@
+[
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Hola! ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Hola! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenos días! ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenos días! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenas tardes! ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenas noches! ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "greeting",
+    "kind": "greeting",
+    "baseline": "¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Buenas noches! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?"
+  },
+  {
+    "topic": "clarification",
+    "kind": "clarification",
+    "baseline": "Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?",
+    "alternative": "Con gusto. ¿Qué quieres revisar primero, tu crédito o un pago?"
+  },
+  {
+    "topic": "clarification",
+    "kind": "clarification",
+    "baseline": "¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?",
+    "alternative": "¡Aquí estoy! ¿Qué dato de tu crédito quieres revisar?"
+  },
+  {
+    "topic": "document-request",
+    "kind": "request-document",
+    "baseline": "Claro, compárteme tu número de cédula para revisar tu crédito.",
+    "alternative": "Con gusto reviso tu crédito. ¿Cuál es tu número de cédula?"
+  },
+  {
+    "topic": "payment-methods",
+    "kind": "payment-help",
+    "baseline": "¡Con gusto! Te recomiendo pagar por Bre-B.\n\n💚 *Bre-B:* llave 902052909 · FINSER PAY\n🏦 *Bancolombia (ahorros):* 06800016173\n🏪 *Efecty:* convenio 113950 · referencia: cédula del titular\n🌐 *Portal:* https://finserpay.com/clientes\n\nSi tienes dudas, te ayudo.",
+    "alternative": "Te recomiendo Bre-B para pagar tu cuota. Estos son los medios disponibles.\n\n💚 *Bre-B:* llave 902052909 · FINSER PAY\n🏦 *Bancolombia (ahorros):* 06800016173\n🏪 *Efecty:* convenio 113950 · referencia: cédula del titular\n🌐 *Portal:* https://finserpay.com/clientes\n\n¿Te ayudo con algún paso?"
+  },
+  {
+    "topic": "extension-info",
+    "kind": "clarification",
+    "baseline": "Las prórrogas de FINSER PAY son de uno o dos días a partir del vencimiento original de la cuota, siempre que el crédito cumpla las condiciones. Si quieres solicitarla, dime que deseas una prórroga y revisamos.",
+    "alternative": "Si tu crédito cumple las condiciones, puedes solicitar uno o dos días de prórroga desde el vencimiento original de la cuota. ¿Quieres que revisemos si aplica?"
+  }
+]

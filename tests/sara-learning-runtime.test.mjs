@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import path from 'node:path'
+import {readFileSync} from 'node:fs'
+import {X509Certificate} from 'node:crypto'
+import {createJiti} from 'jiti'
+
+const root=path.resolve(import.meta.dirname,'..')
+const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
+const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
+const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
+const catalog=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json',import.meta.url)))
+const ca=new X509Certificate(readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url)))
+const now=new Date(Date.parse(ca.validFrom)+10_000)
+const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
+const scope='MCOL-S-'+'1'.repeat(32),revision='OWNER-REV-0001',proof='a'.repeat(64)
+const owner={scopeRef:scope,ownerRevision:revision,proofDigest:proof}
+const role='movil_collections_live_worker'
+const uuid=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0')
+const turn={inbound_id:uuid(1),conversation_id:uuid(2),conversation_version:1,inbound_at:new Date(now-1000),
+  proof_ref:'TEST-PROOF-001',observed_at:new Date(now-500),valid_until:new Date(+now+10_000)}
+
+test('only exact catalog alternatives for the same public action are eligible in learning mode',async()=>{
+ let rows=[]
+ const executor=learningEnabled=>createCollectionsLiveExecutor({enabled:true,learningEnabled,source:{observe:async()=>rows},
+   provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>now})
+ for(const entry of catalog){
+   rows=[{...turn,action_kind:entry.kind,reply_text:entry.baseline}]
+   assert.equal((await executor(false).observe(owner)).status,'observed')
+   rows[0].reply_text=entry.alternative
+   assert.equal((await executor(true).observe(owner)).turns[0].decision.message,entry.alternative)
+   assert.equal((await executor(false).observe(owner)).status,'blocked')
+   for(const category of ['handoff','document','thanks']){
+     rows[0].action_kind=category
+     assert.equal((await executor(true).observe(owner)).status,'blocked')
+   }
+ }
+ rows=[{...turn,action_kind:'greeting',reply_text:'Una respuesta escrita en el chat de muestra.'}]
+ assert.equal((await executor(true).observe(owner)).status,'blocked')
+})
+
+function environment(enabled){
+ return {[prefix+'ENABLED']:'true',[prefix+'PUBLIC_ONLY']:'true',[prefix+'RESIDENT_ENABLED']:'true',
+   [prefix+'DISPATCHER']:'finser-resident',[prefix+'LEARNING_ENABLED']:enabled?'true':'false',
+   [prefix+'SCOPE_REF']:scope,[prefix+'PG_ROLE']:role,[prefix+'PG_CA_PEM']:ca.toString(),[prefix+'PG_CA_SHA256']:ca.fingerprint256,
+   [prefix+'DATABASE_URL']:'postgresql://'+role+':'+Buffer.alloc(32,5).toString('base64url')+'@postgres.railway.internal/lab',
+   [prefix+'REQUEST_KEY_ID']:'lab-request',[prefix+'REQUEST_KEY_HEX']:Buffer.alloc(32,1).toString('hex'),
+   [prefix+'RESPONSE_KEY_ID']:'lab-response',[prefix+'RESPONSE_KEY_HEX']:Buffer.alloc(32,2).toString('hex'),
+   [prefix+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),
+   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848'}
+}
+
+function lab(enabled,review=async()=>{}){
+ const txs=[],messages=[]
+ let sent=false,providers=0
+ const modeCopy=enabled?'copy-v1':null
+ const greeting=catalog.find(item=>item.kind==='greeting')
+ const reply=enabled?greeting.alternative:greeting.baseline
+ const pool=()=>({async connect(){
+   const tx={mode:null,name:null,started:false,completed:false}
+   txs.push(tx)
+   return {async query(sql,args=[]){
+     if(sql.startsWith('SELECT session_user'))return {rows:[{login:role,role,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
+     if(sql.startsWith('BEGIN')){tx.started=true;return {rows:[]}}
+     if(sql==='COMMIT'||sql==='ROLLBACK'){tx.completed=true;return {rows:[]}}
+     assert.equal(tx.started,true)
+     if(sql==="SELECT set_config('finser.sara_learning_mode',$1,true)"){
+       assert.equal(tx.name,null);tx.mode=args[0];return {rows:[]}
+     }
+     tx.name=/movil_collections_live[.](\w+)/.exec(sql)?.[1]
+     switch(tx.name){
+       case 'resident_admit':
+         if(tx.mode==='refresh-v1')await review()
+         else assert.equal(tx.mode,null)
+         return {rows:[{owner_revision:revision,proof_digest:proof}]}
+       case 'observe':assert.equal(tx.mode,modeCopy);return {rows:sent?[]:[{...turn,action_kind:'greeting',reply_text:reply}]}
+       case 'reserve':assert.equal(tx.mode,modeCopy);return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:turn.inbound_at,inbound_wamid:'wamid.lab',reply_text:reply}]}
+       case 'start_send':assert.equal(tx.mode,modeCopy);return {rows:[{started:true}]}
+       case 'finish_send':assert.equal(tx.mode,null);sent=true;return {rows:[{state:'accepted'}]}
+       case 'read_receipt':assert.equal(tx.mode,null);return {rows:[{...turn,outbox_id:uuid(3),occurred_at:now,status:'accepted'}]}
+       default:assert.fail('unexpected data operation')
+     }
+   },release(){assert.ok(tx.completed)}}
+ }})
+ const runtime=createCollectionsLiveRuntime(environment(enabled),()=>{
+   providers++
+   return {verifyConnection:async()=>{},sendText:async(input,start)=>{
+     await start();messages.push(input.text);return {providerMessageId:'wamid.synth',recipient:input.recipient}
+   }}
+ },pool,()=>now)
+ return {runtime,txs,messages,providers:()=>providers,reply}
+}
+
+test('baseline runtime does no review work, and no custom SQL setting appears on dispatch',async()=>{
+ const f=lab(false)
+ await f.runtime.refreshLearning()
+ assert.equal(f.txs.length,0);assert.equal(f.providers(),0)
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ assert.ok(f.txs.every(tx=>tx.mode===null))
+})
+
+test('review requires live ownership and the same verified CA and dedicated login as message processing',async()=>{
+ for(const [name,value,shouldReject] of [
+   ['ENABLED','false',false],['RESIDENT_ENABLED','false',false],['DISPATCHER','external',false],
+   ['PG_CA_SHA256','b'.repeat(64),true],['PG_ROLE','unrecognized_login',true]
+ ]){
+   const env={...environment(true),[prefix+name]:value}
+   let opened=0,providers=0
+   const runtime=createCollectionsLiveRuntime(env,()=>{providers++;throw Error('unexpected transport')},()=>{opened++;throw Error('unexpected SQL')},()=>now)
+   if(shouldReject)await assert.rejects(runtime.refreshLearning());else await runtime.refreshLearning()
+   assert.equal(opened,0);assert.equal(providers,0)
+ }
+})
+
+test('a slow or failed review does not delay dispatch; concurrent reviews coalesce and retry later',async()=>{
+ let enter,release,attempts=0
+ const started=new Promise(resolve=>{enter=resolve})
+ const pending=new Promise(resolve=>{release=resolve})
+ const f=lab(true,async()=>{if(++attempts===1){enter();await pending;throw Error('synthetic review failure')}})
+ const a=f.runtime.refreshLearning(),b=f.runtime.refreshLearning()
+ await started
+ assert.equal(attempts,1);assert.equal(f.providers(),0);assert.deepEqual(f.messages,[])
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ release()
+ assert.ok((await Promise.allSettled([a,b])).every(result=>result.status==='rejected'))
+ await f.runtime.refreshLearning()
+ assert.equal(attempts,2)
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ assert.ok(f.txs.every(tx=>tx.completed))
+})
+
+test('resident starts one background review after its first admitted pass and schedules it every half hour',async t=>{
+ const {startCollectionsResidentWorker}=await jiti.import('../lib/integraciones/movil-ai/collections-live/resident.ts')
+ const settings={NODE_ENV:'production',NEXT_PHASE:'',...environment(true)}
+ const original=Object.fromEntries(Object.keys(settings).map(key=>[key,process.env[key]]))
+ Object.assign(process.env,settings)
+ const priorState=globalThis.__finserCollectionsResident
+ delete globalThis.__finserCollectionsResident
+ t.after(()=>{
+   for(const [key,value] of Object.entries(original))if(value===undefined)delete process.env[key];else process.env[key]=value
+   if(priorState)globalThis.__finserCollectionsResident=priorState;else delete globalThis.__finserCollectionsResident
+ })
+ const timers=[]
+ t.mock.method(globalThis,'setInterval',(run,ms)=>{const timer={run,ms,unref(){}};timers.push(timer);return timer})
+ let ticks=0,reviews=0
+ const runtime={async tick(){return {accepted:0,observed:0,held:++ticks===1?1:0}},async refreshLearning(){reviews++}}
+ const settle=()=>new Promise(resolve=>setImmediate(resolve))
+ startCollectionsResidentWorker(()=>runtime)
+ await settle()
+ assert.deepEqual(timers.map(timer=>timer.ms),[1000]);assert.equal(reviews,0)
+ timers[0].run();await settle()
+ assert.deepEqual(timers.map(timer=>timer.ms),[1000,30*60_000]);assert.equal(reviews,1)
+ startCollectionsResidentWorker(()=>runtime)
+ timers[0].run();await settle()
+ assert.equal(timers.length,2);assert.equal(reviews,1)
+ timers[1].run();await settle()
+ assert.equal(reviews,2)
+ delete globalThis.__finserCollectionsResident
+ process.env[prefix+'LEARNING_ENABLED']='false'
+ startCollectionsResidentWorker(()=>runtime);await settle()
+ assert.deepEqual(timers.map(timer=>timer.ms),[1000,30*60_000,1000]);assert.equal(reviews,2)
+})

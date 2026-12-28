@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { createHash, createHmac } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { createJiti } from "jiti";
 import sharp from "sharp";
 import ExcelJS from "exceljs";
@@ -826,5 +827,21 @@ test("Sara renders only the offered days and the specific commitment as native W
    assert.match(payload.interactive.body.text,/\$107\.800/);
    assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),labels);
    assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.id),labels.map((_,i)=>'sara.'+input.attemptId+'.'+i));
+ }
+});
+
+test("each catalog alternative retains the baseline menu and the selected text on WhatsApp",async()=>{
+ const catalog=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json',import.meta.url),'utf8'));
+ const payload=async(body)=>{
+   const mock=transportMock();let claims=0;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:'*Sara · FINSER PAY:*\n'+body},async()=>{claims++});
+   assert.equal(claims,1);
+   return JSON.parse(mock.requests[2].init.body);
+ };
+ for(const entry of catalog){
+   const baseline=await payload(entry.baseline),alternative=await payload(entry.alternative);
+   assert.equal(baseline.type,alternative.type);
+   assert.deepEqual(baseline.interactive?.action,alternative.interactive?.action);
+   assert.equal(alternative.interactive?.body?.text??alternative.text?.body,'*Sara · FINSER PAY:*\n'+entry.alternative);
  }
 });

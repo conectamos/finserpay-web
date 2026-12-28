@@ -76,6 +76,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-device-state.mjs \
   /app/scripts/movil-ai-mfin/sara-natural-language.mjs \
   /app/scripts/movil-ai-mfin/sara-question-topics.mjs \
+  /app/scripts/movil-ai-mfin/sara-daily-learning.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
@@ -245,6 +246,7 @@ COPY --from=builder \
   /app/scripts/ensure-credit-welcome-recording-archive-schema.mjs \
   ./scripts/
 COPY --from=builder /app/lib/solicitudes-export-schema-statements.json ./lib/solicitudes-export-schema-statements.json
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json ./lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json
 COPY --from=builder /app/scripts/generated/firmaseguro-portal.mjs ./scripts/generated/firmaseguro-portal.mjs
 COPY --from=builder /app/scripts/verify-firmaseguro-portal-runtime.mjs ./scripts/verify-firmaseguro-portal-runtime.mjs

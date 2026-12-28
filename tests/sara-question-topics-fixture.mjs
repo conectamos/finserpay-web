@@ -19,6 +19,8 @@ export async function testSaraQuestionTopics({db,owner,row,bundle}) {
     await installSaraDeviceState(db)
     await installSaraNaturalLanguage(db)
     await installSaraQuestionTopics(db)
+    const {testSaraDailyLearning}=await import('./sara-daily-learning-fixture.mjs')
+    await testSaraDailyLearning({db,owner,row})
     const scope=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
     const q=async(sql,args=[])=>(await db.query(sql,args)).rows
     const ask=async(question,doc='987654321')=>{

@@ -71,6 +71,16 @@ test("delivery status has an exact release branch before legacy hooks and packag
   }
 });
 
+test("Sara's learning migration and the same approved language catalog are included in the runner", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  for (const file of [
+    "scripts/movil-ai-mfin/sara-daily-learning.mjs",
+    "lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json",
+  ]) {
+    assert.equal(runnerPackagesFile(dockerfile, file), true, file);
+  }
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);

@@ -2,6 +2,7 @@ import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
+import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
 import { isMetaBusinessUserId, isMetaRecipient, metaRecipientPhone } from "./atencion-meta-identity";
@@ -660,11 +661,13 @@ export function createMetaAttentionAdapter(options: Options = {}) {
   async function sendSaraMenu(input: MetaSendInput & {text:string}, beforeSend: BeforeSend) {
     const text=input.text;
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
-    const labels=text.includes("Ya tengo la cédula")||text.includes("No pude verificar la titularidad")
+    const body=text.slice("*Sara · FINSER PAY:*\n".length);
+    const menuBody=saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
+    const labels=menuBody.includes("Ya tengo la cédula")||menuBody.includes("No pude verificar la titularidad")
       ? ["Continuar","Pagar cuota","Cambiar cédula"]
-      : text.includes("Ya revisé tu información") ? ["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]
-      : text.includes("Cuéntame, ¿qué necesitas") ? ["Cuántas cuotas debo","Quiero mi recibo","Quiero una prórroga"]
-      : text.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : saraExtensionLabels(text.slice("*Sara · FINSER PAY:*\n".length));
+      : menuBody.includes("Ya revisé tu información") ? ["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]
+      : menuBody.includes("Cuéntame, ¿qué necesitas") ? ["Cuántas cuotas debo","Quiero mi recibo","Quiero una prórroga"]
+      : menuBody.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : saraExtensionLabels(menuBody);
     if(!labels.length)return sendText(input,beforeSend);
     // The receiver verifies the prior delivered terms, inbound context and current credit under lock.
     return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:labels.map((title,index)=>({

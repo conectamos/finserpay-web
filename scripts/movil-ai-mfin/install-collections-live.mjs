@@ -214,6 +214,7 @@ export async function upgradeRouting(env){
   await (await import('./sara-device-state.mjs')).installSaraDeviceState(db)
   await (await import('./sara-natural-language.mjs')).installSaraNaturalLanguage(db)
   await (await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db)
+  if(env[prefix+'LEARNING_ENABLED']==='true')await (await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }

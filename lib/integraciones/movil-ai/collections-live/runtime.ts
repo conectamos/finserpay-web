@@ -96,14 +96,15 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
  const {default:prisma}=await import('@/lib/prisma')
  return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
 }
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions=false){
-  async function query(sql:string,params:unknown[],write:boolean){
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions=false,learning=false){
+  async function query(sql:string,params:unknown[],write:boolean,learningMode?:'copy-v1'|'refresh-v1'){
     const client=await pool.connect()
     let done=false
     try{
       const limit=(await client.query(roleQuery)).rows[0] as Record<string,unknown>|undefined
       if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true))throw unavailable()
       await client.query(write?'BEGIN':'BEGIN READ ONLY')
+      if(learning&&learningMode)await client.query("SELECT set_config('finser.sara_learning_mode',$1,true)",[learningMode])
       const rows=(await client.query(sql,params)).rows
       await client.query('COMMIT');done=true;return rows
     }finally{if(!done)await client.query('ROLLBACK').catch(()=>undefined);client.release(!done)}
@@ -111,7 +112,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   const ownerArgs=(owner:OwnerContext)=>[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
   const native:LiveSource={
     async observe(owner){
-      const rows=await query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false) as Awaited<ReturnType<LiveSource['observe']>>
+      const rows=await query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'copy-v1') as Awaited<ReturnType<LiveSource['observe']>>
       const prepared:typeof rows=[]
       for(const row of rows){
         if(row.action_kind!=='balance'){prepared.push(row);continue}
@@ -141,17 +142,17 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       }
       return prepared
     },
-    async reserve(owner,row,claim){const rows=await query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
+    async reserve(owner,row,claim){const rows=await query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true,'copy-v1');return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
     async prepareDocument(owner,row,except){return row.source_digest&&documents?await documents.read(owner,row.inbound_id,except,row.source_digest):null},
     async attachDocument(owner,id,lease,documentDigest,mediaId,fileName,size,bytesDigest){const rows=await query('SELECT movil_collections_live.attach_document($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10) AS attached',[...ownerArgs(owner),id,lease,documentDigest,mediaId,fileName,size,bytesDigest],true);return (rows[0] as {attached:boolean}|undefined)?.attached===true},
-    async start(owner,id,lease){const rows=await query('SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true);return (rows[0] as {started:boolean}|undefined)?.started===true},
+    async start(owner,id,lease){const rows=await query('SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true,'copy-v1');return (rows[0] as {started:boolean}|undefined)?.started===true},
     async finish(owner,id,lease,providerId,uncertain){const rows=await query('SELECT movil_collections_live.finish_send($1,$2,$3,$4::uuid,$5::uuid,$6,$7) AS state',[...ownerArgs(owner),id,lease,providerId,uncertain],true);return (rows[0] as {state:string}|undefined)?.state??'blocked'},
     async receipt(owner,claim){const rows=await query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
   }
   return{...native,
     async confirmedExtensions(owner:OwnerContext){
       if(!extensions||!holder)return
-      const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false) as {inbound_id:string}[]
+      const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false,'copy-v1') as {inbound_id:string}[]
       for(const row of rows){
         try{
           const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
@@ -159,7 +160,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         }catch{continue}
       }
     },
-    async residentAdmit(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
+    async residentAdmit(scopeRef:string,refresh=false){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'refresh-v1':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
     async serviceState(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
     async serviceCounts(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_counts($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceCounts:null}
   }
@@ -179,7 +180,23 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
-  const init=()=>{if(!config)config=readConfig(env,clock());if(!residentSource){holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null;documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null;residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true')}if(!residentProvider)residentProvider=provider();if(!executor)executor=createCollectionsLiveExecutor({enabled:true,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock});return{config,executor,residentSource,residentProvider}}
+  const learningEnabled=env[prefix+'LEARNING_ENABLED']==='true'
+  let learningInFlight:Promise<unknown>|null=null
+  const initSource=()=>{
+    if(!config)config=readConfig(env,clock())
+    if(!residentSource){
+      holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null
+      documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
+      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled)
+    }
+    return {config,residentSource}
+  }
+  const init=()=>{
+    const {config,residentSource}=initSource()
+    if(!residentProvider)residentProvider=provider()
+    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
+    return {config,executor,residentSource,residentProvider}
+  }
   const summary=async(owner:OwnerContext)=>{
     const {residentSource,residentProvider}=init(),state=await residentSource.serviceState(owner.scopeRef),at=clock()
     const heartbeat=state?.heartbeat_at?new Date(state.heartbeat_at):null
@@ -198,7 +215,13 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     const mode=dispatch?'live':state?.mode==='shadow'?'shadow':'off',ownerLabel=state?.mode==='live'&&match?'movil-exclusive-confirmed':'diana-or-native',dispatcher=dispatch?'finser-resident':'none'
     return{state,at,heartbeat:heartbeat&&Number.isFinite(heartbeat.getTime())?heartbeat.toISOString():null,mode,ownerLabel,dispatcher,dispatch,identity,match,documents,rollback,welcome,providerVerified}
   }
-  return{async tick(){
+  return{async refreshLearning(){
+    if(!learningEnabled||env[prefix+'ENABLED']!=='true'||!internallyOwned())return
+    if(learningInFlight){await learningInFlight;return}
+    const {config,residentSource}=initSource()
+    learningInFlight=residentSource.residentAdmit(config.scopeRef,true)
+    try{await learningInFlight}finally{learningInFlight=null}
+  },async tick(){
     if(env[prefix+'ENABLED']!=='true'||!internallyOwned())return{observed:0,accepted:0,held:0}
     // Admission is local and authoritative. Shadow/idle passes must not
     // consume Meta API calls. The executor verifies the provider immediately

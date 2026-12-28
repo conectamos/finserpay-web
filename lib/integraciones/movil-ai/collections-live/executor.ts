@@ -1,6 +1,7 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue} from './public-copy'
+import learningCatalog from './sara-learning-catalog.json'
 
 export const collectionsLiveSender='+573124085562'
 export const collectionsLiveStyleRevision='finser-cartera-es-co-2026-12-27-v1'
@@ -61,12 +62,15 @@ function decisionFor(row:NativeRow,authority:Authority):PublicDecision{
   const metadata=decisionType[row.action_kind]
   return {...metadata,message:row.reply_text,conversationRef:authority.conversationRef,messageRef:authority.inboundRef,liveExecution:false,styleRevision:collectionsLiveStyleRevision,agent:row.action_kind==='balance'||row.action_kind==='document'?'Martín':'Sara'}
 }
-function validRow(row:NativeRow,now:Date){
+function validRow(row:NativeRow,now:Date,learningEnabled:boolean){
   return uuid.test(row.inbound_id)&&uuid.test(row.conversation_id)&&Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&
     ref(row.proof_ref)&&timeWindow(row,now)&&Object.hasOwn(publicReplies,row.action_kind)&&
     (row.action_kind==='balance'?sha(row.source_digest)&&row.document_digest===undefined&&row.reply_text.length>=8&&row.reply_text.length<=2000:
       row.action_kind==='document'?sha(row.source_digest)&&sha(row.document_digest)&&publicReplies.document.includes(row.reply_text):
-      row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&publicReplies[row.action_kind].includes(row.reply_text))
+      row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
+        publicReplies[row.action_kind].includes(row.reply_text)||
+        learningEnabled&&['greeting','clarification','request-document','payment-help'].includes(row.action_kind)&&
+          learningCatalog.some(entry=>entry.kind===row.action_kind&&entry.alternative===row.reply_text&&publicReplies[row.action_kind].includes(entry.baseline))))
 }
 let nextDiagnostic=0
 function reportHeld(stage:string){
@@ -74,7 +78,7 @@ function reportHeld(stage:string){
   nextDiagnostic=Date.now()+60000
   console.warn('[collections-resident] held',stage)
 }
-export function createCollectionsLiveExecutor(input:{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
+export function createCollectionsLiveExecutor(input:{enabled:boolean;learningEnabled?:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(v=>v===0))throw Error('Invalid live reference key.')
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
@@ -102,7 +106,7 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;source:Live
       if(!input.enabled||!ownerValid(owner))return unavailable('live-off')
       try{
         const rows=await input.source.observe(owner),at=now()
-        if(rows.length>20||rows.some(row=>!validRow(row,at)))return unavailable('source-invalid')
+        if(rows.length>20||rows.some(row=>!validRow(row,at,input.learningEnabled===true)))return unavailable('source-invalid')
         return {status:'observed',turns:rows.map(row=>project(owner,row,at))}
       }catch{return unavailable('observation-unavailable')}
     },
@@ -112,7 +116,7 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;source:Live
         const rows=await input.source.observe(owner),at=now()
         const row=rows.find(value=>opaque(owner,'inbound',value.inbound_id)===claim.inboundRef)
         if(!row)return receipt(owner,claim)
-        if(!validRow(row,at)||claim.claimedAt>at.toISOString()||claim.claimedAt<iso(row.observed_at))return unavailable('source-invalid')
+        if(!validRow(row,at,input.learningEnabled===true)||claim.claimedAt>at.toISOString()||claim.claimedAt<iso(row.observed_at))return unavailable('source-invalid')
         const projected=project(owner,row,at),expected=projected.decision,authority=projected.authority
         if(claim.proofRef!==authority.proofRef||claim.eventDigest!==authority.eventDigest||claim.conversationRef!==authority.conversationRef||
           claim.actionKind!==(row.action_kind==='handoff'?'handoff':row.action_kind==='document'?'document':'reply')||hash(JSON.stringify(expected))!==claim.actionDigest||!isDeepStrictEqual(decision,expected))return unavailable('decision-mismatch')
