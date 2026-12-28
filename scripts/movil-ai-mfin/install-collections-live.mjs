@@ -203,9 +203,7 @@ export async function upgradeRouting(env){
   if(check.rowCount!==1)throw fail('routing_owner');
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
-  const {upgradeReceiptSources}=await import('../payment-applied-receipt-schema.mjs')
-  await upgradeReceiptSources(db)
-  await installSaraMenus(db)
+  await installSaraRelease(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -360,4 +358,13 @@ export async function installSaraMenus(db){
  OR lower(trim(n.text)) IN ('cambiar cédula','cambiar cedula'))))`
  await db.query(candidate.replace(reset,()=>cleared).replace(marker,()=>"WHEN "+reuse+" THEN 'clarification' "+marker)
    .replace(action,()=>"CASE WHEN "+reuse+" THEN 'Ya tengo la cédula que compartiste. Para revisar tu solicitud desde otro WhatsApp, elige cómo quieres seguir.' WHEN policy.action_kind='greeting'"))
+}
+
+// The live baseline already has receipts and the public recovery reply.
+// Run the two dependent menu upgrades inside the caller's transaction.
+export async function installSaraRelease(db){
+  const {upgradeReceiptSources}=await import('../payment-applied-receipt-schema.mjs')
+  await upgradeReceiptSources(db)
+  await installThirdPartyHelp(db)
+  await installSaraMenus(db)
 }

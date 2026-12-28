@@ -82,8 +82,10 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     INSERT INTO "Sede" VALUES(1,1,true);INSERT INTO "Aliado" VALUES(1,true,'FINSERPAY')`);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installSaraProfile(db);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installRecovery(db);
-    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installThirdPartyHelp(db);
-    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installSaraMenus(db);
+    const {installSaraRelease,installSaraMenus}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs');
+    await db.exec(`CREATE TABLE "PaymentAppliedReceipt"(source text NOT NULL CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY')))`);
+    await assert.rejects(installSaraMenus(db),/menu_policy/);
+    await installSaraRelease(db);
     await db.query('SAVEPOINT recovery');
     await db.query("UPDATE public.\"AttentionMessage\" SET text='123456789' WHERE id=$1",[row(10)]);
     const recovery=async text=>(await db.query("SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,'TEST-RECOVERY',$6,'clarification',$7)",[owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10),(await db.query('SELECT version FROM public."AttentionConversation" WHERE id=$1',[row(11)])).rows[0].version,'d'.repeat(64),text])).rows;
