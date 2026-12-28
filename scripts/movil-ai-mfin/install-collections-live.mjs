@@ -4,6 +4,8 @@ import pg from 'pg';
 import {normalizeCaFingerprint} from './database-ca.mjs';
 import {createScramVerifier} from './provision-database-logins.mjs';
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_',base='1bba0b449da8f6932599448cb61b8d1572aaf532';
+const verifyBase='906fbf14b641056e4e1049171cf38c0e8cb36e8f';
+const installedSchemaManifest='a3fc74e44d261425b185fa1f1806c424b11b8ce36022b23f3d313505071ced9f';
 const officialCaPin='382f4fad47d483576d9f640e5221549362fc99299cdfa87fde4135bd0a2eee48';
 const rolePlans=[['FINSER_MOVIL_COLLECTIONS_LIVE_','movil_collections_live_worker',['observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document']],['FINSER_MOVIL_COLLECTIONS_IDENTITY_','movil_collections_identity_reader',['read_bundle','source_digest']],['FINSER_MOVIL_COLLECTIONS_CONTROL_','movil_collections_control_writer',['change_control']]];
 const sqlNames=['setup-movil-collections-live.sql','setup-movil-collections-identity-read.sql','setup-whatsapp-automation-meta.sql'];
@@ -11,7 +13,7 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const fail=(stage,code)=>Error(`Instalación de cartera no acreditada (${stage}${code?'_'+code:''}).`);
 const state=error=>/^[0-9A-Z]{5}$/.test(error?.code??'')?error.code:'UNKNOWN';
 const utc=v=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v;
-export function selectsCollectionsLiveRelease(env=process.env){return env[prefix+'INSTALL_ENABLED']==='true'||Boolean(env[prefix+'RELEASE_COMMIT']);}
+export function selectsCollectionsLiveRelease(env=process.env){return env[prefix+'INSTALL_ENABLED']==='true'||env[prefix+'VERIFY_ENABLED']==='true'||Boolean(env[prefix+'RELEASE_COMMIT']);}
 function loginConfig(env,p,expected,owner,now){
  const url=new URL(env[p+'DATABASE_URL']),password=decodeURIComponent(url.password),ca=new X509Certificate(env[p+'PG_CA_PEM']);
  if(env[p+'PG_ROLE']!==expected||decodeURIComponent(url.username)!==expected||url.hostname!==owner.hostname||(url.port||'5432')!==(owner.port||'5432')||url.pathname!==owner.pathname||url.search||url.hash||!['postgres:','postgresql:'].includes(url.protocol)||!/^[A-Za-z0-9_-]{43}$/.test(password)||Buffer.from(password,'base64url').toString('base64url')!==password||password===decodeURIComponent(owner.password)||!ca.ca||ca.subject!==ca.issuer||!ca.verify(ca.publicKey)||normalizeCaFingerprint(ca.fingerprint256)!==normalizeCaFingerprint(env[p+'PG_CA_SHA256'])||+now<Date.parse(ca.validFrom)||+now>=Date.parse(ca.validTo))throw fail('database');
@@ -24,10 +26,55 @@ async function boundary(client,name,functions,schema){const row=(await client.qu
  NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f') AND(has_table_privilege($1,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege($1,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create,
  NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE') AND NOT(n.nspname=$2 AND p.proname=ANY($3::text[]))) AS no_definers`,[name,schema,functions])).rows[0];if(!row||Object.values(row).some(v=>v!==true))throw fail('role_boundary');}
+async function verifyInstalledFunctions(client,contents,plans){
+ const definitions=new Map();
+ for(const sql of contents){
+  for(const match of sql.matchAll(/^CREATE OR REPLACE FUNCTION (movil_collections_(?:live|identity))\.(\w+)\s*\(([\s\S]*?)\)\s*(RETURNS[\s\S]*?)\bAS \$\$([\s\S]*?)\$\$;/gm)){
+   const [,schema,name,args,header,body]=match,key=schema+'.'+name,language=/\bLANGUAGE (sql|plpgsql)\b/.exec(header)?.[1];
+   if(definitions.has(key)||!language||!header.includes('SET search_path=pg_catalog'))throw fail('schema_functions');
+   definitions.set(key,{body,language,security:header.includes('SECURITY DEFINER'),volatility:header.includes('IMMUTABLE')?'i':header.includes('STABLE')?'s':'v',args:args.trim()?args.split(',').length:0,returnsSet:/^RETURNS (TABLE|SETOF)\b/.test(header)});
+  }
+ }
+ const {rows}=await client.query(`SELECT n.nspname AS schema,p.proname AS name,p.prosrc AS body,l.lanname AS language,p.prosecdef AS security,
+  p.provolatile::text AS volatility,p.pronargs::int AS args,p.proretset AS "returnsSet",p.proconfig AS config,
+  NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS private
+  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
+  WHERE n.nspname IN ('movil_collections_live','movil_collections_identity')`);
+ if(!definitions.size||rows.length!==definitions.size)throw fail('schema_functions');
+ for(const row of rows){
+  const expected=definitions.get(row.schema+'.'+row.name);
+  if(!expected||row.body!==expected.body||row.language!==expected.language||row.security!==expected.security||row.volatility!==expected.volatility||row.args!==expected.args||row.returnsSet!==expected.returnsSet||JSON.stringify(row.config)!=='["search_path=pg_catalog"]'||row.private!==true)throw fail('schema_functions');
+ }
+ for(const p of plans){
+  const {rows}=await client.query(`SELECT n.nspname AS schema,pr.proname AS name FROM pg_proc pr JOIN pg_namespace n ON n.oid=pr.pronamespace
+   WHERE n.nspname IN ('movil_collections_live','movil_collections_identity') AND has_function_privilege($1,pr.oid,'EXECUTE')`,[p.name]);
+  if(rows.length!==p.functions.length||rows.some(row=>row.schema!==p.schema||!p.functions.includes(row.name))||new Set(rows.map(row=>row.name)).size!==p.functions.length)throw fail('schema_grants');
+ }
+}
+async function verifyInstalledSchema(client){
+ const {rows}=await client.query(`SELECT
+  (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='movil_collections_live' AND c.relkind='r')=4
+    AND to_regclass('movil_collections_live.scope') IS NOT NULL AND to_regclass('movil_collections_live.control') IS NOT NULL
+    AND to_regclass('movil_collections_live.control_event') IS NOT NULL AND to_regclass('movil_collections_live.turn') IS NOT NULL AS live_tables,
+  NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='movil_collections_identity' AND c.relkind IN ('r','p','v','m','f')) AS identity_no_tables,
+  NOT row_security_active('movil_collections_live.scope') AND NOT row_security_active('movil_collections_live.control')
+    AND NOT row_security_active('movil_collections_live.control_event') AND NOT row_security_active('movil_collections_live.turn')
+    AND NOT row_security_active('public."AttentionMetaOutbox"') AND NOT row_security_active('public."WhatsAppAutomationMetaOutbox"') AS unfiltered,
+  EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='public."AttentionMetaOutbox"'::regclass AND attname='userId' AND NOT attnotnull AND NOT attisdropped)
+    AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public."AttentionMetaOutbox"'::regclass AND conname='AttentionMetaOutbox_movil_actor'
+      AND convalidated AND position('SYSTEM_MOVIL' in pg_get_constraintdef(oid))>0 AND position('Sara · MOVIL AI' in pg_get_constraintdef(oid))>0) AS actor_guard,
+  EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public."AttentionMetaOutbox"'::regclass AND tgname='AttentionMetaOutbox_movil_handoff' AND tgenabled='O'
+    AND tgfoid='movil_collections_live.reconcile_handoff()'::regprocedure) AS handoff_guard,
+  EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public."WhatsAppAutomationMetaOutbox"'::regclass
+    AND conname='WhatsAppAutomationMetaOutbox_templateName_check' AND convalidated AND position('finser_bienvenida_plan_v1' in pg_get_constraintdef(oid))>0)
+    AND to_regclass('public."WhatsAppAutomationMetaOutbox_conversation"') IS NOT NULL AS welcome_schema`);
+ if(rows.length!==1||Object.values(rows[0]).some(value=>value!==true))throw fail('schema_catalog');
+}
 async function prepareCollectionsLiveInternal(env=process.env,deps={}){
- const now=deps.now??new Date(),commit=env[prefix+'RELEASE_COMMIT'];
- if(env[prefix+'INSTALL_ENABLED']!=='true'||env[prefix+'BASE_COMMIT']!==base||! /^[a-f0-9]{40}$/.test(commit??'')||commit===base||env.RAILWAY_GIT_COMMIT_SHA!==commit||env[prefix+'DISPATCHER']!=='finser-resident'||env[prefix+'PUBLIC_ONLY']!=='false'||
+ const now=deps.now??new Date(),commit=env[prefix+'RELEASE_COMMIT'],verifying=env[prefix+'VERIFY_ENABLED']==='true',expectedBase=verifying?verifyBase:base;
+ if((verifying?env[prefix+'INSTALL_ENABLED']!=='false':env[prefix+'INSTALL_ENABLED']!=='true'||!['false',undefined].includes(env[prefix+'VERIFY_ENABLED']))||env[prefix+'BASE_COMMIT']!==expectedBase||! /^[a-f0-9]{40}$/.test(commit??'')||commit===expectedBase||env.RAILWAY_GIT_COMMIT_SHA!==commit||env[prefix+'DISPATCHER']!=='finser-resident'||env[prefix+'PUBLIC_ONLY']!=='false'||
   [prefix+'ENABLED',prefix+'RESIDENT_ENABLED',prefix+'FINANCIAL_ENABLED',prefix+'DOCUMENTS_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED','FINSER_MOVIL_COLLECTIONS_CONTROL_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED'].some(key=>env[key]!=='true'))throw fail('release');
+ if(verifying&&(env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta'||env.DAPTA_BIENVENIDA_ENABLED!=='true'||env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true'||env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true'||env.WHATSAPP_GRAPH_API_VERSION!=='v25.0'||!env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()))throw fail('runtime_flags');
  const a=JSON.parse(env[prefix+'CONTROL_APPROVAL_JSON']??'null'),fields=['scopeRef','sender','phoneNumberId','wabaId','workspaceId','agentId','agentChannelIdFromConfig','ownerApprovalDigest','approvedAt'];
  if(!a||Object.keys(a).length!==fields.length||fields.some(k=>!Object.hasOwn(a,k))||!/^MCOL-S-[a-f0-9]{32}$/.test(a.scopeRef)||a.sender!=='+573124085562'||a.phoneNumberId!=='1162059967000416'||a.wabaId!=='2148284059050848'||a.phoneNumberId!==env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID||a.wabaId!==env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID||a.workspaceId!==env.DAPTA_ATTENTION_WORKSPACE_ID||a.agentId!==env.DAPTA_ATTENTION_AGENT_ID||a.agentChannelIdFromConfig!==true||!env.DAPTA_ATTENTION_AGENT_CHANNEL_ID||! /^[a-f0-9]{64}$/.test(a.ownerApprovalDigest)||!utc(a.approvedAt)||Date.parse(a.approvedAt)>+now||+now-Date.parse(a.approvedAt)>86400000)throw fail('scope_approval');
  const crypt=['REQUEST_KEY_HEX','RESPONSE_KEY_HEX','REFERENCE_KEY_HEX'].map(k=>env[prefix+k]);crypt.push(env.FINSER_MOVIL_COLLECTIONS_CONTROL_KEY_HEX);
@@ -37,22 +84,25 @@ async function prepareCollectionsLiveInternal(env=process.env,deps={}){
  if(new Set(plans.map(p=>p.password)).size!==plans.length||plans.some(p=>p.pin!==(deps.expectedCaPin??officialCaPin)))throw fail('database');
  const contents=await Promise.all(sqlNames.map(name=>(deps.readFile??readFile)(new URL('../'+name,import.meta.url),'utf8').then(s=>s.replaceAll('\r\n','\n'))));
  const manifest=hash(JSON.stringify(sqlNames.map((name,i)=>[name,hash(contents[i])])));
- if(manifest!==env[prefix+'SCHEMA_MANIFEST_SHA256'])throw fail('schema_digest');
+ if(manifest!==env[prefix+'SCHEMA_MANIFEST_SHA256']||verifying&&manifest!==installedSchemaManifest)throw fail('schema_digest');
  const createClient=deps.createClient??(options=>new pg.Client(options));const client=createClient(connection(owner,plans[0].ca));let stage='owner_connection';
  try{
-  await client.connect();await roleVerified(client,decodeURIComponent(owner.username));await client.query('BEGIN');
+  await client.connect();await roleVerified(client,decodeURIComponent(owner.username));await client.query(verifying?'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY':'BEGIN');
   try{
-   stage='lock';await client.query("SET LOCAL lock_timeout='3000ms'");await client.query("SELECT pg_advisory_xact_lock(hashtextextended('finserpay:collections-live-install:v1',0))");
+   stage='lock';await client.query("SET LOCAL lock_timeout='3000ms'");if(!verifying)await client.query("SELECT pg_advisory_xact_lock(hashtextextended('finserpay:collections-live-install:v1',0))");
    stage='shadow_scope';const source=(await client.query(`SELECT EXISTS(SELECT 1 FROM movil_collections_shadow.scope WHERE scope_ref=$1 AND sender=$2 AND phone_number_id=$3 AND waba_id=$4 AND workspace_id=$5 AND agent_id=$6 AND agent_channel_id=$7 AND owner='diana-or-native' AND revoked_at IS NULL AND valid_until>clock_timestamp()) AS matched`,[a.scopeRef,a.sender,a.phoneNumberId,a.wabaId,a.workspaceId,a.agentId,env.DAPTA_ATTENTION_AGENT_CHANNEL_ID])).rows[0];if(source?.matched!==true)throw fail(stage);
-   stage='schema';for(const sql of contents)await client.query(sql.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,''));
-   for(const p of plans){stage='role';const old=(await client.query('SELECT rolcanlogin FROM pg_roles WHERE rolname=$1',[p.name])).rows[0];if(!old)throw fail(stage);if(!old.rolcanlogin)await client.query(`ALTER ROLE "${p.name}" LOGIN PASSWORD '${createScramVerifier(p.password)}'`);await boundary(client,p.name,p.functions,p.schema);}
-   stage='control';const suffix=a.scopeRef.slice(-32);await client.query(`INSERT INTO movil_collections_live.control(scope_ref,mode,owner_revision,proof_ref,proof_digest,owner_approval_digest,workspace_id,agent_id,agent_channel_id) VALUES($1,'shadow',$2,$3,$4,$4,$5,$6,$7) ON CONFLICT(scope_ref) DO NOTHING`,[a.scopeRef,'SHADOW-'+suffix,'SHADOW-PROOF-'+suffix,a.ownerApprovalDigest,a.workspaceId,a.agentId,env.DAPTA_ATTENTION_AGENT_CHANNEL_ID]);
-   const proof=(await client.query(`SELECT (SELECT count(*) FROM movil_collections_live.control)=1 AND EXISTS(SELECT FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='shadow' AND owner_revision=$2 AND proof_digest=$3 AND paused_at IS NULL AND heartbeat_at IS NULL) AND NOT EXISTS(SELECT FROM movil_collections_live.scope) AND NOT EXISTS(SELECT FROM movil_collections_live.turn) AND NOT EXISTS(SELECT FROM movil_collections_live.control_event) AS verified`,[a.scopeRef,'SHADOW-'+suffix,a.ownerApprovalDigest])).rows[0];if(proof?.verified!==true)throw fail(stage);
+   stage='schema';
+   if(verifying){await verifyInstalledSchema(client);await verifyInstalledFunctions(client,contents,plans);}
+   else for(const sql of contents)await client.query(sql.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,''));
+   for(const p of plans){stage='role';const old=(await client.query('SELECT rolcanlogin FROM pg_roles WHERE rolname=$1',[p.name])).rows[0];if(!old||verifying&&!old.rolcanlogin)throw fail(stage);if(!old.rolcanlogin)await client.query(`ALTER ROLE "${p.name}" LOGIN PASSWORD '${createScramVerifier(p.password)}'`);await boundary(client,p.name,p.functions,p.schema);}
+   stage='control';const suffix=a.scopeRef.slice(-32);
+   if(!verifying)await client.query(`INSERT INTO movil_collections_live.control(scope_ref,mode,owner_revision,proof_ref,proof_digest,owner_approval_digest,workspace_id,agent_id,agent_channel_id) VALUES($1,'shadow',$2,$3,$4,$4,$5,$6,$7) ON CONFLICT(scope_ref) DO NOTHING`,[a.scopeRef,'SHADOW-'+suffix,'SHADOW-PROOF-'+suffix,a.ownerApprovalDigest,a.workspaceId,a.agentId,env.DAPTA_ATTENTION_AGENT_CHANNEL_ID]);
+   const proof=(await client.query(`SELECT (SELECT count(*) FROM movil_collections_live.control)=1 AND EXISTS(SELECT FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='shadow' AND owner_revision=$2 AND proof_digest=$3 AND paused_at IS NULL AND heartbeat_at IS NULL${verifying?' AND owner_approval_digest=$3 AND proof_ref=$4 AND workspace_id=$5 AND agent_id=$6 AND agent_channel_id=$7 AND conflict_at IS NULL':''}) AND NOT EXISTS(SELECT FROM movil_collections_live.scope) AND NOT EXISTS(SELECT FROM movil_collections_live.turn) AND NOT EXISTS(SELECT FROM movil_collections_live.control_event)${verifying?` AND NOT EXISTS(SELECT FROM public."AttentionMetaOutbox" WHERE "actorKey"='SYSTEM_MOVIL') AND NOT EXISTS(SELECT FROM public."WhatsAppAutomationMetaOutbox" WHERE "templateName"='finser_bienvenida_plan_v1')`:''} AS verified`,verifying?[a.scopeRef,'SHADOW-'+suffix,a.ownerApprovalDigest,'SHADOW-PROOF-'+suffix,a.workspaceId,a.agentId,env.DAPTA_ATTENTION_AGENT_CHANNEL_ID]:[a.scopeRef,'SHADOW-'+suffix,a.ownerApprovalDigest])).rows[0];if(proof?.verified!==true)throw fail(stage);
    await client.query('COMMIT');
   }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
  }catch(error){if(/^Instalación de cartera no acreditada/.test(error?.message??''))throw error;throw fail(stage,state(error));}finally{await client.end().catch(()=>{});}
  for(const p of plans){const reader=createClient(connection(p.url,p.ca));try{await reader.connect();await roleVerified(reader,p.name);await boundary(reader,p.name,p.functions,p.schema);}catch(error){throw fail('reader_probe_after_schema_commit',state(error));}finally{await reader.end().catch(()=>{});}}
- const result={schemaInstalled:true,manifest,controlMode:'shadow',liveOwners:0,restrictedLogins:3,encrypted:true,customerDataRead:false,messagesSent:0};console.log(JSON.stringify(result));return result;
+ const result={schemaInstalled:!verifying,...(verifying?{schemaVerified:true,readOnly:true,liveScopes:0,liveTurns:0,controlAttempts:0,welcomeAttempts:0}:{}),manifest,controlMode:'shadow',liveOwners:0,restrictedLogins:3,encrypted:true,customerDataRead:false,messagesSent:0};console.log(JSON.stringify(result));return result;
 }
 export async function prepareCollectionsLiveFromRailway(env=process.env,deps={}){
  try{return await prepareCollectionsLiveInternal(env,deps);}catch(error){

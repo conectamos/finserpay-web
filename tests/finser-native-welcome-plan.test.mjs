@@ -14,7 +14,7 @@ const base=path.resolve(root,'../finser-multientidad-initial-consent-candidate')
 const pdfkit=createRequire(path.join(base,'package.json')).resolve('pdfkit');
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(workspace,'node_modules/next/dist/compiled/server-only/empty.js'),pdfkit}});
 const {prepareNativeWelcomePlan,nativeWelcomePlanPayload,validateNativeWelcomePlanAuthority,sendNativeWelcomePlan}=await jiti.import('../lib/finser-native-welcome-plan.ts');
-const {createWhatsAppAutomationMetaSender}=await jiti.import('../lib/whatsapp-automation-meta.ts');
+const {createWhatsAppAutomationMetaSender,verifyWhatsAppAutomationTemplateReady}=await jiti.import('../lib/whatsapp-automation-meta.ts');
 const {isMetaAutomationConfigured,FINSER_WELCOME_PLAN_TEMPLATE,FINSER_WELCOME_PLAN_BODY,FINSER_WELCOME_PLAN_NAMES,FINSER_WELCOME_PLAN_BUTTON,META_AUTOMATION_SCOPE}=await jiti.import('../lib/whatsapp-automation-meta-config.ts');
 const {validWelcomeWhatsAppGrant,WELCOME_WHATSAPP_OPT_IN}=await jiti.import('../lib/finser-native-welcome-authority.ts');
 const proofNow=new Date('2026-12-28T00:50:00.000Z'),phone='573000000000';
@@ -35,6 +35,10 @@ const source=()=>({scopeRef:'scope-ficticio-01',exclusiveWelcomeAuthority:true,o
   consent:{reference:'consentimiento-ficticio-01',creditId:123,phone,grantedAt:'2026-12-28T00:39:00.000Z',validUntil:'2026-12-28T00:59:00.000Z',channel:'whatsapp',purpose:'credit-welcome-and-servicing',revoked:false},
   plan:{montoCredito:575400,valorCuota:143850,plazoMeses:4,frecuenciaPago:'QUINCENAL',fechaPrimerPago:'2027-01-02',fechaProximoPago:'2027-01-02',abonos:[],settled:false,today:'2026-12-27',revisionRef:'revision-ficticia-01'}});
 const newTemplate=()=>({id:'123456789012345',name:FINSER_WELCOME_PLAN_TEMPLATE,language:'es',category:'UTILITY',status:'APPROVED',parameter_format:'NAMED',components:[{type:'HEADER',format:'DOCUMENT'},{type:'BODY',text:FINSER_WELCOME_PLAN_BODY},{type:'BUTTONS',buttons:[FINSER_WELCOME_PLAN_BUTTON]}]});
+// Meta Graph's approved WABA representation differs from Dapta's named-slot
+// display. Preserve every character and the exact variable order.
+const positionalBody=FINSER_WELCOME_PLAN_NAMES.reduce((body,name,index)=>body.replace(`{{${name}}}`,`{{${index+1}}}`),FINSER_WELCOME_PLAN_BODY);
+const positionalTemplate=()=>({...newTemplate(),parameter_format:'POSITIONAL',components:[{type:'HEADER',format:'DOCUMENT'},{type:'BODY',text:positionalBody},{type:'BUTTONS',buttons:[FINSER_WELCOME_PLAN_BUTTON]}]});
 const oldTemplate=()=>({id:'234567890123456',name:'bienvenida',language:'es',category:'MARKETING',status:'APPROVED',parameter_format:'POSITIONAL',components:[{type:'BODY',text:'Hola {{1}}.'}]});
 const config=(enabled=true)=>({WHATSAPP_AUTOMATIONS_PROVIDER:'meta',WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',WHATSAPP_ATTENTION_PHONE_NUMBER_ID:META_AUTOMATION_SCOPE.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:META_AUTOMATION_SCOPE.wabaId,WHATSAPP_ATTENTION_ACCESS_TOKEN:`ficticio-${randomUUID()}`,WHATSAPP_GRAPH_API_VERSION:'v25.0',...(enabled?{WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:'true',WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:'true'}:{})});
 const render=async input=>{
@@ -103,7 +107,26 @@ test('approved exact named document is uploaded privately and accepted once unde
 
 test('catalog drift blocks the welcome before reserving its native operation',async t=>{
   const f=await fixture(t,{template:()=>({...newTemplate(),parameter_format:'POSITIONAL'})});
-  assert.equal((await f.send(f.input)).code,'TEMPLATE_NOT_APPROVED');assert.equal(f.uploads,0);assert.equal(f.messages,0);assert.equal((await f.db.query('SELECT count(*)::int AS n FROM "WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+  assert.equal((await f.send(f.input)).code,'TEMPLATE_CONTENT_CHANGED');assert.equal(f.uploads,0);assert.equal(f.messages,0);assert.equal((await f.db.query('SELECT count(*)::int AS n FROM "WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+});
+
+test('approved exact Graph positional welcome has ordered text parameters and identical visible content, one native send',async t=>{
+  const f=await fixture(t,{template:positionalTemplate});const first=await f.send(f.input);
+  assert.equal(first.status,'accepted');assert.equal(f.uploads,1);assert.equal(f.messages,1);assert.equal(f.guards,2);
+  const sent=f.requests.find(item=>typeof item==='object');assert.equal(sent.template.name,FINSER_WELCOME_PLAN_TEMPLATE);
+  assert.deepEqual(sent.template.components[1].parameters,f.input.body.map(text=>({type:'text',text})));
+  assert.equal(sent.template.components[0].parameters[0].document.id,'927654321098765');
+  const expected=FINSER_WELCOME_PLAN_NAMES.reduce((body,name,index)=>body.replace(`{{${name}}}`,f.input.body[index]),FINSER_WELCOME_PLAN_BODY)+'\nAPP FINSER PAY: https://finserpay.com/clientes';
+  const stored=(await f.db.query('SELECT "renderedText",status FROM "WhatsAppAutomationMetaOutbox"')).rows[0];assert.equal(stored.renderedText,expected);assert.equal(stored.status,'accepted');
+  assert.equal((await f.send(f.input)).status,'accepted');assert.equal(f.uploads,1);assert.equal(f.messages,1);
+});
+
+test('readiness accepts only the exact named or ordered numeric catalogue variants; all other transforms fail before sends',async()=>{
+  const check=template=>verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PLAN_TEMPLATE,{env:config(),database:{},rateLimitGuard:unrestrictedMetaRateLimitFixture,now:()=>proofNow.getTime(),fetcher:async()=>reply({data:[template]})});
+  for(const template of [newTemplate(),positionalTemplate()])assert.deepEqual(await check(template),{ready:true,code:'TEMPLATE_APPROVED'});
+  const body=value=>({...positionalTemplate(),components:[{type:'HEADER',format:'DOCUMENT'},{type:'BODY',text:value},{type:'BUTTONS',buttons:[FINSER_WELCOME_PLAN_BUTTON]}]});
+  for(const template of [body(positionalBody.replace('{{1}}','{{2}}')),body(positionalBody.replace('{{3}}','{{frecuencia}}')),body(positionalBody+'!'),body(positionalBody.replace('{{5}}','{{6}}')),
+    {...positionalTemplate(),category:'MARKETING'},{...positionalTemplate(),parameter_format:'OTHER'},{...newTemplate(),components:positionalTemplate().components}])assert.equal((await check(template)).ready,false);
 });
 
 test('the old welcome reservation wins over the new document for the same credit',async t=>{

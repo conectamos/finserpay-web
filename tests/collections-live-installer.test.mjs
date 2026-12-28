@@ -6,7 +6,7 @@ import {existsSync,writeFileSync,readFileSync,copyFileSync,mkdtempSync,openSync,
 import {join,resolve} from 'node:path';
 import {createServer} from 'node:net';
 import pg from 'pg';
-import {prepareCollectionsLiveFromRailway} from '../scripts/movil-ai-mfin/install-collections-live.mjs';
+import {prepareCollectionsLiveFromRailway,selectsCollectionsLiveRelease} from '../scripts/movil-ai-mfin/install-collections-live.mjs';
 const pgBin='C:/Program Files/PostgreSQL/18/bin',openssl='C:/Program Files/Git/mingw64/bin/openssl.exe';
 const available=process.platform==='win32'&&existsSync(join(pgBin,'initdb.exe'))&&existsSync(openssl);
 const exec=(file,args)=>execFileSync(file,args,{windowsHide:true,stdio:'pipe',timeout:60_000});
@@ -44,5 +44,32 @@ test('consolidated installer with real PG18/TLS creates shadow only, three isola
   assert.equal((await admin.query('SELECT mode FROM movil_collections_live.control')).rows[0].mode,'shadow');assert.equal((await admin.query('SELECT count(*)::int AS n FROM movil_collections_live.scope')).rows[0].n,0);
   for(const {role,password} of roles){const reader=createClient({user:role,password,database:'postgres',ssl:{ca:pem,rejectUnauthorized:true}});await reader.connect();try{await assert.rejects(reader.query('SELECT * FROM public."AttentionMessage"'),{code:'42501'});}finally{await reader.end();}}
   assert.equal((await admin.query('SELECT count(*)::int AS n FROM public."WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+  const verification={...env,RAILWAY_GIT_COMMIT_SHA:'c'.repeat(40),[pre+'INSTALL_ENABLED']:'false',[pre+'VERIFY_ENABLED']:'true',
+   [pre+'BASE_COMMIT']:'906fbf14b641056e4e1049171cf38c0e8cb36e8f',[pre+'RELEASE_COMMIT']:'c'.repeat(40),WHATSAPP_AUTOMATIONS_PROVIDER:'meta',DAPTA_BIENVENIDA_ENABLED:'true',
+   WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',WHATSAPP_GRAPH_API_VERSION:'v25.0',WHATSAPP_ATTENTION_ACCESS_TOKEN:'fixture-only'};
+  assert.equal(selectsCollectionsLiveRelease({[pre+'VERIFY_ENABLED']:'true'}),true);assert.equal(selectsCollectionsLiveRelease({}),false);
+  const calls=[],readOnlyClient=config=>{const client=createClient(config),query=client.query.bind(client);client.query=(sql,...args)=>{calls.push(sql);assert.match(sql,/^(SELECT|BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY|SET LOCAL|COMMIT|ROLLBACK)\b/);return query(sql,...args)};return client};
+  const readOnlyDeps={...deps,createClient:readOnlyClient};
+  await assert.rejects(prepareCollectionsLiveFromRailway({...verification,[pre+'INSTALL_ENABLED']:'true'},readOnlyDeps),/release/);
+  await assert.rejects(prepareCollectionsLiveFromRailway({...verification,[pre+'BASE_COMMIT']:env[pre+'BASE_COMMIT']},readOnlyDeps),/release/);
+  await assert.rejects(prepareCollectionsLiveFromRailway({...verification,[pre+'SCHEMA_MANIFEST_SHA256']:'0'.repeat(64)},readOnlyDeps),/schema_digest/);
+  await assert.rejects(prepareCollectionsLiveFromRailway({...verification,WHATSAPP_ATTENTION_SEND_ENABLED:'false'},readOnlyDeps),/runtime_flags/);
+  assert.equal(calls.length,0);
+  const verified=await prepareCollectionsLiveFromRailway(verification,readOnlyDeps);
+  assert.deepEqual(verified,{schemaInstalled:false,schemaVerified:true,readOnly:true,liveScopes:0,liveTurns:0,controlAttempts:0,welcomeAttempts:0,manifest,controlMode:'shadow',liveOwners:0,restrictedLogins:3,encrypted:true,customerDataRead:false,messagesSent:0});
+  assert.equal(calls.filter(sql=>sql==='BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY').length,1);
+  await admin.query("UPDATE movil_collections_live.control SET owner_approval_digest=repeat('b',64)");
+  await assert.rejects(prepareCollectionsLiveFromRailway(verification,readOnlyDeps),/control/);
+  await admin.query("UPDATE movil_collections_live.control SET owner_approval_digest=repeat('a',64)");
+  await admin.query('ALTER TABLE public."AttentionMetaOutbox" DISABLE TRIGGER "AttentionMetaOutbox_movil_handoff"');
+  await assert.rejects(prepareCollectionsLiveFromRailway(verification,readOnlyDeps),/schema_catalog/);
+  await admin.query('ALTER TABLE public."AttentionMetaOutbox" ENABLE TRIGGER "AttentionMetaOutbox_movil_handoff"');
+  await admin.query('ALTER FUNCTION movil_collections_identity.phone(text) STABLE');
+  await assert.rejects(prepareCollectionsLiveFromRailway(verification,readOnlyDeps),/schema_functions/);
+  await admin.query('ALTER FUNCTION movil_collections_identity.phone(text) IMMUTABLE');
+  await admin.query('GRANT EXECUTE ON FUNCTION movil_collections_identity.phone(text) TO movil_collections_identity_reader');
+  await assert.rejects(prepareCollectionsLiveFromRailway(verification,readOnlyDeps),/schema_grants/);
+  await admin.query('REVOKE EXECUTE ON FUNCTION movil_collections_identity.phone(text) FROM movil_collections_identity_reader');
+  assert.equal((await prepareCollectionsLiveFromRailway(verification,readOnlyDeps)).schemaVerified,true);
  }finally{await admin?.end().catch(()=>{});if(server&&server.exitCode===null){try{pgCommand('pg_ctl',['-D',data,'stop','-m','fast','-w']);}catch{server.kill();}}}
 });

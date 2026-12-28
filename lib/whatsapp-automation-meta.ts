@@ -33,15 +33,20 @@ function metadata(value: unknown, input: Pick<AutomationInput, "template">): Tem
   const rule = META_AUTOMATION_TEMPLATES[input.template];
   const rows = list(dict(value).data).map(dict).filter(row => row.name === input.template && row.language === rule.language);
   const welcome = input.template === FINSER_WELCOME_PLAN_TEMPLATE;
-  if (rows.length !== 1 || rows[0].status !== "APPROVED" || rows[0].parameter_format !== (welcome ? "NAMED" : "POSITIONAL") || !safeId(rows[0].id)) throw new AutomationError("TEMPLATE_NOT_APPROVED");
+  if (rows.length !== 1 || rows[0].status !== "APPROVED" || !(rows[0].parameter_format === "POSITIONAL" || welcome && rows[0].parameter_format === "NAMED") || !safeId(rows[0].id)) throw new AutomationError("TEMPLATE_NOT_APPROVED");
   const components = list(rows[0].components).map(dict);
   const bodies = components.filter(c => c.type === "BODY"), headers = components.filter(c => c.type === "HEADER");
   if(welcome){
     const buttons=components.filter(c=>c.type==="BUTTONS"),actual=list(buttons[0]?.buttons).map(dict).map(button=>({type:str(button.type),text:str(button.text),url:str(button.url)}));
-    const body=str(bodies[0]?.text),names=[...body.matchAll(/\{\{([a-z_][a-z0-9_]*)\}\}/g)].map(match=>match[1]);
+    const named=rows[0].parameter_format==="NAMED",body=str(bodies[0]?.text);
+    // Dapta names its slots while the approved Meta catalogue may expose the
+    // same exact template as positional. Only the exact five-slot ordered
+    // transformation is accepted; arbitrary positional content remains blocked.
+    const positionalBody=FINSER_WELCOME_PLAN_NAMES.reduce((text,name,index)=>text.replace(`{{${name}}}`,`{{${index+1}}}`),FINSER_WELCOME_PLAN_BODY);
+    const expectedBody=named?FINSER_WELCOME_PLAN_BODY:positionalBody;
     if(rows[0].category!=="UTILITY"||components.length!==3||bodies.length!==1||headers.length!==1||headers[0].format!=="DOCUMENT"||buttons.length!==1||
-      body!==FINSER_WELCOME_PLAN_BODY||JSON.stringify(names)!==JSON.stringify(FINSER_WELCOME_PLAN_NAMES)||JSON.stringify(actual)!==JSON.stringify([FINSER_WELCOME_PLAN_BUTTON]))throw new AutomationError("TEMPLATE_CONTENT_CHANGED");
-    return {id:str(rows[0].id),name:input.template,language:rule.language,body,footer:"",buttons:[`${FINSER_WELCOME_PLAN_BUTTON.text}: ${FINSER_WELCOME_PLAN_BUTTON.url}`],image:false,document:true,names:FINSER_WELCOME_PLAN_NAMES};
+      body!==expectedBody||JSON.stringify(actual)!==JSON.stringify([FINSER_WELCOME_PLAN_BUTTON]))throw new AutomationError("TEMPLATE_CONTENT_CHANGED");
+    return {id:str(rows[0].id),name:input.template,language:rule.language,body,footer:"",buttons:[`${FINSER_WELCOME_PLAN_BUTTON.text}: ${FINSER_WELCOME_PLAN_BUTTON.url}`],image:false,document:true,...(named?{names:FINSER_WELCOME_PLAN_NAMES}:{})};
   }
   if (bodies.length !== 1 || (rule.imageEnv ? headers.length !== 1 || headers[0].format !== "IMAGE" : headers.length !== 0)) throw new AutomationError("TEMPLATE_SHAPE_CHANGED");
   const body = str(bodies[0].text), parameters = [...body.matchAll(/\{\{(\d+)\}\}/g)].map(m => Number(m[1]));
@@ -223,7 +228,7 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
         if(!reserved.claimed)return result(row);lease=row.leaseToken!;
       }
       if(!row)throw new AutomationError("OUTBOX_NOT_FOUND");
-      const renderedBody=welcome?content.body.replace(/\{\{([a-z_][a-z0-9_]*)\}\}/g,(_,name)=>normalized.body[content.names!.indexOf(name)]):content.body.replace(/\{\{(\d+)\}\}/g,(_,n)=>normalized.body[Number(n)-1]);
+      const renderedBody=content.names?content.body.replace(/\{\{([a-z_][a-z0-9_]*)\}\}/g,(_,name)=>normalized.body[content.names!.indexOf(name)]):content.body.replace(/\{\{(\d+)\}\}/g,(_,n)=>normalized.body[Number(n)-1]);
       const rendered=[renderedBody,content.footer,...content.buttons].filter(Boolean).join("\n");
       let media: {id:string;mime:string}|undefined;
       if(image) {
@@ -263,7 +268,7 @@ export function createWhatsAppAutomationMetaSender(options: MetaAutomationOption
       row=await store.start(row.id,lease);
       const components: Dict[]=[];
       if(media)components.push({type:"header",parameters:[welcome?{type:"document",document:{id:media.id,filename:"plan-pagos.pdf"}}:{type:"image",image:{id:media.id}}]});
-      if(normalized.body.length)components.push({type:"body",parameters:normalized.body.map((text,index)=>({type:"text",...(welcome?{parameter_name:content.names![index]}:{}),text}))});
+      if(normalized.body.length)components.push({type:"body",parameters:normalized.body.map((text,index)=>({type:"text",...(content.names?{parameter_name:content.names[index]}:{}),text}))});
       let invoked=false;
       const networkOnly=async()=>{
         check();if(invoked)throw new AutomationError("SEND_ALREADY_STARTED");invoked=true;
