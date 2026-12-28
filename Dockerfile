@@ -68,6 +68,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-multi-finance-origination.mjs \
   /app/scripts/movil-ai-mfin/install-collections-shadow.mjs \
   /app/scripts/movil-ai-mfin/install-collections-live.mjs \
+  /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
   /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \

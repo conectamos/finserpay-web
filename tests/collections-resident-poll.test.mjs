@@ -61,7 +61,7 @@ test('explicit signed readiness still verifies the native provider in shadow bef
 
 test('signed settlement-readiness only exposes independent provider/aggregate counts, exact scope/revision and no dispatch',async()=>{
   const counts={emailQueued:1,whatsappQueued:2,whatsappProcessing:0,whatsappUncertain:0,whatsappSent:42,whatsappFailed:0,daptaOpenClaims:0};
-  let reads=0;const expected={status:'settlement-readiness',provider:'dapta',nativeReady:false,reason:'META_RATE_LIMITED',counts,observedAt:date.toISOString()};
+  let reads=0;const expected={status:'settlement-readiness',provider:'dapta',nativeReady:false,reason:'META_RATE_LIMITED',counts,historicalHold:{eligible:false,cutoff:'2026-12-28T03:02:42.611Z',count:0,digest:null},observedAt:date.toISOString()};
   const f=fixture({settlementReadiness:async()=>{reads++;return expected;}});
   async function call(revision,signatureOverride){
     const body=Buffer.from(JSON.stringify({version:1,requestRef:'FIXTURE-SETTLEMENT-01',issuedAt:date.toISOString(),owner:{scopeRef,ownerRevision:revision,proofDigest},operation:'settlement-readiness'}));
