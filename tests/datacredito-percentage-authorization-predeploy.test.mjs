@@ -41,6 +41,8 @@ function isolatedPredeploy(t) {
     "ensure-aliado-redescuento-schema.mjs": "throw Error('unexpected financial hook');",
     "ensure-datacredito-schema.mjs": "throw Error('unexpected full DataCredito migration');",
     "register-authorized-historical-annulment.mjs": "throw Error('unexpected historical financial hook');",
+    "ensure-credit-holder-authorization-schema.mjs": `if (process.env.FAIL_HOLDER_SCHEMA) throw Error('holder schema failed');
+      console.log('holder schema prepared');`,
   };
   for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
   const filename = join(dir, "railway-predeploy.mjs");
@@ -59,6 +61,27 @@ function isolatedPredeploy(t) {
     ...overrides,
   } });
 }
+
+test("holder authorization release requires the exact SHA and never enters prior pinned release branches", t => {
+  const run = isolatedPredeploy(t);
+  const prior = { FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT: "b".repeat(40),
+    FINSER_MFIN_ORIGINATION_SCHEMA_INSTALL_COMMIT: "c".repeat(40) };
+  const expected = { ...prior, FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT: sha };
+  const result = run(expected);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), ["holder schema prepared",
+    "Esquema de autorizaciones del titular preparado. Ejecuciones financieras bloqueadas."]);
+  for (const commit of ["", "bad-sha", "d".repeat(40)]) {
+    const invalid = run({ ...expected, FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT: commit });
+    assert.notEqual(invalid.status, 0);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /commit autorizado/);
+  }
+  const failed = run({ ...expected, FAIL_HOLDER_SCHEMA: "1" });
+  assert.notEqual(failed.status, 0);
+  assert.equal(failed.stdout, "");
+  assert.match(failed.stderr, /holder schema failed/);
+});
 
 test("percentage release fails closed on a missing, malformed or unrelated SHA and invalid prior pins", t => {
   const run = isolatedPredeploy(t);

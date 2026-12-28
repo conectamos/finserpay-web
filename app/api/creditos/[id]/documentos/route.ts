@@ -16,6 +16,8 @@ import {
 } from "@/lib/credit-route-lookup";
 import { isFinserPayCentralAlly } from "@/lib/aliados";
 import { withContractualCreditData } from "@/lib/credit-contract-data";
+import { CREDIT_AUTHORIZATION_ITEMS } from "@/lib/credit-authorizations";
+import { readVerifiedCreditHolderAuthorization } from "@/lib/credit-authorizations-storage";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -465,6 +467,15 @@ export async function GET(
       return NextResponse.json({ error: "Credito no encontrado" }, { status: 404 });
     }
     const credito = withContractualCreditData(storedCredit);
+    const snapshot = getSnapshotRoot(credito.contratoSnapshot);
+    const holderAuthorizationEvidence = await readVerifiedCreditHolderAuthorization(credito.id);
+    if (snapshot?.autorizacionesTitular && !holderAuthorizationEvidence) {
+      return NextResponse.json(
+        { error: "No se pudo verificar la evidencia de las autorizaciones del titular." },
+        { status: 409 }
+      );
+    }
+    const holderAuthorization = holderAuthorizationEvidence?.checklist;
 
     const fonts = getPdfFonts();
     const doc = new PDFDocument({
@@ -478,7 +489,6 @@ export async function GET(
       },
     });
     const bufferPromise = toBuffer(doc);
-    const snapshot = getSnapshotRoot(credito.contratoSnapshot);
     const pagareSnapshot =
       typeof snapshot?.pagare === "object" && snapshot.pagare !== null
         ? (snapshot.pagare as Record<string, unknown>)
@@ -907,7 +917,9 @@ export async function GET(
     );
     addParagraph(
       doc,
-      "1. FINALIDAD DEL TRATAMIENTO. Mis datos seran utilizados para evaluacion y aprobacion de solicitudes de credito, gestion de cobranza judicial y extrajudicial, consulta, reporte y actualizacion en centrales de riesgo, verificacion de identidad, prevencion de fraude, gestion comercial y contacto, y cumplimiento de obligaciones contractuales.",
+      holderAuthorization
+        ? "1. FINALIDAD DEL TRATAMIENTO. Mis datos seran utilizados para evaluacion y aprobacion de solicitudes de credito, gestion de cobranza judicial y extrajudicial, consulta, reporte y actualizacion en centrales de riesgo, verificacion de identidad, prevencion de fraude y cumplimiento de obligaciones contractuales. Las comunicaciones comerciales y el canal de WhatsApp se rigen por la decision independiente del titular registrada a continuacion."
+        : "1. FINALIDAD DEL TRATAMIENTO. Mis datos seran utilizados para evaluacion y aprobacion de solicitudes de credito, gestion de cobranza judicial y extrajudicial, consulta, reporte y actualizacion en centrales de riesgo, verificacion de identidad, prevencion de fraude, gestion comercial y contacto, y cumplimiento de obligaciones contractuales.",
       fonts
     );
     addParagraph(
@@ -950,6 +962,24 @@ export async function GET(
       `9. FECHA DE AUTORIZACION. ${formatDate(credito.contratoAceptadoAt)}. EL TITULAR: ${credito.clienteNombre} | ${(credito.clienteTipoDocumento || "CC").replace(/_/g, " ")} ${credito.clienteDocumento || "-"}.`,
       fonts
     );
+    if (holderAuthorization && holderAuthorizationEvidence) {
+      addSectionTitle(doc, "Autorizaciones digitales del titular", fonts);
+      addParagraph(
+        doc,
+        `Versión ${holderAuthorization.version}. Fecha de aceptación: ${formatDate(holderAuthorizationEvidence.acceptedAt)}.`,
+        fonts,
+      );
+      for (const statement of holderAuthorization.statements) {
+        const label = CREDIT_AUTHORIZATION_ITEMS.find((item) => item.key === statement.key)?.label;
+        const decision = holderAuthorization.choices[statement.key] ? "ACEPTADA" : "NO ACEPTADA";
+        addParagraph(doc, `${label || statement.key}: ${decision}. ${statement.text}`, fonts);
+      }
+      if (holderAuthorization.choices.whatsappCredito || holderAuthorization.choices.comunicacionesComerciales) {
+        addParagraph(doc, `Número de WhatsApp registrado en la firma: ${holderAuthorizationEvidence.whatsappPhone}.`, fonts);
+      }
+      addParagraph(doc, `Evidencia de firma: ${holderAuthorizationEvidence.provider} / ${holderAuthorizationEvidence.processUuid}.`, fonts);
+      addParagraph(doc, `SHA-256 del documento firmado: ${holderAuthorizationEvidence.signedDocumentSha256}.`, fonts);
+    }
 
     doc.addPage();
 

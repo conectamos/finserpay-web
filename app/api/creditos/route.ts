@@ -76,6 +76,8 @@ import {
   readFinancingTermsSeal,
   type FinancingTermsSeal,
 } from "@/lib/credit-amortization-contract";
+import { readSignedCreditAuthorizationChecklist } from "@/lib/credit-authorizations";
+import { buildCreditAuthorizationEvidence, persistCreditHolderAuthorization, type CreditAuthorizationEvidence } from "@/lib/credit-authorizations-storage";
 import {
   buildSignedCreditClosePayload,
   resolveSignedCreditPolicyFinancialSettings,
@@ -386,6 +388,7 @@ type CreditCreateBody = {
   referenciaFamiliar2Parentesco?: string;
   referenciaFamiliar2Telefono?: string;
   autorizacionDatosAceptada?: boolean;
+  autorizacionesTitular?: unknown;
   cartaAceptada?: boolean;
   contratoAceptado?: boolean;
   contratoCedulaFrenteCapturedAt?: string;
@@ -2154,6 +2157,10 @@ export async function POST(req: Request) {
     const fechaPrimerPago = firstPaymentResolution.date;
     const firmaSeguroPasoContratos = Boolean(body.firmaSeguroPasoContratos);
     const hasSignedContract = Boolean(aucoContract) || firmaSeguroPasoContratos;
+    if (!hasSignedContract) {
+      return NextResponse.json({ code: "CREDIT_SIGNED_AUTHORIZATIONS_REQUIRED",
+        error: "Finaliza la firma verificada del expediente del titular antes de crear el crédito." }, { status: 409 });
+    }
     if (!aucoContract) {
       if (creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" && !firmaSeguroPasoContratos) {
         return NextResponse.json({ code: "CREDIT_RISK_EXCEPTION_SIGNATURE_REQUIRED",
@@ -2214,8 +2221,12 @@ export async function POST(req: Request) {
         storedFirmaSeguroProcess.completedAt ||
           storedFirmaSeguroProcess.signedDocumentBase64
       );
+      const storedSeal = readFinancingTermsSeal(
+        (storedFirmaSeguroProcess.draftPayload as { financialTermsSeal?: unknown } | null)?.financialTermsSeal);
+      const requiresAuthorizationEvidence = Boolean(storedSeal?.snapshot.autorizacionesTitular);
 
-      firmaSeguroProcess = storedProcessCompleted
+      firmaSeguroProcess = storedProcessCompleted && (!requiresAuthorizationEvidence ||
+        (storedFirmaSeguroProcess.completedAt && storedFirmaSeguroProcess.signedDocumentBase64))
         ? storedFirmaSeguroProcess
         : await refreshFirmaSeguroProcess(storedFirmaSeguroProcess);
 
@@ -2345,6 +2356,7 @@ export async function POST(req: Request) {
     const financingTermsSeal = createFinancingTermsSeal({
       folio,
       documento: clienteDocumento,
+      autorizacionesTitular: signedTermsSnapshot?.autorizacionesTitular,
       contrato: {
         tipoDocumento: clienteTipoDocumento,
         clienteNombre: clienteNombreFinal,
@@ -2411,6 +2423,32 @@ export async function POST(req: Request) {
           },
           { status: 409 }
         );
+      }
+    }
+    // Only choices embedded in the provider's verified, signed folio qualify.
+    // Ordinary form flags and old blanket authorizations never create this evidence.
+    const signedAuthorizations = readSignedCreditAuthorizationChecklist(financingTermsSeal.snapshot.autorizacionesTitular);
+    let holderAuthorizationEvidence: CreditAuthorizationEvidence | null = null;
+    if (signedAuthorizations) {
+      const signedBytes = firmaSeguroProcess?.signedDocumentBase64
+        ? Buffer.from(firmaSeguroProcess.signedDocumentBase64, "base64") : null;
+      const firmaSeguroSignedHash = signedBytes?.subarray(0, 5).toString() === "%PDF-"
+        ? createHash("sha256").update(signedBytes).digest("hex") : "";
+      holderAuthorizationEvidence = buildCreditAuthorizationEvidence({
+        checklist: signedAuthorizations,
+        documentType: financingTermsSeal.snapshot.tipoDocumento,
+        documentNumber: financingTermsSeal.snapshot.documento,
+        phone: financingTermsSeal.snapshot.clienteTelefono,
+        acceptedAt: aucoContract?.providerSignedAt || aucoContract?.completedAt || firmaSeguroProcess?.completedAt || null,
+        provider: aucoContract ? "AUCO" : "FIRMASEGURO",
+        processUuid: aucoContract?.processUuid || firmaSeguroProcess?.processUuid || "",
+        signedDocumentSha256: aucoContract?.signedHash || firmaSeguroSignedHash,
+        signedDocumentFileName: aucoContract?.fileName || firmaSeguroProcess?.signedDocumentFileName || null,
+        financingTermsChecksum: financingTermsSeal.checksum,
+      });
+      if (!holderAuthorizationEvidence) {
+        return NextResponse.json({ code: "CREDIT_AUTHORIZATIONS_EVIDENCE_REQUIRED",
+          error: "No se pudo verificar el PDF firmado y las autorizaciones del titular. Actualiza el estado del proveedor antes de finalizar." }, { status: 409 });
       }
     }
     const existingCreditWithFolio = await prisma.credito.findUnique({
@@ -3392,6 +3430,18 @@ export async function POST(req: Request) {
             expectedDraftId: solicitudReservation.id })
         : null;
     const contratoSnapshot = {
+      ...(holderAuthorizationEvidence ? { autorizacionesTitular: {
+        ...holderAuthorizationEvidence.checklist,
+        acceptedAt: holderAuthorizationEvidence.acceptedAt,
+        provider: holderAuthorizationEvidence.provider,
+        processUuid: holderAuthorizationEvidence.processUuid,
+        signedDocumentSha256: holderAuthorizationEvidence.signedDocumentSha256,
+        signedDocumentFileName: holderAuthorizationEvidence.signedDocumentFileName,
+        whatsappPhone: holderAuthorizationEvidence.whatsappPhone,
+        documentType: holderAuthorizationEvidence.documentType,
+        documentNumber: holderAuthorizationEvidence.documentNumber,
+        financingTermsChecksum: holderAuthorizationEvidence.financingTermsChecksum,
+      } } : {}),
       ...(creditRiskAuthorization?.source === "INTERNAL_EXCEPTION" ? { creditAuthorization: {
         source: creditRiskAuthorization.source, exceptionId: creditRiskAuthorization.exceptionId,
         ...(creditRiskAuthorization.authorizationKind ? { authorizationKind: creditRiskAuthorization.authorizationKind } : {}),
@@ -4019,6 +4069,9 @@ export async function POST(req: Request) {
       const credit = await transaction.credito.create(
         transactionCreditCreateArgs
       );
+      if (holderAuthorizationEvidence) {
+        await persistCreditHolderAuthorization(transaction, credit.id, holderAuthorizationEvidence);
+      }
       let persistedCredit = credit;
 
       if (aucoContract) {
@@ -4187,20 +4240,37 @@ export async function POST(req: Request) {
     createdCreditId = created.id;
     const serializedCreated = serializeCredit(created);
 
-    // Only newly committed credits reach this point. A welcome failure must
-    // never roll back or change the outcome of the customer's credit.
-    const welcomeResult = await sendDaptaWelcome({
-      creditId: created.id,
-      phone: created.clienteTelefono,
-      name: created.clienteNombre,
-    });
-    if (welcomeResult === "pending_authority") {
-      console.info("[finser-welcome-plan] Welcome pending verification.", { creditId: created.id, reason: welcomeResult });
-    } else if (welcomeResult === "failed" || welcomeResult === "invalid_contact") {
-      console.error("[dapta-welcome] Credit welcome could not be sent.", {
+    // The signed authorization persisted with the credit is the recoverable
+    // intent. The worker verifies activation and the original destination.
+    if (holderAuthorizationEvidence?.checklist.choices.whatsappCredito && process.env.DAPTA_BIENVENIDA_ENABLED === "true") {
+      try {
+        after(async () => {
+          try {
+            const { dispatchCreditWelcomePlan } = await import("@/lib/credit-welcome-plan-runtime");
+            await dispatchCreditWelcomePlan(created.id);
+          } catch {
+            console.warn("[credit-welcome-plan] Post-commit wakeup pending.");
+          }
+        });
+      } catch {
+        console.warn("[credit-welcome-plan] Worker will recover the committed intent.");
+      }
+    } else if (!holderAuthorizationEvidence) {
+      // Historical signed folios without this checklist keep the current native
+      // explicit permission flow. No signature or blanket consent is inferred.
+      const welcomeResult = await sendDaptaWelcome({
         creditId: created.id,
-        reason: welcomeResult,
+        phone: created.clienteTelefono,
+        name: created.clienteNombre,
       });
+      if (welcomeResult === "pending_authority") {
+        console.info("[finser-welcome-plan] Welcome pending verification.", { creditId: created.id, reason: welcomeResult });
+      } else if (welcomeResult === "failed" || welcomeResult === "invalid_contact") {
+        console.error("[dapta-welcome] Credit welcome could not be sent.", {
+          creditId: created.id,
+          reason: welcomeResult,
+        });
+      }
     }
 
     return NextResponse.json({

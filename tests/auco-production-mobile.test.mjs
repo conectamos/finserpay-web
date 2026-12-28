@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import * as authorizationModule from "../lib/credit-authorizations.ts";
 
 // Execute the actual components with inert JSX, controlled hooks and no network.
 function harness(file, globals = {}, dependencies = {}) {
@@ -629,14 +630,29 @@ test("desmontar la fábrica aborta la consulta y descarta una respuesta tardía 
   assert.equal(monitor.timers.size, 0);
 });
 
-function advisor(initial, replies = [], registeredEmail) {
-  const calls = [], chats = [], updates = [];
+function advisor(initial, replies = [], registeredEmail, options = {}) {
+  const calls = [], chats = [], updates = [], authorizationSaves = [];
   const timers = new Map();
   let timerId = 0;
-  const props = { draftId: 71, summary: initial, registeredEmail, onChange: s => {
-    updates.push(s);
-    props.summary = s;
-  }};
+  const props = {
+    draftId: 71,
+    summary: initial,
+    registeredEmail,
+    authorizations: options.authorizations === undefined ? {
+      ...authorizationModule.createEmptyCreditAuthorizationChoices(),
+      tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true,
+    } : options.authorizations,
+    registeredPhone: "3000001234",
+    onAuthorizationsChange: choices => { props.authorizations = choices; },
+    prepareAuthorizations: async () => {
+      authorizationSaves.push(props.authorizations);
+      await options.prepareAuthorizations?.();
+    },
+    onChange: s => {
+      updates.push(s);
+      props.summary = s;
+    },
+  };
   const globals = {
     window: {
       setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
@@ -652,7 +668,7 @@ function advisor(initial, replies = [], registeredEmail) {
       return { ok: true, json: async () => replies.shift() };
     },
   };
-  const modules = { "@/lib/auco/summary": summaryModule };
+  const modules = { "@/lib/auco/summary": summaryModule, "@/lib/credit-authorizations": authorizationModule };
   const provider = harness("dashboard/creditos/use-auco-process.ts", globals, modules);
   const panel = harness("dashboard/creditos/auco-draft-panel.tsx", globals, {
     ...modules, "./use-auco-process": provider.exports,
@@ -682,8 +698,46 @@ function advisor(initial, replies = [], registeredEmail) {
       mounted[i]={deps:effect.deps,cleanup:effect()};
     });
   }
-  return { calls, chats, view, updates, props, timers, mount, tick, renderEffects(){view();applyEffects();} };
+  return { calls, chats, view, updates, props, timers, mount, tick, authorizationSaves, renderEffects(){view();applyEffects();} };
 }
+
+test("el checklist del titular se guarda antes del primer acceso; WhatsApp y comunicaciones comerciales siguen independientes", async () => {
+  const f = advisor(ready, [issued()], undefined, { authorizations: null });
+  const checklist = () => find(f.view(), "./credit-authorization-checklist")[0];
+  assert.equal(checklist().locked, false);
+  assert.equal(button(f.view(), "Generar QR").disabled, true);
+  assert.equal(button(f.view(), "Enviar por WhatsApp").disabled, true);
+  await button(f.view(), "Generar QR").onClick();
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.authorizationSaves.length, 0);
+
+  checklist().onChange({
+    ...authorizationModule.createEmptyCreditAuthorizationChoices(),
+    tratamientoDatos: true,
+    centralesRiesgo: true,
+    gestionCartera: true,
+  });
+  assert.equal(button(f.view(), "Generar QR").disabled, false);
+  assert.equal(button(f.view(), "Enviar por WhatsApp").disabled, false);
+  await button(f.view(), "Generar QR").onClick();
+  assert.equal(f.authorizationSaves.length, 1);
+  assert.equal(f.authorizationSaves[0].whatsappCredito, false);
+  assert.equal(f.authorizationSaves[0].comunicacionesComerciales, false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(checklist().locked, true);
+});
+
+test("un fallo al guardar el checklist no genera accesos ni consume el envío de AUCO", async () => {
+  const f = advisor(ready, [], undefined, {
+    prepareAuthorizations: async () => { throw Error("conflicto de borrador"); },
+  });
+  button(f.view(), "Enviar por WhatsApp").onClick();
+  await confirm(f.view()).onConfirm();
+  assert.equal(f.authorizationSaves.length, 1);
+  assert.equal(f.calls.length, 0);
+  assert.match(JSON.stringify(f.view()), /No se pudieron guardar las autorizaciones/);
+  assert.equal(button(f.view(), "Enviar por WhatsApp").disabled, false);
+});
 
 test("el asesor genera un solo QR web sin exponer el enlace ni enviar datos de acceso al borrador", async () => {
   const { view, calls, chats, updates, props } = advisor(ready, [issued()]);
@@ -844,6 +898,26 @@ test("el correo registrado requiere la oferta vigente, y el servidor debe conser
   assert.equal(mismatch.updates.length, 0);
   assert.ok(find(mismatch.view(), "p").some(item => item.role === "alert"));
   assert.equal(button(mismatch.view(), "Enviar por WhatsApp"), undefined);
+});
+
+test("un cambio de oferta de firma por correo durante el guardado del checklist impide despachar", async () => {
+  let releaseSave;
+  const f = advisor(emailReady, [], signatureEmail, {
+    prepareAuthorizations: () => new Promise(resolve => { releaseSave = resolve; }),
+  });
+  button(f.view(), "Enviar por WhatsApp").onClick();
+  find(f.view(), "input").find(item => item.name === "auco-signature-channel" && item.value === "email").onChange();
+  find(f.view(), "input").find(item => item.type === "checkbox").onChange({ currentTarget: { checked: true } });
+  const send = confirm(f.view()).onConfirm();
+  assert.equal(f.authorizationSaves.length, 1);
+  assert.equal(f.calls.length, 0);
+  f.props.summary = { ...emailReady, emailSignatureProof: "ef01".repeat(16) };
+  f.renderEffects();
+  releaseSave();
+  await send;
+  assert.equal(f.calls.length, 0);
+  assert.match(JSON.stringify(f.view()), /La solicitud cambió/);
+  assert.equal(button(f.view(), "Enviar por WhatsApp").disabled, false);
 });
 
 test("una validación a otro WhatsApp y firma por correo requieren las dos autorizaciones", async () => {

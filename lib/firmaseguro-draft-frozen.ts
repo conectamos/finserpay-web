@@ -152,6 +152,7 @@ export function buildFrozenDraftCorrection(input: {
     contratoSnapshot: {
       borradorId: input.draft.id,
       origen: "BORRADOR_FIRMASEGURO_CORREGIDO",
+      ...(terms.autorizacionesTitular ? { autorizacionesTitular: terms.autorizacionesTitular } : {}),
       ...(!input.nameCorrection && previous.firmaSeguroContractNameVersion === 1
         ? { firmaSeguroContractNameVersion: 1, firmaSeguroIdentity: previous.firmaSeguroIdentity }
         : {}),
@@ -268,6 +269,7 @@ export function buildFrozenPendingContactRedirect(input: {
     contratoSnapshot: {
       borradorId: input.draft.id,
       origen: "BORRADOR_FIRMASEGURO_REDIRECCION_CONTACTO",
+      ...(terms.autorizacionesTitular ? { autorizacionesTitular: terms.autorizacionesTitular } : {}),
       ...(previous.firmaSeguroContractNameVersion === 1
         ? { firmaSeguroContractNameVersion: 1, firmaSeguroIdentity: previous.firmaSeguroIdentity }
         : {}),

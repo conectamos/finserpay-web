@@ -9,10 +9,9 @@ import {PGlite} from '@electric-sql/pglite';
 import {unrestrictedMetaRateLimitFixture} from './meta-rate-limit-legacy-fixture.mjs';
 import {installWhatsAppAutomationMetaSchema} from '../scripts/whatsapp-automation-meta-schema.mjs';
 
-const root=path.resolve(import.meta.dirname,'..'),workspace=path.resolve(root,'../..');
-const base=path.resolve(root,'../finser-multientidad-initial-consent-candidate');
-const pdfkit=createRequire(path.join(base,'package.json')).resolve('pdfkit');
-const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(workspace,'node_modules/next/dist/compiled/server-only/empty.js'),pdfkit}});
+const root=path.resolve(import.meta.dirname,'..');
+const pdfkit=createRequire(import.meta.url).resolve('pdfkit');
+const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js'),pdfkit}});
 const {prepareNativeWelcomePlan,prepareNativeWelcomePermission,nativeWelcomePlanPayload,validateNativeWelcomePlanAuthority,sendNativeWelcomePlan}=await jiti.import('../lib/finser-native-welcome-plan.ts');
 const {createWhatsAppAutomationMetaSender,verifyWhatsAppAutomationTemplateReady}=await jiti.import('../lib/whatsapp-automation-meta.ts');
 const {isMetaAutomationConfigured,selectedWelcomePlanTemplate,FINSER_WELCOME_PLAN_TEMPLATE,FINSER_WELCOME_PLAN_BODY,FINSER_WELCOME_PLAN_NAMES,FINSER_WELCOME_PLAN_BUTTON,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V2_NAMES,FINSER_WELCOME_PLAN_V2_BODY,META_AUTOMATION_SCOPE}=await jiti.import('../lib/whatsapp-automation-meta-config.ts');

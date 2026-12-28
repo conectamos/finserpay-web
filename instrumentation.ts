@@ -32,4 +32,6 @@ export async function register() {
   startPaymentAppliedReceiptWorker();
   const { startCollectionsResidentWorker } = await import("./lib/integraciones/movil-ai/collections-live/resident");
   startCollectionsResidentWorker();
+  const { startCreditWelcomePlanWorker } = await import("./lib/credit-welcome-plan-runtime");
+  startCreditWelcomePlanWorker();
 }

@@ -528,6 +528,7 @@ model Credito {
   revisionesAbonoCapital        CreditPrincipalPaymentRevision[]
   amortizacion                  CreditoAmortizacion?
   wompiPaymentIntents           WompiPaymentIntent[]
+  holderAuthorization           CreditHolderAuthorization?
   liquidacionAliadoCredito      LiquidacionAliadoCredito?
   ajusteAnulacionAliado         AjusteAnulacionCreditoAliado?
   ajustesRecaudoCentral         AjusteRecaudoCentralAliado[]
@@ -1276,6 +1277,26 @@ model CreditWelcomeVoiceEvent {
   @@unique([creditoId, type, attemptNumber], map: "CreditWelcomeVoiceEvent_credit_type_key")
   @@unique([campaignId, creditoId, campaignSlot], map: "CreditWelcomeVoiceEvent_campaign_slot_key")
   @@index([status, createdAt, id], map: "CreditWelcomeVoiceEvent_pending_idx")
+}
+
+model CreditHolderAuthorization {
+  creditId                Int      @id
+  version                 String
+  acceptedAt              DateTime @db.Timestamptz(6)
+  documentType            String
+  documentNumber          String
+  whatsappPhone           String
+  provider                String
+  processUuid             String
+  signedDocumentSha256    String
+  signedDocumentFileName  String?
+  financingTermsChecksum  String
+  checklist               Json
+  createdAt               DateTime @default(now()) @db.Timestamptz(6)
+  credit                  Credito  @relation(fields: [creditId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([provider, processUuid], map: "CreditHolderAuthorization_provider_process")
+  @@index([documentNumber, acceptedAt(sort: Desc)], map: "CreditHolderAuthorization_document_accepted")
 }
 
 model CutCollectionProjection {

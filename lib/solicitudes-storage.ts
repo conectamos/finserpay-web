@@ -4,6 +4,8 @@ import type { Prisma } from "@/app/generated/prisma/client";
 import prisma from "@/lib/prisma";
 import { solicitudWithdrawalSchemaStatements } from "@/scripts/solicitud-withdrawal-schema.mjs";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
+import { createCreditAuthorizationChecklist, readSignedCreditAuthorizationChecklist,
+  type CreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import {
   ensureSecondCreditAuthorizationSchema,
   getSecondCreditEligibility,
@@ -776,6 +778,25 @@ function comparableSignedDraftValue(value: unknown) {
   if (typeof value === "string") return value.trim();
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   return JSON.stringify(value);
+}
+
+function preserveSignedAuthorizationChoices(
+  payload: Record<string, unknown>,
+  checklist: CreditAuthorizationChecklist | null,
+  compare: boolean,
+) {
+  if (!checklist) {
+    // No historical checklist can be inferred from a new browser autosave.
+    delete payload.autorizacionesTitular;
+    return;
+  }
+  if (compare && Object.prototype.hasOwnProperty.call(payload, "autorizacionesTitular")) {
+    const incoming = createCreditAuthorizationChecklist(payload.autorizacionesTitular);
+    if (!incoming || JSON.stringify(incoming.choices) !== JSON.stringify(checklist.choices)) {
+      throw new SolicitudCanonicalMutationError("SOLICITUD_TERMINOS_FIRMADOS_INMUTABLE");
+    }
+  }
+  payload.autorizacionesTitular = checklist.choices;
 }
 
 function imeiReissueSignedAt(
@@ -1590,6 +1611,10 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
         delete canonicalPayload[field];
       }
     }
+    if (targetRow?.payload && (clientCorrectionPending || identityCorrectionPending || financialCorrectionPending || imeiCorrectionPending)) {
+      preserveSignedAuthorizationChoices(canonicalPayload,
+        createCreditAuthorizationChecklist(targetRow.payload.autorizacionesTitular), false);
+    }
     const firmaSeguroRows = targetId
       ? await transaction.$queryRawUnsafe<FirmaSeguroDraftTermsRow[]>(
           `
@@ -1680,6 +1705,9 @@ export async function saveSolicitudDraft(input: SaveSolicitudDraftInput) {
         }
         canonicalPayload[field] = signedPayload[field];
       }
+      const sealedChecklist = readSignedCreditAuthorizationChecklist(
+        (signedPayload.financialTermsSeal as { snapshot?: { autorizacionesTitular?: unknown } } | null)?.snapshot?.autorizacionesTitular);
+      preserveSignedAuthorizationChoices(canonicalPayload, sealedChecklist, !deliveryEvidenceScope);
     }
     const storedStep = normalizeDraftStep(targetRow?.currentStep);
     const storedPayloadStep = normalizeDraftStep(

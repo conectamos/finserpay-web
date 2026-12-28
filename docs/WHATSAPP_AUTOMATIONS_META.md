@@ -27,13 +27,18 @@ nombre usan únicamente la posición 1.
 
 | Campaña | Habilitador | Plantilla / idioma | Activación existente |
 | --- | --- | --- | --- |
-| Bienvenida | `DAPTA_BIENVENIDA_ENABLED` | `bienvenida` / `es` | Creación individual nueva de crédito |
+| Bienvenida | `DAPTA_BIENVENIDA_ENABLED` | `finser_bienvenida_plan_v2` / `es` / `DOCUMENT` | Crédito entregable con autorización de WhatsApp verificada |
 | Vence mañana | `DAPTA_RECORDATORIO_1_DIA_ENABLED` | `1_dia_falta` / `es` | 10:00–10:59 Bogotá |
 | Vence hoy | `DAPTA_HOYVENCE_ENABLED` | `hoyvence` / `es` | 10:00–10:59 Bogotá |
 | Faltan dos días | `DAPTA_RECORDATORIO_2_DIAS_ENABLED` | `2dias` / `es` | 13:00–13:59 Bogotá |
 | Datos | `DAPTA_DATOS_ENABLED` | `data` / `es` | Día exacto 20 de mora, 10:00–10:59 Bogotá |
 | Cuota vencida | `DAPTA_CUOTAVENCIDA_ENABLED` | `cuotavencida` / `es_AR` | Lote manual existente, procesado por el worker |
 | Bloqueo | `DAPTA_BLOQUEO_ENABLED` | `bloqueo` / `es` | Lote manual existente, procesado por el worker |
+
+La bienvenida usa la plantilla seleccionada y aprobada de categoría `UTILITY`
+que incluye el plan de pagos en PDF y el botón **APP FINSER PAY**. Reconoce la
+autorización firmada de WhatsApp, comprobando la identidad y el teléfono actuales
+del titular del crédito antes del envío. Véase [DAPTA_BIENVENIDA.md](DAPTA_BIENVENIDA.md).
 
 El envío puntual autorizado del **17 de diciembre de 2026 a las 10:00 Colombia** usa `vencehoy` / `es` (Meta `1694330599059537`, categoría `UTILITY`), con una variable de nombre, imagen original y los botones **CONSULTAR CUOTA**, **YA REALICE EL PAGO** y **NO ENVIAR MENSAJES**. Requiere `CREDIT_DUE_TODAY_ONCE_DATE=2026-12-17`, `CREDIT_DUE_TODAY_ONCE_TEMPLATE=vencehoy` y `WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL`. El adaptador acepta para esta plantilla el PNG propio estable o la URL exacta del original de Dapta fijada en código, sin parámetros, redirecciones ni otros archivos del CDN. El original se verificó desde producción el 17 de diciembre: HTTP200, `image/png`, 948595 bytes y firma PNG. El catálogo debe conservar identificador, idioma, categoría, cuerpo y botones aprobados. No se alteran otros cortes o campañas.
 
@@ -62,8 +67,10 @@ Los registros `CreditDueReminder`, `CreditOverdueDataAttempt` y su cobertura,
 `CuotaVencidaWhatsAppEvent` y `BloqueoWhatsAppEvent` conservan sus claves y reglas.
 No se borran ni se reinician resultados `ACCEPTED`, `FAILED` o `UNKNOWN` al cambiar
 el transporte. En particular, un intento ambiguo previo por Dapta no se vuelve a
-enviar por Meta. La bienvenida nativa usa una operación única por crédito; no se
-recorre la cartera histórica para recuperar bienvenidas.
+enviar por Meta. La bienvenida nativa usa una operación única por crédito,
+vinculada a la autorización digital persistida. El worker recupera los créditos
+nuevos con una autorización de WhatsApp firmada y un envío pendiente. Los
+créditos históricos sin esta evidencia quedan fuera de la selección.
 
 El outbox nativo registra el intento antes del HTTP. La aceptación requiere un
 identificador real de Meta; no significa entrega ni lectura. El webhook firmado

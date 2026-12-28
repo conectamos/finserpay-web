@@ -151,6 +151,25 @@ test("la revisión reconoce una sola versión del contrato; otra corrección exi
   }), reviewed);
 });
 
+test("las selecciones independientes y la versión de autorización forman parte de la revisión del folio preparado", () => {
+  const choices = {
+    tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true,
+    whatsappCredito: false, comunicacionesComerciales: false, version: "1",
+  };
+  const authoritative = { ...correctedDraft.payload, autorizacionesTitular: choices };
+  const reordered = { ...authoritative, autorizacionesTitular: {
+    comunicacionesComerciales: false, whatsappCredito: false, gestionCartera: true,
+    centralesRiesgo: true, tratamientoDatos: true,
+  }};
+  assert.equal(hasFirmaSeguroCorrectionViewChanges(reordered, authoritative), false);
+  for (const change of [{ whatsappCredito: true }, { comunicacionesComerciales: true }, { version: "2" }]) {
+    const visible = { ...authoritative, autorizacionesTitular: { ...choices, ...change } };
+    assert.equal(hasFirmaSeguroCorrectionViewChanges(visible, authoritative), true);
+    assert.notEqual(firmaSeguroCorrectionReviewKey({ ...correctedDraft, payload: visible }),
+      firmaSeguroCorrectionReviewKey({ ...correctedDraft, payload: authoritative }));
+  }
+});
+
 test("la fábrica elige el borrador antes del POST y la inmutabilidad del servidor sigue activa", () => {
   const start = factory.indexOf("const handleFirmaSeguroStepReady = async () => {");
   const end = factory.indexOf("const finalizeFirmaSeguroDelivery = async () => {", start);

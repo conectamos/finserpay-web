@@ -7,10 +7,21 @@ import { FileDown, FilePenLine, Info, MessageCircle, QrCode, RefreshCw, ScanFace
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { Button, Input, StatusPill } from "@/app/_components/finser-ui";
 import { canConsultAucoStatus, isAucoSummary, type AucoSummary } from "@/lib/auco/summary";
+import { hasRequiredCreditAuthorizations, type CreditAuthorizationChoices } from "@/lib/credit-authorizations";
+import CreditAuthorizationChecklist from "./credit-authorization-checklist";
 import { preservesSignatureChannel, readProvider } from "./use-auco-process";
 import styles from "./auco-draft-panel.module.css";
 
-type Props = { draftId: number; summary: AucoSummary; registeredEmail?: string; onChange: (summary: AucoSummary) => void };
+type Props = {
+  draftId: number;
+  summary: AucoSummary;
+  onChange: (summary: AucoSummary) => void;
+  authorizations: CreditAuthorizationChoices | null;
+  registeredPhone: string;
+  registeredEmail?: string;
+  onAuthorizationsChange: (choices: CreditAuthorizationChoices) => void;
+  prepareAuthorizations: () => Promise<void>;
+};
 type Access = { qr: string; expiresAt: number; revision: number };
 type Action = "share" | "refresh" | "whatsapp" | "consult";
 type Destination = {
@@ -120,7 +131,9 @@ export default function AucoDraftPanel(props: Props) {
   return <DraftAccess key={props.draftId + ":" + props.summary.processUuid} {...props} />;
 }
 
-function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
+function DraftAccess({
+  draftId, summary, onChange, authorizations, registeredPhone, registeredEmail, onAuthorizationsChange, prepareAuthorizations,
+}: Props) {
   const endpoint = `/api/creditos/borradores/${draftId}/auco`;
   const { state, revision, identityApproved, signed, mobileActive, ticketActive, verifying } = summary;
   const { channel, phoneSuffix, processUuid } = summary;
@@ -135,6 +148,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
   const [checkedRevision, setCheckedRevision] = useState<number | null>(null);
   const [pendingAction, setPendingAction] = useState<Action | null>(null);
   const [error, setError] = useState<{ action: Action; message: string } | null>(null);
+  const [authorizationSaveError, setAuthorizationSaveError] = useState("");
   const busy = pendingAction !== null;
   const flight = useRef<AbortController | null>(null);
   const latestRevision = useRef(revision);
@@ -142,6 +156,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
   const latestSuffix = useRef(phoneSuffix);
   const latestEmailSignatureProof = useRef(emailSignatureProof);
   const latestSignatureEmail = useRef(signatureEmail);
+  const prepareAuthorizationsRef = useRef(prepareAuthorizations);
   const destinationRef = useRef<Destination | null>(null);
   const dispatched = useRef(false);
   const stopped = state === "REVIEW" || state === "BLOCKED";
@@ -152,6 +167,8 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
   const canConsult = canConsultAucoStatus(summary);
   const tracking = whatsapp && !stopped && !signed && state !== "READY";
   const replacing = !!(ticketActive || mobileActive);
+  const newAuthorizationDispatch = state === "READY" && !replacing;
+  const authorizationsReady = !newAuthorizationDispatch || hasRequiredCreditAuthorizations(authorizations);
   const canSend = !whatsapp && !attempted && !replacing && state === "READY" &&
     summary.whatsappAvailable === true && !!phoneSuffix && !!destinationProof;
   const emailChoiceAvailable = !!destination && !!emailSignatureProof && !!signatureEmail &&
@@ -189,6 +206,9 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
     latestEmailSignatureProof.current = emailSignatureProof;
     latestSignatureEmail.current = signatureEmail;
   }, [revision, destinationProof, phoneSuffix, emailSignatureProof, signatureEmail]);
+  useEffect(() => {
+    prepareAuthorizationsRef.current = prepareAuthorizations;
+  }, [prepareAuthorizations]);
   useEffect(() => () => {
     destinationRef.current = null;
     flight.current?.abort();
@@ -210,15 +230,13 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
     if (flight.current || signed || revision !== latestRevision.current) return;
     if (action === "consult" ? !canConsult : stopped || (reserved && !tracking)) return;
     if ((action === "share" || action === "whatsapp") && (dispatched.current || error)) return;
+    if ((action === "share" || action === "whatsapp") && !authorizationsReady) return;
     if (action === "share" && (!shareable || (replacing && confirmRevision !== revision))) return;
     if (action === "whatsapp") {
       if (!destinationReady || !destination || destinationRef.current !== destination || !destinationProof ||
           latestProof.current !== destinationProof || latestSuffix.current !== destination.suffix ||
           (destination.signatureChannel === "email" && (latestEmailSignatureProof.current !== destination.emailSignatureProof ||
             latestSignatureEmail.current !== destination.signatureEmail))) return;
-      // A lost response does not mean that AUCO did not start the process.
-      dispatched.current = true;
-      setAttempted(true);
     }
     const alternatePhone = action === "whatsapp" && destination?.choice === "alternate" ? destination.alternatePhone : undefined;
     const requestedSuffix = action === "whatsapp" ? alternatePhone?.slice(-4) ?? destination?.suffix : undefined;
@@ -230,9 +248,33 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
     destinationRef.current = null;
     setDestination(null);
     setError(null);
+    setAuthorizationSaveError("");
     if (action === "consult") setCheckedRevision(null);
     if (action === "share") setIssued(null);
     try {
+      if ((action === "share" || action === "whatsapp") && newAuthorizationDispatch) {
+        try {
+          await prepareAuthorizationsRef.current();
+        } catch {
+          if (!controller.signal.aborted) {
+            setAuthorizationSaveError("No se pudieron guardar las autorizaciones. Revisa los datos e intenta de nuevo.");
+          }
+          return;
+        }
+        if (controller.signal.aborted) return;
+        if (latestRevision.current !== revision ||
+            (action === "whatsapp" && (latestProof.current !== destinationProof || latestSuffix.current !== destination?.suffix ||
+              (requestedSignatureChannel === "email" && (latestEmailSignatureProof.current !== destination?.emailSignatureProof ||
+                latestSignatureEmail.current !== destination?.signatureEmail))))) {
+          setAuthorizationSaveError("La solicitud cambió. Revisa el checklist antes de generar el acceso o enviar.");
+          return;
+        }
+      }
+      if (action === "whatsapp") {
+        // A lost response does not mean that AUCO did not start the process.
+        dispatched.current = true;
+        setAttempted(true);
+      }
       let result: unknown;
       if (action === "consult") {
         // Una consulta local no concilia con AUCO ni ordena el envío del folio.
@@ -305,11 +347,12 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
         setPendingAction(null);
       }
     }
-  }, [canConsult, destination, destinationReady, confirmRevision, destinationProof, draftId, endpoint, error, issuedRevision, onChange, processUuid,
+  }, [authorizationsReady, canConsult, destination, destinationReady, confirmRevision, destinationProof, draftId, endpoint, error,
+    issuedRevision, newAuthorizationDispatch, onChange, processUuid,
     registeredEmail, replacing, reserved, revision, shareable, signed, state, stopped, summary, tracking, whatsapp]);
 
   function openDestination() {
-    if (!canSend || !phoneSuffix || !destinationProof || busy || error) return;
+    if (!canSend || !phoneSuffix || !destinationProof || busy || error || !authorizationsReady) return;
     const next: Destination = { revision, suffix: phoneSuffix, proof: destinationProof,
       choice: "registered", alternatePhone: "", sameCustomer: false, signatureChannel: "whatsapp",
       signatureEmail, emailSignatureProof, sameEmailCustomer: false };
@@ -351,7 +394,19 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
   }, [draftId, processUuid, tracking]);
 
   return (
-    <section aria-label="Identidad y firma con AUCO" className={styles.panel}>
+    <section aria-label="Identidad y firma con AUCO" className={`${styles.panel} space-y-4`}>
+      <CreditAuthorizationChecklist
+        choices={authorizations}
+        registeredPhone={registeredPhone}
+        locked={!newAuthorizationDispatch || busy || attempted || Boolean(error && (error.action === "share" || error.action === "whatsapp"))}
+        historical={!newAuthorizationDispatch}
+        signed={signed}
+        onChange={choices => {
+          setAuthorizationSaveError("");
+          onAuthorizationsChange(choices);
+        }}
+      />
+      {authorizationSaveError && <p role="alert" className={styles.error}>{authorizationSaveError}</p>}
       <div className={styles.card}>
         <div className={styles.send}>
           <div>
@@ -361,7 +416,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
             {summary.folio && <p>Folio {summary.folio}</p>}
           </div>
           {canSend && phoneSuffix && destinationProof && !error && (
-            <Button disabled={busy} variant="primary" className={styles.sendButton}
+            <Button disabled={busy || !authorizationsReady} variant="primary" className={styles.sendButton}
               onClick={openDestination}>
               <MessageCircle size={20} aria-hidden="true" />Enviar por WhatsApp
             </Button>
@@ -415,7 +470,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
             <FileDown size={18} aria-hidden="true" />Descargar folio firmado
           </a>}
           {shareable && !error && (
-            <Button disabled={busy || confirming} variant={replacing || canSend ? "secondary" : "primary"}
+            <Button disabled={busy || confirming || !authorizationsReady} variant={replacing || canSend ? "secondary" : "primary"}
               onClick={() => replacing ? setConfirmRevision(revision) : request("share")}>
               <QrCode size={18} aria-hidden="true" />{replacing ? "Reemplazar acceso" : "Generar QR"}
             </Button>
@@ -453,7 +508,7 @@ function DraftAccess({ draftId, summary, registeredEmail, onChange }: Props) {
           description={destination.signatureChannel === "email"
             ? "AUCO enviará primero la validación facial por WhatsApp. Cuando apruebe la identidad, enviará el folio al correo registrado que autorizó el cliente."
             : "Confirma con el cliente que este es su número y que autoriza el contacto por WhatsApp y la validación facial, la firma y el código de verificación. Si AUCO aprueba la identidad, enviará el folio para firmar al mismo chat."}
-          confirmLabel="Confirmar y enviar" confirmDisabled={!destinationReady} onCancel={cancelDestination}
+          confirmLabel="Confirmar y enviar" confirmDisabled={!destinationReady || !authorizationsReady} onCancel={cancelDestination}
           onConfirm={() => request("whatsapp")}>
           <fieldset className="mt-4 space-y-3" disabled={busy}>
             <legend className="mb-2 text-sm font-semibold">Elige el WhatsApp de la solicitud</legend>

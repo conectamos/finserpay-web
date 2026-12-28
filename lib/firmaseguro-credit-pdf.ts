@@ -3,6 +3,7 @@ import path from "node:path";
 import PDFDocument from "pdfkit";
 import { projectFirmaSeguroContractIdentity } from "@/lib/firmaseguro-contract-identity";
 import { getPaymentFrequencyLabel } from "@/lib/credit-factory";
+import { readSignedCreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import { resolveFirmaSeguroFinancialDisclosure } from "@/lib/firmaseguro-folio-pdf";
 
 export type CreditForFirmaSeguroPdf = {
@@ -839,6 +840,8 @@ function getPagareNumber(credito: CreditForFirmaSeguroPdf) {
 
 export async function buildFirmaSeguroCreditPdf(credito: CreditForFirmaSeguroPdf) {
   credito = projectFirmaSeguroContractIdentity(credito);
+  const authorizations = readSignedCreditAuthorizationChecklist(
+    (credito.contratoSnapshot as { autorizacionesTitular?: unknown } | null)?.autorizacionesTitular);
   const disclosure = resolveFirmaSeguroFinancialDisclosure(credito);
   const fonts = getPdfFonts();
   const doc = new PDFDocument({
@@ -898,7 +901,7 @@ export async function buildFirmaSeguroCreditPdf(credito: CreditForFirmaSeguroPdf
       "Gestion contractual y de cartera: celebrar contratos, administrar obligaciones vigentes, gestionar pagos, recaudos, cartera y actividades de cobranza preventiva, administrativa, prejuridica y juridica.",
       "Consulta y reporte a centrales de riesgo: consultar, reportar, actualizar, rectificar y compartir informacion financiera, crediticia, comercial y de servicios ante operadores autorizados por la ley.",
       "Prevencion del fraude, evidencia digital y cumplimiento legal: verificar documentos, validar identidad, conservar firma electronica, fotografias y soportes, y atender requerimientos de autoridades.",
-      "Contacto comercial: informar sobre productos, servicios, promociones, campanas y beneficios ofrecidos por FINSER PAY S.A.S. o sus aliados comerciales.",
+      ...(!authorizations ? ["Contacto comercial: informar sobre productos, servicios, promociones, campanas y beneficios ofrecidos por FINSER PAY S.A.S. o sus aliados comerciales."] : []),
     ],
     fonts
   );
@@ -921,6 +924,11 @@ export async function buildFirmaSeguroCreditPdf(credito: CreditForFirmaSeguroPdf
     fonts
   );
   sectionTitle(doc, "Declaracion y aceptacion", fonts);
+  if (authorizations) {
+    paragraph(doc, `Checklist de autorizaciones del titular - version ${authorizations.version}. Numero de WhatsApp registrado: ${valueOrDash(credito.clienteTelefono)}.`, fonts);
+    bulletParagraph(doc, authorizations.statements.map(statement =>
+      `${authorizations.choices[statement.key] ? "ACEPTADA" : "NO AUTORIZADA"}. ${statement.text}`), fonts);
+  }
   paragraph(
     doc,
     "Declaro que he leido y comprendido el contenido de la presente autorizacion y que otorgo mi consentimiento de manera libre, expresa e informada.",

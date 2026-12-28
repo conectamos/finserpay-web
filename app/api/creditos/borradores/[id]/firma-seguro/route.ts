@@ -21,6 +21,7 @@ import {
   createFinancingTermsSeal,
   readFinancingTermsSeal,
 } from "@/lib/credit-amortization-contract";
+import { createCreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import { isVerifiedTerminalDraftImeiRetry } from "@/lib/approval-operations-core";
 import { creditRemissionFromSignedSnapshot } from "@/lib/credit-remission";
 import {
@@ -743,6 +744,17 @@ async function requestDraftSignatureCore(
           AND ("completedAt" IS NOT NULL OR "signedDocumentBase64" IS NOT NULL)
           ORDER BY "createdAt" DESC,"id" DESC LIMIT 1`, draftId) : [];
       const source = sourceRows[0] || null;
+      const draftAuthorizations = createCreditAuthorizationChecklist(sourcePayload.autorizacionesTitular);
+      const previousAuthorizations = readFinancingTermsSeal(payloadObject(source?.draftPayload).financialTermsSeal)
+        ?.snapshot.autorizacionesTitular;
+      const authorizations = source ? previousAuthorizations : draftAuthorizations ?? undefined;
+      if (!source && !authorizations) {
+        throw new CreditValidationError("Completa el checklist de autorizaciones del titular antes de enviar a firma.", 409, "CREDIT_AUTHORIZATIONS_REQUIRED");
+      }
+      if (previousAuthorizations && draftAuthorizations &&
+          JSON.stringify(previousAuthorizations.choices) !== JSON.stringify(draftAuthorizations.choices)) {
+        throw new CreditValidationError("Las decisiones del titular del expediente firmado no se pueden cambiar durante una corrección.", 409, "CREDIT_AUTHORIZATIONS_CHANGED");
+      }
       const priorProcess = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
         `SELECT "id" FROM "FirmaSeguroProcess" WHERE "draftId"=$1 AND "creditoId" IS NULL
           ORDER BY "createdAt" DESC,"id" DESC LIMIT 1`, draftId);
@@ -809,6 +821,7 @@ async function requestDraftSignatureCore(
         seal = createFinancingTermsSeal({
           folio: dispatchFolio,
           documento: credit.clienteDocumento || "",
+          autorizacionesTitular: authorizations,
           contrato: { tipoDocumento: credit.clienteTipoDocumento || "", clienteNombre: credit.clienteNombre,
             clienteTelefono: credit.clienteTelefono || "", clienteCorreo: credit.clienteCorreo || "",
             clienteDireccion: credit.clienteDireccion || "", equipoMarca: credit.equipoMarca || "",
@@ -817,6 +830,9 @@ async function requestDraftSignatureCore(
           amortizacion: built.amortizationPlan,
           parametros: built.financingParameters,
         });
+      }
+      if (authorizations) {
+        credit.contratoSnapshot = { ...payloadObject(credit.contratoSnapshot), autorizacionesTitular: authorizations };
       }
       if (frozenCorrectionDateSource && firstPaymentDateKey < getTodayBogotaDateKey()) {
         throw new CreditValidationError(
@@ -835,6 +851,8 @@ async function requestDraftSignatureCore(
         frecuenciaPago: credit.frecuenciaPago,
         fechaPrimerPago: firstPaymentDateKey,
       };
+      if (authorizations) payload.autorizacionesTitular = authorizations.choices;
+      else delete payload.autorizacionesTitular;
       delete payload.financialTermsSeal;
       // This proof belongs only to the provider process; a browser autosave
       // cannot claim that an ordinary draft may retain an old due date.

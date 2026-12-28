@@ -10,7 +10,8 @@ import { isAdminRole, isSellerRole } from "@/lib/roles";
 import { getSellerSessionUser } from "@/lib/seller-auth";
 import { canActAsAllySalesAdmin, canOperateSolicitud, isDirectSalesProfile } from "@/lib/solicitud-operation-access";
 import { aucoSigner, buildAucoFolio, type AucoDraft } from "./folio";
-import { createFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { createFinancingTermsSeal, readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { createCreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import { fingerprint, type Receipt } from "./record";
 import type { Prepared } from "./flow";
 
@@ -72,6 +73,17 @@ export async function prepare(id:number, previous?:Receipt):Promise<Prepared> {
   if(source.clienteDocumento!==row.clienteDocumento||source.imei!==row.imei||
     !readCreditImeiConfirmation(source,row.imei)||(source.deviceUid&&source.deviceUid!==row.imei)||
     source.veriffValidationId||source.firmaSeguroProcessUuid||source.firmaSeguroDraftFolio)throw Error("AUCO_DRAFT");
+  const selectedAuthorizations = createCreditAuthorizationChecklist(source.autorizacionesTitular);
+  const previousSeal = readFinancingTermsSeal(previous?.snapshot.financialTermsSeal);
+  const previousAuthorizations = previousSeal?.snapshot.autorizacionesTitular;
+  if (!previous && !selectedAuthorizations) throw Error("CREDIT_AUTHORIZATIONS_REQUIRED");
+  if (previousAuthorizations && (!selectedAuthorizations ||
+      JSON.stringify(previousAuthorizations.choices) !== JSON.stringify(selectedAuthorizations.choices))) {
+    throw Error("CREDIT_AUTHORIZATIONS_CHANGED");
+  }
+  // In-flight historical receipts keep their original document format. They never
+  // acquire new authorizations merely because a draft has been edited since dispatch.
+  const authorizations = previous ? previousAuthorizations : selectedAuthorizations ?? undefined;
   await assertDocumentNotBlacklisted(row.clienteDocumento);
   const data={...source};
   for(const key of Object.keys(data)) {
@@ -82,9 +94,16 @@ export async function prepare(id:number, previous?:Receipt):Promise<Prepared> {
   if(typeof folio==="string") data.firmaSeguroDraftFolio=folio;
   const built=await buildDraftCredit({...row,payload:data});
   const {credit}=built;
+  if (authorizations) {
+    credit.contratoSnapshot = { ...(credit.contratoSnapshot as Record<string, unknown>), autorizacionesTitular: authorizations };
+    data.autorizacionesTitular = authorizations.choices;
+  } else {
+    delete data.autorizacionesTitular;
+  }
   const signer=aucoSigner(row,credit);
   const seal=createFinancingTermsSeal({
     folio:credit.folio,documento:signer.identification,
+    autorizacionesTitular: authorizations,
     contrato:{tipoDocumento:credit.clienteTipoDocumento||"",clienteNombre:credit.clienteNombre,
       clienteTelefono:credit.clienteTelefono||"",clienteCorreo:credit.clienteCorreo||"",
       clienteDireccion:credit.clienteDireccion||"",equipoMarca:credit.equipoMarca||"",

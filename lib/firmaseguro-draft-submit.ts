@@ -81,6 +81,12 @@ const CONTRACT_REVIEW_FIELDS = [
   "firmaSeguroFinancialCorrectionId",
 ] as const;
 
+function creditAuthorizationReviewData(payload: Record<string, unknown> | null) {
+  const choices = payload?.autorizacionesTitular;
+  if (!choices || typeof choices !== "object" || Array.isArray(choices)) return null;
+  return Object.fromEntries(Object.entries(choices).sort(([left], [right]) => left.localeCompare(right)));
+}
+
 /** Acknowledgement is valid only for the exact server contract being reviewed. */
 export function firmaSeguroCorrectionReviewKey(
   draft: Pick<DraftForFirmaSeguroSubmission, "id" | "payload">,
@@ -90,6 +96,7 @@ export function firmaSeguroCorrectionReviewKey(
     ...CONTRACT_REVIEW_FIELDS.map((field) =>
       String(draft.payload?.[field] ?? "").trim()
     ),
+    creditAuthorizationReviewData(draft.payload),
   ]);
 }
 
@@ -97,10 +104,19 @@ export function hasFirmaSeguroCorrectionViewChanges(
   visible: Record<string, unknown>,
   authoritative: Record<string, unknown>
 ): boolean {
+  const visibleAuthorizations = creditAuthorizationReviewData(visible);
+  const storedAuthorizations = creditAuthorizationReviewData(authoritative);
+  const { version: visibleVersion, ...visibleChoices } = visibleAuthorizations ?? {};
+  const { version: storedVersion, ...storedChoices } = storedAuthorizations ?? {};
+  // The wizard supplies the version when restoring old, unversioned choices.
+  // Two explicitly different versions still require the authoritative review.
+  const differentAuthorizationVersion = visibleVersion !== undefined && storedVersion !== undefined &&
+    visibleVersion !== storedVersion;
   return CONTRACT_VIEW_FIELDS.some((field) =>
     String(visible[field] ?? "").trim() !==
     String(authoritative[field] ?? "").trim()
-  );
+  ) || Boolean(visibleAuthorizations) !== Boolean(storedAuthorizations) ||
+    JSON.stringify(visibleChoices) !== JSON.stringify(storedChoices) || differentAuthorizationVersion;
 }
 
 /** A corrected, signed draft must be sent from its audited server version. */

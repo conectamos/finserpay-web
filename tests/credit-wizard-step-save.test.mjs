@@ -3,6 +3,8 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { createEmptyCreditAuthorizationChoices, hasRequiredCreditAuthorizations, readCreditAuthorizationChoices } from "../lib/credit-authorizations.ts";
+import { normalizeCreditContactPhoneInput } from "../lib/credit-contact-phones.ts";
 
 const source = readFileSync(new URL("../app/dashboard/creditos/credit-factory-console.tsx", import.meta.url), "utf8");
 const ast = ts.createSourceFile("factory.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -33,13 +35,15 @@ function findAutosave(node) {
 findAutosave(ast); assert.ok(autosaveEffect);
 assert.ok(imeiInvalidationEffect);
 assert.ok(signatureFailureBoundary);
-const names = ["serializeCreditDraftSaveRequest", "formatCreditDraftSaveError", "cancelPendingDraftAutosave", "updateEquipmentImeiConfirmation", "synchronizeEquipmentImeiConfirmation", "resolvePersistedDraftStep", "recoverEquipmentImeiConfirmation", "recoverDraftRequest", "saveDraftPayloadForVeriff", "saveCurrentDraft", "clampWizardStep", "persistWizardStep", "goToStep", "advanceToStep", "requestEquipmentImeiConfirmation", "confirmEquipmentImei", "submitFirmaSeguroDraft"];
+const names = ["serializeCreditDraftSaveRequest", "creditAuthorizationHolderKey", "formatCreditDraftSaveError", "cancelPendingDraftAutosave", "updateEquipmentImeiConfirmation", "synchronizeEquipmentImeiConfirmation", "resolvePersistedDraftStep", "recoverEquipmentImeiConfirmation", "recoverDraftRequest", "saveDraftPayloadForVeriff", "saveCurrentDraft", "clampWizardStep", "persistWizardStep", "goToStep", "advanceToStep", "requestEquipmentImeiConfirmation", "confirmEquipmentImei", "submitFirmaSeguroDraft"];
 const code = names.map(declaration).join("\n") + "\nconst submitWithActualSignatureFailureBoundary = " + signatureFailureBoundary + ";\nmodule.exports = { " + names.join(", ") + ", submitWithActualSignatureFailureBoundary };";
 function fixture(overrides = {}) {
   const requests = []; const timers = new Map(); let nextTimer = 0;
   const payload = { clienteNombre: "WILMER GIOVANNY DÍAZ RUBIO", clientePrimerNombre: "", clientePrimerApellido: "", clienteSegundoApellido: "", clienteDocumento: "1110477922", clienteTipoDocumento: "CEDULA_DE_CIUDADANIA", clienteTelefono: "3001234567", clienteCorreo: "cliente@example.invalid", dataCreditoAssessmentId: "approved-test", wizardStep: 1 };
   const context = {
     Error, AbortController, JSON, draftId: 2887, wizardStep: 1, auco: null, canAdmin: false, createClientMode: true, simulatorMode: false, deliveryMode: false,
+    readCreditAuthorizationChoices, hasRequiredCreditAuthorizations, normalizeCreditContactPhoneInput,
+    authorizationHolderKey: "CEDULA_DE_CIUDADANIA:1110477922:3001234567",
     factoryDraftPayload: payload, currentIphoneClosureFingerprint: "closure", canAdminMoveFreelyInFactory: false, nextFactoryStep: { id: 2 },
     draftSaveConflictFingerprintRef: { current: null }, draftSaveTimerRef: { current: null }, draftSaveGenerationRef: { current: 0 }, draftExplicitSaveGenerationRef: { current: 0 }, draftSaveAbortControllerRef: { current: null },
     wizardStepTransitionInFlightRef: { current: false }, wizardStepTransitioning: false, activeSolicitudRedirectingRef: { current: false }, enrollmentRequestBusy: false,
@@ -83,6 +87,38 @@ function fixture(overrides = {}) {
   } };
 }
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+
+test("guardar para firma persiste el checklist completo en el borrador y verifica su titular antes de continuar", async () => {
+  const authorization = { ...createEmptyCreditAuthorizationChoices(),
+    tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true, version: "1" };
+  const valid = fixture();
+  valid.context.factoryDraftPayload.autorizacionesTitular = authorization;
+  await valid.functions.saveCurrentDraft(4, false, { verifyHolderAuthorizations: true });
+  assert.equal(valid.requests[0].body.payloadScope, "FULL");
+  assert.deepEqual(valid.requests[0].body.payload.autorizacionesTitular, authorization);
+  assert.equal(valid.requests[0].body.currentStep, 4);
+
+  const incomplete = fixture();
+  incomplete.context.factoryDraftPayload.autorizacionesTitular = { ...authorization, centralesRiesgo: false };
+  await assert.rejects(incomplete.functions.saveCurrentDraft(4, false, { verifyHolderAuthorizations: true }), /autorizaciones necesarias/);
+  assert.equal(incomplete.requests.length, 0);
+
+  for (const changed of [
+    { clienteTelefono: "3001234568" },
+    { autorizacionesTitular: { ...authorization, whatsappCredito: true } },
+    { autorizacionesTitular: { ...authorization, version: "2" } },
+  ]) {
+    const stale = fixture();
+    stale.context.factoryDraftPayload.autorizacionesTitular = authorization;
+    stale.setTransport(async (_url, options) => ({ ok: true, status: 200, data: { item: {
+      id: 2887, payload: { ...JSON.parse(options.body).payload, ...changed },
+    } } }));
+    await assert.rejects(stale.functions.saveCurrentDraft(4, false, { verifyHolderAuthorizations: true }), /autorizaciones guardadas cambiaron/);
+  }
+  const key = valid.functions.creditAuthorizationHolderKey;
+  assert.equal(key("CEDULA_DE_CIUDADANIA", "1.110.477.922", "+57 3001234567"), valid.context.authorizationHolderKey);
+  assert.notEqual(key("CEDULA_DE_CIUDADANIA", "1110477922", "3001234568"), valid.context.authorizationHolderKey);
+});
 
 test("recuperar el PIN reintenta el mismo borrador y cuerpo sin borrar los datos ni adelantar antes de guardar", async () => {
   let confirm;

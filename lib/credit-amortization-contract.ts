@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readSignedCreditAuthorizationChecklist, type CreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import {
   ARES_COMMERCIAL_AMORTIZATION_VERSION,
   type FrenchAmortizationResult,
@@ -47,6 +48,8 @@ export type FinancingTermsSnapshot = {
   cuotaPactada?: string;
   totalPagarExacto?: string;
   descuentoRedondeo?: string;
+  /** Absent on historical signed folios issued before the versioned checklist. */
+  autorizacionesTitular?: CreditAuthorizationChecklist;
 };
 
 export type FinancingTermsSeal = {
@@ -98,6 +101,7 @@ function checksum(snapshot: FinancingTermsSnapshot) {
 export function createFinancingTermsSeal(input: {
   folio: string;
   documento: string;
+  autorizacionesTitular?: CreditAuthorizationChecklist;
   contrato: {
     tipoDocumento: string;
     clienteNombre: string;
@@ -124,6 +128,10 @@ export function createFinancingTermsSeal(input: {
   };
 }): FinancingTermsSeal {
   const plan = input.amortizacion;
+  const authorizations = readSignedCreditAuthorizationChecklist(input.autorizacionesTitular);
+  if (input.autorizacionesTitular !== undefined && !authorizations) {
+    throw new Error("CREDIT_AUTHORIZATIONS_INVALID");
+  }
   const snapshot: FinancingTermsSnapshot = {
     folio: String(input.folio || "").trim(),
     documento: normalizedDocument(input.documento),
@@ -167,6 +175,7 @@ export function createFinancingTermsSeal(input: {
     cuotaTotalExacta: money(plan.cuotaTotal),
     cuotaComercial: money(plan.cuotaComercial),
     totalPagar: money(plan.montoTotal),
+    ...(authorizations ? { autorizacionesTitular: authorizations } : {}),
     ...(plan.version === ARES_COMMERCIAL_AMORTIZATION_VERSION
       ? {
           cuotaPactada: money(plan.cuotaCobro),
@@ -200,6 +209,8 @@ export function readFinancingTermsSeal(value: unknown): FinancingTermsSeal | nul
   if (checksum(snapshot) !== value.checksum) {
     return null;
   }
+  if (snapshot.autorizacionesTitular !== undefined &&
+      !readSignedCreditAuthorizationChecklist(snapshot.autorizacionesTitular)) return null;
 
   return value as FinancingTermsSeal;
 }

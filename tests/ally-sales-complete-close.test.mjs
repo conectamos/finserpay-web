@@ -18,7 +18,7 @@ for (const moduleName of ["credit-factory", "colombia-locations", "credit-client
   "credit-contact-phones", "credit-amortization", "credit-amortization-contract",
   "credit-policy-financial-settings", "credit-current-origination-terms", "signed-credit-close",
   "solicitud-operation-access", "veriff-access", "veriff-identity", "datacredito/policy",
-  "credit-imei-confirmation", "datacredito/firmaseguro-identity"])
+  "credit-imei-confirmation", "datacredito/firmaseguro-identity", "credit-authorizations"])
   actual[`@/lib/${moduleName}`] = await jiti.import(`../lib/${moduleName}.ts`);
 
 const factory = actual["@/lib/credit-factory"];
@@ -27,6 +27,12 @@ const policy = actual["@/lib/datacredito/policy"];
 const amortization = actual["@/lib/credit-amortization"];
 const seals = actual["@/lib/credit-amortization-contract"];
 const financial = actual["@/lib/credit-policy-financial-settings"];
+const authorization = actual["@/lib/credit-authorizations"];
+const authorizationStorage = loadApprovalModule("lib/credit-authorizations-storage.ts", {
+  "@/lib/prisma": { default: {} },
+  "@/lib/credit-authorizations": authorization,
+  "@/lib/credit-contact-phones": actual["@/lib/credit-contact-phones"],
+});
 const actor = { id: 7, rolNombre: "ADMIN", activo: true, aliadoAccesoCodigo: "ALIADO",
   sedeId: 31, sedeAccesoId: 31, aliadoId: 12, aliadoAccesoId: 12,
   sedeAccesoActiva: true, aliadoAccesoActivo: true };
@@ -56,14 +62,15 @@ const evidence = Object.fromEntries([
 
 function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock = false,
   enrollment = true, faceApproved = true, signed = true, auco = false,
-  changeReceiptAfterLock = false, wrongDigest = false, conflict = false } = {}) {
+  changeReceiptAfterLock = false, wrongDigest = false, conflict = false, authorizations = null, welcomeEnabled = false } = {}) {
   const calls = [];
-  let created = null, finalized = false, ownerReads = 0;
+  let created = null, finalized = false, ownerReads = 0, authorizationInsert = null;
   const body = { ...bodyBase, ...evidence, plataformaDispositivo: platform,
     equipoMarca: platform === "IPHONE" ? "IPHONE" : "SAMSUNG",
     equipoModelo: platform === "IPHONE" ? "IPHONE 13 128GB" : "GALAXY A55",
     solicitudId: 90, firmaSeguroPasoContratos: true, firmaSeguroProcessUuid: "test-signature-current" };
   body.referenciaEquipo = `${body.equipoMarca} ${body.equipoModelo}`;
+  if (authorizations) body.autorizacionesTitular = authorizations;
   if (auco) {
     delete body.firmaSeguroProcessUuid;
     delete body.firmaSeguroPasoContratos;
@@ -80,13 +87,14 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
   const plan = amortization.calculateFrenchAmortization({ ...params, valorVenta: body.valorEquipoTotal,
     cuotaInicial: body.cuotaInicial, numeroCuotas: 24, frecuenciaPago: "QUINCENAL", fechaPrimerPago: firstPayment.date });
   const seal = seals.createFinancingTermsSeal({ folio: "FC-ALLY-FIXTURE", documento: body.clienteDocumento,
+    autorizacionesTitular: authorizations ? authorization.createCreditAuthorizationChecklist(authorizations) : undefined,
     contrato: { tipoDocumento: body.clienteTipoDocumento, clienteNombre: body.clienteNombre,
       clienteTelefono: body.clienteTelefono, clienteCorreo: body.clienteCorreo, clienteDireccion: body.clienteDireccion,
       equipoMarca: body.equipoMarca, equipoModelo: body.equipoModelo, referenciaEquipo: body.referenciaEquipo, imei: body.imei },
     amortizacion: plan, parametros: { ...params, fianzaFuente: params.fianzaSource, policyVersion: 10, policyRevisionId: "revision-test" } });
   const signature = { id: 19, processUuid: body.firmaSeguroProcessUuid, draftId: 90, creditoId: null,
     status: signed ? "COMPLETED" : "PENDING", completedAt: signed ? new Date() : null,
-    signedDocumentBase64: signed ? "original-signed-document" : null,
+    signedDocumentBase64: signed ? (authorizations ? Buffer.from("%PDF-1.7\nsynthetic\n%%EOF").toString("base64") : "original-signed-document") : null,
     signedDocumentFileName: "contrato-original.pdf", draftFolio: seal.snapshot.folio,
     draftPayload: { ...body, financialTermsSeal: seal } };
   const owner = { id: 90, usuarioId: actor.id, vendedorId: null, sedeId: actor.sedeId, aliadoId: actor.aliadoId,
@@ -119,12 +127,19 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
       if (sql.includes('FROM "VeriffIdentityValidation"')) return [veriff];
       throw new Error(`Unexpected database operation: ${sql.slice(0,120)}`);
     },
+    $executeRaw: async (parts, ...values) => {
+      assert.match(parts.join(""), /INSERT INTO public\."CreditHolderAuthorization"/);
+      assert.equal(authorizationInsert, null);
+      authorizationInsert = values;
+      calls.push("persist-authorizations");
+      return 1;
+    },
   };
   const noSideEffect = name => async () => { calls.push(name); };
   const dependencies = {
     ...actual,
     "next/server": { NextResponse: { json: (data, init) => Response.json(data, init) },
-      after: () => assert.fail("No real welcome scheduling") },
+      after: () => { assert.equal(welcomeEnabled, true); calls.push("welcome-scheduled"); } },
     "@/lib/auth": { getSessionUser: async () => actor },
     "@/lib/roles": { isAdminRole: role => role === "ADMIN" },
     "@/lib/aliados": { isFinserPayCentralAlly: code => code === "FINSERPAY" },
@@ -234,6 +249,7 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
       assert.equal(persistedPlan.numeroCuotas, 24); calls.push("persist-plan"); } },
     "@/lib/credit-welcome-voice-store": { enqueueCreditWelcomeVoice: async () => null },
     "@/lib/dapta-welcome": { sendDaptaWelcome: async () => { calls.push("welcome-mock"); return "disabled"; } },
+    "@/lib/credit-authorizations-storage": authorizationStorage,
   };
   const debug = [];
   const unexpected = new Proxy({}, { get(_target, name) {
@@ -247,17 +263,52 @@ function fixture({ platform = "IPHONE", ownerOverride = {}, changeOwnerAfterLock
     getFinalizedSolicitudCreditContext = async () => __finalizedSolicitud();
   `, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
     module: testModule, exports: testModule.exports, Request, Response, URL, Headers, Buffer, Date,
-    process: { env: { NODE_ENV: "test" } },
+    process: { env: { NODE_ENV: "test", ...(welcomeEnabled ? { DAPTA_BIENVENIDA_ENABLED: "true" } : {}) } },
     console: { error: (...args) => debug.push(args), warn: (...args) => debug.push(args) },
     __finalizedSolicitud: () => finalized ? { ...owner, creditoId: 92 } : null,
     require: name => name.startsWith("node:") ? nativeRequire(name) : dependencies[name] || unexpected,
   });
-  return { body, seal, calls, debug, receipt, get credit() { return created; }, async send(override = {}) {
+  return { body, seal, calls, debug, receipt, get credit() { return created; }, get authorizationInsert() { return authorizationInsert; }, async send(override = {}) {
     const response = await testModule.exports.POST(new Request("https://test.invalid/api/creditos", {
       method: "POST", body: JSON.stringify({ ...body, ...override }) }));
     const data = await response.json(); return { status: response.status, data };
   } };
 }
+
+test("new AUCO and FirmaSeguro closures persist only the choices in the verified holder folio", async () => {
+  const choices = { tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true,
+    whatsappCredito: true, comunicacionesComerciales: false };
+  for (const auco of [true, false]) {
+    const f = fixture({ auco, authorizations: choices, welcomeEnabled: true });
+    const result = await f.send({ autorizacionesTitular: { ...choices, whatsappCredito: false, comunicacionesComerciales: true } });
+    assert.equal(result.status, 200, JSON.stringify({ result, debug: f.debug }));
+    const audited = f.credit.contratoSnapshot.autorizacionesTitular;
+    assert.deepEqual(JSON.parse(JSON.stringify(audited.choices)), choices);
+    assert.equal(audited.provider, auco ? "AUCO" : "FIRMASEGURO");
+    assert.equal(audited.financingTermsChecksum, f.seal.checksum);
+    const tamperedSeal = structuredClone(f.seal);
+    tamperedSeal.snapshot.autorizacionesTitular.choices.comunicacionesComerciales = true;
+    assert.equal(seals.readFinancingTermsSeal(tamperedSeal), null);
+    assert.match(audited.signedDocumentSha256, /^[a-f0-9]{64}$/);
+    assert.equal(f.authorizationInsert[0], 92);
+    assert.deepEqual(JSON.parse(f.authorizationInsert.at(-1)).choices, choices);
+    assert.ok(f.calls.indexOf("transaction") < f.calls.indexOf("persist-authorizations"));
+    assert.ok(f.calls.indexOf("persist-authorizations") < f.calls.indexOf("welcome-scheduled"));
+    assert.equal(f.calls.includes("welcome-mock"), false);
+    const before = f.calls.slice();
+    assert.equal((await f.send()).status, 200);
+    assert.deepEqual(f.calls, before);
+  }
+  const legacy = fixture({ auco: true });
+  assert.equal((await legacy.send({ autorizacionesTitular: choices })).status, 200);
+  assert.equal(legacy.authorizationInsert, null);
+  assert.equal(legacy.credit.contratoSnapshot.autorizacionesTitular, undefined);
+  assert.ok(legacy.calls.includes("welcome-mock"));
+  const declined = fixture({ auco: true, authorizations: { ...choices, whatsappCredito: false }, welcomeEnabled: true });
+  assert.equal((await declined.send()).status, 200);
+  assert.equal(JSON.parse(declined.authorizationInsert.at(-1)).choices.whatsappCredito, false);
+  assert.ok(!declined.calls.includes("welcome-mock") && !declined.calls.includes("welcome-scheduled"));
+});
 
 for (const platform of ["IPHONE", "ANDROID"]) test(`AUCO ${platform} usa solo el contrato de servidor y las cinco evidencias de entrega`, async () => {
   const f = fixture({ platform, auco: true });

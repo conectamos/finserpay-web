@@ -3,6 +3,7 @@ import path from "node:path";
 import PDFDocument from "pdfkit";
 import { projectFirmaSeguroContractIdentity } from "@/lib/firmaseguro-contract-identity";
 import { getPaymentFrequencyLabel } from "@/lib/credit-factory";
+import { readSignedCreditAuthorizationChecklist } from "@/lib/credit-authorizations";
 import type { CreditForFirmaSeguroPdf } from "@/lib/firmaseguro-credit-pdf";
 
 type PdfFonts = {
@@ -547,6 +548,7 @@ export async function buildFirmaSeguroCreditPdf(
   const auco = options.provider === "AUCO";
   const provider = auco ? "AUCO" : "FirmaSeguro";
   credito = projectFirmaSeguroContractIdentity(credito);
+  const authorizations = readSignedCreditAuthorizationChecklist(asRecord(credito.contratoSnapshot)?.autorizacionesTitular);
   const fonts = getPdfFonts();
   const doc = new PDFDocument({
     size: "A4",
@@ -611,16 +613,27 @@ export async function buildFirmaSeguroCreditPdf(
   );
   writeParagraph(
     doc,
-    `En cumplimiento de la Ley 2300 de 2023, autorizo a ${COMPANY_NAME} para realizar gestiones comerciales o de cobranza de lunes a viernes de 7:00 a. m. a 7:00 p. m. y los sabados de 8:00 a. m. a 3:00 p. m., por medios fisicos, tecnologicos o electronicos.`,
+    authorizations
+      ? `En cumplimiento de la Ley 2300 de 2023, autorizo a ${COMPANY_NAME} para realizar gestiones de cartera y cobranza de lunes a viernes de 7:00 a. m. a 7:00 p. m. y los sabados de 8:00 a. m. a 3:00 p. m., por los canales autorizados por el titular.`
+      : `En cumplimiento de la Ley 2300 de 2023, autorizo a ${COMPANY_NAME} para realizar gestiones comerciales o de cobranza de lunes a viernes de 7:00 a. m. a 7:00 p. m. y los sabados de 8:00 a. m. a 3:00 p. m., por medios fisicos, tecnologicos o electronicos.`,
     fonts,
     compact
   );
   writeParagraph(
     doc,
-    `Autorizo a ${COMPANY_NAME}, REVIEW COLOMBIA S.A.S. o al tercero que la sociedad designe para administrar sus bases de datos, a consultar informacion personal, financiera, crediticia, comercial y de seguridad social ante fuentes publicas o privadas y operadores legalmente autorizados, y a reportar, actualizar, rectificar y compartir mi comportamiento de pago en los terminos de la Ley 1266 de 2008. Tambien autorizo recibir informacion comercial, legal, de seguridad y avisos previos a reportes negativos mediante mensajes de texto, correo electronico, medios tecnologicos o comunicaciones fisicas enviados a los datos registrados.`,
+    authorizations
+      ? `Autorizo a ${COMPANY_NAME}, REVIEW COLOMBIA S.A.S. o al tercero que la sociedad designe para administrar sus bases de datos, a consultar informacion personal, financiera, crediticia, comercial y de seguridad social ante fuentes publicas o privadas y operadores legalmente autorizados, y a reportar, actualizar, rectificar y compartir mi comportamiento de pago en los terminos de la Ley 1266 de 2008. Las comunicaciones sobre el credito, legales, de seguridad y avisos previos a reportes negativos se enviaran por los canales autorizados por el titular. Las comunicaciones comerciales se sujetan exclusivamente a la decision independiente consignada en el checklist.`
+      : `Autorizo a ${COMPANY_NAME}, REVIEW COLOMBIA S.A.S. o al tercero que la sociedad designe para administrar sus bases de datos, a consultar informacion personal, financiera, crediticia, comercial y de seguridad social ante fuentes publicas o privadas y operadores legalmente autorizados, y a reportar, actualizar, rectificar y compartir mi comportamiento de pago en los terminos de la Ley 1266 de 2008. Tambien autorizo recibir informacion comercial, legal, de seguridad y avisos previos a reportes negativos mediante mensajes de texto, correo electronico, medios tecnologicos o comunicaciones fisicas enviados a los datos registrados.`,
     fonts,
     compact
   );
+  if (authorizations) {
+    writeSection(doc, `Checklist de autorizaciones del titular - version ${authorizations.version}`, fonts, { gapTop: 3 });
+    writeParagraph(doc, `Numero de WhatsApp registrado: ${valueOrDash(credito.clienteTelefono)}. La firma ratifica las decisiones individuales a continuacion.`, fonts, compact);
+    for (const statement of authorizations.statements) {
+      writeParagraph(doc, `${authorizations.choices[statement.key] ? "ACEPTADA" : "NO AUTORIZADA"}. ${statement.text}`, fonts, compact);
+    }
+  }
   drawSignature(doc, credito, fonts, auco);
 
   startPage(doc, credito, 2, "Pagare", fonts, auco);
@@ -881,7 +894,7 @@ export async function buildFirmaSeguroCreditPdf(
   );
   writeParagraph(
     doc,
-    `Declaro que lei, comprendi y acepto integralmente este talonario; que recibi informacion clara sobre plazo, cuotas, intereses, costos y consecuencias del incumplimiento; y que con una sola firma electronica ratifico el pagare y su carta de instrucciones, la autorizacion de tratamiento de datos, la autorizacion de bloqueo, la aceptacion de la garantia de AFIANZAMOS y este contrato. Reconozco la validez juridica y probatoria de la firma electronica y del certificado de ${provider} conforme a la Ley 527 de 1999 y las normas concordantes.`,
+    `Declaro que lei, comprendi y acepto integralmente este talonario; que recibi informacion clara sobre plazo, cuotas, intereses, costos y consecuencias del incumplimiento; y que con una sola firma electronica ratifico el pagare y su carta de instrucciones, la autorizacion de tratamiento de datos${authorizations ? " y las decisiones individuales de mi checklist" : ""}, la autorizacion de bloqueo, la aceptacion de la garantia de AFIANZAMOS y este contrato. Reconozco la validez juridica y probatoria de la firma electronica y del certificado de ${provider} conforme a la Ley 527 de 1999 y las normas concordantes.`,
     fonts,
     { size: 6.05, gap: 2.5 }
   );

@@ -1,5 +1,12 @@
 "use client";
 import AucoDraftPanel from "./auco-draft-panel";
+import CreditAuthorizationChecklist from "./credit-authorization-checklist";
+import {
+  CREDIT_AUTHORIZATION_VERSION,
+  hasRequiredCreditAuthorizations,
+  readCreditAuthorizationChoices,
+  type CreditAuthorizationChoices,
+} from "@/lib/credit-authorizations";
 import { AucoReadError, readProvider, recoverAucoRead, useAucoProcess } from "./use-auco-process";
 import { hasStartedAucoProcess, type AucoSummary } from "@/lib/auco/summary";
 import {resolveSelectedPaymentAmount} from "@/lib/manual-payment-amount";
@@ -204,6 +211,7 @@ import {
 } from "@/lib/credit-create-recovery";
 import {
   isValidCreditContactPhone,
+  normalizeCreditContactPhoneInput,
   validateCreditContactPhones,
 } from "@/lib/credit-contact-phones";
 import { buildCreditPaymentHref } from "@/lib/credit-payment-navigation";
@@ -3045,6 +3053,10 @@ function serializeCreditDraftSaveRequest(input: { draftId: number | null; curren
     payloadScope: input.payloadScope || "FULL", payload: { ...input.payload, wizardStep: input.currentStep } });
 }
 
+function creditAuthorizationHolderKey(documentType: string, document: string, phone: string) {
+  return `${documentType}:${document.replace(/[.\s]/g, "")}:${normalizeCreditContactPhoneInput(phone)}`;
+}
+
 function isDataCreditoClientIdentityReady(
   approval: DataCreditoApprovedResult | null,
   documentNumber: string,
@@ -3446,6 +3458,22 @@ export default function CreditFactoryConsole({
   const [cartaAceptada, setCartaAceptada] = useState(false);
   const [autorizacionDatosAceptada, setAutorizacionDatosAceptada] =
     useState(false);
+  const [holderAuthorizationDraft, setHolderAuthorizationDraft] = useState<{
+    draftId: number | null;
+    holderKey: string;
+    choices: CreditAuthorizationChoices;
+  } | null>(null);
+  const authorizationHolderKey = creditAuthorizationHolderKey(clienteTipoDocumento, clienteDocumento, clienteTelefono);
+  const autorizacionesTitular = holderAuthorizationDraft && holderAuthorizationDraft.draftId === draftId &&
+    holderAuthorizationDraft.holderKey === authorizationHolderKey
+    ? holderAuthorizationDraft.choices
+    : null;
+  const holderAuthorizationsReady = hasRequiredCreditAuthorizations(autorizacionesTitular);
+  const holderDataAccepted = holderAuthorizationDraft ? Boolean(autorizacionesTitular?.tratamientoDatos) : autorizacionDatosAceptada;
+  const updateHolderAuthorizations = (choices: CreditAuthorizationChoices) => {
+    setHolderAuthorizationDraft({ draftId, holderKey: authorizationHolderKey, choices });
+    setAutorizacionDatosAceptada(choices.tratamientoDatos);
+  };
   const [cameraSlot, setCameraSlot] = useState<CaptureSlot | null>(null);
   const [mobileCaptureSession, setMobileCaptureSession] =
     useState<MobileCaptureSession | null>(null);
@@ -4623,13 +4651,17 @@ export default function CreditFactoryConsole({
       veriffValidationId: veriffValidation?.id || null,
       pagareAceptado,
       cartaAceptada,
-      autorizacionDatosAceptada,
+      autorizacionDatosAceptada: holderDataAccepted,
+      autorizacionesTitular: autorizacionesTitular
+        ? { ...autorizacionesTitular, version: CREDIT_AUTHORIZATION_VERSION }
+        : null,
     }),
     [
       analystDataRevision,
       analystFinancialRevision,
       analystEvidenceRevision,
-      autorizacionDatosAceptada,
+      holderDataAccepted,
+      autorizacionesTitular,
       cartaAceptada,
       clienteCiudad,
       clienteCorreo,
@@ -5239,7 +5271,7 @@ export default function CreditFactoryConsole({
             <li>Consulta, reporte y actualizacion en centrales de riesgo</li>
             <li>Verificacion de identidad</li>
             <li>Prevencion de fraude</li>
-            <li>Gestion comercial y contacto</li>
+            <li>Gestion y contacto relacionados con el credito por los canales autorizados</li>
             <li>Cumplimiento de obligaciones contractuales</li>
           </ul>
         </div>
@@ -6179,6 +6211,12 @@ export default function CreditFactoryConsole({
   const firmaSeguroProcessSent = auco ? aucoStarted :
     !firmaSeguroRequiresFirstPaymentDateReissue &&
     (firmaSeguroProcessUiState === "waiting" || firmaSeguroProcessSigned);
+  const legacyAuthorizationFrozen = Boolean(
+    pendingFirmaSeguroDispatch || firmaSeguroProcessSent || firmaSeguroDraftCorrectionPending ||
+      firmaSeguroFinancialCorrectionPending || firmaSeguroIdentityCorrectionPending
+  );
+  const legacyAuthorizationSelectionLocked = creating || firmaSeguroSubmitting || legacyAuthorizationFrozen;
+  const legacyAuthorizationCanProceed = holderAuthorizationsReady || legacyAuthorizationFrozen;
   const firmaSeguroRequiresIdentityReadiness = Boolean(dataCreditoApproval || dataCreditoAssessmentId);
   const firmaSeguroIdentityReadiness = useFirmaSeguroIdentityReadiness({
     draftId, validationId: veriffValidation?.id || null, assessmentId: dataCreditoAssessmentId,
@@ -6196,7 +6234,8 @@ export default function CreditFactoryConsole({
     (contratoAceptado &&
       pagareAceptado &&
       cartaAceptada &&
-      autorizacionDatosAceptada);
+      holderDataAccepted &&
+      holderAuthorizationsReady);
   const stepSignatureReady = createClientMode
     ? firmaSeguroProcessSigned
     : stepDocumentosReady;
@@ -10152,6 +10191,7 @@ export default function CreditFactoryConsole({
     setPagareAceptado(false);
     setCartaAceptada(false);
     setAutorizacionDatosAceptada(false);
+    setHolderAuthorizationDraft(null);
     setFirmaSeguroDraftProcess(null);
     setDeliveryValidation(null);
     setAndroidEnrollment(EMPTY_ANDROID_ENROLLMENT_STATE);
@@ -10202,8 +10242,15 @@ export default function CreditFactoryConsole({
     currentStepOverride = resolvePersistedDraftStep(canAdminMoveFreelyInFactory
       ? Math.min(nextFactoryStep.id, Math.max(2, wizardStep))
       : wizardStep),
-    advanceClient = false
+    advanceClient = false,
+    options: { verifyHolderAuthorizations?: boolean } = {}
   ) => {
+    const expectedAuthorizations = options.verifyHolderAuthorizations
+      ? readCreditAuthorizationChoices(factoryDraftPayload.autorizacionesTitular)
+      : null;
+    if (options.verifyHolderAuthorizations && !hasRequiredCreditAuthorizations(expectedAuthorizations)) {
+      throw new Error("Completa las autorizaciones necesarias con el titular.");
+    }
     const closureFingerprintAtSave = currentIphoneClosureFingerprint;
     const item = await saveDraftPayloadForVeriff(
       factoryDraftPayload,
@@ -10212,6 +10259,20 @@ export default function CreditFactoryConsole({
       firmaSeguroProcessSigned && currentStepOverride >= 5 ? "DELIVERY_EVIDENCE" : "FULL",
       advanceClient ? "ADVANCE_CLIENT" : undefined
     );
+    if (options.verifyHolderAuthorizations) {
+      const storedAuthorizations = readCreditAuthorizationChoices(item.payload?.autorizacionesTitular);
+      const storedHolderKey = creditAuthorizationHolderKey(
+        String(item.payload?.clienteTipoDocumento ?? ""),
+        String(item.payload?.clienteDocumento ?? item.clienteDocumento ?? ""),
+        String(item.payload?.clienteTelefono ?? item.clienteTelefono ?? ""),
+      );
+      if (storedHolderKey !== authorizationHolderKey || JSON.stringify(storedAuthorizations) !== JSON.stringify(expectedAuthorizations)) {
+        throw new Error("Las autorizaciones guardadas cambiaron. Revisa la solicitud antes de enviarla a firma.");
+      }
+      if (draftId === null && storedAuthorizations) {
+        setHolderAuthorizationDraft({ draftId: item.id, holderKey: storedHolderKey, choices: storedAuthorizations });
+      }
+    }
     setPersistedIphoneClosureFingerprint(closureFingerprintAtSave);
     return item.id;
   };
@@ -11038,7 +11099,10 @@ export default function CreditFactoryConsole({
           pagareAceptado: acceptsByFirmaSeguro || pagareAceptado,
           cartaAceptada: acceptsByFirmaSeguro || cartaAceptada,
           autorizacionDatosAceptada:
-            acceptsByFirmaSeguro || autorizacionDatosAceptada,
+            acceptsByFirmaSeguro || holderDataAccepted,
+          autorizacionesTitular: autorizacionesTitular
+            ? { ...autorizacionesTitular, version: CREDIT_AUTHORIZATION_VERSION }
+            : null,
         }),
       });
 
@@ -11210,7 +11274,7 @@ export default function CreditFactoryConsole({
             if (preflightNotice) {
               throw new Error(preflightNotice.text);
             }
-            return saveCurrentDraft(4);
+            return saveCurrentDraft(4, false, { verifyHolderAuthorizations: true });
           },
         });
 
@@ -12313,6 +12377,16 @@ export default function CreditFactoryConsole({
     setPagareAceptado(checked("pagareAceptado"));
     setCartaAceptada(checked("cartaAceptada"));
     setAutorizacionDatosAceptada(checked("autorizacionDatosAceptada"));
+    const restoredAuthorizations = readCreditAuthorizationChoices(payload.autorizacionesTitular);
+    setHolderAuthorizationDraft(restoredAuthorizations ? {
+      draftId: draft.id,
+      holderKey: creditAuthorizationHolderKey(
+        value("clienteTipoDocumento") || DOCUMENT_TYPE_OPTIONS[0].value,
+        value("clienteDocumento"),
+        value("clienteTelefono"),
+      ),
+      choices: restoredAuthorizations,
+    } : null);
     setFirmaSeguroDraftProcess(null);
     setDeliveryValidation(null);
     setAndroidEnrollment(EMPTY_ANDROID_ENROLLMENT_STATE);
@@ -16956,7 +17030,14 @@ export default function CreditFactoryConsole({
               {wizardStep === 4 && !provider.waiting && auco && draftId && (
                 <div className={aucoSignatureStyles.content}>
                   <h1 className={aucoSignatureStyles.title}>Identidad y firma</h1>
-                  <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} registeredEmail={clienteCorreo} onChange={provider.update} />
+                  <AucoDraftPanel key={draftId} draftId={draftId} summary={auco} registeredEmail={clienteCorreo} onChange={provider.update}
+                    authorizations={autorizacionesTitular}
+                    registeredPhone={clienteTelefono}
+                    onAuthorizationsChange={updateHolderAuthorizations}
+                    prepareAuthorizations={async () => {
+                      const savedDraftId = await saveCurrentDraft(4, false, { verifyHolderAuthorizations: true });
+                      if (savedDraftId !== draftId) throw new Error("La solicitud cambió. Revisa antes de enviar.");
+                    }} />
                 </div>
               )}
               {wizardStep === 4 && legacyAllowed && (
@@ -17019,6 +17100,10 @@ export default function CreditFactoryConsole({
                     {processLiveStatus.connection === "reconnecting" ? <button type="button" onClick={processLiveStatus.retry}>Reintentar</button> : null}
                     {processLiveStatus.error ? <span>{processLiveStatus.error}</span> : null}
                   </div>
+
+                  <CreditAuthorizationChecklist choices={autorizacionesTitular} registeredPhone={clienteTelefono}
+                    locked={legacyAuthorizationSelectionLocked} historical={legacyAuthorizationFrozen} signed={firmaSeguroProcessSigned}
+                    onChange={updateHolderAuthorizations} />
 
                   {pendingFirmaSeguroDispatch ? <section className="rounded-[var(--fp-radius-md)] border border-[var(--fp-border)] bg-[var(--fp-amber-soft)] p-5" role="status" aria-label="Estado del envío de firma">
                     <h4 className="flex items-center gap-2 font-bold"><Clock3 className="h-5 w-5" aria-hidden="true" />{pendingFirmaSeguroDispatch.failureReason === "PROVIDER_INSUFFICIENT_BALANCE" ? "FirmaSeguro sin saldo" : pendingFirmaSeguroDispatch.status === "PREPARING" ? "Contrato preparado" : "Envío de firma por confirmar"}</h4>
@@ -17229,6 +17314,7 @@ export default function CreditFactoryConsole({
                               (!contratoListo || !firmaSeguroDocumentsReady)) ||
                             firmaSeguroProcessSent ||
                             !firmaSeguroSigningIdentityReady ||
+                            !legacyAuthorizationCanProceed ||
                             firmaSeguroImeiCorrecting)) || creating || firmaSeguroSubmitting || firmaSeguroRefreshing
                           }
                           aria-busy={creating || firmaSeguroSubmitting}
@@ -17502,12 +17588,6 @@ export default function CreditFactoryConsole({
                               onChange: setCartaAceptada,
                               label: "Carta de instrucciones aceptada",
                             },
-                            {
-                              id: "datos-aceptados-step4",
-                              checked: autorizacionDatosAceptada,
-                              onChange: setAutorizacionDatosAceptada,
-                              label: "Autorizacion de datos aceptada",
-                            },
                           ].map((item) => (
                             <label
                               key={item.id}
@@ -17542,6 +17622,7 @@ export default function CreditFactoryConsole({
                             onClick={() => void (pendingFirmaSeguroDispatch && !pendingFirmaSeguroDispatch.canResume ? refreshFirmaSeguroDraftProcess() : handleFirmaSeguroStepReady())}
                             disabled={
                               !stepDocumentosReady ||
+                              !legacyAuthorizationCanProceed ||
                               creating ||
                               firmaSeguroSubmitting
                             }

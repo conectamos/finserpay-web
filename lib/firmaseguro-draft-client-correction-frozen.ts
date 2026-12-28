@@ -181,6 +181,7 @@ export function buildFrozenDraftClientCorrection(input: {
     folio: corrected.folio,
     contratoSnapshot: {
       borradorId: input.draft.id, origen: "BORRADOR_FIRMASEGURO_CORRECCION_CLIENTE",
+      ...(corrected.autorizacionesTitular ? { autorizacionesTitular: corrected.autorizacionesTitular } : {}),
       ...(previous.firmaSeguroContractNameVersion === 1 &&
         ["clienteNombre", "clientePrimerNombre", "clientePrimerApellido", "clienteSegundoApellido"]
           .every(field => normalized(correction.before[field]) === normalized(correction.after[field]))

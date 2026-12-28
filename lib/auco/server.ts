@@ -329,6 +329,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
       if(!signed?.signed)throw Error("AUCO_EVIDENCE");
       return summary(row,receipt) as Awaited<ReturnType<typeof transition>>;
     }
+    if (action === "refresh" && row.state === "READY" && !receipt) return summary(row);
     if (action==="whatsapp" && (!keys.whatsapp || receipt || row.state!=="READY" || !token)) throw Error("AUCO_CONFLICT");
     const draft=await prepare(id,receipt);
     const redirect=receipt?.folioRedirect;
@@ -606,6 +607,11 @@ export async function handleAuco(request:Request,id?:number) {
     if(reason==="AUCO_SELLER_SESSION_REQUIRED")return Response.json({code:"SELLER_SESSION_REQUIRED",
       error:"Confirma nuevamente tu PIN para recuperar la sesión comercial y continuar con esta solicitud."},{status:403,headers});
     if(reason==="AUCO_FORBIDDEN")return failure(403);
+    if(reason==="CREDIT_AUTHORIZATIONS_REQUIRED" || reason==="CREDIT_AUTHORIZATIONS_CHANGED") {
+      return Response.json({ code: reason, error: reason === "CREDIT_AUTHORIZATIONS_REQUIRED"
+        ? "Completa el checklist de autorizaciones del titular antes de iniciar la firma."
+        : "Las decisiones del titular cambiaron después de iniciar la firma. Actualiza la solicitud y conserva el expediente autorizado." }, {status:409,headers});
+    }
     if(reason==="AUCO_FACE_LIMIT")return Response.json({code:reason,error:aucoFaceLimitMessage},{status:409,headers});
     if(reason==="AUCO_INPUT"||error instanceof SyntaxError)return failure(400);
     if(reason==="AUCO_WITHDRAWAL_PENDING")return Response.json({

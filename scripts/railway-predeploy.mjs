@@ -1,6 +1,19 @@
-import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-multi-finance-origination.mjs';
-import { selectsCollectionsShadowRelease } from './movil-ai-mfin/install-collections-shadow.mjs';
-import { selectsCollectionsLiveRelease } from './movil-ai-mfin/install-collections-live.mjs';
+// An independent, exact-commit installation of the immutable holder checklist.
+// Historical release pins and the resident native welcome schema remain untouched.
+const holderAuthorizationReleaseCommit = process.env.FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT;
+if (holderAuthorizationReleaseCommit !== undefined) {
+  if (!/^[a-f0-9]{40}$/.test(holderAuthorizationReleaseCommit) ||
+      holderAuthorizationReleaseCommit !== process.env.RAILWAY_GIT_COMMIT_SHA) {
+    throw new Error("La publicación de autorizaciones del titular no corresponde al commit autorizado.");
+  }
+  await import("./ensure-credit-holder-authorization-schema.mjs");
+  console.log("Esquema de autorizaciones del titular preparado. Ejecuciones financieras bloqueadas.");
+  process.exit(0);
+}
+
+// Load each independent selector only when its configuration is present.
+// This also keeps old pinned releases independent of unrelated installers.
+const hasReleaseConfiguration = prefix => Object.keys(process.env).some(key => key.startsWith(prefix));
 
 if (process.env.FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT) {
   const {upgradeRouting}=await import('./movil-ai-mfin/install-collections-live.mjs');
@@ -9,26 +22,32 @@ if (process.env.FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT) {
 }
 
 // Exact resident cartera release, with all production owners initially shadow.
-if (selectsCollectionsLiveRelease(process.env)) {
-  const {prepareCollectionsLiveFromRailway}=await import('./movil-ai-mfin/install-collections-live.mjs');
-  await prepareCollectionsLiveFromRailway();
-  process.exit(0);
+if (hasReleaseConfiguration('FINSER_MOVIL_COLLECTIONS_LIVE_')) {
+  const {selectsCollectionsLiveRelease,prepareCollectionsLiveFromRailway}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  if (selectsCollectionsLiveRelease(process.env)) {
+    await prepareCollectionsLiveFromRailway();
+    process.exit(0);
+  }
 }
 
 // Dedicated observational cartera release. Installation and activation proof
 // are exact-commit scoped and never call any financial or WhatsApp send hook.
-if (selectsCollectionsShadowRelease(process.env)) {
-  const { prepareCollectionsShadowFromRailway } = await import('./movil-ai-mfin/install-collections-shadow.mjs');
-  await prepareCollectionsShadowFromRailway();
-  process.exit(0);
+if (hasReleaseConfiguration('FINSER_MOVIL_COLLECTIONS_SHADOW_')) {
+  const { selectsCollectionsShadowRelease, prepareCollectionsShadowFromRailway } = await import('./movil-ai-mfin/install-collections-shadow.mjs');
+  if (selectsCollectionsShadowRelease(process.env)) {
+    await prepareCollectionsShadowFromRailway();
+    process.exit(0);
+  }
 }
 
 // Independently pinned installation or read-only activation verification of
 // the new-customer originator. Its selector precedes the delivery release.
-if (selectsMultiFinanceOriginationRelease(process.env)) {
-  const { prepareMultiFinanceOriginationFromRailway } = await import('./movil-ai-mfin/install-multi-finance-origination.mjs');
-  await prepareMultiFinanceOriginationFromRailway();
-  process.exit(0);
+if (hasReleaseConfiguration('FINSER_MFIN_ORIGINATION_')) {
+  const { selectsMultiFinanceOriginationRelease, prepareMultiFinanceOriginationFromRailway } = await import('./movil-ai-mfin/install-multi-finance-origination.mjs');
+  if (selectsMultiFinanceOriginationRelease(process.env)) {
+    await prepareMultiFinanceOriginationFromRailway();
+    process.exit(0);
+  }
 }
 // The delivery observer is an independent read-only release. Its exact
 // predeploy verifies the bounded case, CA and dedicated reader before startup.
@@ -252,3 +271,4 @@ const dianaRequestSchema = await ensureDianaExtensionRequestSchema({ apply: true
 if (!dianaRequestSchema.ready) throw new Error("El esquema de solicitudes directas de Diana no está listo.");
 console.log("Esquema de solicitudes directas de Diana verificado; activación controlada por configuración.");
 await import("./ensure-whatsapp-automation-meta-schema.mjs");
+await import("./ensure-credit-holder-authorization-schema.mjs");

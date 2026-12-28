@@ -24,6 +24,7 @@ function load(file, dependencies) {
 
 const contract = load("lib/credit-amortization-contract.ts", {
   "node:crypto": { createHash },
+  "@/lib/credit-authorizations": load("lib/credit-authorizations.ts", {}),
   "@/lib/credit-amortization": { ARES_COMMERCIAL_AMORTIZATION_VERSION: "ARES_COMMERCIAL" },
 });
 const model = load("lib/approval-request-detail-model.ts", {

@@ -176,6 +176,8 @@ COPY --from=builder \
   /app/scripts/setup-whatsapp-automation-meta.sql \
   /app/scripts/whatsapp-automation-meta-schema.mjs \
   /app/scripts/ensure-whatsapp-automation-meta-schema.mjs \
+  /app/scripts/setup-credit-holder-authorization.sql \
+  /app/scripts/ensure-credit-holder-authorization-schema.mjs \
   /app/scripts/railway-predeploy.mjs \
   /app/scripts/setup-movil-collections-shadow.sql \
   /app/scripts/setup-movil-collections-live.sql \
