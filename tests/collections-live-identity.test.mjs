@@ -111,12 +111,75 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     assert.match(await say('Continuar'),/finserpay.com/);
     assert.match(await say('Pagar cuota'),/113950/);
     assert.match(await say('Cambiar cédula'),/correcta/);
-    assert.match(await say('¿Cómo puedo pagar mi cuota?'),/APP FINSER PAY/);
+    await db.exec(`ALTER TABLE public."Credito" ADD COLUMN "saldoBaseFinanciado" double precision NOT NULL DEFAULT 240000,
+      ADD COLUMN "valorInteres" double precision NOT NULL DEFAULT 45000, ADD COLUMN "valorFianza" double precision NOT NULL DEFAULT 15000`);
+    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installSaraQueries(db);
+    await (await import('../scripts/movil-ai-mfin/sara-payoff-read.mjs')).installSaraPayoffRead(db);
+    // A redeploy on a schema that already includes the quantity must be a no-op.
+    await (await import('../scripts/movil-ai-mfin/sara-receipt-limit.mjs')).installReceiptLimit(db);
+    assert.match(await say('?'),/Aquí estoy/);
+    assert.match(await say('Pagar cuota'),/Bre-B: llave 902052909/);
+    assert.match(await say('¿Cómo puedo pagar mi cuota?'),/Bre-B/);
+    for(const message of ['¿Cuánto debo?', 'Liquidar crédito', '¿Cuánto debo para liquidar mi crédito hoy?', 'Liquidación anticipada']){
+      const {rows}=await db.query('SELECT movil_collections_live.support_intent($1) AS intent',[message]);
+      assert.equal(rows[0].intent,'balance',message);
+    }
     assert.match(await say('Cuántas cuotas me faltan'),/cédula/);
     assert.equal(await bundle(),null);
     await db.query(`UPDATE public."AttentionMessage" SET text='Cuántas cuotas me faltan' WHERE id=$1`,[row(9)]);
     await say('987654321');
     assert.equal((await bundle()).intent,'balance');
+    await db.query('SAVEPOINT payoff_fixture');
+    // The portal and Sara must see the same obligation and remaining capital.
+    await db.exec(`UPDATE public."Credito" SET "fechaPrimerPago"=current_date+30`);
+    const currentQuote=async()=> (await service.read(owner,row(10),'LAB-PAYOFF-REQUEST')).context.source.creditos[0];
+    const current=await currentQuote();
+    assert.equal(current.saldoPendiente,200000);
+    assert.equal(current.capitalLiquidacion,160000);
+    const {calculateMassCreditComponents}=await jiti.import('../lib/mass-credit-financial-components.ts');
+    const {calculateCreditEarlyPayoff}=await jiti.import('../lib/credit-early-payoff.ts');
+    const marker=calculateMassCreditComponents({capital:240000,cuota:100000,numeroCuotas:3,fianzaPorcentaje:6.25,seguroCuotaPorcentaje:1});
+    assert.equal(marker.seguro,7200);
+    await db.query('UPDATE public."Credito" SET "valorInteres"=$1',[marker.intereses]);
+    const massCredit=(await bundle()).credits[0];
+    const portal=calculateCreditEarlyPayoff({...massCredit,...massCredit.payoffTerms,
+      contratoSnapshot:{financiero:{componentesMasivos:marker}}, today:new Date()});
+    assert.ok(portal.eligible && portal.valorSeguroReconocido>0);
+    assert.equal((await currentQuote()).capitalLiquidacion,portal.capitalPendiente);
+    await db.exec(`UPDATE public."Credito" SET "valorInteres"=45000`);
+    await db.exec(`UPDATE public."Credito" SET "saldoBaseFinanciado"=0`);
+    assert.equal((await currentQuote()).capitalLiquidacion,160000); // portal fallback subtracts charges
+    await db.exec(`UPDATE public."CreditoAbono" SET valor=150000 WHERE id=1`);
+    assert.equal((await currentQuote()).capitalLiquidacion,120000); // same-day payment
+    await db.exec(`UPDATE public."Credito" SET "fechaPrimerPago"=current_date-365`);
+    assert.equal((await currentQuote()).capitalLiquidacion,null); // overdue
+    await db.exec(`UPDATE public."Credito" SET "pazYSalvoEmitidoAt"=now()`);
+    assert.equal((await currentQuote()).capitalLiquidacion,null);
+    await db.query('ROLLBACK TO payoff_fixture');
+    const previousQuery=async text=>db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',[text,row(9)]);
+    await previousQuery('Envíame los últimos 3 recibos');
+    assert.equal((await bundle()).intent,'receipt');
+    assert.equal((await bundle()).receiptLimit,3);
+    const sourceDigest=async()=> (await db.query('SELECT movil_collections_identity.source_digest($1,$2,$3,$4) AS digest',[owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10)])).rows[0].digest;
+    const threeReceiptDigest=await sourceDigest();
+    await db.query('SAVEPOINT three_receipts');
+    const reserveBatch=async caption=>(await db.query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[
+      owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10),(await bundle()).version,'CLAIM-THREE-RECEIPTS','d'.repeat(64),'document',caption,threeReceiptDigest,'e'.repeat(64),
+    ])).rows;
+    assert.deepEqual(await reserveBatch('Comprobante del pago registrado en FINSER PAY.'),[]);
+    const [batchTurn]=await reserveBatch('Tus últimos recibos de pago registrados en FINSER PAY.');
+    assert.equal(batchTurn.result,'reserved');
+    const permission=[owner.scopeRef,owner.ownerRevision,owner.proofDigest,batchTurn.outbox_id,batchTurn.lease_token];
+    assert.equal((await db.query('SELECT movil_collections_live.attach_document($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',
+      [...permission,'e'.repeat(64),'1234567','recibos-pago-finser.pdf',1500,'f'.repeat(64)])).rows[0].ok,true);
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',permission)).rows[0].ok,true);
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',permission)).rows[0].ok,false);
+    await db.query('ROLLBACK TO three_receipts');
+    await previousQuery('Quiero mi recibo');
+    assert.equal((await bundle()).intent,'receipt');
+    assert.equal((await bundle()).receiptLimit,undefined);
+    assert.notEqual(await sourceDigest(),threeReceiptDigest);
+    await previousQuery('Cuántas cuotas me faltan');
     await db.query(`INSERT INTO public."AttentionMetaOutbox"(id,"conversationId","actorKey","authorName",status) VALUES($1,$2,'SYSTEM_MOVIL','Sara · MOVIL AI','read')`,[row(90),row(11)]);
     await db.query(`INSERT INTO movil_collections_live.turn(inbound_id,conversation_id,scope_ref,owner_revision,proof_digest,claim_ref,action_digest,action_kind,source_digest,expected_version,outbox_id)
      VALUES($1,$2,$3,$4,$5,'FIXTURE-VERIFIED',$5,'balance',$5,1,$6)`,[row(10),row(11),owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(90)]);
@@ -125,6 +188,11 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1)`,[row(91)]);
     assert.equal((await bundle(row(91))).intent,'balance');
     assert.doesNotMatch(JSON.stringify(await bundle(row(91))),/987654321/);
+    await db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',['Envíame los últimos 3 recibos',row(91)]);
+    assert.equal((await bundle(row(91))).receiptLimit,3);
+    await db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',['Quiero mi recibo',row(91)]);
+    assert.equal((await bundle(row(91))).intent,'receipt');
+    assert.equal((await bundle(row(91))).receiptLimit,undefined);
     await db.query(`UPDATE public."AttentionMetaOutbox" SET status='failed'`);
     assert.equal(await bundle(row(91)),null);
     await db.query(`UPDATE public."AttentionMetaOutbox" SET status='read'`);

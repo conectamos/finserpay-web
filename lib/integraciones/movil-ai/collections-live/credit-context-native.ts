@@ -1,6 +1,7 @@
 import {X509Certificate} from 'node:crypto'
 import {Pool,type PoolConfig} from 'pg'
 import {buildCreditPaymentPlan} from '@/lib/credit-payment-plan'
+import {calculateCreditEarlyPayoff} from '@/lib/credit-early-payoff'
 import {parseCapitalPlanSnapshot} from '@/lib/credit-principal-payment'
 import {createVerifiedHolderCreditSource,type HolderReadPort,type PlanPorts} from './credit-context'
 
@@ -47,6 +48,9 @@ export function createIdentityReadPort(pool:DriverPool,scopeRef:string):CheckedR
 }
 
 export const officialCreditPlanPorts:PlanPorts={
+  // The portal's capital and eligibility use these terms and the audited plan.
+  // The mass-credit marker only splits recognized charges after capital is set.
+  payoff:calculateCreditEarlyPayoff,
   build(input){
     const plan=buildCreditPaymentPlan(input)
     if(plan.estadoPago!=='AL_DIA'&&plan.estadoPago!=='MORA'&&plan.estadoPago!=='PAGADO')throw unavailable()

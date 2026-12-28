@@ -9,39 +9,9 @@ import {PGlite} from '@electric-sql/pglite'
 const root=path.resolve(import.meta.dirname,'..')
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
 const {createCollectionsDocumentSource,createDocumentReadOnlyDatabase,readNativeDocumentDatabaseConfig}=await jiti.import('../lib/integraciones/movil-ai/collections-live/document-source.ts')
-const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-REV-0001',proofDigest:'a'.repeat(64)}
-const inbound='00000000-0000-4000-8000-000000000112',outbox='00000000-0000-4000-8000-000000000113'
-const sourceDigest='b'.repeat(64),now=new Date('2026-12-28T01:00:00.000Z')
+import {owner,inbound,outbox,sourceDigest,now,fixture,recentPayments} from './collections-live-receipt-fixture.mjs'
 const referenceKey=Buffer.alloc(32,9)
 const samplePdf=Buffer.from('%PDF-1.4\nsynthetic')
-
-function fixture({intent='receipt',certificate=false,paid=100000,currentVerified=true,multiple=false}={}){
-  const settled=certificate?'2026-12-27T18:00:00.000Z':null
-  const credit={id:1,folio:'LAB-CREDITO-001',estado:certificate?'PAZ_Y_SALVO':'ENTREGADO',clienteNombre:'Cliente Ficticio Documento',clienteDocumento:'1000000001',clienteTipoDocumento:'CC',clienteTelefono:'3000000001',
-    montoCredito:300000,valorCuota:100000,plazoMeses:3,frecuenciaPago:'QUINCENAL',fechaPrimerPago:new Date('2026-11-17T00:00:00Z'),fechaProximoPago:null,pazYSalvoEmitidoAt:settled?new Date(settled):null,planCapitalVigente:null,
-    cuotaInicial:100000,deliverableLabel:'Equipo ficticio',deviceUid:'LAB-DEVICE',referenciaEquipo:'LAB PHONE',imei:'350000000000031',sedeNombre:'Sede de laboratorio'}
-  const active=[{id:7,creditoId:1,valor:paid,fechaAbono:new Date('2026-12-26T12:00:00.000Z'),createdAt:new Date('2026-12-26T12:00:01.000Z'),metodoPago:'EFECTIVO',observacion:null,fechaEfectivaPagoVerificada:currentVerified}]
-  const subject={id:credit.id,folio:credit.folio,estado:credit.estado,montoCredito:credit.montoCredito,valorCuota:credit.valorCuota,plazoMeses:credit.plazoMeses,frecuenciaPago:credit.frecuenciaPago,
-    fechaPrimerPago:credit.fechaPrimerPago.toISOString(),fechaProximoPago:null,pazYSalvoEmitidoAt:settled,planCapitalVigente:null,abonos:active.map(row=>({id:row.id,valor:row.valor,fechaAbono:row.fechaAbono.toISOString().slice(0,-1)}))}
-  const bundle={conversationId:'00000000-0000-4000-8000-000000000111',inboundId:inbound,version:2,receivedAt:'2026-12-28T00:59:00.000Z',proofRef:'OWNER-PROOF-0001',ownerObservedAt:'2026-12-28T00:59:45.000Z',validUntil:'2026-12-28T01:01:00.000Z',intent,credits:multiple?[subject,{...subject,id:2,folio:'LAB-CREDITO-002'}]:[subject]}
-  const state={bundle,sourceDigest,credit,active,reads:[],rawReads:0,transactions:0,permission:{role:'app_fixture',login:'app_fixture',read_only:true,encrypted:true,login_role:true,schema_usage:true,scoped_functions:true,required_reads:true,optional_reads:true}}
-  const database={async readOnly(operation){
-    state.transactions++
-    return operation({async $queryRawUnsafe(sql,...values){
-      state.reads.push({sql,values})
-      if(sql.includes('WITH procedures AS'))return [state.permission]
-      if(sql.includes('movil_collections_identity.read_bundle')){
-        assert.deepEqual(values.slice(0,4),[owner.scopeRef,owner.ownerRevision,owner.proofDigest,inbound])
-        return [{bundle:state.bundle,source_digest:state.sourceDigest}]
-      }
-      if(sql.includes('FROM public."Credito" c')){state.rawReads++;assert.deepEqual(values,[state.credit.id,state.credit.folio,state.credit.estado,state.bundle.intent==='paz-y-salvo']);return [state.credit]}
-      if(sql.includes('FROM public."CreditoAbono"')){state.rawReads++;assert.deepEqual(values,[state.credit.id]);return state.active}
-      if(sql.includes('to_regclass'))return [{ready:false,name:null}]
-      throw Error('Unexpected query in synthetic read-only fixture.')
-    }})
-  }}
-  return {state,database}
-}
 function create(data,overrides={}){return createCollectionsDocumentSource({enabled:true,database:data.database,referenceKey,clock:()=>new Date(now),...overrides})}
 
 test('free-form receipt uses the official latest verified payment and produces a real PDF without exposing identity in the plan',async()=>{
@@ -64,6 +34,41 @@ test('the receipt renderer receives only the official payment projection and cha
   data.state.active[0].metodoPago='TRANSFERENCIA'
   const changed=await client.read(owner,inbound,outbox,sourceDigest)
   assert.notEqual(changed.documentDigest,first.documentDigest)
+})
+
+test('plural request builds one official PDF in newest-first order with at most three distinct receipts, including date ties',async()=>{
+  assert.equal(await create(recentPayments(0)).read(owner,inbound,null,sourceDigest),null)
+  for(const count of [1,2,3,4]){
+    const data=recentPayments(count)
+    let projections
+    const client=create(data,{renderReceiptBatch:async receipts=>{projections=receipts;return samplePdf}})
+    const plan=await client.read(owner,inbound,null,sourceDigest)
+    assert.equal(plan.kind,'receipt');assert.equal(plan.fileName,'recibos-pago-finser.pdf')
+    assert.equal(plan.caption,'Tus últimos recibos de pago registrados en FINSER PAY.')
+    await plan.render()
+    const newest=data.state.active.slice(-3).reverse()
+    assert.deepEqual(projections.map(p=>p.receiptNumber),newest.map(p=>'RP-LAB-CREDITO-001-'+p.id))
+    assert.deepEqual(projections.map(p=>p.paymentSequence),newest.map(p=>p.id-6))
+    assert.deepEqual(projections.map(p=>p.totalPaidThroughPayment),newest.map(p=>data.state.active.filter(x=>x.id<=p.id).reduce((sum,x)=>sum+x.valor,0)))
+    const reserved=await create(data).read(owner,inbound,outbox,sourceDigest)
+    assert.equal(reserved.documentDigest,plan.documentDigest)
+    const bytes=Buffer.from(await reserved.render()).toString('latin1')
+    assert.match(bytes,/^%PDF-/);assert.equal((bytes.match(/\/Type \/Page\b/g)||[]).length,newest.length)
+  }
+})
+
+test('batch binds each projected receipt to the snapshot and blocks an unverifiable payment or credit mismatch',async()=>{
+  const data=recentPayments(4),client=create(data)
+  const first=await client.read(owner,inbound,null,sourceDigest)
+  data.state.active[1].metodoPago='BANCOLOMBIA'
+  assert.notEqual((await client.read(owner,inbound,outbox,sourceDigest)).documentDigest,first.documentDigest)
+  data.state.active[1].fechaEfectivaPagoVerificada=false
+  assert.equal(await client.read(owner,inbound,outbox,sourceDigest),null)
+  data.state.active[1].fechaEfectivaPagoVerificada=true
+  data.state.active[2].creditoId=2
+  assert.equal(await client.read(owner,inbound,outbox,sourceDigest),null)
+  data.state.bundle.receiptLimit=4
+  assert.equal(await client.read(owner,inbound,null,sourceDigest),null)
 })
 
 test('mismatch, expiry or multiple eligible credits blocks before any sensitive credit query',async()=>{

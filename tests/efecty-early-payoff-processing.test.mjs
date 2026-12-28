@@ -53,7 +53,7 @@ function harness(initial = fixture()) {
   const state = {
     credit: clone(initial.credit), payments: clone(initial.payments),
     import: null, candidateIds: [initial.credit.id], candidates: [clone(initial.credit)],
-    receiptWrites: [], cajaWrites: [], creditWrites: [], locks: [], unlocks: [],
+    receiptWrites: [], receiptRequests: [], cajaWrites: [], creditWrites: [], locks: [], unlocks: [],
     syncMoraCalls: [], beforeTransaction: null, intent: null,
     intentLookups: [], intentConsumes: [], intentEnsures: 0,
   };
@@ -143,7 +143,7 @@ function harness(initial = fixture()) {
         action();
       }
       const before = clone({ credit: state.credit, payments: state.payments, import: state.import,
-        receiptWrites: state.receiptWrites, cajaWrites: state.cajaWrites,
+        receiptWrites: state.receiptWrites, receiptRequests: state.receiptRequests, cajaWrites: state.cajaWrites,
         creditWrites: state.creditWrites, intent: state.intent,
         intentConsumes: state.intentConsumes });
       try { return await work(tx); }
@@ -151,6 +151,11 @@ function harness(initial = fixture()) {
     },
   };
   const dependencies = {
+    "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async (client, request) => {
+      assert.equal(client, tx);
+      state.receiptRequests.push(clone(request));
+      return true;
+    } },
     "node:crypto": requireNode("node:crypto"),
     "node:path": requireNode("node:path"),
     "ssh2-sftp-client": class FakeSftpClient {},
@@ -267,6 +272,7 @@ test("Efecty exacto a la liquidación vigente cierra como liquidación y conserv
   assert.equal(result.lines[0].action, "APLICADO");
   assert.equal(flow.state.receiptWrites.length, 1);
   assert.equal(flow.state.receiptWrites[0].valor, flow.initial.payoff.capitalPendiente);
+  assert.deepEqual(flow.state.receiptRequests,[{paymentId:flow.state.receiptWrites[0].id, creditId:flow.state.credit.id, source:"EFECTY"}]);
   assert.equal(flow.state.receiptWrites[0].metodoPago, "EFECTY");
   assert.match(flow.state.receiptWrites[0].observacion, /Liquidacion anticipada/i);
   assert.equal(flow.state.cajaWrites.length, 1);

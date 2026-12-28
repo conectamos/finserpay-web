@@ -120,6 +120,13 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(credit.intent!=='balance'){
           const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
           if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
+          if(credit.intent==='receipt'){
+            const reply=credit.context.source.creditos.every(item=>item.pagos.length===0)?
+              'Todavía no aparecen pagos registrados en tu crédito. Cuando se registre un pago podrás pedirme el recibo por aquí.':
+              'No pude preparar un comprobante verificado para esta consulta. Puedes revisar los pagos de cada crédito en https://finserpay.com/clientes.'
+            prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
+            continue
+          }
           prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
         }
         if(extensions){
@@ -129,9 +136,16 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         }
         const records=credit.context.source.creditos
         if(records.length>3){continue}
-        const facts=records.map(item=>item.estado==='PAGADO'?`Crédito ${item.folio}: está pagado.`:
-          `Crédito ${item.folio}: te quedan ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota':'cuotas'} por pagar. Saldo pendiente ${cop.format(item.saldoPendiente)}. ${item.estado==='MORA'?`Saldo vencido ${cop.format(item.saldoVencido)}.`:`Próxima cuota ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` el ${item.fechaVencimiento}`:''}.`}`)
-        const reply=`Ya revisé tu información en FINSER PAY. ${facts.join('\n')}\nPuedes consultar o pagar en https://finserpay.com/clientes.`
+        const facts=records.map(item=>{
+          if(item.estado==='PAGADO')return `Tu crédito ${item.folio} está pagado.`
+          const due=item.estado==='MORA'?`Tienes ${cop.format(item.saldoVencido)} vencidos.`:
+            `Tu próxima cuota es de ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` y vence el ${item.fechaVencimiento}`:''}.`
+          const payoff=item.capitalLiquidacion==null?'La liquidación anticipada no está disponible en el portal para este crédito.':
+            `Si quieres liquidar hoy, el valor que muestra FINSER PAY es ${cop.format(item.capitalLiquidacion)}. Puedes hacerlo con «Liquidar crédito» en el portal.`
+          return `Crédito ${item.folio}: te quedan ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota':'cuotas'} por pagar por un total de ${cop.format(item.saldoPendiente)}. ${due}\n${payoff}`
+        })
+        const receiptOffer=records.length===1&&records[0].pagos.length>0?' Si necesitas tus comprobantes, escríbeme «Mis últimos 3 recibos».':''
+        const reply=`${facts.join('\n\n')}\nPortal de clientes: https://finserpay.com/clientes.${receiptOffer}`
         if(reply.length>2000)continue
         prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
       }

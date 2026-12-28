@@ -203,7 +203,7 @@ export async function upgradeRouting(env){
   if(check.rowCount!==1)throw fail('routing_owner');
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
-  await installSaraRelease(db)
+  await installSaraQueries(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -367,4 +367,54 @@ export async function installSaraRelease(db){
   await upgradeReceiptSources(db)
   await installThirdPartyHelp(db)
   await installSaraMenus(db)
+}
+
+export async function installSaraPaymentRefresh(db){
+ const rows=(await db.query("SELECT pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname='policy'")).rows
+ if(rows.length===1 && rows[0].ddl.includes("WHEN trim(raw) IN ('?','¿','??')") && rows[0].ddl.includes('Te recomiendo pagar por Bre-B'))return
+ if(rows.length!==1||!rows[0].ddl.includes("WHEN message='continuar'")||!rows[0].ddl.includes('Puedes pagar en Efecty'))throw fail('payment_refresh_base')
+ const payment='¡Con gusto! Te recomiendo pagar por Bre-B: llave 902052909, FINSER PAY. También puedes pagar en Bancolombia ahorros 06800016173, Efecty convenio 113950 con la cédula del titular o en https://finserpay.com/clientes.'
+ const question='¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?'
+ const previous="Puedes pagar en Efecty con el convenio 113950. Usa la cédula del titular como referencia. Si pagas por otra persona, confirma primero el valor con ella. No hace falta enviar la cédula por aquí."
+ const other="Puedes consultar y pagar tu crédito desde la APP FINSER PAY en https://finserpay.com/clientes. Si tienes dudas, dime y te ayudo."
+ let col=0
+ const marker="WHEN native_label='ya realice el pago'"
+ if(rows[0].ddl.split(marker).length!==3)throw fail('payment_refresh_marker')
+ await db.query(rows[0].ddl.replaceAll(previous,payment).replaceAll(other,payment).replaceAll(marker,()=>{col++;return "WHEN trim(raw) IN ('?','¿','??') THEN '"+(col===1?'clarification':question)+"' "+marker}))
+}
+
+export async function installSaraQueries(db){
+ await installSaraPaymentRefresh(db)
+ await db.query(`CREATE OR REPLACE FUNCTION movil_collections_live.wants_recent_receipts(raw text)
+ RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+ SELECT trim(regexp_replace(translate(lower(coalesce(raw,'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))
+ ~ '^(por favor )?(puedes enviarme |me puedes enviar |me envias |enviame |mandame |quiero |necesito |ver |consultar |descargar |solicito )?((mis|los) )?(ultimos? )?((3|tres) )?(recibos|comprobantes)( de (mis )?pagos?)?( por favor)?$'
+ $$`)
+ await db.query('REVOKE ALL ON FUNCTION movil_collections_live.wants_recent_receipts(text) FROM PUBLIC')
+ const definition=async name=>(await db.query("SELECT pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])).rows[0]?.ddl
+ const intent=await definition('support_intent')
+ if(!intent?.includes("THEN 'receipt'"))throw fail('sara_receipt_intent')
+ if(!intent.includes('wants_recent_receipts(raw)')){
+   const marker='SELECT CASE WHEN message~'
+   if(intent.split(marker).length!==2)throw fail('sara_intent_base')
+   await db.query(intent.replace(marker,()=>`SELECT CASE WHEN movil_collections_live.wants_recent_receipts(raw) THEN 'receipt'
+ WHEN message~'^(cuanto (debo|pago|me falta|me queda)( pagar)? (para |por )?liquidar( (mi|el) credito)?( hoy)?|como (puedo )?liquidar (mi|el) credito|cual es (mi |el )?saldo (a capital|para liquidar)( de hoy| hoy)?|liquidacion anticipada con el saldo a capital de hoy)$' THEN 'balance'
+ WHEN message~'^(por favor )?(quiero saber |dime |consultar |consulta |necesito saber )?(cuanto debo( en total| hoy)?|cuanto (me )?(cuesta |vale )?liquidar( mi| el)? credito( hoy)?|cuanto (es |seria )?(la |mi )?liquidacion( anticipada)?( de (mi |el )?credito)?( hoy)?|cuanto (debo |tengo que )?pagar (para |por )?liquidar( mi| el)? credito|saldo( total| a capital| de capital| para liquidar)( hoy)?|(quiero )?liquidar( (mi|el))?( credito| deuda)?( hoy)?|liquidacion( anticipada)?( de (mi |el )?credito)?( hoy)?)$' THEN 'balance'
+ WHEN message~`))
+ }
+ const reserve=await definition('reserve')
+ const original="intent='receipt' AND expected_reply='Comprobante del pago registrado en FINSER PAY.'"
+ const replacement=`intent='receipt' AND expected_reply=CASE WHEN movil_collections_identity.read_bundle(s,rev,proof,inbound)->>'receiptLimit'='3' THEN 'Tus últimos recibos de pago registrados en FINSER PAY.' ELSE 'Comprobante del pago registrado en FINSER PAY.' END`
+ if(!reserve?.includes(replacement)){
+   if(reserve?.split(original).length!==2)throw fail('sara_receipt_caption_base')
+   const intentGuard="IF expected_kind='balance' AND intent IS DISTINCT FROM 'balance' THEN"
+   if(reserve.split(intentGuard).length!==2)throw fail('sara_receipt_status_base')
+   const allowReceiptStatus=`IF expected_kind='balance' AND intent IS DISTINCT FROM 'balance' AND NOT
+    (intent IS NOT DISTINCT FROM 'receipt' AND expected_reply IN
+     ('Todavía no aparecen pagos registrados en tu crédito. Cuando se registre un pago podrás pedirme el recibo por aquí.',
+      'No pude preparar un comprobante verificado para esta consulta. Puedes revisar los pagos de cada crédito en https://finserpay.com/clientes.')) THEN`
+   await db.query(reserve.replace(original,replacement).replace(intentGuard,allowReceiptStatus))
+ }
+ await (await import('./sara-payoff-read.mjs')).installSaraPayoffRead(db)
+ await (await import('./sara-receipt-limit.mjs')).installReceiptLimit(db)
 }

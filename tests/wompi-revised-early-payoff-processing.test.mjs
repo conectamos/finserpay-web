@@ -64,7 +64,7 @@ function fixture() {
 }
 
 function harness(initial = fixture(), options = {}) {
-  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], locks: [], unlocks: new Map(), dispatches: 0 };
+  const state = { ...clone(initial), caja: [], creditWrites: [], receiptWrites: [], receiptRequests: [], locks: [], unlocks: new Map(), dispatches: 0 };
   const intentRead = () => ({ ...clone(state.intent), credito: clone(state.credit) });
   const tx = {
     $queryRaw: async (parts) => { state.locks.push(parts.join("?")); return [{ id: 7 }]; },
@@ -116,7 +116,7 @@ function harness(initial = fixture(), options = {}) {
     ...tx,
     $transaction: async (work) => {
       const before = clone({ credit: state.credit, payments: state.payments, caja: state.caja,
-        creditWrites: state.creditWrites, receiptWrites: state.receiptWrites, intent: state.intent });
+        creditWrites: state.creditWrites, receiptWrites: state.receiptWrites, receiptRequests: state.receiptRequests, intent: state.intent });
       try { return await work(tx); }
       catch (error) { Object.assign(state, before); throw error; }
     },
@@ -126,6 +126,11 @@ function harness(initial = fixture(), options = {}) {
     return state.unlocks.get(commandKey);
   };
   const dependencies = {
+    "@/lib/payment-applied-receipt-queue": { enqueuePaymentAppliedReceipt: async (client, request) => {
+      assert.equal(client, tx);
+      state.receiptRequests.push(clone(request));
+      return true;
+    } },
     "@/lib/prisma": { default: prisma },
     "@/lib/credit-payment-plan": paymentPlans,
     "@/lib/credit-next-payment-date": nextPaymentDate,
@@ -295,6 +300,7 @@ test("el abono nuevo conserva la fecha final validada aunque se concilie despué
   })).applied, true);
   assert.equal(flow.state.receiptWrites[0].fechaAbono.toISOString(), effective);
   assert.equal(flow.state.receiptWrites[0].fechaEfectivaPagoVerificada, true);
+  assert.deepEqual(flow.state.receiptRequests,[{paymentId:flow.state.receiptWrites[0].id, creditId:flow.state.credit.id, source:"WOMPI"}]);
   assert.equal(flow.state.receiptWrites.length, 1);
   assert.equal(flow.state.caja.length, 1);
   assert.equal(flow.state.unlocks.size, 1);
@@ -316,6 +322,7 @@ test("sin fecha confiable conserva la fecha normal del abono y el procesamiento 
   assert.equal((await flow.process({ finalized_at: "invalid" })).applied, true);
   assert.equal(flow.state.receiptWrites[0].fechaAbono.toISOString(), "2026-09-26T18:00:00.000Z");
   assert.equal(flow.state.receiptWrites[0].fechaEfectivaPagoVerificada, false);
+  assert.deepEqual(flow.state.receiptRequests,[]);
   assert.equal(flow.state.receiptWrites.length, 1);
   assert.equal(flow.state.caja.length, 1);
   assert.equal(flow.state.unlocks.size, 1);

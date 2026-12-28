@@ -103,7 +103,7 @@ function toBuffer(doc: PDFKit.PDFDocument) {
   });
 }
 
-export async function buildClientPaymentReceiptPdf(input: ClientPaymentReceiptPdfInput) {
+function appendReceiptPages(doc: PDFKit.PDFDocument, input: ClientPaymentReceiptPdfInput) {
   const principal = input.paymentType === "PRINCIPAL" ? input.principalPayment : null;
   if (input.paymentType === "PRINCIPAL" && (!principal ||
     ![principal.capitalBefore, principal.capitalApplied, principal.capitalAfter, principal.eliminatedInstallments]
@@ -234,13 +234,6 @@ export async function buildClientPaymentReceiptPdf(input: ClientPaymentReceiptPd
     { kind: "text", value: DISCLAIMER, muted: true, size: pos ? 7.2 : 9, gap: pos ? 10 : 16 },
     { kind: "text", value: "finserpay.com/clientes", bold: true, size: pos ? 8 : 10, gap: 0 });
 
-  const doc = new PDFDocument({
-    autoFirstPage: false, margin: 0, compress: true,
-    info: { Title: `Recibo de pago ${textValue(input.receiptNumber)}`, Author: "FINSER PAY",
-      Subject: "Comprobante de abono registrado", Keywords: "FINSER PAY, recibo, abono",
-      ...(input.documentCreatedAt ? { CreationDate: input.documentCreatedAt, ModDate: input.documentCreatedAt } : {}) },
-  });
-  const bufferPromise = toBuffer(doc);
   function configureFont(size: number, bold = false) {
     doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(size);
   }
@@ -298,6 +291,27 @@ export async function buildClientPaymentReceiptPdf(input: ClientPaymentReceiptPd
     }
     y += height;
   });
+}
+
+export async function buildClientPaymentReceiptBatchPdf(inputs: readonly ClientPaymentReceiptPdfInput[]) {
+  const [first] = inputs;
+  if (!first || inputs.length > 3 ||
+      inputs.some(input => input.clientDocument !== first.clientDocument || input.creditFolio !== first.creditFolio) ||
+      new Set(inputs.map(input => input.receiptNumber)).size !== inputs.length) {
+    throw new Error("No se pudo identificar el conjunto de comprobantes de este crédito.");
+  }
+  const doc = new PDFDocument({
+    autoFirstPage: false, margin: 0, compress: true,
+    info: { Title: inputs.length === 1 ? `Recibo de pago ${textValue(first.receiptNumber)}` : "Recibos de pago",
+      Author: "FINSER PAY", Subject: "Comprobante de abono registrado", Keywords: "FINSER PAY, recibo, abono",
+      ...(first.documentCreatedAt ? { CreationDate: first.documentCreatedAt, ModDate: first.documentCreatedAt } : {}) },
+  });
+  for (const input of inputs) appendReceiptPages(doc, input);
+  const bufferPromise = toBuffer(doc);
   doc.end();
   return bufferPromise;
+}
+
+export function buildClientPaymentReceiptPdf(input: ClientPaymentReceiptPdfInput) {
+  return buildClientPaymentReceiptBatchPdf([input]);
 }

@@ -50,6 +50,55 @@ test('public-only executor binds authority, action digest, latest source and nat
   assert.equal((await closed.observe(owner)).status,'blocked');
 });
 
+test('Sara sends one signed WhatsApp document with the three latest official receipts; replay and stale payment cannot send again', async () => {
+  const {recentPayments, inbound, sourceDigest} = await import('./collections-live-receipt-fixture.mjs');
+  const {createCollectionsDocumentSource} = await jiti.import('../lib/integraciones/movil-ai/collections-live/document-source.ts');
+  for (const changeAfterUpload of [false, true]) {
+    const data = recentPayments(4);
+    const docs = createCollectionsDocumentSource({enabled:true,database:data.database,referenceKey:Buffer.alloc(32,9),clock:()=>now});
+    const document = await docs.read(owner,inbound,null,sourceDigest);
+    const row = {...native, inbound_id:inbound, conversation_id:data.state.bundle.conversationId,
+      action_kind:'document', reply_text:document.caption, source_digest:sourceDigest, document_digest:document.documentDigest};
+    const outboxId=rowIds(12), lease=rowIds(13), events=[];
+    let completed=false, started=false;
+    const source={
+      async observe(){return completed?[]:[row]},
+      async reserve(){events.push('reserve');return {result:'reserved',outbox_id:outboxId,lease_token:lease,contact_key:'573000000000',inbound_at:row.inbound_at,inbound_wamid:'wamid.inbound',reply_text:row.reply_text}},
+      async prepareDocument(authorized,turn,except){assert.equal(except,outboxId);return docs.read(authorized,turn.inbound_id,except,turn.source_digest)},
+      async attachDocument(_owner,id,token,digest,media,name,length,bytesDigest){
+        assert.equal(id,outboxId);assert.equal(token,lease);assert.equal(digest,document.documentDigest);assert.equal(media,'1234567');
+        assert.equal(name,'recibos-pago-finser.pdf');assert.ok(length>1000);assert.match(bytesDigest,/^[a-f0-9]{64}$/);events.push('attach');return true;
+      },
+      async start(){assert.equal(started,false);started=true;events.push('start');return true},
+      async finish(_owner,id,token,wamid,uncertain){assert.equal(id,outboxId);assert.equal(token,lease);assert.equal(uncertain,false);assert.equal(wamid,changeAfterUpload?null:'wamid.receipts');completed=true},
+      async receipt(){return {outbox_id:outboxId,conversation_id:row.conversation_id,inbound_id:inbound,status:started?'accepted':'failed',occurred_at:now.toISOString(),human_queued:false}},
+    };
+    const provider={
+      async verifyConnection(){},
+      async sendText(){assert.fail('expected a document')},
+      async uploadMedia(payload){
+        events.push('upload');assert.equal(payload.mimeType,'application/pdf');assert.equal(payload.fileName,'recibos-pago-finser.pdf');
+        const bytes=Buffer.from(payload.bytes).toString('latin1');assert.match(bytes,/^%PDF-/);
+        assert.equal((bytes.match(/\/Type \/Page\b/g)||[]).length,3);
+        if(changeAfterUpload)data.state.active[1].fechaEfectivaPagoVerificada=false;
+        return {mediaId:'1234567'};
+      },
+      async sendMedia(payload,beforeSend){
+        assert.equal(payload.caption,'*Sara · FINSER PAY:*\nTus últimos recibos de pago registrados en FINSER PAY.');
+        assert.equal(payload.mediaId,'1234567');assert.equal(payload.replyToId,'wamid.inbound');
+        await beforeSend();events.push('post');return {providerMessageId:'wamid.receipts',recipient:payload.recipient};
+      },
+    };
+    const service=createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
+    const {authority,decision}=(await service.observe(owner)).turns[0];
+    const claim={scopeRef:scope,ownerRevision:revision,proofDigest:proof,proofRef:authority.proofRef,conversationRef:authority.conversationRef,
+      inboundRef:authority.inboundRef,eventDigest:authority.eventDigest,actionKind:'document',actionDigest:hash(JSON.stringify(decision)),
+      claimedAt:now.toISOString(),claimRef:'CLAIM-BATCH-RECEIPTS'};
+    for(let attempt=0;attempt<2;attempt++)assert.equal((await service.dispatch(owner,claim,decision)).status,changeAfterUpload?'failed':'accepted');
+    assert.deepEqual(events,changeAfterUpload?['reserve','upload','attach']:['reserve','upload','attach','start','post']);
+  }
+});
+
 test('runtime gate off opens no connection; HMAC-authenticated observe is read-only and signed',async()=>{
   const url=`http://localhost${livePath}`;
   const off=createCollectionsLiveRuntime({},()=>{throw Error('provider invoked')},()=>{throw Error('DB invoked')});

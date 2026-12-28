@@ -3,9 +3,10 @@ import type {OwnerContext} from './executor'
 
 type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;abonos:Array<{valor:number;fechaAbono:string}>;today:Date;settled:boolean}
 type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean}>}
-export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean}
+type PayoffTerms={saldoBaseFinanciado:number;valorInteres:number;valorFianza:number}
+export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean;payoff(input:PlanInput & PayoffTerms):{eligible:boolean;capitalPendiente:number;saldoObligacion:number}}
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
-type CreditProjection={cuotasPendientes:number;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
+type CreditProjection={cuotasPendientes:number;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
 type Context={status:'ready';inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
@@ -31,16 +32,19 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
-  function credit(owner:OwnerContext,value:unknown,at:Date):CreditProjection|null{
-    if(!exact(value,['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos'])||
+  function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean):CreditProjection|null{
+    const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
+    if(balance&&value&&typeof value==='object'&&Object.hasOwn(value,'payoffTerms'))fields.push('payoffTerms')
+    if(!exact(value,fields)||
       !positiveId(value.id)||typeof value.folio!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(value.folio)||
       typeof value.estado!=='string'||!states.includes(value.estado.trim().toUpperCase())||!money(value.montoCredito)||!money(value.valorCuota)||
       typeof value.frecuenciaPago!=='string'||!['QUINCENAL','MENSUAL','SEMANAL','CATORCENAL'].includes(value.frecuenciaPago)||!Array.isArray(value.abonos))return null
-    const firstDue=dateOnly(value.fechaPrimerPago),nextDue=dateOnly(value.fechaProximoPago)
+    const nextDue=dateOnly(value.fechaProximoPago),firstDue=value.fechaPrimerPago===null?nextDue:dateOnly(value.fechaPrimerPago)
     if(value.fechaProximoPago!==null&&!nextDue)return null
     const revised=value.planCapitalVigente!==null
     if(revised&&!input.canonical.verifyCapitalSnapshot(value.planCapitalVigente))return null
-    if(!revised&&(!firstDue||!positiveId(value.plazoMeses)||value.plazoMeses>500||value.montoCredito<=0||value.valorCuota<=0))return null
+    const plazoMeses=value.plazoMeses??1 // Same legacy default as the customer portal.
+    if(!revised&&(!firstDue||!positiveId(plazoMeses)||plazoMeses>500||value.montoCredito<=0||value.valorCuota<=0))return null
     const settledAt=value.pazYSalvoEmitidoAt===null?null:instant(value.pazYSalvoEmitidoAt)
     if(value.pazYSalvoEmitidoAt!==null&&!settledAt)return null
     const abonos:Array<{valor:number;fechaAbono:string}>=[],pagos:Array<{reference:string;status:'ACREDITADO'}>=[],seen=new Set<number>()
@@ -50,17 +54,29 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       pagos.push({reference:opaque(owner,'payment',String(payment.id)),status:'ACREDITADO'})
     }
     const state=value.estado.trim().toUpperCase()
-    const plan=input.canonical.build({planCapitalVigente:value.planCapitalVigente,montoCredito:value.montoCredito,valorCuota:value.valorCuota,
-      plazoMeses:positiveId(value.plazoMeses)?value.plazoMeses:null,frecuenciaPago:value.frecuenciaPago,fechaPrimerPago:firstDue,fechaProximoPago:nextDue,
-      abonos,today:at,settled:settledAt!==null||state==='PAZ_Y_SALVO'})
+    const planInput:PlanInput={planCapitalVigente:value.planCapitalVigente,montoCredito:value.montoCredito,valorCuota:value.valorCuota,
+      plazoMeses:positiveId(plazoMeses)?plazoMeses:null,frecuenciaPago:value.frecuenciaPago,fechaPrimerPago:firstDue,fechaProximoPago:nextDue,
+      abonos,today:at,settled:settledAt!==null||state==='PAZ_Y_SALVO'}
+    const plan=input.canonical.build(planInput)
     if(!plan||!['AL_DIA','MORA','PAGADO'].includes(plan.estadoPago)||!money(plan.saldoPendiente)||!Array.isArray(plan.installments)||
       plan.installments.some(item=>!money(item.saldoPendiente)||typeof item.estaEnMora!=='boolean'))return null
     const saldoVencido=round(plan.installments.reduce((sum,item)=>sum+(item.estaEnMora?item.saldoPendiente:0),0)),proxima=plan.saldoPendiente>0?plan.nextInstallment:null
     if(saldoVencido>plan.saldoPendiente||plan.estadoPago==='MORA'&&saldoVencido<=0||plan.estadoPago==='PAGADO'&&(plan.saldoPendiente>0||saldoVencido>0)||
       plan.saldoPendiente>0&&(!proxima||!money(proxima.saldoPendiente)||!dateOnly(proxima.fechaVencimiento)))return null
     const valorAPagar=plan.estadoPago==='MORA'?saldoVencido:proxima?.saldoPendiente??0
+    let capitalLiquidacion:number|null=null
+    if(fields.includes('payoffTerms')){
+      const terms=value.payoffTerms
+      if(!exact(terms,['saldoBaseFinanciado','valorInteres','valorFianza'])||
+        !money(terms.saldoBaseFinanciado)||!money(terms.valorInteres)||!money(terms.valorFianza))return null
+      const quote=input.canonical.payoff({...planInput,saldoBaseFinanciado:terms.saldoBaseFinanciado,valorInteres:terms.valorInteres,valorFianza:terms.valorFianza})
+      if(quote.eligible){
+        if(!money(quote.capitalPendiente)||quote.capitalPendiente<=0||quote.saldoObligacion!==plan.saldoPendiente||quote.capitalPendiente>quote.saldoObligacion)return null
+        capitalLiquidacion=quote.capitalPendiente
+      }
+    }
     return{cuotasPendientes:plan.installments.filter(i=>i.saldoPendiente>0).length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
-      valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion:null,pagos,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
+      valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
   }
   return {
     async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
@@ -68,6 +84,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       try{
         const bundle=await input.reader.read(owner,inboundId),at=now()
         const fields=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','credits','intent']
+        if(bundle&&typeof bundle==='object'&&'intent' in bundle&&bundle.intent==='receipt'&&'receiptLimit' in bundle&&bundle.receiptLimit===3)fields.push('receiptLimit')
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
         if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
           !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
@@ -75,7 +92,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const receivedAt=instant(bundle.receivedAt),ownerObservedAt=instant(bundle.ownerObservedAt),ownerUntil=instant(bundle.validUntil)
         if(!receivedAt||!ownerObservedAt||!ownerUntil||receivedAt>at.toISOString()||ownerObservedAt>at.toISOString()||ownerUntil<=at.toISOString()||at.getTime()-Date.parse(ownerObservedAt)>120_000)return unavailable('freshness')
         const creditos:CreditProjection[]=[]
-        for(const native of bundle.credits){const item=credit(owner,native,at);if(!item)return unavailable('payment-plan');creditos.push(item)}
+        for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance');if(!item)return unavailable('payment-plan');creditos.push(item)}
         if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable('ambiguous-plan')
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
         const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))

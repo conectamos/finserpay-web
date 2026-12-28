@@ -4,7 +4,7 @@ import {checkServerIdentity} from 'node:tls'
 import {Pool,types,type PoolConfig} from 'pg'
 import {buildAttentionPaymentReceiptPdfInput,attentionFinancialCreditNumbers,type AttentionReceiptCredit,type AttentionReceiptPayment} from '@/lib/atencion-financial-storage'
 import {ATTENTION_PAYMENT_RECEIPT_CAPTION} from '@/lib/atencion-payment-receipt-core'
-import {buildClientPaymentReceiptPdf,type ClientPaymentReceiptPdfInput} from '@/lib/client-payment-receipt-pdf'
+import {buildClientPaymentReceiptBatchPdf,buildClientPaymentReceiptPdf,type ClientPaymentReceiptPdfInput} from '@/lib/client-payment-receipt-pdf'
 import {buildCreditPazYSalvoPdf,type CreditPazYSalvoPdfInput} from '@/lib/credit-paz-y-salvo-pdf'
 import {buildCreditPaymentPlan} from '@/lib/credit-payment-plan'
 import {resolveCreditPaymentSummary} from '@/lib/credit-factory'
@@ -13,11 +13,11 @@ import type {AttentionDb} from '@/lib/atencion-storage'
 import type {OwnerContext} from './executor'
 
 type SubjectCredit={id:number;folio:string;estado:string;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;pazYSalvoEmitidoAt:string|null;planCapitalVigente:unknown;abonos:Array<{id:number;valor:number;fechaAbono:string}>}
-type Bundle={conversationId:string;inboundId:string;version:number;receivedAt:string;proofRef:string;ownerObservedAt:string;validUntil:string;intent:'receipt'|'paz-y-salvo';credits:[SubjectCredit]}
+type Bundle={conversationId:string;inboundId:string;version:number;receivedAt:string;proofRef:string;ownerObservedAt:string;validUntil:string;intent:'receipt'|'paz-y-salvo';receiptLimit?:3;credits:[SubjectCredit]}
 type Credit=AttentionReceiptCredit&{cuotaInicial:number;deliverableLabel:string|null;deviceUid:string;referenciaEquipo:string|null;imei:string;sedeNombre:string}
 type Payment=AttentionReceiptPayment&{fechaEfectivaPagoVerificada:boolean}
 type SourceRow={bundle:unknown;source_digest:string|null}
-type RenderInput={kind:'receipt';pdf:ClientPaymentReceiptPdfInput}|{kind:'paz-y-salvo';pdf:CreditPazYSalvoPdfInput}
+type RenderInput={kind:'receipt';pdf:ClientPaymentReceiptPdfInput}|{kind:'receipt-batch';receipts:ClientPaymentReceiptPdfInput[]}|{kind:'paz-y-salvo';pdf:CreditPazYSalvoPdfInput}
 export type DocumentPrepared={kind:'receipt'|'paz-y-salvo';sourceDigest:string;documentDigest:string;fileName:string;caption:string;render():Promise<Uint8Array>}
 export type DocumentSource={verify():Promise<boolean>;read(owner:OwnerContext,inboundId:string,exceptOutbox:string|null,expectedSourceDigest:string):Promise<DocumentPrepared|null>}
 export type DocumentDatabase={readOnly<T>(operation:(transaction:AttentionDb)=>Promise<T>):Promise<T>}
@@ -44,7 +44,8 @@ const bundleKeys=['conversationId','inboundId','version','receivedAt','proofRef'
 const validOwner=(owner:OwnerContext)=>exact(owner,['scopeRef','ownerRevision','proofDigest'])&&ref(owner.scopeRef)&&ref(owner.ownerRevision)&&sha(owner.proofDigest)
 
 function parseBundle(value:unknown,inboundId:string,now:Date):Bundle|null{
-  if(!exact(value,bundleKeys)||typeof value.conversationId!=='string'||!uuid.test(value.conversationId)||value.inboundId!==inboundId||!positiveId(value.version)||!ref(value.proofRef)||value.intent!=='receipt'&&value.intent!=='paz-y-salvo'||!Array.isArray(value.credits)||value.credits.length!==1)return null
+  const batch=!!value&&typeof value==='object'&&'receiptLimit' in value&&value.receiptLimit===3&&'intent' in value&&value.intent==='receipt'
+  if(!exact(value,batch?[...bundleKeys,'receiptLimit']:bundleKeys)||typeof value.conversationId!=='string'||!uuid.test(value.conversationId)||value.inboundId!==inboundId||!positiveId(value.version)||!ref(value.proofRef)||value.intent!=='receipt'&&value.intent!=='paz-y-salvo'||!Array.isArray(value.credits)||value.credits.length!==1)return null
   const received=instant(value.receivedAt),observed=instant(value.ownerObservedAt),until=instant(value.validUntil),at=now.getTime()
   if(![received,observed,until,at].every(Number.isFinite)||received>at||observed>at||until<=at||at-observed>120_000||until-observed>120_000)return null
   const subject=value.credits[0]
@@ -124,6 +125,7 @@ async function verifiedDocumentSession(tx:AttentionDb){
 export function createCollectionsDocumentSource(input:{
   enabled:boolean;database:DocumentDatabase;referenceKey:Uint8Array;clock?:()=>Date;
   renderReceipt?:(pdf:ClientPaymentReceiptPdfInput)=>Promise<Uint8Array>;
+  renderReceiptBatch?:(receipts:ClientPaymentReceiptPdfInput[])=>Promise<Uint8Array>;
   renderCertificate?:(pdf:CreditPazYSalvoPdfInput)=>Promise<Uint8Array>;
 }):DocumentSource{
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid document reference key.')
@@ -158,6 +160,16 @@ export function createCollectionsDocumentSource(input:{
         if(active.length>10000||active.length!==subject.abonos.length||active.some((payment,index)=>payment.creditoId!==credit.id||!positiveId(payment.id)||!money(payment.valor)||payment.valor<=0||
           payment.id!==subject.abonos[index]?.id||payment.valor!==subject.abonos[index]?.valor||instant(payment.fechaAbono)!==instant(subject.abonos[index]?.fechaAbono)||!Number.isFinite(instant(payment.fechaAbono))||!Number.isFinite(instant(payment.createdAt))||typeof payment.fechaEfectivaPagoVerificada!=='boolean'))return null
         if(bundle.intent==='receipt'){
+          if(bundle.receiptLimit===3){
+            const recent=active.slice(-3).reverse()
+            if(!recent.length||recent.some(payment=>!payment.fechaEfectivaPagoVerificada||instant(payment.fechaAbono)>at.getTime()))return null
+            const receipts:ClientPaymentReceiptPdfInput[]=[]
+            for(const payment of recent){
+              const official=await buildAttentionPaymentReceiptPdfInput(tx,credit,payment,active)
+              receipts.push(official.pdf)
+            }
+            return {kind:'receipt-batch',receipts} as const
+          }
           // A pending latest payment must not silently produce an older receipt.
           const latest=active.at(-1)
           if(!latest||latest.fechaEfectivaPagoVerificada!==true||instant(latest.fechaAbono)>at.getTime())return null
@@ -180,10 +192,11 @@ export function createCollectionsDocumentSource(input:{
       })
       if(!document)return null
       const receipt=document.kind==='receipt'
-      return {kind:document.kind,sourceDigest:expectedSourceDigest,documentDigest:digest(expectedSourceDigest,document),
-        fileName:receipt?'recibo-pago-finser.pdf':'paz-y-salvo-finser.pdf',caption:receipt?ATTENTION_PAYMENT_RECEIPT_CAPTION:'Tu certificado de paz y salvo emitido por FINSER PAY.',
+      const batch=document.kind==='receipt-batch'
+      return {kind:batch?'receipt':document.kind,sourceDigest:expectedSourceDigest,documentDigest:digest(expectedSourceDigest,document),
+        fileName:batch?'recibos-pago-finser.pdf':receipt?'recibo-pago-finser.pdf':'paz-y-salvo-finser.pdf',caption:batch?'Tus últimos recibos de pago registrados en FINSER PAY.':receipt?ATTENTION_PAYMENT_RECEIPT_CAPTION:'Tu certificado de paz y salvo emitido por FINSER PAY.',
         async render(){
-          const rendered=document.kind==='receipt'?await(input.renderReceipt??buildClientPaymentReceiptPdf)(document.pdf):await(input.renderCertificate??buildCreditPazYSalvoPdf)(document.pdf)
+          const rendered=document.kind==='receipt-batch'?await(input.renderReceiptBatch??buildClientPaymentReceiptBatchPdf)(document.receipts):document.kind==='receipt'?await(input.renderReceipt??buildClientPaymentReceiptPdf)(document.pdf):await(input.renderCertificate??buildCreditPazYSalvoPdf)(document.pdf)
           const bytes=new Uint8Array(rendered)
           if(bytes.length<5||bytes.length>10_000_000||Buffer.from(bytes.subarray(0,5)).toString('ascii')!=='%PDF-')throw Error('Official document unavailable.')
           return bytes
