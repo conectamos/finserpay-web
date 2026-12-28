@@ -9,6 +9,7 @@ import * as canonical from "../lib/solicitudes.ts";
 import * as clientName from "../lib/credit-client-name.ts";
 import * as phones from "../lib/credit-contact-phones.ts";
 import * as deliveryEvidence from "../lib/delivery-evidence-draft.ts";
+import * as creditAuthorizations from "../lib/credit-authorizations.ts";
 import * as paidCreditCaseScope from "../lib/datacredito/paid-credit-case-scope.ts";
 import { imeiConfirmation, loadImeiConfirmationStorage } from "./credit-imei-confirmation-fixture.mjs";
 import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdrawal-schema.mjs";
@@ -120,6 +121,7 @@ async function fixture(t, aucoState = null) {
     section("export async function saveSolicitudDraft(", "export class SolicitudDataCreditoLinkError");
   const { saveSolicitudDraft: save } = load(productionSave, {}, {
     prisma, ...canonical, ...blacklistLocks, ...dataCorrections, ...deliveryEvidence, ...imeiConfirmation,
+    ...creditAuthorizations,
     normalizeDigits: (value) => String(value || "").replace(/\D/g, ""),
     normalizePlatform: (value) => value || null,
     normalizeDraftStep: (value, fallback = 1) => value == null ? fallback : Math.max(1, Math.min(5, Number(value))),
@@ -229,6 +231,29 @@ test("explicit empty component cannot change the identity already retained by a 
   await f.save(f.input({ ...f.storedPayload, clientePrimerApellido: "" }, ""));
   assert.equal((await f.row()).payload.clientePrimerApellido, "PATINO");
   assert.equal((await f.row()).payload.clienteNombre, "PATINO");
+});
+
+test("a signed checklist survives autosave and a changed WhatsApp or commercial choice is rejected", async t => {
+  const f = await fixture(t);
+  const choices = { tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true,
+    whatsappCredito: true, comunicacionesComerciales: false };
+  const checklist = creditAuthorizations.createCreditAuthorizationChecklist(choices);
+  const signedPayload = { ...f.storedPayload, autorizacionesTitular: choices,
+    financialTermsSeal: { snapshot: { autorizacionesTitular: checklist } } };
+  await f.db.query(`INSERT INTO "FirmaSeguroProcess" (
+    "draftId", "processUuid", "status", "completedAt", "draftPayload"
+  ) VALUES (11,'signed-authorizations','COMPLETED',CURRENT_TIMESTAMP,$1::jsonb)`, [JSON.stringify(signedPayload)]);
+  await f.save(f.input({ ...f.storedPayload, autorizacionesTitular: {
+    comunicacionesComerciales: false, whatsappCredito: true, gestionCartera: true,
+    centralesRiesgo: true, tratamientoDatos: true, version: "1",
+  } }, "PATINO"));
+  assert.deepEqual((await f.row()).payload.autorizacionesTitular, choices);
+  for (const changed of [{ whatsappCredito: false }, { comunicacionesComerciales: true }]) {
+    await assert.rejects(f.save(f.input({ ...f.storedPayload,
+      autorizacionesTitular: { ...choices, ...changed } }, "PATINO")),
+      error => error.code === "SOLICITUD_TERMINOS_FIRMADOS_INMUTABLE");
+    assert.deepEqual((await f.row()).payload.autorizacionesTitular, choices);
+  }
 });
 
 test("antes de la firma de AUCO no se aceptan evidencias de entrega ni se permite avanzar al paso 5", async t => {

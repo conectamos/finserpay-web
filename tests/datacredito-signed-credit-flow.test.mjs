@@ -18,6 +18,7 @@ import { solicitudWithdrawalSchemaStatements } from "../scripts/solicitud-withdr
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
 const contractIdentity = await jiti.import("../lib/firmaseguro-contract-identity.ts");
+const creditAuthorizations = await jiti.import("../lib/credit-authorizations.ts");
 const modules = [];
 for (const file of [
   "datacredito/identity", "solicitudes", "credit-factory", "credit-amortization",
@@ -156,6 +157,7 @@ async function fixture(t, providerType) {
     section(storageSource, "export async function completeSolicitudForCredit(", "function addWhere(");
   const requestsStorage = evaluate(selectedStorage, {
     prisma, ...canonical, ...dataCorrections, ...blacklistLocks, ...evidence, ...imeiConfirmation,
+    ...creditAuthorizations,
     aucoPhase: async id => {
       assert.equal(id, draftId);
       return null; // The fixture follows the original Veriff and FirmaSeguro flow.
