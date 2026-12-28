@@ -44,7 +44,7 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     assert.doesNotMatch(JSON.stringify(first),/987654321|3000000001|Quiero consultar/);
     const service=createVerifiedHolderCreditSource({enabled:true,reader:{read:()=>bundle()},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4)});
     const result=await service.read(owner,row(10),'LAB-REQUEST-0001');assert.equal(result.status,'ready');
-    assert.equal(result.context.source.creditos[0].saldoPendiente,200000);assert.equal(result.context.source.creditos[0].pagos.length,1);
+    assert.equal(result.context.source.creditos[0].cuotasPendientes,2);assert.equal(result.context.source.creditos[0].saldoPendiente,200000);assert.equal(result.context.source.creditos[0].pagos.length,1);
     assert.equal(result.context.source.creditos[0].capitalLiquidacion,null);assert.equal(result.context.source.creditos[0].pazYSalvoElegible,false);
     assert.deepEqual(result.context.source.documents,[]);assert.deepEqual(result.context.source.paymentMethods,[]);
     assert.equal(result.context.existingPaymentAutomation.verified,false);
@@ -74,6 +74,27 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await alias('CO.Fixture123');
     assert.deepEqual(await greeting(),[]);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(db,true);
+    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(db,true,true);
+    const say=async value=>{await db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',[value,row(10)]);return (await greeting())[0]?.reply_text};
+    assert.match(await say('¿Cómo puedo pagar mi cuota?'),/APP FINSER PAY/);
+    assert.match(await say('Cuántas cuotas me faltan'),/cédula/);
+    assert.equal(await bundle(),null);
+    await db.query(`UPDATE public."AttentionMessage" SET text='Cuántas cuotas me faltan' WHERE id=$1`,[row(9)]);
+    await say('987654321');
+    assert.equal((await bundle()).intent,'balance');
+    await db.query(`INSERT INTO public."AttentionMetaOutbox"(id,"conversationId","actorKey","authorName",status) VALUES($1,$2,'SYSTEM_MOVIL','Sara · MOVIL AI','read')`,[row(90),row(11)]);
+    await db.query(`INSERT INTO movil_collections_live.turn(inbound_id,conversation_id,scope_ref,owner_revision,proof_digest,claim_ref,action_digest,action_kind,source_digest,expected_version,outbox_id)
+     VALUES($1,$2,$3,$4,$5,'FIXTURE-VERIFIED',$5,'balance',$5,1,$6)`,[row(10),row(11),owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(90)]);
+    await db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId",direction,text,"sentAt","metaWamid","metaPhoneNumberId")
+     VALUES($1,$2,'inbound','Cuantas cuotas me faltan',now()-interval '1 second','wamid.next',$3)`,[row(91),row(11),phoneId]);
+    await db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1)`,[row(91)]);
+    assert.equal((await bundle(row(91))).intent,'balance');
+    assert.doesNotMatch(JSON.stringify(await bundle(row(91))),/987654321/);
+    await db.query(`UPDATE public."AttentionMetaOutbox" SET status='failed'`);
+    assert.equal(await bundle(row(91)),null);
+    await db.query(`UPDATE public."AttentionMetaOutbox" SET status='read'`);
+    await db.query(`UPDATE public."AttentionMessage" SET text='Buenas noches' WHERE id=$1`,[row(91)]);
+
     assert.match((await greeting())[0].reply_text,/Soy Sara/);
     await alias('573000000002');
     assert.deepEqual(await greeting(),[]);

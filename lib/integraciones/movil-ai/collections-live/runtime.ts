@@ -120,7 +120,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         const records=credit.context.source.creditos
         if(records.length>3){continue}
         const facts=records.map(item=>item.estado==='PAGADO'?`Crédito ${item.folio}: está pagado.`:
-          `Crédito ${item.folio}: saldo pendiente ${cop.format(item.saldoPendiente)}. ${item.estado==='MORA'?`Saldo vencido ${cop.format(item.saldoVencido)}.`:`Próxima cuota ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` el ${item.fechaVencimiento}`:''}.`}`)
+          `Crédito ${item.folio}: te quedan ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota':'cuotas'} por pagar. Saldo pendiente ${cop.format(item.saldoPendiente)}. ${item.estado==='MORA'?`Saldo vencido ${cop.format(item.saldoVencido)}.`:`Próxima cuota ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` el ${item.fechaVencimiento}`:''}.`}`)
         const reply=`Ya revisé tu información en FINSER PAY. ${facts.join('\n')}\nPuedes consultar o pagar en https://finserpay.com/clientes.`
         if(reply.length>2000)continue
         prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})

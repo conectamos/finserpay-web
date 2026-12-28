@@ -5,7 +5,7 @@ type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number
 type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean}>}
 export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean}
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
-type CreditProjection={creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
+type CreditProjection={cuotasPendientes:number;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
 type Context={status:'ready';inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
@@ -59,7 +59,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
     if(saldoVencido>plan.saldoPendiente||plan.estadoPago==='MORA'&&saldoVencido<=0||plan.estadoPago==='PAGADO'&&(plan.saldoPendiente>0||saldoVencido>0)||
       plan.saldoPendiente>0&&(!proxima||!money(proxima.saldoPendiente)||!dateOnly(proxima.fechaVencimiento)))return null
     const valorAPagar=plan.estadoPago==='MORA'?saldoVencido:proxima?.saldoPendiente??0
-    return{creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
+    return{cuotasPendientes:plan.installments.filter(i=>i.saldoPendiente>0).length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
       valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion:null,pagos,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
   }
   return {

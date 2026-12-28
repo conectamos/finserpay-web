@@ -148,7 +148,7 @@ export async function prepareCollectionsLiveFromRailway(env=process.env,deps={})
 }
 
 // Only replace known function bodies; preserve existing ACLs and live ownership.
-export async function updateRoutingFunctions(db,aliases=false){
+export async function updateRoutingFunctions(db,aliases=false,support=false){
  const original=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n');
  for(const name of ['candidate','finish_send','reconcile_handoff']){
   const start=original.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.'+name+'(');
@@ -175,6 +175,10 @@ export async function updateRoutingFunctions(db,aliases=false){
        AND other."phoneNumberId"=a.phone_number_id AND other."wabaId"=a.waba_id
        AND other."contactId"<>x."contactId" AND other."contactId" !~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')
      HAVING count(*)=1`);
+   if(support){
+    await upgradeSupport(db,adjusted,original);
+    continue;
+   }
    if(adjusted===next||await current()!==body(next))throw fail('routing_drift');
    await db.query(adjusted);
    if(await current()!==body(adjusted))throw fail('routing_check');
@@ -199,9 +203,75 @@ export async function upgradeRouting(env){
   if(check.rowCount!==1)throw fail('routing_owner');
   const pending=async()=>Number((await db.query("SELECT count(*) AS n FROM movil_collections_live.control c CROSS JOIN LATERAL movil_collections_live.observe(c.scope_ref,c.owner_revision,c.proof_digest) t WHERE c.scope_ref=$1",[env[prefix+'SCOPE_REF']])).rows[0].n);
   const before=await pending();
-  await updateRoutingFunctions(db,true);
+  await updateRoutingFunctions(db,true,true);
+  const latency=await db.query(`SELECT count(*)::int AS samples,
+   max(round(extract(epoch from (o."acceptedAt"-m."sentAt"))*1000))::int AS accepted_ms,
+   max(round(extract(epoch from (o."deliveryAt"-m."sentAt"))*1000))::int AS last_status_ms
+   FROM movil_collections_live.turn t JOIN public."AttentionMessage" m ON m.id=t.inbound_id
+   JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id
+   WHERE t.scope_ref=$1 AND m."sentAt">='2026-12-28 04:23:00Z' AND m."sentAt"<'2026-12-28 04:24:00Z'
+   AND lower(trim(m.text))='cuántas cuotas me faltan'`,[env[prefix+'SCOPE_REF']]);
+  console.log('collections-latency',JSON.stringify(latency.rows[0]));
   const after=await pending();
   console.log('collections-routing aggregate',JSON.stringify({before,after}));
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
+}
+
+async function upgradeSupport(db,candidate,base){
+ const identity=(await readFile(new URL('../setup-movil-collections-identity-read.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+ function extract(name,src=base){
+  const index=src.indexOf('CREATE OR REPLACE FUNCTION '+name+'(')
+  if(index<0)throw fail('support_source')
+  return src.slice(index,src.indexOf('$$;',index)+3)
+ }
+ async function install(old,next){
+  const [,schema,name]=old.match(/FUNCTION ([a-z_]+)\.([a-z_]+)\(/)
+  const current=await db.query('SELECT prosrc FROM pg_proc WHERE pronamespace=$1::regnamespace AND proname=$2',[schema,name])
+  if(current.rows.length!==1||current.rows[0].prosrc.replaceAll('\r\n','\n')!==old.split('$$')[1]||old===next)throw fail('support_drift')
+  await db.query(next)
+ }
+ const intent=extract('movil_collections_live.support_intent')
+ await install(intent,intent.replace("SELECT CASE WHEN message~",()=>`SELECT CASE WHEN message~'^(cuantas cuotas (me )?(faltan|quedan|quedan por pagar|faltan por pagar|debo|tengo pendientes)|cuanto me falta por pagar|que saldo tengo|cuando pago mi cuota|cuando vence mi cuota)$' THEN 'balance'
+ WHEN message~`))
+ const policy=extract('movil_collections_live.policy')
+ await install(policy,policy.replaceAll("'link de pago')","'link de pago','como puedo pagar mi cuota','como pago mi cuota','donde puedo pagar mi cuota','como puedo pagar','como puedo pagar mi credito','como pagar mi cuota','por donde puedo pagar','donde pago mi cuota','quiero pagar mi cuota')"))
+ // Reuse only one unambiguous, recent CC supplied to a prior verified
+ // service turn. Never infer an identity from names, notes or an alias.
+ const recent=`SELECT min(trim(d.text)) AS document
+   FROM public."AttentionMessage" d
+   JOIN movil_collections_live.turn prev ON prev.inbound_id=d.id AND prev.scope_ref=s
+   JOIN public."AttentionMetaOutbox" sent ON sent.id=prev.outbox_id
+   WHERE d."conversationId"=m."conversationId" AND d.direction='inbound'
+     AND d."metaPhoneNumberId"=m."metaPhoneNumberId" AND d."sentAt"<m."sentAt"
+     AND d."sentAt">=m."sentAt"-interval '24 hours' AND trim(d.text)~'^[0-9]{5,15}$'
+     AND prev.action_kind IN ('balance','document') AND prev.source_digest IS NOT NULL
+     AND sent.status IN ('delivered','read')
+     AND NOT EXISTS(SELECT FROM public."AttentionMessage" other WHERE other."conversationId"=m."conversationId"
+       AND other.direction='inbound' AND other."sentAt" BETWEEN d."sentAt" AND m."sentAt"
+       AND trim(other.text)~'^[0-9]{5,15}$' AND trim(other.text)<>trim(d.text))
+   HAVING count(DISTINCT trim(d.text))=1`
+ const use="policy.action_kind='request-document' AND saved.document IS NOT NULL"
+ const revised=candidate.replace('b."contactId",m."metaWamid",policy.action_kind,',()=>`b."contactId",m."metaWamid",CASE WHEN ${use} THEN 'balance' ELSE policy.action_kind END,`)
+ .replace(' policy\n WHERE m.',()=>` policy
+ LEFT JOIN LATERAL (${recent}) saved ON policy.action_kind='request-document'
+ WHERE m.`)
+ .replace("AND c.mode IN ('unknown','ai','human')",`AND (c.mode IN ('unknown','ai','human') OR
+  (c.mode='human_requested' AND policy.action_kind IN ('payment-help','request-document','balance','greeting')
+   AND EXISTS(SELECT FROM movil_collections_live.turn ht JOIN public."AttentionMetaOutbox" ho ON ho.id=ht.outbox_id
+    JOIN public."AttentionMessage" hi ON hi.id=ht.inbound_id
+    WHERE ht.conversation_id=c.id AND ht.scope_ref=s AND ht.action_kind='handoff'
+    AND ho.status IN ('accepted','sent','delivered','read') AND ho."sendStartedAt"<m."sentAt"
+    AND lower(trim(hi.text)) IN ('cuántas cuotas me faltan','cuantas cuotas me faltan','¿cómo puedo pagar mi cuota?')
+    AND NOT EXISTS(SELECT FROM public."AttentionMessage" nxt WHERE nxt."conversationId"=c.id AND nxt.direction='outbound' AND nxt."sentAt">ho."sendStartedAt" AND nxt.author IS DISTINCT FROM 'Sara · MOVIL AI')
+    AND NOT EXISTS(SELECT FROM public."AttentionAudit" h WHERE h."conversationId"=c.id AND h."createdAt">=hi."sentAt" AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST')))))`)
+ await install(candidate,revised)
+ const bundle=extract('movil_collections_identity.read_bundle',identity)
+ await install(bundle,bundle.replace('m.text AS supplied_document',()=>`CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN m.text ELSE (${recent}) END AS supplied_document`)
+ .replace('CROSS JOIN LATERAL (SELECT movil_collections_live.support_intent(earlier.text)', 'LEFT JOIN LATERAL (SELECT movil_collections_live.support_intent(earlier.text)')
+ .replace('LIMIT 1) recent','LIMIT 1) recent ON true')
+ .replace('recent.intent\n   FROM','coalesce(movil_collections_live.support_intent(m.text),recent.intent) AS intent\n   FROM')
+ .replace("WHERE trim(m.text)~'^[0-9]{5,15}$' AND", ()=>"WHERE (trim(m.text)~'^[0-9]{5,15}$' OR movil_collections_live.support_intent(m.text) IS NOT NULL) AND")
+ .replace('WHERE (SELECT count(*) FROM matching_phone)', 'WHERE t.supplied_document IS NOT NULL AND (SELECT count(*) FROM matching_phone)')
+ .replace('AND recent.intent IS NOT NULL','AND coalesce(movil_collections_live.support_intent(m.text),recent.intent) IS NOT NULL'))
 }
