@@ -14,6 +14,45 @@ const referenceKey=Buffer.alloc(32,9)
 const samplePdf=Buffer.from('%PDF-1.4\nsynthetic')
 function create(data,overrides={}){return createCollectionsDocumentSource({enabled:true,database:data.database,referenceKey,clock:()=>new Date(now),...overrides})}
 
+test('additional permission scopes one balance and optional extension while all documents stay on the primary WhatsApp',async()=>{
+  const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
+  const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
+  const grant='00000000-0000-4000-8000-000000000101'
+  const {state}=fixture()
+  const bundle={...state.bundle,intent:'balance',nativeDigest:sourceDigest,alternateGrantRef:grant,alternateCanExtend:false}
+  const primary=structuredClone(bundle)
+  delete primary.alternateGrantRef
+  delete primary.alternateCanExtend
+  const read=value=>createVerifiedHolderCreditSource({enabled:true,reader:{read:async()=>value},referenceKey,
+    canonical:officialCreditPlanPorts,nativeReceiptFlag:true,clock:()=>now}).read(owner,inbound,'LAB-CONTACT-PERMIT')
+  const direct=await read(primary)
+  assert.equal(direct.status,'ready');assert.equal(direct.contactAccess,'primary')
+  assert.equal(direct.canExtend,true)
+  const authorized=await read(bundle)
+  assert.equal(authorized.status,'ready');assert.equal(authorized.contactAccess,'additional')
+  assert.equal(authorized.canExtend,false)
+  const extension=await read({...bundle,alternateCanExtend:true})
+  assert.equal(extension.canExtend,true)
+  assert.notEqual(extension.context.identity.proofRef,authorized.context.identity.proofRef)
+  assert.equal(authorized.context.source.creditos.length,1)
+  assert.notEqual(authorized.context.identity.proofRef,direct.context.identity.proofRef)
+  assert.equal(authorized.context.existingPaymentAutomation.active,false)
+  assert.ok(!JSON.stringify(authorized).includes(grant))
+  const renewed=await read({...bundle,alternateGrantRef:outbox})
+  assert.notEqual(renewed.context.identity.proofRef,authorized.context.identity.proofRef)
+  for(const override of [{alternateGrantRef:null},{alternateGrantRef:'invalid'},{nativeDigest:undefined},
+    {alternateCanExtend:undefined},{alternateCanExtend:'true'},{credits:[...bundle.credits,...bundle.credits]},{intent:'paz-y-salvo'}]){
+    assert.equal((await read({...bundle,...override})).status,'blocked')
+  }
+  assert.equal((await read({...bundle,intent:'receipt',receiptLimit:3})).status,'blocked')
+  for(const data of [fixture({certificate:true,intent:'paz-y-salvo'}),fixture(),recentPayments(3)]){
+    data.state.bundle.alternateGrantRef=grant
+    data.state.bundle.alternateCanExtend=true
+    assert.equal(await create(data).read(owner,inbound,null,sourceDigest),null)
+    assert.equal(data.state.rawReads,0)
+  }
+})
+
 test('free-form receipt uses the official latest verified payment and produces a real PDF without exposing identity in the plan',async()=>{
   const data=fixture(),client=create(data)
   const result=await client.read(owner,inbound,null,sourceDigest)

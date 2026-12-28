@@ -407,7 +407,7 @@ test("new latest payment during upload blocks obsolete receipt; closed24h and ga
   f.setNow(instant); p.adapter.status = () => ({ canSend: false, cutoverConfirmed: false });
   await assert.rejects(send(analyst, f.id, await f.sendInput({ paymentId: 2 })), { status: 409 });
 });
-test('Sara scoped service verifies Meta, prior offer, exact CC and one grant',async t=>{
+for (const contact of ['primary','additional','additional-revoked']) test('Sara verifies the confirmed extension through '+contact+' WhatsApp',async t=>{
  const {saraExtensionTurn}=await jiti.import('../lib/atencion-financial-storage.ts')
  const {updateRoutingFunctions,installSaraProfile}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
  const {db,database,id,now}=await fixture(t)
@@ -418,6 +418,20 @@ test('Sara scoped service verifies Meta, prior offer, exact CC and one grant',as
  for(const n of ['live','identity-read'])await db.exec(readFileSync(path.join(root,'scripts/setup-movil-collections-'+n+'.sql'),'utf8'))
  await updateRoutingFunctions(db);await updateRoutingFunctions(db,true);await updateRoutingFunctions(db,true,true)
  await installSaraProfile(db)
+ let permission
+ if(contact!=='primary'){
+   const {installRecovery,installSaraRelease,installSaraQueries}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
+   const {installAdditionalWhatsapp}=await import('../scripts/movil-ai-mfin/sara-additional-whatsapp.mjs')
+   await installRecovery(db)
+   await db.exec(`CREATE TABLE "PaymentAppliedReceipt"(source text NOT NULL CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY')));
+     ALTER TABLE "Credito" ADD COLUMN "saldoBaseFinanciado" double precision DEFAULT 400,ADD COLUMN "valorInteres" double precision DEFAULT 0,ADD COLUMN "valorFianza" double precision DEFAULT 0;
+     UPDATE "Credito" SET "clienteTelefono"='3009876543' WHERE id=77`)
+   await installSaraRelease(db)
+   await installSaraQueries(db)
+   await installAdditionalWhatsapp(db)
+   permission=(await db.query('SELECT movil_collections_identity.set_additional_whatsapp(77,1,$1,NULL,$2,true) AS id',[phone.slice(1),'SYNTH-EXTEND'])).rows[0].id
+   await db.query("UPDATE movil_collections_identity.additional_whatsapp SET granted_at=now()-interval '70 seconds' WHERE grant_id=$1",[permission])
+ }
  const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-REV-0001',proofDigest:'a'.repeat(64)}
  await db.query(`INSERT INTO movil_collections_live.control(scope_ref,mode,owner_revision,proof_ref,proof_digest,owner_approval_digest,workspace_id,agent_id,agent_channel_id,paused_at,changed_at)
  VALUES($1,'live',$2,'OWNER-PROOF-0001',$3,$3,'lab-workspace','lab-agent','lab-channel',now()-interval '95 seconds',now()-interval '90 seconds')`,Object.values(owner))
@@ -443,8 +457,21 @@ test('Sara scoped service verifies Meta, prior offer, exact CC and one grant',as
  await db.query(`UPDATE "AttentionMetaOutbox" SET status='read' WHERE id=$1`,[out])
  await run(confirm,false)
  assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,0)
+ if(contact==='additional-revoked'){
+   await db.query('SELECT movil_collections_identity.set_additional_whatsapp(77,1,NULL,$1,NULL,false)',[permission])
+   assert.equal(await run(confirm,true),null)
+   await db.query('SELECT movil_collections_identity.set_additional_whatsapp(77,1,$1,NULL,$2,true)',[phone.slice(1),'SYNTH-NEW-GRANT'])
+   assert.equal(await run(confirm,true),null)
+   assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,0)
+   assert.deepEqual(syncs,[])
+   return
+ }
  await run(confirm,true)
  assert.match(await run(confirm,true),/aprobada hasta el 2026-10-04/)
  assert.deepEqual(syncs,[77])
  assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,1)
+ if(contact==='additional'){
+   assert.equal((await db.query(`SELECT metadata->>'additionalWhatsAppGrant' AS permitted FROM "AttentionAudit" WHERE action='EXTENSION_GRANTED'`)).rows[0].permitted,permission)
+   assert.equal((await db.query('SELECT "clienteTelefono" FROM "Credito" WHERE id=77')).rows[0].clienteTelefono,'3009876543')
+ }
 })

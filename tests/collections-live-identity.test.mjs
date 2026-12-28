@@ -114,6 +114,28 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await db.exec(`ALTER TABLE public."Credito" ADD COLUMN "saldoBaseFinanciado" double precision NOT NULL DEFAULT 240000,
       ADD COLUMN "valorInteres" double precision NOT NULL DEFAULT 45000, ADD COLUMN "valorFianza" double precision NOT NULL DEFAULT 15000`);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installSaraQueries(db);
+    await db.query('SAVEPOINT alt_test');
+    const {testAdditionalWhatsapp}=await import('./sara-additional-whatsapp-fixture.mjs');
+    await testAdditionalWhatsapp({db,bundle,owner,row});
+    const {installSaraFriendlyQueries}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs');
+    await installSaraFriendlyQueries(db);
+    await installSaraFriendlyQueries(db);
+    const policyFor=async text=>(await db.query('SELECT * FROM movil_collections_live.policy($1,NULL)',[text])).rows[0];
+    for(const text of ['¿Necesito una prórroga de 5 días?', 'Prórroga de 3 días', 'Quiero prórroga de más de dos días']){
+      const response=await policyFor(text);
+      assert.equal(response.action_kind,'clarification');
+      assert.match(response.reply_text,/máximo son dos días/);
+    }
+    for(const text of ['¿Cuáles son los medios de pago?', '¿Cómo puedo pagar por Bre-B?', 'Formas de pago']){
+      const response=await policyFor(text);
+      assert.equal(response.action_kind,'payment-help');
+      assert.match(response.reply_text,/Bre-B: llave 902052909/);
+    }
+    for(const text of ['¿Cuál es mi fecha de pago?', '¿Cuándo me toca pagar?', 'Fechas de vencimiento']){
+      const result=await db.query('SELECT movil_collections_live.support_intent($1) AS intent',[text]);
+      assert.equal(result.rows[0].intent,'balance');
+    }
+    await db.query('ROLLBACK TO alt_test');
     await (await import('../scripts/movil-ai-mfin/sara-payoff-read.mjs')).installSaraPayoffRead(db);
     // A redeploy on a schema that already includes the quantity must be a no-op.
     await (await import('../scripts/movil-ai-mfin/sara-receipt-limit.mjs')).installReceiptLimit(db);

@@ -203,7 +203,8 @@ export async function upgradeRouting(env){
   if(check.rowCount!==1)throw fail('routing_owner');
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
-  await installSaraQueries(db)
+  await (await import('./sara-additional-whatsapp.mjs')).installAdditionalWhatsapp(db)
+  await installSaraFriendlyQueries(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -381,6 +382,39 @@ export async function installSaraPaymentRefresh(db){
  const marker="WHEN native_label='ya realice el pago'"
  if(rows[0].ddl.split(marker).length!==3)throw fail('payment_refresh_marker')
  await db.query(rows[0].ddl.replaceAll(previous,payment).replaceAll(other,payment).replaceAll(marker,()=>{col++;return "WHEN trim(raw) IN ('?','¿','??') THEN '"+(col===1?'clarification':question)+"' "+marker}))
+}
+
+// Public payment guidance and extension limits do not depend on a credit lookup.
+export async function installSaraFriendlyQueries(db){
+ const definition=async name=>(await db.query("SELECT pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])).rows[0]?.ddl
+ const oldRecovery='No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.'
+ const recovery='No pude verificar la titularidad desde este WhatsApp. Puedes pagar por Bre-B: llave 902052909, FINSER PAY; Bancolombia ahorros 06800016173 o Efecty convenio 113950 con la cédula del titular. Confirma el valor con el titular. Para consultar tu crédito, usa el número principal o solicita registrar este WhatsApp en FINSER PAY.'
+ const limits='Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?'
+ const medium='¡Con gusto! Te recomiendo pagar por Bre-B: llave 902052909, FINSER PAY. También puedes pagar en Bancolombia ahorros 06800016173, Efecty convenio 113950 con la cédula del titular o en https://finserpay.com/clientes.'
+ const intent=await definition('support_intent')
+ const anchor="SELECT CASE WHEN movil_collections_live.wants_recent_receipts(raw)"
+ const dates="WHEN message~'^(por favor )?(quiero saber |dime |cual es |cuales son |consultar |consulta )?(la |las |mi |mis )?(fecha(s)? de (mi )?pago|fecha(s)? de vencimiento|cuando (me toca pagar|debo pagar|vence( mi cuota)?|pago)|que dia(s)? (debo )?pago|que dias debo pagar)( por favor)?$' THEN 'balance'"
+ if(!intent?.includes(dates)){
+   if(intent?.split(anchor).length!==2)throw fail('friendly_intent')
+   await db.query(intent.replace(anchor,()=>`SELECT CASE ${dates} WHEN movil_collections_live.wants_recent_receipts(raw)`))
+ }
+ const policy=await definition('policy')
+ const marker="WHEN movil_collections_live.support_intent(raw) IS NOT NULL THEN"
+ if(!policy?.includes(limits)){
+   if(policy?.split(marker).length!==3)throw fail('friendly_policy')
+   const more="message~'^(.* )?prorroga( .*|)$' AND message~'(^| )([3-9]|[1-9][0-9]+|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|quince|mas de dos|mas de 2) (dia(s)?)( |$)'"
+   const options="message~'^(por favor )?(cuales son |cual es |dime |enviame |me das )?(los |las )?(medio(s)? de pago(s)?|opciones de pago|formas de pago|como (puedo |debo )?pagar( por bre b)?|quiero pagar por bre b|bre b)( por favor)?$'"
+   let part=0
+   const priorContinue='Consulta tus cuotas en https://finserpay.com/clientes. Para una prórroga, escribe desde el WhatsApp registrado. Si solo quieres pagar, elige Pagar cuota.'
+   const continueCopy='Consulta tus cuotas y solicita una prórroga desde el WhatsApp principal o uno adicional autorizado. Si solo quieres pagar, elige Pagar cuota. Los recibos disponibles se envían al WhatsApp principal.'
+   await db.query(policy.replace(priorContinue,continueCopy).replaceAll(marker,()=>{part++;return `WHEN ${more} THEN '${part===1?'clarification':limits}' WHEN ${options} THEN '${part===1?'payment-help':medium}' ${marker}`}))
+ }
+ for(const name of ['reserve','start_send']){
+   const ddl=await definition(name)
+   if(ddl?.includes(recovery))continue
+   if(ddl?.split(oldRecovery).length!==3)throw fail('friendly_recovery')
+   await db.query(ddl.replaceAll(oldRecovery,recovery))
+ }
 }
 
 export async function installSaraQueries(db){

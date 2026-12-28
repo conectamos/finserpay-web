@@ -70,6 +70,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-collections-live.mjs \
   /app/scripts/movil-ai-mfin/sara-payoff-read.mjs \
   /app/scripts/movil-ai-mfin/sara-receipt-limit.mjs \
+  /app/scripts/movil-ai-mfin/sara-additional-whatsapp.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
@@ -172,6 +173,7 @@ COPY --from=builder \
   /app/scripts/setup-movil-collections-shadow.sql \
   /app/scripts/setup-movil-collections-live.sql \
   /app/scripts/setup-movil-collections-identity-read.sql \
+  /app/scripts/setup-sara-additional-whatsapp.sql \
   /app/scripts/verify-fianza-registry-release.mjs \
   /app/scripts/verify-auco-admin-review-release.mjs \
   /app/scripts/setup-auco-webhook.sql \

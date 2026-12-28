@@ -116,7 +116,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(row.action_kind!=='balance'){prepared.push(row);continue}
         if(!holder)continue
         const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
-        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:'No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.'});continue}
+        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:'No pude verificar la titularidad desde este WhatsApp. Puedes pagar por Bre-B: llave 902052909, FINSER PAY; Bancolombia ahorros 06800016173 o Efecty convenio 113950 con la cédula del titular. Confirma el valor con el titular. Para consultar tu crédito, usa el número principal o solicita registrar este WhatsApp en FINSER PAY.'});continue}
         if(credit.intent!=='balance'){
           const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
           if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
@@ -129,7 +129,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           }
           prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
         }
-        if(extensions){
+        if(extensions&&credit.canExtend){
           let reply:string|null
           try{reply=await extension(owner,row.inbound_id,false)}catch{continue}
           if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
@@ -138,13 +138,13 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(records.length>3){continue}
         const facts=records.map(item=>{
           if(item.estado==='PAGADO')return `Tu crédito ${item.folio} está pagado.`
-          const due=item.estado==='MORA'?`Tienes ${cop.format(item.saldoVencido)} vencidos.`:
+          const due=item.estado==='MORA'?`Tienes ${cop.format(item.saldoVencido)} vencidos${item.fechaVencimiento?` desde el ${item.fechaVencimiento}`:''}.`:
             `Tu próxima cuota es de ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` y vence el ${item.fechaVencimiento}`:''}.`
           const payoff=item.capitalLiquidacion==null?'La liquidación anticipada no está disponible en el portal para este crédito.':
             `Si quieres liquidar hoy, el valor que muestra FINSER PAY es ${cop.format(item.capitalLiquidacion)}. Puedes hacerlo con «Liquidar crédito» en el portal.`
           return `Crédito ${item.folio}: te quedan ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota':'cuotas'} por pagar por un total de ${cop.format(item.saldoPendiente)}. ${due}\n${payoff}`
         })
-        const receiptOffer=records.length===1&&records[0].pagos.length>0?' Si necesitas tus comprobantes, escríbeme «Mis últimos 3 recibos».':''
+        const receiptOffer=credit.contactAccess==='primary'&&records.length===1&&records[0].pagos.length>0?' Si necesitas tus comprobantes, escríbeme «Mis últimos 3 recibos».':''
         const reply=`${facts.join('\n\n')}\nPortal de clientes: https://finserpay.com/clientes.${receiptOffer}`
         if(reply.length>2000)continue
         prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
@@ -165,7 +165,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       for(const row of rows){
         try{
         const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
-        if(verified.status==='ready'&&verified.nativeDigest&&verified.intent==='balance')await extension(owner,row.inbound_id,true)
+        if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance')await extension(owner,row.inbound_id,true)
         }catch{continue}
       }
     },

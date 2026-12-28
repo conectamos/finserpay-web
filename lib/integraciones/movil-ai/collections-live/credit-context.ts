@@ -7,7 +7,7 @@ type PayoffTerms={saldoBaseFinanciado:number;valorInteres:number;valorFianza:num
 export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean;payoff(input:PlanInput & PayoffTerms):{eligible:boolean;capitalPendiente:number;saldoObligacion:number}}
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
 type CreditProjection={cuotasPendientes:number;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
-type Context={status:'ready';inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
+type Context={status:'ready';contactAccess:'primary'|'additional';canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
 const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
@@ -23,9 +23,9 @@ const states=['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MO
 const round=(value:number)=>Math.round(value*100)/100
 function unavailable(reason:string){console.warn("collections-read-blocked",reason);return{status:'blocked' as const}}
 
-/** A short-lived, server-derived holder context for one current exact numeric
- * Meta inbound whose phone and CC match the unique registered identity. The
- * restricted SQL port returns only plan/payment fields; names, contacts,
+/** A short-lived, server-derived context for one current Meta inbound from
+ * a registered phone or an additional contact authorized for one credit.
+ * The restricted SQL port returns only plan/payment fields; names, contacts,
  * raw document numbers and original text are never released. This does not
  * issue receipts, paz y salvo, discounts, extensions or payment instructions. */
 export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;clock?:()=>Date}){
@@ -86,6 +86,16 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const fields=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','credits','intent']
         if(bundle&&typeof bundle==='object'&&'intent' in bundle&&bundle.intent==='receipt'&&'receiptLimit' in bundle&&bundle.receiptLimit===3)fields.push('receiptLimit')
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
+        let grantRef:string|null=null
+        let canExtend=true
+        if(bundle&&typeof bundle==='object'&&'alternateGrantRef' in bundle){
+          if(typeof bundle.alternateGrantRef!=='string'||!uuid.test(bundle.alternateGrantRef)||!nativeDigest||
+            !('credits' in bundle)||!Array.isArray(bundle.credits)||bundle.credits.length!==1||
+            !('intent' in bundle)||bundle.intent!=='balance'||!('alternateCanExtend' in bundle)||typeof bundle.alternateCanExtend!=='boolean')return unavailable('contact-authorization')
+          fields.push('alternateGrantRef','alternateCanExtend')
+          canExtend=bundle.alternateCanExtend
+          grantRef=bundle.alternateGrantRef
+        }
         if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
           !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
           (bundle.intent!=='balance'&&bundle.intent!=='receipt'&&bundle.intent!=='paz-y-salvo'))return unavailable('identity-or-bundle')
@@ -97,12 +107,14 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
         const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))
         const documentRef=opaque(owner,'verified-document-event',JSON.stringify([conversationRef,inboundRef,holderRef]))
-        const proofRef=opaque(owner,'identity-proof',JSON.stringify([documentRef,bundle.proofRef,owner.proofDigest,bundle.version]))
+        const proofInputs=[documentRef,bundle.proofRef,owner.proofDigest,bundle.version]
+        if(grantRef)proofInputs.push(grantRef,canExtend?'extend':'read')
+        const proofRef=opaque(owner,'identity-proof',JSON.stringify(proofInputs))
         const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
         const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
         const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,observedAt,requestRef]))
-        return{status:'ready',inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:input.nativeReceiptFlag===true,verified:false}}}
+        return{status:'ready',contactAccess:grantRef?'additional':'primary',canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:!grantRef&&input.nativeReceiptFlag===true,verified:false}}}
       }catch{return unavailable('read-error')}
     }
   }

@@ -45,7 +45,9 @@ const validOwner=(owner:OwnerContext)=>exact(owner,['scopeRef','ownerRevision','
 
 function parseBundle(value:unknown,inboundId:string,now:Date):Bundle|null{
   const batch=!!value&&typeof value==='object'&&'receiptLimit' in value&&value.receiptLimit===3&&'intent' in value&&value.intent==='receipt'
-  if(!exact(value,batch?[...bundleKeys,'receiptLimit']:bundleKeys)||typeof value.conversationId!=='string'||!uuid.test(value.conversationId)||value.inboundId!==inboundId||!positiveId(value.version)||!ref(value.proofRef)||value.intent!=='receipt'&&value.intent!=='paz-y-salvo'||!Array.isArray(value.credits)||value.credits.length!==1)return null
+  // The document contract accepts only the registered holder's bundle.
+  const fields=batch?[...bundleKeys,'receiptLimit']:bundleKeys
+  if(!exact(value,fields)||typeof value.conversationId!=='string'||!uuid.test(value.conversationId)||value.inboundId!==inboundId||!positiveId(value.version)||!ref(value.proofRef)||value.intent!=='receipt'&&value.intent!=='paz-y-salvo'||!Array.isArray(value.credits)||value.credits.length!==1)return null
   const received=instant(value.receivedAt),observed=instant(value.ownerObservedAt),until=instant(value.validUntil),at=now.getTime()
   if(![received,observed,until,at].every(Number.isFinite)||received>at||observed>at||until<=at||at-observed>120_000||until-observed>120_000)return null
   const subject=value.credits[0]

@@ -79,6 +79,7 @@ import CreditPrincipalPaymentPanel from "@/app/dashboard/creditos/credit-princip
 import CreditHistoricalPlanCorrectionPanel from "@/app/dashboard/creditos/credit-historical-plan-correction-panel";
 import CreditInformativeBalancePanel from "./credit-informative-balance-panel";
 import ClientPhoneEditor from "@/app/dashboard/clientes/client-phone-editor";
+import ClientAdditionalWhatsApp from "@/app/dashboard/clientes/client-additional-whatsapp";
 import ClientWarrantyPanel from "@/app/dashboard/clientes/client-warranty-panel";
 import type { CreditInformativeBalanceResult } from "@/lib/credit-informative-balance";
 import {
@@ -19704,6 +19705,10 @@ export default function CreditFactoryConsole({
                               <span>{selectedCreditDocumentLabel}</span>
                               <span aria-hidden="true">·</span>
                               <span>{selectedCredit.clienteTelefono || "Sin teléfono"}</span>
+                              {embeddedClientLookup && canSeeInternalPricing && !isCreditAnnulled(selectedCredit.estado) && (
+                                <ClientAdditionalWhatsApp key={selectedCredit.id} creditId={selectedCredit.id} folio={selectedCredit.folio}
+                                  clientName={selectedCredit.clienteNombre} primaryPhone={selectedCredit.clienteTelefono} />
+                              )}
                               {embeddedClientLookup && canSeeInternalPricing && !isCreditAnnulled(selectedCredit.estado) && (
                                 <ClientPhoneEditor
                                   key={selectedCredit.id}
