@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import type { MetaDeliveryStatus, MetaScope } from "./atencion-meta";
-import { FINSER_WELCOME_PLAN_TEMPLATE, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES, type MetaAutomationTemplate } from "./whatsapp-automation-meta-config";
-import { nativeWelcomePlanPayload, type NativeWelcomePlanProof } from "./finser-native-welcome-plan";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, isWelcomePlanTemplate, META_AUTOMATION_SCOPE, META_AUTOMATION_TEMPLATES, type MetaAutomationTemplate } from "./whatsapp-automation-meta-config";
+import { nativeWelcomePermissionPayload, nativeWelcomePlanPayload, welcomePermissionReservationFingerprint, type NativeWelcomePermissionProof, type NativeWelcomePlanProof } from "./finser-native-welcome-plan";
 
-export type AutomationInput = { operationKey: string; template: MetaAutomationTemplate; phone: string; body: string[]; headerImageUrl?: string; welcomePlanProof?: NativeWelcomePlanProof };
+export type AutomationInput = { operationKey: string; template: MetaAutomationTemplate; phone: string; body: string[]; headerImageUrl?: string; welcomePlanProof?: NativeWelcomePlanProof; welcomePermissionProof?: NativeWelcomePermissionProof };
 export type AutomationRow = {
   id: string; operationKey: string; provider: "meta"; fingerprint: string; templateName: MetaAutomationTemplate; language: string;
   phoneNumberId: string; wabaId: string; contactId: string; bodyParameters: string[]; headerImageUrl: string | null;
@@ -75,15 +75,26 @@ export function createWhatsAppAutomationMetaStore(database: AttentionDatabase, o
       const rule = META_AUTOMATION_TEMPLATES[input.template];
       if (!rule || !/^[a-z][a-z0-9:_-]{4,180}$/i.test(input.operationKey) || !/^573\d{9}$/.test(input.phone)
         || !Array.isArray(input.body) || input.body.length !== rule.parameters || input.body.some(value => typeof value !== "string" || !value.trim() || value.length > 500 || Array.from(value).some(c => c.charCodeAt(0) < 32))) throw new AutomationError("INVALID_AUTOMATION_INPUT");
-      const welcome = input.template === FINSER_WELCOME_PLAN_TEMPLATE ? nativeWelcomePlanPayload(input.welcomePlanProof,input,now()) : null;
-      if (input.template === FINSER_WELCOME_PLAN_TEMPLATE ? !welcome || Boolean(input.headerImageUrl) : input.welcomePlanProof !== undefined) throw new AutomationError("WELCOME_PLAN_AUTHORITY_UNAVAILABLE");
-      const fingerprint = createHash("sha256").update(JSON.stringify({ provider: "meta", ...META_AUTOMATION_SCOPE, template: input.template,
+      const document = isWelcomePlanTemplate(input.template);
+      const welcome = document ? nativeWelcomePlanPayload(input.welcomePlanProof,input,now()) : null;
+      if (document ? !welcome || Boolean(input.headerImageUrl) : input.welcomePlanProof !== undefined) throw new AutomationError("WELCOME_PLAN_AUTHORITY_UNAVAILABLE");
+      const asksPermission = input.template === FINSER_WELCOME_PERMISSION_TEMPLATE;
+      const permission = asksPermission ? nativeWelcomePermissionPayload(input.welcomePermissionProof,input,now()) : null;
+      if (asksPermission ? !permission || Boolean(input.headerImageUrl) : input.welcomePermissionProof !== undefined) throw new AutomationError("WELCOME_PERMISSION_AUTHORITY_UNAVAILABLE");
+      const fingerprint = permission ? welcomePermissionReservationFingerprint(input.phone,permission.authority.sourceDigest,permission.buttons) :
+        createHash("sha256").update(JSON.stringify({ provider: "meta", ...META_AUTOMATION_SCOPE, template: input.template,
         language: rule.language, phone: input.phone, body: input.body, image: input.headerImageUrl ?? null,
         ...(welcome?{documentDigest:welcome.documentDigest,sourceDigest:welcome.authority.sourceDigest}:{}) })).digest("hex");
       return transact(async db => {
         // Shared lock order with Dapta/Meta import: provider, contact, conversation, outbox.
         await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended('attention:provider-import',0))`);
         await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))`, `attention:phone:+${input.phone}`);
+        if(permission){
+          const planKey=`bienvenida:credito:${permission.authority.creditId}`;
+          await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))`,`attention:automation:${planKey}`);
+          const [prior]=await db.$queryRawUnsafe<{id:string}[]>(`SELECT id FROM "WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$1`,planKey);
+          if(prior)throw new AutomationError("WELCOME_ALREADY_RESERVED");
+        }
         await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))`, `attention:automation:${input.operationKey}`);
         const [existing] = await db.$queryRawUnsafe<AutomationRow[]>(`SELECT * FROM "WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$1`, input.operationKey);
         if (existing) {
@@ -124,7 +135,8 @@ export function createWhatsAppAutomationMetaStore(database: AttentionDatabase, o
     async prepare(id: string, leaseToken: string, data: {text: string; metadata: object; mediaId?: string; mimeType?: string}) {
       return transact(async db => {
         const row = await lockedRow(db,id); owned(row,leaseToken);
-        const document=row.templateName===FINSER_WELCOME_PLAN_TEMPLATE;
+        const document=isWelcomePlanTemplate(row.templateName);
+        if(row.templateName===FINSER_WELCOME_PERMISSION_TEMPLATE&&(data.mediaId||data.mimeType))throw new AutomationError("WELCOME_PERMISSION_MEDIA_FORBIDDEN");
         if(document&&(!data.mediaId||data.mimeType!=="application/pdf"))throw new AutomationError("WELCOME_PLAN_DOCUMENT_REQUIRED");
         const attachment = data.mediaId ? {kind:document?"document":"image",mediaId:data.mediaId,mimeType:data.mimeType,fileName:document?"plan-pagos.pdf":null} : null;
         await db.$queryRawUnsafe(`UPDATE "AttentionMessage" SET text=$2,attachment=$3::jsonb WHERE id=$1::uuid RETURNING id`,row.messageId,data.text,JSON.stringify(attachment));
@@ -136,7 +148,7 @@ export function createWhatsAppAutomationMetaStore(database: AttentionDatabase, o
       return transact(async db => {
         const row = await lockedRow(db,id); owned(row,leaseToken);
         if (!row.renderedText || (META_AUTOMATION_TEMPLATES[row.templateName].imageEnv && !row.uploadedMediaId) ||
-          (row.templateName===FINSER_WELCOME_PLAN_TEMPLATE&&(!row.uploadedMediaId||row.mediaMimeType!=="application/pdf"))) throw new AutomationError("TEMPLATE_NOT_PREPARED");
+          (isWelcomePlanTemplate(row.templateName)&&(!row.uploadedMediaId||row.mediaMimeType!=="application/pdf"))) throw new AutomationError("TEMPLATE_NOT_PREPARED");
         const [updated] = await db.$queryRawUnsafe<AutomationRow[]>(`UPDATE "WhatsAppAutomationMetaOutbox" SET status='sending',"sendStartedAt"=$2::timestamptz,"updatedAt"=now() WHERE id=$1::uuid RETURNING *`,id,now().toISOString());
         await db.$queryRawUnsafe(`UPDATE "AttentionMessage" SET "deliveryStatus"='sending',"sentAt"=$2::timestamptz WHERE id=$1::uuid RETURNING id`,row.messageId,now().toISOString());
         await audit(db,row,"META_AUTOMATION_SENDING");return updated;

@@ -42,6 +42,24 @@ export const PRORROGA_ACTIVADA_V3_TEMPLATE_BODY = [
   "💚 *FINSER PAY*",
 ].join("\n");
 export const FINSER_WELCOME_PLAN_TEMPLATE = "finser_bienvenida_plan_v1" as const;
+export const FINSER_WELCOME_PLAN_V2_TEMPLATE = "finser_bienvenida_plan_v2" as const;
+export const FINSER_WELCOME_PERMISSION_TEMPLATE = "finser_permiso_plan_v1" as const;
+export const FINSER_WELCOME_PERMISSION_META_ID = "2338416367053944";
+export const FINSER_WELCOME_PLAN_V2_META_ID = "2020158952294000";
+export const FINSER_WELCOME_PERMISSION_BODY = [
+  "FINSER PAY", "",
+  "Tu crédito está activo. ¿Autorizas que te enviemos por este WhatsApp el resumen de tu crédito y tu plan de pagos en PDF?", "",
+  "Puedes elegir una opción.",
+].join("\n");
+export const FINSER_WELCOME_PERMISSION_BUTTONS = ["SÍ, ENVIAR MI PLAN", "NO, GRACIAS"] as const;
+export type WelcomePlanTemplate = typeof FINSER_WELCOME_PLAN_TEMPLATE | typeof FINSER_WELCOME_PLAN_V2_TEMPLATE;
+export function isWelcomePlanTemplate(value: unknown): value is WelcomePlanTemplate {
+  return value === FINSER_WELCOME_PLAN_TEMPLATE || value === FINSER_WELCOME_PLAN_V2_TEMPLATE;
+}
+export function selectedWelcomePlanTemplate(env: MetaAutomationEnv): WelcomePlanTemplate | null {
+  const value = env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE ?? FINSER_WELCOME_PLAN_TEMPLATE;
+  return isWelcomePlanTemplate(value) ? value : null;
+}
 export const FINSER_WELCOME_PLAN_NAMES = ["nombre","cantidad_cuotas","frecuencia","valor_primera_cuota","primer_vencimiento"] as const;
 export const FINSER_WELCOME_PLAN_BODY = [
   "Hola {{nombre}}, ¡bienvenido a FINSER PAY!", "", "Tu crédito ha sido activado. Adjuntamos tu plan de pagos.", "",
@@ -51,9 +69,24 @@ export const FINSER_WELCOME_PLAN_BODY = [
   "Si necesitas ayuda, escríbenos por este chat.",
 ].join("\n");
 export const FINSER_WELCOME_PLAN_BUTTON = Object.freeze({type:"URL",text:"APP FINSER PAY",url:"https://finserpay.com/clientes"});
+export const FINSER_WELCOME_PLAN_V2_NAMES = ["nombre","inicial","valor_credito","valor_cuota","plazo","total_pagar","primer_vencimiento"] as const;
+export const FINSER_WELCOME_PLAN_V2_BODY = [
+  "Hola {{nombre}}, ¡bienvenido a FINSER PAY! 💚", "",
+  "Tu crédito está activo. Adjuntamos tu plan de pagos.", "",
+  "Inicial: {{inicial}}", "Valor del crédito: {{valor_credito}}", "Valor de la cuota: {{valor_cuota}}",
+  "Plazo: {{plazo}}", "Total a pagar en cuotas: {{total_pagar}}", "Primer vencimiento: {{primer_vencimiento}}", "",
+  "Puedes pagar por Bre-B con la llave 902052909 de FINSER PAY, desde la APP FINSER PAY o en Efecty con el convenio 113950 y tu cédula como referencia.", "",
+  "Si tienes preguntas, escríbenos por este chat.",
+].join("\n");
+export const WELCOME_PLAN_CONTENT = {
+  [FINSER_WELCOME_PLAN_TEMPLATE]: { body: FINSER_WELCOME_PLAN_BODY, names: FINSER_WELCOME_PLAN_NAMES },
+  [FINSER_WELCOME_PLAN_V2_TEMPLATE]: { body: FINSER_WELCOME_PLAN_V2_BODY, names: FINSER_WELCOME_PLAN_V2_NAMES },
+} as const;
 export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bienvenida: { language: "es", parameters: 1, imageEnv: null },
   [FINSER_WELCOME_PLAN_TEMPLATE]: { language: "es", parameters: 5, imageEnv: null },
+  [FINSER_WELCOME_PLAN_V2_TEMPLATE]: { language: "es", parameters: FINSER_WELCOME_PLAN_V2_NAMES.length, imageEnv: null },
+  [FINSER_WELCOME_PERMISSION_TEMPLATE]: { language: "es", parameters: 0, imageEnv: null },
   "1_dia_falta": { language: "es", parameters: 2, imageEnv: null },
   hoyvence: { language: "es", parameters: 2, imageEnv: null },
   vencehoy: { language: "es", parameters: 1, imageEnv: "WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL" },
@@ -84,8 +117,11 @@ export function isMetaAutomationConfigured(env: MetaAutomationEnv = process.env,
     || env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID !== META_AUTOMATION_SCOPE.phoneNumberId
     || env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID !== META_AUTOMATION_SCOPE.wabaId
     || !env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()) return false;
-  if (template === FINSER_WELCOME_PLAN_TEMPLATE && (env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED !== "true"
-    || env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED !== "true")) return false;
+  if (isWelcomePlanTemplate(template) || template === FINSER_WELCOME_PERMISSION_TEMPLATE) {
+    const requiredVersion = template === FINSER_WELCOME_PERMISSION_TEMPLATE ? FINSER_WELCOME_PLAN_V2_TEMPLATE : template;
+    if (requiredVersion !== selectedWelcomePlanTemplate(env) || env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED !== "true"
+      || env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED !== "true") return false;
+  }
   const imageEnv = template && META_AUTOMATION_TEMPLATES[template]?.imageEnv;
   return !imageEnv || Boolean(template && metaAutomationHeaderUrl(env[imageEnv] || "",template));
 }

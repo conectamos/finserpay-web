@@ -4194,7 +4194,9 @@ export async function POST(req: Request) {
       phone: created.clienteTelefono,
       name: created.clienteNombre,
     });
-    if (welcomeResult === "failed" || welcomeResult === "invalid_contact") {
+    if (welcomeResult === "pending_authority") {
+      console.info("[finser-welcome-plan] Welcome pending verification.", { creditId: created.id, reason: welcomeResult });
+    } else if (welcomeResult === "failed" || welcomeResult === "invalid_contact") {
       console.error("[dapta-welcome] Credit welcome could not be sent.", {
         creditId: created.id,
         reason: welcomeResult,

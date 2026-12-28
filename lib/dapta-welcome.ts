@@ -1,5 +1,5 @@
 import { isMetaAutomationConfigured, sendMetaAutomation, whatsAppAutomationProvider, type MetaAutomationSender } from "./whatsapp-automation-provider";
-import { FINSER_WELCOME_PLAN_TEMPLATE } from "./whatsapp-automation-meta-config";
+import { FINSER_WELCOME_PLAN_V2_TEMPLATE, selectedWelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 
 type CreditWelcome = {
   creditId: number;
@@ -7,7 +7,7 @@ type CreditWelcome = {
   name: string;
 };
 
-type WelcomeResult = "disabled" | "invalid_contact" | "accepted" | "failed" | "unknown";
+type WelcomeResult = "disabled" | "invalid_contact" | "pending_authority" | "permission_requested" | "accepted" | "failed" | "unknown";
 
 function hasDaptaExecutionError(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
@@ -43,6 +43,8 @@ export async function sendDaptaWelcome(
   const enabled = options.enabled ?? env.DAPTA_BIENVENIDA_ENABLED === "true";
   const webhookUrl = options.webhookUrl ?? env.DAPTA_BIENVENIDA_WEBHOOK_URL;
   if (!enabled || !provider || (provider === "dapta" && !webhookUrl)) return "disabled";
+  const planTemplate = selectedWelcomePlanTemplate(env);
+  if (!planTemplate || (planTemplate === FINSER_WELCOME_PLAN_V2_TEMPLATE && provider !== "meta")) return "disabled";
 
   const phone = normalizeColombianMobile(credit.phone);
   const name = credit.name.trim().slice(0, 100);
@@ -52,10 +54,12 @@ export async function sendDaptaWelcome(
     try {
       // Both normal credit origination and the individual-import entrypoint
       // already call this function only after a successful credit commit.
-      if (!options.sendMeta && isMetaAutomationConfigured(env, FINSER_WELCOME_PLAN_TEMPLATE)) {
+      if (planTemplate === FINSER_WELCOME_PLAN_V2_TEMPLATE && !isMetaAutomationConfigured(env, planTemplate)) return "disabled";
+      if ((!options.sendMeta || planTemplate === FINSER_WELCOME_PLAN_V2_TEMPLATE) && isMetaAutomationConfigured(env, planTemplate)) {
         const { tryNativeCreditWelcome } = await import("./finser-native-welcome-authority");
-        const planned = await tryNativeCreditWelcome(credit.creditId, env, options.fetcher);
+        const planned = await tryNativeCreditWelcome(credit.creditId, env, options.fetcher, undefined, planTemplate);
         if (planned !== "unavailable") return planned;
+        if (planTemplate === FINSER_WELCOME_PLAN_V2_TEMPLATE) return "pending_authority";
       }
       const result = await (options.sendMeta ?? sendMetaAutomation)({
         operationKey: `bienvenida:credito:${credit.creditId}`, template: "bienvenida", phone, body: [name],

@@ -216,6 +216,10 @@ export async function upgradeRouting(env){
   await (await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db)
   if(env[prefix+'LEARNING_ENABLED']==='true')await (await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db)
   if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await (await import('./sara-commercial-routing.mjs')).installSaraCommercialRouting(db)
+  if(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v2'){
+    await (await import('../whatsapp-automation-meta-schema.mjs')).installWelcomeV2Template(db)
+    await (await import('./sara-commercial-routing.mjs')).installWelcomePermissionRouting(db)
+  }
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }

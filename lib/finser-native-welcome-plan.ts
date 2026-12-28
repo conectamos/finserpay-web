@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { buildCreditPaymentPlan, type CreditPaymentPlanInput } from "./credit-payment-plan";
 import type { CreditPaymentPlanPdfInput } from "./credit-payment-plan-pdf";
-import { FINSER_WELCOME_PLAN_TEMPLATE, isMetaAutomationConfigured, type MetaAutomationEnv } from "./whatsapp-automation-meta-config";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 import type { MetaAutomationOptions, MetaAutomationResult } from "./whatsapp-automation-meta";
+import { welcomePermissionButtons } from "./finser-native-welcome-permission";
 
 const proofAgeMs = 120_000;
 const referencePattern = /^[A-Za-z0-9_-]{8,128}$/;
@@ -25,32 +26,43 @@ export type NativeWelcomePlanSource = {
     createdAt:string;activatedAt:string;formalizationVerifiedAt:string;contractAcceptedAt:string;pagareAcceptedAt:string;
     state:"ENTREGABLE";deliverableReady:true;origin:"individual-new-origination"};
   contact:{reference:string;creditId:number;phone:string;verifiedAt:string;validUntil:string;verified:true};
-  consent:{reference:string;creditId:number;phone:string;grantedAt:string;validUntil:string;channel:"whatsapp";purpose:"credit-welcome-and-servicing";revoked:false};
-  plan:CreditPaymentPlanInput & {frecuenciaPago:keyof typeof frequencies;fechaPrimerPago:string;revisionRef:string};
+  consent:{reference:string;creditId:number;phone:string;grantedAt:string;validUntil:string;channel:"whatsapp";purpose:"credit-welcome-and-servicing"|"send-current-credit-plan-once";revoked:false};
+  plan:CreditPaymentPlanInput & {frecuenciaPago:keyof typeof frequencies;fechaPrimerPago:string;revisionRef:string;
+    cuotaInicial?:number|null;saldoBaseFinanciado?:number|null};
 };
 export type NativeWelcomePlanAuthority = Readonly<{
   creditId:number;scopeRef:string;operationKey:string;recipient:string;planDigest:string;sourceDigest:string;contactRef:string;consentRef:string;
-  verifiedAt:string;validUntil:string;
+  verifiedAt:string;validUntil:string;template:WelcomePlanTemplate;
 }>;
 /** Runtime-issued token, deliberately no serializable private facts or PDF. */
 export type NativeWelcomePlanProof = Readonly<{authority:NativeWelcomePlanAuthority}>;
 type ProofPayload = {authority:NativeWelcomePlanAuthority;body:readonly string[];documentDigest:string;pdf:Buffer};
 const issued = new WeakMap<object,ProofPayload>();
 
-function validSource(source:NativeWelcomePlanSource,now:Date){
+export type NativeWelcomePermissionSource = Omit<NativeWelcomePlanSource,"consent">;
+function validContactAndTerms(source:NativeWelcomePermissionSource,now:Date){
   if(!source||!Number.isFinite(now.getTime()))return false;
-  const {credit,contact,consent,plan}=source,at=now.toISOString();
-  if(!credit||!contact||!consent||!plan||source.exclusiveWelcomeAuthority!==true||!ref(source.scopeRef)||!utc(source.ownerApprovedAt)||!utc(source.cutoverAt)||source.ownerApprovedAt>source.cutoverAt||source.cutoverAt>at)return false;
+  const {credit,contact,plan}=source,at=now.toISOString();
+  if(!credit||!contact||!plan||source.exclusiveWelcomeAuthority!==true||!ref(source.scopeRef)||!utc(source.ownerApprovedAt)||!utc(source.cutoverAt)||source.ownerApprovedAt>source.cutoverAt||source.cutoverAt>at)return false;
   if(!Number.isSafeInteger(credit.id)||credit.id<1||credit.state!=="ENTREGABLE"||credit.deliverableReady!==true||credit.origin!=="individual-new-origination"||
     ![credit.folio,credit.displayNumber,credit.customerName,credit.document,credit.sede,credit.equipment].every(value=>text(value))||!/^573\d{9}$/.test(credit.phone)||credit.phone==="573124085562"||
     ![credit.createdAt,credit.activatedAt,credit.formalizationVerifiedAt,credit.contractAcceptedAt,credit.pagareAcceptedAt].every(utc)||credit.createdAt<source.cutoverAt||
     [credit.createdAt,credit.formalizationVerifiedAt,credit.contractAcceptedAt,credit.pagareAcceptedAt].some(value=>value>credit.activatedAt)||credit.activatedAt>at)return false;
   if(!ref(contact.reference)||contact.creditId!==credit.id||contact.phone!==credit.phone||contact.verified!==true||!utc(contact.verifiedAt)||!utc(contact.validUntil)||contact.verifiedAt>at||contact.validUntil<=at)return false;
-  if(!ref(consent.reference)||consent.creditId!==credit.id||consent.phone!==credit.phone||consent.revoked!==false||consent.channel!=="whatsapp"||consent.purpose!=="credit-welcome-and-servicing"||!utc(consent.grantedAt)||!utc(consent.validUntil)||consent.grantedAt>at||consent.validUntil<=at)return false;
   return ref(plan.revisionRef)&&Object.hasOwn(frequencies,plan.frecuenciaPago)&&calendar(plan.fechaPrimerPago)&&plan.fechaPrimerPago>=bogotaDay(new Date(credit.activatedAt))&&
     calendar(plan.today)&&plan.today===bogotaDay(now)&&money(plan.montoCredito)&&money(plan.valorCuota)&&
     typeof plan.plazoMeses==='number'&&Number.isSafeInteger(plan.plazoMeses)&&plan.plazoMeses>=1&&plan.plazoMeses<=1200&&plan.settled!==true&&
     (plan.fechaProximoPago==null||calendar(plan.fechaProximoPago))&&Array.isArray(plan.abonos)&&plan.abonos.every(item=>item&&money(item.valor));
+}
+
+function validSource(source:NativeWelcomePlanSource,now:Date,template:WelcomePlanTemplate){
+  if(!validContactAndTerms(source,now))return false;
+  const {consent,credit}=source,at=now.toISOString();
+  return !!consent && ref(consent.reference) && consent.creditId===credit.id && consent.phone===credit.phone && consent.revoked===false &&
+    consent.channel==="whatsapp" && (consent.purpose==="credit-welcome-and-servicing" ||
+      (template===FINSER_WELCOME_PLAN_V2_TEMPLATE && consent.purpose==="send-current-credit-plan-once" && Date.parse(consent.grantedAt)>=Math.floor(Date.parse(credit.createdAt)/1000)*1000
+        && Date.parse(consent.validUntil)<=Date.parse(credit.createdAt)+24*60*60_000)) && utc(consent.grantedAt) && utc(consent.validUntil) &&
+    consent.grantedAt<=at && consent.validUntil>at;
 }
 
 const pesos=new Intl.NumberFormat("es-CO",{style:"currency",currency:"COP",maximumFractionDigits:2});
@@ -58,15 +70,34 @@ const colombiaDate=new Intl.DateTimeFormat("es-CO",{day:"numeric",month:"long",y
 function sourceFingerprint(source:NativeWelcomePlanSource,planDigest:string){
   return digest(JSON.stringify({scopeRef:source.scopeRef,ownerApprovedAt:source.ownerApprovedAt,cutoverAt:source.cutoverAt,credit:source.credit,contact:source.contact,consent:source.consent,planDigest}));
 }
-function officialPlanDigest(source:NativeWelcomePlanSource,official:ReturnType<typeof buildCreditPaymentPlan>){
-  return digest(JSON.stringify({currency:"COP",frequency:source.plan.frecuenciaPago,revisionRef:source.plan.revisionRef,installments:official.installments}));
+function officialPlanDigest(source:NativeWelcomePermissionSource,official:ReturnType<typeof buildCreditPaymentPlan>,template:WelcomePlanTemplate){
+  const plan=source.plan;
+  const summary=template===FINSER_WELCOME_PLAN_V2_TEMPLATE
+    ? {template,initial:plan.cuotaInicial,principal:plan.saldoBaseFinanciado,installment:plan.valorCuota,count:plan.plazoMeses,total:plan.montoCredito} : undefined;
+  return digest(JSON.stringify({currency:"COP",frequency:plan.frecuenciaPago,revisionRef:plan.revisionRef,installments:official.installments,summary}));
+}
+
+function summaryBody(source:NativeWelcomePermissionSource,installments:ReturnType<typeof buildCreditPaymentPlan>["installments"]) {
+  const plan=source.plan;
+  const {cuotaInicial,saldoBaseFinanciado,valorCuota,montoCredito}=plan;
+  if((cuotaInicial!==0 && !money(cuotaInicial)) || !money(saldoBaseFinanciado) || !money(valorCuota) || !money(montoCredito)
+    || saldoBaseFinanciado>montoCredito || installments.length!==plan.plazoMeses || !installments.length) return null;
+  const cents=(value:number)=>Math.round(value*100);
+  const first=installments[0];
+  const scheduled=installments.reduce((sum,item)=>sum+cents(item.valorProgramado),0);
+  if(!Number.isSafeInteger(scheduled) || scheduled!==cents(montoCredito) || first.fechaVencimiento!==plan.fechaPrimerPago || cents(first.valorProgramado)!==cents(valorCuota)
+    || installments.slice(0,-1).some(item=>cents(item.valorProgramado)!==cents(valorCuota))) return null;
+  const cadence=installments.length===1 ? {SEMANAL:"semanal",CATORCENAL:"catorcenal",QUINCENAL:"quincenal",MENSUAL:"mensual"}[plan.frecuenciaPago] : frequencies[plan.frecuenciaPago];
+  const plazo=`${installments.length} ${installments.length===1 ? "cuota" : "cuotas"} ${cadence}`;
+  return [source.credit.customerName,pesos.format(cuotaInicial),pesos.format(saldoBaseFinanciado),pesos.format(valorCuota),plazo,
+    pesos.format(montoCredito),colombiaDate.format(new Date(first.fechaVencimiento+"T12:00:00Z"))];
 }
 
 /** For the institution's transaction guard, compare the current canonical
  * source to the same authority used to render the private PDF. */
 export function validateNativeWelcomePlanAuthority(source:NativeWelcomePlanSource,authority:NativeWelcomePlanAuthority,now:Date){
-  if(!validSource(source,now)||!authority||authority.validUntil<=now.toISOString()||authority.verifiedAt>now.toISOString())return false;
-  const planDigest=officialPlanDigest(source,buildCreditPaymentPlan({...source.plan}));
+  if(!authority||!validSource(source,now,authority.template)||authority.validUntil<=now.toISOString()||authority.verifiedAt>now.toISOString())return false;
+  const planDigest=officialPlanDigest(source,buildCreditPaymentPlan({...source.plan}),authority.template);
   return authority.creditId===source.credit.id&&authority.scopeRef===source.scopeRef&&authority.recipient===source.credit.phone&&
     authority.consentRef===source.consent.reference&&authority.contactRef===source.contact.reference&&authority.planDigest===planDigest&&
     authority.sourceDigest===sourceFingerprint(source,planDigest);
@@ -74,20 +105,23 @@ export function validateNativeWelcomePlanAuthority(source:NativeWelcomePlanSourc
 
 /** Builds the same official canonical plan used by the authenticated PDF route.
  * Only a protected, freshly validated source can produce an in-memory token. */
-export async function prepareNativeWelcomePlan(source:NativeWelcomePlanSource,now:Date,renderPdf?:(input:CreditPaymentPlanPdfInput)=>Promise<Buffer>):Promise<NativeWelcomePlanProof|null>{
-  if(!validSource(source,now))return null;
+export async function prepareNativeWelcomePlan(source:NativeWelcomePlanSource,now:Date,renderPdf?:(input:CreditPaymentPlanPdfInput)=>Promise<Buffer>,
+  template:WelcomePlanTemplate=FINSER_WELCOME_PLAN_TEMPLATE):Promise<NativeWelcomePlanProof|null>{
+  if(template!==FINSER_WELCOME_PLAN_TEMPLATE && template!==FINSER_WELCOME_PLAN_V2_TEMPLATE)return null;
+  if(!validSource(source,now,template))return null;
   const {credit,plan,contact,consent}=source,at=now.toISOString();
   const official=buildCreditPaymentPlan({...plan});
   const installments=official.installments.filter(row=>!row.eliminada);
   if(!installments.length||installments.length>1200||installments.some((row,index)=>!money(row.valorProgramado)||!calendar(row.fechaVencimiento)||index>0&&row.fechaVencimiento<=installments[index-1].fechaVencimiento))return null;
   const first=installments[0];
-  const body=[credit.customerName,String(installments.length),frequencies[plan.frecuenciaPago],pesos.format(first.valorProgramado),colombiaDate.format(new Date(first.fechaVencimiento+"T12:00:00Z"))];
-  if(!body.every(value=>text(value)))return null;
-  const planDigest=officialPlanDigest(source,official);
+  const body=template===FINSER_WELCOME_PLAN_V2_TEMPLATE ? summaryBody(source,installments) :
+    [credit.customerName,String(installments.length),frequencies[plan.frecuenciaPago],pesos.format(first.valorProgramado),colombiaDate.format(new Date(first.fechaVencimiento+"T12:00:00Z"))];
+  if(!body || !body.every(value=>text(value)))return null;
+  const planDigest=officialPlanDigest(source,official,template);
   const validUntil=new Date(Math.min(now.getTime()+proofAgeMs,Date.parse(contact.validUntil),Date.parse(consent.validUntil))).toISOString();
   const authority:NativeWelcomePlanAuthority=Object.freeze({creditId:credit.id,scopeRef:source.scopeRef,operationKey:`bienvenida:credito:${credit.id}`,recipient:credit.phone,planDigest,
     sourceDigest:sourceFingerprint(source,planDigest),
-    contactRef:contact.reference,consentRef:consent.reference,verifiedAt:at,validUntil});
+    contactRef:contact.reference,consentRef:consent.reference,verifiedAt:at,validUntil,template});
   const render=renderPdf??(await import("./credit-payment-plan-pdf")).buildCreditPaymentPlanPdf;
   const file=await render({folio:credit.folio,numeroCreditoVisible:credit.displayNumber,clienteNombre:credit.customerName,clienteDocumento:credit.document,sedeNombre:credit.sede,equipo:credit.equipment,
     fechaGeneracion:new Date(credit.activatedAt),valorCuota:first.valorProgramado,frecuencia:plan.frecuenciaPago,referenciaEfecty:credit.document,convenioEfecty:"113950",plan:official});
@@ -99,13 +133,73 @@ export async function prepareNativeWelcomePlan(source:NativeWelcomePlanSource,no
 
 /** The native sender accepts only an in-process token, exact credit key,
  * recipient and named parameters, and a PDF whose digest still matches. */
-export function nativeWelcomePlanPayload(proof:unknown,input:{operationKey:string;phone:string;body:readonly string[]},now:Date){
+export function nativeWelcomePlanPayload(proof:unknown,input:{operationKey:string;phone:string;body:readonly string[];template?:string},now:Date){
   if(!proof||typeof proof!=="object"||!Number.isFinite(now.getTime()))return null;
   const payload=issued.get(proof);if(!payload)return null;
   const {authority}=payload,at=now.toISOString();
-  if(authority.operationKey!==input.operationKey||authority.recipient!==input.phone.replace(/^\+/,"")||authority.verifiedAt>at||authority.validUntil<=at||
+  if(authority.template!==(input.template??FINSER_WELCOME_PLAN_TEMPLATE)||authority.operationKey!==input.operationKey||authority.recipient!==input.phone.replace(/^\+/,"")||authority.verifiedAt>at||authority.validUntil<=at||
     JSON.stringify(payload.body)!==JSON.stringify(input.body)||digest(payload.pdf)!==payload.documentDigest)return null;
   return {authority,body:[...payload.body],documentDigest:payload.documentDigest,pdf:Buffer.from(payload.pdf),fileName:"plan-pagos.pdf" as const};
+}
+
+export type NativeWelcomePermissionAuthority=Readonly<{
+  creditId:number;operationKey:string;recipient:string;sourceDigest:string;verifiedAt:string;validUntil:string;
+}>;
+export type NativeWelcomePermissionProof=Readonly<{authority:NativeWelcomePermissionAuthority}>;
+const permissions=new WeakMap<NativeWelcomePermissionProof,Readonly<{grant:string;decline:string}>>();
+
+function permissionContextDigest(source:NativeWelcomePermissionSource){
+  const official=buildCreditPaymentPlan(source.plan);
+  const steps=official.installments.filter(row=>!row.eliminada);
+  if(steps.some((r,i)=>!money(r.valorProgramado)||!calendar(r.fechaVencimiento)||(i>0 && r.fechaVencimiento<=steps[i-1].fechaVencimiento)) ||
+    !summaryBody(source,steps))return null;
+  const {plan,contact}=source;
+  return digest(JSON.stringify({operation:"request-plan-once",scopeRef:source.scopeRef,ownerApprovedAt:source.ownerApprovedAt,
+    cutoverAt:source.cutoverAt,credit:source.credit,contactRef:contact.reference,contactVerifiedAt:contact.verifiedAt,
+    financialRevision:plan.revisionRef,initial:plan.cuotaInicial,principal:plan.saldoBaseFinanciado,total:plan.montoCredito,
+    installment:plan.valorCuota,frequency:plan.frecuenciaPago,count:plan.plazoMeses,first:plan.fechaPrimerPago,
+    schedule:steps.map(row=>[row.numero,row.fechaVencimiento,row.valorProgramado,row.valorAbonado])}));
+}
+function permissionFingerprint(source:NativeWelcomePermissionSource,now:Date){
+  return validContactAndTerms(source,now) && !("consent" in source) && now.getTime()-Date.parse(source.credit.createdAt)<15*60_000
+    ? permissionContextDigest(source) : null;
+}
+export function welcomePermissionReservationFingerprint(phone:string,sourceDigest:string,buttons:Readonly<{grant:string;decline:string}>){
+  return digest(JSON.stringify({provider:"meta",...META_AUTOMATION_SCOPE,template:FINSER_WELCOME_PERMISSION_TEMPLATE,language:"es",
+    phone,body:[],image:null,permissionSource:sourceDigest,buttons:{grant:buttons.grant,decline:buttons.decline}}));
+}
+export function matchesWelcomePermissionReservation(source:NativeWelcomePermissionSource,fingerprint:string,env:MetaAutomationEnv){
+  const sourceDigest=permissionContextDigest(source),phone=source.credit.phone;
+  const buttons=welcomePermissionButtons({operationKey:`bienvenida:permiso:credito:${source.credit.id}`,phone},env);
+  return !!sourceDigest && !!buttons && fingerprint===welcomePermissionReservationFingerprint(phone,sourceDigest,{grant:buttons.yes,decline:buttons.no});
+}
+
+/** This authority permits a single contact-only prompt. It cannot produce or release a PDF. */
+export function prepareNativeWelcomePermission(source:NativeWelcomePermissionSource,now:Date,env:MetaAutomationEnv):NativeWelcomePermissionProof|null{
+  const sourceDigest=permissionFingerprint(source,now);
+  if(!sourceDigest)return null;
+  const creditId=source.credit.id,operationKey=`bienvenida:permiso:credito:${creditId}`,recipient=source.credit.phone;
+  const buttons=welcomePermissionButtons({operationKey,phone:recipient},env);
+  if(!buttons || !buttons.yes || !buttons.no || buttons.yes===buttons.no)return null;
+  const validUntil=new Date(Math.min(now.getTime()+proofAgeMs,Date.parse(source.contact.validUntil),Date.parse(source.credit.createdAt)+15*60_000)).toISOString();
+  if(validUntil<=now.toISOString())return null;
+  const proof=Object.freeze({authority:Object.freeze({creditId,operationKey,recipient,sourceDigest,verifiedAt:now.toISOString(),validUntil})});
+  permissions.set(proof,Object.freeze({grant:buttons.yes,decline:buttons.no}));
+  return proof;
+}
+
+export function validateNativeWelcomePermission(source:NativeWelcomePermissionSource,proof:NativeWelcomePermissionProof,now:Date){
+  return Number.isFinite(now.getTime()) && permissions.has(proof) && proof.authority.validUntil>now.toISOString() && proof.authority.verifiedAt<=now.toISOString()
+    && proof.authority.sourceDigest===permissionFingerprint(source,now);
+}
+
+export function nativeWelcomePermissionPayload(proof:unknown,input:{operationKey:string;phone:string;body:readonly string[];template:string},now:Date){
+  if(!proof || typeof proof!=="object" || !Number.isFinite(now.getTime()))return null;
+  const token=proof as NativeWelcomePermissionProof,buttons=permissions.get(token);
+  if(!buttons || input.template!==FINSER_WELCOME_PERMISSION_TEMPLATE || !Array.isArray(input.body) || input.body.length!==0 ||
+    token.authority.operationKey!==input.operationKey || token.authority.recipient!==input.phone.replace(/^\+/,"") ||
+    token.authority.verifiedAt>now.toISOString() || token.authority.validUntil<=now.toISOString())return null;
+  return {authority:token.authority,buttons};
 }
 
 type NativePlanPorts={
@@ -120,19 +214,20 @@ type NativePlanPorts={
 
 /** New opt-in path. The present sendDaptaWelcome contract is unchanged and
  * never invokes this function without a separately installed authority source. */
-export async function sendNativeWelcomePlan(creditId:number,ports:NativePlanPorts,options:MetaAutomationOptions & {env?:MetaAutomationEnv} = {}):Promise<MetaAutomationResult>{
+export async function sendNativeWelcomePlan(creditId:number,ports:NativePlanPorts,options:MetaAutomationOptions & {env?:MetaAutomationEnv;template?:WelcomePlanTemplate} = {}):Promise<MetaAutomationResult>{
   const env=options.env??process.env;
-  if(!isMetaAutomationConfigured(env,FINSER_WELCOME_PLAN_TEMPLATE))return {status:"failed",code:"WELCOME_PLAN_DISABLED"};
+  const template=options.template??FINSER_WELCOME_PLAN_TEMPLATE;
+  if(!isMetaAutomationConfigured(env,template))return {status:"failed",code:"WELCOME_PLAN_DISABLED"};
   if(!Number.isSafeInteger(creditId)||creditId<1)return {status:"failed",code:"WELCOME_PLAN_INVALID_CREDIT"};
   const operationKey=`bienvenida:credito:${creditId}`;
   try{
     if(await ports.existingReservation(operationKey)!=="absent")return {status:"unknown",code:"WELCOME_PLAN_EXISTING_RESERVATION"};
     const source=await ports.loadSource(creditId),now=new Date(options.now?.()??Date.now());
     if(source?.credit.id!==creditId)return {status:"failed",code:"WELCOME_PLAN_AUTHORITY_UNAVAILABLE"};
-    const proof=await prepareNativeWelcomePlan(source,now);if(!proof)return {status:"failed",code:"WELCOME_PLAN_AUTHORITY_UNAVAILABLE"};
+    const proof=await prepareNativeWelcomePlan(source,now,undefined,template);if(!proof)return {status:"failed",code:"WELCOME_PLAN_AUTHORITY_UNAVAILABLE"};
     const payload=issued.get(proof)!;
     const {sendWhatsAppAutomationTemplate}=await import("./whatsapp-automation-meta");
-    return sendWhatsAppAutomationTemplate({operationKey,template:FINSER_WELCOME_PLAN_TEMPLATE,phone:payload.authority.recipient,body:[...payload.body],welcomePlanProof:proof},{...options,env,
+    return sendWhatsAppAutomationTemplate({operationKey,template,phone:payload.authority.recipient,body:[...payload.body],welcomePlanProof:proof},{...options,env,
       withSendGuard:send=>ports.withAuthoritativeGuard(payload.authority,send)});
   }catch{return {status:"failed",code:"WELCOME_PLAN_AUTHORITY_UNAVAILABLE"};}
 }

@@ -5,8 +5,12 @@ import { getAucoEvidenceForCredit } from "./auco/evidence";
 import { readInitialAucoCreditDocument } from "./auco/credit-close";
 import { openReceipt, type Row } from "./auco/record";
 import { normalizeColombianMobile } from "./dapta-welcome";
-import { META_AUTOMATION_SCOPE, type MetaAutomationEnv } from "./whatsapp-automation-meta-config";
-import { sendNativeWelcomePlan, validateNativeWelcomePlanAuthority, type NativeWelcomePlanAuthority, type NativeWelcomePlanSource } from "./finser-native-welcome-plan";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
+import { matchesWelcomePermissionReservation, prepareNativeWelcomePermission, sendNativeWelcomePlan, validateNativeWelcomePermission, validateNativeWelcomePlanAuthority,
+  type NativeWelcomePermissionSource, type NativeWelcomePlanAuthority, type NativeWelcomePlanSource } from "./finser-native-welcome-plan";
+import { loadVerifiedWelcomePermission } from "./finser-native-welcome-permission";
+import { isCreditReminderOptedOut } from "./credit-reminder-opt-out";
+import { readFinancingTermsSeal } from "./credit-amortization-contract";
 
 export const WELCOME_WHATSAPP_OPT_IN = "AUTORIZO A FINSER PAY A ENVIARME POR WHATSAPP MI PLAN DE PAGOS Y LOS AVISOS DE MI CRÉDITO";
 const WELCOME_WINDOW_MS = 15 * 60_000;
@@ -23,6 +27,7 @@ type Credit = {
   imei: string; deviceUid: string; referenciaEquipo: string | null; sede: string; createdAt: Date;
   contratoAceptadoAt: Date | null; pagareAceptadoAt: Date | null; estado: string; deliverableReady: boolean;
   contratoSnapshot: unknown; planCapitalVigente: unknown; montoCredito: number; valorCuota: number;
+  cuotaInicial:number|null; saldoBaseFinanciado:number|null;
   plazoMeses: number | null; frecuenciaPago: NativeWelcomePlanSource["plan"]["frecuenciaPago"];
   fechaPrimerPago: Date | null; fechaProximoPago: Date | null; pazYSalvoEmitidoAt: Date | null; visibleNumber: string;
 };
@@ -51,75 +56,187 @@ async function control(db: WelcomeDb, env: MetaAutomationEnv, lock: boolean): Pr
   return rows.length === 1 && /^[a-f0-9]{64}$/.test(rows[0].approval) ? rows[0] : null;
 }
 
-async function loadSource(db: WelcomeDb, creditId: number, now: Date, env: MetaAutomationEnv, lock = false): Promise<NativeWelcomePlanSource | null> {
+type HoldReason = "control_unavailable" | "credit_not_ready" | "outside_new_credit_window" | "contact_unverified" | "formalization_unverified" |
+  "conversation_unverified" | "servicing_opt_in_missing" | "contact_opted_out" | "contract_terms_mismatch" | "source_read_failed";
+type WelcomePurpose="origination"|"after-permission";
+type SourceObservation={primary:NativeWelcomePermissionSource;consent:NativeWelcomePlanSource["consent"]|null};
+
+// FINSER persists the sum of the installments under saldoFinanciado in this contract snapshot.
+export function welcomeContractTermsMatch(credit:Pick<Credit,"contratoSnapshot"|"cuotaInicial"|"saldoBaseFinanciado"|"valorCuota"|"montoCredito"|"plazoMeses"|"frecuenciaPago"|"fechaPrimerPago">) {
+  const snapshot=credit.contratoSnapshot;
+  if(!snapshot || typeof snapshot!=="object" || !("financiero" in snapshot) || !snapshot.financiero || typeof snapshot.financiero!=="object")return false;
+  const terms=snapshot.financiero as Record<string,unknown>;
+  const signed=readFinancingTermsSeal(terms.selloFinanciero)?.snapshot;
+  if(!signed)return false;
+  const matches=(value:unknown,current:number|null)=>typeof value==="number" && Number.isFinite(value) && value===current;
+  const sameAmount=(value:unknown,current:number|null)=>typeof value==="string" && /^[0-9]+(?:[.][0-9]{1,6})?$/.test(value)
+    && typeof current==="number" && Number.isSafeInteger(Math.round(current*100)) && Math.round(Number(value)*100)===Math.round(current*100);
+  return matches(terms.cuotaInicial,credit.cuotaInicial) && matches(terms.saldoBaseFinanciado,credit.saldoBaseFinanciado)
+    && matches(terms.valorCuota,credit.valorCuota) && matches(terms.saldoFinanciado,credit.montoCredito)
+    && matches(terms.cuotas,credit.plazoMeses) && terms.frecuenciaPago===credit.frecuenciaPago
+    && typeof terms.fechaPrimerPago==="string" && terms.fechaPrimerPago===iso(credit.fechaPrimerPago)
+    && sameAmount(signed.cuotaInicial,credit.cuotaInicial) && sameAmount(signed.valorFinanciado,credit.saldoBaseFinanciado)
+    && sameAmount(signed.cuotaPactada??signed.cuotaTotalExacta,credit.valorCuota) && sameAmount(signed.totalPagar,credit.montoCredito)
+    && signed.numeroCuotas===credit.plazoMeses && signed.frecuenciaPago===credit.frecuenciaPago && signed.fechaPrimerPago===calendar(credit.fechaPrimerPago);
+}
+
+async function loadSource(db: WelcomeDb, creditId: number, now: Date, env: MetaAutomationEnv, template:WelcomePlanTemplate, lock = false,
+  onHold?:(reason:HoldReason)=>void,purpose:WelcomePurpose="origination"): Promise<SourceObservation | null> {
+  const held=(reason:HoldReason)=>{onHold?.(reason);return null};
+  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && env.DAPTA_BIENVENIDA_ENABLED!=="true")return held("control_unavailable");
   const owner = await control(db, env, lock);
-  if (!owner) return null;
+  if (!owner) return held("control_unavailable");
   const [credit] = await db.$queryRawUnsafe<Credit[]>(`SELECT c.id,c.folio,c."clienteNombre",c."clienteDocumento",c."clienteTelefono",
     c.imei,c."deviceUid",c."referenciaEquipo",s.nombre AS sede,c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt",c.estado,c."deliverableReady",
-    c."contratoSnapshot",c."planCapitalVigente",c."montoCredito",c."valorCuota",c."plazoMeses",c."frecuenciaPago",c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",
+    c."contratoSnapshot",c."planCapitalVigente",c."montoCredito",c."cuotaInicial",c."saldoBaseFinanciado",c."valorCuota",c."plazoMeses",c."frecuenciaPago",c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",
     coalesce(nullif(btrim(r."numeroCredito"),''),c.folio) AS "visibleNumber" FROM public."Credito" c JOIN public."Sede" s ON s.id=c."sedeId"
     LEFT JOIN public."CreditSadminRegistration" r ON r."creditoId"=c.id AND r."numeroCreditoConfirmado"=true
     WHERE c.id=$1 ${lock ? "FOR UPDATE OF c" : ""}`, creditId);
-  if (!credit || credit.estado !== "ENTREGABLE" || !credit.deliverableReady || credit.pazYSalvoEmitidoAt || !credit.clienteDocumento || !credit.fechaPrimerPago || !credit.plazoMeses) return null;
+  if (!credit || credit.estado !== "ENTREGABLE" || !credit.deliverableReady || credit.pazYSalvoEmitidoAt || !credit.clienteDocumento || !credit.fechaPrimerPago || !credit.plazoMeses) return held("credit_not_ready");
+  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && !welcomeContractTermsMatch(credit))return held("contract_terms_mismatch");
   const createdAt = iso(credit.createdAt), pausedAt = iso(owner.pausedAt), contractAt = iso(credit.contratoAceptadoAt), pagareAt = iso(credit.pagareAceptadoAt);
-  if (!createdAt || !pausedAt || !contractAt || !pagareAt || createdAt < pausedAt || now.getTime() - Date.parse(createdAt) > WELCOME_WINDOW_MS || Date.parse(createdAt) > now.getTime()) return null;
+  const window=purpose==="after-permission" && template===FINSER_WELCOME_PLAN_V2_TEMPLATE ? 24*60*60_000 : WELCOME_WINDOW_MS;
+  if (!createdAt || !pausedAt || !contractAt || !pagareAt || createdAt < pausedAt || now.getTime() - Date.parse(createdAt) >= window || Date.parse(createdAt) > now.getTime()) return held("outside_new_credit_window");
   const phone = normalizeColombianMobile(credit.clienteTelefono);
-  if (!phone) return null;
+  if (!phone) return held("contact_unverified");
 
   // The current official AUCO receipt binds the signed identity, credit and
   // actually approved WhatsApp contact. A phone typed by a seller is insufficient.
   const [row] = await db.$queryRawUnsafe<Row[]>(`SELECT * FROM public."AucoFactoryProcess" WHERE "creditoId"=$1 AND state='SIGNED' ${lock ? "FOR SHARE" : ""}`, creditId);
-  if (!row || !await readInitialAucoCreditDocument(credit, db)) return null;
+  if (!row || !await readInitialAucoCreditDocument(credit, db)) return held("formalization_unverified");
   const evidence = await getAucoEvidenceForCredit(creditId, db);
   const receipt = openReceipt(row);
   if (!evidence?.identityApproved || evidence.channel !== "whatsapp" || !evidence.identityApprovedAt || !evidence.completedAt ||
-    normalizeColombianMobile(receipt.destination?.phone ?? receipt.phone) !== phone || evidence.documentNumber !== credit.clienteDocumento || evidence.processUuid !== row.processUuid) return null;
+    normalizeColombianMobile(receipt.destination?.phone ?? receipt.phone) !== phone || evidence.documentNumber !== credit.clienteDocumento || evidence.processUuid !== row.processUuid) return held("contact_unverified");
 
   // Do not reuse a later inbound or an older grant across a new recipient.
   // The exact latest inbound must be an explicit opt-in from the bound Meta
   // contact. Any newer inbound makes this particular evidence insufficient.
-  const conversations = await db.$queryRawUnsafe<{ id: string }[]>(`SELECT c.id FROM public."AttentionConversation" c
+  const conversations = await db.$queryRawUnsafe<{ id: string; matches:boolean }[]>(`SELECT c.id,
+    (c.phone='+'||$3 AND c."metaManaged"=true AND c.channel='whatsapp' AND (c."linkedCreditId" IS NULL OR c."linkedCreditId"=$4)) AS matches
+    FROM public."AttentionConversation" c
     JOIN public."AttentionMetaBinding" b ON b."conversationId"=c.id
-    WHERE b."phoneNumberId"=$1 AND b."wabaId"=$2 AND b."contactId"=$3 AND c.phone='+'||$3 AND c."metaManaged"=true AND c.channel='whatsapp'
-    AND (c."linkedCreditId" IS NULL OR c."linkedCreditId"=$4) ${lock ? "FOR UPDATE OF c" : ""}`, META_AUTOMATION_SCOPE.phoneNumberId, META_AUTOMATION_SCOPE.wabaId, phone, creditId);
-  if (conversations.length !== 1) return null;
-  const messages = await db.$queryRawUnsafe<Grant[]>(`SELECT id AS "messageId","conversationId","metaWamid","sentAt",text,direction,"metaPhoneNumberId" FROM public."AttentionMessage"
+    WHERE b."phoneNumberId"=$1 AND b."wabaId"=$2 AND b."contactId"=$3
+    ${lock ? "FOR UPDATE OF c" : ""}`, META_AUTOMATION_SCOPE.phoneNumberId, META_AUTOMATION_SCOPE.wabaId, phone, creditId);
+  if(conversations.length>1 || (conversations.length===1 && !conversations[0].matches) ||
+    (!conversations.length && (template!==FINSER_WELCOME_PLAN_V2_TEMPLATE || purpose==="after-permission")))return held("conversation_unverified");
+  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && await isCreditReminderOptedOut(phone,credit.clienteDocumento,db))return held("contact_opted_out");
+  const messages = !conversations.length ? [] : await db.$queryRawUnsafe<Grant[]>(`SELECT id AS "messageId","conversationId","metaWamid","sentAt",text,direction,"metaPhoneNumberId" FROM public."AttentionMessage"
     WHERE "conversationId"=$1::uuid AND direction='inbound' ORDER BY "sentAt" DESC,id DESC LIMIT 2`, conversations[0].id);
-  const grantedAt = validWelcomeWhatsAppGrant(messages, createdAt, pausedAt, now);
-  if (!grantedAt) return null;
-  const grant = messages[0];
+  const expires=Date.parse(createdAt)+window;
+  let permission:{reference:string;grantedAt:string;validUntil:string;reservationFingerprint?:string}|null=null;
+  if(purpose==="after-permission"){
+    if(template!==FINSER_WELCOME_PLAN_V2_TEMPLATE)return held("servicing_opt_in_missing");
+    permission=await loadVerifiedWelcomePermission(db,{creditId,phone,createdAt,now,lock,env});
+    // Meta timestamps are whole seconds. The verified reply references this exact, later-issued prompt WAMID.
+    if(!permission || !Number.isFinite(Date.parse(permission.grantedAt)) || Date.parse(permission.grantedAt)<Math.floor(Date.parse(createdAt)/1000)*1000 || permission.grantedAt>now.toISOString()
+      || !Number.isFinite(Date.parse(permission.validUntil)) || Date.parse(permission.validUntil)<=now.getTime())return held("servicing_opt_in_missing");
+  } else {
+    const grantedAt=validWelcomeWhatsAppGrant(messages,createdAt,pausedAt,now);
+    if(grantedAt)permission={reference:hash({id:messages[0].messageId,wamid:messages[0].metaWamid,conversationId:messages[0].conversationId}),grantedAt,
+      validUntil:new Date(Math.min(Date.parse(grantedAt)+OPT_IN_WINDOW_MS,expires)).toISOString()};
+    if(!permission && template!==FINSER_WELCOME_PLAN_V2_TEMPLATE)return held("servicing_opt_in_missing");
+    // An explicit refusal is not a missing grant. A recent unrelated turn must never trigger another prompt for this credit.
+    if(!permission && messages.some(m=>/^(?:stop|no[,. ]*gracias|no (?:autorizo|enviar mensajes|me (?:escriban|contacten)|quiero (?:mensajes|el plan)))[.! ]*$/i.test(m.text.trim())))
+      return held("contact_opted_out");
+  }
 
   const payments = await db.$queryRawUnsafe<{ valor: number; fechaAbono: Date }[]>(`SELECT valor,"fechaAbono" FROM public."CreditoAbono" WHERE "creditoId"=$1 AND estado<>'ANULADO' ORDER BY "fechaAbono",id`, creditId);
   const revisionRef = hash({ capital: credit.planCapitalVigente, payments, cuota: credit.valorCuota, first: credit.fechaPrimerPago, next: credit.fechaProximoPago, owner: owner.revision, approval: owner.approval });
-  const validUntil = new Date(Math.min(Date.parse(grantedAt) + OPT_IN_WINDOW_MS, Date.parse(createdAt) + WELCOME_WINDOW_MS)).toISOString();
-  return {
+  const validUntil = new Date(Math.min(permission ? Date.parse(permission.validUntil) : expires,expires)).toISOString();
+  const primary:NativeWelcomePermissionSource = {
     scopeRef: owner.scopeRef, exclusiveWelcomeAuthority: true, ownerApprovedAt: pausedAt, cutoverAt: pausedAt,
     credit: { id: credit.id, folio: credit.folio, displayNumber: credit.visibleNumber, customerName: credit.clienteNombre, document: credit.clienteDocumento,
       phone, sede: credit.sede, equipment: credit.referenciaEquipo || credit.imei, createdAt, activatedAt: createdAt, formalizationVerifiedAt: evidence.completedAt.toISOString(),
       contractAcceptedAt: contractAt, pagareAcceptedAt: pagareAt, state: "ENTREGABLE", deliverableReady: true, origin: "individual-new-origination" },
     contact: { reference: hash({ process: row.processUuid, revision: row.revision, phone }), creditId, phone, verifiedAt: evidence.identityApprovedAt.toISOString(), validUntil, verified: true },
-    consent: { reference: hash({ id: grant.messageId, wamid: grant.metaWamid, conversationId: grant.conversationId }), creditId, phone, grantedAt, validUntil, channel: "whatsapp", purpose: "credit-welcome-and-servicing", revoked: false },
     plan: { planCapitalVigente: credit.planCapitalVigente, montoCredito: Number(credit.montoCredito), valorCuota: Number(credit.valorCuota), plazoMeses: credit.plazoMeses,
+      cuotaInicial:credit.cuotaInicial,saldoBaseFinanciado:credit.saldoBaseFinanciado,
       frecuenciaPago: credit.frecuenciaPago, fechaPrimerPago: calendar(credit.fechaPrimerPago)!, fechaProximoPago: calendar(credit.fechaProximoPago),
       abonos: payments.map(row => ({ valor: Number(row.valor), fechaAbono: row.fechaAbono })), today: new Date(now.getTime() - 5 * 3_600_000).toISOString().slice(0, 10), settled: false, revisionRef },
   };
+  if(purpose==="after-permission" && (!permission?.reservationFingerprint ||
+    !matchesWelcomePermissionReservation(primary,permission.reservationFingerprint,env)))return held("contract_terms_mismatch");
+  return {primary,consent:permission ? {reference:permission.reference,creditId,phone,grantedAt:permission.grantedAt,validUntil,
+    channel:"whatsapp",purpose:purpose==="after-permission" ? "send-current-credit-plan-once" : "credit-welcome-and-servicing",revoked:false} : null};
 }
 
-export async function tryNativeCreditWelcome(creditId: number, env: MetaAutomationEnv, fetcher?: typeof fetch, database?: WelcomeDatabase): Promise<"unavailable" | "accepted" | "failed" | "unknown"> {
-  const db = database ?? (await import("./prisma")).default;
+type WelcomeResult="unavailable"|"permission_requested"|"accepted"|"failed"|"unknown";
+
+async function priorPermission(db:WelcomeDb,creditId:number,phone:string){
+  const [row]=await db.$queryRawUnsafe<{operationKey:string;confirmed:boolean}[]>(`SELECT "operationKey",
+    ("templateName"=$3 AND provider='meta' AND "phoneNumberId"=$4 AND "wabaId"=$5 AND "contactId"=$6 AND
+     "sendStartedAt" IS NOT NULL AND "acceptedAt" IS NOT NULL AND wamid~'^wamid[.][A-Za-z0-9_+/=.-]+$'
+     AND status IN ('accepted','sent','delivered','read')) AS confirmed
+    FROM public."WhatsAppAutomationMetaOutbox" WHERE "operationKey" IN ($1,$2)
+    ORDER BY ("operationKey"=$1) DESC LIMIT 1`,`bienvenida:credito:${creditId}`,`bienvenida:permiso:credito:${creditId}`,
+    FINSER_WELCOME_PERMISSION_TEMPLATE,META_AUTOMATION_SCOPE.phoneNumberId,META_AUTOMATION_SCOPE.wabaId,phone);
+  return row ? row.confirmed && row.operationKey===`bienvenida:permiso:credito:${creditId}` ? "permission_requested" : "unknown" : null;
+}
+
+export async function tryNativeWelcomePermission(creditId:number,env:MetaAutomationEnv,fetcher?:typeof fetch,database?:WelcomeDatabase):Promise<WelcomeResult>{
+  if(!Number.isSafeInteger(creditId) || creditId<1 || env.DAPTA_BIENVENIDA_ENABLED!=="true" || !env.DAPTA_ATTENTION_AGENT_CHANNEL_ID ||
+    !isMetaAutomationConfigured(env,FINSER_WELCOME_PERMISSION_TEMPLATE))return "unavailable";
+  const db=database??(await import("./prisma")).default;
+  const get=(port:WelcomeDb,lock=false)=>loadSource(port,creditId,new Date(),env,FINSER_WELCOME_PLAN_V2_TEMPLATE,lock);
+  try{
+    const source=await get(db);
+    if(!source || source.consent)return "unavailable";
+    const {phone}=source.primary.credit;
+    const prior=await priorPermission(db,creditId,phone);
+    if(prior)return prior;
+    const proof=prepareNativeWelcomePermission(source.primary,new Date(),env);
+    if(!proof)return "unavailable";
+    const {sendWhatsAppAutomationTemplate}=await import("./whatsapp-automation-meta");
+    const result=await sendWhatsAppAutomationTemplate({operationKey:proof.authority.operationKey,template:FINSER_WELCOME_PERMISSION_TEMPLATE,phone,
+      body:[],welcomePermissionProof:proof},{env,fetcher,database:db,withSendGuard:send=>db.$transaction(async tx=>{
+      const planKey=`bienvenida:credito:${creditId}`;
+      await tx.$queryRawUnsafe("SELECT set_config('lock_timeout','3000ms',true)");
+      await tx.$queryRawUnsafe("SELECT pg_advisory_xact_lock(hashtextextended($1,0))::text",'attention:automation:'+planKey);
+      const fresh=await get(tx,true);
+      if(!fresh || fresh.consent || !validateNativeWelcomePermission(fresh.primary,proof,new Date()))throw Error("WELCOME_PERMISSION_RETAINED");
+      const [ready]=await tx.$queryRawUnsafe<{ok:boolean}[]>(`SELECT EXISTS(SELECT FROM public."WhatsAppAutomationMetaOutbox" p
+        WHERE p."operationKey"=$1 AND p."templateName"=$2 AND p.provider='meta' AND p."contactId"=$3 AND p."phoneNumberId"=$4 AND p."wabaId"=$5
+        AND p.status='sending' AND p."sendStartedAt" IS NOT NULL AND p.wamid IS NULL)
+        AND NOT EXISTS(SELECT FROM public."WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$6) AS ok`,proof.authority.operationKey,
+        FINSER_WELCOME_PERMISSION_TEMPLATE,phone,META_AUTOMATION_SCOPE.phoneNumberId,META_AUTOMATION_SCOPE.wabaId,planKey);
+      if(!ready?.ok)throw Error("WELCOME_PERMISSION_RETAINED");
+      return send();
+    },{isolationLevel:"ReadCommitted",timeout:30_000,maxWait:5_000})});
+    return result.status==="accepted" ? "permission_requested" : result.status;
+  }catch{return "unknown"}
+}
+
+export async function tryNativeCreditWelcome(creditId: number, env: MetaAutomationEnv, fetcher?: typeof fetch, database?: WelcomeDatabase,
+  template:WelcomePlanTemplate=FINSER_WELCOME_PLAN_TEMPLATE,purpose:WelcomePurpose="origination"): Promise<WelcomeResult> {
   // A missing source leaves the preexisting welcome policy in place. Once the
   // new provider flow is selected, propagation of its outcome is final.
-  const source = await loadSource(db, creditId, new Date(), env).catch(() => null);
+  const onHold=template===FINSER_WELCOME_PLAN_V2_TEMPLATE
+    ? (reason:HoldReason)=>console.info("[finser-welcome-plan] Held",{reason}) : undefined;
+  if(!env.DAPTA_ATTENTION_AGENT_CHANNEL_ID){onHold?.("control_unavailable");return "unavailable"}
+  if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && (env.DAPTA_BIENVENIDA_ENABLED!=="true" || !isMetaAutomationConfigured(env,template)))return "unavailable";
+  const db = database ?? (await import("./prisma")).default;
+  const get=(port:WelcomeDb,lock=false)=>loadSource(port,creditId,new Date(),env,template,lock,onHold,purpose);
+  const source = await get(db).catch(() => {onHold?.("source_read_failed");return null});
   if (!source) return "unavailable";
+  if (!source.consent) {
+    onHold?.("servicing_opt_in_missing");
+    if(template===FINSER_WELCOME_PLAN_V2_TEMPLATE && purpose==="origination")return tryNativeWelcomePermission(creditId,env,fetcher,db);
+    return "unavailable";
+  }
   const result = await sendNativeWelcomePlan(creditId, {
     existingReservation: async (key) => (await db.$queryRawUnsafe<{ id: string }[]>(`SELECT id FROM public."WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$1 LIMIT 1`, key)).length ? "existing" : "absent",
-    loadSource: (id) => loadSource(db, id, new Date(), env),
+    loadSource: async (id) => {
+      if(id!==creditId)return null;
+      const observation=await get(db);
+      return observation?.consent ? {...observation.primary,consent:observation.consent} : null;
+    },
     withAuthoritativeGuard: <T>(authority: NativeWelcomePlanAuthority, send: () => Promise<T>) => db.$transaction(async tx => {
       await tx.$queryRawUnsafe(`SELECT set_config('lock_timeout','3000ms',true)`);
-      const fresh = await loadSource(tx, authority.creditId, new Date(), env, true);
-      if (!fresh || !validateNativeWelcomePlanAuthority(fresh, authority, new Date())) throw new Error("WELCOME_PLAN_AUTHORITY_REVOKED");
+      const fresh = await get(tx,true);
+      if (!fresh?.consent || !validateNativeWelcomePlanAuthority({...fresh.primary,consent:fresh.consent}, authority, new Date())) throw new Error("WELCOME_PLAN_AUTHORITY_REVOKED");
       return send();
     }, { isolationLevel: "ReadCommitted", timeout: 30_000, maxWait: 5_000 }),
-  }, { env, fetcher, database: db });
+  }, { env, fetcher, database: db,template });
   return result.status;
 }

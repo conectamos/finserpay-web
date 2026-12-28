@@ -6,6 +6,7 @@ import {collectionsAccountSummary} from './account-summary'
 import {saraPublicRecovery} from './public-copy'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
+import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
 
 export const livePath='/api/mfin/collections/live'
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
@@ -212,7 +213,12 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     const rollback=match&&await controlProbe.verify()
     let welcome=false
     if(match&&env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED==='true'&&env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED==='true')try{
-      welcome=(await (await import('@/lib/whatsapp-automation-meta')).verifyWhatsAppAutomationTemplateReady('finser_bienvenida_plan_v1',{env})).ready
+      const template=selectedWelcomePlanTemplate(env)
+      if(template){
+        const {verifyWhatsAppAutomationTemplateReady}=await import('@/lib/whatsapp-automation-meta')
+        const plan=await verifyWhatsAppAutomationTemplateReady(template,{env})
+        welcome=plan.ready&&(template!==FINSER_WELCOME_PLAN_V2_TEMPLATE||(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PERMISSION_TEMPLATE,{env})).ready)
+      }
     }catch{/* unavailable */}
     const mode=dispatch?'live':state?.mode==='shadow'?'shadow':'off',ownerLabel=state?.mode==='live'&&match?'movil-exclusive-confirmed':'diana-or-native',dispatcher=dispatch?'finser-resident':'none'
     return{state,at,heartbeat:heartbeat&&Number.isFinite(heartbeat.getTime())?heartbeat.toISOString():null,mode,ownerLabel,dispatcher,dispatch,identity,match,documents,rollback,welcome,providerVerified}

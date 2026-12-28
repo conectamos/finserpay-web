@@ -57,6 +57,7 @@ export type MetaReply = {
 export type AttentionMetaStorageOptions = { scope: MetaScope; sendingEnabled?: boolean; cutoverConfirmed?: boolean; now?: () => Date;
   onReminderOptOut?: (db: AttentionDb, input: {conversationId:string;message:MetaInboundMessage;scope:MetaScope;boundPhone?:string|null}) => Promise<void | boolean>;
   onPaymentReceiptRequested?: (db: AttentionDb, input: {conversationId:string;message:MetaInboundMessage;scope:MetaScope}) => Promise<void | boolean>;
+  onWelcomePermission?: (db: AttentionDb, input: {conversationId:string;inboundId:string;message:MetaInboundMessage;scope:MetaScope}) => Promise<void | boolean>;
   onPaymentReceiptDelivery?: (db: AttentionDb, event: MetaDeliveryStatus, scope: MetaScope) => Promise<boolean>;
   beforeReplySend?: (db: AttentionDb, actor: AttentionActor, reply: MetaReply) => Promise<void> };
 const transactionOptions = { isolationLevel: "ReadCommitted" as const, timeout: 30000, maxWait: 10000 };
@@ -549,14 +550,16 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             echoesImported++;
             continue;
           }
+          const inboundId=randomUUID();
           await db.$queryRawUnsafe(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId",attachment,"replyToWamid")
-            VALUES($1::uuid,$2::uuid,$3,'inbound',$4,$5::timestamptz,$6,$7,$8::jsonb,$9) RETURNING id`,randomUUID(),conversationId,`meta:${providerId}`,text,sentAt,providerId,scope.phoneNumberId,JSON.stringify(attachment),message.replyToId ? wamid(message.replyToId) : null);
+            VALUES($1::uuid,$2::uuid,$3,'inbound',$4,$5::timestamptz,$6,$7,$8::jsonb,$9) RETURNING id`,inboundId,conversationId,`meta:${providerId}`,text,sentAt,providerId,scope.phoneNumberId,JSON.stringify(attachment),message.replyToId ? wamid(message.replyToId) : null);
           await db.$queryRawUnsafe(`UPDATE "AttentionConversation" SET "metaManaged"=true,phone=COALESCE(phone,$2),
             "metaLastInboundAt"=GREATEST("metaLastInboundAt",$3::timestamptz),"lastContactAt"=GREATEST("lastContactAt",$3::timestamptz),
             status=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN 'pending' ELSE status END,
             "closedAt"=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN NULL ELSE "closedAt" END,
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
+          if(message.welcomePermission)await options.onWelcomePermission?.(db,{conversationId,inboundId,message,scope});
           if(message.type==="text")reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
           if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);

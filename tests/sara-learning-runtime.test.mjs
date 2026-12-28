@@ -176,7 +176,7 @@ test('resident retries a pending daily review after five minutes and a confirmed
  t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
  let ticks=0,reviews=0,release
  const delayed=new Promise(resolve=>{release=resolve})
- const runtime={async tick(){return {accepted:0,observed:0,held:++ticks===1?1:0}},async refreshLearning(){
+ const runtime={async tick(){ticks++;return {accepted:0,observed:0,held:1}},async refreshLearning(){
    reviews++
    if(reviews===2)throw Error('sensitive simulated upstream text')
    if(reviews===4)return delayed
@@ -185,7 +185,7 @@ test('resident retries a pending daily review after five minutes and a confirmed
  const settle=()=>new Promise(resolve=>setImmediate(resolve))
  startCollectionsResidentWorker(()=>runtime)
  await settle()
- assert.deepEqual(timers.map(timer=>timer.ms),[1000]);assert.equal(reviews,0)
+ assert.deepEqual(timers.map(timer=>timer.ms),[1000,5*60_000]);assert.equal(reviews,1)
  timers[0].run();await settle()
  assert.deepEqual(timers.map(timer=>timer.ms),[1000,5*60_000]);assert.equal(reviews,1)
  startCollectionsResidentWorker(()=>runtime)
@@ -205,4 +205,41 @@ test('resident retries a pending daily review after five minutes and a confirmed
  startCollectionsResidentWorker(()=>runtime);await settle()
  timers[4].run();await settle()
  assert.deepEqual(timers.map(timer=>timer.ms),[1000,5*60_000,5*60_000,30*60_000,30*60_000,1000]);assert.equal(reviews,4)
+})
+
+test('welcome permission recovery uses a dedicated 20-second clock and never overlaps dispatch, itself or a new worker',async t=>{
+ const {startCollectionsResidentWorker}=await jiti.import('../lib/integraciones/movil-ai/collections-live/resident.ts')
+ const {META_AUTOMATION_SCOPE,FINSER_WELCOME_PLAN_V2_TEMPLATE}=await jiti.import('../lib/whatsapp-automation-meta-config.ts')
+ const env={NODE_ENV:'production',NEXT_PHASE:'',...environment(false),DAPTA_BIENVENIDA_ENABLED:'true',WHATSAPP_AUTOMATIONS_PROVIDER:'meta',WHATSAPP_GRAPH_API_VERSION:'v25.0',
+   WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',WHATSAPP_ATTENTION_ACCESS_TOKEN:'synthetic-token',
+   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:META_AUTOMATION_SCOPE.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:META_AUTOMATION_SCOPE.wabaId,
+   WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:'true',WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:'true',
+   WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_PLAN_V2_TEMPLATE}
+ const priorState=globalThis.__finserCollectionsResident
+ const prior=Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]))
+ Object.assign(process.env,env);delete globalThis.__finserCollectionsResident
+ t.after(()=>{
+   for(const [key,value] of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value
+   if(priorState)globalThis.__finserCollectionsResident=priorState;else delete globalThis.__finserCollectionsResident
+ })
+ const timers=[]
+ t.mock.method(globalThis,'setInterval',(run,ms)=>{const timer={ms,run,unref(){}};timers.push(timer);return timer})
+ let ticks=0,scans=0,unblock
+ const scanning=new Promise(resolve=>{unblock=resolve})
+ const resume=async()=>{scans++;if(scans===1)await scanning}
+ const runtime=()=>({async tick(){ticks++;return {held:1,observed:0,accepted:0}},async refreshLearning(){throw Error('unexpected review')}})
+ const settle=()=>new Promise(resolve=>setImmediate(resolve))
+ startCollectionsResidentWorker(runtime,resume);await settle()
+ assert.deepEqual(timers.map(t=>t.ms),[1000,20000]);assert.equal(scans,1)
+ timers[1].run();timers[0].run();startCollectionsResidentWorker(runtime,resume);await settle()
+ assert.equal(timers.length,2);assert.equal(scans,1);assert.equal(ticks,2)
+ unblock();await settle();timers[1].run();await settle();assert.equal(scans,2)
+ process.env.DAPTA_BIENVENIDA_ENABLED='false'
+ timers[1].run();await settle();assert.equal(scans,2)
+ process.env.DAPTA_BIENVENIDA_ENABLED='true'
+ delete process.env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE
+ timers[1].run();await settle();assert.equal(scans,2)
+ delete globalThis.__finserCollectionsResident
+ startCollectionsResidentWorker(runtime,resume);timers[1].run();await settle()
+ assert.deepEqual(timers.map(t=>t.ms),[1000,20000,1000]);assert.equal(scans,2)
 })

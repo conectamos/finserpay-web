@@ -12,6 +12,7 @@ import type { readAttentionMetaReply } from "./atencion-meta-http";
 import { compileMetaTemplate, isAttentionCollectionTemplate, parseAttentionTemplateIntent, publicMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import type { AttentionTemplateCatalogue, AttentionTemplateIntent } from "./atencion-template-types";
 import { createAttentionCollectionTemplateStore, type AttentionCollectionReservation } from "./atencion-collection-template-storage";
+import { persistWelcomePermissionDecision } from "./finser-native-welcome-permission";
 
 type Adapter = ReturnType<typeof createMetaAttentionAdapter>;
 type Store = ReturnType<typeof createAttentionMetaStore>;
@@ -239,6 +240,7 @@ export async function attentionMetaRuntime() {
   const store = createAttentionMetaStore(prisma as unknown as AttentionDatabase, { scope,
     sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
     onReminderOptOut: persistAttentionReminderOptOut,
+    onWelcomePermission: persistWelcomePermissionDecision,
     ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
     ...(receipts||appliedReceipts||settlements?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
       !!(await receipts?.applyAttentionPaymentReceiptDelivery(db,event,deliveryScope)

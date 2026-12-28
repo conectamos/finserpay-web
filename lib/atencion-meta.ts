@@ -8,6 +8,7 @@ import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
 import { isMetaBusinessUserId, isMetaRecipient, metaRecipientPhone } from "./atencion-meta-identity";
 import { createAttentionMetaVerificationCache, sharedAttentionMetaVerificationCache, type AttentionVerifiedMetaConnection } from "./atencion-meta-verification-cache";
 import { createMetaRateLimitGuard, isMetaRateLimitResponse, MetaRateLimitError } from "./whatsapp-meta-rate-limit";
+import { parseWelcomePermissionButton } from "./finser-native-welcome-permission";
 
 // Dedicated Attention credentials. Never fall back to OTP or settlement tokens.
 // Meta contracts: https://www.postman.com/meta/whatsapp-business-platform
@@ -25,6 +26,7 @@ export type MetaInboundMessage = {
   userId?: string | null; username?: string | null;
   type: "text" | MetaMediaKind; text?: string; replyToId?: string;
   paymentReceiptRequested?: true;
+  welcomePermission?: {decision:"granted"|"declined";payload:string};
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
 };
 /** A message sent from the business app, not a customer message or a CRM actor. */
@@ -183,7 +185,7 @@ function mediaHash(value: unknown): string | undefined {
 function paymentReceiptLabel(text: string | undefined) {
   return typeof text==="string"&&text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase()==="YA REALICE EL PAGO";
 }
-function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested"> | null {
+function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested" | "welcomePermission"> | null {
   const context = WAMID.test(str(dict(message.context).id)) ? { replyToId: str(dict(message.context).id) } : {};
   if (message.type === "text") {
     const text = safeText(dict(message.text).body, 16_000);
@@ -197,7 +199,9 @@ function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text"
       : ["button_reply","list_reply"].includes(kind) ? dict(interactive[kind]).title : undefined;
     const text=safeText(label,4096);
     const paymentReceiptRequested=(message.type==="button"||kind==="button_reply")&&paymentReceiptLabel(text);
-    return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{})} : null;
+    const payload=message.type==="button" ? dict(message.button).payload : kind==="button_reply" ? dict(interactive[kind]).id : undefined;
+    const welcomePermission=parseWelcomePermissionButton(payload,text,context.replyToId);
+    return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{}),...(welcomePermission?{welcomePermission}:{})} : null;
   }
   if (!["image", "audio", "video", "document", "sticker"].includes(str(message.type))) return null;
   const type = message.type as MetaMediaKind, media = dict(message[type]), mimeType = mime(media.mime_type);

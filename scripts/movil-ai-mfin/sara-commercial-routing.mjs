@@ -252,6 +252,33 @@ export async function installSaraCommercialRouting(db) {
   await installSendGuards(db)
 }
 
+/** A native welcome decision already handled by the signed Meta webhook is
+ * not another conversational turn for Sara or Sofía. This only suppresses
+ * duplicate replies. Sending the private plan still needs institutional proof. */
+export async function installWelcomePermissionRouting(db) {
+  const {ddl,body}=await definition(db,candidate)
+  const guard=`NOT EXISTS(
+      SELECT FROM public."AttentionAudit" a
+      JOIN public."AttentionMessage" m ON m.id=base.inbound_id AND m."conversationId"=base.conversation_id
+      JOIN public."WhatsAppAutomationMetaOutbox" o ON o.id::text=a.metadata->>'promptId'
+      WHERE a."conversationId"=base.conversation_id AND a."actorKind"='system' AND a."actorKey"='SYSTEM_META'
+        AND a."userId" IS NULL AND a."sellerId" IS NULL AND a.action='META_WELCOME_PERMISSION_DECISION'
+        AND a.metadata->'version'='1'::jsonb AND a.metadata->>'decision' IN ('granted','declined')
+        AND a.metadata->>'inboundId'=base.inbound_id::text AND a.metadata->>'inboundWamid'=base.inbound_wamid
+        AND a.metadata->>'conversationId'=base.conversation_id::text AND a.metadata->>'mac'~'^[a-f0-9]{64}$'
+        AND m.direction='inbound' AND m."metaWamid"=base.inbound_wamid AND m."replyToWamid"=a.metadata->>'promptWamid'
+        AND o."templateName"='finser_permiso_plan_v1' AND o."operationKey"=a.metadata->>'operationKey'
+        AND o."operationKey"~'^bienvenida:permiso:credito:[1-9][0-9]*$'
+        AND o."conversationId"=base.conversation_id AND o."contactId"=base.contact_key AND o."phoneNumberId"=m."metaPhoneNumberId"
+        AND o."sendStartedAt" IS NOT NULL AND (o.wamid=a.metadata->>'promptWamid'
+          OR (o.wamid IS NULL AND o.status IN ('sending','uncertain')))
+    ) /* welcome_permission_decision_v1 */`
+  if(body.includes(guard))return
+  if(body.includes('welcome_permission_decision_v1'))throw Error('Unexpected welcome permission routing baseline')
+  const cols='inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text'
+  await db.query(replaceOnce(ddl,body,`SELECT ${cols} FROM (${body}) base(${cols}) WHERE ${guard}`))
+}
+
 const androidPriceSQL=`CREATE OR REPLACE FUNCTION ${live}.sofia_finser_android_price(raw text,has_mode boolean) RETURNS text
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $price$
 DECLARE model text; matches int; price numeric;
