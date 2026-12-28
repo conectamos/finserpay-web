@@ -418,17 +418,22 @@ for (const contact of ['primary','additional','additional-revoked']) test('Sara 
  for(const n of ['live','identity-read'])await db.exec(readFileSync(path.join(root,'scripts/setup-movil-collections-'+n+'.sql'),'utf8'))
  await updateRoutingFunctions(db);await updateRoutingFunctions(db,true);await updateRoutingFunctions(db,true,true)
  await installSaraProfile(db)
+ const {installRecovery,installSaraRelease,installSaraQueries,installSaraFriendlyQueries}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
+ const {installAdditionalWhatsapp}=await import('../scripts/movil-ai-mfin/sara-additional-whatsapp.mjs')
+ const {installSaraPublicInfo}=await import('../scripts/movil-ai-mfin/sara-public-info.mjs')
+ const {installSaraNaturalLanguage}=await import('../scripts/movil-ai-mfin/sara-natural-language.mjs')
+ await installRecovery(db)
+ await db.exec(`CREATE TABLE "PaymentAppliedReceipt"(source text NOT NULL CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY')));
+   ALTER TABLE "Credito" ADD COLUMN "saldoBaseFinanciado" double precision DEFAULT 400,ADD COLUMN "valorInteres" double precision DEFAULT 0,ADD COLUMN "valorFianza" double precision DEFAULT 0;`)
+ await installSaraRelease(db)
+ await installSaraQueries(db)
+ await installAdditionalWhatsapp(db)
+ await installSaraFriendlyQueries(db)
+ await installSaraPublicInfo(db)
+ await installSaraNaturalLanguage(db)
  let permission
  if(contact!=='primary'){
-   const {installRecovery,installSaraRelease,installSaraQueries}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
-   const {installAdditionalWhatsapp}=await import('../scripts/movil-ai-mfin/sara-additional-whatsapp.mjs')
-   await installRecovery(db)
-   await db.exec(`CREATE TABLE "PaymentAppliedReceipt"(source text NOT NULL CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY')));
-     ALTER TABLE "Credito" ADD COLUMN "saldoBaseFinanciado" double precision DEFAULT 400,ADD COLUMN "valorInteres" double precision DEFAULT 0,ADD COLUMN "valorFianza" double precision DEFAULT 0;
-     UPDATE "Credito" SET "clienteTelefono"='3009876543' WHERE id=77`)
-   await installSaraRelease(db)
-   await installSaraQueries(db)
-   await installAdditionalWhatsapp(db)
+   await db.exec(`UPDATE "Credito" SET "clienteTelefono"='3009876543' WHERE id=77`)
    permission=(await db.query('SELECT movil_collections_identity.set_additional_whatsapp(77,1,$1,NULL,$2,true) AS id',[phone.slice(1),'SYNTH-EXTEND'])).rows[0].id
    await db.query("UPDATE movil_collections_identity.additional_whatsapp SET granted_at=now()-interval '70 seconds' WHERE grant_id=$1",[permission])
  }
@@ -443,7 +448,8 @@ for (const contact of ['primary','additional','additional-revoked']) test('Sara 
  return mid}
  const syncs=[]
  const run=(mid,commit=false)=>saraExtensionTurn(database,owner,mid,commit,now,async credit=>syncs.push(credit))
- const initial=await send('Quiero una prórroga',60)
+ const requests={primary:'Necesito una prórroga de dos días',additional:'¿Me puedes dar una prórroga por favor?', 'additional-revoked':'Hola, quiero una prórroga de un día'}
+ const initial=await send(requests[contact],60)
  assert.equal(await run(initial,true),null)
  const doc=await send('100000077',50)
  const offer=await run(doc)
@@ -451,7 +457,17 @@ for (const contact of ['primary','additional','additional-revoked']) test('Sara 
  const out=randomUUID()
  await db.query(`INSERT INTO "AttentionMetaOutbox"(id,"conversationId","actorKey","authorName","requestId",fingerprint,"conversationVersion","phoneNumberId","wabaId","contactId",text,status,"acceptedAt") VALUES($1,$2,'SYSTEM_MOVIL','Sara · MOVIL AI',$1,$3,1,$4,$5,$6,$7,'read',now()-interval '45 seconds')`,[out,id,owner.proofDigest,scope.phoneNumberId,scope.wabaId,phone.slice(1),offer])
  await db.query(`INSERT INTO movil_collections_live.turn(inbound_id,conversation_id,scope_ref,owner_revision,proof_digest,claim_ref,action_digest,action_kind,source_digest,expected_version,outbox_id) VALUES($1,$2,$3,$4,$5,'CLAIM-SARA',$5,'balance',$5,1,$6)`,[doc,id,...Object.values(owner),out])
- const confirm=await send('Confirmo prórroga 2 días por 100 el 2026-10-04',10)
+ for(const ambiguous of ['sí','2 días','No quiero prórroga','Confirmo prórroga dos días por 100 el 2026-10-04','Confirmo prórroga 3 días por 100 el 2026-10-05']){
+   const unconfirmed=await send(ambiguous,11)
+   await run(unconfirmed,true)
+   assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,0,ambiguous)
+   await db.query('DELETE FROM "AttentionMessage" WHERE id=$1',[unconfirmed])
+ }
+ const confirmOneDay=contact==='primary'
+ const approvedDate=confirmOneDay?'2026-10-03':'2026-10-04'
+ const confirmation=confirmOneDay?'Confirmo prórroga 1 día por 100 el 2026-10-03':'Confirmo prórroga 2 días por 100 el 2026-10-04'
+ assert.ok(offer.includes(confirmation))
+ const confirm=await send(confirmation,10)
  await db.query(`UPDATE "AttentionMetaOutbox" SET status='failed' WHERE id=$1`,[out])
  await run(confirm,true)
  await db.query(`UPDATE "AttentionMetaOutbox" SET status='read' WHERE id=$1`,[out])
@@ -467,7 +483,7 @@ for (const contact of ['primary','additional','additional-revoked']) test('Sara 
    return
  }
  await run(confirm,true)
- assert.match(await run(confirm,true),/aprobada hasta el 2026-10-04/)
+ assert.ok((await run(confirm,true)).includes('aprobada hasta el '+approvedDate))
  assert.deepEqual(syncs,[77])
  assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,1)
  if(contact==='additional'){

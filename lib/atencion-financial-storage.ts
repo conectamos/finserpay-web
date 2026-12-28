@@ -310,19 +310,20 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
    FROM movil_collections_live.candidate($1,$2,$3,$4::uuid) k JOIN "AttentionConversation" c ON c.id=k.conversation_id
    WHERE k.action_kind='balance' FOR UPDATE OF c`,...args)
   if(!c)return null
-  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null}[]>(`WITH verified AS (
+  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean}[]>(`WITH verified AS (
     SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) b
-   ) SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
+   ), current_request AS (SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
     WHERE h."conversationId"=m."conversationId" AND h.direction='inbound' AND h."metaPhoneNumberId"=m."metaPhoneNumberId"
       AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
     (b->'credits'->0->>'id')::int "creditId",b->>'alternateGrantRef' AS "grantRef",m."sentAt" sent FROM verified
    JOIN "AttentionMessage" m ON m.id=$4::uuid WHERE b->>'intent'='balance' AND jsonb_array_length(b->'credits')=1
    AND (NOT (b ? 'alternateGrantRef') OR (b->'alternateCanExtend'='true'::jsonb AND jsonb_typeof(b->'alternateGrantRef')='string'))
-   AND NOT EXISTS(SELECT FROM movil_collections_live.turn WHERE inbound_id=m.id)`,...args)
+   AND NOT EXISTS(SELECT FROM movil_collections_live.turn WHERE inbound_id=m.id))
+   SELECT current_request.*,movil_collections_live.natural_extension_request(body) AS "isRequest" FROM current_request`,...args)
   if(!turn?.body)return null
   const body=turn.body.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
   const confirm=/^confirmo prorroga ([12]) dias? por ([0-9]+) el (\d{4}-\d{2}-\d{2})$/.exec(body)
-  if(!confirm&&!/^(quiero |necesito |solicito |me puedes dar |puedo pedir |puedo solicitar )?(una |la )?prorroga( de [12] dias?)?$/.test(body.replace(/[¿?¡!.]+/g,'').trim()))return null
+  if(!confirm&&!turn.isRequest)return null
   const [profile]=await db.$queryRawUnsafe<{id:number;nombre:string}[]>(`SELECT u.id,u.nombre FROM "Usuario" u JOIN "Rol" r ON r.id=u."rolId"
     JOIN "Sede" s ON s.id=u."sedeId" JOIN "Aliado" a ON a.id=s."aliadoId"
     WHERE u.usuario='svc_sara_prorroga' AND u.activo=false AND u."claveHash"='!NO_LOGIN!' AND r.nombre='SYSTEM_SARA_EXTENSION'
