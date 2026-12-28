@@ -16,6 +16,12 @@ export const SETTLEMENT_WHATSAPP_SENDER = "573124085562";
 export const SETTLEMENT_WHATSAPP_TEMPLATE_BODY =
   "Hola {{1}}. Adjuntamos tu liquidación FINSER PAY del {{2}} al {{3}}. " +
   "Valor neto de la liquidación: {{4}}. Este documento informa la liquidación generada y no confirma un desembolso.";
+export const SETTLEMENT_WHATSAPP_TEMPLATE_V2_BODY =
+  "Hola, {{1}}.\n\n" +
+  "Adjuntamos tu liquidación del {{2}} al {{3}}.\n" +
+  "Valor neto de la liquidación: *{{4}}*.\n\n" +
+  "Este documento informa la liquidación generada y no confirma un desembolso.\n\n" +
+  "*FINSER PAY*";
 
 export class DeliveryProviderError extends Error {
   constructor(message: string, public readonly uncertain = false) {
@@ -75,8 +81,12 @@ function settlementWhatsAppKey(env: NodeJS.ProcessEnv, suffix: "ACCESS_TOKEN" | 
   return env[dedicated] !== undefined ? dedicated : `WHATSAPP_${suffix}`;
 }
 
-function normalizeTemplateText(value: unknown) {
-  return typeof value === "string" ? value.normalize("NFC").replace(/\s+/g, " ").trim() : "";
+function matchesSettlementTemplateBody(name: string, language: string, value: unknown) {
+  if (typeof value !== "string") return false;
+  if (name === "liquidacion_aliado_v2") {
+    return language === "es_CO" && value.replace(/\r\n/g, "\n") === SETTLEMENT_WHATSAPP_TEMPLATE_V2_BODY;
+  }
+  return value.normalize("NFC").replace(/\s+/g, " ").trim() === SETTLEMENT_WHATSAPP_TEMPLATE_BODY;
 }
 
 function validateInput(input: SettlementDeliveryInput) {
@@ -257,7 +267,7 @@ async function verifySettlementMetaTemplate(options: Options, env: NodeJS.Proces
   const bodyComponent = components.find(component => component.type === "BODY");
   if (template?.status !== "APPROVED" || template.category!=="UTILITY" || template.parameter_format !== "POSITIONAL" || typeof template.id!=="string" || !NUMERIC_ID.test(template.id) ||
     components.length !== 2 || header?.format !== "DOCUMENT" ||
-    normalizeTemplateText(bodyComponent?.text) !== SETTLEMENT_WHATSAPP_TEMPLATE_BODY) {
+    !matchesSettlementTemplateBody(templateName, language, bodyComponent?.text)) {
     throw new DeliveryProviderError("La plantilla de WhatsApp debe estar APPROVED, tener encabezado DOCUMENT y el texto de liquidación de cuatro variables documentado.");
   }
   return {base,headers,phoneId,businessId,templateName,language,meta};
@@ -273,7 +283,7 @@ export async function verifySettlementMetaReady(options: Options = {}): Promise<
   // No cross-campaign token fallback in the new native activation proof.
   if (env.ALLY_SETTLEMENT_DELIVERY_ENABLED!=="true" || !env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN?.trim() ||
     env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID!=="1162059967000416" || env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID!=="2148284059050848" ||
-    env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME!=="liquidacion_aliado" || env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=="es_CO") return {nativeReady:false,reason:"SETTLEMENT_META_CONFIG"};
+    !["liquidacion_aliado","liquidacion_aliado_v2"].includes(env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME ?? "") || env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=="es_CO") return {nativeReady:false,reason:"SETTLEMENT_META_CONFIG"};
   try {await verifySettlementMetaTemplate(options,env,options.fetch??fetch);return{nativeReady:true,reason:"APPROVED"};}
   catch(error){
     if(error instanceof DeliveryProviderDeferred)return{nativeReady:false,reason:error.reason};

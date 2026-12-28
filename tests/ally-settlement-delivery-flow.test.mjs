@@ -11,7 +11,7 @@ import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixtu
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("../", import.meta.url)) } });
 const { createSettlementDeliveryStore, enqueueInitialSettlementDeliveries } = await jiti.import("../lib/ally-settlement-delivery-store.ts");
 const { dispatchSettlementDeliveries } = await jiti.import("../lib/ally-settlement-delivery-dispatch.ts");
-const { sendSettlementDelivery: sendSettlementDeliveryRaw, SETTLEMENT_WHATSAPP_TEMPLATE_BODY } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
+const { sendSettlementDelivery: sendSettlementDeliveryRaw, SETTLEMENT_WHATSAPP_TEMPLATE_V2_BODY } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
 const sendSettlementDelivery=(data,options)=>sendSettlementDeliveryRaw(data,{rateLimitGuard:unrestrictedMetaRateLimitFixture,...options});
 const { buildAllyPaymentSettlementPdf } = await jiti.import("../lib/ally-payment-settlement-pdf.ts");
 
@@ -86,7 +86,7 @@ test("flujo completo offline: commit, PDF real, Resend/Meta ficticios, aislamien
     const env = {
       ALLY_SETTLEMENT_DELIVERY_ENABLED: "true", RESEND_API_KEY: "TEST-KEY-NOT-A-CREDENTIAL", RESEND_SETTLEMENT_DOMAIN_ID: domainId,
       WHATSAPP_ACCESS_TOKEN: "TEST-TOKEN-NOT-A-CREDENTIAL", WHATSAPP_PHONE_NUMBER_ID: phoneId,
-      WHATSAPP_BUSINESS_ACCOUNT_ID: wabaId, WHATSAPP_SETTLEMENT_TEMPLATE_NAME: "liquidacion_aliado_prueba",
+      WHATSAPP_BUSINESS_ACCOUNT_ID: wabaId, WHATSAPP_SETTLEMENT_TEMPLATE_NAME: "liquidacion_aliado_v2",
       WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE: "es_CO",
     };
     const requests = [];
@@ -130,7 +130,7 @@ test("flujo completo offline: commit, PDF real, Resend/Meta ficticios, aislamien
         assert.equal(parsed.searchParams.get("name"), env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME);
         return Response.json({ data: [{
           id:"444444444444444", name: env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME, status: "APPROVED", category:"UTILITY", language: "es_CO", parameter_format: "POSITIONAL",
-          components: [{ type: "HEADER", format: "DOCUMENT" }, { type: "BODY", text: SETTLEMENT_WHATSAPP_TEMPLATE_BODY }],
+          components: [{ type: "HEADER", format: "DOCUMENT" }, { type: "BODY", text: SETTLEMENT_WHATSAPP_TEMPLATE_V2_BODY }],
         }] });
       }
       if (url === `${graphBase}/${phoneId}/media`) {

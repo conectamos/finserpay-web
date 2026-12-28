@@ -52,6 +52,19 @@ function fixture(overrides = {}) {
   };
   return { calls, fetcher };
 }
+
+const formattedBody = `Hola, {{1}}.
+
+Adjuntamos tu liquidación del {{2}} al {{3}}.
+Valor neto de la liquidación: *{{4}}*.
+
+Este documento informa la liquidación generada y no confirma un desembolso.
+
+*FINSER PAY*`;
+const formattedTemplate = (text = formattedBody) => ({
+  ...template(), name: "liquidacion_aliado_v2",
+  components: [{ type: "HEADER", format: "DOCUMENT" }, { type: "BODY", text }],
+});
 const rejectsSafely = (run, matcher) => assert.rejects(run, error => {
   assert.ok(error instanceof DeliveryProviderError);
   assert.equal(error.uncertain, false);
@@ -98,6 +111,13 @@ test('prospective native readiness while still Dapta checks exact approved templ
   const f=fixture({phone,numbers:[phone]});
   assert.deepEqual(await verifySettlementMetaReady({env:nativeEnv,fetch:f.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture}),{nativeReady:true,reason:'APPROVED'});
   assert.equal(f.calls.length,3);assert.ok(f.calls.every(call=>!call.options.method||call.options.method==='GET'));
+  for (const status of ['PENDING','APPROVED']) {
+    const checked=fixture({phone,numbers:[phone],templates:[template(),{...formattedTemplate(),status}]});
+    const actual=await verifySettlementMetaReady({env:{...nativeEnv,WHATSAPP_SETTLEMENT_TEMPLATE_NAME:'liquidacion_aliado_v2'},fetch:checked.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture});
+    assert.equal(actual.nativeReady,status==='APPROVED');
+    assert.equal(actual.reason,status==='APPROVED'?'APPROVED':'TEMPLATE_NOT_APPROVED');
+    assert.ok(checked.calls.every(call=>!call.options.method||call.options.method==='GET'));
+  }
   const duplicate=fixture({phone,numbers:[phone],templates:[template(),template()]});
   assert.deepEqual(await verifySettlementMetaReady({env:nativeEnv,fetch:duplicate.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture}),{nativeReady:false,reason:'TEMPLATE_NOT_APPROVED'});
   const blocked=fixture();const retryAt=Date.now()+60000;
@@ -225,6 +245,35 @@ test("WhatsApp verifies the exact sender and approved document template then upl
   assert.deepEqual(body.template.language, { code: "es_CO" });
   assert.deepEqual(body.template.components[0].parameters, [{ type: "document", document: { id: "333333333333333", filename: data.filename } }]);
   assert.deepEqual(body.template.components[1].parameters.map(p => p.text), [data.allyName, data.periodStart, data.periodEnd, data.netAmount]);
+});
+
+test("formatted settlement accepts only the complete approved Spanish document template and preserves its four parameters", async () => {
+  const data = input("WHATSAPP");
+  const config = { ...env, WHATSAPP_SETTLEMENT_TEMPLATE_NAME: "liquidacion_aliado_v2" };
+  for (const text of [formattedBody, formattedBody.replaceAll("\n", "\r\n")]) {
+    const f = fixture({ templates: [template(), formattedTemplate(text)] });
+    await sendSettlementDelivery(data, { env: config, fetch: f.fetcher });
+    const { template: sent } = JSON.parse(f.calls.at(-1).options.body);
+    assert.equal(sent.name, config.WHATSAPP_SETTLEMENT_TEMPLATE_NAME);
+    assert.equal(sent.language.code, "es_CO");
+    assert.equal(sent.components[0].parameters[0].document.filename, data.filename);
+    assert.deepEqual(sent.components[1].parameters.map(p => p.text), [data.allyName, data.periodStart, data.periodEnd, data.netAmount]);
+  }
+  for (const item of [
+    template(), formattedTemplate(SETTLEMENT_WHATSAPP_TEMPLATE_BODY), formattedTemplate(formattedBody.replaceAll("\n", " ")),
+    formattedTemplate(formattedBody.replace("Hola,", "Hola")), formattedTemplate(formattedBody.replace("*{{4}}*", "{{4}}")),
+    formattedTemplate(formattedBody.replace("*FINSER PAY*", "FINSER PAY")), formattedTemplate(formattedBody.replace(" y no confirma un desembolso", "")),
+    formattedTemplate(formattedBody.replace("{{2}}", "{{3}}")), formattedTemplate(formattedBody + "\n"),
+    {...formattedTemplate(), status: "PENDING"}, {...formattedTemplate(), category: "MARKETING"},
+    {...formattedTemplate(), components: [...formattedTemplate().components, { type: "FOOTER", text: "Firma adicional" }]},
+    {...formattedTemplate(), components: [...formattedTemplate().components, { type: "BUTTONS", buttons: [] }]},
+  ]) {
+    const f = fixture({ templates: [item] });
+    await rejectsSafely(() => sendSettlementDelivery(data, {env: config, fetch: f.fetcher}), /plantilla/);
+    assert.ok(f.calls.every(call => call.options.method !== "POST"));
+  }
+  const mismatch = fixture({ templates: [{...formattedTemplate(), name: "liquidacion_aliado"}] });
+  await rejectsSafely(() => sendSettlementDelivery(data, {env, fetch: mismatch.fetcher}), /plantilla/);
 });
 
 test("wrong sender, unapproved/template changed to payment confirmation, wrong language/format never sends", async () => {

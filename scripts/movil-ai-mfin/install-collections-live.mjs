@@ -104,7 +104,11 @@ async function prepareCollectionsLiveInternal(env=process.env,deps={}){
   [prefix+'ENABLED',prefix+'RESIDENT_ENABLED',prefix+'FINANCIAL_ENABLED',prefix+'DOCUMENTS_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED','FINSER_MOVIL_COLLECTIONS_CONTROL_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED'].some(key=>env[key]!=='true'))throw fail('release');
  if(verifying&&(env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta'||env.DAPTA_BIENVENIDA_ENABLED!=='true'||env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true'||env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true'||env.WHATSAPP_GRAPH_API_VERSION!=='v25.0'||!env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()))throw fail('runtime_flags');
  if(!['true','false',undefined].includes(env[prefix+'SETTLEMENT_ACTIVATION_ENABLED'])||activating&&!settlementVerifying)throw fail('settlement_runtime_flags');
- if(settlementVerifying&&(env.ALLY_SETTLEMENT_DELIVERY_ENABLED!=='true'||env.WHATSAPP_SETTLEMENT_PROVIDER!==(activating?'meta':'dapta')||env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID!=='2148284059050848'||env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME!=='liquidacion_aliado'||env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=='es_CO'||activating&&(!env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN?.trim()||env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN!==env.WHATSAPP_ATTENTION_ACCESS_TOKEN)))throw fail('settlement_runtime_flags');
+ // The Dapta flow has a fixed legacy template. Meta can also use the
+ // formatted version once its exact body is approved in the sender's WABA.
+ const settlementTemplateAllowed=env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME==='liquidacion_aliado' ||
+   activating && env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME==='liquidacion_aliado_v2';
+ if(settlementVerifying&&(env.ALLY_SETTLEMENT_DELIVERY_ENABLED!=='true'||env.WHATSAPP_SETTLEMENT_PROVIDER!==(activating?'meta':'dapta')||env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID!=='2148284059050848'||!settlementTemplateAllowed||env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=='es_CO'||activating&&(!env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN?.trim()||env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN!==env.WHATSAPP_ATTENTION_ACCESS_TOKEN)))throw fail('settlement_runtime_flags');
  const holdCutoff=env[prefix+'SETTLEMENT_HOLD_CUTOFF'],holdCount=env[prefix+'SETTLEMENT_HOLD_COUNT'],holdDigest=env[prefix+'SETTLEMENT_HOLD_DIGEST'];
  let approvedHold=null,heldCount=0;
  if(activating&&historicalVerifying){

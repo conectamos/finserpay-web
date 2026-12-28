@@ -71,7 +71,7 @@ instaladores: la cola sigue el patrón SQL del proyecto.
 | WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID | 1162059967000416, confirmado para +57 3124085562; se verifica display_phone_number antes de cada envío. Si no está definido, usa WHATSAPP_PHONE_NUMBER_ID. |
 | WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID | 2148284059050848, WABA del número oficial y de la plantilla aprobada. Si no está definido, usa WHATSAPP_BUSINESS_ACCOUNT_ID. Se verifica que la cuenta contiene el número. |
 | WHATSAPP_GRAPH_API_VERSION | Reutiliza la versión existente; v25.0 por defecto. |
-| WHATSAPP_SETTLEMENT_TEMPLATE_NAME | liquidacion_aliado; debe existir y estar aprobada con encabezado DOCUMENT. |
+| WHATSAPP_SETTLEMENT_TEMPLATE_NAME | Meta directo admite `liquidacion_aliado` y `liquidacion_aliado_v2`. La versión seleccionada debe estar aprobada con encabezado DOCUMENT. |
 | WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE | es_CO; debe coincidir con el idioma aprobado, no se toma el de otras campañas. |
 | WHATSAPP_SETTLEMENT_APP_SECRET | Secreto de la app Meta dedicada al número oficial para verificar firmas del webhook. Si no está definido, usa WHATSAPP_APP_SECRET. |
 | WHATSAPP_SETTLEMENT_VERIFY_TOKEN | Secreto aleatorio de al menos 32 caracteres para verificar la suscripción del webhook. |
@@ -140,6 +140,21 @@ este cuerpo exacto (sin pie ni botones):
 > Hola {{1}}. Adjuntamos tu liquidación FINSER PAY del {{2}} al {{3}}. Valor neto de la liquidación: {{4}}. Este documento informa la liquidación generada y no confirma un desembolso.
 
 Parámetros: nombre del aliado, fecha inicial, fecha final, neto formateado en COP.
+La versión `liquidacion_aliado_v2` usa los mismos parámetros y el mismo PDF en Meta directo.
+El catálogo aprobado debe contener estos párrafos, saltos de línea y marcas de negrita en el cuerpo.
+
+```text
+Hola, {{1}}.
+
+Adjuntamos tu liquidación del {{2}} al {{3}}.
+Valor neto de la liquidación: *{{4}}*.
+
+Este documento informa la liquidación generada y no confirma un desembolso.
+
+*FINSER PAY*
+```
+
+El selector se puede mantener en `liquidacion_aliado` durante la revisión de la nueva plantilla.
 La aprobación debe ser APPROVED. Meta directo comprueba nombre, idioma, encabezado y
 cuerpo antes de enviar. El flujo Dapta utiliza la plantilla aprobada importada y el canal
 oficial fijados en su definición; debe mantenerse el mismo cuerpo y orden de parámetros.

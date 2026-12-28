@@ -84,6 +84,11 @@ test('consolidated installer with real PG18/TLS creates shadow only, three isola
   await assert.rejects(prepareCollectionsLiveFromRailway({...settlementVerification,WHATSAPP_SETTLEMENT_PROVIDER:'meta'},readOnlyDeps),/settlement_runtime_flags/);
   const next=await prepareCollectionsLiveFromRailway(settlementVerification,readOnlyDeps);assert.equal(next.settlementQueueVerified,true);assert.equal(next.settlementProvider,'dapta');assert.equal(next.readOnly,true);
   const activateSettlement={...settlementVerification,[pre+'SETTLEMENT_ACTIVATION_ENABLED']:'true',WHATSAPP_SETTLEMENT_PROVIDER:'meta',WHATSAPP_SETTLEMENT_ACCESS_TOKEN:settlementVerification.WHATSAPP_ATTENTION_ACCESS_TOKEN};
+  await assert.rejects(prepareCollectionsLiveFromRailway({...settlementVerification,WHATSAPP_SETTLEMENT_TEMPLATE_NAME:'liquidacion_aliado_v2'},readOnlyDeps),/settlement_runtime_flags/);
+  await assert.rejects(prepareCollectionsLiveFromRailway({...activateSettlement,WHATSAPP_SETTLEMENT_TEMPLATE_NAME:'otra_plantilla'},readOnlyDeps),/settlement_runtime_flags/);
+  const formatted=await prepareCollectionsLiveFromRailway({...activateSettlement,WHATSAPP_SETTLEMENT_TEMPLATE_NAME:'liquidacion_aliado_v2'},readOnlyDeps);
+  assert.equal(formatted.readOnly,true);
+  assert.equal(formatted.messagesSent,0);
   await assert.rejects(prepareCollectionsLiveFromRailway({...activateSettlement,WHATSAPP_SETTLEMENT_ACCESS_TOKEN:'different-synthetic-token'},readOnlyDeps),/settlement_runtime_flags/);
   await admin.query(`INSERT INTO public."AllySettlementDeliveryAttempt"(id,"settlementId",channel,sequence,"requestId",payload,status) VALUES(gen_random_uuid(),1,'WHATSAPP',2,gen_random_uuid(),'{}','UNCERTAIN')`);
   await assert.rejects(prepareCollectionsLiveFromRailway(activateSettlement,readOnlyDeps),/settlement_transit/);
