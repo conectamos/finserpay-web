@@ -205,6 +205,7 @@ export async function upgradeRouting(env){
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
   const {upgradeReceiptSources}=await import('../payment-applied-receipt-schema.mjs')
   await upgradeReceiptSources(db)
+  await installThirdPartyHelp(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -299,5 +300,27 @@ export async function installRecovery(db){
   if(i<0||prior.rows.length!==1||prior.rows[0].prosrc.replaceAll('\r\n','\n')!==sql.split('$$')[1]||sql.split(guard).length!==3)throw fail('recovery_drift')
   const condition=guard.split(' AND ')[0]+" AND "+reply+"='Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.'"
   await db.query(sql.replaceAll(guard,()=>condition+' THEN NULL; ELSIF '+guard))
+ }
+}
+
+export async function installThirdPartyHelp(db){
+ const base=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+ const i=base.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.policy(')
+ const policy=base.slice(i,base.indexOf('$$;',i)+3)
+ const expected=policy.replaceAll("'link de pago')","'link de pago','como puedo pagar mi cuota','como pago mi cuota','donde puedo pagar mi cuota','como puedo pagar','como puedo pagar mi credito','como pagar mi cuota','por donde puedo pagar','donde pago mi cuota','quiero pagar mi cuota')")
+ const guard="message~'^(hola )?(como |donde )?(puedo |quiero |necesito |voy a )?(pagar|pago|abonar)(le)? (a |por )?(la |el |una |un )?((cuota|credito|deuda) (de |por )?)?(otra persona|un tercero|alguien mas|un familiar|mi (mama|papa|hermano|hermana|esposa|esposo|hijo|hija))( (con )?(la )?(cc|cedula) [0-9]{5,15})?$' OR message~'^(tengo el celular bloqueado|me bloquearon el celular|me bloquearon el telefono|estoy escribiendo desde otro whatsapp|escribo desde otro numero)( como (puedo pagar|pago)( mi cuota)?)?$'"
+ const literal='WHEN movil_collections_live.support_intent(raw) IS NOT NULL THEN'
+ for(const name of ['policy','reserve','start_send']){
+  const result=await db.query("SELECT pg_get_functiondef(oid) AS ddl,prosrc FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])
+  if(result.rows.length!==1)throw fail('payment_help_missing')
+  const {ddl,prosrc}=result.rows[0]
+  if(name==='policy'){
+   if(prosrc.replaceAll('\r\n','\n')!==expected.split('$$')[1])throw fail('payment_help_policy')
+   await db.query(expected.replace(literal+" 'request-document'", ()=>"WHEN "+guard+" THEN 'payment-help' "+literal+" 'request-document'").replace(literal+" 'Claro",()=>"WHEN "+guard+" THEN 'Puedes pagar en Efecty con el convenio 113950. Usa la cédula del titular como referencia. Si pagas por otra persona, confirma primero el valor con ella. No hace falta enviar la cédula por aquí.' "+literal+" 'Claro"))
+  }else{
+   const previous='Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.'
+   if(prosrc.split(previous).length!==3)throw fail('payment_help_drift')
+   await db.query(ddl.replaceAll(previous,'No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.'))
+  }
  }
 }

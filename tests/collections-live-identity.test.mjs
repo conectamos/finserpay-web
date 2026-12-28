@@ -76,15 +76,21 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(db,true);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(db,true,true);
     await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installRecovery(db);
+    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).installThirdPartyHelp(db);
     await db.query('SAVEPOINT recovery');
     await db.query("UPDATE public.\"AttentionMessage\" SET text='123456789' WHERE id=$1",[row(10)]);
     const recovery=async text=>(await db.query("SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,'TEST-RECOVERY',$6,'clarification',$7)",[owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10),(await db.query('SELECT version FROM public."AttentionConversation" WHERE id=$1',[row(11)])).rows[0].version,'d'.repeat(64),text])).rows;
     assert.deepEqual(await recovery('Saldo privado'),[]);
-    const [safe]=await recovery('Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.');
+    const [safe]=await recovery('No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.');
     assert.equal(safe.result,'reserved');
     assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) ok',[owner.scopeRef,owner.ownerRevision,owner.proofDigest,safe.outbox_id,safe.lease_token])).rows[0].ok,true);
     await db.query('ROLLBACK TO recovery');
     const say=async value=>{await db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',[value,row(10)]);return (await greeting())[0]?.reply_text};
+    for(const query of ['Quiero pagar la cuota de otra persona','¿Puedo pagar por un familiar?', 'Me bloquearon el celular, cómo pago mi cuota', 'Quiero pagar el crédito de mi mamá con la cédula 987654321']){
+      const help=await say(query);
+      assert.match(help,/Efecty con el convenio 113950/);
+      assert.doesNotMatch(help,/987654321|asesor|saldo|folio|compárteme/);
+    }
     assert.match(await say('¿Cómo puedo pagar mi cuota?'),/APP FINSER PAY/);
     assert.match(await say('Cuántas cuotas me faltan'),/cédula/);
     assert.equal(await bundle(),null);
