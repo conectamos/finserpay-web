@@ -1,5 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
+import {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue} from './public-copy'
 
 export const collectionsLiveSender='+573124085562'
 export const collectionsLiveStyleRevision='finser-cartera-es-co-2026-12-27-v1'
@@ -40,9 +41,9 @@ const decisionType:Record<PublicKind,{type:PublicDecision['type'];reason:string}
 const publicReplies:Record<PublicKind,readonly string[]>={
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?'],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
-  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?','Ya tengo la cédula que compartiste. Para revisar tu solicitud desde otro WhatsApp, elige cómo quieres seguir.','Consulta tus cuotas y solicita una prórroga desde el WhatsApp principal o uno adicional autorizado. Si solo quieres pagar, elige Pagar cuota. Los recibos disponibles se envían al WhatsApp principal.','No pude verificar la titularidad desde este WhatsApp. Puedes pagar por Bre-B: llave 902052909, FINSER PAY; Bancolombia ahorros 06800016173 o Efecty convenio 113950 con la cédula del titular. Confirma el valor con el titular. Para consultar tu crédito, usa el número principal o solicita registrar este WhatsApp en FINSER PAY.','Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?','Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
+  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
   'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.'],
-  'payment-help':['¡Con gusto! Te recomiendo pagar por Bre-B: llave 902052909, FINSER PAY. También puedes pagar en Bancolombia ahorros 06800016173, Efecty convenio 113950 con la cédula del titular o en https://finserpay.com/clientes.'],
+  'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']
 }

@@ -135,6 +135,8 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
       const result=await db.query('SELECT movil_collections_live.support_intent($1) AS intent',[text]);
       assert.equal(result.rows[0].intent,'balance');
     }
+    const {testSaraPublicInfo}=await import('./sara-public-info-fixture.mjs');
+    await testSaraPublicInfo({db,bundle,owner,row});
     await db.query('ROLLBACK TO alt_test');
     await (await import('../scripts/movil-ai-mfin/sara-payoff-read.mjs')).installSaraPayoffRead(db);
     // A redeploy on a schema that already includes the quantity must be a no-op.
@@ -156,6 +158,8 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await db.exec(`UPDATE public."Credito" SET "fechaPrimerPago"=current_date+30`);
     const currentQuote=async()=> (await service.read(owner,row(10),'LAB-PAYOFF-REQUEST')).context.source.creditos[0];
     const current=await currentQuote();
+    const {testAccountSummary}=await import('./sara-account-summary-fixture.mjs');
+    await testAccountSummary({db,jiti,owner,row,bundle,currentQuote,current});
     assert.equal(current.saldoPendiente,200000);
     assert.equal(current.capitalLiquidacion,160000);
     const {calculateMassCreditComponents}=await jiti.import('../lib/mass-credit-financial-components.ts');

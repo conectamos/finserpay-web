@@ -72,6 +72,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-receipt-limit.mjs \
   /app/scripts/movil-ai-mfin/sara-additional-whatsapp.mjs \
   /app/scripts/movil-ai-mfin/sara-resume-ai.mjs \
+  /app/scripts/movil-ai-mfin/sara-public-info.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \

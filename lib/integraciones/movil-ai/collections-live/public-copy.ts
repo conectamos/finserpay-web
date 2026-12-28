@@ -1,0 +1,20 @@
+export const saraPaymentHelp = [
+  '¡Con gusto! Te recomiendo pagar por Bre-B.',
+  '',
+  '💚 *Bre-B:* llave 902052909 · FINSER PAY',
+  '🏦 *Bancolombia (ahorros):* 06800016173',
+  '🏪 *Efecty:* convenio 113950 · referencia: cédula del titular',
+  '🌐 *Portal:* https://finserpay.com/clientes',
+  '',
+  'Si tienes dudas, te ayudo.',
+].join('\n')
+
+export const saraPublicRecovery = 'No pude verificar la titularidad desde este WhatsApp. Puedo orientarte con los pagos y las prórrogas. Para consultar los datos de un crédito o aplicar una prórroga necesito una autorización vigente del titular.\n\n' + saraPaymentHelp
+
+export const saraGeneralExtension = 'Las prórrogas de FINSER PAY son de uno o dos días a partir del vencimiento original de la cuota, siempre que el crédito cumpla las condiciones. Si quieres solicitarla, dime que deseas una prórroga y revisamos.'
+
+export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?'
+
+export const saraPublicMenu = 'Ya tengo la cédula que compartiste. Puedes pagar o revisar las opciones de autogestión.'
+
+export const saraPublicContinue = 'Puedo orientarte con los pagos y las prórrogas. Para consultar un crédito o aplicar una prórroga necesito una autorización vigente del titular. Los recibos se envían al WhatsApp principal.'

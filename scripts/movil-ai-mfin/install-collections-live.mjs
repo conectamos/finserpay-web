@@ -206,6 +206,7 @@ export async function upgradeRouting(env){
   await (await import('./sara-additional-whatsapp.mjs')).installAdditionalWhatsapp(db)
   await installSaraFriendlyQueries(db)
   await (await import('./sara-resume-ai.mjs')).installSaraResumeAI(db)
+  await (await import('./sara-public-info.mjs')).installSaraPublicInfo(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -387,6 +388,7 @@ export async function installSaraPaymentRefresh(db){
 
 // Public payment guidance and extension limits do not depend on a credit lookup.
 export async function installSaraFriendlyQueries(db){
+ const {recovery:publicRecovery}=await import('./sara-public-info.mjs')
  const definition=async name=>(await db.query("SELECT pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])).rows[0]?.ddl
  const oldRecovery='No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.'
  const recovery='No pude verificar la titularidad desde este WhatsApp. Puedes pagar por Bre-B: llave 902052909, FINSER PAY; Bancolombia ahorros 06800016173 o Efecty convenio 113950 con la cédula del titular. Confirma el valor con el titular. Para consultar tu crédito, usa el número principal o solicita registrar este WhatsApp en FINSER PAY.'
@@ -412,7 +414,7 @@ export async function installSaraFriendlyQueries(db){
  }
  for(const name of ['reserve','start_send']){
    const ddl=await definition(name)
-   if(ddl?.includes(recovery))continue
+   if(ddl?.includes(recovery)||ddl?.includes(publicRecovery))continue
    if(ddl?.split(oldRecovery).length!==3)throw fail('friendly_recovery')
    await db.query(ddl.replaceAll(oldRecovery,recovery))
  }

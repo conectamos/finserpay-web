@@ -2,6 +2,8 @@ import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto
 import {Pool,type PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource } from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
+import {collectionsAccountSummary} from './account-summary'
+import {saraPublicRecovery} from './public-copy'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
 
@@ -89,7 +91,6 @@ const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
 type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
 type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
-const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
 async function extension(owner:OwnerContext,id:string,commit:boolean){
  const {saraExtensionTurn}=await import('@/lib/atencion-financial-storage')
  const {default:prisma}=await import('@/lib/prisma')
@@ -116,7 +117,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(row.action_kind!=='balance'){prepared.push(row);continue}
         if(!holder)continue
         const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
-        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:'No pude verificar la titularidad desde este WhatsApp. Puedes pagar por Bre-B: llave 902052909, FINSER PAY; Bancolombia ahorros 06800016173 o Efecty convenio 113950 con la cédula del titular. Confirma el valor con el titular. Para consultar tu crédito, usa el número principal o solicita registrar este WhatsApp en FINSER PAY.'});continue}
+        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraPublicRecovery});continue}
         if(credit.intent!=='balance'){
           const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
           if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
@@ -134,19 +135,8 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           try{reply=await extension(owner,row.inbound_id,false)}catch{continue}
           if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
         }
-        const records=credit.context.source.creditos
-        if(records.length>3){continue}
-        const facts=records.map(item=>{
-          if(item.estado==='PAGADO')return `Tu crédito ${item.folio} está pagado.`
-          const due=item.estado==='MORA'?`Tienes ${cop.format(item.saldoVencido)} vencidos${item.fechaVencimiento?` desde el ${item.fechaVencimiento}`:''}.`:
-            `Tu próxima cuota es de ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` y vence el ${item.fechaVencimiento}`:''}.`
-          const payoff=item.capitalLiquidacion==null?'La liquidación anticipada no está disponible en el portal para este crédito.':
-            `Si quieres liquidar hoy, el valor que muestra FINSER PAY es ${cop.format(item.capitalLiquidacion)}. Puedes hacerlo con «Liquidar crédito» en el portal.`
-          return `Crédito ${item.folio}: te quedan ${item.cuotasPendientes} ${item.cuotasPendientes===1?'cuota':'cuotas'} por pagar por un total de ${cop.format(item.saldoPendiente)}. ${due}\n${payoff}`
-        })
-        const receiptOffer=credit.contactAccess==='primary'&&records.length===1&&records[0].pagos.length>0?' Si necesitas tus comprobantes, escríbeme «Mis últimos 3 recibos».':''
-        const reply=`${facts.join('\n\n')}\nPortal de clientes: https://finserpay.com/clientes.${receiptOffer}`
-        if(reply.length>2000)continue
+        const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess)
+        if(!reply)continue
         prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
       }
       return prepared

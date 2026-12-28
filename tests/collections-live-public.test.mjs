@@ -19,6 +19,27 @@ const native={inbound_id:rowIds(1),conversation_id:rowIds(2),conversation_versio
   reply_text:'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?',proof_ref:'OWNER-PROOF-0001',observed_at:'2026-12-28T00:59:40.000Z',valid_until:'2026-12-28T01:01:00.000Z'};
 const hash=v=>createHash('sha256').update(v).digest('hex');
 
+test('Sara accepts the public payment and extension replies without a credit source',async()=>{
+  const copy=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+  const sql=await import('../scripts/movil-ai-mfin/sara-public-info.mjs');
+  assert.equal(copy.saraPaymentHelp,sql.payment);
+  assert.equal(copy.saraPublicRecovery,sql.recovery);
+  assert.equal(copy.saraGeneralExtension,sql.generalExtension);
+  assert.equal(copy.saraPublicMenu,sql.menu);
+  assert.equal(copy.saraPublicContinue,sql.continueReply);
+  const options=copy.saraPaymentHelp.split('\n').filter(line=>/902052909|06800016173|113950|finserpay.com\/clientes/.test(line));
+  assert.equal(options.length,4);
+  assert.match(options[0],/Bre-B.*902052909/);
+  assert.match(options[1],/Bancolombia.*06800016173/);
+  assert.match(options[2],/Efecty.*113950/);
+  assert.match(options[3],/https:\/\/finserpay.com\/clientes/);
+  const replies=[copy.saraPaymentHelp,copy.saraPublicRecovery,copy.saraGeneralExtension,copy.saraPublicMenu,copy.saraPublicContinue,copy.saraExtensionLimit];
+  const rows=replies.map((reply_text,i)=>({...native,inbound_id:rowIds(i+21),action_kind:i===0?'payment-help':'clarification',reply_text}));
+  const service=createCollectionsLiveExecutor({enabled:true,source:{async observe(){return rows}},provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  const {turns}=await service.observe(owner);
+  assert.deepEqual(turns.map(turn=>turn.decision.message),replies);
+});
+
 test('public-only executor binds authority, action digest, latest source and native outbox, one beforeSend',async()=>{
   const events=[];let sent=false,started=false,receiptStatus='queued';
   const outboxId=rowIds(12);

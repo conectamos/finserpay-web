@@ -6,7 +6,7 @@ type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstall
 type PayoffTerms={saldoBaseFinanciado:number;valorInteres:number;valorFianza:number}
 export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean;payoff(input:PlanInput & PayoffTerms):{eligible:boolean;capitalPendiente:number;saldoObligacion:number}}
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
-type CreditProjection={cuotasPendientes:number;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
+export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valorCuotaPendiente:number;ultimoAbono:{fecha:string;valor:number}|null;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
 type Context={status:'ready';contactAccess:'primary'|'additional';canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
@@ -48,9 +48,12 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
     const settledAt=value.pazYSalvoEmitidoAt===null?null:instant(value.pazYSalvoEmitidoAt)
     if(value.pazYSalvoEmitidoAt!==null&&!settledAt)return null
     const abonos:Array<{valor:number;fechaAbono:string}>=[],pagos:Array<{reference:string;status:'ACREDITADO'}>=[],seen=new Set<number>()
+    // read_bundle orders active, non-annulled entries by fechaAbono and id.
+    let ultimoAbono:CreditProjection['ultimoAbono']=null
     for(const payment of value.abonos){
       if(!exact(payment,['id','valor','fechaAbono'])||!positiveId(payment.id)||!money(payment.valor)||payment.valor<=0||typeof payment.fechaAbono!=='string'||!dateOnly(payment.fechaAbono)||seen.has(payment.id))return null
       seen.add(payment.id);abonos.push({valor:payment.valor,fechaAbono:payment.fechaAbono})
+      ultimoAbono={fecha:dateOnly(payment.fechaAbono)!,valor:payment.valor}
       pagos.push({reference:opaque(owner,'payment',String(payment.id)),status:'ACREDITADO'})
     }
     const state=value.estado.trim().toUpperCase()
@@ -76,7 +79,8 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       }
     }
     return{cuotasPendientes:plan.installments.filter(i=>i.saldoPendiente>0).length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
-      valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
+      cuotasVencidas:plan.installments.filter(i=>i.estaEnMora&&i.saldoPendiente>0).length,valorCuotaPendiente:proxima?.saldoPendiente??0,
+      valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,ultimoAbono,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
   }
   return {
     async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
