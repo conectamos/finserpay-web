@@ -62,6 +62,12 @@ function validRow(row:NativeRow,now:Date){
       row.action_kind==='document'?sha(row.source_digest)&&sha(row.document_digest)&&publicReplies.document.includes(row.reply_text):
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&publicReplies[row.action_kind].includes(row.reply_text))
 }
+let nextDiagnostic=0
+function reportHeld(stage:string){
+  if(Date.now()<nextDiagnostic)return
+  nextDiagnostic=Date.now()+60000
+  console.warn('[collections-resident] held',stage)
+}
 export function createCollectionsLiveExecutor(input:{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(v=>v===0))throw Error('Invalid live reference key.')
   const now=input.clock??(()=>new Date())
@@ -141,20 +147,20 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;source:Live
           await input.source.finish(owner,outboxId,leaseToken,null,started).catch(()=>undefined)
         }
         return receipt(owner,claim)
-      }catch{return unavailable('dispatch-unavailable')}
+      }catch(e){const code=(e as {code?:unknown})?.code;if(typeof code==='string'&&/^[0-9A-Z]{5}$/.test(code))reportHeld('db-'+code);return unavailable('dispatch-unavailable')}
     },
     /** The resident FINSER worker reserves only a decision freshly projected
      * by this same executor. HTTP callers cannot forge this internal claim. */
     async tick(owner:OwnerContext){
       const observation=await this.observe(owner)
-      if(observation.status!=='observed')return {observed:0,accepted:0,held:1}
+      if(observation.status!=='observed'){reportHeld(observation.reason??'observe');return {observed:0,accepted:0,held:1}}
       let accepted=0,held=0
       for(const {authority,decision} of observation.turns){
         const claim:Claim={scopeRef:owner.scopeRef,ownerRevision:owner.ownerRevision,proofDigest:owner.proofDigest,proofRef:authority.proofRef,conversationRef:authority.conversationRef,inboundRef:authority.inboundRef,
           eventDigest:authority.eventDigest,actionKind:decision.type==='human-review'?'handoff':decision.type==='offer-official-document'?'document':'reply',actionDigest:hash(JSON.stringify(decision)),claimedAt:now().toISOString(),claimRef:opaque(owner,'claim',authority.inboundRef)}
         const result=await this.dispatch(owner,claim,decision)
         if(result.status==='accepted'||result.status==='delivered'||result.status==='read')accepted++
-        else held++
+        else {held++;reportHeld(result.status==='blocked'?result.reason??'blocked':result.status)}
       }
       return{observed:observation.turns.length,accepted,held}
     },

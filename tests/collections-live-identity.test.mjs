@@ -70,6 +70,14 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     await db.query(`UPDATE public."AttentionMessage" SET text='Buenas noches' WHERE id=$1`,[row(10)]);
     const greeting=async()=> (await db.query('SELECT reply_text FROM movil_collections_live.observe($1,$2,$3)',[owner.scopeRef,owner.ownerRevision,owner.proofDigest])).rows;
     assert.match((await greeting())[0].reply_text,/Soy Sara/);
+    const alias=async id=>db.query('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[row(11),phoneId,waba,id]);
+    await alias('CO.Fixture123');
+    assert.deepEqual(await greeting(),[]);
+    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(db,true);
+    assert.match((await greeting())[0].reply_text,/Soy Sara/);
+    await alias('573000000002');
+    assert.deepEqual(await greeting(),[]);
+    await db.query(`DELETE FROM public."AttentionMetaBinding" WHERE "contactId"='573000000002'`);
     await db.query(`INSERT INTO public."AttentionAudit" VALUES($1,'CONVERSATION_CLAIM',now())`,[row(11)]);
     assert.deepEqual(await greeting(),[]);
     await db.query(`UPDATE public."AttentionAudit" SET "createdAt"=now()-interval '2 days'`);

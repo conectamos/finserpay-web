@@ -148,7 +148,7 @@ export async function prepareCollectionsLiveFromRailway(env=process.env,deps={})
 }
 
 // Only replace known function bodies; preserve existing ACLs and live ownership.
-export async function updateRoutingFunctions(db){
+export async function updateRoutingFunctions(db,aliases=false){
  const original=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n');
  for(const name of ['candidate','finish_send','reconcile_handoff']){
   const start=original.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.'+name+'(');
@@ -166,6 +166,20 @@ export async function updateRoutingFunctions(db){
     :sql.replaceAll("mode IN ('unknown','ai')","mode IN ('unknown','ai','human')").replaceAll('AND "assigneeKey" IS NULL AND "assigneeUserId" IS NULL AND "assigneeSellerId" IS NULL','');
   const body=s=>s.split('$$')[1];
   const current=async()=>{const r=await db.query("SELECT prosrc FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1 AND prosecdef",[name]);return r.rows.length===1?r.rows[0].prosrc.replaceAll('\r\n','\n'):null};
+  if(aliases){
+   if(name!=='candidate')continue;
+   const adjusted=next.replace('x."wabaId"=a.waba_id HAVING count(*)=1',()=>`x."wabaId"=a.waba_id
+     AND ((c.phone IS NOT NULL AND x."contactId" ~ '^[1-9][0-9]{6,14}$' AND c.phone='+'||x."contactId")
+       OR (c.phone IS NULL AND x."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'))
+     AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" other WHERE other."conversationId"=c.id
+       AND other."phoneNumberId"=a.phone_number_id AND other."wabaId"=a.waba_id
+       AND other."contactId"<>x."contactId" AND other."contactId" !~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')
+     HAVING count(*)=1`);
+   if(adjusted===next||await current()!==body(next))throw fail('routing_drift');
+   await db.query(adjusted);
+   if(await current()!==body(adjusted))throw fail('routing_check');
+   continue;
+  }
   if(next===sql||await current()!==body(sql))throw fail('routing_drift');
   await db.query(next);
   if(await current()!==body(next))throw fail('routing_check');
@@ -183,7 +197,11 @@ export async function upgradeRouting(env){
   await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='3000ms'");
   const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
   if(check.rowCount!==1)throw fail('routing_owner');
-  await updateRoutingFunctions(db);
+  const pending=async()=>Number((await db.query("SELECT count(*) AS n FROM movil_collections_live.control c CROSS JOIN LATERAL movil_collections_live.observe(c.scope_ref,c.owner_revision,c.proof_digest) t WHERE c.scope_ref=$1",[env[prefix+'SCOPE_REF']])).rows[0].n);
+  const before=await pending();
+  await updateRoutingFunctions(db,true);
+  const after=await pending();
+  console.log('collections-routing aggregate',JSON.stringify({before,after}));
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
