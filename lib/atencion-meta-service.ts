@@ -234,12 +234,15 @@ export async function attentionMetaRuntime() {
     ?await import("./atencion-payment-receipt-storage"):null;
   const appliedReceipts=process.env.PAYMENT_APPLIED_RECEIPT_ENABLED==="true"
     ?await import("./payment-applied-receipt-store"):null;
+  const settlements=process.env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID===scope.phoneNumberId&&process.env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID===scope.wabaId
+    ?await import("./ally-settlement-delivery-store"):null;
   const store = createAttentionMetaStore(prisma as unknown as AttentionDatabase, { scope,
     sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
     onReminderOptOut: persistAttentionReminderOptOut,
     ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
-    ...(receipts||appliedReceipts?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
+    ...(receipts||appliedReceipts||settlements?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
       !!(await receipts?.applyAttentionPaymentReceiptDelivery(db,event,deliveryScope)
-        || await appliedReceipts?.applyPaymentAppliedReceiptDelivery(db,event,deliveryScope))}:{}) });
+        || await appliedReceipts?.applyPaymentAppliedReceiptDelivery(db,event,deliveryScope)
+        || await settlements?.applyNativeSettlementWhatsAppDelivery(db,event,deliveryScope))}:{}) });
   return { adapter, store, service: createAttentionMetaService(store, adapter,createAttentionCollectionTemplateStore(prisma as unknown as AttentionDatabase)) };
 }

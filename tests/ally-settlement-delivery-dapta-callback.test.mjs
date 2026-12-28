@@ -66,7 +66,7 @@ async function seed({ id = randomUUID(), settlementId = 101, channel = "WHATSAPP
     (id,"settlementId",channel,sequence,"requestId",recipient,payload,status,"sendStartedAt","leaseUntil","claimToken")
     VALUES ($1::uuid,$2,$3,1,$4::uuid,$5,$6::jsonb,$7,$8,$9,$10::uuid)`,
   id, settlementId, channel, randomUUID(), recipient, JSON.stringify({ allyName: `Aliado congelado ${settlementId}`, periodStart: "01/10/2026", periodEnd: "15/10/2026", netAmount: "$ 75.000,25", subject: "Liquidación", text: "No confirma un desembolso." }),
-  status, started ? new Date() : null, new Date(Date.now() + (leaseValid ? 300000 : -60000)), randomUUID());
+  status, started ? new Date() : null, status === "QUEUED" ? null : new Date(Date.now() + (leaseValid ? 300000 : -60000)), status === "QUEUED" ? null : randomUUID());
   if (document) await db.$executeRawUnsafe('INSERT INTO "AllySettlementDocument" ("settlementId",pdf,sha256,filename) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',
     settlementId, Buffer.from("%PDF-1.4 synthetic"), "a".repeat(64), `liquidacion-${settlementId}.pdf`);
   return id;

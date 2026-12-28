@@ -18,11 +18,11 @@ const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!v
 const unavailable=()=>Error('Live collections unavailable.')
 type Key={id:string;secret:Buffer}
 type Common={version:1;requestRef:string;issuedAt:string;owner:OwnerContext}
-type RequestBody=Common & ({operation:'observe'|'readiness'|'service-status'}|{operation:'dispatch';claim:Claim;decision:PublicDecision}|{operation:'receipt';claim:Claim})
+type RequestBody=Common & ({operation:'observe'|'readiness'|'service-status'|'settlement-readiness'}|{operation:'dispatch';claim:Claim;decision:PublicDecision}|{operation:'receipt';claim:Claim})
 function parseRequest(value:unknown):RequestBody|null{
   if(!value||typeof value!=='object'||!('operation' in value))return null
   const operation=value.operation
-  if(operation!=='observe'&&operation!=='dispatch'&&operation!=='receipt'&&operation!=='readiness'&&operation!=='service-status')return null
+  if(operation!=='observe'&&operation!=='dispatch'&&operation!=='receipt'&&operation!=='readiness'&&operation!=='service-status'&&operation!=='settlement-readiness')return null
   const fields=['version','requestRef','issuedAt','owner','operation']
   const required=operation==='dispatch'?[...fields,'claim','decision']:operation==='receipt'?[...fields,'claim']:fields
   const row=value as Record<string,unknown>
@@ -151,7 +151,7 @@ async function readBody(request:Request){
   }finally{reader.releaseLock()}
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
-export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date()){
+export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env)){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
@@ -176,7 +176,10 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   }
   return{async tick(){
     if(env[prefix+'ENABLED']!=='true'||!internallyOwned())return{observed:0,accepted:0,held:0}
-    try{const {config,executor,residentSource,residentProvider}=init();await residentProvider.verifyConnection();const owner=await residentSource.residentAdmit(config.scopeRef)
+    // Admission is local and authoritative. Shadow/idle passes must not
+    // consume Meta API calls. The executor verifies the provider immediately
+    // before each actual reservation, and the transport revalidates on send.
+    try{const {config,executor,residentSource}=init();const owner=await residentSource.residentAdmit(config.scopeRef)
       if(!owner)return{observed:0,accepted:0,held:1}
       return executor.tick({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
     }catch{return{observed:0,accepted:0,held:1}}
@@ -194,7 +197,11 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       if(decoded.operation==='dispatch')return signedResponse(body,decoded,{status:'blocked',reason:'resident-dispatch-only'},config.responseKey,clock())
       const attached=init()
       let result:unknown
-      if(decoded.operation==='readiness'||decoded.operation==='service-status'){
+      if(decoded.operation==='settlement-readiness'){
+        const state=await attached.residentSource.serviceState(decoded.owner.scopeRef)
+        if(state?.owner_revision!==decoded.owner.ownerRevision||state.proof_digest!==decoded.owner.proofDigest)return signedResponse(body,decoded,{status:'blocked',reason:'authority'},config.responseKey,clock())
+        result=await settlementReadiness(env)
+      }else if(decoded.operation==='readiness'||decoded.operation==='service-status'){
         const report=await summary(decoded.owner),observedAt=report.at.toISOString(),base={mode:report.mode,owner:report.ownerLabel,dispatcher:report.dispatcher,sender:'+573124085562',observedAt}
         if(!report.match)return signedResponse(body,decoded,{status:'blocked',reason:'authority'},config.responseKey,clock())
         if(decoded.operation==='readiness')result={status:report.dispatch?'ready':'blocked',...base,validUntil:report.dispatch?new Date(report.at.getTime()+60_000).toISOString():observedAt,

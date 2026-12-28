@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
 const { dispatchSettlementDeliveries } = await jiti.import("../lib/ally-settlement-delivery-dispatch.ts");
-const { DeliveryProviderError, sendSettlementDelivery } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
+const { DeliveryProviderError, DeliveryProviderDeferred, sendSettlementDelivery } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
 const { buildSettlementDeliveryPayload } = await jiti.import("../lib/ally-settlement-delivery-types.ts");
 const id = suffix => `11111111-1111-4111-8111-${String(suffix).padStart(12, "0")}`;
 const attempt = (channel, settlementId = 10, suffix = channel === "EMAIL" ? 1 : 2) => ({
@@ -34,6 +34,7 @@ function fixture(attempts, overrides = {}) {
     async failed(attemptId, error, uncertain, claimToken) {
       events.push(["failed", attemptId, claimToken]); outcomes.push({ attemptId, status: uncertain ? "UNCERTAIN" : "FAILED", error, uncertain });
     },
+    async defer(attemptId,error,retryAt,claimToken){events.push(['defer',attemptId,claimToken]);outcomes.push({attemptId,status:'QUEUED',retryAt,error});},
     ...overrides.store,
   };
   const document = async settlementId => {
@@ -61,6 +62,17 @@ test("email rejection preserves the settlement and WhatsApp is still processed i
   assert.equal(f.outcomes[0].uncertain, false); assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].recipient, whatsapp.recipient); assert.equal(f.requests[0].channel, "WHATSAPP");
   assert.equal(f.pdfs.size, 1, "delivery failure does not delete or modify saved settlement PDF");
+});
+
+test('shared Meta cooldown requeues the exact WhatsApp attempt before boundary and email still processes; after boundary never requeue',async()=>{
+  for(const crossed of [false,true]){
+    const whatsapp=attempt('WHATSAPP'),email=attempt('EMAIL');const f=fixture([whatsapp,email]);const retryAt=Date.now()+60000;
+    const send=async(data,options)=>{if(data.channel==='WHATSAPP'){if(crossed)await options.beforeSend();throw new DeliveryProviderDeferred(retryAt);}return f.send(data,options);};
+    assert.equal((await dispatchSettlementDeliveries({store:f.store,document:f.document,send})).processed,2);
+    assert.equal(f.outcomes[0].attemptId,whatsapp.id);assert.equal(f.outcomes[0].status,crossed?'FAILED':'QUEUED');
+    if(!crossed)assert.equal(f.outcomes[0].retryAt,retryAt);
+    assert.equal(f.outcomes[1].status,'SENT');assert.equal(f.outcomes[1].attemptId,email.id);
+  }
 });
 
 test("each channel receives only its settlement's saved PDF and original snapshot payload", async () => {

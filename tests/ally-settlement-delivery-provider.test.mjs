@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createJiti } from "jiti";
 import { fileURLToPath } from "node:url";
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const jiti = createJiti(import.meta.url, { alias: { "@": root } });
-const { sendSettlementDelivery, DeliveryProviderError, SETTLEMENT_WHATSAPP_TEMPLATE_BODY } =
+const { sendSettlementDelivery: sendSettlementDeliveryRaw, verifySettlementMetaReady, DeliveryProviderError, DeliveryProviderDeferred, SETTLEMENT_WHATSAPP_TEMPLATE_BODY } =
   await jiti.import("../lib/ally-settlement-delivery-provider.ts");
+const sendSettlementDelivery=(data,options)=>sendSettlementDeliveryRaw(data,{rateLimitGuard:unrestrictedMetaRateLimitFixture,...options});
 const attemptId = "11111111-1111-4111-8111-111111111111";
 const domainId = "22222222-2222-4222-8222-222222222222";
 const emailId = "33333333-3333-4333-8333-333333333333";
@@ -25,7 +27,7 @@ const input = (channel = "EMAIL", patch = {}) => ({
 });
 const verifiedDomain = () => ({ id: domainId, name: "finserpay.com", status: "verified", capabilities: { sending: "enabled" } });
 const template = () => ({
-  name: "liquidacion_aliado", status: "APPROVED", language: "es_CO", parameter_format: "POSITIONAL",
+  id: "444444444444444", name: "liquidacion_aliado", status: "APPROVED", category:"UTILITY", language: "es_CO", parameter_format: "POSITIONAL",
   components: [{ type: "HEADER", format: "DOCUMENT" }, { type: "BODY", text: SETTLEMENT_WHATSAPP_TEMPLATE_BODY }],
 });
 
@@ -77,6 +79,44 @@ test("disabled/missing configuration never calls the provider or beforeSend", as
     const f = fixture();
     await rejectsSafely(() => sendSettlementDelivery(input("WHATSAPP"), { env: { ...env, [key]: "" }, fetch: f.fetcher }), new RegExp(key));
     assert.equal(f.calls.length, 0);
+  }
+});
+
+test("native settlement waits for the shared WABA cooldown without contacting Meta or changing the send boundary",async()=>{
+  const f=fixture();let boundary=false;const retryAt=Date.now()+60000;
+  const rateLimitGuard={async assertAllowed(scope){assert.equal(scope.wabaId,env.WHATSAPP_BUSINESS_ACCOUNT_ID);throw Object.assign(new Error('Synthetic limit'),{code:'META_RATE_LIMITED',retryAt});},async observe(){throw new Error('unexpected observe')}};
+  await assert.rejects(()=>sendSettlementDelivery(input('WHATSAPP'),{env,fetch:f.fetcher,rateLimitGuard,beforeSend:async()=>{boundary=true;}}),error=>error instanceof DeliveryProviderDeferred&&error.retryAt===retryAt);
+  assert.equal(f.calls.length,0);assert.equal(boundary,false);
+  // Email uses Resend independently of the shared Meta guard.
+  assert.equal((await sendSettlementDelivery(input('EMAIL'),{env,fetch:f.fetcher,rateLimitGuard})).providerId,emailId);
+  assert.equal(f.calls.length,2);
+});
+
+test('prospective native readiness while still Dapta checks exact approved template and never uploads or sends',async()=>{
+  const nativeEnv={...env,WHATSAPP_SETTLEMENT_PROVIDER:'dapta',WHATSAPP_SETTLEMENT_ACCESS_TOKEN:'fixture-native-not-a-credential',WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID:'2148284059050848'};
+  const phone={id:nativeEnv.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID,display_phone_number:'+57 312 4085562'};
+  const f=fixture({phone,numbers:[phone]});
+  assert.deepEqual(await verifySettlementMetaReady({env:nativeEnv,fetch:f.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture}),{nativeReady:true,reason:'APPROVED'});
+  assert.equal(f.calls.length,3);assert.ok(f.calls.every(call=>!call.options.method||call.options.method==='GET'));
+  const duplicate=fixture({phone,numbers:[phone],templates:[template(),template()]});
+  assert.deepEqual(await verifySettlementMetaReady({env:nativeEnv,fetch:duplicate.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture}),{nativeReady:false,reason:'TEMPLATE_NOT_APPROVED'});
+  const blocked=fixture();const retryAt=Date.now()+60000;
+  assert.deepEqual(await verifySettlementMetaReady({env:nativeEnv,fetch:blocked.fetcher,rateLimitGuard:{async assertAllowed(){throw Object.assign(new Error('cooldown'),{code:'META_RATE_LIMITED',retryAt});},async observe(){throw Error('No request');}}}),{nativeReady:false,reason:'META_RATE_LIMITED'});
+  assert.equal(blocked.calls.length,0);
+  assert.deepEqual(await verifySettlementMetaReady({env:{...nativeEnv,WHATSAPP_SETTLEMENT_ACCESS_TOKEN:undefined},fetch:blocked.fetcher,rateLimitGuard:unrestrictedMetaRateLimitFixture}),{nativeReady:false,reason:'SETTLEMENT_META_CONFIG'});
+  assert.equal(blocked.calls.length,0);
+});
+
+test("Meta rejection while preparing the PDF records shared limit and defers before the POST; rejection after boundary is never requeued",async()=>{
+  for(const stage of ['media','messages']){
+    const retryAt=Date.now()+60000;const observed=[];let boundary=0;let checks=0;
+    const f=fixture({handle:(url)=>url.endsWith('/'+stage)?Response.json({error:{code:130429,message:'private synthetic provider text'}},{status:429,headers:{'retry-after':'60'}}):undefined});
+    const rateLimitGuard={async assertAllowed(){checks++;},async observe(scope,input){observed.push({scope,input});return{limited:true,retryAt};}};
+    await assert.rejects(()=>sendSettlementDelivery(input('WHATSAPP'),{env,fetch:f.fetcher,rateLimitGuard,beforeSend:async()=>{boundary++;}}),error=>{
+      assert.equal(error instanceof DeliveryProviderDeferred,stage==='media');assert.equal(error.uncertain,false);assert.ok(!error.message.includes('private synthetic'));return true;
+    });
+    assert.equal(boundary,stage==='media'?0:1);assert.equal(observed.length,1);assert.equal(observed[0].scope.wabaId,env.WHATSAPP_BUSINESS_ACCOUNT_ID);assert.equal(observed[0].input.status,429);assert.equal(observed[0].input.code,130429);assert.ok(checks>=4);
+    assert.equal(f.calls.some(call=>call.url.endsWith('/messages')),stage==='messages');
   }
 });
 

@@ -1,5 +1,5 @@
 import type { SettlementDeliveryAttempt } from "./ally-settlement-delivery-types";
-import { DeliveryProviderError, sendSettlementDelivery } from "./ally-settlement-delivery-provider";
+import { DeliveryProviderDeferred, DeliveryProviderError, sendSettlementDelivery } from "./ally-settlement-delivery-provider";
 
 export type DeliveryDispatchStore = {
   recover(): Promise<void>;
@@ -7,6 +7,7 @@ export type DeliveryDispatchStore = {
   beforeSend(id: string, claimToken: string): Promise<void>;
   accepted(id: string, providerId: string, claimToken: string): Promise<void>;
   failed(id: string, error: string, uncertain: boolean, claimToken: string): Promise<void>;
+  defer(id: string, error: string, retryAt: number, claimToken: string): Promise<void>;
 };
 
 export async function dispatchSettlementDeliveries(input: {
@@ -36,6 +37,13 @@ export async function dispatchSettlementDeliveries(input: {
       // If persistence fails after provider acceptance, retain the durable send boundary.
       await input.store.accepted(attempt.id, result.providerId, attempt.claimToken);
     } catch (error) {
+      if (!sending && error instanceof DeliveryProviderDeferred) {
+        // Reuse the exact attempt and immutable document. A send boundary is
+        // never rolled back or retried, so delayed work cannot duplicate.
+        await input.store.defer(attempt.id, error.message, error.retryAt, attempt.claimToken);
+        processed++;
+        continue;
+      }
       const uncertain = error instanceof DeliveryProviderError ? error.uncertain : sending;
       const message = error instanceof DeliveryProviderError ? error.message
         : sending ? "Resultado incierto del envío. Concilia con el proveedor antes de reenviar."

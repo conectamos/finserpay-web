@@ -7,7 +7,7 @@ import { allySettlementDeliverySchemaStatements } from "../scripts/ally-settleme
 
 const contacts = loadReissueModule("lib/ally-contact.ts");
 const types = loadReissueModule("lib/ally-settlement-delivery-types.ts");
-const { createSettlementDeliveryStore, enqueueInitialSettlementDeliveries, DeliveryConflictError } = loadReissueModule("lib/ally-settlement-delivery-store.ts", {
+const { createSettlementDeliveryStore, enqueueInitialSettlementDeliveries, DeliveryConflictError, applyNativeSettlementWhatsAppDelivery,readSettlementDeliveryCounts } = loadReissueModule("lib/ally-settlement-delivery-store.ts", {
   "./ally-contact": contacts,
   "./ally-settlement-delivery-types": types,
 });
@@ -77,6 +77,46 @@ test("dos workers concurrentes nunca reservan un mismo intento", async () => {
   assert.equal(claims.length, 2);
   assert.equal(new Set(claims.map((row) => row.id)).size, 2);
   assert.equal(await store.claim(100), null);
+});
+
+test("cooldown conserva el intento WhatsApp y deja libre correo; nunca aplaza después de iniciar envío", async()=>{
+  await initial();
+  const first=await claimChannel('WHATSAPP');const retryAt=Date.now()+60000;
+  await store.defer(first.id,'Meta temporalmente limitado',retryAt,first.claimToken);
+  const queued=(await rows()).find(row=>row.id===first.id);assert.equal(queued.status,'QUEUED');assert.equal(queued.claimToken,null);assert.equal(new Date(queued.leaseUntil).getTime(),retryAt);
+  const email=await store.claim(100);assert.equal(email.channel,'EMAIL');await store.beforeSend(email.id,email.claimToken);await store.accepted(email.id,'fixture-email-accepted',email.claimToken);
+  assert.equal(await store.claim(100),null);
+  assert.equal((await store.retry(snapshot(),'WHATSAPP',randomUUID(),9)).id,first.id);
+  await expire(first.id);const resumed=await store.claim(100);assert.equal(resumed.id,first.id);assert.notEqual(resumed.claimToken,first.claimToken);
+  await assert.rejects(store.defer(first.id,'stale ownership',retryAt,first.claimToken));
+  await store.beforeSend(resumed.id,resumed.claimToken);
+  await assert.rejects(store.defer(resumed.id,'late limit',retryAt,resumed.claimToken));
+  const current=(await rows()).find(row=>row.id===first.id);assert.equal(current.status,'PROCESSING');assert.ok(current.sendStartedAt);
+});
+
+test('existing signed Attention reconciliation only applies exact native settlement receipt, keeps Dapta claims independent',async()=>{
+  await initial();
+  const native=await claimChannel('WHATSAPP');await store.beforeSend(native.id,native.claimToken);
+  const scope={phoneNumberId:'1162059967000416',wabaId:'2148284059050848'};
+  const receipt={requestId:native.id,id:'wamid.native123456',recipient:native.recipient,status:'delivered',timestamp:new Date(Date.now()+1000).toISOString()};
+  for(const bad of [{...receipt,requestId:undefined},{...receipt,requestId:randomUUID()},{...receipt,recipient:'573009876543'},{...receipt,id:'invalid'}])assert.equal(await applyNativeSettlementWhatsAppDelivery(db,bad,scope),false);
+  assert.equal(await applyNativeSettlementWhatsAppDelivery(db,receipt,{...scope,wabaId:'foreign'}),false);
+  assert.equal(await applyNativeSettlementWhatsAppDelivery(db,receipt,scope),true);
+  assert.equal((await rows()).find(row=>row.id===native.id).status,'SENT');
+  assert.equal(await applyNativeSettlementWhatsAppDelivery(db,{...receipt,id:'wamid.othernative'},scope),false);
+  assert.equal(await applyNativeSettlementWhatsAppDelivery(db,receipt,scope),false);
+  const after=await readSettlementDeliveryCounts(db);assert.equal(after.whatsappSent,1);assert.equal(after.emailQueued,1);assert.equal(after.daptaOpenClaims,0);
+  await initial(snapshot(200,2));const dapta=await db.$queryRawUnsafe(`SELECT id FROM "AllySettlementDeliveryAttempt" WHERE "settlementId"=200 AND channel='WHATSAPP'`);
+  await db.$executeRawUnsafe(`UPDATE "AllySettlementDeliveryAttempt" SET "createdAt"=now()-interval '1 hour' WHERE id=$1::uuid`,dapta[0].id);
+  const attempt=await store.claim(200);await store.beforeSend(attempt.id,attempt.claimToken);
+  await db.$executeRawUnsafe('INSERT INTO "AllySettlementDaptaClaim"("attemptId",recipient) VALUES($1::uuid,$2)',attempt.id,attempt.recipient);
+  const other={...receipt,requestId:attempt.id,recipient:attempt.recipient,id:'wamid.daptaexisting',timestamp:new Date(Date.now()+2000).toISOString()};
+  assert.equal(await applyNativeSettlementWhatsAppDelivery(db,other,scope),false);
+  assert.equal((await rows()).find(row=>row.id===attempt.id).status,'PROCESSING');
+  assert.equal((await readSettlementDeliveryCounts(db)).daptaOpenClaims,1);
+  // Existing independently signed settlement webhook behavior is preserved.
+  await store.reconcileWhatsApp({attemptId:attempt.id,recipient:attempt.recipient,providerId:other.id,status:'sent',timestamp:new Date(other.timestamp)});
+  assert.equal((await rows()).find(row=>row.id===attempt.id).status,'SENT');
 });
 
 test("claim resuelve el aliado de la liquidación para payloads históricos o con identidad ajena", async () => {

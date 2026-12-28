@@ -7,6 +7,7 @@ import {join,resolve} from 'node:path';
 import {createServer} from 'node:net';
 import pg from 'pg';
 import {prepareCollectionsLiveFromRailway,selectsCollectionsLiveRelease} from '../scripts/movil-ai-mfin/install-collections-live.mjs';
+import {allySettlementDeliverySchemaStatements} from '../scripts/ally-settlement-delivery-schema.mjs';
 const pgBin='C:/Program Files/PostgreSQL/18/bin',openssl='C:/Program Files/Git/mingw64/bin/openssl.exe';
 const available=process.platform==='win32'&&existsSync(join(pgBin,'initdb.exe'))&&existsSync(openssl);
 const exec=(file,args)=>execFileSync(file,args,{windowsHide:true,stdio:'pipe',timeout:60_000});
@@ -71,5 +72,28 @@ test('consolidated installer with real PG18/TLS creates shadow only, three isola
   await assert.rejects(prepareCollectionsLiveFromRailway(verification,readOnlyDeps),/schema_grants/);
   await admin.query('REVOKE EXECUTE ON FUNCTION movil_collections_identity.phone(text) FROM movil_collections_identity_reader');
   assert.equal((await prepareCollectionsLiveFromRailway(verification,readOnlyDeps)).schemaVerified,true);
+  // The settlement queue is pre-existing and its historical deliveries are
+  // preserved. The next code-only release keeps Dapta as the current owner.
+  await admin.query('CREATE TABLE public."Aliado"(id int PRIMARY KEY);CREATE TABLE public."LiquidacionAliado"(id int PRIMARY KEY,"aliadoId" int REFERENCES public."Aliado"(id));INSERT INTO public."Aliado" VALUES(1);INSERT INTO public."LiquidacionAliado" VALUES(1,1)');
+  for(const sql of allySettlementDeliverySchemaStatements)await admin.query(sql);
+  await admin.query(`INSERT INTO public."AllySettlementDelivery"("settlementId",channel) VALUES(1,'WHATSAPP');
+    INSERT INTO public."AllySettlementDeliveryAttempt"(id,"settlementId",channel,sequence,"requestId",payload,status) VALUES(gen_random_uuid(),1,'WHATSAPP',1,gen_random_uuid(),'{}','SENT')`);
+  const settlementVerification={...verification,RAILWAY_GIT_COMMIT_SHA:'d'.repeat(40),[pre+'BASE_COMMIT']:'6e3a9b0fd451861cb6d23f2d7d82efdea34a3c81',[pre+'RELEASE_COMMIT']:'d'.repeat(40),
+    ALLY_SETTLEMENT_DELIVERY_ENABLED:'true',WHATSAPP_SETTLEMENT_PROVIDER:'dapta',WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID:'2148284059050848',WHATSAPP_SETTLEMENT_TEMPLATE_NAME:'liquidacion_aliado',WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE:'es_CO'};
+  await assert.rejects(prepareCollectionsLiveFromRailway({...settlementVerification,WHATSAPP_SETTLEMENT_PROVIDER:'meta'},readOnlyDeps),/settlement_runtime_flags/);
+  const next=await prepareCollectionsLiveFromRailway(settlementVerification,readOnlyDeps);assert.equal(next.settlementQueueVerified,true);assert.equal(next.settlementProvider,'dapta');assert.equal(next.readOnly,true);
+  const activateSettlement={...settlementVerification,[pre+'SETTLEMENT_ACTIVATION_ENABLED']:'true',WHATSAPP_SETTLEMENT_PROVIDER:'meta',WHATSAPP_SETTLEMENT_ACCESS_TOKEN:settlementVerification.WHATSAPP_ATTENTION_ACCESS_TOKEN};
+  await assert.rejects(prepareCollectionsLiveFromRailway({...activateSettlement,WHATSAPP_SETTLEMENT_ACCESS_TOKEN:'different-synthetic-token'},readOnlyDeps),/settlement_runtime_flags/);
+  await admin.query(`INSERT INTO public."AllySettlementDeliveryAttempt"(id,"settlementId",channel,sequence,"requestId",payload,status) VALUES(gen_random_uuid(),1,'WHATSAPP',2,gen_random_uuid(),'{}','UNCERTAIN')`);
+  await assert.rejects(prepareCollectionsLiveFromRailway(activateSettlement,readOnlyDeps),/settlement_transit/);
+  await admin.query('UPDATE public."AllySettlementDeliveryAttempt" SET status=\'QUEUED\' WHERE sequence=2');
+  await admin.query(`INSERT INTO public."AllySettlementDaptaClaim"("attemptId",recipient) SELECT id,'573001234567' FROM public."AllySettlementDeliveryAttempt" WHERE sequence=2`);
+  await assert.rejects(prepareCollectionsLiveFromRailway(activateSettlement,readOnlyDeps),/settlement_transit/);
+  await admin.query('UPDATE public."AllySettlementDeliveryAttempt" SET status=\'FAILED\' WHERE sequence=2; UPDATE public."AllySettlementDaptaClaim" SET "receiptStatus"=\'FAILED\'');
+  const activated=await prepareCollectionsLiveFromRailway(activateSettlement,readOnlyDeps);assert.equal(activated.settlementProvider,'meta');assert.equal(activated.settlementTransitClear,true);assert.equal(activated.readOnly,true);assert.equal(activated.messagesSent,0);
+  assert.equal((await admin.query('SELECT count(*)::int AS n FROM public."AllySettlementDeliveryAttempt" WHERE status=\'SENT\'')).rows[0].n,1);
+  await admin.query('ALTER TABLE public."AllySettlementDeliveryAttempt" RENAME COLUMN "leaseUntil" TO "incompatibleLease"');
+  await assert.rejects(prepareCollectionsLiveFromRailway(settlementVerification,readOnlyDeps),/settlement_queue_schema/);
+  await admin.query('ALTER TABLE public."AllySettlementDeliveryAttempt" RENAME COLUMN "incompatibleLease" TO "leaseUntil"');
  }finally{await admin?.end().catch(()=>{});if(server&&server.exitCode===null){try{pgCommand('pg_ctl',['-D',data,'stop','-m','fast','-w']);}catch{server.kill();}}}
 });

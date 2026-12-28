@@ -6,11 +6,13 @@ import { createJiti } from "jiti";
 import { PGlite } from "@electric-sql/pglite";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { allySettlementDeliverySchemaStatements } from "../scripts/ally-settlement-delivery-schema.mjs";
+import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixture.mjs";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("../", import.meta.url)) } });
 const { createSettlementDeliveryStore, enqueueInitialSettlementDeliveries } = await jiti.import("../lib/ally-settlement-delivery-store.ts");
 const { dispatchSettlementDeliveries } = await jiti.import("../lib/ally-settlement-delivery-dispatch.ts");
-const { sendSettlementDelivery, SETTLEMENT_WHATSAPP_TEMPLATE_BODY } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
+const { sendSettlementDelivery: sendSettlementDeliveryRaw, SETTLEMENT_WHATSAPP_TEMPLATE_BODY } = await jiti.import("../lib/ally-settlement-delivery-provider.ts");
+const sendSettlementDelivery=(data,options)=>sendSettlementDeliveryRaw(data,{rateLimitGuard:unrestrictedMetaRateLimitFixture,...options});
 const { buildAllyPaymentSettlementPdf } = await jiti.import("../lib/ally-payment-settlement-pdf.ts");
 
 function adapter(client) {
@@ -127,7 +129,7 @@ test("flujo completo offline: commit, PDF real, Resend/Meta ficticios, aislamien
       if (parsed.pathname === `/v25.0/${wabaId}/message_templates`) {
         assert.equal(parsed.searchParams.get("name"), env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME);
         return Response.json({ data: [{
-          name: env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME, status: "APPROVED", language: "es_CO", parameter_format: "POSITIONAL",
+          id:"444444444444444", name: env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME, status: "APPROVED", category:"UTILITY", language: "es_CO", parameter_format: "POSITIONAL",
           components: [{ type: "HEADER", format: "DOCUMENT" }, { type: "BODY", text: SETTLEMENT_WHATSAPP_TEMPLATE_BODY }],
         }] });
       }

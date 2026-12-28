@@ -18,6 +18,64 @@ type SettlementSnapshot = {
 };
 export class DeliveryConflictError extends Error {}
 
+type SettlementWhatsAppReceipt = { attemptId: string; providerId: string; recipient: string; status: string; timestamp: Date };
+const officialSettlementMetaScope = { phoneNumberId: "1162059967000416", wabaId: "2148284059050848" };
+
+async function applySettlementReceipt(db: Pick<DeliveryDb,"$queryRawUnsafe">, input: SettlementWhatsAppReceipt, nativeOnly = false) {
+  const sent = ["sent", "delivered", "read"].includes(input.status);
+  if (!sent && input.status !== "failed") return false;
+  const changed=await db.$queryRawUnsafe<Array<{applied:number}>>(
+    `UPDATE public."AllySettlementDeliveryAttempt" AS attempt SET "status"=$4,"providerId"=$2,
+      "sentAt"=CASE WHEN $4='SENT' THEN COALESCE("sentAt",$5) ELSE "sentAt" END,
+      "error"=CASE WHEN $4='FAILED' THEN 'Meta informó un fallo de entrega. Puedes reintentar este canal.' ELSE NULL END,
+      "leaseUntil"=NULL,"providerEventAt"=$5
+      WHERE "id"=$1::uuid AND "channel"='WHATSAPP' AND "recipient"=$3
+        AND ("providerId" IS NULL OR "providerId"=$2) AND "sendStartedAt" IS NOT NULL
+        AND (NOT $6::boolean OR ("sendStartedAt"<=$5::timestamptz+interval '5 seconds'
+          AND NOT EXISTS(SELECT 1 FROM public."AllySettlementDaptaClaim" c WHERE c."attemptId"=attempt."id")))
+        AND ("providerEventAt" IS NULL OR "providerEventAt"<$5
+          OR ("providerEventAt"=$5 AND $4='FAILED' AND "status"<>'FAILED'))
+        RETURNING 1 AS applied`,
+    input.attemptId, input.providerId, input.recipient, sent ? "SENT" : "FAILED", input.timestamp, nativeOnly,
+  );
+  return changed.length > 0;
+}
+
+/** Called only by the existing authenticated native Attention webhook. A
+ * Dapta-authorized claim remains on its established callback path. No
+ * settlement data or recipient is returned or copied to Attention. */
+export async function applyNativeSettlementWhatsAppDelivery(db: Pick<DeliveryDb,"$queryRawUnsafe">, event: { requestId?: string; id: string; recipient: string; status: string; timestamp: string }, scope: { phoneNumberId: string; wabaId: string }, now = Date.now()) {
+  if (scope.phoneNumberId !== officialSettlementMetaScope.phoneNumberId || scope.wabaId !== officialSettlementMetaScope.wabaId ||
+      typeof event.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(event.requestId) ||
+      !/^wamid\.[A-Za-z0-9_+=/-]{1,490}$/.test(event.id) || !/^[1-9]\d{7,14}$/.test(event.recipient) || !["sent","delivered","read","failed"].includes(event.status)) return false;
+  const timestamp = new Date(event.timestamp);
+  if (!Number.isFinite(timestamp.getTime()) || timestamp.getTime() > now + 5 * 60_000) return false;
+  const [ready]=await db.$queryRawUnsafe<Array<{ready:boolean}>>(`SELECT to_regclass('public."AllySettlementDeliveryAttempt"') IS NOT NULL AND to_regclass('public."AllySettlementDaptaClaim"') IS NOT NULL AS ready`);
+  if (!ready?.ready) return false;
+  return applySettlementReceipt(db, {attemptId:event.requestId.toLowerCase(),providerId:event.id,recipient:event.recipient,status:event.status,timestamp}, true);
+}
+
+export type SettlementDeliveryCounts = {emailQueued:number;whatsappQueued:number;whatsappProcessing:number;whatsappUncertain:number;whatsappSent:number;whatsappFailed:number;daptaOpenClaims:number};
+
+/** Aggregate-only observation for the existing signed CRM status route. No
+ * attempt is claimed/recovered and no contact or document column is selected. */
+export async function readSettlementDeliveryCounts(db: Pick<DeliveryDb,"$queryRawUnsafe">):Promise<SettlementDeliveryCounts|null>{
+  try{
+    const [row]=await db.$queryRawUnsafe<SettlementDeliveryCounts[]>(`SELECT
+      count(*) FILTER(WHERE a.channel='EMAIL' AND a.status='QUEUED')::int AS "emailQueued",
+      count(*) FILTER(WHERE a.channel='WHATSAPP' AND a.status='QUEUED')::int AS "whatsappQueued",
+      count(*) FILTER(WHERE a.channel='WHATSAPP' AND a.status='PROCESSING')::int AS "whatsappProcessing",
+      count(*) FILTER(WHERE a.channel='WHATSAPP' AND a.status='UNCERTAIN')::int AS "whatsappUncertain",
+      count(*) FILTER(WHERE a.channel='WHATSAPP' AND a.status='SENT')::int AS "whatsappSent",
+      count(*) FILTER(WHERE a.channel='WHATSAPP' AND a.status='FAILED')::int AS "whatsappFailed",
+      (SELECT count(*)::int FROM public."AllySettlementDaptaClaim" d JOIN public."AllySettlementDeliveryAttempt" q ON q.id=d."attemptId"
+        WHERE q.channel='WHATSAPP' AND (q.status='QUEUED' OR (q.status IN ('PROCESSING','UNCERTAIN') AND (d."receiptStatus" IS NULL OR d."receiptStatus"='UNCERTAIN')))) AS "daptaOpenClaims"
+      FROM public."AllySettlementDeliveryAttempt" a`);
+    if(!row||Object.keys(row).length!==7||Object.values(row).some(n=>!Number.isSafeInteger(n)||n<0))return null;
+    return row;
+  }catch{return null;}
+}
+
 async function contact(db: DeliveryDb, settlementId: number, channel: SettlementDeliveryChannel) {
   const [row] = await db.$queryRawUnsafe<Array<{ email: string | null; telefonoWhatsapp: string | null }>>(
     'SELECT a."email", a."telefonoWhatsapp" FROM public."Aliado" a JOIN public."LiquidacionAliado" s ON s."aliadoId"=a."id" WHERE s."id"=$1',
@@ -141,7 +199,7 @@ export function createSettlementDeliveryStore(db: DeliveryDatabase) {
         `UPDATE public."AllySettlementDeliveryAttempt" AS attempt SET "status"='PROCESSING',
             "attemptedAt"=now(),"leaseUntil"=now()+interval '5 minutes',"claimToken"=$2::uuid
           WHERE "id"=(SELECT "id" FROM public."AllySettlementDeliveryAttempt"
-            WHERE "status"='QUEUED' AND ($1::integer IS NULL OR "settlementId"=$1)
+            WHERE "status"='QUEUED' AND ("leaseUntil" IS NULL OR "leaseUntil"<=now()) AND ($1::integer IS NULL OR "settlementId"=$1)
             ORDER BY "createdAt","id" LIMIT 1 FOR UPDATE SKIP LOCKED)
           RETURNING attempt.*, (SELECT s."aliadoId" FROM public."LiquidacionAliado" s
             WHERE s."id"=attempt."settlementId") AS "allyId"`,
@@ -169,6 +227,15 @@ export function createSettlementDeliveryStore(db: DeliveryDatabase) {
         id, uncertain ? "UNCERTAIN" : "FAILED", error.slice(0, 600), claimToken,
       );
     },
+    async defer(id: string, error: string, retryAt: number, claimToken: string) {
+      if (!Number.isSafeInteger(retryAt) || !Number.isFinite(new Date(retryAt).getTime())) throw new Error("Vigencia del reintento inválida.");
+      const changed = await db.$executeRawUnsafe(
+        `UPDATE public."AllySettlementDeliveryAttempt" SET "status"='QUEUED',"error"=$2,"leaseUntil"=$3::timestamptz,"claimToken"=NULL
+          WHERE "id"=$1::uuid AND "claimToken"=$4::uuid AND "status"='PROCESSING' AND "sendStartedAt" IS NULL`,
+        id, error.slice(0, 600), new Date(retryAt).toISOString(), claimToken,
+      );
+      if (!changed) throw new Error("El intento perdió su reserva o ya inició un envío.");
+    },
     async document(settlementId: number, build: () => Promise<Buffer>) {
       const read = () => db.$queryRawUnsafe<Array<{ pdf: Uint8Array; filename: string }>>(
         'SELECT "pdf","filename" FROM public."AllySettlementDocument" WHERE "settlementId"=$1', settlementId,
@@ -187,19 +254,7 @@ export function createSettlementDeliveryStore(db: DeliveryDatabase) {
     },
     async reconcileWhatsApp(input: { attemptId: string; providerId: string; recipient: string; status: string; timestamp: Date }) {
       // Signed Meta webhook: match callback, recipient AND provider id to avoid cross-ally updates.
-      const sent = ["sent", "delivered", "read"].includes(input.status);
-      if (!sent && input.status !== "failed") return;
-      await db.$executeRawUnsafe(
-        `UPDATE public."AllySettlementDeliveryAttempt" SET "status"=$4,"providerId"=$2,
-          "sentAt"=CASE WHEN $4='SENT' THEN COALESCE("sentAt",$5) ELSE "sentAt" END,
-          "error"=CASE WHEN $4='FAILED' THEN 'Meta informó un fallo de entrega. Puedes reintentar este canal.' ELSE NULL END,
-          "leaseUntil"=NULL,"providerEventAt"=$5
-          WHERE "id"=$1::uuid AND "channel"='WHATSAPP' AND "recipient"=$3
-            AND ("providerId" IS NULL OR "providerId"=$2) AND "sendStartedAt" IS NOT NULL
-            AND ("providerEventAt" IS NULL OR "providerEventAt"<$5
-              OR ("providerEventAt"=$5 AND $4='FAILED' AND "status"<>'FAILED'))`,
-        input.attemptId, input.providerId, input.recipient, sent ? "SENT" : "FAILED", input.timestamp,
-      );
+      await applySettlementReceipt(db,input);
     },
   };
 }

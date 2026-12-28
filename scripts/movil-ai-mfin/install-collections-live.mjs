@@ -5,6 +5,7 @@ import {normalizeCaFingerprint} from './database-ca.mjs';
 import {createScramVerifier} from './provision-database-logins.mjs';
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_',base='1bba0b449da8f6932599448cb61b8d1572aaf532';
 const verifyBase='906fbf14b641056e4e1049171cf38c0e8cb36e8f';
+const settlementVerifyBase='6e3a9b0fd451861cb6d23f2d7d82efdea34a3c81';
 const installedSchemaManifest='a3fc74e44d261425b185fa1f1806c424b11b8ce36022b23f3d313505071ced9f';
 const officialCaPin='382f4fad47d483576d9f640e5221549362fc99299cdfa87fde4135bd0a2eee48';
 const rolePlans=[['FINSER_MOVIL_COLLECTIONS_LIVE_','movil_collections_live_worker',['observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document']],['FINSER_MOVIL_COLLECTIONS_IDENTITY_','movil_collections_identity_reader',['read_bundle','source_digest']],['FINSER_MOVIL_COLLECTIONS_CONTROL_','movil_collections_control_writer',['change_control']]];
@@ -70,11 +71,31 @@ async function verifyInstalledSchema(client){
     AND to_regclass('public."WhatsAppAutomationMetaOutbox_conversation"') IS NOT NULL AS welcome_schema`);
  if(rows.length!==1||Object.values(rows[0]).some(value=>value!==true))throw fail('schema_catalog');
 }
+async function verifySettlementQueueSchema(client,activating){
+ const {rows}=await client.query(`SELECT
+   to_regclass('public."AllySettlementDeliveryAttempt"') IS NOT NULL AND to_regclass('public."AllySettlementDaptaClaim"') IS NOT NULL AS tables,
+   has_table_privilege(current_user,'public."AllySettlementDeliveryAttempt"','SELECT') AND has_table_privilege(current_user,'public."AllySettlementDaptaClaim"','SELECT') AS readable,
+   NOT row_security_active('public."AllySettlementDeliveryAttempt"') AND NOT row_security_active('public."AllySettlementDaptaClaim"') AS unfiltered,
+   (SELECT count(*) FROM pg_attribute WHERE attrelid='public."AllySettlementDeliveryAttempt"'::regclass AND NOT attisdropped AND
+      (attname='leaseUntil' AND atttypid='timestamptz'::regtype OR attname='claimToken' AND atttypid='uuid'::regtype OR attname='status' AND atttypid='text'::regtype
+       OR attname='sendStartedAt' AND atttypid='timestamptz'::regtype OR attname='providerEventAt' AND atttypid='timestamptz'::regtype))=5
+   AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='public."AllySettlementDaptaClaim"'::regclass AND attname='receiptStatus' AND atttypid='text'::regtype AND NOT attisdropped) AS queue_columns`);
+ if(rows.length!==1||Object.values(rows[0]).some(value=>value!==true))throw fail('settlement_queue_schema');
+ if(activating){
+  const transit=(await client.query(`SELECT
+    NOT EXISTS(SELECT FROM public."AllySettlementDeliveryAttempt" WHERE channel='WHATSAPP' AND status IN ('PROCESSING','UNCERTAIN'))
+    AND NOT EXISTS(SELECT FROM public."AllySettlementDaptaClaim" d JOIN public."AllySettlementDeliveryAttempt" a ON a.id=d."attemptId"
+      WHERE a.channel='WHATSAPP' AND (a.status='QUEUED' OR (a.status IN ('PROCESSING','UNCERTAIN') AND (d."receiptStatus" IS NULL OR d."receiptStatus"='UNCERTAIN')))) AS clear`)).rows[0];
+  if(transit?.clear!==true)throw fail('settlement_transit');
+ }
+}
 async function prepareCollectionsLiveInternal(env=process.env,deps={}){
- const now=deps.now??new Date(),commit=env[prefix+'RELEASE_COMMIT'],verifying=env[prefix+'VERIFY_ENABLED']==='true',expectedBase=verifying?verifyBase:base;
+ const now=deps.now??new Date(),commit=env[prefix+'RELEASE_COMMIT'],verifying=env[prefix+'VERIFY_ENABLED']==='true',settlementVerifying=verifying&&env[prefix+'BASE_COMMIT']===settlementVerifyBase,activating=env[prefix+'SETTLEMENT_ACTIVATION_ENABLED']==='true',expectedBase=verifying?(settlementVerifying?settlementVerifyBase:verifyBase):base;
  if((verifying?env[prefix+'INSTALL_ENABLED']!=='false':env[prefix+'INSTALL_ENABLED']!=='true'||!['false',undefined].includes(env[prefix+'VERIFY_ENABLED']))||env[prefix+'BASE_COMMIT']!==expectedBase||! /^[a-f0-9]{40}$/.test(commit??'')||commit===expectedBase||env.RAILWAY_GIT_COMMIT_SHA!==commit||env[prefix+'DISPATCHER']!=='finser-resident'||env[prefix+'PUBLIC_ONLY']!=='false'||
   [prefix+'ENABLED',prefix+'RESIDENT_ENABLED',prefix+'FINANCIAL_ENABLED',prefix+'DOCUMENTS_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED','FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED','FINSER_MOVIL_COLLECTIONS_CONTROL_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_ENABLED','WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED'].some(key=>env[key]!=='true'))throw fail('release');
  if(verifying&&(env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta'||env.DAPTA_BIENVENIDA_ENABLED!=='true'||env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true'||env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true'||env.WHATSAPP_GRAPH_API_VERSION!=='v25.0'||!env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()))throw fail('runtime_flags');
+ if(!['true','false',undefined].includes(env[prefix+'SETTLEMENT_ACTIVATION_ENABLED'])||activating&&!settlementVerifying)throw fail('settlement_runtime_flags');
+ if(settlementVerifying&&(env.ALLY_SETTLEMENT_DELIVERY_ENABLED!=='true'||env.WHATSAPP_SETTLEMENT_PROVIDER!==(activating?'meta':'dapta')||env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID!=='2148284059050848'||env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME!=='liquidacion_aliado'||env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=='es_CO'||activating&&(!env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN?.trim()||env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN!==env.WHATSAPP_ATTENTION_ACCESS_TOKEN)))throw fail('settlement_runtime_flags');
  const a=JSON.parse(env[prefix+'CONTROL_APPROVAL_JSON']??'null'),fields=['scopeRef','sender','phoneNumberId','wabaId','workspaceId','agentId','agentChannelIdFromConfig','ownerApprovalDigest','approvedAt'];
  if(!a||Object.keys(a).length!==fields.length||fields.some(k=>!Object.hasOwn(a,k))||!/^MCOL-S-[a-f0-9]{32}$/.test(a.scopeRef)||a.sender!=='+573124085562'||a.phoneNumberId!=='1162059967000416'||a.wabaId!=='2148284059050848'||a.phoneNumberId!==env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID||a.wabaId!==env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID||a.workspaceId!==env.DAPTA_ATTENTION_WORKSPACE_ID||a.agentId!==env.DAPTA_ATTENTION_AGENT_ID||a.agentChannelIdFromConfig!==true||!env.DAPTA_ATTENTION_AGENT_CHANNEL_ID||! /^[a-f0-9]{64}$/.test(a.ownerApprovalDigest)||!utc(a.approvedAt)||Date.parse(a.approvedAt)>+now||+now-Date.parse(a.approvedAt)>86400000)throw fail('scope_approval');
  const crypt=['REQUEST_KEY_HEX','RESPONSE_KEY_HEX','REFERENCE_KEY_HEX'].map(k=>env[prefix+k]);crypt.push(env.FINSER_MOVIL_COLLECTIONS_CONTROL_KEY_HEX);
@@ -92,7 +113,7 @@ async function prepareCollectionsLiveInternal(env=process.env,deps={}){
    stage='lock';await client.query("SET LOCAL lock_timeout='3000ms'");if(!verifying)await client.query("SELECT pg_advisory_xact_lock(hashtextextended('finserpay:collections-live-install:v1',0))");
    stage='shadow_scope';const source=(await client.query(`SELECT EXISTS(SELECT 1 FROM movil_collections_shadow.scope WHERE scope_ref=$1 AND sender=$2 AND phone_number_id=$3 AND waba_id=$4 AND workspace_id=$5 AND agent_id=$6 AND agent_channel_id=$7 AND owner='diana-or-native' AND revoked_at IS NULL AND valid_until>clock_timestamp()) AS matched`,[a.scopeRef,a.sender,a.phoneNumberId,a.wabaId,a.workspaceId,a.agentId,env.DAPTA_ATTENTION_AGENT_CHANNEL_ID])).rows[0];if(source?.matched!==true)throw fail(stage);
    stage='schema';
-   if(verifying){await verifyInstalledSchema(client);await verifyInstalledFunctions(client,contents,plans);}
+   if(verifying){await verifyInstalledSchema(client);await verifyInstalledFunctions(client,contents,plans);if(settlementVerifying)await verifySettlementQueueSchema(client,activating);}
    else for(const sql of contents)await client.query(sql.replace(/^BEGIN;$/m,'').replace(/^COMMIT;$/m,''));
    for(const p of plans){stage='role';const old=(await client.query('SELECT rolcanlogin FROM pg_roles WHERE rolname=$1',[p.name])).rows[0];if(!old||verifying&&!old.rolcanlogin)throw fail(stage);if(!old.rolcanlogin)await client.query(`ALTER ROLE "${p.name}" LOGIN PASSWORD '${createScramVerifier(p.password)}'`);await boundary(client,p.name,p.functions,p.schema);}
    stage='control';const suffix=a.scopeRef.slice(-32);
@@ -102,7 +123,7 @@ async function prepareCollectionsLiveInternal(env=process.env,deps={}){
   }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
  }catch(error){if(/^Instalación de cartera no acreditada/.test(error?.message??''))throw error;throw fail(stage,state(error));}finally{await client.end().catch(()=>{});}
  for(const p of plans){const reader=createClient(connection(p.url,p.ca));try{await reader.connect();await roleVerified(reader,p.name);await boundary(reader,p.name,p.functions,p.schema);}catch(error){throw fail('reader_probe_after_schema_commit',state(error));}finally{await reader.end().catch(()=>{});}}
- const result={schemaInstalled:!verifying,...(verifying?{schemaVerified:true,readOnly:true,liveScopes:0,liveTurns:0,controlAttempts:0,welcomeAttempts:0}:{}),manifest,controlMode:'shadow',liveOwners:0,restrictedLogins:3,encrypted:true,customerDataRead:false,messagesSent:0};console.log(JSON.stringify(result));return result;
+ const result={schemaInstalled:!verifying,...(verifying?{schemaVerified:true,readOnly:true,liveScopes:0,liveTurns:0,controlAttempts:0,welcomeAttempts:0}:{}),...(settlementVerifying?{settlementQueueVerified:true,settlementProvider:activating?'meta':'dapta',...(activating?{settlementTransitClear:true}:{} )}:{}),manifest,controlMode:'shadow',liveOwners:0,restrictedLogins:3,encrypted:true,customerDataRead:false,messagesSent:0};console.log(JSON.stringify(result));return result;
 }
 export async function prepareCollectionsLiveFromRailway(env=process.env,deps={}){
  try{return await prepareCollectionsLiveInternal(env,deps);}catch(error){

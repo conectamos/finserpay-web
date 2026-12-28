@@ -1,6 +1,7 @@
 import { normalizeWhatsAppRecipient } from "@/lib/whatsapp";
 import { createSettlementDaptaToken } from "./ally-settlement-delivery-dapta-auth";
 import { createSettlementMediaUrl } from "./ally-settlement-delivery-media";
+import type { MetaRateLimitGuard, MetaRateLimitScope } from "./whatsapp-meta-rate-limit";
 
 export const SETTLEMENT_EMAIL_FROM = "FINSER PAY <pagos@finserpay.com>";
 const SETTLEMENT_EMAIL_COPIES = ["pagos@finserpay.com", "contabilidadfinserpaysas@gmail.com"];
@@ -23,6 +24,15 @@ export class DeliveryProviderError extends Error {
   }
 }
 
+/** Before the durable message boundary only: keep the same attempt queued
+ * until the official shared Meta WABA limit permits another attempt. */
+export class DeliveryProviderDeferred extends DeliveryProviderError {
+  constructor(public readonly retryAt: number, public readonly reason: "META_RATE_LIMITED" | "META_RATE_LIMIT_STORAGE_FAILED" = "META_RATE_LIMITED") {
+    super("WhatsApp de Meta está temporalmente limitado. La liquidación permanece en cola para reintento automático.");
+    this.name = "DeliveryProviderDeferred";
+  }
+}
+
 export type SettlementDeliveryInput = {
   channel: "EMAIL" | "WHATSAPP";
   allyId?: number;
@@ -38,7 +48,8 @@ export type SettlementDeliveryInput = {
   filename: string;
 };
 
-type Options = { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; beforeSend?: () => Promise<void> };
+type Options = { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; beforeSend?: () => Promise<void>; rateLimitGuard?: MetaRateLimitGuard; now?: () => number };
+type SettlementGraphGuard = { guard: MetaRateLimitGuard; scope: MetaRateLimitScope; now: () => number };
 type RecordValue = Record<string, unknown>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_ID = /^\d{5,30}$/;
@@ -102,8 +113,9 @@ function validateInput(input: SettlementDeliveryInput) {
  * or media uploads. Provider text is deliberately excluded from stored errors. */
 async function providerRequest(
   fetcher: typeof fetch, url: string, init: RequestInit,
-  stage: string, messaging = false,
+  stage: string, messaging = false, meta?: SettlementGraphGuard,
 ): Promise<RecordValue> {
+  if (meta) await assertSettlementMetaAllowed(meta);
   let response: Response;
   try {
     response = await fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(12_000) });
@@ -112,6 +124,30 @@ async function providerRequest(
   }
   if (!response.ok) {
     const uncertain = messaging && (response.status >= 500 || response.status === 408 || response.status === 409);
+    if (meta) {
+      let code: number | string | null = null;
+      // Only parse a bounded Graph error envelope for the shared limiter. No
+      // provider message, header, recipient, credential or raw error is logged.
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          const chunks: Uint8Array[] = []; let length = 0;
+          try {
+            for (;;) { const part = await reader.read(); if (part.done) break; length += part.value.length; if (length > 65536) { await reader.cancel(); break; } chunks.push(part.value); }
+            if (length <= 65536) { const raw = asRecord(asRecord(JSON.parse(Buffer.concat(chunks).toString("utf8"))).error).code; if (typeof raw === "number" || typeof raw === "string") code = raw; }
+          } finally { reader.releaseLock(); }
+        }
+      } catch { /* HTTP429 itself remains sufficient rate-limit evidence. */ }
+      try {
+        const observed = await meta.guard.observe(meta.scope, { status: response.status, code, headers: response.headers });
+        if (!messaging && observed.limited && observed.retryAt !== null) throw new DeliveryProviderDeferred(observed.retryAt);
+      } catch (error) {
+        if (error instanceof DeliveryProviderDeferred) throw error;
+        if (!messaging) throw new DeliveryProviderDeferred(meta.now() + 60_000,"META_RATE_LIMIT_STORAGE_FAILED");
+        // A provider response after the durable POST boundary is never
+        // recycled automatically, even if recording the shared limit fails.
+      }
+    }
     throw new DeliveryProviderError(`${stage}: el proveedor respondió HTTP ${response.status}.`, uncertain);
   }
   let value: unknown;
@@ -121,6 +157,16 @@ async function providerRequest(
     throw new DeliveryProviderError(`${stage}: respuesta del proveedor inválida.`, messaging);
   }
   return value as RecordValue;
+}
+
+async function assertSettlementMetaAllowed(meta: SettlementGraphGuard) {
+  try { await meta.guard.assertAllowed(meta.scope); }
+  catch (error) {
+    const record = asRecord(error);
+    const retryAt = record.code === "META_RATE_LIMITED" && typeof record.retryAt === "number" &&
+      Number.isSafeInteger(record.retryAt) && record.retryAt > meta.now() ? record.retryAt : meta.now() + 60_000;
+    throw new DeliveryProviderDeferred(retryAt,record.code === "META_RATE_LIMITED" ? "META_RATE_LIMITED" : "META_RATE_LIMIT_STORAGE_FAILED");
+  }
 }
 
 async function sendEmail(input: SettlementDeliveryInput, options: Options, env: NodeJS.ProcessEnv, fetcher: typeof fetch) {
@@ -154,7 +200,7 @@ async function sendEmail(input: SettlementDeliveryInput, options: Options, env: 
   return { providerId: response.id };
 }
 
-async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, env: NodeJS.ProcessEnv, fetcher: typeof fetch) {
+async function verifySettlementMetaTemplate(options: Options, env: NodeJS.ProcessEnv, fetcher: typeof fetch) {
   const token = required(env, settlementWhatsAppKey(env, "ACCESS_TOKEN"));
   const phoneKey = settlementWhatsAppKey(env, "PHONE_NUMBER_ID");
   const businessKey = settlementWhatsAppKey(env, "BUSINESS_ACCOUNT_ID");
@@ -164,9 +210,13 @@ async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, en
   if (!/^v\d{1,3}\.\d{1,2}$/.test(version)) throw new DeliveryProviderError("WHATSAPP_GRAPH_API_VERSION no es válida.");
   const templateName = required(env, "WHATSAPP_SETTLEMENT_TEMPLATE_NAME", /^[a-z0-9_]{1,512}$/);
   const language = required(env, "WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE", /^[a-z]{2}(?:_[A-Z]{2})?$/);
+  // The native settlement sender shares the actual WABA cooldown with the
+  // Atención/collections/automation transports. Dapta and email are separate.
+  const rateLimitGuard = options.rateLimitGuard ?? (await import("./whatsapp-meta-rate-limit")).createMetaRateLimitGuard((await import("@/lib/prisma")).default);
+  const meta: SettlementGraphGuard = { guard: rateLimitGuard, scope: { wabaId: businessId }, now: options.now ?? Date.now };
   const base = `https://graph.facebook.com/${version}`;
   const headers = { Authorization: `Bearer ${token}` };
-  const phone = await providerRequest(fetcher, `${base}/${phoneId}?fields=id,display_phone_number`, { headers }, "Verificación del número de WhatsApp");
+  const phone = await providerRequest(fetcher, `${base}/${phoneId}?fields=id,display_phone_number`, { headers }, "Verificación del número de WhatsApp", false, meta);
   if (phone.id !== phoneId || normalizeWhatsAppRecipient(phone.display_phone_number) !== SETTLEMENT_WHATSAPP_SENDER) {
     throw new DeliveryProviderError(`${phoneKey} debe corresponder al número oficial +57 3124085562.`);
   }
@@ -178,7 +228,7 @@ async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, en
   for (let page = 0; page < 10; page++) {
     const params = new URLSearchParams({ fields: "id,display_phone_number", limit: "100" });
     if (cursor) params.set("after", cursor);
-    const numbers = await providerRequest(fetcher, `${base}/${businessId}/phone_numbers?${params}`, { headers }, "Verificación de la cuenta de WhatsApp");
+    const numbers = await providerRequest(fetcher, `${base}/${businessId}/phone_numbers?${params}`, { headers }, "Verificación de la cuenta de WhatsApp", false, meta);
     const ownedPhone = (Array.isArray(numbers.data) ? numbers.data : []).map(asRecord).find(number => number.id === phoneId);
     if (ownedPhone) {
       ownsPhone = normalizeWhatsAppRecipient(ownedPhone.display_phone_number) === SETTLEMENT_WHATSAPP_SENDER;
@@ -197,23 +247,49 @@ async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, en
   if (!ownsPhone) {
     throw new DeliveryProviderError(`${businessKey} debe contener el número oficial configurado +57 3124085562.`);
   }
-  const query = new URLSearchParams({ name: templateName, fields: "name,status,language,components,parameter_format", limit: "100" });
-  const catalogue = await providerRequest(fetcher, `${base}/${businessId}/message_templates?${query}`, { headers }, "Verificación de plantilla de WhatsApp");
-  const template = (Array.isArray(catalogue.data) ? catalogue.data : []).map(asRecord)
-    .find(item => item.name === templateName && item.language === language);
+  const query = new URLSearchParams({ name: templateName, fields: "id,name,status,category,language,components,parameter_format", limit: "100" });
+  const catalogue = await providerRequest(fetcher, `${base}/${businessId}/message_templates?${query}`, { headers }, "Verificación de plantilla de WhatsApp", false, meta);
+  const matches = (Array.isArray(catalogue.data) ? catalogue.data : []).map(asRecord)
+    .filter(item => item.name === templateName && item.language === language);
+  const template=matches.length===1?matches[0]:undefined;
   const components = (Array.isArray(template?.components) ? template.components : []).map(asRecord);
   const header = components.find(component => component.type === "HEADER");
   const bodyComponent = components.find(component => component.type === "BODY");
-  if (template?.status !== "APPROVED" || (template.parameter_format && template.parameter_format !== "POSITIONAL") ||
+  if (template?.status !== "APPROVED" || template.category!=="UTILITY" || template.parameter_format !== "POSITIONAL" || typeof template.id!=="string" || !NUMERIC_ID.test(template.id) ||
     components.length !== 2 || header?.format !== "DOCUMENT" ||
     normalizeTemplateText(bodyComponent?.text) !== SETTLEMENT_WHATSAPP_TEMPLATE_BODY) {
     throw new DeliveryProviderError("La plantilla de WhatsApp debe estar APPROVED, tener encabezado DOCUMENT y el texto de liquidación de cuatro variables documentado.");
   }
+  return {base,headers,phoneId,businessId,templateName,language,meta};
+}
+
+export type SettlementMetaReadiness = { nativeReady: boolean; reason: "APPROVED" | "META_RATE_LIMITED" | "META_RATE_LIMIT_STORAGE_FAILED" | "SETTLEMENT_META_CONFIG" | "TEMPLATE_NOT_APPROVED" | "META_CHECK_FAILED" };
+
+/** A prospective native check while the current provider remains Dapta. This
+ * performs the same shared-limit-protected identity and template catalogue
+ * reads as a native message, with no attempt, PDF, upload or send. */
+export async function verifySettlementMetaReady(options: Options = {}): Promise<SettlementMetaReadiness> {
+  const env=options.env??process.env;
+  // No cross-campaign token fallback in the new native activation proof.
+  if (env.ALLY_SETTLEMENT_DELIVERY_ENABLED!=="true" || !env.WHATSAPP_SETTLEMENT_ACCESS_TOKEN?.trim() ||
+    env.WHATSAPP_SETTLEMENT_PHONE_NUMBER_ID!=="1162059967000416" || env.WHATSAPP_SETTLEMENT_BUSINESS_ACCOUNT_ID!=="2148284059050848" ||
+    env.WHATSAPP_SETTLEMENT_TEMPLATE_NAME!=="liquidacion_aliado" || env.WHATSAPP_SETTLEMENT_TEMPLATE_LANGUAGE!=="es_CO") return {nativeReady:false,reason:"SETTLEMENT_META_CONFIG"};
+  try {await verifySettlementMetaTemplate(options,env,options.fetch??fetch);return{nativeReady:true,reason:"APPROVED"};}
+  catch(error){
+    if(error instanceof DeliveryProviderDeferred)return{nativeReady:false,reason:error.reason};
+    if(error instanceof DeliveryProviderError&&error.message.startsWith("La plantilla de WhatsApp debe estar"))return{nativeReady:false,reason:"TEMPLATE_NOT_APPROVED"};
+    if(error instanceof DeliveryProviderError&&(error.message.startsWith("Falta configurar ")||error.message.startsWith("WHATSAPP_GRAPH_API_VERSION")))return{nativeReady:false,reason:"SETTLEMENT_META_CONFIG"};
+    return{nativeReady:false,reason:"META_CHECK_FAILED"};
+  }
+}
+
+async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, env: NodeJS.ProcessEnv, fetcher: typeof fetch) {
+  const {base,headers,phoneId,templateName,language,meta}=await verifySettlementMetaTemplate(options,env,fetcher);
   const form = new FormData();
   form.set("messaging_product", "whatsapp");
   form.set("type", "application/pdf");
   form.set("file", new Blob([new Uint8Array(input.pdf)], { type: "application/pdf" }), input.filename);
-  const media = await providerRequest(fetcher, `${base}/${phoneId}/media`, { method: "POST", headers, body: form }, "Carga del PDF en WhatsApp");
+  const media = await providerRequest(fetcher, `${base}/${phoneId}/media`, { method: "POST", headers, body: form }, "Carga del PDF en WhatsApp", false, meta);
   if (typeof media.id !== "string" || !NUMERIC_ID.test(media.id)) {
     throw new DeliveryProviderError("Carga del PDF en WhatsApp: falta un identificador de documento válido.");
   }
@@ -227,10 +303,13 @@ async function sendWhatsApp(input: SettlementDeliveryInput, options: Options, en
       ],
     },
   });
+  // Recheck before recording the irreversible send boundary. The request
+  // also checks again immediately before the actual network operation.
+  await assertSettlementMetaAllowed(meta);
   await options.beforeSend?.();
   const response = await providerRequest(fetcher, `${base}/${phoneId}/messages`, {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body,
-  }, "Envío de WhatsApp", true);
+  }, "Envío de WhatsApp", true, meta);
   const messages = Array.isArray(response.messages) ? response.messages : [];
   const providerId = messages.length === 1 ? asRecord(messages[0]).id : undefined;
   if (typeof providerId !== "string" || !/^wamid\.[A-Za-z0-9_+=/-]{1,490}$/.test(providerId)) {
