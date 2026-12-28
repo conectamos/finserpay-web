@@ -179,6 +179,29 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
       const input = parseAttentionExtension(raw as unknown as Record<string, unknown>), fingerprint = digest({ conversationId, input, actorKey: actor.key });
       return transact(async db => {
         const scope = await scoped(db, actor, conversationId, true); await requireMoraSchema(db);
+        return commitExtension(db,scope,input,fingerprint,now);
+      });
+    },
+    async receipt(actor: AttentionActor, conversationId: string, creditId: number, expectedPaymentId?: number, expectedVersion?: number) {
+      return transact(async db => {
+        const { credit, payment, active, actor: currentActor, conversation } = await receiptData(db, actor, conversationId, creditId, expectedPaymentId, expectedVersion);
+        const receipt = await buildAttentionPaymentReceiptPdfInput(db,credit,payment,active);
+        await financialAudit(db, currentActor, conversationId, "PAYMENT_RECEIPT_VIEWED", { creditId: credit.id, paymentId: payment.id });
+        return { ...receipt, paymentId: payment.id, version: conversation.version };
+      });
+    },
+    async revalidateReceiptSend(db: AttentionDb, actor: AttentionActor, row: MetaReply, creditId: number, paymentId: number) {
+      const current = await receiptData(db, actor, row.conversationId, creditId, paymentId, row.conversationVersion);
+      if (current.conversation.phone !== `+${row.contactId}` || row.attachment?.fileName !== `recibo-pago-${creditId}-${paymentId}.pdf` || row.attachment.kind !== "document") throw new AttentionError("El recibo no corresponde al destinatario verificado.", 409);
+      await financialAudit(db, current.actor, row.conversationId, "PAYMENT_RECEIPT_SENDING", { creditId, paymentId, outboxId: row.id, requestId: row.requestId });
+    },
+  };
+}
+
+
+async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conversation:Conversation},input:AttentionExtensionInput,fingerprint:string,now:()=>Date):Promise<AttentionExtensionResult>{
+ const {actor,conversation:{id:conversationId}}=scope
+ if(actor.key==='SYSTEM_SARA_EXTENSION'&&![1,2].includes(input.days))throw new AttentionError('Plazo no autorizado',403)
         // Conversation then credit is the global financial lock order. The credit lock also serializes payments and other extensions.
         const match = await matchedCredits(db, scope.conversation, true), credit = match.credits.find(c => c.id === input.creditId);
         if (!credit) throw new AttentionError("El crédito no corresponde a la identidad verificada de este chat.", 404);
@@ -243,7 +266,7 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
           VALUES($1::uuid,$2,'MSJ_TEXTO',$3::timestamptz,$4,$5,$6,$7,$8::timestamptz,'ACUERDO_PAGO',$4,$5,$9::uuid,$10,'ACUERDO_PAGO',$11::date,$12::numeric) RETURNING id`,
         managementId, credit.id, actedAt, scope.actor.userId, scope.actor.name, result, comment, nextFollowUpAt, extensionManagementKey(id),
         digest({ source: "ATTENTION_EXTENSION", extensionId: id, conversationId, input, actorKey: scope.actor.key }), input.promiseDate, input.promiseAmount);
-        const payload = { source: "ATTENTION", policy: "ASSIGNED_ANALYST_EXTENSION_1_4", conversationId, days: input.days, expiresOn: choice.expiresOn,
+        const payload = { source: "ATTENTION", policy: actor.key==="SYSTEM_SARA_EXTENSION"?"SARA_VERIFIED_1_2":"ASSIGNED_ANALYST_EXTENSION_1_4", conversationId, days: input.days, expiresOn: choice.expiresOn,
           installmentNumber: eligibility.installmentNumber, installmentDueDate: eligibility.dueDate, promiseAmount: input.promiseAmount, promiseDate: input.promiseDate, reason: input.reason, observation: input.observation, managementId };
         await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionEvent"(id,"requestId","creditoId",version,action,"fromStatus","toStatus",payload,"actorUserId","actorName","idempotencyKey","requestHash")
           VALUES($1::uuid,$2::uuid,$3,1,'APPROVED',NULL,'APPROVED',$4::jsonb,$5,$6,$7::uuid,$8) RETURNING id`, eventId, id, credit.id, JSON.stringify(payload), actor.userId, scope.actor.name, input.requestId, fingerprint);
@@ -252,20 +275,73 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
         await financialAudit(db, scope.actor, conversationId, "EXTENSION_GRANTED", { creditId: credit.id, extensionId: id, requestId: input.requestId, expiresOn: choice.expiresOn, days: input.days, managementId });
         return { extension: { id, creditId: credit.id, status: "APPROVED", expiresOn: choice.expiresOn, installmentNumber: eligibility.installmentNumber, installmentDueDate: eligibility.dueDate }, version: updated.version, unchanged: false,
           management: { id: managementId, creditId: credit.id, nextFollowUpAt: nextFollowUpAt.toISOString() } };
-      });
-    },
-    async receipt(actor: AttentionActor, conversationId: string, creditId: number, expectedPaymentId?: number, expectedVersion?: number) {
-      return transact(async db => {
-        const { credit, payment, active, actor: currentActor, conversation } = await receiptData(db, actor, conversationId, creditId, expectedPaymentId, expectedVersion);
-        const receipt = await buildAttentionPaymentReceiptPdfInput(db,credit,payment,active);
-        await financialAudit(db, currentActor, conversationId, "PAYMENT_RECEIPT_VIEWED", { creditId: credit.id, paymentId: payment.id });
-        return { ...receipt, paymentId: payment.id, version: conversation.version };
-      });
-    },
-    async revalidateReceiptSend(db: AttentionDb, actor: AttentionActor, row: MetaReply, creditId: number, paymentId: number) {
-      const current = await receiptData(db, actor, row.conversationId, creditId, paymentId, row.conversationVersion);
-      if (current.conversation.phone !== `+${row.contactId}` || row.attachment?.fileName !== `recibo-pago-${creditId}-${paymentId}.pdf` || row.attachment.kind !== "document") throw new AttentionError("El recibo no corresponde al destinatario verificado.", 409);
-      await financialAudit(db, current.actor, row.conversationId, "PAYMENT_RECEIPT_SENDING", { creditId, paymentId, outboxId: row.id, requestId: row.requestId });
-    },
-  };
+}
+
+import {saraExtensionOptions,validateSaraExtension} from './integraciones/movil-ai/collections-live/sara-extension'
+import type {OwnerContext} from './integraciones/movil-ai/collections-live/executor'
+
+// Only resident dispatch may commit. No phone, amount, date or credit ID
+// from an HTTP body is accepted. Re-read the Meta turn under the same lock.
+export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerContext,inbound:string,commit:boolean,now=()=>new Date(),sync=async(id:number)=>{await (await import("./credit-mora-sync")).syncCreditMoraById(id,{forceRemoteAudit:true,preventNewMoraBlock:true})}){
+ const result=await database.$transaction(async db=>{
+  const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest,inbound]
+  const [c]=await db.$queryRawUnsafe<Conversation[]>(`SELECT c.id,c.phone,c."linkedCreditId",c.version
+   FROM movil_collections_live.candidate($1,$2,$3,$4::uuid) k JOIN "AttentionConversation" c ON c.id=k.conversation_id
+   WHERE k.action_kind='balance' FOR UPDATE OF c`,...args)
+  if(!c)return null
+  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean}[]>(`WITH verified AS (
+    SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) b
+   ) SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
+    WHERE h."conversationId"=m."conversationId" AND h.direction='inbound' AND h."metaPhoneNumberId"=m."metaPhoneNumberId"
+      AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
+    (b->'credits'->0->>'id')::int "creditId",m."sentAt" sent FROM verified
+   JOIN "AttentionMessage" m ON m.id=$4::uuid WHERE b->>'intent'='balance' AND jsonb_array_length(b->'credits')=1
+   AND NOT EXISTS(SELECT FROM movil_collections_live.turn WHERE inbound_id=m.id)`,...args)
+  if(!turn?.body)return null
+  const body=turn.body.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
+  const confirm=/^confirmo prorroga ([12]) dias? por ([0-9]+) el (\d{4}-\d{2}-\d{2})$/.exec(body)
+  if(!confirm&&!/^(quiero |necesito |solicito |me puedes dar |puedo pedir |puedo solicitar )?(una |la )?prorroga( de [12] dias?)?$/.test(body.replace(/[¿?¡!.]+/g,'').trim()))return null
+  const [profile]=await db.$queryRawUnsafe<{id:number;nombre:string}[]>(`SELECT u.id,u.nombre FROM "Usuario" u JOIN "Rol" r ON r.id=u."rolId"
+    JOIN "Sede" s ON s.id=u."sedeId" JOIN "Aliado" a ON a.id=s."aliadoId"
+    WHERE u.usuario='svc_sara_prorroga' AND u.activo=false AND u."claveHash"='!NO_LOGIN!' AND r.nombre='SYSTEM_SARA_EXTENSION'
+    AND s.activa AND a.activo AND upper(trim(a.codigo))='FINSERPAY' FOR SHARE OF u,r,s,a`)
+  if(!profile)return null
+  const actor:AttentionActor={userId:profile.id,key:'SYSTEM_SARA_EXTENSION',sellerId:null,name:profile.nombre,central:false,admin:false,supervisor:false,analyst:false,aliadoId:null,sedeId:null}
+  const matched=await matchedCredits(db,c,true)
+  const credit=matched.credits.find(x=>x.id===turn.creditId)
+  if(!credit||matched.blockedReason)return null
+  const prior=await db.$queryRawUnsafe<OpenExtension[]>(`SELECT id,"creditoId",type,status,version,"expiresOn" FROM "CreditMoraExceptionRequest"
+   WHERE "creditoId"=$1 AND status IN ('APPROVED','PENDING') AND (status='PENDING' OR "expiresOn" IS NULL OR "expiresOn">=$2::date) FOR UPDATE`,credit.id,colombiaDateKey(now()))
+  const [done]=await db.$queryRawUnsafe<{expires:string}[]>(`SELECT r."expiresOn"::text expires FROM "CreditMoraExceptionRequest" r
+    WHERE r."creditoId"=$1 AND r."createdByUserId"=$2 AND r."createIdempotencyKey"=$3::uuid AND r.status='APPROVED'`,credit.id,actor.userId,inbound)
+  if(done)return {text:'Tu prórroga quedó aprobada hasta el '+done.expires+'. Recuerda realizar el pago antes de que termine ese día.'}
+  const plan={...credit,abonos:await payments(db,[credit.id],true)}
+  const extension={...extensionEligibility(plan,prior[0]||null,now()),compliance:await readMoraProrrogaCompliance(db,credit.id,now())}
+  const fin:AttentionFinancial={version:c.version,blockedReason:null,credits:[{id:credit.id,number:credit.folio,state:financialPlan(plan,now())?.estadoPago==='MORA'?'EN_MORA':'AL_DIA',extension,lastPayment:null}]}
+  const choices=saraExtensionOptions(fin,credit.id,now()).filter(x=>Number.isSafeInteger(x.promiseAmount))
+  if(!choices.length)return {text:'En este momento FINSER no habilita una prórroga de uno o dos días para esta cuota. Puedes revisar tu crédito en https://finserpay.com/clientes.'}
+  const phrase=(x:typeof choices[number])=>'Confirmo prórroga '+x.days+(x.days===1?' día':' días')+' por '+x.promiseAmount+' el '+x.expiresOn
+  const offer='Tu cuota '+extension.installmentNumber+' del crédito '+credit.folio+' vence el '+extension.dueDate+'. Si puedes comprometerte a pagar el valor indicado, responde con una de estas frases exactas:\n'+choices.map(phrase).join('\n')+'\nLa prórroga solo queda aprobada cuando recibas la confirmación.'
+  if(!confirm||!turn.direct)return {text:offer}
+  const choice=choices.find(x=>x.days===Number(confirm[1])&&x.expiresOn===confirm[3]&&String(x.promiseAmount)===confirm[2])
+  const [previous]=await db.$queryRawUnsafe<{text:string}[]>(`SELECT o.text FROM movil_collections_live.turn t JOIN "AttentionMetaOutbox" o ON o.id=t.outbox_id
+   WHERE t.conversation_id=$1::uuid AND t.scope_ref=$2 AND t.owner_revision=$3 AND t.action_kind='balance'
+   AND o.status IN ('delivered','read') AND o."acceptedAt" BETWEEN $4::timestamptz-interval '10 minutes' AND $4::timestamptz
+   AND o."acceptedAt">clock_timestamp()-interval '10 minutes'
+   AND NOT EXISTS(SELECT FROM "AttentionMessage" m WHERE m."conversationId"=$1::uuid AND m."sentAt">o."acceptedAt" AND m.id<>$5::uuid AND m.id<>o."messageId")
+   ORDER BY o."acceptedAt" DESC LIMIT 1`,c.id,owner.scopeRef,owner.ownerRevision,turn.sent,inbound)
+  if(!choice||previous?.text!==offer)return {text:offer}
+  if(!commit)return {text:'La solicitud está pendiente de verificación. Aún no hay una prórroga confirmada.'}
+  const input=validateSaraExtension(fin,{creditId:credit.id,days:choice.days,version:c.version,requestId:inbound,
+    installmentNumber:choice.installmentNumber,installmentDueDate:choice.installmentDueDate,promiseAmount:choice.promiseAmount,promiseDate:choice.expiresOn,
+    reason:'Prórroga solicitada y confirmada por WhatsApp',observation:'Compromiso expreso, oferta entregada y titular verificado por FINSER PAY.'},now())
+  if(!input)return null
+  await requireMoraSchema(db)
+  const granted=await commitExtension(db,{actor,conversation:c},input,digest({conversationId:c.id,input,actorKey:actor.key}),now)
+  return {text:'',sync:granted.extension.creditId}
+ },options)
+ if(result&&'sync' in result&&result.sync){
+   try{await sync(result.sync)}catch{console.warn('Sara: conciliación de mora pendiente')}
+ }
+ return result?.text||null
 }

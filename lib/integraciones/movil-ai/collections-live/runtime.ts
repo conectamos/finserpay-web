@@ -90,7 +90,12 @@ type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbe
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
 type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null){
+async function extension(owner:OwnerContext,id:string,commit:boolean){
+ const {saraExtensionTurn}=await import('@/lib/atencion-financial-storage')
+ const {default:prisma}=await import('@/lib/prisma')
+ return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
+}
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions=false){
   async function query(sql:string,params:unknown[],write:boolean){
     const client=await pool.connect()
     let done=false
@@ -117,6 +122,11 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
           prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
         }
+        if(extensions){
+          let reply:string|null
+          try{reply=await extension(owner,row.inbound_id,false)}catch{continue}
+          if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
+        }
         const records=credit.context.source.creditos
         if(records.length>3){continue}
         const facts=records.map(item=>item.estado==='PAGADO'?`Crédito ${item.folio}: está pagado.`:
@@ -135,6 +145,16 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     async receipt(owner,claim){const rows=await query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
   }
   return{...native,
+    async confirmedExtensions(owner:OwnerContext){
+      if(!extensions||!holder)return
+      const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false) as {inbound_id:string}[]
+      for(const row of rows){
+        try{
+        const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
+        if(verified.status==='ready'&&verified.nativeDigest&&verified.intent==='balance')await extension(owner,row.inbound_id,true)
+        }catch{continue}
+      }
+    },
     async residentAdmit(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
     async serviceState(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
     async serviceCounts(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_counts($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceCounts:null}
@@ -155,7 +175,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
-  const init=()=>{if(!config)config=readConfig(env,clock());if(!residentSource){holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null;documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null;residentSource=source(poolFactory(config.database),holderSource,documentSource)}if(!residentProvider)residentProvider=provider();if(!executor)executor=createCollectionsLiveExecutor({enabled:true,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock});return{config,executor,residentSource,residentProvider}}
+  const init=()=>{if(!config)config=readConfig(env,clock());if(!residentSource){holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null;documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null;residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true')}if(!residentProvider)residentProvider=provider();if(!executor)executor=createCollectionsLiveExecutor({enabled:true,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock});return{config,executor,residentSource,residentProvider}}
   const summary=async(owner:OwnerContext)=>{
     const {residentSource,residentProvider}=init(),state=await residentSource.serviceState(owner.scopeRef),at=clock()
     const heartbeat=state?.heartbeat_at?new Date(state.heartbeat_at):null
@@ -181,6 +201,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     // before each actual reservation, and the transport revalidates on send.
     try{const {config,executor,residentSource}=init();const owner=await residentSource.residentAdmit(config.scopeRef)
       if(!owner)return{observed:0,accepted:0,held:1}
+      if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true')await residentSource.confirmedExtensions({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
       return executor.tick({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
     }catch{return{observed:0,accepted:0,held:1}}
   },async POST(request:Request){

@@ -201,19 +201,8 @@ export async function upgradeRouting(env){
   await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='3000ms'");
   const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
   if(check.rowCount!==1)throw fail('routing_owner');
-  const pending=async()=>Number((await db.query("SELECT count(*) AS n FROM movil_collections_live.control c CROSS JOIN LATERAL movil_collections_live.observe(c.scope_ref,c.owner_revision,c.proof_digest) t WHERE c.scope_ref=$1",[env[prefix+'SCOPE_REF']])).rows[0].n);
-  const before=await pending();
-  await updateRoutingFunctions(db,true,true);
-  const latency=await db.query(`SELECT count(*)::int AS samples,
-   max(round(extract(epoch from (o."acceptedAt"-m."sentAt"))*1000))::int AS accepted_ms,
-   max(round(extract(epoch from (o."deliveryAt"-m."sentAt"))*1000))::int AS last_status_ms
-   FROM movil_collections_live.turn t JOIN public."AttentionMessage" m ON m.id=t.inbound_id
-   JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id
-   WHERE t.scope_ref=$1 AND m."sentAt">='2026-12-28 04:23:00Z' AND m."sentAt"<'2026-12-28 04:24:00Z'
-   AND lower(trim(m.text))='cuántas cuotas me faltan'`,[env[prefix+'SCOPE_REF']]);
-  console.log('collections-latency',JSON.stringify(latency.rows[0]));
-  const after=await pending();
-  console.log('collections-routing aggregate',JSON.stringify({before,after}));
+  if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
+  await installSaraProfile(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -274,4 +263,23 @@ async function upgradeSupport(db,candidate,base){
  .replace("WHERE trim(m.text)~'^[0-9]{5,15}$' AND", ()=>"WHERE (trim(m.text)~'^[0-9]{5,15}$' OR movil_collections_live.support_intent(m.text) IS NOT NULL) AND")
  .replace('WHERE (SELECT count(*) FROM matching_phone)', 'WHERE t.supplied_document IS NOT NULL AND (SELECT count(*) FROM matching_phone)')
  .replace('AND recent.intent IS NOT NULL','AND coalesce(movil_collections_live.support_intent(m.text),recent.intent) IS NOT NULL'))
+}
+
+export async function installSaraProfile(db){
+ const src=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+ const i=src.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.support_intent(')
+ const original=src.slice(i,src.indexOf('$$;',i)+3)
+ const before=original.replace("SELECT CASE WHEN message~",()=>`SELECT CASE WHEN message~'^(cuantas cuotas (me )?(faltan|quedan|quedan por pagar|faltan por pagar|debo|tengo pendientes)|cuanto me falta por pagar|que saldo tengo|cuando pago mi cuota|cuando vence mi cuota)$' THEN 'balance'
+ WHEN message~`)
+ const guard=await db.query("SELECT prosrc FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname='support_intent'")
+ if(guard.rows.length!==1||guard.rows[0].prosrc!==before.split('$$')[1])throw fail('extension_drift')
+ const installed=await db.query(`WITH role AS (
+   INSERT INTO "Rol"(nombre,descripcion,"updatedAt") VALUES('SYSTEM_SARA_EXTENSION','Servicio sin inicio de sesión. Prórrogas verificadas de 1 o 2 días',now()) RETURNING id
+ ), site AS (SELECT s.id FROM "Sede" s JOIN "Aliado" a ON a.id=s."aliadoId" WHERE s.activa AND a.activo AND upper(trim(a.codigo))='FINSERPAY' ORDER BY s.id LIMIT 1)
+ INSERT INTO "Usuario"(nombre,usuario,"claveHash",activo,"rolId","sedeId","updatedAt")
+ SELECT 'Sara · MOVIL AI','svc_sara_prorroga','!NO_LOGIN!',false,role.id,site.id,now() FROM role,site RETURNING activo`)
+ if(installed.rows.length!==1||installed.rows[0].activo!==false)throw fail('service_principal')
+ await db.query(before.replace('SELECT CASE WHEN message~',()=>`SELECT CASE WHEN message~'^(quiero |necesito |solicito |me puedes dar |puedo pedir |puedo solicitar )?(una |la )?prorroga( de [12] dias?)?$' OR native_label~'^confirmo prorroga [12] dias? por [0-9]+ el [0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN 'balance'
+ WHEN message~`))
+ console.log('sara-extension principal verified, interactive login disabled')
 }
