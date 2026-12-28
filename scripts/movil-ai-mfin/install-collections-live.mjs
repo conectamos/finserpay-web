@@ -205,6 +205,7 @@ export async function upgradeRouting(env){
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
   await (await import('./sara-additional-whatsapp.mjs')).installAdditionalWhatsapp(db)
   await installSaraFriendlyQueries(db)
+  await (await import('./sara-resume-ai.mjs')).installSaraResumeAI(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }

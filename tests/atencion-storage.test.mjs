@@ -368,6 +368,23 @@ test("central ve bandeja global; analista solo asignados y pierde acceso tras tr
   assert.equal((await store.getAttentionInbox(otherAnalyst, filters)).total, 2);
 });
 
+test("el administrador puede reanudar un chat ya asignado a Agente IA con una nueva constancia de transferencia", async t => {
+  const {db,store,create,assign}=await fixture(t);
+  await db.exec(`INSERT INTO "Usuario"(id,nombre,activo,"sedeId","rolId") VALUES(51,'Agente IA',true,10,3)`);
+  const target={...analyst,key:"analyst:51",userId:51,name:"Agente IA"};
+  const {id}=await create();
+  await assign(id,target);
+  const before=(await store.getAttentionDetail(central,id)).conversation.version;
+  await assign(id,target);
+  const after=(await store.getAttentionDetail(central,id)).conversation;
+  assert.equal(after.assigneeKey,"analyst:51");
+  assert.equal(after.version,before+1);
+  const rows=(await db.query(`SELECT metadata->>'assigneeKey' AS target,"actorKind" FROM "AttentionAudit"
+    WHERE "conversationId"=$1::uuid AND action='CONVERSATION_TRANSFER'`,[id])).rows;
+  assert.equal(rows.length,2);
+  assert.ok(rows.every(row=>row.target==="analyst:51"&&row.actorKind==="user"));
+});
+
 test("vendedor, supervisor y aliado denegados; legacy seller/user no concede acceso al analista", async t => {
   const { store, create, db } = await fixture(t);
   for (const denied of [seller, otherSeller, supervisor, ally]) {

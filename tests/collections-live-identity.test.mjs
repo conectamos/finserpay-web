@@ -230,6 +230,8 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     assert.equal((await greeting()).length,1);
     await db.query(`UPDATE public."AttentionConversation" SET mode='human_requested'`);
     assert.deepEqual(await greeting(),[]);
+    const {testSaraResumeAI}=await import('./sara-resume-ai-fixture.mjs');
+    await testSaraResumeAI({db,row,owner,greeting});
     await db.query('ROLLBACK');
     await db.query('UPDATE public."AttentionConversation" SET "assigneeKey"=NULL WHERE id=$1',[row(11)]);
     await db.query('UPDATE public."AttentionMessage" SET text=\'Quiero mi recibo\' WHERE id=$1',[row(9)]);
