@@ -46,6 +46,11 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']
 }
+// Use the actual outward identity recorded by the outbox. Martín verifies internally.
+export function signedCollectionsCopy(body:string){
+  const prefix='*Sara · FINSER PAY:*\n'
+  return body.startsWith(prefix)?body:prefix+body
+}
 function timeWindow(row:NativeRow,now:Date){
   const observedAt=iso(row.observed_at),validUntil=iso(row.valid_until),receivedAt=iso(row.inbound_at),at=now.toISOString()
   return utc(observedAt)&&utc(validUntil)&&utc(receivedAt)&&receivedAt<=at&&observedAt<=at&&at<validUntil&&
@@ -134,12 +139,12 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;source:Live
             if(!fresh||fresh.documentDigest!==row.document_digest)throw Error('Document changed.')
             const upload=await input.provider.uploadMedia({bytes,mimeType:'application/pdf',fileName:plan.fileName,kind:'document'})
             if(!/^[0-9]{5,40}$/.test(upload.mediaId)||!await input.source.attachDocument(owner,outboxId,leaseToken,row.document_digest,upload.mediaId,plan.fileName,bytes.length,createHash('sha256').update(bytes).digest('hex')))throw Error('Document attachment changed.')
-            confirmation=await input.provider.sendMedia({...base,mediaId:upload.mediaId,caption:replyText,fileName:plan.fileName,kind:'document'},async()=>{
+            confirmation=await input.provider.sendMedia({...base,mediaId:upload.mediaId,caption:signedCollectionsCopy(replyText),fileName:plan.fileName,kind:'document'},async()=>{
               const latest=await input.source.prepareDocument!(owner,row,outboxId)
               if(!latest||latest.documentDigest!==row.document_digest||latest.sourceDigest!==row.source_digest)throw Error('Document changed.')
               await beforeSend()
             })
-          }else confirmation=await input.provider.sendText({...base,text:replyText},beforeSend)
+          }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText)},beforeSend)
           if(!started||!confirmation?.providerMessageId||!wamid.test(confirmation.providerMessageId)||confirmation.recipient!==contactKey)throw Error('Provider confirmation missing.')
           await input.source.finish(owner,outboxId,leaseToken,confirmation.providerMessageId,false)
         }catch{

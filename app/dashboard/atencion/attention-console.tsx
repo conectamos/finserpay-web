@@ -1220,7 +1220,7 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
         const template = outbound ? message.template : null;
         const sticker = message.attachment?.kind === "sticker" && !message.text.trim();
         const kind = template ? "template" : sticker ? "sticker" : message.system === true && outbound ? "system" : "text";
-        const showAuthor = outbound && !sticker && (Boolean(template) || kind === "system" || !previous || previous.direction !== "outbound" || previous.author !== message.author);
+        const showAuthor = outbound && !sticker;
         const phoneActions: MessagePhoneActions = {
           onOpenPhone: lookupPhoneChat,
           onOpenConversation: id => openPhoneChat(id, detail.conversation.id),
@@ -1231,8 +1231,8 @@ export default function AttentionConsole({ actor, initialWorkKind = null, initia
           {(!previous || messageDay(message.sentAt) !== messageDay(previous.sentAt)) && <div data-attention="day" className={chatSkin.day}><span>{date(message.sentAt, true)}</span></div>}
           <article id={`attention-message-${message.id}`} tabIndex={-1} data-attention="message" data-direction={message.direction} data-template={Boolean(template)} data-message-kind={kind} className={`${styles.message} ${outbound ? styles.outbound : ""}`}>
             {showAuthor && (template
-              ? <header className={chatSkin.templateAuthor}><Sparkles aria-hidden="true" size={17} /><strong>{message.author || "Equipo FINSER PAY"}</strong></header>
-              : <span>{kind === "system" ? "Sistema FINSER PAY" : message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</span>)}
+              ? <header className={chatSkin.templateAuthor}><Sparkles aria-hidden="true" size={17} /><strong>Enviado por {message.author || "Equipo FINSER PAY"}</strong></header>
+              : <span>Enviado por <strong>{kind === "system" ? "Sistema FINSER PAY" : message.author || (message.deliveryStatus ? "Equipo FINSER PAY" : "Dapta")}</strong></span>)}
             <AttentionMessageQuote message={message} messages={detail.messages} log={messageLog} />
             {message.forwarded && <small className={styles.muted}>Reenviado</small>}
             <MessageContent text={template ? template.body ?? (template.footer ? "" : message.text) : message.text} deliveryStatus={message.deliveryStatus} media={message.attachment} mediaReady={keepLatestAfterMedia} phoneActions={phoneActions} dapta={detail.conversation.channel === "whatsapp" && Boolean(detail.conversation.externalId)} compactTemplate={Boolean(template)} />

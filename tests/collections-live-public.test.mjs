@@ -29,7 +29,7 @@ test('public-only executor binds authority, action digest, latest source and nat
     async finish(_owner,_id,_lease,providerId,uncertain){events.push('finish');assert.equal(providerId,'wamid.outbound');assert.equal(uncertain,false);sent=true;receiptStatus='accepted';return receiptStatus},
     async receipt(){return{inbound_id:native.inbound_id,conversation_id:native.conversation_id,outbox_id:outboxId,expected_version:1,received_at:native.inbound_at,action_kind:'greeting',status:receiptStatus,occurred_at:now.toISOString(),human_queued:false}}
   };
-  const provider={async verifyConnection(){events.push('verify')},async sendText(payload,beforeSend){events.push('provider');assert.equal(payload.text,native.reply_text);await beforeSend();events.push('post');return{providerMessageId:'wamid.outbound',recipient:payload.recipient}}};
+  const provider={async verifyConnection(){events.push('verify')},async sendText(payload,beforeSend){events.push('provider');assert.equal(payload.text,'*Sara · FINSER PAY:*\n'+native.reply_text);await beforeSend();events.push('post');return{providerMessageId:'wamid.outbound',recipient:payload.recipient}}};
   const service=createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
   const observed=await service.observe(owner);
   assert.equal(observed.status,'observed');assert.equal(observed.turns.length,1);
