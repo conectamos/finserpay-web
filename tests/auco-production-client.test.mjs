@@ -617,6 +617,50 @@ test("la aprobación final admite rostro no detectado en capturas anteriores sin
   assert.ok(calls.every(call => call.method === "GET"));
 });
 
+test("la aprobación auténtica acumula una sola cédula correcta y la selfie final tras errores exclusivamente faciales", async () => {
+  const { client, calls, replies, contactAt, approvedNoticeAt, incomplete, failed } = incompleteFaceFixture();
+  const input = { ...whatsappFace, name: "ANA LOPEZ PEREZ" };
+  const reading = { givenNames: "ANA", surname: "LOPEZ PEREZ", name: input.name,
+    fullName: "LOPEZ PEREZ ANA", documentNumber: person.documentNumber };
+  const first = { ...failed, identificationCardData: reading,
+    errorMessages: [{ key: "FACE", error: "error_not_similarity" }] };
+  const second = { successful: false, date: contactAt + 2000, photo: "https://evidence.invalid/second-face?temporary",
+    errorMessages: [{ key: "FACE", error: "error_multiple_faces" }] };
+  const last = { successful: true, date: contactAt + 3000, photo: "https://evidence.invalid/final-face?temporary", similarity: 94 };
+  const baseline = { ...incomplete, name: input.name, ocrData: reading, attempts: [first, second, last] };
+  const inspect = (patch = {}, strict = false, confirmed = false) => {
+    replies["GET /veriface"] = { ...baseline, ...patch };
+    return client.inspectFinalFaceApproval(input, contactAt, approvedNoticeAt, undefined, strict, confirmed);
+  };
+  const proof = await inspect();
+  assert.equal(proof?.approvedAt, last.date);
+  assert.match(proof.digest, /^[a-f0-9]{64}$/);
+  assert.equal((await inspect({ attempts: [last, first, second] })).digest, proof.digest);
+  assert.equal((await inspect({ attempts: [first, second, { ...last, photo: last.photo + "-new-token" }] })).digest, proof.digest);
+  assert.notEqual((await inspect({ attempts: [first, second, { ...last, photo: "https://evidence.invalid/another-face" }] })).digest, proof.digest);
+  assert.equal(await inspect({}, true), null);
+  assert.equal(await inspect({}, true, true), null);
+  for (const patch of [
+    { status: "INVALIDATED" }, { finish: false }, { finish: undefined }, { hash: "" },
+    { signals: [{severity: "ALERT", code: "GUARDIAN"}] }, { ocrData: null },
+    { ocrData: { ...reading, documentNumber: "200000000" } },
+    { ocrData: { ...reading, surname: "OTRA PERSONA" } },
+    { attempts: [{ ...first, identificationCardData: null }, second, last] },
+    { attempts: [{ ...first, identificationCardData: { ...reading, documentNumber: "200000000" } }, second, last] },
+    { attempts: [{ ...first, identificationCardFront: null }, second, last] },
+    { attempts: [{ ...first, identificationCardBack: first.photo }, second, last] },
+    { attempts: [{ ...first, errorMessages: [{ key: "ID_FRONT", error: "error_identification_not_document" }] }, second, last] },
+    { attempts: [{ ...first, errorMessages: [{key: "FACE", error: "error_not_similarity", alert: "GUARDIAN"}] }, second, last] },
+    { attempts: [first, { ...second, identificationCardData: reading }, last] },
+    { attempts: [first, { ...second, successful: true }, last] },
+    { attempts: [first, second, { ...last, photo: second.photo }] },
+    { attempts: [first, second, { ...last, similarity: undefined }] },
+    { attempts: [first, second, { ...last, successful: false }] },
+    { attempts: [first, second, { ...last, date: approvedNoticeAt + 60_001 }] },
+  ]) assert.equal(await inspect(patch), null, JSON.stringify(patch));
+  assert.ok(calls.every(call => call.method === "GET"));
+});
+
 test("la aprobación final distingue una cédula ausente en un frente rechazado de una contradicción", async () => {
   const { client, calls, replies, contactAt, approvedNoticeAt, failed, approved, incomplete } = incompleteFaceFixture();
   const input = { ...whatsappFace, name: "ANA MARIA LOPEZ PEREZ" };

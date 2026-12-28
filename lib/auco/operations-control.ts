@@ -110,8 +110,15 @@ export function planAucoOperations(c:AucoControl, code:string, manualChecked=fal
   if (["SHARED","READY"].includes(c.phase) || c.channel==="WEB" || c.channel==="UNKNOWN" || code==="FACE_CHANNEL_REVIEW") {
     return cannot("Comprueba el canal del trámite vigente. No se crearán otras invitaciones.");
   }
-  if (code==="IDENTITY_INVALIDATION") return c.hasDocument ? cannot("Revisa la invalidación con AUCO.")
-    : {check:"face",tools:[],mixedOnly:false,guidance:"Solo se puede comprobar la decisión de AUCO."};
+  if (code==="IDENTITY_INVALIDATION") {
+    if (c.hasDocument) return cannot("Revisa la invalidación con AUCO.");
+    const mixedOnly = c.central && c.revision===3 && c.reservations===1 && remaining &&
+      c.identity==="REVIEW" && c.signature==="NONE" && ["REVIEW","BLOCKED"].includes(c.phase);
+    return {check:"face",tools:mixedOnly?["capture"]:[],mixedOnly,
+      guidance:mixedOnly
+        ? "Consulta si los errores técnicos permiten una nueva captura. Una invalidación definitiva impide continuar."
+        : "Solo se puede comprobar la decisión de AUCO."};
+  }
   if (code==="AUCO_ALERT") {
     const canCheck = !c.hasDocument && c.signature==="NONE" && c.identity==="NOTICE" && c.channel==="WHATSAPP" &&
       c.revision===3 && c.reservations===1 && ["REVIEW","BLOCKED"].includes(c.phase);

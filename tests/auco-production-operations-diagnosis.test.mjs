@@ -143,6 +143,18 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   const invalidation = await expect("IDENTITY_INVALIDATION", "revalidate", true);
   assert.deepEqual(invalidation.tools, []);
   assert.equal(invalidation.check, "face");
+  // A pending invitation with a contradictory notice cannot offer a fresh capture.
+  // Once the first invitation is blocked, Central can consult the recovery endpoint.
+  await set({ row: { state: "BLOCKED" } });
+  await notice("BLOCKED", { key: hooks.captureBlockKey(baseRow.faceHash, true), receivedAt: new Date(contactAt + 500) });
+  await notice("INVALIDATED", { key: record.digest(JSON.stringify(["auco-v1", "veriface", baseRow.faceHash,
+    "INVALIDATED", true, "", true])), receivedAt: new Date(contactAt + 1000) });
+  const blockedInvalidation = await expect("IDENTITY_INVALIDATION", "revalidate", true);
+  assert.deepEqual(blockedInvalidation.tools, ["capture"]);
+  assert.equal(blockedInvalidation.mixedOnly, true);
+  const analystInvalidation = await expect("IDENTITY_INVALIDATION", "revalidate");
+  assert.deepEqual(analystInvalidation.tools, []);
+  assert.equal(analystInvalidation.mixedOnly, false);
   await set({ receipt: { identityRejection: { reason: "INVALIDATED" } } });
   const invalidated = await expect("IDENTITY_REJECTED", "none", true);
   assert.equal(invalidated.identity, "INVALIDATED");

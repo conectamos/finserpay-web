@@ -1,6 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
-import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, isGuardianFaceReview, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, mixedCaptureBlockKey, openReceipt, sealReceipt, type GuardianFaceReview, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
+import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, isGuardianFaceReview, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, matchesMixedCaptureNotices, openReceipt, sealReceipt, type GuardianFaceReview, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
 type Db=Pick<Prisma.TransactionClient,"$queryRawUnsafe">;
@@ -265,13 +265,21 @@ export async function hasAlerts(db:Db,row:Row,restart?:Receipt["faceRestart"],re
     if (!/^[a-f0-9]{64}$/.test(previousFaceHash)||previousFaceHash===row.faceHash||previousRevision!==3||!restart.previousSealed||
         restart.manualMismatch||restart.technicalBlockKey||restart.ocrManualKey||restart.expiredRenewal||restart.additionalCapture||redirect||
         !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||!Number.isSafeInteger(restart.at)||restart.at<=0||
-        !/^[a-f0-9]{64}$/.test(mixedCapture.digest)||mixedCapture.eventKey!==mixedCaptureBlockKey(previousFaceHash)||
+        !/^[a-f0-9]{64}$/.test(mixedCapture.digest)||!matchesMixedCaptureNotices(previousFaceHash,mixedCapture)||
         !Number.isSafeInteger(mixedCapture.noticeAt)||mixedCapture.noticeAt>restart.at||mixedCapture.noticeAt<=0||
         typeof mixedCapture.reason!=="string"||mixedCapture.reason.trim()!==mixedCapture.reason||mixedCapture.reason.length<8||mixedCapture.reason.length>500) return true;
-    const [prior]=await db.$queryRawUnsafe<{ok:boolean}[]>(`
-      SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
-        AND "eventKey"=$2 AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AS ok
-      FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,previousFaceHash,mixedCapture.eventKey,new Date(mixedCapture.noticeAt));
+    const technical=mixedCapture.technicalInvalidation;
+    const [prior]=technical
+      ? await db.$queryRawUnsafe<{ok:boolean}[]>(`
+        SELECT count(*)=2 AND count(*) FILTER (WHERE kind='veriface' AND finished IS TRUE AND "needsReview" AND
+          ((status='BLOCKED' AND "eventKey"=$2 AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz) OR
+           (status='INVALIDATED' AND "eventKey"=$4 AND date_trunc('milliseconds',"receivedAt")=$5::timestamptz)))=2 AS ok
+        FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,previousFaceHash,technical.blockKey,new Date(technical.blockAt),
+        mixedCapture.eventKey,new Date(mixedCapture.noticeAt))
+      : await db.$queryRawUnsafe<{ok:boolean}[]>(`
+        SELECT count(*)=1 AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
+          AND "eventKey"=$2 AND date_trunc('milliseconds',"receivedAt")=$3::timestamptz)=1 AS ok
+        FROM public."AucoWebhookInbox" WHERE "processHash"=$1`,previousFaceHash,mixedCapture.eventKey,new Date(mixedCapture.noticeAt));
     if (prior?.ok!==true) return true;
   }
   if (restart?.manualMismatch) {

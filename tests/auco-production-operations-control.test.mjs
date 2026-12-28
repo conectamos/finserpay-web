@@ -117,7 +117,7 @@ test("matriz de roles y consumos sin tercera captura, nuevo folio ni acciones de
   }
 });
 
-test("el bloqueo mixto solo permite consultar elegibilidad y una invalidación solo admite verificar su decisión", () => {
+test("el bloqueo mixto y la invalidación en revisión permiten únicamente consultas de recuperación elegibles", () => {
   for (const central of roles) {
     const alert = project({ ...face, issue: "ALERT" }, capture, "AUCO_ALERT", central);
     const mixed = plan(alert, "AUCO_ALERT");
@@ -126,9 +126,23 @@ test("el bloqueo mixto solo permite consultar elegibilidad y una invalidación s
       assert.deepEqual(plan({ ...alert, ...patch }, "AUCO_ALERT").tools, [], JSON.stringify(patch));
     }
     assert.ok(!plan({ ...alert, channel: "EMAIL" }, "AUCO_ALERT").tools.includes("guardian"));
-    const invalidation = plan(alert, "IDENTITY_INVALIDATION");
-    assert.deepEqual([invalidation.check, invalidation.tools], ["face", []]);
-    assert.equal(plan({ ...alert, hasDocument: true }, "IDENTITY_INVALIDATION").check, null);
+    const invalidation = project({ ...face, state: "BLOCKED", issue: "INVALIDATION" }, capture, "IDENTITY_INVALIDATION", central);
+    const expected = ["face", central, central ? ["capture"] : []];
+    for (const phase of ["REVIEW", "BLOCKED"]) {
+      const offer = plan({ ...invalidation, phase }, "IDENTITY_INVALIDATION");
+      assert.deepEqual([offer.check, offer.mixedOnly, offer.tools], expected);
+    }
+    // A chosen email signature delivery leaves facial validation on WhatsApp.
+    assert.deepEqual(plan({ ...invalidation, channel: "EMAIL" }, "IDENTITY_INVALIDATION").tools, central ? ["capture"] : []);
+    for (const patch of [{ revision: 2 }, { revision: 4 }, { reservations: 0 }, { reservations: 2 },
+      { limit: 1 }, { hasDocument: true }, { signature: "DISPATCH" }, { identity: "RECORDED" },
+      { identity: "NOTICE" }, { identity: "INVALIDATED" }, { phase: "FACE_PENDING" },
+      { channel: "WEB" }, { channel: "UNKNOWN" }, { paused: true }]) {
+      const unavailable = plan({ ...invalidation, ...patch }, "IDENTITY_INVALIDATION");
+      assert.deepEqual([unavailable.mixedOnly, unavailable.tools], [false, []], JSON.stringify(patch));
+    }
+    assert.deepEqual(plan(invalidation, "IDENTITY_REJECTED").tools, []);
+    assert.equal(plan({ ...invalidation, hasDocument: true }, "IDENTITY_INVALIDATION").check, null);
   }
 });
 
