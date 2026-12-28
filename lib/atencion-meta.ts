@@ -656,6 +656,20 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true, () => { validateSend(input, beforeSend); });
     return sendReceipt(result,to);
   }
+  async function sendSaraMenu(input: MetaSendInput & {text:string}, beforeSend: BeforeSend) {
+    const text=input.text;
+    if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
+    const labels=text.includes("Ya tengo la cédula")||text.includes("No pude verificar la titularidad")
+      ? ["Continuar","Pagar cuota","Cambiar cédula"]
+      : text.includes("Ya revisé tu información") ? ["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]
+      : text.includes("Cuéntame, ¿qué necesitas") ? ["Cuántas cuotas debo","Quiero mi recibo","Quiero una prórroga"]
+      : text.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : [];
+    if(!labels.length)return sendText(input,beforeSend);
+    // Titles only request ordinary intents. No button authorizes or confirms a financial change.
+    return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:labels.map((title,index)=>({
+      type:"reply",reply:{id:"sara."+input.attemptId+"."+index,title}
+    }))}}},beforeSend);
+  }
   async function sendText(input: MetaSendInput & { text: string }, beforeSend: BeforeSend) {
     if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 4096 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(input.text)) fail("INVALID_TEXT", "El mensaje debe contener entre 1 y 4096 caracteres válidos.");
     return send(input, { type: "text", text: { body: input.text, preview_url: false } }, beforeSend);
@@ -748,5 +762,5 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     if (![start, end].every(Number.isSafeInteger) || start >= bytes.length || end < start || (!a && Number(b) === 0)) fail("INVALID_RANGE", "El rango solicitado está fuera del archivo.", 416);
     return { bytes: bytes.slice(start, end + 1), mimeType: metadata.mimeType, totalBytes: bytes.length, status: 206, contentRange: `bytes ${start}-${end}/${bytes.length}` };
   }
-  return { status, verifyWebhookChallenge, parseWebhook, verifyConnection, sendText, uploadMedia, sendMedia, downloadMedia, listManualTemplates, prepareTemplateMedia, sendTemplate };
+  return { status, verifyWebhookChallenge, parseWebhook, verifyConnection, sendText, sendSaraMenu, uploadMedia, sendMedia, downloadMedia, listManualTemplates, prepareTemplateMedia, sendTemplate };
 }

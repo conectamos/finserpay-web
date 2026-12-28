@@ -205,7 +205,7 @@ export async function upgradeRouting(env){
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
   const {upgradeReceiptSources}=await import('../payment-applied-receipt-schema.mjs')
   await upgradeReceiptSources(db)
-  await installThirdPartyHelp(db)
+  await installSaraMenus(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -323,4 +323,41 @@ export async function installThirdPartyHelp(db){
    await db.query(ddl.replaceAll(previous,'No pude verificar la titularidad desde este WhatsApp. Si quieres pagar, puedes hacerlo en Efecty con el convenio 113950 y la cédula del titular como referencia. Confirma el valor con el titular antes de pagar. Para consultar tus cuotas, entra en https://finserpay.com/clientes.'))
   }
  }
+}
+
+// Remember that a document was already supplied, never grant access from this signal.
+export async function installSaraMenus(db){
+ const read=async name=>{
+  const {rows}=await db.query("SELECT pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])
+  if(rows.length!==1)throw fail('menu_missing')
+  return rows[0].ddl.replaceAll('\r\n','\n')
+ }
+ const policy=await read('policy')
+ const before="WHEN native_label='ya realice el pago'"
+ if(policy.split(before).length!==3||!policy.includes('Puedes pagar en Efecty con el convenio'))throw fail('menu_policy')
+ const cases=[
+   ["continuar","clarification",'Consulta tus cuotas en https://finserpay.com/clientes. Para una prórroga, escribe desde el WhatsApp registrado. Si solo quieres pagar, elige Pagar cuota.'],
+   ["cambiar cedula","request-document","Escríbeme la cédula correcta, sin puntos ni espacios."],
+   ["pagar cuota","payment-help","Puedes pagar en Efecty con el convenio 113950. Usa la cédula del titular como referencia. Si pagas por otra persona, confirma primero el valor con ella. No hace falta enviar la cédula por aquí."]
+ ]
+ let col=0
+ await db.query(policy.replaceAll(before,()=>{col++;return cases.map(c=>"WHEN message='"+c[0]+"' THEN '"+c[col]+"' ").join('')+before}))
+ const reset="AND trim(other.text)~'^[0-9]{5,15}$' AND trim(other.text)<>trim(d.text)"
+ const cleared="AND ((trim(other.text)~'^[0-9]{5,15}$' AND trim(other.text)<>trim(d.text)) OR lower(trim(other.text)) IN ('cambiar cédula','cambiar cedula'))"
+ const candidate=await read('candidate')
+ const marker="ELSE policy.action_kind END,"
+ const action="CASE WHEN policy.action_kind='greeting'"
+ const join="FROM movil_collections_live.authorized(s,rev,proof) a"
+ if(!candidate.includes(reset)||!candidate.includes(marker)||!candidate.includes(action)||!candidate.includes('saved.document')||!candidate.includes('CONVERSATION_CLAIM'))throw fail('menu_candidate')
+ const reuse=`policy.action_kind='request-document' AND saved.document IS NULL AND movil_collections_live.support_intent(m.text) IS NOT NULL
+ AND EXISTS(SELECT FROM public."AttentionMessage" d JOIN movil_collections_live.turn v ON v.inbound_id=d.id AND v.scope_ref=s
+ JOIN public."AttentionMetaOutbox" o ON o.id=v.outbox_id
+ WHERE d."conversationId"=m."conversationId" AND d.direction='inbound' AND d."metaPhoneNumberId"=m."metaPhoneNumberId"
+ AND d."sentAt" BETWEEN m."sentAt"-interval '24 hours' AND m."sentAt" AND d.id<>m.id
+ AND trim(d.text)~'^[0-9]{5,15}$' AND v.action_kind='clarification' AND o.status IN ('read','delivered')
+ AND NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=m."conversationId" AND n.direction='inbound'
+ AND n."sentAt" BETWEEN d."sentAt" AND m."sentAt" AND (trim(n.text)~'^[0-9]{5,15}$' AND trim(n.text)<>trim(d.text)
+ OR lower(trim(n.text)) IN ('cambiar cédula','cambiar cedula'))))`
+ await db.query(candidate.replace(reset,()=>cleared).replace(marker,()=>"WHEN "+reuse+" THEN 'clarification' "+marker)
+   .replace(action,()=>"CASE WHEN "+reuse+" THEN 'Ya tengo la cédula que compartiste. Para revisar tu solicitud desde otro WhatsApp, elige cómo quieres seguir.' WHEN policy.action_kind='greeting'"))
 }

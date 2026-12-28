@@ -7,7 +7,7 @@ let runtime:ReturnType<typeof createCollectionsLiveRuntime>|undefined
 export function residentCollectionsRuntime(){
   if(!runtime)runtime=createCollectionsLiveRuntime(process.env,()=>{
     const native=createMetaAttentionAdapter()
-    return{verifyConnection:()=>native.verifyConnection(),sendText:(input,beforeSend)=>native.sendText({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend),
+    return{verifyConnection:()=>native.verifyConnection(),sendText:(input,beforeSend)=>native.sendSaraMenu({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend),
       uploadMedia:input=>native.uploadMedia(input),sendMedia:(input,beforeSend)=>native.sendMedia({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend)}
   })
   return runtime

@@ -795,3 +795,16 @@ test("tipos habituales de audio se normalizan sin aceptar archivo incompatible",
   assert.equal(validateMetaAttentionMedia({bytes:Buffer.from("OggS synthetic OpusHead"),mimeType:"application/ogg",fileName:"audio.ogg"}).mimeType,"audio/ogg");
   assert.throws(()=>validateMetaAttentionMedia({bytes:Buffer.from("not opus"),mimeType:"application/ogg",fileName:"audio.ogg"}),{code:"INVALID_MEDIA_CONTENT"});
 });
+test("Sara sends native menus once with no identity data in button IDs",async()=>{
+ for(const [body,labels] of [
+  ["Ya tengo la cédula que compartiste.",["Continuar","Pagar cuota","Cambiar cédula"]],
+  ["Ya revisé tu información en FINSER PAY.",["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]],
+  ["No pude verificar la titularidad desde este WhatsApp.",["Continuar","Pagar cuota","Cambiar cédula"]]]){
+ const mock=transportMock();let claims=0;
+ await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:"*Sara · FINSER PAY:*\n"+body},async()=>{claims++});
+ const payload=JSON.parse(mock.requests[2].init.body);
+ assert.equal(claims,1);assert.equal(payload.type,"interactive");
+ assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),labels);
+ assert.ok(payload.interactive.action.buttons.every((x,i)=>x.reply.id==="sara."+input.attemptId+"."+i&&x.reply.title.length<=20));
+ }
+});
