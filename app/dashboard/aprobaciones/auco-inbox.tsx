@@ -7,15 +7,15 @@ import { Button, Card, EmptyState, LoadingState, Select, StatusPill } from "@/ap
 import type { AucoInboxFilter, AucoInboxPage } from "@/lib/auco/operations-inbox";
 
 const labels: Record<AucoInboxFilter, string> = {
-  attention: "Todas por atender",
-  withdrawal: "Pausa por desistimiento",
-  alert: "Alerta de AUCO",
+  attention: "Por atender",
+  withdrawal: "Solicitud de retiro",
+  alert: "Revisar alerta",
   dispatch: "Envío por confirmar",
-  sync: "Sincronizar identidad",
+  sync: "Confirmar validación",
   capture: "Revisar captura",
   review: "Revisar expediente",
   signature: "Revisar folio",
-  verify: "Verificar firma y PDF",
+  verify: "Verificar documento firmado",
   waiting_face: "En espera de validación",
   waiting_signature: "En espera de firma",
 };
@@ -37,6 +37,7 @@ export default function AucoInbox() {
   const [response, setResponse] = useState<{ query: Query; data: AucoInboxPage | null } | null>(null);
   const loaded = response?.query === query;
   const data = loaded ? response.data : null;
+  const group=query.filter==="waiting_face" || query.filter==="waiting_signature" ? query.filter : "attention";
   useEffect(() => {
     const controller = new AbortController();
     const url = `/api/aprobaciones/centro/auco/incidencias?filter=${query.filter}&page=${query.page}`;
@@ -59,29 +60,38 @@ export default function AucoInbox() {
   return <Card className="p-4 sm:p-6" aria-label="Incidencias de AUCO">
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h2 className="text-xl font-bold">Incidencias de AUCO</h2>
-        <p className="mt-1 text-sm text-[var(--fp-muted)]">Solicitudes abiertas, primero las de mayor espera. Abrir la ficha no reenvía el proceso.</p>
+        <h2 className="text-xl font-bold">Solicitudes de AUCO</h2>
+        <p className="mt-1 text-sm text-[var(--fp-muted)]">Primero las que llevan más tiempo esperando.</p>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <label className="min-w-0 grow">
-          <span className="sr-only">Filtrar solicitudes de AUCO</span>
-          <Select value={query.filter} onChange={event => setQuery({ filter: event.target.value as AucoInboxFilter, page: 1 })}>
-            {filters.map(key => <option key={key} value={key}>{labels[key]}{data ? ` (${data.counts[key]})` : ""}</option>)}
-          </Select>
-        </label>
-        <Button variant="secondary" disabled={!loaded} onClick={() => setQuery({ ...query, page: 1 })}>
+      <div>
+        <Button variant="ghost" disabled={!loaded} onClick={() => setQuery({ ...query, page: 1 })}>
           <RefreshCw size={16} aria-hidden="true" />Actualizar
         </Button>
       </div>
     </div>
+    {data && <div role="group" aria-label="Solicitudes por etapa" className="my-5 grid grid-cols-3 gap-1 rounded-lg bg-[var(--fp-bg)] p-1">
+      {(["attention","waiting_face","waiting_signature"] as const).map(key =>
+        <Button key={key} variant={key===group?"primary":"ghost"} aria-pressed={key===group}
+          className="min-w-0 flex-col gap-1 px-1! py-2 sm:flex-row sm:gap-3"
+          disabled={key!==group && !data.counts[key]} onClick={()=>setQuery({filter:key,page:1})}>
+          <span className="text-[13px] sm:text-sm">{key==="attention"?"Por atender":key==="waiting_face"?"Validación":"Firma"}</span>
+          <span className="tabular-nums">{data.counts[key]}</span>
+        </Button>)}
+    </div>}
+    {group==="attention" && (!data || data.counts.attention>0 || query.filter!=="attention") &&
+      <label className="mb-4 block max-w-sm">
+        <span className="sr-only">Filtrar por motivo</span>
+        <Select disabled={!loaded} value={query.filter} onChange={event => setQuery({ filter: event.target.value as AucoInboxFilter, page: 1 })}>
+          {filters.filter(key=>!key.startsWith("waiting_") && (!data || key==="attention" || key===query.filter || data.counts[key]>0))
+            .map(key => <option key={key} value={key}>{key==="attention"?"Todos los motivos":labels[key]}{data && key!=="attention"?` (${data.counts[key]})`:""}</option>)}
+        </Select>
+      </label>}
     {!loaded ? <LoadingState label="Consultando solicitudes de AUCO…" /> :
       !data ? <p role="alert" className="mt-4 text-[var(--fp-danger)]">No se pudo consultar la bandeja. Vuelve a actualizar o busca la solicitud.</p> :
         <>
-          <p role="status" className="my-4 text-sm text-[var(--fp-muted)]">
-            {data.counts.attention} por atender · {data.counts.waiting_face} en espera de validación · {data.counts.waiting_signature} en espera de firma
-          </p>
           {!data.items.length ? <EmptyState title={query.page > 1 ? "La bandeja cambió. Actualiza para volver al inicio." : "No hay solicitudes con este filtro."}
-            description={query.filter === "attention" ? "Puedes consultar los procesos en espera de validación o de firma desde el filtro." : undefined} /> :
+            description={query.filter === "attention" && (data.counts.waiting_face || data.counts.waiting_signature)
+              ? "Consulta los casos que esperan al cliente en Validación o Firma." : undefined} /> :
             <ul className="divide-y divide-[var(--fp-border)] border-y border-[var(--fp-border)]">
               {data.items.map(item => <li key={item.draftId}>
                 <Link prefetch={false} href={`/dashboard/aprobaciones/firma-seguro?caso=D-${item.draftId}`}

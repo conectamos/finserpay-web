@@ -118,6 +118,94 @@ function mock() {
   return { make, client: make(keys), env, calls, data, replies, document, roadmap };
 }
 
+test("al abandonar la ficha se cancela la consulta y se descarta la caché de la vista previa", async()=>{
+  const {make,calls}=mock();
+  const controller=new AbortController();
+  const preview=make(keys,{preview:true,signal:controller.signal});
+  await preview.previewFace(face);
+  assert.equal(calls[0].signal.aborted,false);
+  controller.abort();
+  assert.equal(calls[0].signal.aborted,true);
+  await assert.rejects(preview.previewFace(face),/AUCO_UNAVAILABLE/);
+  assert.equal(calls.length,1);
+});
+
+test("la vista previa resume la validación vinculada sin datos personales, fotos ni identificadores", async () => {
+  const { make, client, data, calls } = mock();
+  const preview = (input = whatsappFace) => make(keys, { preview: true }).previewFace(input);
+  await assert.rejects(client.previewFace(whatsappFace), /AUCO_PREVIEW_REQUIRED/);
+  assert.equal(calls.length, 0);
+  Object.assign(data, { code: face.code, platform: "whatsapp", phone: contact.phone.slice(1),
+    emailValidated: keys.creator, attempts: [whatsappAttempt] });
+  for (const status of ["INPROGRESS", "APPROVED", "VALIDATED", "BLOCKED", "INVALIDATED", "EXPIRED"]) {
+    data.status = status;
+    assert.deepEqual({ ...await preview() }, { status, attempts: 1, contact: "MATCH" });
+  }
+  Object.assign(data, { phone: "+573000000001", attempts: [] });
+  assert.deepEqual({ ...await preview() }, { status: "EXPIRED", attempts: 0, contact: "DIFFERENT" });
+  for (const attempts of [undefined, { count: 1 }, [null], [[]], Array(4).fill(ok)]) {
+    Object.assign(data, { attempts, phone: "3000000000", status: keys.creator });
+    assert.deepEqual({ ...await preview() }, { status: "UNKNOWN", attempts: null, contact: "UNKNOWN" });
+  }
+  for (const overrides of [{ code: "X".repeat(16) }, { reference: crypto.randomUUID() },
+    { name: "OTRO TITULAR" }, { documentNumber: "987654321" }]) {
+    await assert.rejects(preview({ ...whatsappFace, ...overrides }), /AUCO_MISMATCH/);
+  }
+  assert.ok(calls.every(call => call.method === "GET" && call.headers.Authorization === keys.puk));
+});
+
+test("una vista comparte una sola consulta por código y operación, sin omitir comprobaciones ni contaminar otras vistas", async () => {
+  const { make, data, calls, client } = mock();
+  Object.assign(data, { platform: "whatsapp", phone: contact.phone, status: "BLOCKED" });
+  const view = make(keys, { preview: true });
+  const [first, second, check] = await Promise.all([
+    view.previewFace(whatsappFace), view.previewFace(whatsappFace), view.inspectFaceInvitation(whatsappFace, Date.now()),
+  ]);
+  assert.equal(check.kind, "BLOCKED");
+  first.status = "VALIDATED";
+  assert.equal(second.status, "BLOCKED");
+  await assert.rejects(view.previewFace({ ...whatsappFace, documentNumber: "123456780" }), /AUCO_MISMATCH/);
+  assert.equal(calls.length, 1);
+  data.status = "APPROVED";
+  assert.equal((await view.previewFace(whatsappFace)).status, "BLOCKED");
+  assert.equal((await view.previewFace({ ...whatsappFace, code: "X".repeat(16) })).status, "APPROVED");
+  assert.equal((await make(keys, { preview: true }).previewFace(whatsappFace)).status, "APPROVED");
+  await client.inspectFaceInvitation(whatsappFace, Date.now());
+  await client.inspectFaceInvitation(whatsappFace, Date.now());
+  assert.equal(calls.length, 5);
+
+  const bound = await cancellationFixture();
+  const preview = bound.make(keys, { preview: true });
+  assert.equal(await preview.inspectUnsignedCancellationTarget(whatsappDoc), true);
+  assert.equal((await preview.getDocument(whatsappDoc)).status, "CREATED");
+  assert.equal(await preview.inspectUnsignedCancellationTarget(whatsappDoc), true);
+  assert.deepEqual(bound.calls.map(call => call.url), [api + "/document?code=" + doc.code, api + "/document/roadmap?code=" + doc.code]);
+});
+
+test("un fallo compartido no reintenta el proveedor dentro del mismo diagnóstico", async () => {
+  const { make, replies, calls, data } = mock();
+  replies["GET /veriface"] = Error("causa privada");
+  const view = make(keys, { preview: true });
+  await Promise.all([view.previewFace(face), view.getFace(face)].map(action => assert.rejects(action, /AUCO_UNAVAILABLE/)));
+  replies["GET /veriface"] = data;
+  await assert.rejects(view.previewFace(face), /AUCO_UNAVAILABLE/);
+  assert.equal(calls.length, 1);
+  assert.equal((await make(keys, { preview: true }).previewFace(face)).contact, "UNKNOWN");
+  assert.equal(calls.length, 2);
+});
+
+test("la consulta de opciones no permite crear, notificar, cancelar ni reactivar procesos", async () => {
+  const { make, calls } = mock();
+  const options = { preview: true };
+  const view = make(keys, options);
+  options.preview = false;
+  for (const [operation, input] of [
+    ["createFace", whatsappFace], ["uploadDocument", whatsappUpload], ["remindDocument", whatsappDoc],
+    ["reactivateDocument", whatsappDoc], ["cancelUnsignedDocument", whatsappDoc],
+  ]) await assert.rejects(view[operation](input), /AUCO_PREVIEW_READ_ONLY/);
+  assert.equal(calls.length, 0);
+});
+
 function incompleteFaceFixture() {
   const fixture = mock();
   const contactAt = Date.now() - 25 * 60 * 60_000;

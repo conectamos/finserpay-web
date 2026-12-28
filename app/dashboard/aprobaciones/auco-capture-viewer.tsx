@@ -71,7 +71,7 @@ export default function AucoCaptureViewer({draftId,disabled=false}:{draftId:numb
 
   return <section aria-label="Capturas de AUCO" className="mt-5 space-y-3 border-t border-[var(--fp-border)] pt-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-semibold">Evidencia de identidad de AUCO</h3>
+      <h3 className="font-semibold">Fotos del cliente</h3>
       {!open ? <Button variant="secondary" disabled={disabled} onClick={()=>void consult()}>Ver capturas de AUCO</Button> :
         <div className="flex flex-wrap gap-2"><Button variant="secondary" disabled={loading||disabled} onClick={()=>void consult()}>Actualizar capturas</Button><Button variant="secondary" onClick={close}>Cerrar</Button></div>}
     </div>

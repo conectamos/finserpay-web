@@ -478,7 +478,8 @@ export function AnalystAucoPortalEvidence({ draftId, disabled, onBusyChange, onU
   </section>;
 }
 
-export function AnalystAucoAdministrativeReview({ draftId, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, guardianReview = false, disabled, onBusyChange, onNeedsCheckChange, onUpdated,showAvailability=false }: {
+export function AnalystAucoAdministrativeReview({ draftId, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, guardianReview = false, disabled, onBusyChange, onNeedsCheckChange, onUpdated,showAvailability=false, onDismiss }: {
+  onDismiss?:()=>void;
   showAvailability?:boolean;
   draftId: number;
   approvedContact?: boolean;
@@ -502,6 +503,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
   const submitted = useRef(false);
   const consulting = useRef(false);
   const eligible = offer?.endpoint === endpoint && offer.guardianReview === guardianReview && !offer.signal.aborted ? offer : null;
+  const openContact=approvedContact && !!onDismiss;
   const busy = phase === "editing" || phase === "sending" || phase === "consulting";
   const needsCheck = phase === "check" || phase === "consulting";
   const [availability, setAvailability] = useState<"pending"|"forbidden"|"failed"|"ineligible">("pending");
@@ -533,6 +535,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
           (data?.guardianPortalReview !== true || (guardianReview && !approvedContact && !approvedEmailSignature));
         if (!request.signal.aborted && data?.available === true && validReview && typeof data.proof === "string" &&
             /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() && validTarget) {
+          if (openContact) setPhase("editing");
           setOffer({ endpoint, proof: data.proof, suffix: data.suffix,email:data.signatureChannel==="email", guardianReview,
             centralPortalReview: data.centralPortalReview===true, guardianPortalReview: data.guardianPortalReview===true,
             ...(approvedContact ? { registeredSuffix: data.registeredSuffix } : {}),
@@ -541,7 +544,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
       } catch { if (!request.signal.aborted) setAvailability("failed"); }
     })();
     return () => request.abort();
-  }, [endpoint, approvedContact, approvedEmailSignature, guardianReview]);
+  }, [endpoint, approvedContact, approvedEmailSignature, guardianReview, openContact]);
 
   useEffect(() => {
     if (!busy) return;
@@ -648,7 +651,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
       : availability === "ineligible"
       ? "Aún no se puede vincular la aprobación al nuevo WhatsApp. Revisa la invitación vigente y el resultado final en AUCO. No repitas las fotos ni el envío."
       : availability === "failed"
-      ? "No se pudo consultar el contacto. Pulsa «Consultar diagnóstico» para volver a comprobarlo sin enviar mensajes."
+      ? "No se pudo consultar el contacto. Pulsa «Actualizar estado» para volver a comprobarlo."
       : "Comprobando el contacto aprobado en AUCO…"}</p>;
   }
   if (phase === "idle") return <div className="mt-3 space-y-2">
@@ -675,7 +678,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
       <p>{approvedEmailSignature
         ? "Confirma el correo completo registrado para el cliente y la autorización del cambio de canal de firma. Tu revisión quedará registrada con tu cuenta de Administración Central."
         : approvedContact
-        ? "Confirma el número completo del WhatsApp asociado por AUCO a la validación aprobada. La identidad ya cuenta con aprobación de AUCO y tu revisión quedará registrada con tu cuenta de Administración Central."
+        ? <>El WhatsApp anterior termina en <strong>{eligible.registeredSuffix}</strong> y el de AUCO en <strong>{eligible.suffix}</strong>. La confirmación quedará registrada con tu cuenta de Administración Central.</>
         : eligible.guardianPortalReview
         ? "Abre el mismo proceso en el portal de AUCO. Comprueba que el frente, el reverso y la selfie aparecen como Aceptada y que el estado figura como VALIDADO. Copia el código y explica cómo aclaraste las alertas, incluido el uso compartido del dispositivo cuando corresponda."
         : guardianReview
@@ -728,7 +731,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
         <Button type="submit" disabled={disabled || !validEvidence || !validReason || !confirmed}>
           {approvedEmailSignature ? "Confirmar y verificar firma por correo" : approvedContact ? "Confirmar contacto y enviar folio" : guardianReview ? "Confirmar alertas aclaradas y enviar folio" : "Confirmar aprobación y enviar folio"}
         </Button>
-        <Button variant="secondary" onClick={() => { clearForm(); setPhase("idle"); }}>Cancelar</Button>
+        <Button variant="secondary" onClick={() => { clearForm(); setPhase("idle"); onDismiss?.(); }}>Cancelar</Button>
       </div>
     </form>
   </section>;

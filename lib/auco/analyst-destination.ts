@@ -70,10 +70,10 @@ function current(row: Selected) {
   return { receipt, phone, eligible };
 }
 
-export async function analystDestination(id: number, actor: number) {
+export async function analystDestination(id: number, actor: number, initialOnly=false) {
   if (!productionAucoEnabled() || !productionKeys().whatsapp) return { available: false };
   const row = await selected(id);
-  if (!row || !["READY","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"].includes(row.state))
+  if (!row || (initialOnly && row.state!=="READY") || !["READY","FACE_PENDING","FACE_APPROVED","SIGN_RESERVED","SIGN_PENDING"].includes(row.state))
     return { available: false };
   const { phone, eligible, receipt } = current(row);
   const canSend = eligible && !await hasAlerts(prisma, row);

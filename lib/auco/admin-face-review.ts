@@ -5,7 +5,7 @@ import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { hasAlerts, lockAucoNotices } from "./evidence";
@@ -93,7 +93,7 @@ function guardianReviewNotices(row: Candidate, receipt: Receipt, contactAt: numb
   return { blockedEventKey, validatedEventKey, blockedAt, validatedAt };
 }
 
-async function inspect(id: number, guardianOnly = false) {
+async function inspect(id: number, guardianOnly = false, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -128,7 +128,7 @@ async function inspect(id: number, guardianOnly = false) {
       seal.snapshot.folio !== receipt.snapshot.aucoFolio || draft.snapshot.aucoFolio !== receipt.snapshot.aucoFolio ||
       draft.fingerprint !== receipt.fingerprint || draft.signer.identification !== receipt.documentNumber ||
       draft.signer.name !== receipt.fullName || draft.signer.phone !== receipt.phone || draft.signer.email !== receipt.email) return null;
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   const input = { code: receipt.face, reference, channel: "whatsapp" as const,
     phone, name: receipt.fullName, documentNumber: receipt.documentNumber };
   let evidenceDigest = guardianReview
@@ -171,9 +171,9 @@ function validId(id: number) {
   return Number.isSafeInteger(id) && id > 0 && id <= 2147483647;
 }
 
-export async function inspectAucoAdministrativeReview(id: number, actorId: number) {
+export async function inspectAucoAdministrativeReview(id: number, actorId: number, preview?: AucoCreditClient) {
   if (!validId(id) || !validId(actorId)) throw conflict();
-  const candidate = await inspect(id);
+  const candidate = await inspect(id, false, preview);
   if (!candidate) return { available: false as const };
   const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return { available: false as const };

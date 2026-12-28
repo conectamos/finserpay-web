@@ -14,7 +14,8 @@ import AucoInbox from "./auco-inbox";
 import AucoHistory from "./auco-history";
 import AucoCaptureViewer from "./auco-capture-viewer";
 import AucoWithdrawal from "./auco-withdrawal";
-import { aucoTools, controlLabels, isAucoControl, planAucoOperations, type AucoControl, type AucoTool } from "@/lib/auco/operations-control";
+import { aucoTools, controlLabels, isAucoControl, planAucoOperations, providerLabels, validAucoPreview,
+  type AucoControl, type AucoPreview, type AucoTool } from "@/lib/auco/operations-control";
 import { AnalystAucoAdministrativeReview, AnalystAucoDestination, AnalystAucoPortalEvidence, AnalystAucoSurnameReview } from "./centro/analyst-center";
 
 type Operation = "imei" | "contact" | "signature" | "signature-state" | "auco-recheck" | "remission" | "identity";
@@ -116,6 +117,7 @@ type FaceRestartOffer = {
 };
 type FaceRestartProps = {
   draftId: number;
+  onDismiss?: () => void;
   signature?: boolean;
   redirectFolio?: boolean;
   centralReviewOnly?: boolean;
@@ -170,10 +172,84 @@ export function useAucoDiagnostic(draftId: number | null, scope: string | null) 
   return { data: current?.data ?? null, loading: Boolean(scope && !current), reload: () => setAttempt(value => value + 1) };
 }
 
+// Read the existing process once on opening or refreshing a particular
+// revision. A local poll without changes never starts another AUCO request.
+function useAucoPreview(control:AucoControl|undefined,code:string|undefined,scope:string|null) {
+  const [loaded,setLoaded]=useState<{scope:string; signal:AbortSignal; value:AucoPreview|null}|null>(null);
+  useEffect(()=>{
+    if (!control || !scope || !code) return;
+    const request=new AbortController();
+    void (async()=>{
+      let value:AucoPreview|null=null;
+      try {
+        const response=await fetch(`/api/aprobaciones/centro/auco/${control.draftId}/acciones`,{
+          method:"GET",cache:"no-store",credentials:"same-origin",redirect:"error",
+          signal:AbortSignal.any([request.signal,AbortSignal.timeout(45000)]),
+        });
+        if (response.ok) {
+          const data=await response.json();
+          if (validAucoPreview(data,control,code)) value=data;
+        }
+      } catch { /* A failed check must not expose speculative actions. */ }
+      if (!request.signal.aborted) setLoaded({scope,value,signal:request.signal});
+    })();
+    return ()=>request.abort();
+  },[scope,control,code]);
+  const current=loaded && loaded.scope===scope && !loaded.signal.aborted ? loaded : null;
+  return {preview:current?.value??null, loading:!!scope && !current};
+}
+
+function liveGuidance(view:AucoPreview,control:AucoControl) {
+  if (view.tools.includes("email")) return "El cliente firmó por correo. Confirma el cambio de canal para verificar el documento.";
+  if (view.code.startsWith("PDF_") || (!view.tools.length && ["AUCO_ALERT","IDENTITY_INVALIDATION"].includes(view.code))) return null;
+  if (view.status==="SIGN_RECORDED") return "El cliente ya firmó. Espera a que AUCO termine el documento y actualiza el estado.";
+  if (view.status==="FINISH") return "El cliente ya firmó. Verifica el documento para continuar con la entrega.";
+  if (view.contact==="DIFFERENT") return view.tools.includes("contact")
+    ? "El cliente se validó con otro WhatsApp. Confirma que autorizó recibir allí el folio y el código de firma."
+    : "El WhatsApp de la validación es distinto al autorizado. Pide a Administración Central que confirme el número.";
+  if (view.tools.includes("guardian")) return "Revisa las alertas del Guardián antes de enviar el folio.";
+  if (view.tools.includes("manual")) return "Confirma la revisión que hiciste en AUCO para continuar con la firma.";
+  if (view.tools.includes("portal")) return "Comprueba las fotos que AUCO aceptó en los distintos intentos.";
+  if (view.tools.includes("surname")) return "Compara los apellidos con la cédula antes de enviar el folio.";
+  if (view.tools.includes("capture")) return view.alternate
+    ? "Si el cliente no puede usar el mensaje original, elige su WhatsApp actual u otro autorizado. La nueva validación usa el segundo y último proceso y puede consumir otro crédito."
+    : "Puedes pedir fotos nuevas al mismo WhatsApp. Es la última validación disponible y puede consumir otro crédito.";
+  if (view.tools.includes("reactivate")) return "Si el cliente quiere continuar, puedes reactivar el mismo folio.";
+  if (view.tools.includes("remind")) return "El cliente puede firmar desde el mensaje original. Puedes recordárselo sin crear otro folio.";
+  if (view.reason && !view.reason.startsWith("Esta solicitud no admite una nueva captura")) return view.reason;
+  if (view.status==="APPROVED" || view.status==="VALIDATED")
+    return "Comprueba los datos del cliente. Si coinciden, AUCO enviará el folio al " +
+      (control.channel==="EMAIL"?"correo registrado.":"WhatsApp autorizado.");
+  if (view.status==="INPROGRESS" && control.reservations>=control.limit)
+    return "Ya se solicitaron dos validaciones. El cliente puede continuar desde el último mensaje de WhatsApp.";
+  if (view.status==="INPROGRESS") return "Pide al cliente que continúe desde el mensaje de WhatsApp.";
+  if (view.status==="INVALIDATED") return "AUCO invalidó la identidad. Esta solicitud no admite otro intento.";
+  if (view.status==="CREATED" && view.code==="SIGN_PENDING")
+    return control.channel==="EMAIL"?"Pide al cliente que abra el enlace que recibió por correo.":"Pide al cliente que abra el folio en WhatsApp.";
+  return null;
+}
+
+function nextStep(view:AucoPreview) {
+  if (view.tools.includes("email")) return "Confirma el correo de firma";
+  if (view.status==="FINISH") return "Falta verificar el documento";
+  if (view.status==="SIGN_RECORDED") return "AUCO está preparando el PDF";
+  if (view.contact==="DIFFERENT") return "Confirma el WhatsApp del cliente";
+  if (view.tools.includes("guardian")) return "Hay una alerta por revisar";
+  if (view.tools.includes("manual")) return "Confirma la aprobación manual";
+  if (view.tools.includes("portal")) return "Revisa las fotos aceptadas";
+  if (view.tools.includes("surname")) return "Revisa el apellido";
+  if (view.tools.includes("capture")) return view.status==="INPROGRESS" ? "Faltan las fotos del cliente" : "Puedes pedir una nueva validación";
+  if (view.tools.includes("reactivate")) return "Recupera el folio original";
+  if (view.status==="CREATED") return "Falta la firma del cliente";
+  if (view.status==="APPROVED" || view.status==="VALIDATED") return "Revisa los datos antes de firmar";
+  if (view.status==="INPROGRESS") return "Falta completar la validación";
+  return "Revisa la solicitud";
+}
+
 export function AucoStatus({control}:{control:AucoControl}) {
   const fields = [
     ["Solicitud",control.paused ? "Pausada" : "Abierta"],
-    ["Proceso AUCO",controlLabels.phase[control.phase]],
+    ["Estado en FINSER PAY",controlLabels.phase[control.phase]],
     ["Validación facial",controlLabels.identity[control.identity]],
     ["Firma electrónica",controlLabels.signature[control.signature]],
     ["Canal de firma",controlLabels.channel[control.channel]],
@@ -187,36 +263,39 @@ export function AucoStatus({control}:{control:AucoControl}) {
   </dl>;
 }
 
-export function AucoCaseDiagnostic({ draftId, data, loading, disabled, uncertain, onRefresh }: {
+export function AucoCaseDiagnostic({ draftId, data, loading, disabled, uncertain, onRefresh, liveHint, hasAction }: {
   draftId: number;
   data: AucoDiagnostic | null;
+  liveHint?:string|null;
+  hasAction?:boolean;
   loading: boolean;
   disabled?: boolean;
   uncertain?: boolean;
   onRefresh?: () => void;
 }) {
   const [copied, setCopied] = useState("");
-  const supportSummary = !uncertain && data?.action === "support" ? `Solicitud D-${draftId} · AUCO · ${data.code}` : "";
+  const supportSummary = !uncertain && !hasAction && data?.action === "support" ? `Solicitud D-${draftId} · AUCO · ${data.code}` : "";
   async function copySummary() {
     try {
       await navigator.clipboard.writeText(supportSummary);
       setCopied(supportSummary);
     } catch { setCopied(""); }
   }
-  return <section className="mt-3 space-y-2" aria-label="Diagnóstico de AUCO">
+  return <section className={styles.aucoAdvice} aria-label="Siguiente paso">
     {uncertain ? <p role="status">Resultado pendiente de confirmar. Consulta el estado de la solicitud.</p>
-      : data ? <div role="status"><p><strong>{data.title}</strong></p><p>{data.detail}</p></div>
-      : !loading ? <p role="status">El diagnóstico de AUCO no está disponible.</p> : null}
-    {supportSummary && <div className="space-y-2">
+      : data ? <div role="status">{liveHint ? <p>{liveHint}</p> : <><h3>{data.title}</h3><p>{data.detail}</p></>}</div>
+      : !loading ? <p role="status">No se pudo consultar la solicitud. Actualiza el estado.</p> : null}
+    {supportSummary && <details className={styles.aucoHelp}>
+      <summary>Ayuda y soporte</summary>
       <p className={styles.muted}>{supportSummary}</p>
       <div className="flex flex-wrap gap-2">
         <Button variant="secondary" disabled={disabled} onClick={() => void copySummary()}>Copiar resumen</Button>
         <FinserSupportLink className="fp-ui-button is-secondary">Abrir soporte FINSER PAY</FinserSupportLink>
       </div>
       {copied === supportSummary && <p role="status">Resumen copiado.</p>}
-    </div>}
+    </details>}
     {onRefresh && <Button variant="ghost" disabled={disabled || loading} onClick={onRefresh}>
-      {loading ? "Consultando diagnóstico…" : uncertain ? "Consultar solicitud" : "Consultar diagnóstico"}
+      {loading ? "Consultando diagnóstico…" : uncertain ? "Consultar solicitud" : "Actualizar estado"}
     </Button>}
   </section>;
 }
@@ -229,7 +308,7 @@ function paymentDateLabel(value: unknown) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? paymentDateFormat.format(date) : null;
 }
 
-export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, centralReviewOnly = false, recommended, disabled, onBusyChange,
+export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, centralReviewOnly = false, recommended, disabled, onBusyChange, onDismiss,
   onNeedsCheckChange, onUpdated }: FaceRestartProps) {
   const path = redirectFolio ? "cambiar-destino-folio" : signature ? "nuevo-intento?etapa=firma" : "nuevo-intento";
   const url = `/api/aprobaciones/centro/auco/${draftId}/${path}`;
@@ -250,6 +329,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, cent
   const offer = lastOffer?.url === url && !lastOffer.signal.aborted &&
     (!centralReviewOnly || lastOffer.review === "MIXED_CAPTURE") ? lastOffer : null;
   const editingNumber = Boolean(redirectFolio || useAlternate);
+  const openDestination=!!onDismiss;
   const validPhone = /^3[0-9]{9}$/.test(phone);
   const destinationReady = (redirectFolio || offer?.allowAlternatePhone) && validPhone && sameCustomer;
   const centralReady = centralConfirmation.reason.trim().length >= 8 && centralConfirmation.reason.trim().length <= 500 &&
@@ -270,7 +350,11 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, cent
         if (!response.ok) throw new Error();
         const data = await response.json();
         if (request.signal.aborted) return;
-        if (centralReviewOnly && data?.review !== "MIXED_CAPTURE") return;
+        if (centralReviewOnly && data?.review !== "MIXED_CAPTURE") {
+          setMessage("Solo un bloqueo técnico recuperable permite otra captura. " +
+            (data?.available===false && faceRestartMessage(data.reason) || "Actualiza el estado para comprobar el resultado."));
+          return;
+        }
         if (data?.available === false) {
           setMessage(faceRestartMessage(data.reason) || (redirectFolio
             ? "El cambio de WhatsApp del folio aún no está disponible."
@@ -298,6 +382,10 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, cent
           firstPaymentChange = { previousLabel, nextLabel, next: change.next };
         }
         setMessage(faceRestartMessage(data.reason));
+        if (openDestination && (redirectFolio || (!signature && data.allowAlternatePhone===true))) {
+          clearDestination();
+          setPhase("destination");
+        }
         setOffer({
           suffix: data.suffix, proof: data.proof, signal: request.signal, url,
           allowAlternatePhone: !signature && !redirectFolio && data.allowAlternatePhone === true,
@@ -305,11 +393,13 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, cent
           firstPaymentChange,
         });
       } catch {
-        if (!request.signal.aborted && !centralReviewOnly) setMessage("No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
+        if (!request.signal.aborted) setMessage(centralReviewOnly
+          ? "No se pudo confirmar el bloqueo técnico. Actualiza el estado antes de solicitar una nueva captura."
+          : "No se pudo comprobar si hay un envío disponible. Vuelve a consultar.");
       }
     })();
     return () => request.abort();
-  }, [draftId, url, attempt, signature, redirectFolio, centralReviewOnly]);
+  }, [draftId, url, attempt, signature, redirectFolio, centralReviewOnly, openDestination]);
 
   useEffect(() => {
     if (!busy) return;
@@ -348,6 +438,7 @@ export function AnalystAucoFaceRestart({ draftId, signature, redirectFolio, cent
     if (submitted.current) return;
     clearDestination();
     setPhase("idle");
+    onDismiss?.();
   }
 
   async function consult() {
@@ -598,7 +689,7 @@ function Field({ label, value, icon: Icon }: { label: string; value: string | nu
   return <div className={styles.field}><dt className="sr-only">{label}</dt><dd><Icon size={17} strokeWidth={1.8} aria-hidden="true" />{value?.trim() || `${label} no disponible`}</dd></div>;
 }
 
-function CaseSummary({ detail }: { detail: OperationalCaseDetail }) {
+function CaseSummary({ detail, compact=false }: { detail: OperationalCaseDetail; compact?:boolean }) {
   const recentEvents = detail.timeline.slice(0, 3).reverse();
   const olderEvents = detail.timeline.slice(3);
   const renderEvent = (event: OperationalCaseDetail["timeline"][number]) => <li key={event.id}>
@@ -612,6 +703,25 @@ function CaseSummary({ detail }: { detail: OperationalCaseDetail }) {
       {event.evidenceHref?.startsWith("/api/") ? <a className={styles.evidenceLink} href={event.evidenceHref} target="_blank" rel="noopener noreferrer">Ver evidencia</a> : null}
     </div>
   </li>;
+  if (compact) return <Card className={styles.aucoClient}>
+    <header>
+      <p className={styles.aucoReference}>Solicitud {visible(detail.number)}</p>
+      <h2>{visible(detail.clientName)}</h2>
+    </header>
+    <dl className={styles.aucoContacts}>
+      <Field label="Cédula" value={detail.document} icon={UserRound} />
+      <Field label="Celular registrado" value={detail.phone} icon={Phone} />
+      <Field label="Correo registrado" value={detail.email} icon={Mail} />
+    </dl>
+    <details className={styles.aucoMore}>
+      <summary>Equipo e historial del crédito</summary>
+      <p className="mt-3 text-sm"><strong>{visible(detail.equipment)}</strong></p>
+      <p className={styles.muted}>IMEI {visible(detail.imei)}</p>
+      <div className={styles.timeline}>
+        {detail.timeline.length ? <ol>{[...recentEvents,...olderEvents].map(renderEvent)}</ol> : <p className={styles.muted}>Sin movimientos.</p>}
+      </div>
+    </details>
+  </Card>;
   return <Card className={styles.summary}>
     <header className={styles.cardHeader}>
       <div>
@@ -749,15 +859,29 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     code: "AUCO_FACE_CONTACT_MISMATCH", title: "AUCO reporta otro WhatsApp",
     detail: contactMismatch.detail, action: "support",
   } : diagnostic.data;
-  const plan = control && displayedDiagnosis && !paused && !withdrawalInReview && detail?.signature.status!=="SIGNED"
+  const candidates = control && displayedDiagnosis && !paused && !withdrawalInReview && detail?.signature.status!=="SIGNED"
     ? planAucoOperations(control,displayedDiagnosis.code,Boolean(manualFaceChecked && manualFaceChecked.id===detail?.id &&
       manualFaceChecked.updated===detail?.signature.aucoUpdatedAt && !manualFaceChecked.signal.aborted))
     : null;
-  const canRecheckAuco = showAucoDraft && !!plan?.check;
+  const toolScope = diagnosticScope+"-"+control?.revision+"-"+aucoOfferRevision+"-"+displayedDiagnosis?.code;
+  const liveScope=candidates && (candidates.check || candidates.tools.length>0) ? toolScope : null;
+  const {preview,loading:previewLoading}=useAucoPreview(control,diagnostic.data?.code,liveScope);
+  const plan=candidates && {...candidates,tools:(preview?.tools??[]).filter(key=>
+    candidates.tools.includes(key) || (control?.central && candidates.tools.includes("manual") && key==="guardian"))};
+  const contactRequired=preview?.contact==="DIFFERENT" && plan?.tools.includes("contact");
+  const waitingForCustomer=preview?.status==="INPROGRESS" && preview.attempts===0 && diagnostic.data?.code==="FACE_PENDING";
+  const canRecheckAuco = showAucoDraft && !!plan?.check && !previewLoading && !contactRequired && !waitingForCustomer &&
+    preview?.status!=="SIGN_RECORDED" && !(preview?.status==="FINISH" && plan.tools.includes("email"));
   const currentRecheck = showAucoDraft && aucoRecheck?.id===detail.id && !aucoRecheck.signal.aborted ? aucoRecheck : null;
   const diagnosticUncertain = Boolean(currentRecheck?.uncertain || childNeedsCheck);
   const recommendedAucoAction = diagnosticUncertain || busy || currentRecheck ? null : displayedDiagnosis?.action;
-  const toolScope = diagnosticScope+"-"+control?.revision+"-"+aucoOfferRevision;
+  const currentPreview=preview && plan ? {...preview,tools:plan.tools} : null;
+  const guidance=currentPreview && control ? liveGuidance(currentPreview,control) : null;
+  const liveStatus=preview && !["LOCAL","UNKNOWN"].includes(preview.status) ? preview.status : null;
+  const liveTone=liveStatus && (["APPROVED","VALIDATED","FINISH","SIGN_RECORDED"].includes(liveStatus) ? "positive" :
+    ["INVALIDATED","REJECTED","BLOCKED","SIGN_BLOCKED"].includes(liveStatus) ? "danger" : "warning");
+  const hasCaptures=control && !control.hasDocument && ["FACE_PENDING","FACE_APPROVED","REVIEW","BLOCKED"].includes(control.phase) &&
+    control.reservations>0 && !previewLoading && preview?.contact!=="DIFFERENT" && preview?.attempts!==0;
   const activeTool = selection?.scope===toolScope && plan?.tools.includes(selection.key) ? selection.key : null;
   const toolDisabled = Boolean(aucoBusy || operation || confirmation || currentRecheck || diagnosticRead && !diagnosticRead.aborted);
   const controlsDisabled = Boolean(toolDisabled || toolBusy || childNeedsCheck);
@@ -895,6 +1019,7 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         if (closed || submitting.current || result.item.id!==target.id || result.item.kind!==target.kind) return;
         setDetail(current => current?.id === target.id && current.kind === target.kind ? result.item : current);
         if (result.item.signature.status === "SIGNED") {
+          if (showAucoDraft) setActionError("");
           setNotice("Firma aprobada. El estado del expediente se actualizó.");
         }
       } catch (error) {
@@ -1601,12 +1726,22 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     : mode === "signature"
       ? {
           title: "Gestionar firma",
-          description: "Centro de control de AUCO. Consulta la validación facial por WhatsApp y la firma por WhatsApp o correo.",
+          description: undefined,
         }
       : null;
 
-  return <main className={styles.root}>
-    {focusedHeading ? <PageHeader eyebrow="Gestión operativa" title={focusedHeading.title} description={focusedHeading.description} /> : null}
+  const compact=mode==="signature" && showAucoDraft;
+  const signed=signature?.status==="SIGNED";
+  const identityDone=control?.identity==="RECORDED" || signed;
+  const liveIdentity=liveStatus && !aucoDocument;
+  const liveSignature=liveStatus && aucoDocument;
+  const primaryTool=plan?.tools.find(key=>["contact","manual","portal","surname","guardian","email","initial","remind","reactivate"].includes(key) ||
+    (key==="capture" && waitingForCustomer));
+  const pendingCheck=diagnostic.loading || previewLoading || Boolean(diagnosticRead && !diagnosticRead.aborted);
+  return <main className={mode==="signature" ? styles.aucoRoot : styles.root}>
+    {focusedHeading ? <PageHeader eyebrow={mode==="signature"?"Aprobaciones":"Gestión operativa"} title={focusedHeading.title} description={focusedHeading.description}
+      actions={mode==="signature" && (initialCase || searched || withdrawn) && !busy &&
+        <a className="fp-ui-button is-ghost" href="/dashboard/aprobaciones/firma-seguro">Volver a incidencias de AUCO</a>} /> : null}
     <form className={styles.search} onSubmit={searchCases} role="search">
       <label htmlFor="approval-operations-search" className="sr-only">Buscar por cédula, número de crédito o IMEI</label>
       <Search size={20} aria-hidden="true" />
@@ -1615,8 +1750,6 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
         disabled={Boolean(busy)} />
       <Button variant="ghost" type="submit" disabled={Boolean(busy) || searching}>{searching ? "Buscando..." : "Buscar"}</Button>
     </form>
-    {mode==="signature" && (initialCase || searched || withdrawn) && !busy &&
-      <a className="fp-ui-button is-secondary w-fit" href="/dashboard/aprobaciones/firma-seguro">Volver a incidencias de AUCO</a>}
     {withdrawn && <p className={styles.notice} role="status">{withdrawn}</p>}
     {searchError ? <p className={styles.error} role="alert">{searchError}</p> : null}
     {searching ? <LoadingState label="Buscando créditos..." /> : null}
@@ -1638,8 +1771,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
     {detail ? <>
       {notice ? <p className={styles.notice} role="status"><CheckCircle2 size={19} aria-hidden="true" />{notice}</p> : null}
       {actionError ? <p className={styles.error} role="alert">{actionError}</p> : null}
-      <div className={styles.columns}>
-        <div className="min-w-0 space-y-6"><CaseSummary detail={detail} />
+      <div className={compact ? styles.aucoColumns : styles.columns}>
+        <div className={compact ? styles.aucoSide : "min-w-0 space-y-6"}><CaseSummary detail={detail} compact={compact} />
           {showAucoDraft && <AucoHistory key={detail.id} draftId={detail.id} refreshKey={diagnosticScope+"-"+aucoOfferRevision} />}
           {detail.kind === "CREDIT" ? <CreditWelcomeVoiceResult key={`welcome-voice:${detail.id}`} creditId={detail.id} /> : null}</div>
         <section className={styles.operationWorkspace} aria-label="Gestiones del crédito">
@@ -1801,30 +1934,60 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
           disabled={Boolean(operation || confirmation)} onBusyChange={setAucoBusy}
           onUpdated={async () => { await refreshDetail(selected); }} />}
       {showAucoDraft && <div id="approval-signature-panel" className="space-y-4">
-        <Card className={styles.signature}>
-          {control && <AucoStatus control={control} />}
-          <div className={`${styles.signatureHead} ${control?"mt-4":""}`}>
-            <span className={styles.sectionIcon}><FilePenLine size={23} aria-hidden="true" /></span>
-            <div><div className={styles.signatureTitle}><h2>AUCO</h2>
-              <StatusPill tone={paused?"warning":signatureTone}>{paused?"Solicitud pausada":aucoDraftLabel(detail.signature)}</StatusPill></div>
-              {paused && <p role="status">El cliente solicitó detener el trámite. La firma y la entrega quedan suspendidas.</p>}
-              {withdrawalInReview && !paused && <p role="status">Antes de gestionar otro envío, comprueba el registro de desistimiento.</p>}
-              {detail.signature.status === "SIGNED" ? <>
-                <p>Validación facial aprobada. Folio firmado el {dateLabel(detail.signature.signedAt)}.</p>
-                <a className="fp-ui-button is-secondary mt-4" target="_blank" rel="noopener noreferrer"
-                  href={`/api/aprobaciones/solicitudes/D-${detail.id}/folio-auco`}>Ver folio firmado</a>
-              </> : <>
-                {!paused && !displayedDiagnosis && !diagnosticUncertain && !diagnostic.loading &&
-                  <p>Actualiza el diagnóstico para comprobar las acciones disponibles. Evita repetir el envío.</p>}
-                {!withdrawalInReview && <AucoCaseDiagnostic key={detail.id} draftId={detail.id} data={displayedDiagnosis}
-                  loading={diagnostic.loading || Boolean(diagnosticRead && !diagnosticRead.aborted)} uncertain={diagnosticUncertain}
-                  disabled={Boolean(busy || confirmation || (currentRecheck && !currentRecheck.uncertain))}
-                  onRefresh={diagnosticUncertain ? undefined : () => void refreshAucoDiagnosis()} />}
-              </>}
+        <Card className={styles.aucoPanel}>
+          <header className={styles.aucoTop}>
+            <h2>Identidad y firma</h2>
+            {!signed && !diagnosticUncertain && !withdrawalInReview && <Button variant="ghost"
+              disabled={Boolean(controlsDisabled || pendingCheck)} onClick={()=>void refreshAucoDiagnosis()}>
+              <RefreshCw size={16} aria-hidden="true" />{pendingCheck ? "Consultando…" : "Actualizar estado"}
+            </Button>}
+          </header>
+          <ol className={styles.aucoSteps} aria-label="Progreso de AUCO">
+            <li>
+              <span className={styles.aucoStepIcon} data-done={identityDone || liveStatus==="APPROVED" || liveStatus==="VALIDATED"}>
+                <ShieldCheck size={22} aria-hidden="true" />
+              </span>
+              <div><h3>Validación facial</h3>
+                <StatusPill tone={paused?"warning":liveIdentity?liveTone??"neutral":identityDone?"positive":"neutral"}>
+                  {paused?"Solicitud pausada":liveIdentity?providerLabels[liveStatus]:identityDone?"Identidad verificada":
+                    control && !aucoDocument?aucoDraftLabel(detail.signature):"Por comprobar"}
+                </StatusPill>
+              </div>
+            </li>
+            <li>
+              <span className={styles.aucoStepIcon} data-done={signed}><FilePenLine size={21} aria-hidden="true" /></span>
+              <div><h3>Firma del folio</h3>
+                <StatusPill tone={signed?"positive":liveSignature?liveTone??"neutral":"neutral"}>
+                  {signed?"Folio firmado":liveSignature?providerLabels[liveStatus]:control?.signature==="VERIFY"?"Firma por verificar":
+                    control?.signature==="DISPATCH"?"Envío por confirmar":aucoDocument?aucoDraftLabel(detail.signature):"Sin enviar"}
+                </StatusPill>
+              </div>
+            </li>
+          </ol>
+          <div className={styles.aucoNext}>
+            {paused && <p role="status">El cliente solicitó detener el trámite. La firma y la entrega quedan suspendidas.</p>}
+            {withdrawalInReview && !paused && <p role="status">Antes de gestionar otro envío, comprueba el registro de desistimiento.</p>}
+            {signed ? <>
+              <h3>Documento verificado</h3>
+              <p>Firmado el {dateLabel(detail.signature.signedAt)}.</p>
+              <a className="fp-ui-button is-primary mt-4" target="_blank" rel="noopener noreferrer"
+                href={`/api/aprobaciones/solicitudes/D-${detail.id}/folio-auco`}>Ver folio firmado</a>
+            </> : !paused && !withdrawalInReview && <>
+              {liveScope && !diagnosticUncertain && <div role="status">
+                {previewLoading ? <p>Consultando la solicitud en AUCO…</p> :
+                  !preview ? <p>No se pudo confirmar el estado actual en AUCO. Actualiza el estado para volver a consultar.</p> :
+                  preview.partial && <p>Falta comprobar algunas opciones. Actualiza el estado antes de repetir un envío.</p>}
+              </div>}
+              {currentPreview && guidance && !diagnosticUncertain && <h3>{nextStep(currentPreview)}</h3>}
+              {!previewLoading && <AucoCaseDiagnostic key={detail.id} draftId={detail.id} data={displayedDiagnosis}
+                liveHint={guidance} hasAction={Boolean(plan?.tools.length)}
+                loading={pendingCheck} uncertain={diagnosticUncertain}
+                disabled={Boolean(busy || confirmation || currentRecheck)} />}
+            </>}
               {(canRecheckAuco || currentRecheck?.uncertain) && (currentRecheck?.uncertain
                 ? <Button className="mt-4" variant="secondary" disabled={Boolean(busy || (diagnosticRead && !diagnosticRead.aborted))}
                     onClick={() => void refreshAucoDiagnosis()}>Consultar solicitud</Button>
-                : <Button className="mt-4" variant={recommendedAucoAction === (aucoDocument ? "verify" : "revalidate") ? "primary" : "secondary"}
+                : <Button className="mt-4" variant={!primaryTool && (liveStatus==="FINISH" || recommendedAucoAction === (aucoDocument ? "verify" : "revalidate")) ? "primary" : "secondary"}
                     disabled={controlsDisabled}
                     onClick={() => {
                       const signal = detailController.current?.signal;
@@ -1834,33 +1997,29 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                     }}>
                     <RefreshCw size={17} aria-hidden="true" />{aucoDocument ? "Verificar firma y PDF" : "Revalidar con AUCO"}
                 </Button>)}
-              {plan?.guidance && !diagnosticUncertain && <p>{plan.guidance}</p>}
-            </div>
           </div>
-          {control?.central && !paused && !aucoDocument && <AucoCaptureViewer key={`${detail.id}-${control.revision}`} draftId={detail.id} disabled={controlsDisabled} />}
-          {plan && plan.tools.length>0 && <section aria-label="Herramientas de recuperación" className="mt-5 space-y-3 border-t border-[var(--fp-border)] pt-4">
-            <h3 className="font-semibold">Opciones de gestión</h3>
-            <p className={styles.muted}>Selecciona una opción para comprobar si está disponible. La consulta no envía mensajes.</p>
-            <div className="flex flex-wrap gap-2">
-              {plan.tools.map(key=><Button key={key} variant={activeTool===key?"primary":"secondary"} disabled={controlsDisabled}
+          {plan && plan.tools.length>0 && <section aria-label="Herramientas de recuperación" className={styles.aucoActions}>
+            <div className={toolBusy && activeTool && ["capture","redirect","contact"].includes(activeTool)?"hidden":"flex flex-wrap gap-2"}>
+              {plan.tools.map(key=><Button key={key} variant={(activeTool??primaryTool)===key?"primary":"secondary"} disabled={controlsDisabled}
                 aria-expanded={activeTool===key} aria-controls={activeTool===key?"auco-tool":undefined}
                 onClick={()=>{
                   if (controlsDisabled || submitting.current) return;
                   setSelection(activeTool===key ? null : {key,scope:toolScope});
-                }}>{aucoTools[key]}</Button>)}
+                }}>{key==="capture" && preview?.alternate ? "Nueva validación o cambio de WhatsApp" : aucoTools[key]}</Button>)}
             </div>
             {activeTool && <div id="auco-tool" className="mt-3" key={toolScope+"-"+activeTool}>
               {activeTool==="reactivate" && <AucoReactivate draftId={detail.id} disabled={toolDisabled}
                 onBusyChange={setToolBusy} onUpdated={afterAucoAction} />}
               {["capture","remind","redirect"].includes(activeTool) && <AnalystAucoFaceRestart draftId={detail.id}
                 signature={activeTool==="remind"} redirectFolio={activeTool==="redirect"} centralReviewOnly={plan.mixedOnly}
-                recommended disabled={toolDisabled} onBusyChange={setToolBusy}
+                recommended disabled={toolDisabled} onBusyChange={setToolBusy} onDismiss={()=>setSelection(null)}
                 onNeedsCheckChange={setChildNeedsCheck} onUpdated={afterAucoAction} />}
               {activeTool==="portal" && <AnalystAucoPortalEvidence draftId={detail.id}
                 showAvailability disabled={toolDisabled} onBusyChange={setToolBusy} onUpdated={afterAucoAction} />}
               {["contact","manual","guardian","email"].includes(activeTool) && <AnalystAucoAdministrativeReview
                 draftId={detail.id} approvedContact={activeTool==="contact"} contactMismatch={confirmedContactMismatch}
                 showAvailability approvedEmailSignature={activeTool==="email"} guardianReview={activeTool==="guardian"} disabled={toolDisabled}
+                onDismiss={()=>setSelection(null)}
                 onBusyChange={setToolBusy} onNeedsCheckChange={setChildNeedsCheck} onUpdated={afterAucoAction} />}
               {activeTool==="surname" && <AnalystAucoSurnameReview draftId={detail.id} onBusyChange={setToolBusy}
                 onSent={()=>{
@@ -1873,6 +2032,17 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
                 onBusyChange={setToolBusy} onUpdated={afterAucoAction} />}
             </div>}
           </section>}
+          {control?.central && !paused && !withdrawalInReview && hasCaptures && <AucoCaptureViewer key={`${detail.id}-${control.revision}`} draftId={detail.id} disabled={controlsDisabled} />}
+          {control && !diagnosticUncertain && <details className={styles.aucoMore} key={toolScope}>
+            <summary>Detalles de la solicitud</summary>
+            <AucoStatus control={control} />
+            {preview && <div className="my-3 flex flex-wrap gap-x-4 gap-y-2 text-sm">
+              {preview.attempts!==null && <span>{preview.attempts===1?"1 intento de captura":preview.attempts+" intentos de captura"}</span>}
+              {preview.contact==="MATCH" && <span>WhatsApp coincidente</span>}
+              {preview.contact==="DIFFERENT" && <strong>WhatsApp diferente</strong>}
+            </div>}
+            {guidance && <div className={styles.muted}><strong>{displayedDiagnosis?.title}</strong><p>{displayedDiagnosis?.detail}</p></div>}
+          </details>}
         </Card>
         {currentRecheck && !currentRecheck.uncertain && <ConfirmDialog open title={aucoDocument ? "Verificar firma y PDF" : "Revalidar con AUCO"}
           description={aucoDocument
@@ -1884,7 +2054,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
             : `Se revisará la solicitud ${visible(detail.number)} de ${visible(detail.clientName)}. Si la validación facial ya fue aprobada, los datos coinciden y el folio aún no se ha enviado, AUCO lo enviará por WhatsApp. Si ya está firmado, se verificará sin reenviarlo. Si AUCO confirma una invalidación definitiva de identidad, la solicitud quedará rechazada.`}
           confirmLabel="Confirmar revalidación" busy={busy === "auco-recheck"}
           onCancel={() => { if (!submitting.current) setAucoRecheck(null); }} onConfirm={() => void revalidateAuco()} />}
-        {mode==="signature" && <AucoWithdrawal key={detail.id} draftId={detail.id}
+        {mode==="signature" && <details key={detail.id} className={styles.aucoException} open={paused || withdrawalInReview || undefined}>
+          <summary>Desistimiento excepcional</summary>
+          <AucoWithdrawal key={detail.id} draftId={detail.id}
           disabled={Boolean(busy || confirmation || currentRecheck || childNeedsCheck || diagnosticRead && !diagnosticRead.aborted)}
           onBusyChange={setAucoBusy} onHoldChange={setWithdrawalHold} onWithdrawn={()=>{
             detailController.current?.abort();
@@ -1892,7 +2064,8 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
             setSelected(null);
             setResults(items=>items.filter(item=>item.kind!=="DRAFT" || item.id!==detail.id));
             setWithdrawn("Se registró el desistimiento de la solicitud D-"+detail.id+" en la auditoría.");
-          }} />}
+          }} />
+        </details>}
       </div>}
       {activePanel === "signature" && !aucoCredit && !aucoDraft ? <Card id="approval-signature-panel" className={styles.signature}>
         <div className={styles.signatureHead}>

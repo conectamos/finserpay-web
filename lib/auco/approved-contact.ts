@@ -5,7 +5,7 @@ import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { finalFaceNoticeAt, hasAlerts, lockAucoNotices } from "./evidence";
@@ -37,7 +37,7 @@ const query = `
     AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroProcess" x WHERE x."draftId"=d.id)
     AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroDraftDispatch" x WHERE x."draftId"=d.id)`;
 
-async function inspect(id: number) {
+async function inspect(id: number, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -69,7 +69,7 @@ async function inspect(id: number) {
       draft.signer.identification!==receipt.documentNumber || draft.signer.name!==receipt.fullName ||
       draft.signer.email!==receipt.email || draft.signer.phone!==receipt.phone) return null;
 
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   let approved;
   try {
     approved = await api.inspectApprovedContactMismatch({ code:receipt.face, reference:row.processUuid,
@@ -95,9 +95,9 @@ function offerProof({ row,receipt,noticeAt,previousPhone,approved,checksum }: El
       approved.phone,approved.digest,approved.approvedAt])).digest("hex")}`;
 }
 
-export async function inspectAucoApprovedContact(id:number,actorId:number) {
+export async function inspectAucoApprovedContact(id:number,actorId:number, preview?: AucoCreditClient) {
   if (!validId(id) || !validId(actorId)) throw conflict();
-  const candidate = await inspect(id);
+  const candidate = await inspect(id, preview);
   if (!candidate) return unavailable();
   const expiresAt = Math.min(candidate.deadline,Date.now()+proofWindow);
   if (expiresAt<=Date.now()) return unavailable();

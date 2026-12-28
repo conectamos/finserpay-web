@@ -60,6 +60,7 @@ export function projectAucoControl(row: {
     : row.faceHash || doc || row.state === "REVIEW" || row.state === "BLOCKED" ? "REVIEW" : "NONE";
   const signature:AucoControl["signature"] = signed ? "VERIFIED"
     : !doc ? row.state === "SIGN_RESERVED" || receipt?.original ? "DISPATCH" : "NONE"
+    : ["FINISH_REVIEW","PDF_DOWNLOAD_REVIEW","PDF_INTEGRITY_REVIEW","PDF_CERTIFICATE_REVIEW"].includes(code) ? "VERIFY"
     : active && active !== "ACCEPTED" ? "DISPATCH"
     : !active && (row.issue === "SIGN_REJECT" || code==="SIGN_REJECTED") ? "REJECTED"
     : !active && (row.issue === "SIGN_EXPIRED" || code==="SIGN_EXPIRED") ? "EXPIRED"
@@ -78,13 +79,39 @@ export const aucoTools = {
   guardian:"Revisar alertas aprobadas en AUCO",
   portal:"Comprobar capturas aceptadas",
   surname:"Cotejar apellidos",
-  capture:"Consultar segundo proceso",
-  remind:"Consultar recordatorio",
+  capture:"Segunda validación facial",
+  remind:"Recordar firma por WhatsApp",
   redirect:"Cambiar WhatsApp del folio",
   reactivate:"Reactivar el mismo folio",
   email:"Conciliar firma por correo",
 };
 export type AucoTool = keyof typeof aucoTools;
+export const providerLabels = {
+  INPROGRESS:"Validación facial pendiente", APPROVED:"Identidad aprobada", VALIDATED:"Identidad validada manualmente",
+  INVALIDATED:"Identidad invalidada", BLOCKED:"Validación bloqueada", EXPIRED:"Proceso vencido",
+  CREATED:"Firma pendiente", FINISH:"Folio finalizado", REJECTED:"Folio rechazado", SIGN_BLOCKED:"Firma bloqueada",
+  SIGN_RECORDED:"Firma registrada, folio por finalizar", UNKNOWN:"Estado sin confirmar", LOCAL:"Sin iniciar en AUCO",
+};
+export type AucoPreview = {
+  draftId:number; revision:number; code:string;
+  status:keyof typeof providerLabels; attempts:number|null; contact:"MATCH"|"DIFFERENT"|"UNKNOWN";
+  alternate:boolean; tools:AucoTool[]; partial:boolean; reason:string|null;
+};
+
+// This is presentation only. The selected form always gets a fresh offer
+// for the current user and the write endpoint checks the evidence again.
+export function validAucoPreview(value:unknown, control:AucoControl, code:string):value is AucoPreview {
+  if (!value || typeof value!=="object" || Array.isArray(value)) return false;
+  const p=value as AucoPreview;
+  return p.draftId===control.draftId && p.revision===control.revision && p.code===code &&
+    typeof p.status==="string" && Object.hasOwn(providerLabels,p.status) &&
+    (p.attempts===null || (Number.isInteger(p.attempts) && p.attempts>=0 && p.attempts<=3)) &&
+    ["MATCH","DIFFERENT","UNKNOWN"].includes(p.contact) &&
+    typeof p.partial==="boolean" && typeof p.alternate==="boolean" &&
+    (p.reason===null || (typeof p.reason==="string" && p.reason.length<=250 && !/(?:\d[\s.-]*){5}|[a-z0-9_-]{32}|https?:|@/i.test(p.reason))) &&
+    Array.isArray(p.tools) && p.tools.length<=Object.keys(aucoTools).length &&
+    p.tools.every(tool=>typeof tool==="string" && Object.hasOwn(aucoTools,tool));
+}
 export type AucoPlan = {
   check:"face"|"pdf"|null; tools:AucoTool[]; mixedOnly:boolean; guidance:string;
 };
@@ -142,11 +169,12 @@ export function planAucoOperations(c:AucoControl, code:string, manualChecked=fal
         !["SIGN_PENDING","SIGN_REJECTED","SIGN_EXPIRED","SIGNATURE_REVIEW","SIGN_BLOCKED","SIGN_TRAIL_REVIEW",
           "PROVIDER_DATA_REVIEW","VERIFY_EXISTING_PDF","REACTIVATED","REACTIVATION_UNCONFIRMED","PDF_DOWNLOAD_REVIEW",
           "PDF_INTEGRITY_REVIEW","PDF_CERTIFICATE_REVIEW","CANCELLATION_UNCONFIRMED","REMINDER_UNCONFIRMED",
-          "MANUAL_FACE","TECHNICAL_CAPTURE_BLOCK","PROVIDER_FORMAT_REVIEW"].includes(code)) {
+          "MANUAL_FACE","TECHNICAL_CAPTURE_BLOCK","PROVIDER_FORMAT_REVIEW","FINISH_REVIEW"].includes(code)) {
       return cannot("El estado y el folio requieren conciliación. Consulta el historial.");
     }
     if (c.channel==="WHATSAPP") {
-      if ((code==="SIGN_REJECTED" && c.signature==="REJECTED") || (code==="SIGN_EXPIRED" && c.signature==="EXPIRED")) tools.push("reactivate");
+      if (["REVIEW","BLOCKED"].includes(c.phase) && ((code==="SIGN_REJECTED" && c.signature==="REJECTED") ||
+          (code==="SIGN_EXPIRED" && c.signature==="EXPIRED"))) tools.push("reactivate");
       if (code==="SIGN_PENDING" && c.signature==="WAIT") {
         tools.push("remind");
         if (remaining && c.reservations===1) tools.push("redirect");

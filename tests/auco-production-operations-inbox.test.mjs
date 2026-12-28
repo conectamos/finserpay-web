@@ -164,7 +164,7 @@ test("la bandeja descarta respuestas anteriores, abre solo el expediente selecci
   const reply = async (index, filter, id, ok = true) => {
     requests[index].resolve({ ok, json: async () => ({
       filter, page: 1, pages: 1,
-      counts: { attention:1, withdrawal:0, alert:0, dispatch:0, sync:0, capture:0, review:0, signature:0, verify:1, waiting_face:0, waiting_signature:0 },
+      counts: { attention:1, withdrawal:0, alert:0, dispatch:0, sync:0, capture:0, review:0, signature:0, verify:1, waiting_face:1, waiting_signature:0 },
       items: [{ draftId: id, category: "verify", updatedAt: "2026-12-24T12:00:00Z" }],
     }) });
     await setImmediate();
@@ -179,6 +179,7 @@ test("la bandeja descarta respuestas anteriores, abre solo el expediente selecci
   assert.match(requests[1].url, /filter=verify&page=1/);
   await reply(1, "verify", 42);
   const page = await reply(0, "attention", 99);
+  assert.deepEqual(find(page,"option").map(option=>option.value),["attention","verify"]);
   const links = find(page, "Link");
   assert.equal(links.length, 1);
   assert.equal(links[0].href, "/dashboard/aprobaciones/firma-seguro?caso=D-42");
@@ -192,5 +193,16 @@ test("la bandeja descarta respuestas anteriores, abre solo el expediente selecci
   render();
   assert.equal(requests.length, 4);
   assert.equal(find(await reply(3, "verify", 51), "Link")[0].href, "/dashboard/aprobaciones/firma-seguro?caso=D-51");
+  const tabs=find(render(),"Button").filter(item=>typeof item["aria-pressed"]==="boolean");
+  assert.equal(tabs.length,3);
+  assert.ok(tabs[0]["aria-pressed"]);
+  assert.equal(tabs[1].disabled,false);
+  assert.equal(tabs[2].disabled,true);
+  tabs[1].onClick();
+  render();
+  assert.match(requests[4].url,/filter=waiting_face&page=1/);
+  const waiting=await reply(4,"waiting_face",54);
+  assert.equal(find(waiting,"Select").length,0);
+  assert.equal(find(waiting,"Link").length,1);
   effect.cleanup();
 });

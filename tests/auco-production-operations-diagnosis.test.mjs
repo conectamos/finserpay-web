@@ -79,7 +79,7 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   } };
   let provider = "AUCO";
   let signatureStatus = "TECHNICAL_ERROR";
-  const { readAucoOperationsDiagnosis } = compile("lib/auco/operations-diagnosis", {
+  const { readAucoOperationsDiagnosis, readAucoOperationsContext, sameAucoOperationsContext } = compile("lib/auco/operations-diagnosis", {
     "server-only": {}, "@/lib/prisma": { default: prisma },
     "@/lib/approval-operations-read": {
       OperationalCaseReadError: CaseNotFound,
@@ -135,7 +135,10 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   assert.equal(pending.channel, "WHATSAPP");
   assert.equal(pending.reservations, 1);
   assert.ok(pending.tools.includes("capture"));
+  const before=await readAucoOperationsContext(id,prisma,true);
+  assert.equal(await sameAucoOperationsContext(before.row,prisma),true);
   await notice("VALIDATED", { key: hooks.manualFaceKey(baseRow.faceHash) });
+  assert.equal(await sameAucoOperationsContext(before.row,prisma),false);
   await expect("MANUAL_FACE", "revalidate");
   await notice("BLOCKED");
   await expect("AUCO_ALERT", "support");
@@ -292,7 +295,39 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
   assert.equal(paused.check, null);
   await pg.query('UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=NULL WHERE id=$1', [id]);
   await notice("REJECTED", { kind: "document", hash: docHash, finished: null });
-  await expect("SIGN_REJECTED", "verify");
+  const finish = { kind: "document", hash: docHash, finished: null, advisory: false };
+  const expectFinish = async () => {
+    const plan = await expect("FINISH_REVIEW", "verify", true);
+    assert.equal(plan.check, "pdf");
+    assert.equal(plan.signature, "VERIFY");
+    assert.deepEqual(plan.tools, []);
+  };
+  // A rejection received after a finish still rules out a new invitation.
+  await expectFinish();
+  for (const status of ["REJECT", "REJECTED", "EXPIRED", "VALIDATED"]) {
+    await set({ row: { state: "BLOCKED", docHash }, receipt: { original, signature, identityAt: contactAt } });
+    if (status === "VALIDATED") await notice(status, { key: hooks.manualFaceKey(baseRow.faceHash) });
+    else await notice(status, { kind: "document", hash: docHash, finished: null });
+    await notice("NOTIFICATION", finish);
+    await notice("FINISH", { ...finish, hash: record.digest("other-document"), key: record.digest("other-finish") });
+    const prior = status === "VALIDATED" ? "MANUAL_FACE" : status === "EXPIRED" ? "SIGN_EXPIRED" : "SIGN_REJECTED";
+    await expect(prior, status === "EXPIRED" ? "support" : "verify");
+    await notice("FINISH", finish);
+    await expectFinish();
+    await notice("BLOCKED", { kind: "document", hash: docHash, finished: null });
+    assert.equal((await expect("AUCO_ALERT", "support")).check, null);
+    await notice("INVALIDATED");
+    assert.equal((await expect("IDENTITY_INVALIDATION", "support")).check, null);
+  }
+  for (const code of ["SIGN_REJECTED", "SIGN_EXPIRED"]) {
+    await set({ row: { docHash }, receipt: { original, signature, reviewCause: cause(code) } });
+    await notice("FINISH", finish);
+    await expectFinish();
+  }
+  await set({ row: { docHash }, receipt: { original, signature } });
+  await notice("REJECTED", { kind: "document", hash: docHash, finished: null });
+  await notice("FINISH", { ...finish, advisory: true });
+  assert.equal((await expect("AUCO_ALERT", "support")).check, null);
   await set({ row: { state: "SIGN_PENDING", docHash }, receipt: { original, signature } });
   await notice("EXPIRED", { kind: "document", hash: docHash, finished: null });
   await expect("SIGN_EXPIRED", "support");
@@ -304,6 +339,8 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
     await notice("EXPIRED",{kind:"document",hash:docHash,finished:null,key:eventKey});
     await pg.query('UPDATE "AucoWebhookInbox" SET "receivedAt"=$1',[new Date(noticeAt)]);
     await expect(status==="ACCEPTED"?"REACTIVATED":"REACTIVATION_UNCONFIRMED","verify");
+    await notice("FINISH", finish);
+    await expectFinish();
     await notice("EXPIRED",{kind:"document",hash:docHash,finished:null,key:record.digest("alert!")});
     await expect("AUCO_ALERT","support");
   }
@@ -312,6 +349,10 @@ test("diagnostica con recibos y avisos canónicos sin publicar evidencia ni orde
     await set({ row: { docHash }, receipt: { original, signature, pdfReview: stage } });
     await notice("FINISH", { kind: "document", hash: docHash, finished: null, advisory: false });
     await expect(code, "verify");
+    await notice("REJECTED", { kind: "document", hash: docHash, finished: null });
+    const held = await expect(code, "verify", true);
+    assert.equal(held.signature, "VERIFY");
+    assert.deepEqual(held.tools, []);
     await notice("BLOCKED", { kind: "document", hash: docHash, finished: null });
     await expect("AUCO_ALERT", "support");
   }

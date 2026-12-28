@@ -4,7 +4,7 @@ import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { finalFaceNoticeAt, hasAlerts, hasPortalFaceNotice, lockAucoNotices, onlyTechnicalCaptureBlockSql, writeReceipt } from "./evidence";
@@ -41,7 +41,7 @@ function reminderLimit(reminder: Receipt["signatureReminder"]) {
   return null;
 }
 
-async function inspect(id: number) {
+async function inspect(id: number, preview?: AucoCreditClient) {
   const invalid = unavailable("Consulta el estado de la firma. Solo se puede recordar un folio pendiente de firma por WhatsApp.");
   if (!productionAucoEnabled()) return invalid;
   const keys = productionKeys();
@@ -63,7 +63,7 @@ async function inspect(id: number) {
   if (receipt.reactivationRequest) return invalid;
   const reason = reminderLimit(receipt.signatureReminder);
   if (reason) return unavailable(reason);
-  const checked = await verifyAucoWhatsappSigner(row, receipt, keys);
+  const checked = await verifyAucoWhatsappSigner(row, receipt, keys, preview);
   if (!checked.available) return checked;
   const { api, input, deadline, identityAt } = checked;
   const doc = await api.getDocument({ ...input, forReminder: true });
@@ -77,7 +77,7 @@ async function inspect(id: number) {
 
 // Re-read the same face result, financing seal, signer and original PDF before
 // either of the two operations that can notify the existing WhatsApp.
-export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, keys: ReturnType<typeof productionKeys>) {
+export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, keys: ReturnType<typeof productionKeys>, preview?: AucoCreditClient) {
   const id = row.draftId;
   const invalid = unavailable("No se confirmó la identidad vigente, el contacto o el folio original. Revisa el expediente.");
   const { original, signature, face, identityAt, startedAt, contactAuthorizedAt, surnameReview } = receipt;
@@ -120,7 +120,7 @@ export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, 
     } else if ((surnameReview.method !== undefined && surnameReview.method !== "ANALYST") ||
         !Number.isSafeInteger(surnameReview.actorId) || surnameReview.actorId <= 0 || "originalProof" in surnameReview) return invalid;
   }
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   const person = { reference, name: receipt.fullName, documentNumber: receipt.documentNumber, phone, channel: "whatsapp" as const };
   if (receipt.faceRestart?.mixedCapture && !receipt.finalFace) return invalid;
   if (receipt.administrativeFace) {
@@ -185,9 +185,9 @@ function makeProof({ row, receipt, recipient }: Eligible, actorId: number, expir
   return `${expiresAt}.${mac}`;
 }
 
-export async function inspectAucoSignatureReminder(id: number, actorId: number) {
+export async function inspectAucoSignatureReminder(id: number, actorId: number, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw changed();
-  const current = await inspect(id);
+  const current = await inspect(id, preview);
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) throw changed();

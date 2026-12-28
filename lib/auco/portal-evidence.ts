@@ -5,7 +5,7 @@ import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { hasAlerts, lockAucoNotices } from "./evidence";
@@ -55,7 +55,7 @@ function captureHistoryMatches(row: Candidate, receipt: Receipt) {
     row.history.slice(first).every((state, i) => state === expected[i]);
 }
 
-async function inspect(id: number) {
+async function inspect(id: number, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -85,7 +85,7 @@ async function inspect(id: number) {
       seal.snapshot.folio !== receipt.snapshot.aucoFolio || draft.snapshot.aucoFolio !== receipt.snapshot.aucoFolio ||
       draft.fingerprint !== receipt.fingerprint || draft.signer.identification !== receipt.documentNumber ||
       draft.signer.name !== receipt.fullName || draft.signer.phone !== receipt.phone || draft.signer.email !== receipt.email) return null;
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   const evidence = await api.inspectPortalApprovedFace({ code: receipt.face, reference: receipt.destination.reference,
     phone, channel: "whatsapp", name: receipt.fullName, documentNumber: receipt.documentNumber },
     receipt.contactAuthorizedAt, noticeAt);
@@ -102,9 +102,9 @@ function reviewProof({ row, evidence, checksum }: Eligible, actor: number, expir
     .digest("hex")}`;
 }
 
-export async function inspectAucoPortalEvidence(id: number, actor: number) {
+export async function inspectAucoPortalEvidence(id: number, actor: number, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actor) || actor <= 0) throw conflict();
-  const candidate = await inspect(id);
+  const candidate = await inspect(id, preview);
   if (!candidate) return { available: false as const };
   const expiresAt = Math.min(candidate.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return { available: false as const };
