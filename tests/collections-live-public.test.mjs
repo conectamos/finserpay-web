@@ -19,6 +19,92 @@ const native={inbound_id:rowIds(1),conversation_id:rowIds(2),conversation_versio
   reply_text:'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?',proof_ref:'OWNER-PROOF-0001',observed_at:'2026-12-28T00:59:40.000Z',valid_until:'2026-12-28T01:01:00.000Z'};
 const hash=v=>createHash('sha256').update(v).digest('hex');
 
+test('only the enabled commercial actor accepts catalog sales copy without financial evidence',async()=>{
+  const copy=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json',import.meta.url),'utf8'));
+  let row={...native,action_kind:'sales'};
+  const source={observe:async()=>[row]};
+  const service=enabled=>createCollectionsLiveExecutor({enabled:true,learningEnabled:true,commercialEnabled:enabled,source,provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  for(const message of Object.values(copy)){
+    row={...native,action_kind:'sales',reply_text:message};
+    assert.equal((await service(false).observe(owner)).status,'blocked');
+    const {decision}=(await service(true).observe(owner)).turns[0];
+    assert.equal(decision.message,message);assert.equal(decision.agent,'Sofía');
+    assert.equal(decision.type,'commercial-reply');assert.equal(decision.reason,'phone-purchase-inquiry');
+    for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'handoff'},{action_kind:'payment-help'},
+      {reply_text:'El equipo cuesta $1.000.'}]){
+      row={...native,action_kind:'sales',reply_text:message,...change};
+      assert.equal((await service(true).observe(owner)).status,'blocked');
+    }
+  }
+  row=native;
+  assert.equal((await service(true).observe(owner)).turns[0].decision.agent,'Sara');
+});
+
+test('Sofía quotes an exact official model or up to three distinct variants of one iPhone family',async()=>{
+  const price=(model,amount,ask=true)=>'El precio base del '+model+' en FINSER PAY es $'+amount+'.'+(ask?' ¿Lo quieres de contado o financiado?':'');
+  const list=(model,variants)=>['Precios base de FINSER PAY para '+model+':',...variants.map(([label,amount])=>'• '+label+': $'+amount),'¿Cuál te interesa?'].join('\n');
+  const variants=[['iPhone 13 de 128 GB','2.200.000'],['iPhone 13 de 256 GB','2.300.000'],['iPhone 13 CPO','2.800.000']];
+  let row={...native,action_kind:'sales'};
+  const source={observe:async()=>[row]};
+  const executor=enabled=>createCollectionsLiveExecutor({enabled:true,commercialEnabled:enabled,source,provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  const good=[price('iPhone 13','1'),price('iPhone 13 Pro Max de 1 TB CPO','99.999.999',false),
+    price('iPhone 13 de 128 GB de exhibición','1.234.567'),price('HONOR MAGIC 8 LITE','1.111.111'),
+    price('INFINIX SMART 20 128GB','555.555',false),list('iPhone 13',variants),list('iPhone 13',variants.slice(0,2))];
+  for(const text of good){
+    row={...native,action_kind:'sales',reply_text:text};
+    assert.equal((await executor(false).observe(owner)).status,'blocked');
+    const {decision}=(await executor(true).observe(owner)).turns[0];
+    assert.equal(decision.agent,'Sofía');assert.equal(decision.message,text);
+  }
+  const bad=[price('iPhone 21','100'),price('iPhone 13: crédito','2.500.000'),price('iPhone 13','0'),
+    price('iPhone 13','100.000.000'),price('iPhone 13','1.2'),price('iPhone 13','1234'),price('iPhone 13','00.123'),
+    price('iPhone 13','100')+' Tu crédito está aprobado.',price('iPhone 13','100')+'\n',
+    price('HONOR MAGIC','100'),price('INFINIX SMART 12345','100'),price('HONOR Magic 8 Lite','100'),
+    price('HONOR ABCDEFGHIJKLM 8','100'),price('HONOR A B C D E F G H 8','100'),price('OTRA MARCA X1','100'),
+    list('HONOR MAGIC 8',[['HONOR MAGIC 8 LITE','555'],['HONOR MAGIC 8 PRO','666']]),
+    list('iPhone 13',[]),list('iPhone 13',variants.slice(0,1)),list('iPhone 13',[...variants,['iPhone 13 nuevo','100']]),
+    list('iPhone 13',[variants[0],variants[0]]),list('iPhone 13',[variants[0],['iPhone 13 Pro','100']]),
+    list('iPhone 13',[variants[0],['iPhone 13','100.000.000']]),list('iPhone 13',variants).replace('¿Cuál te interesa?','Tu crédito está aprobado.')];
+  for(const text of bad){
+    row={...native,action_kind:'sales',reply_text:text};
+    assert.equal((await executor(true).observe(owner)).status,'blocked',text);
+  }
+  for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'payment-help'}]){
+    row={...native,action_kind:'sales',reply_text:good[0],...change};
+    assert.equal((await executor(true).observe(owner)).status,'blocked');
+  }
+});
+
+test('price replies use the same guarded reservation and send path; a changed price blocks the old message',async()=>{
+  const initial='El precio base del iPhone 13 de 128 GB en FINSER PAY es $1.234.567.';
+  const changed=initial.replace('1.234.567','1.234.568');
+  for(const changeAt of ['never','reserve','start']){
+    let official=initial,prepared=null,started=false,status=null;
+    const posts=[];
+    const source={
+      async observe(){return status?[]:[{...native,action_kind:'sales',reply_text:official}]},
+      async reserve(_owner,row){
+        if(row.reply_text!==official)return null;
+        prepared=row.reply_text;
+        return {result:'reserved',outbox_id:rowIds(12),lease_token:rowIds(13),contact_key:'573000000000',inbound_at:native.inbound_at,inbound_wamid:'wamid.demo',reply_text:prepared};
+      },
+      async start(){if(prepared!==official)return false;started=true;return true},
+      async finish(_owner,_out,_lease,wamid,uncertain){assert.equal(uncertain,false);status=wamid?'accepted':'failed'},
+      async receipt(){return status?{...native,outbox_id:rowIds(12),status,occurred_at:now,human_queued:false}:null},
+    };
+    const provider={
+      async verifyConnection(){if(changeAt==='reserve')official=changed},
+      async sendText(input,beforePost){if(changeAt==='start')official=changed;await beforePost();posts.push(input.text);return {providerMessageId:'wamid.price',recipient:input.recipient}},
+    };
+    const service=createCollectionsLiveExecutor({enabled:true,commercialEnabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
+    const result=await service.tick(owner);
+    assert.equal(result.accepted,changeAt==='never'?1:0);
+    assert.equal(started,changeAt==='never');
+    assert.deepEqual(posts,changeAt==='never'?['*Sofía · MOVIL AI:*\n'+initial]:[]);
+    if(changeAt==='never')assert.deepEqual(await service.tick(owner),{observed:0,accepted:0,held:0});
+  }
+});
+
 test('Sara accepts the public payment and extension replies without a credit source',async()=>{
   const copy=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
   const sql=await import('../scripts/movil-ai-mfin/sara-public-info.mjs');

@@ -845,3 +845,17 @@ test("each catalog alternative retains the baseline menu and the selected text o
    assert.equal(alternative.interactive?.body?.text??alternative.text?.body,'*Sara · FINSER PAY:*\n'+entry.alternative);
  }
 });
+
+test("the resident text adapter delivers every signed Sofía reply without Sara's financial menu",async()=>{
+ const catalog=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json',import.meta.url),'utf8'));
+ const price='El precio base del iPhone 13 de 128 GB en FINSER PAY es $1.234.567.';
+ const variants='Precios base de FINSER PAY para iPhone 13:\n• iPhone 13 de 128 GB: $1.234.567\n• iPhone 13 CPO: $1.111.000\n¿Cuál te interesa?';
+ for(const reply of [...Object.values(catalog),price,variants]){
+   const mock=transportMock();let claimed=0;
+   const text='*Sofía · MOVIL AI:*\n'+reply;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claimed++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(payload.type,'text');assert.equal(payload.text.body,text);assert.equal(payload.interactive,undefined);
+   assert.equal(claimed,1);
+ }
+});

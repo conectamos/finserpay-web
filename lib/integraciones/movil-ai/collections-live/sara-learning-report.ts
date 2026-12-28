@@ -10,15 +10,18 @@ export type SaraLearningSnapshot = {
   baseline:{positive:number;negative:number;neutral:number}
   alternative:{positive:number;negative:number;neutral:number}
 }
+export type SaraLearningPendingReason = 'schema_missing'|'owner_inactive'|'no_snapshot'|'incomplete_snapshot'|'invalid_aggregate'|'read_unavailable'
 export type SaraLearningReport = {
   state:'disabled'|'pending'|'no-sample'|'active'
+  pendingReason:SaraLearningPendingReason|null
+  currentTopicCount:number|null
   algorithm:typeof saraLearningAlgorithm
   today:string; from:string
   current: SaraLearningSnapshot[]
   history: SaraLearningSnapshot[]
 }
 type QueryPort = { query<T>(sql:string, values?:unknown[]):Promise<{rows:T[]}> }
-type ReadResult = {currentOwner:boolean; rows:unknown[]}
+type ReadResult = {status:'schema_missing'|'owner_inactive'; rows:[]} | {status:'ready';rows:unknown[]}
 type ReportReader = (scopeRef:string, from:string, today:string)=>Promise<ReadResult>
 
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
@@ -40,7 +43,8 @@ export async function querySaraLearningRows(db:QueryPort,scopeRef:string,from:st
   const {rows:installed}=await db.query<{ready:boolean}>(`SELECT to_regclass('movil_collections_learning.daily_snapshot') IS NOT NULL
     AND to_regclass('movil_collections_live.scope') IS NOT NULL
     AND to_regprocedure('movil_collections_live.service_state(text)') IS NOT NULL AS ready`)
-  if(installed.length!==1||installed[0].ready!==true)return {currentOwner:false,rows:[]}
+  if(installed.length!==1||typeof installed[0].ready!=='boolean')throw Error('Learning report schema check unavailable')
+  if(!installed[0].ready)return {status:'schema_missing',rows:[]}
   const {rows}=await db.query<Record<string,unknown>>(`WITH current_owner AS (
     SELECT s.owner_revision FROM movil_collections_live.service_state($1::text) state
     JOIN movil_collections_live.scope s ON s.scope_ref=$1 AND s.owner_revision=state.owner_revision AND s.proof_digest=state.proof_digest
@@ -51,9 +55,9 @@ export async function querySaraLearningRows(db:QueryPort,scopeRef:string,from:st
     FROM current_owner o LEFT JOIN movil_collections_learning.daily_snapshot d ON d.scope_ref=$1 AND d.owner_revision=o.owner_revision
       AND d.algorithm=$2 AND d.day BETWEEN $3::date AND $4::date AND d.topic IN ('greeting','clarification','document-request','payment-methods','extension-info')
     ORDER BY d.day DESC,d.topic ASC LIMIT 70`,[scopeRef,saraLearningAlgorithm,from,today])
-  if(!rows.length)return {currentOwner:false,rows:[]}
-  if(rows.length===1&&columns.every(column=>rows[0][column]===null))return {currentOwner:true,rows:[]}
-  return {currentOwner:true,rows}
+  if(!rows.length)return {status:'owner_inactive',rows:[]}
+  if(rows.length===1&&columns.every(column=>rows[0][column]===null))return {status:'ready',rows:[]}
+  return {status:'ready',rows}
 }
 
 async function readSaraLearningRows(scopeRef:string,from:string,today:string):Promise<ReadResult>{
@@ -83,24 +87,26 @@ export async function loadSaraLearningReport(actor:AttentionActor,options:{env?:
   assertAttentionActor(actor)
   if(!actor.central||!actor.admin)throw new AttentionError('El aprendizaje de Sara requiere administración central.',403)
   const env=options.env??process.env,{today,from}=monthRange(options.now??new Date())
-  const empty=(state:SaraLearningReport['state']):SaraLearningReport=>({state,algorithm:saraLearningAlgorithm,today,from,current:[],history:[]})
+  const empty=(state:'disabled'|'pending',pendingReason:SaraLearningPendingReason|null=null):SaraLearningReport=>({state,pendingReason,currentTopicCount:null,algorithm:saraLearningAlgorithm,today,from,current:[],history:[]})
   const enabled=env[prefix+'ENABLED']==='true'&&env[prefix+'RESIDENT_ENABLED']==='true'&&env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'LEARNING_ENABLED']==='true'
   const scope=env[prefix+'SCOPE_REF']??''
   if(!enabled||!/^MCOL-S-[a-f0-9]{32}$/.test(scope))return empty('disabled')
   let result:ReadResult
-  try{result=await (options.read??readSaraLearningRows)(scope,from,today)}catch{return empty('pending')}
-  if(!result.currentOwner||!Array.isArray(result.rows)||result.rows.length>70)return empty('pending')
+  try{result=await (options.read??readSaraLearningRows)(scope,from,today)}catch{return empty('pending','read_unavailable')}
+  if(result?.status==='schema_missing'||result?.status==='owner_inactive')return empty('pending',result.status)
+  if(result?.status!=='ready'||!Array.isArray(result.rows)||result.rows.length>70)return empty('pending','invalid_aggregate')
   const history:SaraLearningSnapshot[]=[],keys=new Set<string>()
   for(const row of result.rows){
     const parsed=snapshot(row,from,today)
-    if(!parsed||keys.has(parsed.day+':'+parsed.topic))return empty('pending')
+    if(!parsed||keys.has(parsed.day+':'+parsed.topic))return empty('pending','invalid_aggregate')
     keys.add(parsed.day+':'+parsed.topic)
     history.push(parsed)
   }
   history.sort((a,b)=>b.day.localeCompare(a.day)||topics.indexOf(a.topic)-topics.indexOf(b.topic))
   const current=history.filter(row=>row.day===today)
   const state=current.length<saraLearningTopics.length?'pending':current.every(row=>row.baseline.positive+row.baseline.negative+row.alternative.positive+row.alternative.negative===0)?'no-sample':'active'
-  return {state,algorithm:saraLearningAlgorithm,today,from,current,history}
+  const pendingReason=state==='pending'?(current.length===0?'no_snapshot':'incomplete_snapshot'):null
+  return {state,pendingReason,currentTopicCount:current.length,algorithm:saraLearningAlgorithm,today,from,current,history}
 }
 
 export function favorableRate(sample:SaraLearningSnapshot['baseline']):number|null{

@@ -2,13 +2,14 @@ import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
+import sofiaCommercialCopy from './sofia-commercial-copy.json'
 
 export const collectionsLiveSender='+573124085562'
 export const collectionsLiveStyleRevision='finser-cartera-es-co-2026-12-27-v1'
-type PublicKind='greeting'|'thanks'|'clarification'|'request-document'|'payment-help'|'balance'|'document'|'handoff'
+type PublicKind='greeting'|'thanks'|'clarification'|'request-document'|'payment-help'|'balance'|'document'|'handoff'|'sales'
 export type NativeRow={inbound_id:string;conversation_id:string;conversation_version:number;inbound_at:Date|string;action_kind:PublicKind;reply_text:string;proof_ref:string;observed_at:Date|string;valid_until:Date|string;source_digest?:string;document_digest?:string}
 export type Authority={scopeRef:string;owner:'movil-exclusive-confirmed';mode:'live';sender:typeof collectionsLiveSender;dianaPaused:true;nativeReplyReserved:false;ownerRevision:string;conversationRef:string;inboundRef:string;eventDigest:string;proofRef:string;proofDigest:string;observedAt:string;validUntil:string}
-export type PublicDecision={type:'public-greeting'|'public-acknowledgement'|'public-clarification'|'request-document'|'show-payment-instructions'|'show-balance'|'offer-official-document'|'human-review';reason:string;message:string;conversationRef:string;messageRef:string;liveExecution:false;styleRevision:typeof collectionsLiveStyleRevision;agent:'Sara'|'Martín'}
+export type PublicDecision={type:'public-greeting'|'public-acknowledgement'|'public-clarification'|'request-document'|'show-payment-instructions'|'show-balance'|'offer-official-document'|'human-review'|'commercial-reply';reason:string;message:string;conversationRef:string;messageRef:string;liveExecution:false;styleRevision:typeof collectionsLiveStyleRevision;agent:'Sara'|'Martín'|'Sofía'}
 export type Claim={scopeRef:string;ownerRevision:string;conversationRef:string;inboundRef:string;eventDigest:string;proofRef:string;proofDigest:string;actionKind:'reply'|'document'|'handoff';actionDigest:string;claimedAt:string;claimRef:string}
 export type OwnerContext={scopeRef:string;ownerRevision:string;proofDigest:string}
 type Reserved={result:'reserved'|'duplicate';outbox_id:string;lease_token:string|null;contact_key:string|null;inbound_at:Date|string|null;inbound_wamid:string|null;reply_text:string|null}
@@ -36,10 +37,12 @@ function claimValid(claim:Claim){
     [claim.eventDigest,claim.proofDigest,claim.actionDigest].every(sha)&&['reply','document','handoff'].includes(claim.actionKind)&&utc(claim.claimedAt)
 }
 const decisionType:Record<PublicKind,{type:PublicDecision['type'];reason:string}>={
+  sales:{type:'commercial-reply',reason:'phone-purchase-inquiry'},
   greeting:{type:'public-greeting',reason:'social-greeting'},thanks:{type:'public-acknowledgement',reason:'social-thanks'},
   clarification:{type:'public-clarification',reason:'social-clarification'},'request-document':{type:'request-document',reason:'credit-support'},'payment-help':{type:'show-payment-instructions',reason:'official-portal'},balance:{type:'show-balance',reason:'verified-finser'},document:{type:'offer-official-document',reason:'verified-finser-document'},handoff:{type:'human-review',reason:'unknown'}
 }
 const publicReplies:Record<PublicKind,readonly string[]>={
+  sales:Object.values(sofiaCommercialCopy),
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?'],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
   clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
@@ -49,8 +52,8 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']
 }
 // Use the actual outward identity recorded by the outbox. Martín verifies internally.
-export function signedCollectionsCopy(body:string){
-  const prefix='*Sara · FINSER PAY:*\n'
+export function signedCollectionsCopy(body:string,kind?:PublicKind){
+  const prefix=kind==='sales'?'*Sofía · MOVIL AI:*\n':'*Sara · FINSER PAY:*\n'
   return body.startsWith(prefix)?body:prefix+body
 }
 function timeWindow(row:NativeRow,now:Date){
@@ -60,16 +63,48 @@ function timeWindow(row:NativeRow,now:Date){
 }
 function decisionFor(row:NativeRow,authority:Authority):PublicDecision{
   const metadata=decisionType[row.action_kind]
-  return {...metadata,message:row.reply_text,conversationRef:authority.conversationRef,messageRef:authority.inboundRef,liveExecution:false,styleRevision:collectionsLiveStyleRevision,agent:row.action_kind==='balance'||row.action_kind==='document'?'Martín':'Sara'}
+  const agent=row.action_kind==='sales'?'Sofía':row.action_kind==='balance'||row.action_kind==='document'?'Martín':'Sara'
+  return {...metadata,message:row.reply_text,conversationRef:authority.conversationRef,messageRef:authority.inboundRef,liveExecution:false,styleRevision:collectionsLiveStyleRevision,agent}
 }
-function validRow(row:NativeRow,now:Date,learningEnabled:boolean){
+type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean}
+// The database regenerates this reply from the active catalog row when it
+// reserves a turn and immediately before the POST. This check limits its form.
+const iphoneVariant=/^(iPhone (?:[6-9]|1[0-9])(?: (?:Pro Max|Pro|Plus|mini))?)(?: de (?:32|64|128|256|512|1024) GB| de [12] TB)?(?: CPO| nuevo| de exhibición)?$/
+const androidModel=/^(?:SAMSUNG|XIAOMI|REDMI|MOTOROLA|HUAWEI|HONOR|OPPO|INFINIX|TECNO|VIVO|REALME|POCO)(?: [A-Z0-9]{1,12}){1,8}$/
+function singleCatalogModel(label:string){
+  return iphoneVariant.test(label)||(label.length<=70&&androidModel.test(label)&&/\d/.test(label)&&!/\d{5}/.test(label))
+}
+function catalogPesos(value:string){
+  if(!/^[1-9]\d{0,2}(?:\.\d{3}){0,2}$/.test(value))return false
+  const amount=Number(value.replaceAll('.',''))
+  return amount<=99_999_999&&amount.toLocaleString('es-CO')===value
+}
+function validCommercialPrice(message:string){
+  if(message.length>450||message.includes('\r'))return false
+  const single=/^El precio base del ([^\n:]+) en FINSER PAY es \$([\d.]+)\.(?: ¿Lo quieres de contado o financiado\?)?$/.exec(message)
+  if(single)return single[0]===message&&singleCatalogModel(single[1])&&catalogPesos(single[2])
+  const lines=message.split('\n')
+  if((lines.length!==4&&lines.length!==5)||lines.at(-1)!=='¿Cuál te interesa?')return false
+  const family=/^Precios base de FINSER PAY para ([^:]+):$/.exec(lines[0])?.[1]
+  if(!family||iphoneVariant.exec(family)?.[1]!==family)return false
+  const labels=new Set<string>()
+  for(const line of lines.slice(1,-1)){
+    const item=/^• ([^:]+): \$([\d.]+)$/.exec(line)
+    if(!item||iphoneVariant.exec(item[1])?.[1]!==family||!catalogPesos(item[2])||labels.has(item[1]))return false
+    labels.add(item[1])
+  }
+  return true
+}
+function validRow(row:NativeRow,now:Date,options:RoutingOptions){
+  if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
   return uuid.test(row.inbound_id)&&uuid.test(row.conversation_id)&&Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&
     ref(row.proof_ref)&&timeWindow(row,now)&&Object.hasOwn(publicReplies,row.action_kind)&&
     (row.action_kind==='balance'?sha(row.source_digest)&&row.document_digest===undefined&&row.reply_text.length>=8&&row.reply_text.length<=2000:
       row.action_kind==='document'?sha(row.source_digest)&&sha(row.document_digest)&&publicReplies.document.includes(row.reply_text):
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
         publicReplies[row.action_kind].includes(row.reply_text)||
-        learningEnabled&&['greeting','clarification','request-document','payment-help'].includes(row.action_kind)&&
+        row.action_kind==='sales'&&validCommercialPrice(row.reply_text)||
+        options.learningEnabled===true&&['greeting','clarification','request-document','payment-help'].includes(row.action_kind)&&
           learningCatalog.some(entry=>entry.kind===row.action_kind&&entry.alternative===row.reply_text&&publicReplies[row.action_kind].includes(entry.baseline))))
 }
 let nextDiagnostic=0
@@ -78,7 +113,7 @@ function reportHeld(stage:string){
   nextDiagnostic=Date.now()+60000
   console.warn('[collections-resident] held',stage)
 }
-export function createCollectionsLiveExecutor(input:{enabled:boolean;learningEnabled?:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
+export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(v=>v===0))throw Error('Invalid live reference key.')
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
@@ -106,7 +141,7 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;learningEna
       if(!input.enabled||!ownerValid(owner))return unavailable('live-off')
       try{
         const rows=await input.source.observe(owner),at=now()
-        if(rows.length>20||rows.some(row=>!validRow(row,at,input.learningEnabled===true)))return unavailable('source-invalid')
+        if(rows.length>20||rows.some(row=>!validRow(row,at,input)))return unavailable('source-invalid')
         return {status:'observed',turns:rows.map(row=>project(owner,row,at))}
       }catch{return unavailable('observation-unavailable')}
     },
@@ -116,7 +151,7 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;learningEna
         const rows=await input.source.observe(owner),at=now()
         const row=rows.find(value=>opaque(owner,'inbound',value.inbound_id)===claim.inboundRef)
         if(!row)return receipt(owner,claim)
-        if(!validRow(row,at,input.learningEnabled===true)||claim.claimedAt>at.toISOString()||claim.claimedAt<iso(row.observed_at))return unavailable('source-invalid')
+        if(!validRow(row,at,input)||claim.claimedAt>at.toISOString()||claim.claimedAt<iso(row.observed_at))return unavailable('source-invalid')
         const projected=project(owner,row,at),expected=projected.decision,authority=projected.authority
         if(claim.proofRef!==authority.proofRef||claim.eventDigest!==authority.eventDigest||claim.conversationRef!==authority.conversationRef||
           claim.actionKind!==(row.action_kind==='handoff'?'handoff':row.action_kind==='document'?'document':'reply')||hash(JSON.stringify(expected))!==claim.actionDigest||!isDeepStrictEqual(decision,expected))return unavailable('decision-mismatch')
@@ -149,7 +184,7 @@ export function createCollectionsLiveExecutor(input:{enabled:boolean;learningEna
               if(!latest||latest.documentDigest!==row.document_digest||latest.sourceDigest!==row.source_digest)throw Error('Document changed.')
               await beforeSend()
             })
-          }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText)},beforeSend)
+          }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText,row.action_kind)},beforeSend)
           if(!started||!confirmation?.providerMessageId||!wamid.test(confirmation.providerMessageId)||confirmation.recipient!==contactKey)throw Error('Provider confirmation missing.')
           await input.source.finish(owner,outboxId,leaseToken,confirmation.providerMessageId,false)
         }catch{

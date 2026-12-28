@@ -26,6 +26,7 @@ export async function testSaraDailyLearning({db,owner,row}) {
       has_function_privilege('movil_collections_live_worker','movil_collections_live.refresh_sara_learning(text,text,text)','EXECUTE') refresh,
       has_function_privilege('movil_collections_identity_reader','movil_collections_live.sara_learning_copy(text,text,text,uuid,uuid,text,text)','EXECUTE') read`)
     assert.deepEqual(acl,{access:false,write:false,refresh:false,read:false})
+    await (await import('./sofia-commercial-routing-fixture.mjs')).testSofiaRouting(db,owner)
     for(const change of [
       'ALTER TABLE movil_collections_learning.daily_snapshot ADD COLUMN unapproved text',
       'ALTER TABLE movil_collections_learning.daily_snapshot DISABLE TRIGGER immutable_snapshot',
@@ -98,7 +99,7 @@ async function checkResults({db,query,scope,mode,greeting,row}) {
   }
   assert.equal((await admit()).length,1)
   assert.equal(await refresh(),false)
-  assert.equal((await admit()).length,0)
+  assert.equal((await admit()).length,1)
   const snapshot=await all()
   assert.equal(snapshot.length,5)
   const counts=topic=>{

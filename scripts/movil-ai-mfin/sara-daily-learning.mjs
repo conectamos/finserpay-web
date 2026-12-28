@@ -160,8 +160,7 @@ async function wrapCallers(db) {
     await db.query(once(candidate.ddl,candidate.body,wrapped))
   }
   const admit=await read(live+'.resident_admit(text)')
-  if(!admit.body.includes(live+'.refresh_sara_learning(')) {
-    const branch=`
+  const legacyBranch=`
  IF ${mode}='refresh-v1' THEN
    SELECT a.* INTO g FROM ${live}.scope a WHERE a.scope_ref=s AND a.revoked_at IS NULL;
    IF FOUND THEN
@@ -174,6 +173,27 @@ async function wrapCallers(db) {
    END IF;
    RETURN;
  END IF;`
+  const branch=`
+ IF ${mode}='refresh-v1' THEN
+   SELECT a.* INTO g FROM ${live}.scope a WHERE a.scope_ref=s AND a.revoked_at IS NULL;
+   IF FOUND THEN
+     BEGIN
+       PERFORM ${live}.refresh_sara_learning(s,g.owner_revision,g.proof_digest);
+       IF EXISTS(SELECT FROM ${live}.authorized(s,g.owner_revision,g.proof_digest))
+         AND (SELECT count(*) FROM ${storage}.daily_snapshot snap
+           WHERE snap.scope_ref=s AND snap.owner_revision=g.owner_revision AND snap.day=${today} AND snap.algorithm='copy-v1')=${topics.length} THEN
+         RETURN QUERY SELECT g.owner_revision,g.proof_digest;
+       END IF;
+     EXCEPTION WHEN OTHERS THEN
+       RAISE EXCEPTION 'Sara learning refresh unavailable' USING ERRCODE=SQLSTATE;
+     END;
+   END IF;
+   RETURN;
+ END IF;`
+  if(admit.body.includes(branch)) return
+  if(admit.body.includes(live+'.refresh_sara_learning(')) {
+    await db.query(once(admit.ddl,admit.body,once(admit.body,legacyBranch,branch)))
+  } else {
     const patched=once(admit.body,admit.body.includes('BEGIN\r\n SELECT * INTO g FROM')?'BEGIN\r\n SELECT * INTO g FROM':'BEGIN\n SELECT * INTO g FROM','BEGIN'+branch+'\n SELECT * INTO g FROM')
     await db.query(once(admit.ddl,admit.body,patched))
   }

@@ -82,7 +82,9 @@ function once(sql, before, after) {
 export async function installSaraResumeAI(db) {
   const read = async () => (await db.query('SELECT pg_get_functiondef($1::regprocedure) AS ddl',[signature])).rows[0].ddl.replaceAll('\r\n','\n')
   const original = await read()
-  const installed = value => [resumeJoin,resumeMode,resumeRecovery,resumeAudit,resumeOutbound].every(fragment => value.includes(fragment))
+  // Later releases exclude only authenticated Sofía sales replies from the human activity clock.
+  const salesActivity = " AND NOT (coalesce(current_setting('finser.sofia_commercial_mode',true)='v1',false) AND h.author IS NOT DISTINCT FROM 'Sofía · MOVIL AI' AND movil_collections_live.sofia_confirmed_outbound(s,rev,proof,c.id,h.id))"
+  const installed = value => [resumeJoin,resumeMode,resumeRecovery,resumeAudit,resumeOutbound].every(fragment => value.replace(salesActivity,'').includes(fragment))
   if(installed(original)) return
   if(original.includes('return_to_ia')) throw Error('Incomplete Sara reassignment migration')
   let sql=once(original,policyJoin,policyJoin+resumeJoin)

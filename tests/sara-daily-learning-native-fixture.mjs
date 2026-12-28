@@ -51,9 +51,13 @@ export async function testLearningContention(db,openWorker,scope) {
     await b.query("SET finser.sara_learning_mode='refresh-v1'")
     await a.query('ROLLBACK')
     assert.equal((await run(b)).rowCount,1)
-    assert.equal((await run(a)).rowCount,0)
+    assert.equal((await run(a)).rowCount,1)
     assert.equal((await db.query('SELECT count(*)::int n FROM movil_collections_learning.daily_snapshot')).rows[0].n,5)
     await assert.rejects(a.query('SELECT * FROM movil_collections_learning.daily_snapshot'),{code:'42501'})
+    await db.query('BEGIN')
+    try {
+      await (await import('./sofia-commercial-routing-fixture.mjs')).testSofiaRouting(db,{scopeRef:scope.scopeRef,ownerRevision:'TEST-LEARNING-NATIVE',proofDigest:'a'.repeat(64)})
+    } finally { await db.query('ROLLBACK') }
   } finally {
     await a.end()
     if(b)await b.end()

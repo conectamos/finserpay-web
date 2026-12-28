@@ -21,17 +21,20 @@ function row(topic='greeting',overrides={}){
   return {day:'2026-12-28',topic,weight:20,baseline_positive:8,baseline_negative:4,baseline_neutral:2,
     alternative_positive:9,alternative_negative:3,alternative_neutral:1,...overrides}
 }
-const results=rows=>async()=>({currentOwner:true,rows})
+const results=rows=>async()=>({status:'ready',rows})
 
 test('learning report checks central administrator and resident feature gate before any database read',async()=>{
   let reads=0
-  const read=async()=>{reads++;return {currentOwner:true,rows:[]}}
+  const read=async()=>{reads++;return {status:'ready',rows:[]}}
   await assert.rejects(()=>loadSaraLearningReport(analyst,{env:enabled,now,read}),error=>error.status===403)
   await assert.rejects(()=>loadSaraLearningReport({...admin,key:'analyst:11'},{env:enabled,now,read}),error=>error.status===403)
   assert.equal(reads,0)
   for(const env of [{},{...enabled,[prefix+'LEARNING_ENABLED']:'false'},{...enabled,[prefix+'DISPATCHER']:'movil-local'},
     {...enabled,[prefix+'SCOPE_REF']:'unverified'},{...enabled,[prefix+'RESIDENT_ENABLED']:'false'}]){
-    assert.equal((await loadSaraLearningReport(admin,{env,now,read})).state,'disabled')
+    const report=await loadSaraLearningReport(admin,{env,now,read})
+    assert.equal(report.state,'disabled')
+    assert.equal(report.pendingReason,null)
+    assert.equal(report.currentTopicCount,null)
   }
   assert.equal(reads,0)
 })
@@ -39,10 +42,12 @@ test('learning report checks central administrator and resident feature gate bef
 test('learning report states separate the current revision, known results, neutral outcomes and invalid rows',async()=>{
   let requested
   const active=await loadSaraLearningReport(admin,{env:enabled,now,read:async(...params)=>{
-    requested=params;return {currentOwner:true,rows:saraLearningTopics.map(topic=>row(topic))}
+    requested=params;return {status:'ready',rows:saraLearningTopics.map(topic=>row(topic))}
   }})
   assert.deepEqual(requested,[scope,'2026-12-15','2026-12-28'])
   assert.equal(active.state,'active')
+  assert.equal(active.pendingReason,null)
+  assert.equal(active.currentTopicCount,5)
   assert.equal(active.algorithm,'copy-v1')
   assert.equal(active.current.length,5)
   assert.equal(favorableRate(active.current[0].baseline),8/12)
@@ -50,28 +55,49 @@ test('learning report states separate the current revision, known results, neutr
   assert.doesNotMatch(JSON.stringify(active),/MCOL-S-|owner_revision|Administración ficticia/)
   const stale=await loadSaraLearningReport(admin,{env:enabled,now,read:results([row('greeting',{day:'2026-12-27',weight:80})])})
   assert.equal(stale.state,'pending')
+  assert.equal(stale.pendingReason,'no_snapshot')
+  assert.equal(stale.currentTopicCount,0)
   assert.deepEqual(stale.current,[])
   assert.equal(stale.history[0].weight,80)
+  const empty=await loadSaraLearningReport(admin,{env:enabled,now,read:results([])})
+  assert.equal(empty.pendingReason,'no_snapshot')
+  assert.equal(empty.currentTopicCount,0)
+  const incomplete=await loadSaraLearningReport(admin,{env:enabled,now,read:results([row()])})
+  assert.equal(incomplete.pendingReason,'incomplete_snapshot')
+  assert.equal(incomplete.currentTopicCount,1)
   const unknown=await loadSaraLearningReport(admin,{env:enabled,now,read:results(saraLearningTopics.map(topic=>row(topic,{
     baseline_positive:0,baseline_negative:0,baseline_neutral:5,alternative_positive:0,alternative_negative:0,alternative_neutral:3
   })))})
   assert.equal(unknown.state,'no-sample')
+  assert.equal(unknown.pendingReason,null)
+  assert.equal(unknown.currentTopicCount,5)
   assert.equal(favorableRate(unknown.current[0].baseline),null)
   const invalid=[row('unknown'),row('greeting',{weight:100}),row('greeting',{day:'2026-12-29'}),
     row('greeting',{baseline_positive:-1}),{...row(),message:'No mostrar contenido'}]
   for(const item of invalid){
     const report=await loadSaraLearningReport(admin,{env:enabled,now,read:results([item])})
     assert.equal(report.state,'pending')
+    assert.equal(report.pendingReason,'invalid_aggregate')
+    assert.equal(report.currentTopicCount,null)
     assert.deepEqual(report.history,[])
   }
-  assert.equal((await loadSaraLearningReport(admin,{env:enabled,now,read:results([row(),row()])})).state,'pending')
-  assert.equal((await loadSaraLearningReport(admin,{env:enabled,now,read:async()=>{throw Error('private driver error')}})).state,'pending')
+  assert.equal((await loadSaraLearningReport(admin,{env:enabled,now,read:results([row(),row()])})).pendingReason,'invalid_aggregate')
+  const driverFailure=await loadSaraLearningReport(admin,{env:enabled,now,read:async()=>{throw Error('private driver error')}})
+  assert.equal(driverFailure.pendingReason,'read_unavailable')
+  assert.equal(driverFailure.currentTopicCount,null)
+  assert.doesNotMatch(JSON.stringify(driverFailure),/private driver error/)
+  for(const status of ['schema_missing','owner_inactive']){
+    const report=await loadSaraLearningReport(admin,{env:enabled,now,read:async()=>({status,rows:[]})})
+    assert.equal(report.state,'pending')
+    assert.equal(report.pendingReason,status)
+    assert.equal(report.currentTopicCount,null)
+  }
 })
 
 test('read-only aggregate SQL exposes only the exact live owner, algorithm and previous fourteen activation days',async()=>{
   const db=new PGlite()
   try{
-    assert.deepEqual(await querySaraLearningRows(db,scope,'2026-12-15','2026-12-28'),{currentOwner:false,rows:[]})
+    assert.deepEqual(await querySaraLearningRows(db,scope,'2026-12-15','2026-12-28'),{status:'schema_missing',rows:[]})
     await db.exec(`CREATE SCHEMA movil_collections_live; CREATE SCHEMA movil_collections_learning;
       CREATE TABLE movil_collections_live.scope(scope_ref text PRIMARY KEY,owner_revision text,proof_digest text,observed_at timestamptz,valid_until timestamptz,revoked_at timestamptz);
       CREATE TABLE movil_collections_live.fixture_control(scope_ref text PRIMARY KEY,mode text,owner_revision text,proof_digest text,conflict boolean);
@@ -102,13 +128,21 @@ test('read-only aggregate SQL exposes only the exact live owner, algorithm and p
     }
     const scoped=await loadSaraLearningReport(admin,{env:enabled,now,read})
     assert.equal(scoped.state,'pending') // only two synthetic snapshots, not the complete current day
+    assert.equal(scoped.pendingReason,'incomplete_snapshot')
+    assert.equal(scoped.currentTopicCount,1)
     assert.deepEqual(scoped.history.map(r=>[r.day,r.topic,r.baseline.positive]),[['2026-12-28','greeting',8],['2026-12-27','clarification',10]])
     assert.ok(statements.every(sql=>/^\s*(SELECT|WITH)\b/.test(sql)))
     assert.doesNotMatch(JSON.stringify(scoped),/current-revision|proof-digest|MCOL-S-|111|222|333|444|555/)
     await db.query(`UPDATE movil_collections_live.fixture_control SET conflict=true WHERE scope_ref=$1`,[scope])
-    assert.deepEqual((await loadSaraLearningReport(admin,{env:enabled,now,read})).history,[])
+    const conflict=await loadSaraLearningReport(admin,{env:enabled,now,read})
+    assert.equal(conflict.pendingReason,'owner_inactive')
+    assert.equal(conflict.currentTopicCount,null)
+    assert.deepEqual(conflict.history,[])
     await db.query(`UPDATE movil_collections_live.fixture_control SET conflict=false WHERE scope_ref=$1`,[scope])
     await db.query(`UPDATE movil_collections_live.scope SET revoked_at=now() WHERE scope_ref=$1`,[scope])
-    assert.deepEqual((await loadSaraLearningReport(admin,{env:enabled,now,read})).history,[])
+    const revoked=await loadSaraLearningReport(admin,{env:enabled,now,read})
+    assert.equal(revoked.pendingReason,'owner_inactive')
+    assert.equal(revoked.currentTopicCount,null)
+    assert.deepEqual(revoked.history,[])
   }finally{await db.close()}
 })

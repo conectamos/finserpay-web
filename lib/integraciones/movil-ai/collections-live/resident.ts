@@ -13,7 +13,7 @@ export function residentCollectionsRuntime(){
   return runtime
 }
 
-declare global {var __finserCollectionsResident:{timer:ReturnType<typeof setInterval>;reviewTimer?:ReturnType<typeof setInterval>;running:boolean}|undefined}
+declare global {var __finserCollectionsResident:{timer:ReturnType<typeof setInterval>;reviewTimer?:ReturnType<typeof setTimeout>;reviewRunning?:boolean;running:boolean}|undefined}
 
 /** Production server worker, using only FINSER's configured Meta transport.
  * In disabled/shadow mode no client/financial/provider calls are made. */
@@ -27,11 +27,24 @@ export function startCollectionsResidentWorker(getRuntime:()=>Pick<ReturnType<ty
     try{
       const runtime=getRuntime()
       const result=await runtime.tick()
-      if(process.env.FINSER_MOVIL_COLLECTIONS_LIVE_LEARNING_ENABLED==='true'&&!state.reviewTimer&&(result.held===0||result.observed>0)){
-        const review=()=>{void runtime.refreshLearning().catch(()=>console.warn('[collections-resident] revisión diaria pendiente'))}
-        state.reviewTimer=setInterval(review,30*60_000)
-        state.reviewTimer.unref?.()
-        review()
+      if(process.env.FINSER_MOVIL_COLLECTIONS_LIVE_LEARNING_ENABLED==='true'&&!state.reviewRunning&&!state.reviewTimer&&(result.held===0||result.observed>0)){
+        const review=async()=>{
+          if(state.reviewRunning||globalThis.__finserCollectionsResident!==state||process.env.FINSER_MOVIL_COLLECTIONS_LIVE_LEARNING_ENABLED!=='true')return
+          state.reviewRunning=true
+          let confirmed=false
+          try{
+            confirmed=await runtime.refreshLearning()
+            if(!confirmed)console.warn('[collections-resident] revisión diaria sin confirmación')
+          }catch{console.warn('[collections-resident] revisión diaria pendiente')}
+          finally{
+            state.reviewRunning=false
+            if(globalThis.__finserCollectionsResident===state&&process.env.FINSER_MOVIL_COLLECTIONS_LIVE_LEARNING_ENABLED==='true'){
+              state.reviewTimer=setTimeout(()=>{void review()},(confirmed?30:5)*60_000)
+              state.reviewTimer.unref?.()
+            }
+          }
+        }
+        void review()
       }
     }catch{console.warn('[collections-resident] pending; no duplicate send attempted')}
     finally{state.running=false}
