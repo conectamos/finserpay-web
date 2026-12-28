@@ -146,3 +146,44 @@ export async function prepareCollectionsLiveFromRailway(env=process.env,deps={})
   throw fail('configuration',state(error));
  }
 }
+
+// Only replace known function bodies; preserve existing ACLs and live ownership.
+export async function updateRoutingFunctions(db){
+ const original=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n');
+ for(const name of ['candidate','finish_send','reconcile_handoff']){
+  const start=original.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.'+name+'(');
+  const end=original.indexOf('$$;',start);
+  if(start<0||end<0)throw fail('routing_source');
+  const sql=original.slice(start,end+3);
+  const guard=` AND c.mode IN ('unknown','ai','human')
+ AND NOT EXISTS(SELECT FROM public."AttentionAudit" h WHERE h."conversationId"=c.id
+   AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST')
+   AND h."createdAt">=m."sentAt"-interval '30 minutes')
+ AND NOT EXISTS(SELECT FROM public."AttentionMessage" h WHERE h."conversationId"=c.id
+   AND h.direction='outbound' AND h."sentAt">=m."sentAt"-interval '30 minutes'
+   AND h.author IS DISTINCT FROM 'Sara · MOVIL AI')`;
+  const next=name==='candidate'?sql.replace(/ AND c\.mode IN \('unknown','ai'\)\n AND c\."assigneeKey".*?IS NULL AND c\."assigneeSellerId" IS NULL/,()=>guard)
+    :sql.replaceAll("mode IN ('unknown','ai')","mode IN ('unknown','ai','human')").replaceAll('AND "assigneeKey" IS NULL AND "assigneeUserId" IS NULL AND "assigneeSellerId" IS NULL','');
+  const body=s=>s.split('$$')[1];
+  const current=async()=>{const r=await db.query("SELECT prosrc FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1 AND prosecdef",[name]);return r.rows.length===1?r.rows[0].prosrc.replaceAll('\r\n','\n'):null};
+  if(next===sql||await current()!==body(sql))throw fail('routing_drift');
+  await db.query(next);
+  if(await current()!==body(next))throw fail('routing_check');
+ }
+}
+export async function upgradeRouting(env){
+ const sha=env[prefix+'ROUTING_COMMIT'];
+ if(!/^[a-f0-9]{40}$/.test(sha)||sha!==env.RAILWAY_GIT_COMMIT_SHA||selectsCollectionsLiveRelease(env)||env[prefix+'RESIDENT_ENABLED']!=='true'||env.WHATSAPP_SETTLEMENT_PROVIDER!=='meta')throw fail('routing_release');
+ const owner=new URL(env.DATABASE_URL);
+ const cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='3000ms'");
+  const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
+  if(check.rowCount!==1)throw fail('routing_owner');
+  await updateRoutingFunctions(db);
+  await db.query('COMMIT');console.log('collections-routing verified');
+ }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
+}

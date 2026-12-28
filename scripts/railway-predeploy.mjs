@@ -2,6 +2,12 @@ import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-m
 import { selectsCollectionsShadowRelease } from './movil-ai-mfin/install-collections-shadow.mjs';
 import { selectsCollectionsLiveRelease } from './movil-ai-mfin/install-collections-live.mjs';
 
+if (process.env.FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT) {
+  const {upgradeRouting}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeRouting(process.env);
+  process.exit(0);
+}
+
 // Exact resident cartera release, with all production owners initially shadow.
 if (selectsCollectionsLiveRelease(process.env)) {
   const {prepareCollectionsLiveFromRailway}=await import('./movil-ai-mfin/install-collections-live.mjs');

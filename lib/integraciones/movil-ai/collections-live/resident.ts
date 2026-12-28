@@ -27,6 +27,6 @@ export function startCollectionsResidentWorker(){
     try{await residentCollectionsRuntime().tick()}catch{console.warn('[collections-resident] pending; no duplicate send attempted')}
     finally{state.running=false}
   }
-  const timer=setInterval(()=>{void tick()},5000);timer.unref?.()
+  const timer=setInterval(()=>{void tick()},1000);timer.unref?.()
   globalThis.__finserCollectionsResident={timer,running:false};void tick()
 }

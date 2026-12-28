@@ -135,5 +135,9 @@ test('consolidated installer with real PG18/TLS creates shadow only, three isola
   await admin.query('ALTER TABLE public."AllySettlementDeliveryAttempt" RENAME COLUMN "leaseUntil" TO "incompatibleLease"');
   await assert.rejects(prepareCollectionsLiveFromRailway(settlementVerification,readOnlyDeps),/settlement_queue_schema/);
   await admin.query('ALTER TABLE public."AllySettlementDeliveryAttempt" RENAME COLUMN "incompatibleLease" TO "leaseUntil"');
+    await admin.query('BEGIN');
+    await admin.query('CREATE TABLE public."AttentionAudit"("conversationId" uuid,action text,"createdAt" timestamptz)');
+    await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).updateRoutingFunctions(admin);
+    await admin.query('ROLLBACK');
  }finally{await admin?.end().catch(()=>{});if(server&&server.exitCode===null){try{pgCommand('pg_ctl',['-D',data,'stop','-m','fast','-w']);}catch{server.kill();}}}
 });
