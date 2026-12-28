@@ -207,6 +207,7 @@ export async function upgradeRouting(env){
   await installSaraFriendlyQueries(db)
   await (await import('./sara-resume-ai.mjs')).installSaraResumeAI(db)
   await (await import('./sara-public-info.mjs')).installSaraPublicInfo(db)
+  await (await import('./sara-device-state.mjs')).installSaraDeviceState(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }

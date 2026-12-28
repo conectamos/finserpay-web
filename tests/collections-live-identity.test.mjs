@@ -137,6 +137,8 @@ test('exact current Meta credit enquiry and numeric reply: native identity, corr
     }
     const {testSaraPublicInfo}=await import('./sara-public-info-fixture.mjs');
     await testSaraPublicInfo({db,bundle,owner,row});
+    const {testSaraDeviceState}=await import('./sara-device-state-fixture.mjs');
+    await testSaraDeviceState({db,bundle,owner,row});
     await db.query('ROLLBACK TO alt_test');
     await (await import('../scripts/movil-ai-mfin/sara-payoff-read.mjs')).installSaraPayoffRead(db);
     // A redeploy on a schema that already includes the quantity must be a no-op.
