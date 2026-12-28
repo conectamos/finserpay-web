@@ -193,6 +193,27 @@ export async function updateRoutingFunctions(db,aliases=false,support=false){
   if(await current()!==body(next))throw fail('routing_check');
  }
 }
+/** A busy live service can hold a transient database lock. Every unsuccessful
+ * attempt ends its transaction before waiting, and only lock contention is
+ * eligible for retry. Never pause the resident to install routing. */
+export async function withRoutingLockRetry(db,apply,{attempts=12,pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}){
+ for(let attempt=1;attempt<=attempts;attempt++){
+  let stage='begin';
+  const run=async(name,operation)=>{stage=name;return operation()};
+  try{
+   await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='1000ms'");
+   await apply(run);
+   stage='commit';await db.query('COMMIT');return;
+  }catch(error){
+   const code=state(error);
+   try{await db.query('ROLLBACK')}catch{throw fail('routing_rollback',code)}
+   if(code!=='55P03'||stage==='commit'||attempt===attempts)throw fail('routing_'+stage,code);
+   console.warn('collections-routing lock contention',{stage,attempt,code});
+   await pause(350+attempt*150+Math.floor(Math.random()*350));
+  }
+ }
+}
+
 export async function upgradeRouting(env){
  const sha=env[prefix+'ROUTING_COMMIT'];
  if(!/^[a-f0-9]{40}$/.test(sha)||sha!==env.RAILWAY_GIT_COMMIT_SHA||selectsCollectionsLiveRelease(env)||env[prefix+'RESIDENT_ENABLED']!=='true'||env.WHATSAPP_SETTLEMENT_PROVIDER!=='meta')throw fail('routing_release');
@@ -201,27 +222,34 @@ export async function upgradeRouting(env){
  if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
  const db=new pg.Client(connection(owner,cfg.ca));
  try{
-  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
-  await db.query('BEGIN');await db.query("SET LOCAL lock_timeout='3000ms'");
-  const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
-  if(check.rowCount!==1)throw fail('routing_owner');
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
   if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
-  await (await import('./sara-additional-whatsapp.mjs')).installAdditionalWhatsapp(db)
-  await installSaraFriendlyQueries(db)
-  await (await import('./sara-resume-ai.mjs')).installSaraResumeAI(db)
-  await (await import('./sara-public-info.mjs')).installSaraPublicInfo(db)
-  await (await import('./sara-device-state.mjs')).installSaraDeviceState(db)
-  await (await import('./sara-natural-language.mjs')).installSaraNaturalLanguage(db)
-  await (await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db)
-  if(env[prefix+'LEARNING_ENABLED']==='true')await (await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db)
-  if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await (await import('./sara-commercial-routing.mjs')).installSaraCommercialRouting(db)
-  if(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v2'){
-    await (await import('../whatsapp-automation-meta-schema.mjs')).installWelcomeV2Template(db)
-    await (await import('./sara-commercial-routing.mjs')).installWelcomePermissionRouting(db)
-  }
-  await db.query('COMMIT');console.log('collections-routing verified');
- }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('additional_whatsapp',async()=>(await import('./sara-additional-whatsapp.mjs')).installAdditionalWhatsapp(db));
+   await run('friendly_queries',()=>installSaraFriendlyQueries(db));
+   await run('resume_ai',async()=>(await import('./sara-resume-ai.mjs')).installSaraResumeAI(db));
+   await run('public_info',async()=>(await import('./sara-public-info.mjs')).installSaraPublicInfo(db));
+   await run('device_state',async()=>(await import('./sara-device-state.mjs')).installSaraDeviceState(db));
+   await run('natural_language',async()=>(await import('./sara-natural-language.mjs')).installSaraNaturalLanguage(db));
+   await run('question_topics',async()=>(await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db));
+   if(env[prefix+'LEARNING_ENABLED']==='true')await run('learning',async()=>(await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db));
+   if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await run('commercial',async()=>(await import('./sara-commercial-routing.mjs')).installSaraCommercialRouting(db));
+   if(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v2'){
+    await run('welcome_schema',async()=>{
+     await db.query("SET LOCAL statement_timeout='5000ms'");
+     await (await import('../whatsapp-automation-meta-schema.mjs')).installWelcomeV2Template(db);
+    });
+    await run('welcome_permission_routing',async()=>(await import('./sara-commercial-routing.mjs')).installWelcomePermissionRouting(db));
+   }
+  });
+  console.log('collections-routing verified');
+ }finally{await db.end()}
 }
 
 async function upgradeSupport(db,candidate,base){

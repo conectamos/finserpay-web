@@ -188,6 +188,7 @@ async function installActorBinding(db) {
 
 async function installCandidate(db) {
   let {ddl,body}=await definition(db,candidate)
+  const previousBody=body
   const proof=live+'.sofia_confirmed_outbound'
   const old="AND h.direction='outbound' AND h.author IS DISTINCT FROM 'Sara · MOVIL AI') AS message_at"
   const machine="AND h.direction='outbound' AND h.author IS DISTINCT FROM 'Sara · MOVIL AI' AND NOT (coalesce("+mode+",false) AND h.author IS NOT DISTINCT FROM "+quote(sofia)+" AND "+proof+"(s,rev,proof,c.id,h.id))) AS message_at"
@@ -206,7 +207,7 @@ async function installCandidate(db) {
         THEN ${live}.sofia_commercial_reply(s,rev,proof,base.inbound_id,base.contact_key) END AS copy OFFSET 0) v`
     ddl=replaceOnce(ddl,oldBody,body)
   }
-  await db.query(ddl)
+  if(body!==previousBody)await db.query(ddl)
 }
 
 async function installSendGuards(db) {

@@ -14,24 +14,41 @@ async function templateConstraint(client) {
   return rows.length===1&&typeof rows[0].definition==="string"?{names:namesFromCheck(rows[0].definition),valid:rows[0].valid===true}:null;
 }
 
-/** Run inside the caller's controlled installation transaction. */
-export async function installWelcomeV2Template(client) {
-  const current=await templateConstraint(client);
-  if(!current?.valid||!(sameTemplates(current.names,expectedV2Templates)||sameTemplates(current.names,expectedV1Templates)))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
-  if(!sameTemplates(current.names,expectedV2Templates))await client.query(`ALTER TABLE public."WhatsAppAutomationMetaOutbox"
-    DROP CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check",
-    ADD CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check"
-    CHECK("templateName" IN (${expectedV2Templates.map(name=>"'"+name+"'").join(",")}))`);
-  const installed=await templateConstraint(client);
-  if(!installed?.valid||!sameTemplates(installed.names,expectedV2Templates))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
-  await client.query(`CREATE INDEX IF NOT EXISTS "WhatsAppAutomationMetaOutbox_welcome_permission" ON public."WhatsAppAutomationMetaOutbox"("operationKey","createdAt") WHERE "templateName"='finser_permiso_plan_v1'`);
+async function permissionIndex(client) {
   const {rows}=await client.query(`SELECT i.indisvalid AS valid,i.indisready AS ready,am.amname AS method,
     pg_get_expr(i.indpred,i.indrelid) AS predicate,ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(id,position)
       JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.position) AS columns
     FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_am am ON am.oid=x.relam
     WHERE i.indexrelid=to_regclass('public."WhatsAppAutomationMetaOutbox_welcome_permission"') AND i.indrelid='public."WhatsAppAutomationMetaOutbox"'::regclass`);
+  if(rows.length===0)return false;
   if(rows.length!==1||!rows[0].valid||!rows[0].ready||rows[0].method!=="btree"||rows[0].predicate!=="(\"templateName\" = 'finser_permiso_plan_v1'::text)"||
     JSON.stringify(rows[0].columns)!==JSON.stringify(["operationKey","createdAt"]))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_PERMISSION_INDEX");
+  return true;
+}
+
+function validVersion(current) {
+  return current?.valid&&(sameTemplates(current.names,expectedV2Templates)||sameTemplates(current.names,expectedV1Templates));
+}
+
+/** Run inside the caller's controlled installation transaction. Do not queue
+ * an exclusive lock behind a live sender; the caller retries after rollback. */
+export async function installWelcomeV2Template(client) {
+  let current=await templateConstraint(client);
+  if(!validVersion(current))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  let indexed=await permissionIndex(client);
+  if(sameTemplates(current.names,expectedV2Templates)&&indexed)return;
+  await client.query('LOCK TABLE public."WhatsAppAutomationMetaOutbox" IN ACCESS EXCLUSIVE MODE NOWAIT');
+  current=await templateConstraint(client);
+  if(!validVersion(current))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  indexed=await permissionIndex(client);
+  if(!sameTemplates(current.names,expectedV2Templates))await client.query(`ALTER TABLE public."WhatsAppAutomationMetaOutbox"
+    DROP CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check",
+    ADD CONSTRAINT "WhatsAppAutomationMetaOutbox_templateName_check"
+    CHECK("templateName" IN (${expectedV2Templates.map(name=>"'"+name+"'").join(",")}))`);
+  if(!indexed)await client.query(`CREATE INDEX "WhatsAppAutomationMetaOutbox_welcome_permission" ON public."WhatsAppAutomationMetaOutbox"("operationKey","createdAt") WHERE "templateName"='finser_permiso_plan_v1'`);
+  const installed=await templateConstraint(client);
+  if(!installed?.valid||!sameTemplates(installed.names,expectedV2Templates))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  if(!await permissionIndex(client))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_PERMISSION_INDEX");
 }
 
 export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled=false}={}) {
