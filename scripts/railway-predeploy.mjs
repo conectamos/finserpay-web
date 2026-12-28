@@ -1,4 +1,13 @@
 import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-multi-finance-origination.mjs';
+import { selectsCollectionsShadowRelease } from './movil-ai-mfin/install-collections-shadow.mjs';
+
+// Dedicated observational cartera release. Installation and activation proof
+// are exact-commit scoped and never call any financial or WhatsApp send hook.
+if (selectsCollectionsShadowRelease(process.env)) {
+  const { prepareCollectionsShadowFromRailway } = await import('./movil-ai-mfin/install-collections-shadow.mjs');
+  await prepareCollectionsShadowFromRailway();
+  process.exit(0);
+}
 
 // Independently pinned installation or read-only activation verification of
 // the new-customer originator. Its selector precedes the delivery release.
