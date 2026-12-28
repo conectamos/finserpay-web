@@ -10,6 +10,7 @@ import {
 } from "@/lib/second-credit-authorization";
 import { createHash } from "node:crypto";
 import { readImportImei } from "@/lib/mass-credit-imei";
+import type { AllyPaymentPlatform } from "@/lib/ally-payments-core";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { DocumentBlacklistError } from "@/lib/document-blacklist-core";
 import {
@@ -67,6 +68,7 @@ type MassCreditInputRow = {
   frecuencia?: unknown;
   imei?: unknown;
   inicial?: unknown;
+  plataforma?: unknown;
   plazo?: unknown;
   referencia?: unknown;
   sede?: unknown;
@@ -77,6 +79,7 @@ type MassCreditInputRow = {
 
 type MassCreditBody = {
   commit?: boolean;
+  inputMode?: unknown;
   welcomeOnCreate?: unknown;
   sadminMode?: unknown;
   sadminConfirmed?: unknown;
@@ -126,6 +129,7 @@ type PreparedCreditRow = {
   frecuencia: "QUINCENAL" | "CATORCENAL" | "MENSUAL";
   imei: string;
   inicial: number;
+  plataforma: AllyPaymentPlatform | null;
   plazo: number;
   referencia: string;
   rowNumber: number;
@@ -157,6 +161,7 @@ type ValidationRow = {
     frecuencia: string;
     imei: string;
     inicial: number;
+    plataforma: AllyPaymentPlatform | null;
     plazo: number;
     referencia: string;
     sede: string;
@@ -203,6 +208,11 @@ function normalizeFrequency(value: unknown) {
   }
 
   return normalized;
+}
+
+function readImportPlatform(value: unknown): AllyPaymentPlatform | null {
+  const normalized = typeof value === "string" ? value.trim().toUpperCase() : null;
+  return normalized === "ANDROID" || normalized === "IPHONE" ? normalized : null;
 }
 
 function roundMoney(value: number) {
@@ -449,7 +459,8 @@ async function validateRows(
   rows: MassCreditInputRow[],
   db: typeof prisma | Prisma.TransactionClient = prisma,
   temporaryImeiConfirmed = false,
-  sadminMode: ImportSadminMode = "EXISTING"
+  sadminMode: ImportSadminMode = "EXISTING",
+  requirePlatform = false
 ) {
   const identityErrors = await validateImportIdentities(db, rows, sadminMode);
   const catalogs = await loadCatalogs(db);
@@ -531,6 +542,9 @@ async function validateRows(
     const numeroCreditoSadmin = importSadminNumber(row.numeroCreditoSadmin);
     const telefono = normalizePhone(getRowValue(row, "telefono"));
     const referencia = sanitizeText(getRowValue(row, "referencia"));
+    const plataforma = readImportPlatform(row.plataforma);
+    const platformProvided = row.plataforma != null &&
+      (typeof row.plataforma !== "string" || row.plataforma.trim() !== "");
     const imei = normalizedImeis[index] || "";
     const inicial = parseMoney(getRowValue(row, "inicial"));
     const valorCredito = parseMoney(getRowValue(row, "valorCredito"));
@@ -557,6 +571,9 @@ async function validateRows(
     if (!cliente) errors.push("CLIENTE obligatorio");
     if (!telefono || digitsOnly(telefono).length < 7) errors.push("TELEFONO invalido");
     if (!referencia) errors.push("REFERENCIA obligatoria");
+    if (!plataforma && (requirePlatform || platformProvided)) {
+      errors.push("PLATAFORMA debe ser ANDROID o IPHONE");
+    }
     if (imeiResults[index].error) errors.push(imeiResults[index].error);
     if (temporaryImeiConfirmed && !imeiResults[index].error) {
       warnings.push("IMEI temporal pendiente de corrección con el IMEI original del equipo");
@@ -620,6 +637,7 @@ async function validateRows(
         frecuencia: frecuencia as "QUINCENAL" | "CATORCENAL" | "MENSUAL",
         imei,
         inicial,
+        plataforma,
         plazo,
         referencia,
         rowNumber,
@@ -650,6 +668,7 @@ async function validateRows(
         frecuencia,
         imei,
         inicial,
+        plataforma,
         plazo,
         referencia,
         sede: sede?.nombre || sedeInput,
@@ -750,6 +769,7 @@ function buildContractSnapshot(
     equipo: {
       referencia: row.referencia,
       imei: row.imei,
+      ...(row.plataforma ? { plataforma: row.plataforma } : {}),
     },
     financiero: {
       cuotaInicial: row.inicial,
@@ -824,6 +844,7 @@ export async function POST(req: Request) {
     const rows = Array.isArray(body.rows) ? body.rows : [];
     const commit = body.commit === true;
     const welcomeOnCreate = body.welcomeOnCreate === true && rows.length === 1;
+    const requirePlatform = body.inputMode === "single" || welcomeOnCreate;
     const temporaryImeiConfirmed = body.temporaryImeiConfirmed === true;
     if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
       return NextResponse.json({ error: "Cada fila debe contener los campos de un crédito" }, { status: 400 });
@@ -848,6 +869,12 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+    if (body.inputMode !== undefined && body.inputMode !== "single" && body.inputMode !== "bulk") {
+      return NextResponse.json({ error: "Modalidad de carga inválida", code: "INVALID_IMPORT_MODE" }, { status: 400 });
+    }
+    if (body.inputMode === "single" && rows.length !== 1) {
+      return NextResponse.json({ error: "El formulario individual admite un solo crédito", code: "INDIVIDUAL_IMPORT_ONLY" }, { status: 400 });
+    }
 
     if (temporaryImeiConfirmed && rows.length < 2) {
       return NextResponse.json(
@@ -858,12 +885,13 @@ export async function POST(req: Request) {
 
     await ensureSecondCreditAuthorizationSchema();
     if (!commit) {
-      const validation = await validateRows(rows, prisma, temporaryImeiConfirmed, sadminMode);
+      const validation = await validateRows(rows, prisma, temporaryImeiConfirmed, sadminMode, requirePlatform);
       return NextResponse.json({ ok: validation.summary.invalid === 0, commit: false, rows: validation.rows, summary: validation.summary });
     }
     const requestId = requireImportConfirmation(body, sadminMode);
     const requestHash = createHash("sha256").update(JSON.stringify({
       rows, userId: access.user.id,
+      ...(body.inputMode ? { inputMode: body.inputMode } : {}),
       ...(temporaryImeiConfirmed ? { temporaryImeiConfirmed: true } : {}),
       ...(sadminMode === "PENDING" ? { sadminMode: "PENDING" } : {}),
       ...(welcomeOnCreate ? { welcomeOnCreate: true } : {}),
@@ -890,7 +918,7 @@ export async function POST(req: Request) {
       for (const document of documents) {
         await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `DOCUMENT_BLACKLIST:${document}`);
       }
-      const validation = await validateRows(rows, tx, temporaryImeiConfirmed, sadminMode);
+      const validation = await validateRows(rows, tx, temporaryImeiConfirmed, sadminMode, requirePlatform);
       if (validation.summary.invalid > 0) {
         return { response: { ok: false, commit: false, rows: validation.rows, summary: validation.summary }, welcome: null, voiceWelcomeEnqueued: false };
       }

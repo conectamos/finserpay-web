@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { routeFixture, catalogs, sample, call } from "./mass-credit-sadmin-fixture.mjs";
+import { routeFixture, catalogs, sample as historicalSample, call, load } from "./mass-credit-sadmin-fixture.mjs";
+
+const sample = (index = 1, changes = {}) => historicalSample(index, { plataforma: "ANDROID", ...changes });
+const { resolveAllyPaymentPlatform } = load("lib/ally-payments-core.ts");
 
 // Exercise the real route, validations and commit/replay branches with a local
 // transactional store. The welcome sender is a spy: no database or WhatsApp is used.
@@ -151,13 +154,48 @@ test("replayed individual confirmation returns the original receipt without a se
 });
 
 test("existing import requests do not send welcomes, including a historical CSV of one row", async () => {
-  for (const rows of [[sample()], [sample(), sample(2)]]) {
+  for (const rows of [[historicalSample()], [historicalSample(), historicalSample(2)]]) {
     const { route, state } = fixture();
     const result = await call(route, rows, confirmation());
     assert.equal(result.status, 200);
     assert.equal(result.data.created, rows.length);
     assert.equal(state.sends.length, 0);
+    assert.ok(state.credits.every(credit => !("plataforma" in credit.contratoSnapshot.equipo)));
   }
+});
+
+test("individual product is normalized, persisted for ally liquidation and bound to the confirmed request", async () => {
+  for (const [choice, expected] of [[" android ", "ANDROID"], ["iPhone", "IPHONE"]]) {
+    const { route, state } = fixture();
+    const rows = [sample(1, { plataforma: choice, referencia: "EQUIPO SIN MARCA" })];
+    const request = confirmation({ inputMode: "single" });
+    const preview = await call(route, rows, { inputMode: "single" });
+    assert.equal(preview.data.rows[0].normalized.plataforma, expected);
+    const result = await call(route, rows, request);
+    assert.equal(result.data.created, 1);
+    assert.equal(result.data.rows[0].normalized.plataforma, expected);
+    const [credit] = state.credits;
+    assert.equal(credit.contratoSnapshot.equipo.plataforma, expected);
+    assert.equal(resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca), expected);
+    assert.deepEqual(await call(route, rows, request), result);
+    const changed = await call(route, [{ ...rows[0], plataforma: expected === "ANDROID" ? "IPHONE" : "ANDROID" }], request);
+    assert.equal(changed.status, 409);
+    assert.equal(changed.data.code, "IMPORT_REQUEST_CONFLICT");
+    assert.equal((await call(route, rows, { ...request, inputMode: "bulk" })).data.code, "IMPORT_REQUEST_CONFLICT");
+    assert.equal(state.credits.length, 1);
+  }
+});
+
+test("direct manual commitment cannot create an unclassified credit even with a recognizable reference", async () => {
+  const { route, state } = fixture();
+  for (const options of [{ inputMode: "single" }, { welcomeOnCreate: true }]) {
+    const result = await call(route, [historicalSample(1, { referencia: "Apple iPhone" })], confirmation(options));
+    assert.equal(result.data.commit, false);
+    assert.match(result.data.rows[0].errors.join(" "), /PLATAFORMA/);
+  }
+  assert.equal(state.credits.length, 0);
+  assert.equal(state.registrations.length, 0);
+  assert.equal(state.sends.length, 0);
 });
 
 test("welcome flag requires a boolean and cannot enable welcomes for multiple rows", async () => {
@@ -254,7 +292,7 @@ test("voice replay returns the same credit without another enqueue", async () =>
 });
 
 test("historical single-row and bulk imports do not enqueue voice events with feature enabled", async () => {
-  for (const rows of [[sample()], [sample(), sample(2)]]) {
+  for (const rows of [[historicalSample()], [historicalSample(), historicalSample(2)]]) {
     const { route, state } = fixture({ voiceEnabled: true });
     const result = await call(route, rows, confirmation());
     assert.equal(result.status, 200);
@@ -330,6 +368,6 @@ test("disabled voice, an absent outbox event and historical imports never schedu
     assert.equal(f.state.afterCallbacks.length, 0);
   }
   const historical = fixture({ voiceEnabled: true });
-  await call(historical.route, [sample(), sample(2)], confirmation());
+  await call(historical.route, [historicalSample(), historicalSample(2)], confirmation());
   assert.equal(historical.state.afterCallbacks.length, 0);
 });

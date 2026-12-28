@@ -8,6 +8,37 @@ import { service, actor, databaseAdapter, prepareServiceFixture } from "./credit
 const emptyDb = { ...catalogs, $queryRawUnsafe: async () => [], credito: { findMany: async () => [] } };
 const commit = (requestId = randomUUID()) => ({ commit: true, sadminConfirmed: true, requestId });
 
+test("manual preview requires Android or iPhone and normalizes the selected platform", async () => {
+  const route = routeFixture(emptyDb);
+  for (const plataforma of [undefined, null, "", "  ", "WINDOWS", 1, ["ANDROID"], { plataforma: "IPHONE" }]) {
+    const result = await call(route, [sample(1, { plataforma, referencia: "Apple iPhone" })], { inputMode: "single" });
+    assert.equal(result.data.summary.invalid, 1);
+    assert.match(result.data.rows[0].errors.join(" "), /PLATAFORMA/);
+  }
+  for (const [plataforma, expected] of [["android", "ANDROID"], [" iPhone ", "IPHONE"]]) {
+    const result = await call(route, [sample(1, { plataforma })], { inputMode: "single" });
+    assert.equal(result.data.summary.valid, 1);
+    assert.equal(result.data.rows[0].normalized.plataforma, expected);
+  }
+  const multiple = await call(route, [sample(), sample(2)], { inputMode: "single" });
+  assert.equal(multiple.status, 400);
+  assert.equal(multiple.data.code, "INDIVIDUAL_IMPORT_ONLY");
+  assert.equal((await call(route, [sample()], { inputMode: "unexpected" })).data.code, "INVALID_IMPORT_MODE");
+});
+
+test("historic imports allow an absent product but reject invalid explicitly supplied values", async () => {
+  const route = routeFixture(emptyDb);
+  for (const options of [{}, { inputMode: "bulk" }]) {
+    const result = await call(route, [sample(), sample(2, { plataforma: " IPHONE " })], options);
+    assert.equal(result.data.summary.valid, 2);
+    assert.equal(result.data.rows[0].normalized.plataforma, null);
+    assert.equal(result.data.rows[1].normalized.plataforma, "IPHONE");
+    const invalid = await call(route, [sample(1, { plataforma: "OTRO" })], options);
+    assert.equal(invalid.data.summary.invalid, 1);
+    assert.match(invalid.data.rows[0].errors.join(" "), /PLATAFORMA/);
+  }
+});
+
 test("preview: errors on every duplicate row; numbers are text and keep leading zeros", async () => {
   const route = routeFixture(emptyDb);
   const { data } = await call(route, [sample(1, { numeroCreditoSadmin: " 000-AbC " }), sample(2, { numeroCreditoSadmin: "000-abc" }), sample(3, { cedula: "09.000-01" })]);
