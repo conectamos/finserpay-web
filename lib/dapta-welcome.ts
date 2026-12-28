@@ -1,4 +1,5 @@
 import { isMetaAutomationConfigured, sendMetaAutomation, whatsAppAutomationProvider, type MetaAutomationSender } from "./whatsapp-automation-provider";
+import { FINSER_WELCOME_PLAN_TEMPLATE } from "./whatsapp-automation-meta-config";
 
 type CreditWelcome = {
   creditId: number;
@@ -49,6 +50,13 @@ export async function sendDaptaWelcome(
   if (provider === "meta") {
     if (!isMetaAutomationConfigured(env, "bienvenida")) return "disabled";
     try {
+      // Both normal credit origination and the individual-import entrypoint
+      // already call this function only after a successful credit commit.
+      if (!options.sendMeta && isMetaAutomationConfigured(env, FINSER_WELCOME_PLAN_TEMPLATE)) {
+        const { tryNativeCreditWelcome } = await import("./finser-native-welcome-authority");
+        const planned = await tryNativeCreditWelcome(credit.creditId, env, options.fetcher);
+        if (planned !== "unavailable") return planned;
+      }
       const result = await (options.sendMeta ?? sendMetaAutomation)({
         operationKey: `bienvenida:credito:${credit.creditId}`, template: "bienvenida", phone, body: [name],
       }, { env, fetcher: options.fetcher });

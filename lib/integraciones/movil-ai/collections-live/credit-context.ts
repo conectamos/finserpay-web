@@ -1,0 +1,92 @@
+import {createHmac} from 'node:crypto'
+import type {OwnerContext} from './executor'
+
+type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;abonos:Array<{valor:number;fechaAbono:string}>;today:Date;settled:boolean}
+type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean}>}
+export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean}
+export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
+type CreditProjection={creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
+type Context={status:'ready';inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
+const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
+const instant=(value:unknown)=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null
+const dateOnly=(value:unknown)=>{
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}/.test(value))return null
+  const day=value.slice(0,10),date=new Date(day+'T00:00:00.000Z')
+  return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===day?day:null
+}
+const money=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&Number.isSafeInteger(Math.round(value*100))&&value>=0&&Math.abs(Math.round(value*100)-value*100)<0.000001
+const positiveId=(value:unknown):value is number=>Number.isSafeInteger(value)&&Number(value)>0
+const states=['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
+const round=(value:number)=>Math.round(value*100)/100
+function unavailable(){return{status:'blocked' as const}}
+
+/** A short-lived, server-derived holder context for one current exact numeric
+ * Meta inbound whose phone and CC match the unique registered identity. The
+ * restricted SQL port returns only plan/payment fields; names, contacts,
+ * raw document numbers and original text are never released. This does not
+ * issue receipts, paz y salvo, discounts, extensions or payment instructions. */
+export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;clock?:()=>Date}){
+  if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
+  const now=input.clock??(()=>new Date())
+  const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
+  function credit(owner:OwnerContext,value:unknown,at:Date):CreditProjection|null{
+    if(!exact(value,['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos'])||
+      !positiveId(value.id)||typeof value.folio!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(value.folio)||
+      typeof value.estado!=='string'||!states.includes(value.estado.trim().toUpperCase())||!money(value.montoCredito)||!money(value.valorCuota)||
+      typeof value.frecuenciaPago!=='string'||!['QUINCENAL','MENSUAL','SEMANAL','CATORCENAL'].includes(value.frecuenciaPago)||!Array.isArray(value.abonos))return null
+    const firstDue=dateOnly(value.fechaPrimerPago),nextDue=dateOnly(value.fechaProximoPago)
+    if(value.fechaProximoPago!==null&&!nextDue)return null
+    const revised=value.planCapitalVigente!==null
+    if(revised&&!input.canonical.verifyCapitalSnapshot(value.planCapitalVigente))return null
+    if(!revised&&(!firstDue||!positiveId(value.plazoMeses)||value.plazoMeses>500||value.montoCredito<=0||value.valorCuota<=0))return null
+    const settledAt=value.pazYSalvoEmitidoAt===null?null:instant(value.pazYSalvoEmitidoAt)
+    if(value.pazYSalvoEmitidoAt!==null&&!settledAt)return null
+    const abonos:Array<{valor:number;fechaAbono:string}>=[],pagos:Array<{reference:string;status:'ACREDITADO'}>=[],seen=new Set<number>()
+    for(const payment of value.abonos){
+      if(!exact(payment,['id','valor','fechaAbono'])||!positiveId(payment.id)||!money(payment.valor)||payment.valor<=0||typeof payment.fechaAbono!=='string'||!dateOnly(payment.fechaAbono)||seen.has(payment.id))return null
+      seen.add(payment.id);abonos.push({valor:payment.valor,fechaAbono:payment.fechaAbono})
+      pagos.push({reference:opaque(owner,'payment',String(payment.id)),status:'ACREDITADO'})
+    }
+    const state=value.estado.trim().toUpperCase()
+    const plan=input.canonical.build({planCapitalVigente:value.planCapitalVigente,montoCredito:value.montoCredito,valorCuota:value.valorCuota,
+      plazoMeses:positiveId(value.plazoMeses)?value.plazoMeses:null,frecuenciaPago:value.frecuenciaPago,fechaPrimerPago:firstDue,fechaProximoPago:nextDue,
+      abonos,today:at,settled:settledAt!==null||state==='PAZ_Y_SALVO'})
+    if(!plan||!['AL_DIA','MORA','PAGADO'].includes(plan.estadoPago)||!money(plan.saldoPendiente)||!Array.isArray(plan.installments)||
+      plan.installments.some(item=>!money(item.saldoPendiente)||typeof item.estaEnMora!=='boolean'))return null
+    const saldoVencido=round(plan.installments.reduce((sum,item)=>sum+(item.estaEnMora?item.saldoPendiente:0),0)),proxima=plan.saldoPendiente>0?plan.nextInstallment:null
+    if(saldoVencido>plan.saldoPendiente||plan.estadoPago==='MORA'&&saldoVencido<=0||plan.estadoPago==='PAGADO'&&(plan.saldoPendiente>0||saldoVencido>0)||
+      plan.saldoPendiente>0&&(!proxima||!money(proxima.saldoPendiente)||!dateOnly(proxima.fechaVencimiento)))return null
+    const valorAPagar=plan.estadoPago==='MORA'?saldoVencido:proxima?.saldoPendiente??0
+    return{creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
+      valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion:null,pagos,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
+  }
+  return {
+    async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
+      if(!input.enabled||!ref(owner.scopeRef)||!ref(owner.ownerRevision)||!/^[a-f0-9]{64}$/.test(owner.proofDigest)||!uuid.test(inboundId)||!ref(requestRef))return unavailable()
+      try{
+        const bundle=await input.reader.read(owner,inboundId),at=now()
+        const fields=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','credits','intent']
+        const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
+        if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
+          !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
+          (bundle.intent!=='balance'&&bundle.intent!=='receipt'&&bundle.intent!=='paz-y-salvo'))return unavailable()
+        const receivedAt=instant(bundle.receivedAt),ownerObservedAt=instant(bundle.ownerObservedAt),ownerUntil=instant(bundle.validUntil)
+        if(!receivedAt||!ownerObservedAt||!ownerUntil||receivedAt>at.toISOString()||ownerObservedAt>at.toISOString()||ownerUntil<=at.toISOString()||at.getTime()-Date.parse(ownerObservedAt)>120_000)return unavailable()
+        const creditos:CreditProjection[]=[]
+        for(const native of bundle.credits){const item=credit(owner,native,at);if(!item)return unavailable();creditos.push(item)}
+        if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable()
+        const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
+        const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))
+        const documentRef=opaque(owner,'verified-document-event',JSON.stringify([conversationRef,inboundRef,holderRef]))
+        const proofRef=opaque(owner,'identity-proof',JSON.stringify([documentRef,bundle.proofRef,owner.proofDigest,bundle.version]))
+        const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
+        const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
+        const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
+        const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,observedAt,requestRef]))
+        return{status:'ready',inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:input.nativeReceiptFlag===true,verified:false}}}
+      }catch{return unavailable()}
+    }
+  }
+}

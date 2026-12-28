@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {createJiti} from 'jiti';
+import {PGlite} from '@electric-sql/pglite';
+
+// Official builder from the exact reviewed FINSER checkout. Synthetic records
+// are used in a disposable database; no customer data or provider requests.
+const base=fileURLToPath(new URL('..',import.meta.url));
+const jiti=createJiti(import.meta.url,{alias:{'@':base}});
+const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts');
+const {createIdentityReadPort,officialCreditPlanPorts,createNativeHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts');
+const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-REV-0001',proofDigest:'a'.repeat(64)};
+const phoneId='1162059967000416',waba='2148284059050848',row=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
+
+test('exact current Meta credit enquiry and numeric reply: native identity, correct official schedule, raw PII not returned, ambiguity rejected',async()=>{
+  const db=new PGlite();
+  try{
+    await db.exec(`CREATE TABLE public."AttentionConversation"(id uuid PRIMARY KEY,channel text,"metaManaged" boolean,"metaLastInboundAt" timestamptz,status text,mode text,"assigneeKey" text,"assigneeUserId" int,"assigneeSellerId" int,version int,"lastContactAt" timestamptz,"updatedAt" timestamptz,phone text,"linkedCreditId" int);
+      CREATE TABLE public."AttentionMessage"(id uuid PRIMARY KEY,"conversationId" uuid REFERENCES public."AttentionConversation"(id),"externalId" text,direction text,text text,"sentAt" timestamptz,author text,"metaWamid" text,"metaPhoneNumberId" text,attachment jsonb,"deliveryStatus" text);
+      CREATE TABLE public."AttentionMetaBinding"("conversationId" uuid,"phoneNumberId" text,"wabaId" text,"contactId" text);
+      CREATE TABLE public."AttentionMetaOutbox"(id uuid PRIMARY KEY,"conversationId" uuid,"userId" int NOT NULL,"actorKey" text,"authorName" text,"requestId" uuid,fingerprint text,"conversationVersion" int,"phoneNumberId" text,"wabaId" text,"contactId" text,text text,attachment jsonb,template jsonb,status text,"leaseToken" uuid,"leaseUntil" timestamptz,attempts int,"sendStartedAt" timestamptz,wamid text,"messageId" uuid,"acceptedAt" timestamptz,"deliveryAt" timestamptz,"updatedAt" timestamptz DEFAULT now(),"errorCode" text,"uploadedMediaId" text);
+      CREATE TABLE public."AttentionPaymentReceiptJob"("conversationId" uuid,"phoneNumberId" text,"inboundWamid" text,status text);
+      CREATE TABLE public."AttentionDaptaEvent"("workspaceId" text,"agentId" text,"agentChannelId" text,"phoneNumberId" text,"wabaId" text,event text,"messageAt" timestamptz,status text,"conversationId" uuid);
+      CREATE TABLE public."WhatsAppAutomationMetaOutbox"("conversationId" uuid,status text);
+      CREATE TABLE public."Credito"(id int PRIMARY KEY,folio text,estado text,"montoCredito" double precision,"valorCuota" double precision,"plazoMeses" int,"frecuenciaPago" text,"fechaPrimerPago" timestamp,"fechaProximoPago" timestamp,"pazYSalvoEmitidoAt" timestamp,"planCapitalVigente" jsonb,"clienteTelefono" text,"clienteDocumento" text,"clienteTipoDocumento" text);
+      CREATE TABLE public."CreditoAbono"(id int PRIMARY KEY,"creditoId" int,valor double precision,"fechaAbono" timestamp,estado text,"anuladoAt" timestamp,"fechaEfectivaPagoVerificada" boolean,"updatedAt" timestamp);`);
+    for(const script of ['setup-movil-collections-live.sql','setup-movil-collections-identity-read.sql'])await db.exec(readFileSync(new URL('../scripts/'+script,import.meta.url),'utf8'));
+    await db.query(`INSERT INTO movil_collections_live.control(scope_ref,mode,owner_revision,proof_ref,proof_digest,owner_approval_digest,workspace_id,agent_id,agent_channel_id,paused_at,changed_at)
+     VALUES($1,'live',$2,'OWNER-PROOF-0001',$3,$3,'lab-workspace','lab-agent','lab-channel',now()-interval '45 seconds',now()-interval '30 seconds')`,[owner.scopeRef,owner.ownerRevision,owner.proofDigest]);
+    await db.query(`INSERT INTO movil_collections_live.scope VALUES($1,'+573124085562',$2,$3,$4,'OWNER-PROOF-0001',$5,now()-interval '45 seconds',now()-interval '15 seconds',now()+interval '60 seconds',NULL)`,[owner.scopeRef,phoneId,waba,owner.ownerRevision,owner.proofDigest]);
+    await db.query(`INSERT INTO public."AttentionConversation" VALUES($1,'whatsapp',true,now()-interval '30 seconds','pending','ai',NULL,NULL,NULL,1,now()-interval '30 seconds',now(),'+573000000001',1)`,[row(11)]);
+    await db.query('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,\'573000000001\')',[row(11),phoneId,waba]);
+    await db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId") VALUES
+      ($1,$3,'wamid.demo-prior','inbound','Quiero consultar mi crédito',now()-interval '40 seconds','wamid.demo-prior',$4),
+      ($2,$3,'wamid.demo-doc','inbound','987654321',(SELECT "metaLastInboundAt" FROM public."AttentionConversation" WHERE id=$3),'wamid.demo-doc',$4)`,[row(9),row(10),row(11),phoneId]);
+    const creditArgs=[1,'LAB-FOLIO-001','ENTREGABLE',300000,100000,3,'QUINCENAL','2026-12-17',null,null,null,'3000000001','987654321','CC'];
+    const insertCredit=args=>db.query('INSERT INTO public."Credito" VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)',args);
+    await insertCredit(creditArgs);
+    await db.exec(`INSERT INTO public."CreditoAbono" VALUES(1,1,100000,'2026-12-17','ACTIVO',NULL,true,now()),(2,1,100000,'2026-12-18','ANULADO','2026-12-19',true,now());`);
+    const bundle=async(inbound=row(10),proof=owner.proofDigest)=>{await db.exec('SET ROLE movil_collections_identity_reader');try{return (await db.query('SELECT movil_collections_identity.read_bundle($1,$2,$3,$4) AS bundle',[owner.scopeRef,owner.ownerRevision,proof,inbound])).rows[0].bundle;}finally{await db.exec('RESET ROLE');}};
+    const first=await bundle();assert.equal(first.credits.length,1);assert.equal(first.credits[0].abonos.length,1);
+    assert.doesNotMatch(JSON.stringify(first),/987654321|3000000001|Quiero consultar/);
+    const service=createVerifiedHolderCreditSource({enabled:true,reader:{read:()=>bundle()},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4)});
+    const result=await service.read(owner,row(10),'LAB-REQUEST-0001');assert.equal(result.status,'ready');
+    assert.equal(result.context.source.creditos[0].saldoPendiente,200000);assert.equal(result.context.source.creditos[0].pagos.length,1);
+    assert.equal(result.context.source.creditos[0].capitalLiquidacion,null);assert.equal(result.context.source.creditos[0].pazYSalvoElegible,false);
+    assert.deepEqual(result.context.source.documents,[]);assert.deepEqual(result.context.source.paymentMethods,[]);
+    assert.equal(result.context.existingPaymentAutomation.verified,false);
+    assert.doesNotMatch(JSON.stringify(result),/987654321|3000000001|00000000-0000-4000/);
+    assert.equal(await bundle(row(9)),null);assert.equal(await bundle(row(10),'b'.repeat(64)),null);
+    await db.exec('SET ROLE movil_collections_identity_reader');try{
+      await assert.rejects(db.query('SELECT * FROM public."Credito"'));
+      await assert.rejects(db.query('SELECT * FROM public."AttentionMessage"'));
+      await assert.rejects(db.query('SELECT * FROM movil_collections_live.scope'));
+      await assert.rejects(db.query('UPDATE public."Credito" SET "montoCredito"=0'));
+    }finally{await db.exec('RESET ROLE')}
+    await db.query('UPDATE public."AttentionMessage" SET text=\'Hola\' WHERE id=$1',[row(9)]);assert.equal(await bundle(),null);
+    await db.query('UPDATE public."AttentionMessage" SET text=\'Quiero consultar mi crédito\' WHERE id=$1',[row(9)]);
+    await db.query('UPDATE public."AttentionMessage" SET text=\'123456789\' WHERE id=$1',[row(10)]);assert.equal(await bundle(),null);
+    await db.query('UPDATE public."AttentionMessage" SET text=\'987654321\' WHERE id=$1',[row(10)]);
+    const ambiguous=[...creditArgs];ambiguous[0]=2;ambiguous[1]='LAB-FOLIO-002';ambiguous[12]='876543210';await insertCredit(ambiguous);assert.equal(await bundle(),null);
+    await db.query('DELETE FROM public."Credito" WHERE id=2');
+    await db.query('UPDATE public."AttentionConversation" SET "assigneeKey"=\'user:1\' WHERE id=$1',[row(11)]);assert.equal(await bundle(),null);
+    await db.query('UPDATE public."AttentionConversation" SET "assigneeKey"=NULL WHERE id=$1',[row(11)]);
+    await db.query('UPDATE public."AttentionMessage" SET text=\'Quiero mi recibo\' WHERE id=$1',[row(9)]);
+    assert.equal((await bundle()).intent,'receipt');
+    const digest=(await db.query('SELECT movil_collections_identity.source_digest($1,$2,$3,$4) AS digest',[owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10)])).rows[0].digest;
+    await db.exec('SET ROLE movil_collections_live_worker');
+    const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest,row(10),1,'CLAIM-DOCUMENT-0001','d'.repeat(64),'document','Comprobante del pago registrado en FINSER PAY.',digest,'e'.repeat(64)];
+    const [reserved]=(await db.query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',args)).rows;
+    assert.equal(reserved.result,'reserved');
+    assert.equal((await db.query('SELECT movil_collections_live.attach_document($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS ok',[owner.scopeRef,owner.ownerRevision,owner.proofDigest,reserved.outbox_id,reserved.lease_token,'e'.repeat(64),'1234567','recibo-pago-finser.pdf',500,'f'.repeat(64)])).rows[0].ok,true);
+    await db.exec('RESET ROLE');await db.exec('UPDATE public."CreditoAbono" SET "fechaEfectivaPagoVerificada"=false WHERE id=1');
+    await db.exec('SET ROLE movil_collections_live_worker');
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[owner.scopeRef,owner.ownerRevision,owner.proofDigest,reserved.outbox_id,reserved.lease_token])).rows[0].ok,false);
+  }finally{await db.close()}
+});
+
+test('native holder reader is gated and checks restricted role before read-only transaction',async()=>{
+  assert.equal(createNativeHolderCreditSource({},Buffer.alloc(32,4),()=>{throw Error('must not connect')}),null);
+  const calls=[];
+  const reader=createIdentityReadPort({async connect(){return{async query(sql,params){calls.push({sql,params});if(sql.startsWith('SELECT session_user'))return{rows:[{login:'movil_collections_identity_reader',role:'movil_collections_identity_reader',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]};if(sql.startsWith('SELECT movil_collections_identity'))return{rows:[{bundle:{fixture:true},source_digest:'a'.repeat(64)}]};return{rows:[]}},release(){}}}},owner.scopeRef);
+  assert.deepEqual(await reader.read(owner,row(10)),{fixture:true,nativeDigest:'a'.repeat(64)});
+  assert.deepEqual(calls.map(c=>c.sql.startsWith('SELECT session_user')?'role':c.sql.startsWith('SELECT movil_collections_identity')?'bundle':c.sql),['role','BEGIN READ ONLY','bundle','COMMIT']);
+  await assert.rejects(reader.read({...owner,scopeRef:'MCOL-S-foreign'},row(10)));assert.equal(calls.length,4);
+});

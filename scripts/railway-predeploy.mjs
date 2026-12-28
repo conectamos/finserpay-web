@@ -1,5 +1,13 @@
 import { selectsMultiFinanceOriginationRelease } from './movil-ai-mfin/install-multi-finance-origination.mjs';
 import { selectsCollectionsShadowRelease } from './movil-ai-mfin/install-collections-shadow.mjs';
+import { selectsCollectionsLiveRelease } from './movil-ai-mfin/install-collections-live.mjs';
+
+// Exact resident cartera release, with all production owners initially shadow.
+if (selectsCollectionsLiveRelease(process.env)) {
+  const {prepareCollectionsLiveFromRailway}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await prepareCollectionsLiveFromRailway();
+  process.exit(0);
+}
 
 // Dedicated observational cartera release. Installation and activation proof
 // are exact-commit scoped and never call any financial or WhatsApp send hook.

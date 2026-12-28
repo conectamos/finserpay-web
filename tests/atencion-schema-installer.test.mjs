@@ -66,6 +66,20 @@ test("instalación aditiva verifica veintiuna tablas y se puede repetir sin pér
   assert.ok(logs.every(message => message.includes("21 tablas") && message.includes("auditoría inmutable")));
   assert.ok(ended());
 });
+
+test("reinstalación ordinaria conserva el actor de máquina autorizado y rechaza usuario nulo sin su restricción exacta", async t => {
+  const {database,install}=await fixture(t);
+  await install();
+  await database.exec(`ALTER TABLE "AttentionMetaOutbox" ALTER COLUMN "userId" DROP NOT NULL;
+    ALTER TABLE "AttentionMetaOutbox" ADD CONSTRAINT "AttentionMetaOutbox_movil_actor"
+    CHECK(("userId" IS NOT NULL AND "actorKey"<>'SYSTEM_MOVIL') OR
+      ("userId" IS NULL AND "actorKey"='SYSTEM_MOVIL' AND "authorName"='Sara · MOVIL AI' AND template IS NULL));`);
+  await install();
+  assert.equal((await database.query(`SELECT is_nullable FROM information_schema.columns WHERE table_name='AttentionMetaOutbox' AND column_name='userId'`)).rows[0].is_nullable,'YES');
+  await database.exec(`ALTER TABLE "AttentionMetaOutbox" DROP CONSTRAINT "AttentionMetaOutbox_movil_actor";
+    ALTER TABLE "AttentionMetaOutbox" ADD CONSTRAINT "AttentionMetaOutbox_movil_actor" CHECK(true);`);
+  await assert.rejects(install(),/AttentionMetaOutbox.MACHINE_ACTOR_CHECK/);
+});
 test("postcheck rechaza cola de eventos Dapta sin la pareja de lease",async t=>{
   const f=await fixture(t,{afterSql:async db=>{
     const row=(await db.query(`SELECT conname FROM pg_constraint WHERE conrelid='public."AttentionDaptaEvent"'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%leaseToken%'`)).rows[0];

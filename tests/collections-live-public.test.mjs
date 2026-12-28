@@ -1,0 +1,157 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import path from 'node:path';
+import {createHash,createHmac,X509Certificate} from 'node:crypto';
+import {PGlite} from '@electric-sql/pglite';
+import {createJiti} from 'jiti';
+const root=fileURLToPath(new URL('..',import.meta.url));
+const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}});
+const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts');
+const {createCollectionsLiveRuntime,livePath}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts');
+const scope='MCOL-S-'+'1'.repeat(32),revision='OWNER-REV-0001',proof='a'.repeat(64);
+const owner={scopeRef:scope,ownerRevision:revision,proofDigest:proof};
+const phoneId='1162059967000416',waba='2148284059050848';
+const rowIds=(n)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
+const now=new Date('2026-12-28T01:00:00.000Z');
+const native={inbound_id:rowIds(1),conversation_id:rowIds(2),conversation_version:1,inbound_at:'2026-12-28T00:59:20.000Z',action_kind:'greeting',
+  reply_text:'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?',proof_ref:'OWNER-PROOF-0001',observed_at:'2026-12-28T00:59:40.000Z',valid_until:'2026-12-28T01:01:00.000Z'};
+const hash=v=>createHash('sha256').update(v).digest('hex');
+
+test('public-only executor binds authority, action digest, latest source and native outbox, one beforeSend',async()=>{
+  const events=[];let sent=false,started=false,receiptStatus='queued';
+  const outboxId=rowIds(12);
+  const source={
+    async observe(){return sent?[]:[native]},
+    async reserve(_owner,row,claim){events.push('reserve');assert.equal(row.inbound_id,native.inbound_id);return{result:'reserved',outbox_id:outboxId,lease_token:rowIds(13),contact_key:'573000000000',inbound_at:native.inbound_at,inbound_wamid:'wamid.demo',reply_text:native.reply_text}},
+    async start(){events.push('start');if(started)return false;started=true;return true},
+    async finish(_owner,_id,_lease,providerId,uncertain){events.push('finish');assert.equal(providerId,'wamid.outbound');assert.equal(uncertain,false);sent=true;receiptStatus='accepted';return receiptStatus},
+    async receipt(){return{inbound_id:native.inbound_id,conversation_id:native.conversation_id,outbox_id:outboxId,expected_version:1,received_at:native.inbound_at,action_kind:'greeting',status:receiptStatus,occurred_at:now.toISOString(),human_queued:false}}
+  };
+  const provider={async verifyConnection(){events.push('verify')},async sendText(payload,beforeSend){events.push('provider');assert.equal(payload.text,native.reply_text);await beforeSend();events.push('post');return{providerMessageId:'wamid.outbound',recipient:payload.recipient}}};
+  const service=createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  const observed=await service.observe(owner);
+  assert.equal(observed.status,'observed');assert.equal(observed.turns.length,1);
+  assert.doesNotMatch(JSON.stringify(observed),/573000000000|00000000-0000-4000/);
+  const {authority,decision}=observed.turns[0];
+  assert.equal(authority.dianaPaused,true);assert.equal(decision.styleRevision,'finser-cartera-es-co-2026-12-27-v1');
+  const claim={scopeRef:scope,ownerRevision:revision,proofDigest:proof,proofRef:authority.proofRef,
+    conversationRef:authority.conversationRef,inboundRef:authority.inboundRef,eventDigest:authority.eventDigest,
+    actionKind:'reply',actionDigest:hash(JSON.stringify(decision)),claimedAt:now.toISOString(),claimRef:'CLAIM-PUBLIC-0001'};
+  assert.equal((await service.dispatch(owner,claim,{...decision,message:'Saldo de crédito inventado $1'})).status,'blocked');
+  assert.equal(events.length,0);
+  const result=await service.dispatch(owner,claim,decision);
+  assert.equal(result.status,'accepted');assert.equal(result.receipt.humanQueued,false);
+  assert.deepEqual(events,['verify','reserve','provider','start','post','finish']);
+  const duplicate=await service.dispatch(owner,claim,decision);
+  assert.equal(duplicate.status,'accepted');assert.equal(events.length,6);
+  const closed=createCollectionsLiveExecutor({enabled:false,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  assert.equal((await closed.observe(owner)).status,'blocked');
+});
+
+test('runtime gate off opens no connection; HMAC-authenticated observe is read-only and signed',async()=>{
+  const url=`http://localhost${livePath}`;
+  const off=createCollectionsLiveRuntime({},()=>{throw Error('provider invoked')},()=>{throw Error('DB invoked')});
+  assert.equal((await off.POST(new Request(url,{method:'POST'}))).status,503);
+  const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8');
+  const ca=new X509Certificate(pem),date=new Date(Date.parse(ca.validFrom)+10_000),prefix='FINSER_MOVIL_COLLECTIONS_LIVE_';
+  const requestKey=Buffer.alloc(32,1),responseKey=Buffer.alloc(32,2),keyId='live-test-request';
+  const env={[prefix+'ENABLED']:'true',[prefix+'PUBLIC_ONLY']:'true',[prefix+'SCOPE_REF']:scope,[prefix+'PG_ROLE']:'movil_collections_live_worker',
+    [prefix+'DATABASE_URL']:`postgresql://movil_collections_live_worker:${Buffer.alloc(32,5).toString('base64url')}@postgres.railway.internal/railway`,
+    [prefix+'PG_CA_PEM']:pem,[prefix+'PG_CA_SHA256']:ca.fingerprint256,
+    [prefix+'REQUEST_KEY_ID']:keyId,[prefix+'REQUEST_KEY_HEX']:requestKey.toString('hex'),[prefix+'RESPONSE_KEY_ID']:'live-test-response',[prefix+'RESPONSE_KEY_HEX']:responseKey.toString('hex'),
+    [prefix+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),WHATSAPP_ATTENTION_PHONE_NUMBER_ID:phoneId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:waba};
+  const queries=[];let opened=0;
+  const dynamicNative={...native,inbound_at:new Date(date.getTime()-1000),observed_at:new Date(date.getTime()-500),valid_until:new Date(date.getTime()+10_000)};
+  const runtime=createCollectionsLiveRuntime(env,()=>({async verifyConnection(){throw Error('Unexpected provider verify')},async sendText(){throw Error('Unexpected provider send')}}),()=>{opened++;return{async connect(){return{async query(sql){queries.push(sql);
+    if(sql.startsWith('SELECT session_user'))return{rows:[{login:'movil_collections_live_worker',role:'movil_collections_live_worker',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]};
+    if(sql.startsWith('SELECT * FROM movil_collections_live.service_state'))return{rows:[{mode:'shadow',owner_revision:revision,proof_digest:proof,heartbeat_at:null,conflict:false}]};
+    return{rows:[]}},release(){}}}}},()=>date);
+  const body=Buffer.from(JSON.stringify({version:1,requestRef:'PUBLIC-REQUEST-01',issuedAt:date.toISOString(),owner,operation:'readiness'}));
+  const nonce='d'.repeat(32),timestamp=date.toISOString(),signature=createHmac('sha256',requestKey).update(['finser-collections-live-request-v1','POST',livePath,keyId,timestamp,nonce,createHash('sha256').update(body).digest('hex')].join('\n')).digest('hex');
+  const headers={'content-type':'application/json','x-mfin-collections-key-id':keyId,'x-mfin-collections-timestamp':timestamp,'x-mfin-collections-nonce':nonce,'x-mfin-collections-signature':signature};
+  const denied=await runtime.POST(new Request(url,{method:'POST',body,headers:{...headers,'x-mfin-collections-signature':'0'.repeat(64)}}));
+  assert.equal(denied.status,401);assert.equal(opened,0);
+  const response=await runtime.POST(new Request(url,{method:'POST',body,headers}));
+  assert.equal(response.status,200);assert.equal(opened,1);
+  const output=Buffer.from(await response.arrayBuffer()),envelope=JSON.parse(output);
+  const expected=createHmac('sha256',responseKey).update(['finser-collections-live-response-v1','live-test-response',createHash('sha256').update(output).digest('hex')].join('\n')).digest('hex');
+  assert.equal(response.headers.get('x-mfin-collections-response-signature'),expected);
+  assert.equal(envelope.result.status,'blocked');assert.equal(envelope.result.mode,'shadow');assert.equal(envelope.result.capabilities.dispatch,false);
+  assert.ok(queries.includes('BEGIN READ ONLY'));assert.ok(!queries.includes('BEGIN'));
+});
+
+test('PGlite native turn locks: only current unassigned Meta inbound, exact native receipt/opt-out skipped, no duplicate',async()=>{
+  const db=new PGlite();
+  try{
+    await db.exec(`CREATE TABLE public."AttentionConversation"(id uuid PRIMARY KEY,channel text,"metaManaged" boolean,"metaLastInboundAt" timestamptz,
+      status text,mode text,"assigneeKey" text,"assigneeUserId" int,"assigneeSellerId" int,version int,"lastContactAt" timestamptz,"updatedAt" timestamptz);
+    CREATE TABLE public."AttentionMessage"(id uuid PRIMARY KEY,"conversationId" uuid REFERENCES public."AttentionConversation"(id),"externalId" text,direction text,text text,"sentAt" timestamptz,author text,
+      "metaWamid" text,"metaPhoneNumberId" text,attachment jsonb,"deliveryStatus" text);
+    CREATE TABLE public."AttentionMetaBinding"("conversationId" uuid,"phoneNumberId" text,"wabaId" text,"contactId" text);
+    CREATE TABLE public."AttentionMetaOutbox"(id uuid PRIMARY KEY,"conversationId" uuid,"userId" int NOT NULL,"actorKey" text,"authorName" text,
+      "requestId" uuid,fingerprint text,"conversationVersion" int,"phoneNumberId" text,"wabaId" text,"contactId" text,text text,attachment jsonb,template jsonb,status text,
+      "leaseToken" uuid,"leaseUntil" timestamptz,attempts int,"sendStartedAt" timestamptz,wamid text,"messageId" uuid,"acceptedAt" timestamptz,"deliveryAt" timestamptz,"updatedAt" timestamptz DEFAULT now(),"errorCode" text,"uploadedMediaId" text);
+    CREATE TABLE public."AttentionPaymentReceiptJob"("conversationId" uuid,"phoneNumberId" text,"inboundWamid" text,status text);
+    CREATE TABLE public."AttentionDaptaEvent"("workspaceId" text,"agentId" text,"agentChannelId" text,"phoneNumberId" text,"wabaId" text,event text,"messageAt" timestamptz,status text,"conversationId" uuid);
+    CREATE TABLE public."WhatsAppAutomationMetaOutbox"("conversationId" uuid,status text);`);
+    await db.exec(readFileSync(new URL('../scripts/setup-movil-collections-live.sql',import.meta.url),'utf8'));
+    await db.query(`INSERT INTO movil_collections_live.control(scope_ref,mode,owner_revision,proof_ref,proof_digest,owner_approval_digest,workspace_id,agent_id,agent_channel_id,paused_at,changed_at)
+     VALUES($1,'live',$2,'OWNER-PROOF-0001',$3,$3,'lab-workspace','lab-agent','lab-channel',now()-interval '45 seconds',now()-interval '30 seconds')`,[scope,revision,proof]);
+    await db.query(`INSERT INTO movil_collections_live.scope VALUES($1,'+573124085562',$2,$3,$4,'OWNER-PROOF-0001',$5,now()-interval '45 seconds',now()-interval '15 seconds',now()+interval '60 seconds',NULL)`,[scope,phoneId,waba,revision,proof]);
+    async function add(n,text,options={}){
+      const inbound=rowIds(n*10),conv=rowIds(n*10+1),contact=`573000000${String(n).padStart(3,'0')}`;
+      await db.query(`INSERT INTO public."AttentionConversation" VALUES($1,'whatsapp',true,now()-interval '30 seconds','pending','ai',$2,NULL,NULL,1,now()-interval '30 seconds',now())`,[conv,options.assigned?'user:1':null]);
+      await db.query('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[conv,phoneId,waba,contact]);
+      await db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId",attachment)
+      VALUES($1,$2,$3,'inbound',$4,(SELECT "metaLastInboundAt" FROM public."AttentionConversation" WHERE id=$2),$3,$5,NULL)`,[inbound,conv,`wamid.demo${n}`,text,phoneId]);
+      return{inbound,conv};
+    }
+    const greeting=await add(1,'Hola!'),handoff=await add(2,'Quiero mi estado de crédito'),nativeReceipt=await add(3,'Ya realicé el pago'),optOut=await add(4,'NO ENVIAR MENSAJES'),assigned=await add(5,'Hola',{assigned:true}),lateHandoff=await add(6,'Quiero un asesor');
+    await db.exec('SET ROLE movil_collections_live_worker');
+    assert.equal((await db.query('SELECT * FROM movil_collections_live.resident_admit($1)',[scope])).rows[0].owner_revision,revision);
+    const observed=(await db.query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',[scope,revision,proof])).rows;
+    assert.deepEqual(observed.map(x=>x.inbound_id),[greeting.inbound,handoff.inbound,lateHandoff.inbound]);assert.equal(observed[0].action_kind,'greeting');assert.equal(observed[1].action_kind,'handoff');
+    assert.ok(!observed.some(x=>[nativeReceipt.inbound,optOut.inbound,assigned.inbound].includes(x.inbound_id)));
+    const take=async(item,claim,answer=item.reply_text)=>(await db.query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9)',[scope,revision,proof,item.inbound_id,item.conversation_version,claim,'b'.repeat(64),item.action_kind,answer])).rows;
+    const altered=await take(observed[0],'CLAIM-PUBLIC-0001','Invented financial amount');assert.equal(altered.length,0);
+    const [first]=await take(observed[0],'CLAIM-PUBLIC-0001');assert.equal(first.result,'reserved');
+    assert.equal((await take(observed[0],'CLAIM-PUBLIC-0001'))[0].result,'duplicate');
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[scope,revision,'c'.repeat(64),first.outbox_id,first.lease_token])).rows[0].ok,false);
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[scope,revision,proof,first.outbox_id,first.lease_token])).rows[0].ok,true);
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[scope,revision,proof,first.outbox_id,first.lease_token])).rows[0].ok,false);
+    assert.equal((await db.query('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,$7) AS state',[scope,revision,proof,first.outbox_id,first.lease_token,'wamid.test-outbound-1',false])).rows[0].state,'accepted');
+    const [second]=await take(observed[1],'CLAIM-HANDOFF-0001');assert.equal(second.result,'reserved');
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[scope,revision,proof,second.outbox_id,second.lease_token])).rows[0].ok,true);
+    assert.equal((await db.query('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,$7) AS state',[scope,revision,proof,second.outbox_id,second.lease_token,'wamid.test-outbound-2',false])).rows[0].state,'accepted');
+    const [receipt]=(await db.query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[scope,revision,proof,'CLAIM-HANDOFF-0001','b'.repeat(64)])).rows;
+    assert.equal(receipt.human_queued,true);assert.equal(receipt.status,'accepted');
+    const [third]=await take(observed[2],'CLAIM-LATE-0001');
+    assert.equal((await db.query('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[scope,revision,proof,third.outbox_id,third.lease_token])).rows[0].ok,true);
+    assert.equal((await db.query('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,$7) AS state',[scope,revision,proof,third.outbox_id,third.lease_token,null,true])).rows[0].state,'uncertain');
+    await assert.rejects(db.query('SELECT * FROM public."AttentionMessage"'));
+    await db.exec('RESET ROLE');
+    const [beforeWebhook]= (await db.query('SELECT mode FROM public."AttentionConversation" WHERE id=$1',[lateHandoff.conv])).rows;
+    assert.equal(beforeWebhook.mode,'ai');
+    await db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId","deliveryStatus")
+      SELECT $1,"conversationId",'meta:wamid.webhook-test','outbound',text,"sendStartedAt","authorName",'wamid.webhook-test',"phoneNumberId",'accepted' FROM public."AttentionMetaOutbox" WHERE id=$2`,[rowIds(99),third.outbox_id]);
+    await db.query(`UPDATE public."AttentionMetaOutbox" SET "messageId"=$1,wamid='wamid.webhook-test',status='accepted',"acceptedAt"=now() WHERE id=$2`,[rowIds(99),third.outbox_id]);
+    assert.equal((await db.query('SELECT mode FROM public."AttentionConversation" WHERE id=$1',[lateHandoff.conv])).rows[0].mode,'human_requested');
+    const meta=(await db.query('SELECT "userId","actorKey","authorName",status FROM public."AttentionMetaOutbox" ORDER BY "updatedAt"')).rows;
+    assert.equal(meta.length,3);assert.ok(meta.every(item=>item.userId===null&&item.actorKey==='SYSTEM_MOVIL'&&item.status==='accepted'));
+    const handoffMode=(await db.query('SELECT mode FROM public."AttentionConversation" WHERE id=$1',[handoff.conv])).rows[0].mode;
+    assert.equal(handoffMode,'human_requested');
+    assert.equal((await db.query('SELECT count(*) AS n FROM public."AttentionMessage" WHERE direction=\'outbound\'')).rows[0].n,3);
+    await db.query(`INSERT INTO public."AttentionDaptaEvent" VALUES('lab-workspace','lab-agent','lab-channel',$1,$2,'new_message_sent',now(),'complete',$3)`,[phoneId,waba,greeting.conv]);
+    await db.exec('SET ROLE movil_collections_live_worker');
+    assert.equal((await db.query('SELECT * FROM movil_collections_live.resident_admit($1)',[scope])).rows.length,0);
+    assert.equal((await db.query('SELECT * FROM movil_collections_live.service_state($1)',[scope])).rows[0].mode,'draining');
+    await db.exec('RESET ROLE');await db.exec('SET ROLE movil_collections_control_writer');
+    const controlArgs=[scope,'CONTROL-REQUEST-0001','d'.repeat(64),'revoke',revision,'OWNER-REV-0002','a'.repeat(64),'OWNER-PROOF-0002','e'.repeat(64),null,new Date()];
+    const controlSQL='SELECT * FROM movil_collections_live.change_control($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)';
+    assert.equal((await db.query(controlSQL,controlArgs)).rows[0].mode,'revoked');
+    assert.equal((await db.query(controlSQL,controlArgs)).rows[0].result,'duplicate');
+    await assert.rejects(db.query('SELECT * FROM public."AttentionMessage"'));
+  }finally{await db.close()}
+});

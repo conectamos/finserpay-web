@@ -67,6 +67,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/install-delivery-status.mjs \
   /app/scripts/movil-ai-mfin/install-multi-finance-origination.mjs \
   /app/scripts/movil-ai-mfin/install-collections-shadow.mjs \
+  /app/scripts/movil-ai-mfin/install-collections-live.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
   /app/scripts/movil-ai-mfin/install-flow-fixture.mjs \
@@ -166,6 +167,8 @@ COPY --from=builder \
   /app/scripts/ensure-whatsapp-automation-meta-schema.mjs \
   /app/scripts/railway-predeploy.mjs \
   /app/scripts/setup-movil-collections-shadow.sql \
+  /app/scripts/setup-movil-collections-live.sql \
+  /app/scripts/setup-movil-collections-identity-read.sql \
   /app/scripts/verify-fianza-registry-release.mjs \
   /app/scripts/verify-auco-admin-review-release.mjs \
   /app/scripts/setup-auco-webhook.sql \

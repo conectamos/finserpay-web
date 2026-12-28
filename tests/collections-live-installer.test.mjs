@@ -1,0 +1,48 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,randomBytes,X509Certificate} from 'node:crypto';
+import {execFileSync,spawn} from 'node:child_process';
+import {existsSync,writeFileSync,readFileSync,copyFileSync,mkdtempSync,openSync,closeSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {createServer} from 'node:net';
+import pg from 'pg';
+import {prepareCollectionsLiveFromRailway} from '../scripts/movil-ai-mfin/install-collections-live.mjs';
+const pgBin='C:/Program Files/PostgreSQL/18/bin',openssl='C:/Program Files/Git/mingw64/bin/openssl.exe';
+const available=process.platform==='win32'&&existsSync(join(pgBin,'initdb.exe'))&&existsSync(openssl);
+const exec=(file,args)=>execFileSync(file,args,{windowsHide:true,stdio:'pipe',timeout:60_000});
+const pgCommand=(name,args)=>exec(join(pgBin,name+'.exe'),args),sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const freePort=()=>new Promise((resolve,reject)=>{const s=createServer();s.on('error',reject);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});});
+test('consolidated installer with real PG18/TLS creates shadow only, three isolated logins and preserves native outbox',{skip:!available,timeout:180000},async()=>{
+ const dir=mkdtempSync(resolve('../','collections-install-pg18-')),data=join(dir,'data'),port=await freePort(),file=n=>join(dir,n);
+ const dbPassword=randomBytes(32).toString('base64url');writeFileSync(file('password.txt'),dbPassword+'\n');
+ pgCommand('initdb',['-D',data,'-U','postgres','-A','scram-sha-256','--pwfile',file('password.txt'),'--no-locale','--encoding=UTF8']);
+ exec(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-keyout',file('ca.key'),'-out',file('ca.crt'),'-days','2','-subj','/CN=Fixture CA','-addext','basicConstraints=critical,CA:TRUE','-addext','keyUsage=critical,keyCertSign,cRLSign']);
+ exec(openssl,['req','-newkey','rsa:2048','-nodes','-keyout',file('server.key'),'-out',file('server.csr'),'-subj','/CN=localhost']);
+ writeFileSync(file('ext.cnf'),'basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n');
+ exec(openssl,['x509','-req','-in',file('server.csr'),'-CA',file('ca.crt'),'-CAkey',file('ca.key'),'-CAcreateserial','-out',file('server.crt'),'-days','2','-extfile',file('ext.cnf')]);
+ copyFileSync(file('server.key'),join(data,'server.key'));copyFileSync(file('server.crt'),join(data,'server.crt'));writeFileSync(join(data,'postgresql.auto.conf'),`ssl=on\nlisten_addresses='127.0.0.1'\nport=${port}\n`);
+ const pem=readFileSync(file('ca.crt'),'utf8'),ca=new X509Certificate(pem),pin=ca.fingerprint256.replaceAll(':','').toLowerCase();let server,admin;
+ try{
+  const fd=openSync(file('postgres.log'),'w');server=spawn(join(pgBin,'postgres.exe'),['-D',data],{windowsHide:true,stdio:['ignore',fd,fd]});closeSync(fd);
+  const createClient=config=>new pg.Client({...config,host:'127.0.0.1',port,ssl:{...config.ssl,servername:'localhost'}});
+  for(let n=0;n<40;n++){admin=createClient({user:'postgres',password:dbPassword,database:'postgres',ssl:{rejectUnauthorized:true,ca:pem}});try{await admin.connect();break}catch(error){await admin.end();admin=null;if(n===39||server.exitCode!==null)throw error;await sleep(250);}}
+  const identityTest=readFileSync(new URL('./collections-live-identity.test.mjs',import.meta.url),'utf8');
+  const fixture=/await db\.exec\(`(CREATE TABLE public\."AttentionConversation"[\s\S]*?)`\);/.exec(identityTest)?.[1];assert.ok(fixture);await admin.query(fixture);
+  await admin.query(`ALTER TABLE public."WhatsAppAutomationMetaOutbox" ADD COLUMN "templateName" text NOT NULL DEFAULT 'bienvenida',ADD COLUMN "createdAt" timestamptz NOT NULL DEFAULT now();
+   CREATE SCHEMA movil_collections_shadow;CREATE TABLE movil_collections_shadow.scope(scope_ref text,sender text,phone_number_id text,waba_id text,workspace_id text,agent_id text,agent_channel_id text,owner text,revoked_at timestamptz,valid_until timestamptz);`);
+  const scopeRef='MCOL-S-'+'1'.repeat(32),scope={scopeRef,sender:'+573124085562',phoneNumberId:'1162059967000416',wabaId:'2148284059050848',workspaceId:'lab-workspace',agentId:'lab-agent',agentChannelIdFromConfig:true,ownerApprovalDigest:'a'.repeat(64)};
+  await admin.query(`INSERT INTO movil_collections_shadow.scope VALUES($1,$2,$3,$4,$5,$6,'lab-channel','diana-or-native',NULL,now()+interval '1 hour')`,[scopeRef,scope.sender,scope.phoneNumberId,scope.wabaId,scope.workspaceId,scope.agentId]);
+  const date=new Date(),pre='FINSER_MOVIL_COLLECTIONS_LIVE_',sha=v=>createHash('sha256').update(v).digest('hex'),files=['setup-movil-collections-live.sql','setup-movil-collections-identity-read.sql','setup-whatsapp-automation-meta.sql'];
+  const manifest=sha(JSON.stringify(files.map(n=>[n,sha(readFileSync(new URL('../scripts/'+n,import.meta.url),'utf8').replaceAll('\r\n','\n'))])));
+  const env={RAILWAY_GIT_COMMIT_SHA:'b'.repeat(40),DATABASE_URL:`postgresql://postgres:${dbPassword}@postgres.railway.internal/postgres`,DAPTA_ATTENTION_WORKSPACE_ID:scope.workspaceId,DAPTA_ATTENTION_AGENT_ID:scope.agentId,DAPTA_ATTENTION_AGENT_CHANNEL_ID:'lab-channel',WHATSAPP_ATTENTION_PHONE_NUMBER_ID:scope.phoneNumberId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:scope.wabaId,WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:'true',WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:'true',
+   [pre+'INSTALL_ENABLED']:'true',[pre+'BASE_COMMIT']:'1bba0b449da8f6932599448cb61b8d1572aaf532',[pre+'RELEASE_COMMIT']:'b'.repeat(40),[pre+'DISPATCHER']:'finser-resident',[pre+'PUBLIC_ONLY']:'false',[pre+'ENABLED']:'true',[pre+'RESIDENT_ENABLED']:'true',[pre+'FINANCIAL_ENABLED']:'true',[pre+'DOCUMENTS_ENABLED']:'true',[pre+'CONTROL_APPROVAL_JSON']:JSON.stringify({...scope,approvedAt:date.toISOString()}),[pre+'SCHEMA_MANIFEST_SHA256']:manifest,[pre+'REQUEST_KEY_ID']:'test-request',[pre+'RESPONSE_KEY_ID']:'test-response',[pre+'REQUEST_KEY_HEX']:'1'.repeat(64),[pre+'RESPONSE_KEY_HEX']:'2'.repeat(64),[pre+'REFERENCE_KEY_HEX']:'3'.repeat(64),FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED:'true',FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED:'true',FINSER_MOVIL_COLLECTIONS_CONTROL_ENABLED:'true',FINSER_MOVIL_COLLECTIONS_CONTROL_KEY_HEX:'4'.repeat(64),FINSER_MOVIL_COLLECTIONS_CONTROL_KEY_ID:'test-control'};
+  const roles=[];for(const [prefix,role] of [[pre,'movil_collections_live_worker'],['FINSER_MOVIL_COLLECTIONS_IDENTITY_','movil_collections_identity_reader'],['FINSER_MOVIL_COLLECTIONS_CONTROL_','movil_collections_control_writer']]){const password=randomBytes(32).toString('base64url');roles.push({role,password});Object.assign(env,{[prefix+'DATABASE_URL']:`postgresql://${role}:${password}@postgres.railway.internal/postgres`,[prefix+'PG_ROLE']:role,[prefix+'PG_CA_PEM']:pem,[prefix+'PG_CA_SHA256']:ca.fingerprint256,[prefix+'SCOPE_REF']:scopeRef});}
+  const deps={now:date,createClient,expectedCaPin:pin};
+  await assert.rejects(prepareCollectionsLiveFromRailway({...env,[pre+'DOCUMENTS_ENABLED']:'false'},deps),/release/);
+  assert.equal((await admin.query("SELECT to_regnamespace('movil_collections_live') AS schema")).rows[0].schema,null);
+  const result=await prepareCollectionsLiveFromRailway(env,deps);assert.equal(result.controlMode,'shadow');assert.equal(result.liveOwners,0);assert.equal(result.restrictedLogins,3);
+  assert.equal((await admin.query('SELECT mode FROM movil_collections_live.control')).rows[0].mode,'shadow');assert.equal((await admin.query('SELECT count(*)::int AS n FROM movil_collections_live.scope')).rows[0].n,0);
+  for(const {role,password} of roles){const reader=createClient({user:role,password,database:'postgres',ssl:{ca:pem,rejectUnauthorized:true}});await reader.connect();try{await assert.rejects(reader.query('SELECT * FROM public."AttentionMessage"'),{code:'42501'});}finally{await reader.end();}}
+  assert.equal((await admin.query('SELECT count(*)::int AS n FROM public."WhatsAppAutomationMetaOutbox"')).rows[0].n,0);
+ }finally{await admin?.end().catch(()=>{});if(server&&server.exitCode===null){try{pgCommand('pg_ctl',['-D',data,'stop','-m','fast','-w']);}catch{server.kill();}}}
+});

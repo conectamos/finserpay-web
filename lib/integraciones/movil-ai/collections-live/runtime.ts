@@ -1,0 +1,212 @@
+import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto'
+import {Pool,type PoolConfig} from 'pg'
+import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource } from './executor'
+import {createNativeHolderCreditSource} from './credit-context-native'
+import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
+import {createCollectionsControlRuntime} from './control'
+
+export const livePath='/api/mfin/collections/live'
+const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
+const role='movil_collections_live_worker'
+const requestDomain='finser-collections-live-request-v1'
+const responseDomain='finser-collections-live-response-v1'
+const ref=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(v)
+const hex=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)
+const utc=(v:unknown):v is string=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v
+const digest=(body:Uint8Array)=>createHash('sha256').update(body).digest('hex')
+const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
+const unavailable=()=>Error('Live collections unavailable.')
+type Key={id:string;secret:Buffer}
+type Common={version:1;requestRef:string;issuedAt:string;owner:OwnerContext}
+type RequestBody=Common & ({operation:'observe'|'readiness'|'service-status'}|{operation:'dispatch';claim:Claim;decision:PublicDecision}|{operation:'receipt';claim:Claim})
+function parseRequest(value:unknown):RequestBody|null{
+  if(!value||typeof value!=='object'||!('operation' in value))return null
+  const operation=value.operation
+  if(operation!=='observe'&&operation!=='dispatch'&&operation!=='receipt'&&operation!=='readiness'&&operation!=='service-status')return null
+  const fields=['version','requestRef','issuedAt','owner','operation']
+  const required=operation==='dispatch'?[...fields,'claim','decision']:operation==='receipt'?[...fields,'claim']:fields
+  const row=value as Record<string,unknown>
+  if(!exact(row,required)||row.version!==1||!ref(row.requestRef)||!utc(row.issuedAt)||!exact(row.owner,['scopeRef','ownerRevision','proofDigest'])||!ref(row.owner.scopeRef)||!ref(row.owner.ownerRevision)||!hex(row.owner.proofDigest))return null
+  if((operation==='dispatch'||operation==='receipt')&&(!row.claim||typeof row.claim!=='object'||Array.isArray(row.claim)))return null
+  if(operation==='dispatch'&&(!row.decision||typeof row.decision!=='object'||Array.isArray(row.decision)))return null
+  return row as RequestBody
+}
+function secret(value:string|undefined){
+  if(!hex(value)||/^0+$/.test(value))throw unavailable()
+  return Buffer.from(value,'hex')
+}
+function key(env:NodeJS.ProcessEnv,name:string):Key{
+  const id=env[prefix+name+'_KEY_ID']??''
+  if(!/^[A-Za-z0-9_-]{1,64}$/.test(id))throw unavailable()
+  return{id,secret:secret(env[prefix+name+'_KEY_HEX'])}
+}
+function readConfig(env:NodeJS.ProcessEnv,now:Date){
+  const scopeRef=env[prefix+'SCOPE_REF']??'',requestKey=key(env,'REQUEST'),responseKey=key(env,'RESPONSE'),referenceKey=secret(env[prefix+'REFERENCE_KEY_HEX'])
+  if(!ref(scopeRef)||requestKey.id===responseKey.id||timingSafeEqual(requestKey.secret,responseKey.secret)||timingSafeEqual(requestKey.secret,referenceKey)||timingSafeEqual(responseKey.secret,referenceKey)||
+    env[prefix+'PG_ROLE']!==role||!(env[prefix+'PUBLIC_ONLY']==='true'||env[prefix+'PUBLIC_ONLY']==='false'&&env[prefix+'FINANCIAL_ENABLED']==='true')||env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848')throw unavailable()
+  const url=new URL(env[prefix+'DATABASE_URL']??'')
+  if(!['postgres:','postgresql:'].includes(url.protocol)||decodeURIComponent(url.username)!==role||!/^[A-Za-z0-9_-]{43}$/.test(decodeURIComponent(url.password))||
+    !/^[a-z0-9.-]+\.railway\.internal$/i.test(url.hostname)||!/^\/[A-Za-z0-9_-]{1,80}$/.test(url.pathname)||url.hash||url.search)throw unavailable()
+  const pem=env[prefix+'PG_CA_PEM']??'',fingerprint=(env[prefix+'PG_CA_SHA256']??'').replaceAll(':','').toLowerCase()
+  if(!hex(fingerprint)||pem.length>65_536||!/^-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----$/.test(pem.trim()))throw unavailable()
+  const ca=new X509Certificate(pem)
+  if(!ca.ca||ca.subject!==ca.issuer||!ca.verify(ca.publicKey)||ca.fingerprint256.replaceAll(':','').toLowerCase()!==fingerprint||
+     now.getTime()<Date.parse(ca.validFrom)||now.getTime()>=Date.parse(ca.validTo))throw unavailable()
+  const database:PoolConfig={connectionString:url.toString(),ssl:{rejectUnauthorized:true,ca:ca.toString()},max:2,connectionTimeoutMillis:5000,idleTimeoutMillis:30_000,statement_timeout:8_000}
+  return{scopeRef,requestKey,responseKey,referenceKey,database}
+}
+function authenticate(input:{body:Uint8Array;headers:Headers},key:Key,now:Date):RequestBody|null{
+  const timestamp=input.headers.get('x-mfin-collections-timestamp'),nonce=input.headers.get('x-mfin-collections-nonce'),given=input.headers.get('x-mfin-collections-signature')
+  if(input.headers.get('content-type')!=='application/json'||input.headers.get('x-mfin-collections-key-id')!==key.id||!utc(timestamp)||Math.abs(now.getTime()-Date.parse(timestamp))>120_000||
+    !nonce||!/^[a-f0-9]{32}$/.test(nonce)||!hex(given)||input.body.length===0||input.body.length>16384)return null
+  const expected=createHmac('sha256',key.secret).update([requestDomain,'POST',livePath,key.id,timestamp,nonce,digest(input.body)].join('\n')).digest('hex')
+  if(!timingSafeEqual(Buffer.from(given,'hex'),Buffer.from(expected,'hex')))return null
+  try{const request=parseRequest(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(input.body)))
+    return request&&request.issuedAt<=timestamp&&Math.abs(now.getTime()-Date.parse(request.issuedAt))<=120_000?request:null}catch{return null}
+}
+function signedResponse(body:Uint8Array,request:RequestBody,result:unknown,key:Key,now:Date){
+  const envelope={version:1,requestRef:request.requestRef,scopeRef:request.owner.scopeRef,requestDigest:digest(body),issuedAt:now.toISOString(),result}
+  const encoded=Buffer.from(JSON.stringify(envelope),'utf8')
+  const signature=createHmac('sha256',key.secret).update([responseDomain,key.id,digest(encoded)].join('\n')).digest('hex')
+  return new Response(encoded,{headers:{'content-type':'application/json','cache-control':'no-store','x-mfin-collections-response-key-id':key.id,'x-mfin-collections-response-signature':signature}})
+}
+type Client={query(sql:string,params?:unknown[]):Promise<{rows:unknown[]}>;release(destroy?:boolean):void}
+type DriverPool={connect():Promise<Client>}
+type PoolFactory=(config:PoolConfig)=>DriverPool
+const defaultPool:PoolFactory=config=>new Pool(config) as unknown as DriverPool
+const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
+  COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()),false) AS encrypted,
+  (SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_catalog.pg_roles WHERE rolname=current_user) AS restricted,
+  NOT EXISTS(SELECT FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid=m.member WHERE r.rolname=current_user) AS no_memberships,
+  NOT EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f') AND
+    (has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
+  NOT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege(current_user,n.oid,'CREATE')) AS no_schema_create,
+  NOT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+    WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
+      AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE')
+      AND NOT (n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document'))) AS no_other_definers`
+type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
+type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
+type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
+const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null){
+  async function query(sql:string,params:unknown[],write:boolean){
+    const client=await pool.connect()
+    let done=false
+    try{
+      const limit=(await client.query(roleQuery)).rows[0] as Record<string,unknown>|undefined
+      if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true))throw unavailable()
+      await client.query(write?'BEGIN':'BEGIN READ ONLY')
+      const rows=(await client.query(sql,params)).rows
+      await client.query('COMMIT');done=true;return rows
+    }finally{if(!done)await client.query('ROLLBACK').catch(()=>undefined);client.release(!done)}
+  }
+  const ownerArgs=(owner:OwnerContext)=>[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
+  const native:LiveSource={
+    async observe(owner){
+      const rows=await query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false) as Awaited<ReturnType<LiveSource['observe']>>
+      const prepared:typeof rows=[]
+      for(const row of rows){
+        if(row.action_kind!=='balance'){prepared.push(row);continue}
+        if(!holder)continue
+        const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
+        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'handoff',reply_text:'No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.'});continue}
+        if(credit.intent!=='balance'){
+          const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
+          if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
+          prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
+        }
+        const records=credit.context.source.creditos
+        if(records.length>3){continue}
+        const facts=records.map(item=>item.estado==='PAGADO'?`Crédito ${item.folio}: está pagado.`:
+          `Crédito ${item.folio}: saldo pendiente ${cop.format(item.saldoPendiente)}. ${item.estado==='MORA'?`Saldo vencido ${cop.format(item.saldoVencido)}.`:`Próxima cuota ${cop.format(item.valorAPagar)}${item.fechaVencimiento?` el ${item.fechaVencimiento}`:''}.`}`)
+        const reply=`Ya revisé tu información en FINSER PAY. ${facts.join('\n')}\nPuedes consultar o pagar en https://finserpay.com/clientes.`
+        if(reply.length>2000)continue
+        prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
+      }
+      return prepared
+    },
+    async reserve(owner,row,claim){const rows=await query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
+    async prepareDocument(owner,row,except){return row.source_digest&&documents?await documents.read(owner,row.inbound_id,except,row.source_digest):null},
+    async attachDocument(owner,id,lease,documentDigest,mediaId,fileName,size,bytesDigest){const rows=await query('SELECT movil_collections_live.attach_document($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10) AS attached',[...ownerArgs(owner),id,lease,documentDigest,mediaId,fileName,size,bytesDigest],true);return (rows[0] as {attached:boolean}|undefined)?.attached===true},
+    async start(owner,id,lease){const rows=await query('SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true);return (rows[0] as {started:boolean}|undefined)?.started===true},
+    async finish(owner,id,lease,providerId,uncertain){const rows=await query('SELECT movil_collections_live.finish_send($1,$2,$3,$4::uuid,$5::uuid,$6,$7) AS state',[...ownerArgs(owner),id,lease,providerId,uncertain],true);return (rows[0] as {state:string}|undefined)?.state??'blocked'},
+    async receipt(owner,claim){const rows=await query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
+  }
+  return{...native,
+    async residentAdmit(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
+    async serviceState(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
+    async serviceCounts(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_counts($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceCounts:null}
+  }
+}
+async function readBody(request:Request){
+  const declared=request.headers.get('content-length')
+  if(declared&&(!/^\d+$/.test(declared)||Number(declared)>16384)||!request.body)throw unavailable()
+  const reader=request.body.getReader(),chunks:Uint8Array[]=[]
+  let length=0
+  try{
+    for(;;){const result=await reader.read();if(result.done)break;length+=result.value.byteLength;if(length>16384){await reader.cancel();throw unavailable()};chunks.push(result.value)}
+    return Buffer.concat(chunks)
+  }finally{reader.releaseLock()}
+}
+function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
+export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date()){
+  let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
+  const controlProbe=createCollectionsControlRuntime(env)
+  const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
+  const init=()=>{if(!config)config=readConfig(env,clock());if(!residentSource){holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null;documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null;residentSource=source(poolFactory(config.database),holderSource,documentSource)}if(!residentProvider)residentProvider=provider();if(!executor)executor=createCollectionsLiveExecutor({enabled:true,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock});return{config,executor,residentSource,residentProvider}}
+  const summary=async(owner:OwnerContext)=>{
+    const {residentSource,residentProvider}=init(),state=await residentSource.serviceState(owner.scopeRef),at=clock()
+    const heartbeat=state?.heartbeat_at?new Date(state.heartbeat_at):null
+    const fresh=heartbeat!==null&&Number.isFinite(heartbeat.getTime())&&heartbeat<=at&&at.getTime()-heartbeat.getTime()<=20_000
+    const match=state?.owner_revision===owner.ownerRevision&&state.proof_digest===owner.proofDigest
+    let providerVerified=false
+    if(match){try{await residentProvider.verifyConnection();providerVerified=true}catch{/* no claim */}}
+    const dispatch=internallyOwned()&&state?.mode==='live'&&!state.conflict&&fresh&&match&&providerVerified
+    const identity=match&&holderSource!==null&&await holderSource.verify()
+    const documents=identity&&documentSource!==null&&typeof documentSource.verify==='function'&&await documentSource.verify()&&typeof residentProvider.uploadMedia==='function'&&typeof residentProvider.sendMedia==='function'
+    const rollback=match&&await controlProbe.verify()
+    let welcome=false
+    if(match&&env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED==='true'&&env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED==='true')try{
+      welcome=(await (await import('@/lib/whatsapp-automation-meta')).verifyWhatsAppAutomationTemplateReady('finser_bienvenida_plan_v1',{env})).ready
+    }catch{/* unavailable */}
+    const mode=dispatch?'live':state?.mode==='shadow'?'shadow':'off',ownerLabel=state?.mode==='live'&&match?'movil-exclusive-confirmed':'diana-or-native',dispatcher=dispatch?'finser-resident':'none'
+    return{state,at,heartbeat:heartbeat&&Number.isFinite(heartbeat.getTime())?heartbeat.toISOString():null,mode,ownerLabel,dispatcher,dispatch,identity,match,documents,rollback,welcome,providerVerified}
+  }
+  return{async tick(){
+    if(env[prefix+'ENABLED']!=='true'||!internallyOwned())return{observed:0,accepted:0,held:0}
+    try{const {config,executor,residentSource,residentProvider}=init();await residentProvider.verifyConnection();const owner=await residentSource.residentAdmit(config.scopeRef)
+      if(!owner)return{observed:0,accepted:0,held:1}
+      return executor.tick({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
+    }catch{return{observed:0,accepted:0,held:1}}
+  },async POST(request:Request){
+    if(env[prefix+'ENABLED']!=='true')return blocked()
+    try{
+      const url=new URL(request.url),now=clock()
+      if(request.method!=='POST'||url.pathname!==livePath||url.search||url.hash)return blocked(401)
+      if(!config)config=readConfig(env,now)
+      const body=await readBody(request),decoded=authenticate({body,headers:request.headers},config.requestKey,now)
+      if(!decoded)return blocked(401)
+      if(decoded.owner.scopeRef!==config.scopeRef)return signedResponse(body,decoded,{status:'blocked',reason:'scope'},config.responseKey,now)
+      // The resident FINSER service is the only dispatch owner. CRM HMAC
+      // credentials are observation credentials, never another send channel.
+      if(decoded.operation==='dispatch')return signedResponse(body,decoded,{status:'blocked',reason:'resident-dispatch-only'},config.responseKey,clock())
+      const attached=init()
+      let result:unknown
+      if(decoded.operation==='readiness'||decoded.operation==='service-status'){
+        const report=await summary(decoded.owner),observedAt=report.at.toISOString(),base={mode:report.mode,owner:report.ownerLabel,dispatcher:report.dispatcher,sender:'+573124085562',observedAt}
+        if(!report.match)return signedResponse(body,decoded,{status:'blocked',reason:'authority'},config.responseKey,clock())
+        if(decoded.operation==='readiness')result={status:report.dispatch?'ready':'blocked',...base,validUntil:report.dispatch?new Date(report.at.getTime()+60_000).toISOString():observedAt,
+          capabilities:{dispatch:report.dispatch,identity:report.identity,creditStatus:report.identity,receipt:report.documents,pazYSalvo:report.documents,welcome:report.welcome,handoff:report.providerVerified,rollback:report.rollback}}
+        else{
+          const counts=await attached.residentSource.serviceCounts(decoded.owner.scopeRef)
+          if(!counts||Object.values(counts).some(value=>!Number.isSafeInteger(value)||value<0))return signedResponse(body,decoded,{status:'blocked',reason:'service-status-unavailable'},config.responseKey,clock())
+          result={status:'service-status',...base,workerHeartbeatAt:report.heartbeat,serviceRunning:report.dispatch,continuityVerified:report.dispatch&&report.identity&&report.documents&&report.welcome&&report.rollback&&counts.ambiguous===0&&counts.delivered+counts.read>0,
+            counts:{observedTurns:counts.observed_turns,accepted:counts.accepted,delivered:counts.delivered,read:counts.read,failed:counts.failed,ambiguous:counts.ambiguous,humanQueued:counts.human_queued}}
+        }
+      }else result=decoded.operation==='observe'?{status:'blocked',reason:'resident-internal-only'}:decoded.operation==='receipt'?await attached.executor.receipt(decoded.owner,decoded.claim):{status:'blocked',reason:'operation'}
+      return signedResponse(body,decoded,result,config.responseKey,clock())
+    }catch{return blocked()}
+  }}
+}

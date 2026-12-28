@@ -41,8 +41,19 @@ export const PRORROGA_ACTIVADA_V3_TEMPLATE_BODY = [
   "",
   "💚 *FINSER PAY*",
 ].join("\n");
+export const FINSER_WELCOME_PLAN_TEMPLATE = "finser_bienvenida_plan_v1" as const;
+export const FINSER_WELCOME_PLAN_NAMES = ["nombre","cantidad_cuotas","frecuencia","valor_primera_cuota","primer_vencimiento"] as const;
+export const FINSER_WELCOME_PLAN_BODY = [
+  "Hola {{nombre}}, ¡bienvenido a FINSER PAY!", "", "Tu crédito ha sido activado. Adjuntamos tu plan de pagos.", "",
+  "Plan: {{cantidad_cuotas}} cuotas {{frecuencia}}.",
+  "Valor de la primera cuota: {{valor_primera_cuota}}.", "Primer vencimiento: {{primer_vencimiento}}.", "",
+  "Puedes consultar tu crédito y realizar pagos en la APP FINSER PAY, o en Efecty, convenio 113950, usando tu cédula como referencia.", "",
+  "Si necesitas ayuda, escríbenos por este chat.",
+].join("\n");
+export const FINSER_WELCOME_PLAN_BUTTON = Object.freeze({type:"URL",text:"APP FINSER PAY",url:"https://finserpay.com/clientes"});
 export const META_AUTOMATION_TEMPLATES = Object.freeze({
   bienvenida: { language: "es", parameters: 1, imageEnv: null },
+  [FINSER_WELCOME_PLAN_TEMPLATE]: { language: "es", parameters: 5, imageEnv: null },
   "1_dia_falta": { language: "es", parameters: 2, imageEnv: null },
   hoyvence: { language: "es", parameters: 2, imageEnv: null },
   vencehoy: { language: "es", parameters: 1, imageEnv: "WHATSAPP_AUTOMATIONS_VENCEHOY_HEADER_IMAGE_URL" },
@@ -73,6 +84,8 @@ export function isMetaAutomationConfigured(env: MetaAutomationEnv = process.env,
     || env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID !== META_AUTOMATION_SCOPE.phoneNumberId
     || env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID !== META_AUTOMATION_SCOPE.wabaId
     || !env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()) return false;
+  if (template === FINSER_WELCOME_PLAN_TEMPLATE && (env.WHATSAPP_FINSER_WELCOME_PLAN_ENABLED !== "true"
+    || env.WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED !== "true")) return false;
   const imageEnv = template && META_AUTOMATION_TEMPLATES[template]?.imageEnv;
   return !imageEnv || Boolean(template && metaAutomationHeaderUrl(env[imageEnv] || "",template));
 }

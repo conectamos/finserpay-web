@@ -64,6 +64,7 @@ async function verifySchema(client, beforeInstallation) {
     LEFT JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid
     WHERE n.nspname='public' AND t.relname=ANY($1::text[])`, [tableNames]);
   const present = new Set(rows.map(row => row.tableName));
+  const machineActorOutbox = rows.some(row => row.tableName === "AttentionMetaOutbox" && row.columnName === "userId" && row.notNull === false);
   for (const [table, specs] of Object.entries(expectedColumns)) {
     if (beforeInstallation && !present.has(table)) continue;
     if (!present.has(table) || rows.some(row => row.tableName === table && row.relkind !== "r")) throw new AttentionSchemaMismatch(table);
@@ -72,10 +73,11 @@ async function verifySchema(client, beforeInstallation) {
       const found = rows.find(row => row.tableName === table && row.columnName === column);
       if (beforeInstallation && !found && additiveColumns[table]?.includes(column)) continue;
       const nullableUpgrade = beforeInstallation && (table === "AttentionConversation" && ["sedeId", "phone"].includes(column) || table === "AttentionAudit" && column === "userId");
-      if (!found || found.typeName !== expected.replace("!", "") || (!nullableUpgrade && found.notNull !== expected.endsWith("!"))) throw new AttentionSchemaMismatch(`${table}.${column}`);
+      const conditionalMachineActor = machineActorOutbox && table === "AttentionMetaOutbox" && column === "userId";
+      if (!found || found.typeName !== expected.replace("!", "") || (!nullableUpgrade && !conditionalMachineActor && found.notNull !== expected.endsWith("!"))) throw new AttentionSchemaMismatch(`${table}.${column}`);
     }
   }
-  const { rows: constraints } = await client.query(`SELECT t.relname AS "tableName",c.contype,c.convalidated,pg_get_constraintdef(c.oid) AS definition,
+  const { rows: constraints } = await client.query(`SELECT t.relname AS "tableName",c.conname,c.contype,c.convalidated,pg_get_constraintdef(c.oid) AS definition,
     ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(id,position)
       JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.id ORDER BY k.position) AS columns,
     ft.relname AS "foreignTable",fn.nspname AS "foreignSchema",
@@ -85,6 +87,12 @@ async function verifySchema(client, beforeInstallation) {
     JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace LEFT JOIN pg_catalog.pg_class ft ON ft.oid=c.confrelid
     LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid=ft.relnamespace
     WHERE n.nspname='public' AND t.relname=ANY($1::text[])`, [tableNames]);
+  if (machineActorOutbox) {
+    const required = `CHECK (((("userId" IS NOT NULL) AND ("actorKey" <> 'SYSTEM_MOVIL'::text)) OR (("userId" IS NULL) AND ("actorKey" = 'SYSTEM_MOVIL'::text) AND ("authorName" = 'Sara · MOVIL AI'::text) AND (template IS NULL))))`;
+    if (!constraints.some(row => row.tableName === "AttentionMetaOutbox" && row.conname === "AttentionMetaOutbox_movil_actor" && row.contype === "c" && row.convalidated && row.definition === required)) {
+      throw new AttentionSchemaMismatch("AttentionMetaOutbox.MACHINE_ACTOR_CHECK");
+    }
+  }
   const hasConstraint = (table, kind, columns) => constraints.some(row => row.tableName === table && row.contype === kind && row.convalidated && JSON.stringify(row.columns) === JSON.stringify(columns));
   for (const table of tableNames) {
     if (beforeInstallation && !present.has(table)) continue;
