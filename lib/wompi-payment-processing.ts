@@ -1,3 +1,4 @@
+import { enqueuePaymentAppliedReceipt } from "@/lib/payment-applied-receipt-queue";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readMassCreditComponents, updateMassCreditComponentsForPayoff } from "@/lib/mass-credit-financial-components";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
@@ -1181,6 +1182,7 @@ export async function processApprovedWompiPayment(
       },
     });
 
+    if (effectivePaymentDate) await enqueuePaymentAppliedReceipt(tx, {paymentId:created.id,creditId:intent.creditoId,source:"WOMPI"});
     const abonos = await tx.creditoAbono.findMany({
       where: {
         creditoId: intent.creditoId,

@@ -1,3 +1,4 @@
+import { enqueuePaymentAppliedReceipt } from "@/lib/payment-applied-receipt-queue";
 import crypto from "node:crypto";
 import path from "node:path";
 import SftpClient from "ssh2-sftp-client";
@@ -1082,6 +1083,7 @@ async function applyEfectyLine(sourceFile: string, item: EfectyLine) {
         fechaAbono: item.paidAt || new Date(),
       },
     });
+    if (item.paidAt) await enqueuePaymentAppliedReceipt(tx, {paymentId:created.id,creditId:lockedCredit.id,source:"EFECTY"});
     const abonos = await tx.creditoAbono.findMany({
       where: {
         creditoId: lockedCredit.id,

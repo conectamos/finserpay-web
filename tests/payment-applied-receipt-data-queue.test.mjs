@@ -60,11 +60,11 @@ test("pago e intención se confirman o revierten en la misma transacción sin lo
   assert.ok(f.queries.every(sql=>!sql.includes("AttentionConversation")&&!sql.includes("FOR UPDATE")),"enqueue must not invert credit→CRM locks");
 });
 
-test("no adopta pagos ajenos o inexistentes ni admite productores no manuales",async t=>{
+test("no adopta pagos ajenos o inexistentes ni admite fuentes históricas o desconocidas",async t=>{
   const f=await fixture(t);
   assert.equal(await enqueuePaymentAppliedReceipt(f.db,{creditId:102,paymentId:401,source:"MANUAL"},enabled),false);
   assert.equal(await enqueuePaymentAppliedReceipt(f.db,{creditId:101,paymentId:999,source:"MANUAL"},enabled),false);
-  for(const source of ["WOMPI","HISTORICAL","EFECTY"])
+  for(const source of ["UNKNOWN","HISTORICAL",""])
     await assert.rejects(enqueuePaymentAppliedReceipt(f.db,{creditId:101,paymentId:401,source},enabled),/INVALID_PAYMENT_APPLIED_RECEIPT_INPUT/);
   assert.equal((await f.pg.query('SELECT id FROM "PaymentAppliedReceipt"')).rows.length,0);
 });
@@ -165,6 +165,22 @@ test("hooks sólo están dentro de las transacciones manuales nuevas, después d
     const prefix=text.slice(transaction.pos,call.pos);assert.ok(prefix.lastIndexOf(previous)>prefix.lastIndexOf("creditoAbono.create"));
     if(source==="CAPITAL"){assert.match(prefix,/alreadyApplied:\s*true/);assert.match(prefix,/if\s*\(!confirming\)\s*return/);}
   }
-  for(const file of ["app/api/creditos/[id]/conciliacion-historica/route.ts","lib/wompi-payment-processing.ts"])
+  for(const file of ["app/api/creditos/[id]/conciliacion-historica/route.ts"])
     assert.doesNotMatch(readFileSync(path.join(root,file),"utf8"),/enqueuePaymentAppliedReceipt/);
+});
+
+test('Wompi y Efecty verifican fecha y encolan una sola vez por pago nuevo tras migrar la cola anterior',async t=>{
+ const f=await fixture(t);
+ const {upgradeReceiptSources}=await import('../scripts/payment-applied-receipt-schema.mjs');
+ await f.pg.exec(`ALTER TABLE "PaymentAppliedReceipt" DROP CONSTRAINT "PaymentAppliedReceipt_source_check", ADD CONSTRAINT "PaymentAppliedReceipt_source_check" CHECK(source IN ('MANUAL','CAPITAL'))`);
+ await upgradeReceiptSources(f.client);await upgradeReceiptSources(f.client);
+ await f.pg.exec(`INSERT INTO "CreditoAbono"(id,"creditoId") VALUES(402,101)`);
+ for(const [source,file,paymentId,date] of [['WOMPI','wompi-payment-processing',401,'effectivePaymentDate'],['EFECTY','efecty-recaudos',402,'item.paidAt']]){
+  const code=readFileSync(path.join(root,'lib',file+'.ts'),'utf8');
+  assert.ok(code.indexOf('if ('+date+') await enqueuePaymentAppliedReceipt(tx,')>code.indexOf('const created = await tx.creditoAbono.create'));
+  const input={creditId:101,paymentId,source};
+  assert.equal(await enqueuePaymentAppliedReceipt(f.db,input,enabled),true);
+  assert.equal(await enqueuePaymentAppliedReceipt(f.db,input,enabled),false);
+ }
+ assert.equal((await f.pg.query('SELECT id FROM "PaymentAppliedReceipt"')).rows.length,2);
 });

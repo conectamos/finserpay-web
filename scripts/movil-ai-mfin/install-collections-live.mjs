@@ -202,7 +202,9 @@ export async function upgradeRouting(env){
   const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
   if(check.rowCount!==1)throw fail('routing_owner');
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
-  await installRecovery(db)
+  if(env.PAYMENT_APPLIED_RECEIPT_ENABLED!=='true')throw fail('receipt_disabled')
+  const {upgradeReceiptSources}=await import('../payment-applied-receipt-schema.mjs')
+  await upgradeReceiptSources(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }

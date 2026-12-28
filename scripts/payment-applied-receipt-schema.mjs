@@ -2,7 +2,7 @@ export const paymentAppliedReceiptSchemaStatements = [
   `CREATE TABLE IF NOT EXISTS "PaymentAppliedReceipt" (
     id UUID PRIMARY KEY,"paymentId" INTEGER NOT NULL UNIQUE REFERENCES "CreditoAbono"(id) ON DELETE RESTRICT,
     "creditId" INTEGER NOT NULL REFERENCES "Credito"(id) ON DELETE RESTRICT,
-    source TEXT NOT NULL CHECK(source IN ('MANUAL','CAPITAL')),
+    source TEXT NOT NULL CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY')),
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','PREPARING','SENDING','UNKNOWN','ACCEPTED','SENT','DELIVERED','READ','FAILED','BLOCKED')),
     "leaseToken" UUID,"leaseUntil" TIMESTAMPTZ,attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
     "nextAttemptAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,phone TEXT,fingerprint TEXT,wamid TEXT UNIQUE,
@@ -27,4 +27,17 @@ export async function installPaymentAppliedReceiptSchema(client) {
     for (const statement of paymentAppliedReceiptSchemaStatements) await client.query(statement);
     await client.query("COMMIT");
   } catch (error) { await client.query("ROLLBACK"); throw error; }
+}
+
+export async function upgradeReceiptSources(db) {
+ const read=async()=> (await db.query(`SELECT pg_get_expr(conbin,conrelid) AS expr FROM pg_constraint
+ WHERE conrelid='public."PaymentAppliedReceipt"'::regclass AND conname='PaymentAppliedReceipt_source_check' AND contype='c' AND convalidated`)).rows[0]?.expr?.replace(/\s+/g,'')
+ const old="(source=ANY(ARRAY['MANUAL'::text,'CAPITAL'::text]))"
+ const full=old.replace("]",",'WOMPI'::text,'EFECTY'::text]")
+ const expr=await read()
+ if(expr===full)return
+ if(expr!==old)throw Error('receipt_source_drift')
+ await db.query(`ALTER TABLE public."PaymentAppliedReceipt" DROP CONSTRAINT "PaymentAppliedReceipt_source_check",
+ ADD CONSTRAINT "PaymentAppliedReceipt_source_check" CHECK(source IN ('MANUAL','CAPITAL','WOMPI','EFECTY'))`)
+ if(await read()!==full)throw Error('receipt_source_verification')
 }

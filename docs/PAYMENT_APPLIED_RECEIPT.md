@@ -5,8 +5,8 @@ transacción del abono. Incluye pagos ordinarios, cancelaciones anticipadas que
 usan la ruta de abonos y abonos a capital confirmados. Una vista previa o un
 reintento de una operación ya aplicada no genera otra intención.
 
-No importa pagos anteriores, conciliaciones históricas ni pagos de Wompi o
-Efecty. El flujo del botón «YA REALICÉ EL PAGO» continúa siendo independiente;
+También incluye abonos nuevos de Wompi y Efecty con fecha efectiva verificada.
+No importa pagos anteriores ni conciliaciones históricas. El flujo del botón «YA REALICÉ EL PAGO» continúa siendo independiente;
 el cliente puede pedir expresamente otra copia del comprobante.
 
 ## Mensaje y destinatario
