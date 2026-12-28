@@ -116,7 +116,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(row.action_kind!=='balance'){prepared.push(row);continue}
         if(!holder)continue
         const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
-        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'handoff',reply_text:'No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.'});continue}
+        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:'Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.'});continue}
         if(credit.intent!=='balance'){
           const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
           if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}

@@ -202,7 +202,7 @@ export async function upgradeRouting(env){
   const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE",[env[prefix+'SCOPE_REF']]);
   if(check.rowCount!==1)throw fail('routing_owner');
   if(env[prefix+'SARA_EXTENSIONS_ENABLED']!=='true')throw fail('extension_disabled')
-  await installSaraProfile(db)
+  await installRecovery(db)
   await db.query('COMMIT');console.log('collections-routing verified');
  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw fail('routing',state(error))}finally{await db.end()}
 }
@@ -282,4 +282,20 @@ export async function installSaraProfile(db){
  await db.query(before.replace('SELECT CASE WHEN message~',()=>`SELECT CASE WHEN message~'^(quiero |necesito |solicito |me puedes dar |puedo pedir |puedo solicitar )?(una |la )?prorroga( de [12] dias?)?$' OR native_label~'^confirmo prorroga [12] dias? por [0-9]+ el [0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN 'balance'
  WHEN message~`))
  console.log('sara-extension principal verified, interactive login disabled')
+}
+
+// Only public recovery copy. Neither disclosure nor a human queue transition.
+export async function installRecovery(db){
+ const base=(await readFile(new URL('../setup-movil-collections-live.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
+ for(const [name,guard,reply] of [
+  ['reserve',"row.action_kind='balance' AND expected_kind='handoff'","expected_kind='clarification' AND expected_source_digest IS NULL AND expected_reply"],
+  ['start_send',"current_row.action_kind='balance' AND t.action_kind='handoff'","t.action_kind='clarification' AND t.source_digest IS NULL AND o.text"]
+ ]){
+  const i=base.indexOf('CREATE OR REPLACE FUNCTION movil_collections_live.'+name+'(')
+  const sql=base.slice(i,base.indexOf('$$;',i)+3)
+  const prior=await db.query("SELECT prosrc FROM pg_proc WHERE pronamespace='movil_collections_live'::regnamespace AND proname=$1",[name])
+  if(i<0||prior.rows.length!==1||prior.rows[0].prosrc.replaceAll('\r\n','\n')!==sql.split('$$')[1]||sql.split(guard).length!==3)throw fail('recovery_drift')
+  const condition=guard.split(' AND ')[0]+" AND "+reply+"='Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.'"
+  await db.query(sql.replaceAll(guard,()=>condition+' THEN NULL; ELSIF '+guard))
+ }
 }

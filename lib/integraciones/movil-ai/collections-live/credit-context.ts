@@ -20,7 +20,7 @@ const money=(value:unknown):value is number=>typeof value==='number'&&Number.isF
 const positiveId=(value:unknown):value is number=>Number.isSafeInteger(value)&&Number(value)>0
 const states=['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
 const round=(value:number)=>Math.round(value*100)/100
-function unavailable(){return{status:'blocked' as const}}
+function unavailable(reason:string){console.warn("collections-read-blocked",reason);return{status:'blocked' as const}}
 
 /** A short-lived, server-derived holder context for one current exact numeric
  * Meta inbound whose phone and CC match the unique registered identity. The
@@ -64,19 +64,19 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   }
   return {
     async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
-      if(!input.enabled||!ref(owner.scopeRef)||!ref(owner.ownerRevision)||!/^[a-f0-9]{64}$/.test(owner.proofDigest)||!uuid.test(inboundId)||!ref(requestRef))return unavailable()
+      if(!input.enabled||!ref(owner.scopeRef)||!ref(owner.ownerRevision)||!/^[a-f0-9]{64}$/.test(owner.proofDigest)||!uuid.test(inboundId)||!ref(requestRef))return unavailable('context')
       try{
         const bundle=await input.reader.read(owner,inboundId),at=now()
         const fields=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','credits','intent']
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
         if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
           !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
-          (bundle.intent!=='balance'&&bundle.intent!=='receipt'&&bundle.intent!=='paz-y-salvo'))return unavailable()
+          (bundle.intent!=='balance'&&bundle.intent!=='receipt'&&bundle.intent!=='paz-y-salvo'))return unavailable('identity-or-bundle')
         const receivedAt=instant(bundle.receivedAt),ownerObservedAt=instant(bundle.ownerObservedAt),ownerUntil=instant(bundle.validUntil)
-        if(!receivedAt||!ownerObservedAt||!ownerUntil||receivedAt>at.toISOString()||ownerObservedAt>at.toISOString()||ownerUntil<=at.toISOString()||at.getTime()-Date.parse(ownerObservedAt)>120_000)return unavailable()
+        if(!receivedAt||!ownerObservedAt||!ownerUntil||receivedAt>at.toISOString()||ownerObservedAt>at.toISOString()||ownerUntil<=at.toISOString()||at.getTime()-Date.parse(ownerObservedAt)>120_000)return unavailable('freshness')
         const creditos:CreditProjection[]=[]
-        for(const native of bundle.credits){const item=credit(owner,native,at);if(!item)return unavailable();creditos.push(item)}
-        if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable()
+        for(const native of bundle.credits){const item=credit(owner,native,at);if(!item)return unavailable('payment-plan');creditos.push(item)}
+        if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable('ambiguous-plan')
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
         const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))
         const documentRef=opaque(owner,'verified-document-event',JSON.stringify([conversationRef,inboundRef,holderRef]))
@@ -86,7 +86,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
         const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,observedAt,requestRef]))
         return{status:'ready',inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:input.nativeReceiptFlag===true,verified:false}}}
-      }catch{return unavailable()}
+      }catch{return unavailable('read-error')}
     }
   }
 }

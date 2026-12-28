@@ -40,7 +40,7 @@ const decisionType:Record<PublicKind,{type:PublicDecision['type'];reason:string}
 const publicReplies:Record<PublicKind,readonly string[]>={
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?'],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
-  clarification:['Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
+  clarification:['Por seguridad, no pude verificar tu crédito en este chat. Revisa que estés escribiendo desde el número registrado y que la cédula esté correcta. También puedes consultar tus cuotas en https://finserpay.com/clientes.','Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
   'request-document':['Claro, compárteme tu número de cédula para revisar tu crédito.'],
   'payment-help':['Puedes consultar y pagar tu crédito desde la APP FINSER PAY en https://finserpay.com/clientes. Si tienes dudas, dime y te ayudo.'],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
