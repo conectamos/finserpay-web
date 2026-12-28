@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { sample, routeFixture, catalogs, call, postgresAdapter } from "./mass-credit-sadmin-fixture.mjs";
+import { sample, routeFixture, catalogs, call, postgresAdapter, load } from "./mass-credit-sadmin-fixture.mjs";
 import { service, actor, databaseAdapter, prepareServiceFixture } from "./credit-sadmin-service-fixture.mjs";
 
 const emptyDb = { ...catalogs, $queryRawUnsafe: async () => [], credito: { findMany: async () => [] } };
@@ -122,7 +122,7 @@ test("PostgreSQL: CSV and individual creation, listing, atomic failures, replay 
       registrations: before.registrations + 2,
       events: before.events + 2,
     });
-    const saved = await pool.query('SELECT "clienteDocumento", "imei", "contratoSnapshot" AS snapshot FROM "Credito" WHERE "clienteDocumento" = ANY($1::text[]) ORDER BY "clienteDocumento"', rows.map(row => row.cedula));
+    const saved = await pool.query('SELECT "clienteDocumento", "imei", "contratoSnapshot" AS snapshot FROM "Credito" WHERE "clienteDocumento" = ANY($1::text[]) ORDER BY "clienteDocumento"', [rows.map(row => row.cedula)]);
     assert.equal(saved.rows.length, 2);
     for (const [index, row] of saved.rows.entries()) {
       assert.equal(row.imei, rows[index].imei);
@@ -139,10 +139,13 @@ test("PostgreSQL: CSV and individual creation, listing, atomic failures, replay 
     });
   });
   await t.test("individual uses the same endpoint and appears in SADMIN with its number", async () => {
-    const result = await call(route, [sample(3)], commit());
+    const result = await call(route, [sample(3, { plataforma: "IPHONE" })], { ...commit(), inputMode: "single" });
     assert.equal(result.data.created, 1);
     const page = await list({ q: "000-SADMIN-3", status: "created" });
     assert.equal(page.total, 1); assert.equal(page.items[0].clienteDocumento, "900003");
+    const [credit] = (await pool.query('SELECT "contratoSnapshot","equipoMarca" FROM "Credito" WHERE "clienteDocumento"=$1', ["900003"])).rows;
+    assert.equal(credit.contratoSnapshot.equipo.plataforma, "IPHONE");
+    assert.equal(load("lib/ally-payments-core.ts").resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca), "IPHONE");
   });
   await t.test("existing document and existing number reject the complete batch before any insertion", async () => {
     const before = await counts();
