@@ -486,12 +486,14 @@ test("una invalidación confirmada retira las acciones de reenvío y cierra el p
   }) });
   try {
     assert.equal(nodes(ui.tree()).some(n => n.type?.name === "AnalystAucoFaceRestart"), false);
+    assert.ok(button(ui.tree(), aucoControl.aucoTools.capture));
     recheck(ui).props.onClick();
     await ui.flush();
     dialog(ui).onConfirm();
     await ui.flush();
     assert.match(text(ui.tree()), /La solicitud quedó rechazada/);
     assert.equal(recheck(ui), undefined);
+    assert.equal(button(ui.tree(), aucoControl.aucoTools.capture), undefined);
     assert.equal(posts(ui).length, 1);
   } finally { ui.dispose(); }
 });
@@ -514,6 +516,9 @@ test("Gestionar firma comprueba solo la oferta administrativa en alertas faciale
     assert.equal(retry().props.draftId, 19);
     await ui.select(withIssue(20, "REVIEW", "INVALIDATION"));
     assert.equal(retry(), undefined);
+    await ui.choose("capture");
+    assert.equal(retry().props.centralReviewOnly, true);
+    assert.equal(retry().props.draftId, 20);
     await ui.select(withIssue(21, "REVIEW", "ALERT", "SIGNATURE"));
     assert.equal(retry(), undefined);
     await ui.select(withIssue(22, "REVIEW", "CAPTURE_BLOCK"));

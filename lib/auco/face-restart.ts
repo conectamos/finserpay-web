@@ -9,7 +9,7 @@ import { createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
-import { digest, finalFaceNameParts, fingerprint, isInitialWhatsappContact, matchesEmailSignatureDelivery, mixedCaptureBlockKey, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
+import { digest, finalFaceNameParts, fingerprint, isInitialWhatsappContact, matchesEmailSignatureDelivery, mixedCaptureBlockKey, mixedCaptureInvalidationKey, openReceipt, sealReceipt, type Receipt, type Row } from "./record";
 import { confirmOrganization } from "./server";
 
 const reviewWindow = 24 * 60 * 60 * 1000;
@@ -47,6 +47,9 @@ const notices = `(
         w.kind='veriface' AND w.status='BLOCKED' AND w.finished IS TRUE AND w."needsReview"
           AND w."eventKey"=encode(sha256(convert_to(
             '["auco-v1","veriface","'||w."processHash"||'","BLOCKED",true,"",true]', 'UTF8')),'hex') AS mixed_capture,
+        w.kind='veriface' AND w.status='INVALIDATED' AND w.finished IS TRUE AND w."needsReview"
+          AND w."eventKey"=encode(sha256(convert_to(
+            '["auco-v1","veriface","'||w."processHash"||'","INVALIDATED",true,"",true]', 'UTF8')),'hex') AS invalidated_capture,
         w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE AND w."needsReview"
           AND w."eventKey"=encode(sha256(convert_to('finser.auco.manual-face.v1:'||w."processHash",'UTF8')),'hex') AS manual_face,
         w.kind='veriface' AND w.status='VALIDATED' AND w.finished IS TRUE AND w."needsReview"
@@ -60,6 +63,11 @@ const sourceForRestart = `(SELECT CASE
     WHEN p."state"='REVIEW' AND bool_and(approved) THEN 'REVIEW'
     WHEN bool_and(capture_block) THEN 'CAPTURE_BLOCK'
     WHEN count(*)=1 AND bool_and(mixed_capture) THEN 'MIXED_CAPTURE'
+    WHEN p.state='BLOCKED' AND count(*)=2
+      AND count(*) FILTER (WHERE capture_block AND finished IS TRUE)=1
+      AND count(*) FILTER (WHERE invalidated_capture)=1
+      AND max("receivedAt") FILTER (WHERE capture_block AND finished IS TRUE)
+        < min("receivedAt") FILTER (WHERE invalidated_capture) THEN 'INVALIDATED_CAPTURE'
     WHEN bool_and(capture_block OR manual_face OR legacy_manual)
       AND (bool_or(manual_face) OR bool_or(capture_block)) THEN 'CAPTURE_HISTORY'
     END FROM ${notices})`;
@@ -98,11 +106,11 @@ const invitationReasons = {
 };
 type ExpiredRenewal = NonNullable<NonNullable<Receipt["faceRestart"]>["expiredRenewal"]>;
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
-  draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE" | "ADDITIONAL_CAPTURE" | "EXPIRED_RENEWAL" | "MANUAL_MISMATCH"> | null;
+  draftVersion: string; source: Exclude<keyof typeof reasons, "OCR_RECAPTURE" | "ADDITIONAL_CAPTURE" | "EXPIRED_RENEWAL" | "MANUAL_MISMATCH"> | "INVALIDATED_CAPTURE" | null;
   ocrManualKey: string | null; technicalBlockKey: string | null; technicalBlockAt: Date | null; eligible: boolean;
   eligibleAdditional: boolean; incompleteApprovalKey: string | null; incompleteApprovedAt: Date | null;
   firstInvitation: boolean; noNotices: boolean; onlyManualNotices: boolean; faceReservations: number;
-  mixedCaptureAt: Date | null;
+  mixedCaptureAt: Date | null; invalidatedCaptureAt: Date | null;
 };
 const unavailable = (reason = "Esta solicitud no admite una nueva captura de identidad.") =>
   ({ available: false as const, reason });
@@ -157,6 +165,7 @@ async function inspect(id: number, nominalReview = false) {
       (SELECT count(*)=0 FROM ${notices}) AS "noNotices",
       (SELECT COALESCE(bool_and(manual_face),true) FROM ${notices}) AS "onlyManualNotices",
       (SELECT max("receivedAt") FILTER (WHERE mixed_capture) FROM ${notices}) AS "mixedCaptureAt",
+      (SELECT max("receivedAt") FILTER (WHERE invalidated_capture) FROM ${notices}) AS "invalidatedCaptureAt",
       (SELECT max("receivedAt") FILTER (WHERE approved) FROM ${notices}) AS "incompleteApprovedAt"
     FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
     WHERE p."draftId"=$1 AND ${openDraft} AND p."creditoId" IS NULL AND p."docHash" IS NULL
@@ -216,17 +225,26 @@ async function inspect(id: number, nominalReview = false) {
   const api = createAucoCreditClient(keys);
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
     code: prior.face, channel: "whatsapp" as const, phone };
-  if (source==="MIXED_CAPTURE") {
-    const mixedNoticeAt=row.mixedCaptureAt?.getTime();
-    if (!nominalReview || renewing || additional || row.state!=="REVIEW" || !row.firstInvitation || row.faceReservations!==1 ||
+  if (source==="MIXED_CAPTURE" || source==="INVALIDATED_CAPTURE") {
+    const invalidated=source==="INVALIDATED_CAPTURE";
+    const mixedNoticeAt=(invalidated ? row.invalidatedCaptureAt : row.mixedCaptureAt)?.getTime();
+    const blockAt=row.technicalBlockAt?.getTime();
+    if (!nominalReview || renewing || additional || row.state!==(invalidated ? "BLOCKED" : "REVIEW") || !row.firstInvitation || row.faceReservations!==1 ||
         !isInitialWhatsappContact(row,prior) || prior.administrativeFace || prior.destination?.approvedReconciliation ||
         digest("veriface:"+prior.face)!==row.faceHash || mixedNoticeAt===undefined || !Number.isSafeInteger(mixedNoticeAt) ||
         mixedNoticeAt<prior.contactAuthorizedAt || mixedNoticeAt>now || mixedNoticeAt>=priorDeadline) return unavailable();
-    const proof=await api.inspectMixedCaptureRestart(input,prior.contactAuthorizedAt,mixedNoticeAt);
+    if (invalidated && (blockAt===undefined || !Number.isSafeInteger(blockAt) ||
+        blockAt<prior.contactAuthorizedAt || blockAt>=mixedNoticeAt)) return unavailable();
+    const technicalInvalidation=invalidated && blockAt!==undefined
+      ? { blockKey:digest("finser.auco.capture-block.v1:"+row.faceHash+":1"), blockAt } : undefined;
+    const proof=technicalInvalidation
+      ? await api.inspectInvalidatedMixedCaptureRestart(input,prior.contactAuthorizedAt,mixedNoticeAt,technicalInvalidation.blockAt)
+      : await api.inspectMixedCaptureRestart(input,prior.contactAuthorizedAt,mixedNoticeAt);
     if (!proof||!/^[a-f0-9]{64}$/.test(proof)) return unavailable("AUCO no confirmó las capturas fallidas para autorizar un nuevo proceso.");
     return {available:true as const,row,prior,phone,reference,deadline,keys,api,source,recovery:"MIXED_CAPTURE" as const,
       allowAlternatePhone:false,additional:null,expiredRenewal:null,refreshedTerms:null,manualMismatch:null,
-      mixedCapture:{digest:proof,eventKey:mixedCaptureBlockKey(row.faceHash),noticeAt:mixedNoticeAt}};
+      mixedCapture:{digest:proof,eventKey:invalidated ? mixedCaptureInvalidationKey(row.faceHash) : mixedCaptureBlockKey(row.faceHash),
+        noticeAt:mixedNoticeAt, ...(technicalInvalidation ? { technicalInvalidation } : {})}};
   }
   const noticeAt = source==="REVIEW" ? await finalFaceNoticeAt(prisma,row) : null;
   if (renewing) {
@@ -324,7 +342,8 @@ function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additiona
       ...(additional ? [additional.eventKey,additional.firstRestart.ocrManualKey,additional.firstRestart.previousFaceHash] : []),
       ...(expiredRenewal ? [expiredRenewal.reason,expiredRenewal.eventKey ?? null,expiredRenewal.noticeAt ?? null] : []),
       ...(manualMismatch ? [manualMismatch.digest] : []),
-      ...(mixedCapture ? [mixedCapture.digest,mixedCapture.eventKey,mixedCapture.noticeAt] : []),
+      ...(mixedCapture ? [mixedCapture.digest,mixedCapture.eventKey,mixedCapture.noticeAt,
+        ...(mixedCapture.technicalInvalidation ? [mixedCapture.technicalInvalidation] : [])] : []),
       ...(invitation ? [invitation.kind, invitation.digest] : []),
       ...(refreshedTerms ? [refreshedTerms.change] : []),
       ...(allowAlternatePhone ? ["alternate-phone", row.technicalBlockKey] : [])])).digest("hex");
@@ -415,7 +434,7 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
         (!current.allowAlternatePhone || (!row.technicalBlockKey && !manualMismatch && !invitation) || nextPhone === phone)) {
       throw changed();
     }
-    if (!row.sealed || !row.faceHash || (!["CAPTURE_BLOCK", "CAPTURE_HISTORY", "MIXED_CAPTURE"].includes(current.source) &&
+    if (!row.sealed || !row.faceHash || (!["CAPTURE_BLOCK", "CAPTURE_HISTORY", "MIXED_CAPTURE", "INVALIDATED_CAPTURE"].includes(current.source) &&
         await hasAlerts(prisma, row,additional?.firstRestart))) throw changed();
     await confirmOrganization(keys);
     const at = Date.now();
@@ -469,9 +488,14 @@ export async function restartAucoFace(id: number, actorId: number, proof: string
         } else if (await api.inspectManualMismatchRestart(input, prior.contactAuthorizedAt!) !== manualMismatch?.digest) throw changed();
         if (await hasAlerts(prisma, reserved, next.faceRestart)) throw changed();
       }
-      if (mixedCapture && (await api.inspectMixedCaptureRestart({reference,code:prior.face!,name:prior.fullName,
-        documentNumber:prior.documentNumber,channel:"whatsapp",phone},prior.contactAuthorizedAt!,mixedCapture.noticeAt)!==mixedCapture.digest ||
-        await hasAlerts(prisma,reserved,next.faceRestart))) throw changed();
+      if (mixedCapture) {
+        const input={reference,code:prior.face!,name:prior.fullName,documentNumber:prior.documentNumber,
+          channel:"whatsapp" as const,phone};
+        const liveProof=mixedCapture.technicalInvalidation
+          ? await api.inspectInvalidatedMixedCaptureRestart(input,prior.contactAuthorizedAt!,mixedCapture.noticeAt,mixedCapture.technicalInvalidation.blockAt)
+          : await api.inspectMixedCaptureRestart(input,prior.contactAuthorizedAt!,mixedCapture.noticeAt);
+        if (liveProof!==mixedCapture.digest || await hasAlerts(prisma,reserved,next.faceRestart)) throw changed();
+      }
       const { code } = await api.createFace({ reference: nextReference, name: next.fullName,
         documentNumber: next.documentNumber, phone: nextPhone, channel: "whatsapp" });
       const nextHash = digest("veriface:" + code);

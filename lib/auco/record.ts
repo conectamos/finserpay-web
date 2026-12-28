@@ -81,7 +81,10 @@ export type Receipt = {
     previousSealed: string;
     invitation?: { kind: "UNUSED" | "EXPIRED" | "TECHNICAL"; digest: string; reason: string };
     manualMismatch?: { digest: string; reason?: string };
-    mixedCapture?: { digest: string; eventKey: string; noticeAt: number; reason: string };
+    mixedCapture?: {
+      digest: string; eventKey: string; noticeAt: number; reason: string;
+      technicalInvalidation?: { blockKey: string; blockAt: number };
+    };
     expiredRenewal?: {
       reason: "UNUSED" | "TECHNICAL_BLOCK" | "INCOMPLETE";
       eventKey?: string;
@@ -540,6 +543,19 @@ export function mixedCaptureBlockKey(faceHash: string) {
   return digest(JSON.stringify(["auco-v1","veriface",faceHash,"BLOCKED",true,"",true]));
 }
 
+export function mixedCaptureInvalidationKey(faceHash: string) {
+  return digest(JSON.stringify(["auco-v1","veriface",faceHash,"INVALIDATED",true,"",true]));
+}
+
+export function matchesMixedCaptureNotices(faceHash: string, mixed: NonNullable<NonNullable<Receipt["faceRestart"]>["mixedCapture"]>) {
+  const technical = mixed.technicalInvalidation;
+  if (technical === undefined) return mixed.eventKey === mixedCaptureBlockKey(faceHash);
+  if (!technical) return false;
+  return mixed.eventKey === mixedCaptureInvalidationKey(faceHash) &&
+    technical.blockKey === digest("finser.auco.capture-block.v1:" + faceHash + ":1") &&
+    Number.isSafeInteger(technical.blockAt) && technical.blockAt > 0 && technical.blockAt < mixed.noticeAt;
+}
+
 export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
   const restart=receipt.faceRestart, mixed=restart?.mixedCapture, destination=receipt.destination;
   if (!restart||!mixed||!destination||receipt.channel!=="whatsapp"||receipt.folioRedirect||destination.approvedReconciliation||
@@ -548,17 +564,18 @@ export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
       !restart.previousSealed||restart.previousFaceHash===row.faceHash||restart.previousReference===destination.reference||
       !Number.isSafeInteger(restart.actorId)||restart.actorId<=0||restart.at!==receipt.startedAt||restart.at!==receipt.contactAuthorizedAt||
       !Number.isSafeInteger(restart.at)||!Number.isSafeInteger(mixed.noticeAt)||mixed.noticeAt>restart.at||
-      mixed.eventKey!==mixedCaptureBlockKey(restart.previousFaceHash)||!/^[a-f0-9]{64}$/.test(mixed.digest)||
+      !matchesMixedCaptureNotices(restart.previousFaceHash,mixed)||!/^[a-f0-9]{64}$/.test(mixed.digest)||
       typeof mixed.reason!=="string"||mixed.reason.trim()!==mixed.reason||mixed.reason.length<8||mixed.reason.length>500||
       receipt.manualFace||receipt.portalFace||receipt.administrativeFace||receipt.surnameReview||receipt.partialFace||receipt.identityRejection) return false;
   try {
-    const prior=openReceipt({...row,state:"REVIEW",revision:restart.previousRevision,sealed:restart.previousSealed,
+    const prior=openReceipt({...row,state:mixed.technicalInvalidation ? "BLOCKED" : "REVIEW",revision:restart.previousRevision,sealed:restart.previousSealed,
       faceHash:restart.previousFaceHash,docHash:null,ticketHash:null,mobileHash:null});
     return prior.channel==="whatsapp"&&isInitialWhatsappContact(row,prior)&&!prior.faceRestart&&!prior.folioRedirect&&
       !prior.identityAt&&!prior.identityRejection&&!prior.manualFace&&!prior.administrativeFace&&!prior.finalFace&&!prior.portalFace&&
       !prior.surnameReview&&!prior.partialFace&&!prior.original&&!prior.signature&&!prior.signed&&
       Number.isSafeInteger(prior.startedAt)&&!!prior.contactAuthorizedAt&&prior.contactAuthorizedAt>=prior.startedAt&&
-      mixed.noticeAt>=prior.contactAuthorizedAt&&restart.at<prior.startedAt+86_400_000&&
+      mixed.noticeAt>=prior.contactAuthorizedAt&&(!mixed.technicalInvalidation||mixed.technicalInvalidation.blockAt>=prior.contactAuthorizedAt)&&
+      restart.at<prior.startedAt+86_400_000&&
       prior.actorId===receipt.actorId&&prior.fingerprint===receipt.fingerprint&&prior.documentNumber===receipt.documentNumber&&
       prior.fullName===receipt.fullName&&prior.email===receipt.email&&prior.phone===receipt.phone&&
       JSON.stringify(prior.signatureDelivery)===JSON.stringify(receipt.signatureDelivery)&&

@@ -653,6 +653,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
   let expectedIncomplete, incompleteReady, duringAuthorization, clockOffset;
   let expectedExpired, expiredProviderReady, expiredReads;
   let mismatchProof,mixedProof,mixedReads;
+  let invalidatedMixedProof, invalidatedMixedReads, expectedInvalidatedNotices;
   let finalFaceProof;
   let invitation;
   const replacementReason = "El cliente autorizó volver a capturar tras una interrupción.";
@@ -679,6 +680,9 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     mismatchProof = null;
     mixedProof = null;
     mixedReads = 0;
+    invalidatedMixedProof = null;
+    invalidatedMixedReads = 0;
+    expectedInvalidatedNotices = undefined;
     finalFaceProof = null;
     invitation = { kind: "UNUSED", digest: record.digest("invitación sin usar") };
     duringAuthorization = undefined;
@@ -723,6 +727,18 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       assert.equal(contactAt,receipt.contactAuthorizedAt);
       assert.ok(noticeAt>=contactAt);
       return mixedProof;
+    },
+    async inspectInvalidatedMixedCaptureRestart(input, contactAt, noticeAt, blockAt) {
+      assert.ok(expectedInvalidatedNotices);
+      assert.equal(input.code, oldFace);
+      assert.equal(input.phone, receipt.phone);
+      assert.equal(input.documentNumber, receipt.documentNumber);
+      assert.equal(input.name, receipt.fullName);
+      assert.equal(contactAt, receipt.contactAuthorizedAt);
+      assert.equal(noticeAt, expectedInvalidatedNotices.noticeAt);
+      assert.equal(blockAt, expectedInvalidatedNotices.blockAt);
+      invalidatedMixedReads++;
+      return invalidatedMixedProof;
     },
     async inspectManualMismatchRestart(input, contactAt) {
       assert.equal(input.code, oldFace);
@@ -931,6 +947,99 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     await assert.rejects(mixedRestart(offer.proof),error=>error.code==="AUCO_FACE_RESTART_UNCERTAIN");
     assert.equal(calls.length,0);
     const held=await processRow();assert.equal(held.state,"REVIEW");assert.equal(held.faceHash,null);
+    assert.equal(await evidence.aucoFaceLimitReached(prisma,id),true);
+  });
+
+  async function setupInvalidatedCapture({ lone = false, wrongOrder = false, extra = false, definitive = false } = {}) {
+    const before = await setup({}, "BLOCKED");
+    const blockAt = receipt.contactAuthorizedAt + (wrongOrder ? 3_000 : 2_000);
+    const noticeAt = receipt.contactAuthorizedAt + (wrongOrder ? 2_000 : 3_000);
+    const blockKey = record.digest("finser.auco.capture-block.v1:" + before.faceHash + ":1");
+    const noticeKey = record.mixedCaptureInvalidationKey(before.faceHash);
+    if (!lone) await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash",status,finished,"needsReview","receivedAt")
+      VALUES ($1,'veriface',$2,'BLOCKED',true,true,$3)`, [blockKey,before.faceHash,new Date(blockAt)]);
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey","kind","processHash",status,finished,"needsReview","receivedAt")
+      VALUES ($1,'veriface',$2,'INVALIDATED',true,true,$3)`, [noticeKey,before.faceHash,new Date(noticeAt)]);
+    if (extra) await addHistoricalInvalidation(before.faceHash);
+    invalidatedMixedProof = definitive ? null : record.digest("prueba exacta de tres fallos de captura frente y reverso con similitud fallida");
+    expectedInvalidatedNotices = { blockAt, noticeAt };
+    return { before, blockAt, noticeAt, blockKey, noticeKey };
+  }
+
+  await t.test("invalidación técnica mixta autoriza un solo proceso nominal y exige nueva aprobación automática", async () => {
+    const { before, blockAt, noticeAt, blockKey, noticeKey } = await setupInvalidatedCapture();
+    assert.equal((await inspect()).available, false);
+    const offer = await mixedInspect();
+    assert.equal(offer.available, true);
+    assert.equal(offer.review, "MIXED_CAPTURE");
+    assert.equal(offer.allowAlternatePhone, undefined);
+    assert.equal(offer.suffix, receipt.phone.slice(-4));
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    await assert.rejects(mixedRestart(offer.proof,mixedReason,alternatePhone), /solicitud cambió/);
+    assert.equal(calls.length, 0);
+    const results = await Promise.allSettled([mixedRestart(offer.proof),mixedRestart(offer.proof)]);
+    assert.equal(results.filter(item => item.status === "fulfilled").length, 1);
+    assert.equal(calls.length, 1);
+    assert.ok(invalidatedMixedReads >= 3);
+    const fresh = await processRow(), value = record.openReceipt(fresh);
+    assert.equal(fresh.state, "FACE_PENDING");
+    assert.equal(fresh.docHash, null);
+    assert.equal(value.identityAt, undefined);
+    assert.equal(value.finalFace, undefined);
+    assert.equal(value.destination.phone, receipt.phone);
+    assert.equal(value.faceRestart.previousSealed, before.sealed);
+    assert.equal(value.faceRestart.previousFaceHash, before.faceHash);
+    assert.equal(value.faceRestart.mixedCapture.reason, mixedReason);
+    assert.equal(value.faceRestart.mixedCapture.digest, invalidatedMixedProof);
+    assert.equal(value.faceRestart.mixedCapture.eventKey, noticeKey);
+    assert.equal(value.faceRestart.mixedCapture.noticeAt, noticeAt);
+    assert.equal(value.faceRestart.mixedCapture.technicalInvalidation.blockKey, blockKey);
+    assert.equal(value.faceRestart.mixedCapture.technicalInvalidation.blockAt, blockAt);
+    assert.equal(record.matchesMixedCaptureRestart(fresh,value), true);
+    assert.equal(await evidence.hasAlerts(prisma,fresh,value.faceRestart), false);
+    assert.equal((await mixedInspect()).reason, evidence.aucoFaceLimitMessage);
+    const { transition } = await load("auco/flow");
+    const proof = { digest: record.digest("aprobación automática de la segunda captura técnica"), approvedAt: Date.now() };
+    let approvedNoticeAt = null, sent = 0;
+    const pdf = Buffer.from("%PDF-technical-test");
+    const ports = { whatsapp: true, authorize: async()=>{}, alerted: target=>evidence.hasAlerts(prisma,target,value.faceRestart),
+      finalFaceNoticeAt:()=>Promise.resolve(approvedNoticeAt),save:(target,state,data)=>evidence.writeReceipt(prisma,target,state,data),
+      api: { getFace:async()=>assert.fail("No se usa aprobación sin aviso"), createFace:async()=>assert.fail("No se vuelve a crear"),
+        inspectFinalFaceApproval:async(input,contactAt,at,parts,complete)=>{
+          assert.equal(input.code,value.face); assert.equal(input.phone,value.destination.phone);
+          assert.equal(parts,undefined); assert.equal(complete,true); assert.equal(at,approvedNoticeAt); return proof;
+        }, uploadDocument:async()=>{sent++;return {code:"E".repeat(10),signerId:"AA"};} },
+      verify: async()=>assert.fail("Aún no firmado") };
+    const preparedDraft = { ...prepared, render:async()=>({folio:value.snapshot.aucoFolio,fileName:"folio.pdf",bytes:pdf,sha256:record.digest(pdf),position:[]}) };
+    assert.equal((await transition({row:fresh,receipt:value,draft:preparedDraft,action:"refresh",actorId:actor},ports)).state,"FACE_PENDING");
+    assert.equal(sent,0);
+    approvedNoticeAt = proof.approvedAt;
+    await addCleanApproval(fresh,approvedNoticeAt);
+    assert.equal((await transition({row:fresh,receipt:value,draft:preparedDraft,action:"refresh",actorId:actor},ports)).state,"SIGN_PENDING");
+    assert.equal(sent,1);
+    await addHistoricalInvalidation(before.faceHash);
+    assert.equal(await evidence.hasAlerts(prisma,await processRow(),value.faceRestart),true);
+  });
+
+  await t.test("invalidación sin bloqueo previo, orden inválido, alerta extra o prueba técnica negativa no conceden el segundo proceso", async()=>{
+    for (const flags of [{lone:true},{wrongOrder:true},{extra:true},{definitive:true}]) {
+      const { before } = await setupInvalidatedCapture(flags);
+      assert.equal((await mixedInspect()).available,false,JSON.stringify(flags));
+      assert.deepEqual(await processRow(),before);
+      assert.equal(calls.length,0);
+    }
+    const {before}=await setupInvalidatedCapture();
+    let offer=await mixedInspect();
+    assert.equal(offer.available,true);
+    duringAuthorization=()=>addHistoricalInvalidation(before.faceHash);
+    await assert.rejects(mixedRestart(offer.proof),/solicitud cambió/);
+    assert.deepEqual(await processRow(),before);
+    assert.equal(calls.length,0);
+    await setupInvalidatedCapture();
+    offer=await mixedInspect();
+    duringAuthorization=()=>{invalidatedMixedProof=null;};
+    await assert.rejects(mixedRestart(offer.proof),error=>error.code==="AUCO_FACE_RESTART_UNCERTAIN");
+    assert.equal(calls.length,0);
     assert.equal(await evidence.aucoFaceLimitReached(prisma,id),true);
   });
 
