@@ -1,6 +1,10 @@
 // Independently pinned welcome-only upgrade. It cannot rerun historical
 // holder, resident, credit or other financial installation paths.
 if (process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT) {
+  if (process.env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT &&
+      process.env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT === process.env.RAILWAY_GIT_COMMIT_SHA) {
+    throw new Error("AUCO_CAPTURE_RECOVERY_COMPETING_RELEASE");
+  }
   const {upgradeWelcomePlanV3Templates}=await import('./movil-ai-mfin/install-collections-live.mjs');
   await upgradeWelcomePlanV3Templates(process.env);
   process.exit(0);
@@ -9,6 +13,20 @@ if (process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT) {
 // An independent, exact-commit installation of the immutable holder checklist.
 // Historical release pins and the resident native welcome schema remain untouched.
 const holderAuthorizationReleaseCommit = process.env.FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT;
+if (process.env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT) {
+  const { selectsAucoCaptureRecoveryRelease, verifyAucoAdminReviewRelease, verifyAucoCaptureRecoveryPrerequisites } =
+    await import("./verify-auco-admin-review-release.mjs");
+  if (selectsAucoCaptureRecoveryRelease(process.env)) {
+    const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+    await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+    await verifyAucoAdminReviewRelease();
+    const { verifyDataCreditoPercentageAuthorizationRelease } = await import("./ensure-datacredito-percentage-authorization-schema.mjs");
+    await verifyDataCreditoPercentageAuthorizationRelease();
+    await verifyAucoCaptureRecoveryPrerequisites();
+    console.log("Esquemas de AUCO, titular, bienvenida y controles anteriores verificados en modo lectura.");
+    process.exit(0);
+  }
+}
 if (holderAuthorizationReleaseCommit !== undefined) {
   if (!/^[a-f0-9]{40}$/.test(holderAuthorizationReleaseCommit) ||
       holderAuthorizationReleaseCommit !== process.env.RAILWAY_GIT_COMMIT_SHA) {
