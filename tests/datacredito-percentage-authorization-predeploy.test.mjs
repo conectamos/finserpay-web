@@ -327,18 +327,30 @@ test("score range release supersedes prior exact installers and fails closed on 
     FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "d".repeat(40),
     FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "e".repeat(40),
     FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "f".repeat(40),
-    FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "1".repeat(40),
   };
-  const result = run(configured);
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split(/\r?\n/).slice(0, 6), [
-    "claims imported", "claims verified", "auco imported", "auco verified", "requery imported", "requery protection upgraded",
-  ]);
-  assert.match(result.stdout, /Políticas y ejecuciones financieras bloqueadas/);
+  for (const sara of [
+    {},
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "" },
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "1".repeat(40) },
+  ]) {
+    const result = run({ ...configured, ...sara });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/).slice(0, 6), [
+      "claims imported", "claims verified", "auco imported", "auco verified", "requery imported", "requery protection upgraded",
+    ]);
+    assert.match(result.stdout, /Políticas y ejecuciones financieras bloqueadas/);
+  }
   for (const invalid of [
     { FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT: "" }, { RAILWAY_GIT_COMMIT_SHA: "2".repeat(40) },
     { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "bad" }, { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: sha },
-    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "" },
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: sha },
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "bad" },
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: " " },
+    { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "" },
+    { FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT: "" },
+    { FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "" },
+    { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "" },
+    { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: "" },
   ]) {
     const failed = run({ ...configured, ...invalid });
     assert.notEqual(failed.status, 0);

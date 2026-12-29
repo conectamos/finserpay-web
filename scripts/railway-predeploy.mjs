@@ -8,10 +8,12 @@ if (scoreRangeCommit !== undefined) {
     process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT,
     process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT,
     process.env.FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT,
-    process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT,
-    process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT];
+    process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT];
+  // Sara is an independent optional release. An unset or empty pin is inactive.
+  const saraCommit = process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT;
   if (!validCommit(scoreRangeCommit) || scoreRangeCommit !== currentCommit ||
-      !priorCommits.every(commit => validCommit(commit) && commit !== currentCommit)) {
+      !priorCommits.every(commit => validCommit(commit) && commit !== currentCommit) ||
+      (saraCommit && (!validCommit(saraCommit) || saraCommit === currentCommit))) {
     throw new Error("La publicación del rango DataCredito no corresponde al commit autorizado.");
   }
   const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
