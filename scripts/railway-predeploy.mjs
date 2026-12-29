@@ -1,3 +1,22 @@
+// Independently pinned audio release. Installation verifies private audio before
+// dormant schema changes without new worker grants. Once the new application is
+// live, same-commit activation verifies installed state and its distinct synthetic
+// proof before granting only the narrow audio role access.
+if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT) {
+  const {runVoiceReleasePredeploy} = await import('./movil-ai-mfin/verify-audio-transcriber.mjs');
+  const {upgradeVoiceCollections, verifyVoiceCollectionsActivation, activateVoiceCollectionsPermissions} = await import('./movil-ai-mfin/install-collections-live.mjs');
+  const proof = await runVoiceReleasePredeploy(process.env, {
+    install: async env => {
+      const {installSaraEconomicModel} = await import('./movil-ai-mfin/sara-economic-model.mjs');
+      await upgradeVoiceCollections(env, {installModel: installSaraEconomicModel});
+    },
+    verifyActivation: verifyVoiceCollectionsActivation,
+    activatePermissions: activateVoiceCollectionsPermissions
+  });
+  console.log('MOVIL audio private synthetic probe verified', JSON.stringify(proof));
+  process.exit(0);
+}
+
 // Score coverage is an independent release; installing this protection does not
 // publish credit policy revisions or run the previous Sara/financial installers.
 const scoreRangeCommit = process.env.FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT;

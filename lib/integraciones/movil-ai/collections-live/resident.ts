@@ -9,7 +9,7 @@ export function residentCollectionsRuntime(){
   if(!runtime)runtime=createCollectionsLiveRuntime(process.env,()=>{
     const native=createMetaAttentionAdapter()
     return{verifyConnection:()=>native.verifyConnection(),sendText:(input,beforeSend)=>native.sendSaraMenu({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend),
-      uploadMedia:input=>native.uploadMedia(input),sendMedia:(input,beforeSend)=>native.sendMedia({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend)}
+      uploadMedia:input=>native.uploadMedia(input),sendMedia:(input,beforeSend)=>native.sendMedia({...input,lastInboundAt:input.lastInboundAt.toISOString()},beforeSend),downloadMedia:input=>native.downloadMedia(input)}
   })
   return runtime
 }

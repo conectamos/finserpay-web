@@ -619,6 +619,13 @@ test("download checks metadata, auth, magic and hash then supplies local byte ra
   const suffix = await adapter({ fetch: mediaMock().transport }).downloadMedia({ mediaId: "1234567890", range: "bytes=-3" });
   assert.deepEqual(Buffer.from(suffix.bytes), png.subarray(-3));
 });
+test("a caller-specific audio byte bound rejects before the private binary download", async () => {
+  const oversized=mediaMock({metadata:{file_size:4*1024*1024+1}});
+  await assert.rejects(adapter({fetch:oversized.transport}).downloadMedia({mediaId:"1234567890",maxBytes:4*1024*1024}),{code:"UNSUPPORTED_MEDIA"});
+  assert.equal(oversized.requests.length,1);
+  const bounded=await adapter({fetch:mediaMock().transport}).downloadMedia({mediaId:"1234567890",maxBytes:png.length});
+  assert.deepEqual(Buffer.from(bounded.bytes),png);
+});
 test("download reports a missing Meta media object without retrying the scoped metadata read", async () => {
   const metaId = "1234567890";
   for (const [status, code, subcode, expected] of [

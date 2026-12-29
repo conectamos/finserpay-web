@@ -7,6 +7,10 @@ import {saraCreditLookupUnverified} from './public-copy'
 import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
+import {createScopedVoiceStore,createVoiceTranscriptionRunner} from './voice-transcription-runner'
+import {createPrivateVoiceTranscriber} from './voice-transcription-http'
+import {createSaraEconomicModel} from './sara-economic-model'
+import saraEconomicCatalog from './sara-economic-copy.json'
 import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
 
 export const livePath='/api/mfin/collections/live'
@@ -89,7 +93,8 @@ const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
   NOT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
     WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
       AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE')
-      AND NOT (n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document'))) AS no_other_definers`
+      AND NOT ((n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document','sara_model_admit','sara_model_settle'))
+        OR (n.nspname='movil_audio' AND p.proname IN ('discover','claim','check_claim','complete','fail')))) AS no_other_definers`
 type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
 type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
@@ -101,7 +106,7 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
 type FinancialHold='all'|ReadonlySet<string>
 type PendingObservation={pendingCount:number;oldestPendingAt:number|null}
 const oldest=(left:number|null,right:number|null)=>left===null?right:right===null?left:Math.min(left,right)
-type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'
+type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'|'voice-discover'|'voice-store'|'model-admit'|'model-settle'
 type NativeQueryStage='connect'|'role'|'role-rejected'|'transaction'|'statement'|'rollback'
 const approvedSqlStates=['57014','55P03','40P01','40001','42501','42P01','42883','25P02','25006','08001','08003','08006','53300','57P01'] as const
 type NativeSqlState=typeof approvedSqlStates[number]|'unknown'
@@ -109,7 +114,7 @@ function sanitizedSqlState(error:unknown):NativeSqlState{
   const code=error&&typeof error==='object'&&'code' in error?error.code:undefined
   return approvedSqlStates.find(state=>state===code)??'unknown'
 }
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void){
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
   async function query(operation:NativeOperation,sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
     let client:Client|undefined,done=false,stage:NativeQueryStage='connect'
     try{
@@ -119,11 +124,14 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true)){stage='role-rejected';throw unavailable()}
       stage='transaction'
       await client.query(write?'BEGIN':'BEGIN READ ONLY')
+      if(operation==='voice-store')await client.query('SET LOCAL log_parameter_max_length_on_error=0')
       // Candidate selection is latency-sensitive and its large guarded SQL
       // expression can trigger repeated LLVM compilation on PostgreSQL.
       if(purpose==='candidate')await client.query('SET LOCAL jit=off')
       if(learning&&purpose)await client.query("SELECT set_config('finser.sara_learning_mode',$1,true)",[purpose==='candidate'?'copy-v1':'refresh-v1'])
       if(commercial&&purpose==='candidate')await client.query("SELECT set_config('finser.sofia_commercial_mode',$1,true)",['v1'])
+      if(voiceEnabled&&purpose==='candidate')await client.query("SELECT set_config('finser.movil_audio_mode',$1,true)",['owner-test-v1'])
+      if(model&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_model_mode',$1,true)",['v1'])
       stage='statement'
       const rows=(await client.query(sql,params)).rows
       stage='transaction'
@@ -137,6 +145,8 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     }
   }
   const ownerArgs=(owner:OwnerContext)=>[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
+  const model=createSaraEconomicModel({enabled:env.FINSER_MOVIL_SARA_MODEL_ENABLED==='true',apiKey:env.FINSER_MOVIL_SARA_MODEL_API_KEY,
+    limitNanodollars:Number(env.FINSER_MOVIL_SARA_MODEL_DAILY_LIMIT_NANOS),timeoutMs:1800,query:(operation,sql,params)=>query(operation,sql,params,true,'candidate')})
   async function observation(owner:OwnerContext,extensionScan=false){
     return await query(extensionScan?'extension-observe':'observe',extensionScan?'SELECT * FROM movil_collections_live.observe($1,$2,$3) /* extension-preparation */':'SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as NativeRow[]
   }
@@ -196,6 +206,20 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     async receipt(owner,claim){const rows=await query('receipt','SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
   } satisfies LiveSource
   return{...native,
+    modelEnabled:model!==null,
+    async prepareModel(owner:OwnerContext,rows:NativeRow[]){
+      const row=rows.find(r=>saraEconomicCatalog.some(entry=>entry.kind===r.action_kind&&entry.baselines.includes(r.reply_text)))
+      return !!model&&!!row&&await model.prepare(owner,row)
+    },
+    async modelRows(owner:OwnerContext){return observation(owner)},
+    async voiceDiscover(owner:OwnerContext){
+      if(!voiceEnabled)return null
+      const rows=await query('voice-discover','SELECT * FROM movil_audio.discover($1,$2,$3)',ownerArgs(owner),false,'candidate')
+      const row=rows[0] as {inbound_id?:string}|undefined
+      return rows.length===1&&typeof row?.inbound_id==='string'&&/^[0-9a-f-]{36}$/i.test(row.inbound_id)?row.inbound_id:null
+    },
+    voiceStore(owner:OwnerContext,inboundId:string){return createScopedVoiceStore({owner,inboundId,
+      query:async(sql,params)=>({rows:await query('voice-store',sql,params,true,'candidate') as Record<string,unknown>[]})})},
     async confirmedExtensions(owner:OwnerContext){
       const held=new Set<string>()
       if(!extensions||!holder)return{held}
@@ -245,6 +269,17 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   }
   const learningEnabled=env[prefix+'LEARNING_ENABLED']==='true'
   const commercialEnabled=env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true'
+  const voice=(()=>{
+    if(env.FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED!=='true')return null
+    try{
+      const expires=env.FINSER_MOVIL_AUDIO_TEST_EXPIRES_AT
+      if(!utc(expires)||Date.parse(expires)<=clock().getTime()||Date.parse(expires)-clock().getTime()>86400000||!/^573[0-9]{9}$/.test(env.FINSER_MOVIL_AUDIO_TEST_RECIPIENT??''))return null
+      const key=secret(env.FINSER_MOVIL_AUDIO_HMAC_KEY_HEX),jobReferenceKey=secret(env.FINSER_MOVIL_AUDIO_JOB_REFERENCE_KEY_HEX)
+      if(timingSafeEqual(key,jobReferenceKey))return null
+      return {jobReferenceKey,transcribe:createPrivateVoiceTranscriber({endpoint:env.FINSER_MOVIL_AUDIO_ENDPOINT??'',key}),expires}
+    }catch{return null}
+  })()
+  let voiceInFlight:Promise<void>|null=null
   let learningInFlight:Promise<boolean>|null=null
   const nextDiagnostic=new Map<ResidentFailureStage,number>()
   function reportResidentStage(stage:ResidentFailureStage){
@@ -259,14 +294,14 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     if(!residentSource){
       holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock):null
       documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
-      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage)
+      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,env,voice!==null)
     }
     return {config,residentSource}
   }
   const init=()=>{
     const {config,residentSource}=initSource()
     if(!residentProvider)residentProvider=provider()
-    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
+    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
     return {config,executor,residentSource,residentProvider}
   }
   const summary=async(owner:OwnerContext)=>{
@@ -320,6 +355,15 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         return unavailableCycle()
       }
       const context={scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest}
+      if(voice&&!voiceInFlight&&residentProvider.downloadMedia&&clock().getTime()<Date.parse(voice.expires)){
+        // A single bounded test audio never stalls ordinary text dispatch.
+        const download=residentProvider.downloadMedia.bind(residentProvider)
+        voiceInFlight=(async()=>{
+          const inboundId=await residentSource.voiceDiscover(context)
+          if(!inboundId||!residentEnabled())return
+          await createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:voice.jobReferenceKey,store:residentSource.voiceStore(context,inboundId),download,transcribe:voice.transcribe,clock}).tick()
+        })().catch(()=>undefined).finally(()=>{voiceInFlight=null})
+      }
       // Extension preparation may fail independently of ordinary customer replies.
       // Exclude affected financial turns for this cycle. Ordinary replies still
       // use the same owner, source revalidation, reservation and transport.
@@ -333,6 +377,13 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         }catch{financialHold='all'}
         if(financialHold)reportResidentStage('extension-scan-unavailable')
       }
+      if(residentSource.modelEnabled){
+        try{
+          const modelRows=initialRows??await residentSource.modelRows(context)
+          if(await residentSource.prepareModel(context,modelRows))initialRows=undefined
+          else initialRows=modelRows
+        }catch{/* Existing deterministic responses continue. */}
+      }
       stage='dispatch-cycle-unavailable'
       const cycle:{outcome:ResidentObservationOutcome|null;excluded:PendingObservation}={outcome:null,excluded:{pendingCount:0,oldestPendingAt:null}}
       let discovering=true
@@ -344,7 +395,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         discovering=false
         return residentSource.observe(owner,financialHold,rows,reportExcluded)
       }}
-      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
+      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
         onResidentObservation:outcome=>{cycle.outcome=outcome}})
       const counts=await guardedExecutor.tick(context)
       const outcome=cycle.outcome

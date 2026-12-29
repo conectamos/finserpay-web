@@ -82,6 +82,13 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-observe-performance.mjs \
   /app/scripts/movil-ai-mfin/sara-planner-estimates.mjs \
   /app/scripts/movil-ai-mfin/sara-natural-conversation.mjs \
+  /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
+  /app/scripts/movil-ai-mfin/sara-document-context.mjs \
+  /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
+  /app/scripts/movil-ai-mfin/voice-collections-install.mjs \
+  /app/scripts/movil-ai-mfin/voice-collections.sql \
+  /app/scripts/movil-ai-mfin/verify-audio-transcriber.mjs \
+  /app/scripts/movil-ai-mfin/audio-transcriber-probe.wav \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
@@ -255,6 +262,7 @@ COPY --from=builder \
 COPY --from=builder /app/lib/solicitudes-export-schema-statements.json ./lib/solicitudes-export-schema-statements.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json ./lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json ./lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-economic-copy.json ./lib/integraciones/movil-ai/collections-live/sara-economic-copy.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json
 COPY --from=builder /app/scripts/generated/firmaseguro-portal.mjs ./scripts/generated/firmaseguro-portal.mjs
 COPY --from=builder /app/scripts/verify-firmaseguro-portal-runtime.mjs ./scripts/verify-firmaseguro-portal-runtime.mjs

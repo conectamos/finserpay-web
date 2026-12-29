@@ -1,0 +1,62 @@
+[
+  {
+    "descriptor": "hello",
+    "kind": "greeting",
+    "baselines": ["¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Hola! ¿En qué te ayudo hoy con tu crédito?", "¡Hola! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?", "¡Hola! 😊 ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Hola! 😊 Qué gusto saludarte. ¿Cómo puedo ayudarte?", "¡Hola! 😊 Cuéntame, ¿en qué te puedo ayudar hoy?"]
+  },
+  {
+    "descriptor": "morning",
+    "kind": "greeting",
+    "baselines": ["¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenos días! ¿En qué te ayudo hoy con tu crédito?", "¡Buenos días! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?", "¡Buenos días! 😊 ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenos días! 😊 Qué gusto saludarte. ¿Cómo te puedo ayudar?", "¡Buenos días! 😊 Espero que estés muy bien. Cuéntame, ¿cómo puedo ayudarte?"]
+  },
+  {
+    "descriptor": "afternoon",
+    "kind": "greeting",
+    "baselines": ["¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenas tardes! ¿En qué te ayudo hoy con tu crédito?", "¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?", "¡Buenas tardes! 😊 ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenas tardes! 😊 Qué gusto saludarte. ¿Cómo puedo ayudarte?", "¡Buenas tardes! 😊 Espero que estés muy bien. ¿En qué te ayudo?"]
+  },
+  {
+    "descriptor": "evening",
+    "kind": "greeting",
+    "baselines": ["¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Buenas noches! ¿En qué te ayudo hoy con tu crédito?", "¡Buenas noches! Soy Sara, del equipo de FINSER PAY. ¿En qué te ayudo hoy con tu crédito?", "¡Buenas noches! 😊 ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenas noches! 😊 Qué gusto saludarte. ¿Cómo puedo ayudarte?", "¡Buenas noches! 😊 Cuéntame, ¿en qué te ayudo?"]
+  },
+  {
+    "descriptor": "hello_wellness",
+    "kind": "greeting",
+    "baselines": ["¡Hola! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Hola! 😊 Muy bien, gracias por preguntar. ¿Cómo estás? ¿En qué te ayudo?", "¡Hola! 😊 Muy bien, gracias. Espero que tú también. ¿Cómo puedo ayudarte?"]
+  },
+  {
+    "descriptor": "morning_wellness",
+    "kind": "greeting",
+    "baselines": ["¡Buenos días! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenos días! 😊 Muy bien, gracias por preguntar. ¿Cómo te puedo ayudar?", "¡Buenos días! 😊 Muy bien, gracias. Espero que tú también. Cuéntame, ¿en qué te ayudo?"]
+  },
+  {
+    "descriptor": "afternoon_wellness",
+    "kind": "greeting",
+    "baselines": ["¡Buenas tardes! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenas tardes! 😊 Muy bien, gracias por preguntar. ¿Cómo puedo ayudarte?", "¡Buenas tardes! 😊 Muy bien, gracias. Espero que tú también. ¿En qué te ayudo?"]
+  },
+  {
+    "descriptor": "evening_wellness",
+    "kind": "greeting",
+    "baselines": ["¡Buenas noches! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?"],
+    "variants": ["¡Buenas noches! 😊 Muy bien, gracias por preguntar. ¿En qué te ayudo?", "¡Buenas noches! 😊 Muy bien, gracias. Espero que tú también. ¿Cómo puedo ayudarte?"]
+  },
+  {
+    "descriptor": "clarification",
+    "kind": "clarification",
+    "baselines": ["Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?", "Con gusto. ¿Qué quieres revisar primero, tu crédito o un pago?"],
+    "variants": ["Con gusto te ayudo 😊. ¿Me cuentas un poquito más sobre lo que necesitas?", "¡Claro que sí! Cuéntame qué necesitas y lo revisamos."]
+  },
+  {
+    "descriptor": "clarification_again",
+    "kind": "clarification",
+    "baselines": ["¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?", "¡Aquí estoy! ¿Qué dato de tu crédito quieres revisar?"],
+    "variants": ["¡Aquí estoy! 😊 Cuéntame qué necesitas y con gusto te ayudo.", "Sí, te leo. 😊 ¿Qué necesitas revisar?"]
+  }
+]

@@ -3,6 +3,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
+import {saraEconomicVariant} from './sara-economic-model'
 
 export const collectionsLiveSender='+573124085562'
 export const collectionsLiveStyleRevision='finser-cartera-es-co-2026-12-27-v1'
@@ -17,7 +18,7 @@ type NativeReceipt={inbound_id:string;conversation_id:string;outbox_id:string;ex
 export type DocumentPlan={kind:'receipt'|'paz-y-salvo';sourceDigest:string;documentDigest:string;fileName:string;caption:string;render():Promise<Uint8Array>}
 export type LiveSource={observe(owner:OwnerContext):Promise<NativeRow[]>;reserve(owner:OwnerContext,row:NativeRow,claim:Claim):Promise<Reserved|null>;start(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<boolean>;finish(owner:OwnerContext,outboxId:string,leaseToken:string,providerId:string|null,uncertain:boolean):Promise<string>;receipt(owner:OwnerContext,claim:Claim):Promise<NativeReceipt|null>;prepareDocument?(owner:OwnerContext,row:NativeRow,exceptOutbox:string|null):Promise<DocumentPlan|null>;attachDocument?(owner:OwnerContext,outboxId:string,leaseToken:string,documentDigest:string,mediaId:string,fileName:string,size:number,bytesDigest:string):Promise<boolean>}
 type SendBase={recipient:string;attemptId:string;replyToId:string;lastInboundAt:Date;cutoverConfirmed:boolean}
-export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>}
+export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;downloadMedia?:(input:{mediaId:string;maxBytes:number})=>Promise<{bytes:Uint8Array;mimeType:string;status:number}>}
 export type ObserveResult={status:'observed';turns:{authority:Authority;decision:PublicDecision;receivedAt:string}[]}
 export type LiveResult=ObserveResult|{status:'blocked'|'duplicate'|'uncertain'|'accepted'|'delivered'|'read'|'failed';reason?:string;receipt?:{claimRef:string;receiptRef:string;inboundRef:string;actionDigest:string;occurredAt:string;delivery:string;humanQueued:boolean}}
 export type ResidentObservationOutcome={healthy:boolean;pendingCount:number;oldestPendingAt:number|null}
@@ -67,7 +68,20 @@ function decisionFor(row:NativeRow,authority:Authority):PublicDecision{
   const agent=row.action_kind==='sales'?'Sofía':row.action_kind==='balance'||row.action_kind==='document'?'Martín':'Sara'
   return {...metadata,message:row.reply_text,conversationRef:authority.conversationRef,messageRef:authority.inboundRef,liveExecution:false,styleRevision:collectionsLiveStyleRevision,agent}
 }
-type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean}
+const voiceCopies:Partial<Record<PublicKind,readonly string[]>>={
+  sales:[
+    '¡Claro! Para revisar la cuota inicial del iPhone 13, ¿qué capacidad de almacenamiento prefieres?',
+    '¡Claro! Te ayudo a consultar la cuota inicial del equipo. ¿En qué ciudad estás?',
+    'Con gusto te ayudo con la cuota inicial del equipo. ¿Qué versión o capacidad estás buscando?',
+    'Soy Sofía, de ventas. ¿Qué marca o modelo de celular estás buscando?',
+  ],
+  clarification:[
+    'Recibí tu audio, pero no lo pude entender con claridad. ¿Puedes escribir tu consulta?',
+    'Te escuché. ¿Me confirmas qué necesitas para ayudarte mejor?',
+    'Entendí tu consulta. Para revisar un crédito, recibo o prórroga de forma segura, escribe tu solicitud y continúa con la verificación del chat.',
+  ],
+}
+type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean;voiceEnabled?:boolean;modelEnabled?:boolean}
 // The database regenerates this reply from the active catalog row when it
 // reserves a turn and immediately before the POST. This check limits its form.
 const iphoneVariant=/^(iPhone (?:[6-9]|1[0-9])(?: (?:Pro Max|Pro|Plus|mini))?)(?: de (?:32|64|128|256|512|1024) GB| de [12] TB)?(?: CPO| nuevo| de exhibición)?$/
@@ -104,6 +118,8 @@ function validRow(row:NativeRow,now:Date,options:RoutingOptions){
       row.action_kind==='document'?sha(row.source_digest)&&sha(row.document_digest)&&publicReplies.document.includes(row.reply_text):
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
         publicReplies[row.action_kind].includes(row.reply_text)||
+        options.voiceEnabled===true&&voiceCopies[row.action_kind]?.includes(row.reply_text)===true||
+        options.modelEnabled===true&&saraEconomicVariant(row.action_kind,row.reply_text)||
         row.action_kind==='sales'&&validCommercialPrice(row.reply_text)||
         options.learningEnabled===true&&['greeting','clarification','request-document','payment-help'].includes(row.action_kind)&&
           learningCatalog.some(entry=>entry.kind===row.action_kind&&entry.alternative===row.reply_text&&publicReplies[row.action_kind].includes(entry.baseline))))

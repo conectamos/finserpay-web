@@ -58,6 +58,7 @@ export async function testLearningContention(db,openWorker,scope) {
     try {
       await (await import('./sofia-commercial-routing-fixture.mjs')).testSofiaRouting(db,{scopeRef:scope.scopeRef,ownerRevision:'TEST-LEARNING-NATIVE',proofDigest:'a'.repeat(64)})
     } finally { await db.query('ROLLBACK') }
+    await (await import('./sara-economic-native-fixture.mjs')).testEconomicModelContention(db,a,b,scope)
   } finally {
     await a.end()
     if(b)await b.end()

@@ -431,6 +431,132 @@ export async function upgradeSaraNaturalConversation(env=process.env) {
  }finally{await db.end()}
 }
 
+function voiceRelease(env,active){
+ const sha=env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT;
+ const recipient=env.FINSER_MOVIL_AUDIO_TEST_RECIPIENT,expiresAt=env.FINSER_MOVIL_AUDIO_TEST_EXPIRES_AT;
+ const keys=[env.FINSER_MOVIL_AUDIO_HMAC_KEY_HEX,env.FINSER_MOVIL_AUDIO_JOB_REFERENCE_KEY_HEX,env[prefix+'REFERENCE_KEY_HEX']];
+ if(!/^[a-f0-9]{40}$/.test(sha??'')||sha!==env.RAILWAY_GIT_COMMIT_SHA||env.FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED!==(active?'true':'false')||
+    env.FINSER_MOVIL_SARA_MODEL_ENABLED!=='false'||!/^573[0-9]{9}$/.test(recipient??'')||!utc(expiresAt)||Date.parse(expiresAt)<=Date.now()||Date.parse(expiresAt)-Date.now()>86400000||
+    keys.some(key=>!/^[a-f0-9]{64}$/.test(key??'')||/^0+$/.test(key))||new Set(keys).size!==keys.length||env.FINSER_MOVIL_AUDIO_ENDPOINT!=='http://movil-ai-audio.railway.internal:8080/v1/transcribe'||
+    env[prefix+'ENABLED']!=='true'||env[prefix+'RESIDENT_ENABLED']!=='true'||env[prefix+'DISPATCHER']!=='finser-resident'||
+    env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true'||env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true'||
+    env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848')throw fail('voice_release');
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('voice_ca');
+ return {owner,cfg,recipient,expiresAt,scopeRef:env[prefix+'SCOPE_REF']};
+}
+
+// The incumbent 2b1 worker must retain its original exact permissions.
+export async function verifyVoiceResidentBoundary(db,audioGranted){
+ const expected=rolePlans[0][2],audio=['discover','claim','check_claim','complete','fail'];
+ const row=(await db.query(`SELECT
+  (SELECT NOT(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_roles WHERE rolname=$1) AS restricted,
+  NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
+   AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE')
+   AND NOT ((n.nspname='movil_collections_live' AND p.proname=ANY($2::text[])) OR ($3::boolean AND n.nspname='movil_audio' AND p.proname=ANY($4::text[])))) AS no_other_definers,
+  NOT EXISTS(SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=$1) AS no_memberships,
+  NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f')
+   AND (has_table_privilege($1,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege($1,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
+  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create`,[rolePlans[0][1],expected,audioGranted,audio])).rows[0];
+ if(!row||Object.values(row).some(value=>value!==true))throw fail('voice_resident_boundary');
+}
+
+/** One owner-controlled installation; no consent, message or enabled runtime is seeded. */
+export async function upgradeVoiceCollections(env=process.env,{installModel}={}){
+ const {owner,cfg,recipient,expiresAt,scopeRef}=voiceRelease(env,false);
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await withRoutingLockRetry(db,async run=>{
+   await run('voice_owner',async()=>{
+    const result=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[scopeRef]);
+    if(result.rowCount!==1)throw fail('voice_owner');
+   });
+   await run('voice_install',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL jit=off");
+    await verifyVoiceResidentBoundary(db,false);
+    const {installSaraPaymentIntentRecovery}=await import('./sara-payment-intent-recovery.mjs');
+    await installSaraPaymentIntentRecovery(db);
+    const {installSaraDocumentContext}=await import('./sara-document-context.mjs');
+    await installSaraDocumentContext(db);
+    const {installVoiceCollections}=await import('./voice-collections-install.mjs');
+    await installVoiceCollections(db,{scopeRef,recipient,expiresAt});
+    if(installModel)await installModel(db);
+    await verifyVoiceResidentBoundary(db,false);
+   });
+  });
+  console.log('voice owner-test schema verified, runtime disabled');
+ }finally{await db.end()}
+}
+
+async function verifyVoiceActivationState(db,{recipient,expiresAt,scopeRef},lock=false){
+ const logging=(await db.query(`SELECT current_setting('log_parameter_max_length')='0' OR
+   (current_setting('log_statement')='none' AND current_setting('log_min_duration_statement')='-1'
+     AND current_setting('log_min_duration_sample')='-1' AND current_setting('log_transaction_sample_rate')='0') AS safe`)).rows[0];
+ if(logging?.safe!==true)throw fail('voice_transcript_logging');
+ const result=await db.query(`SELECT g.recipient_key,g.expires_at,g.approved,
+    NOT EXISTS(SELECT FROM movil_audio.job) AS no_jobs,NOT EXISTS(SELECT FROM movil_audio.consent) AS no_consents
+    FROM movil_audio.gate g JOIN movil_collections_live.control c ON c.scope_ref=g.scope_ref AND c.owner_revision=g.owner_revision AND c.proof_digest=g.proof_digest
+    WHERE g.scope_ref=$1 AND c.mode='live' AND c.conflict_at IS NULL AND g.expires_at>clock_timestamp()${lock?' FOR UPDATE OF g,c NOWAIT':''}`,[scopeRef]);
+ const row=result.rows[0];
+ if(result.rows.length!==1||row.recipient_key!==recipient||new Date(row.expires_at).toISOString()!==expiresAt||['approved','no_jobs','no_consents'].some(key=>row[key]!==true))throw fail('voice_activation_state');
+ if(lock){
+  // A fresh statement snapshot after acquiring the gate/owner locks also
+  // excludes a claimant that committed just before the lock was obtained.
+  const empty=(await db.query('SELECT NOT EXISTS(SELECT FROM movil_audio.job) AND NOT EXISTS(SELECT FROM movil_audio.consent) AS empty')).rows[0];
+  if(empty?.empty!==true)throw fail('voice_activation_state');
+ }
+ const voice=await import('./voice-collections-install.mjs');
+ await voice.verifyVoiceCollections(db,{access:'either'});
+ const access=await voice.verifyVoiceWorkerAccess(db);
+ await verifyVoiceResidentBoundary(db,access==='active');
+ await (await import('./sara-payment-intent-recovery.mjs')).verifySaraPaymentIntentRecovery(db);
+ await (await import('./sara-document-context.mjs')).verifySaraDocumentContext(db);
+ await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
+ return access;
+}
+
+/** Same revision configuration activation: current owner, role, pin and schema proof only. */
+export async function verifyVoiceCollectionsActivation(env=process.env){
+ const {owner,cfg,recipient,expiresAt,scopeRef}=voiceRelease(env,true);
+ const db=new pg.Client(connection(owner,cfg.ca));
+ const runtime=new pg.Client(connection(cfg.url,cfg.ca));
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await db.query('BEGIN READ ONLY');
+  await verifyVoiceActivationState(db,{recipient,expiresAt,scopeRef});
+  await db.query('COMMIT');
+  await runtime.connect();await roleVerified(runtime,rolePlans[0][1]);
+  console.log('voice owner-test activation verified, no customer operations');
+ }finally{await runtime.end().catch(()=>undefined);await db.end()}
+}
+
+/** The proof-first predeploy calls this only after the new dormant app has
+ * been installed and verified. No schema, role, consent or message is added. */
+export async function activateVoiceCollectionsAccessInTransaction(db,approval){
+ await verifyVoiceActivationState(db,approval,true);
+ const voice=await import('./voice-collections-install.mjs');
+ await voice.grantVoiceCollectionsAccess(db);
+ await voice.verifyVoiceCollections(db,{access:'active'});
+ await verifyVoiceResidentBoundary(db,true);
+ await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
+}
+
+export async function activateVoiceCollectionsPermissions(env=process.env){
+ const {owner,cfg,recipient,expiresAt,scopeRef}=voiceRelease(env,true);
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await withRoutingLockRetry(db,async run=>{
+   await run('voice_activation_permissions',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL jit=off");
+    await activateVoiceCollectionsAccessInTransaction(db,{recipient,expiresAt,scopeRef});
+   });
+  });
+  console.log('voice worker permissions verified; five restricted functions, no model access');
+ }finally{await db.end()}
+}
+
 async function upgradeSupport(db,candidate,base){
  const identity=(await readFile(new URL('../setup-movil-collections-identity-read.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
  function extract(name,src=base){

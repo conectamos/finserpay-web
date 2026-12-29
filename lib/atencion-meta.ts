@@ -4,6 +4,7 @@ import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
 import { saraNaturalGreetings } from "./integraciones/movil-ai/collections-live/public-copy";
 import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
+import saraEconomicCatalog from "./integraciones/movil-ai/collections-live/sara-economic-copy.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
 import { isMetaBusinessUserId, isMetaRecipient, metaRecipientPhone } from "./atencion-meta-identity";
@@ -681,7 +682,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     const text=input.text;
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
-    const menuBody=saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
+    const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
     const extensionLabels=saraExtensionLabels(menuBody);
     if(!extensionLabels.length&&(menuBody.includes("Ya revisé tu información")||menuBody.includes("Cuéntame, ¿qué necesitas")||
       (saraNaturalGreetings as readonly string[]).includes(menuBody))){
@@ -753,11 +754,14 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     if (input.fileName !== undefined && (input.kind !== "document" || !fileName(input.fileName) || !MIME[metadata.mimeType].extensions.includes(input.fileName.split(".").pop()?.toLowerCase() || ""))) fail("INVALID_MEDIA_NAME", "El nombre del archivo no es válido.");
     return send(input, { type: input.kind, [input.kind]: { id: input.mediaId, ...(input.caption ? { caption: input.caption } : {}), ...(input.fileName ? { filename: input.fileName } : {}) } }, beforeSend);
   }
-  async function downloadMedia(input: { mediaId: string; range?: string | null }): Promise<MetaMediaDownload> {
+  async function downloadMedia(input: { mediaId: string; range?: string | null; maxBytes?: number }): Promise<MetaMediaDownload> {
     const cfg = config();
     if (input.range != null && (input.range.length > 100 || !/^bytes=(?:\d+-\d*|-\d+)$/.test(input.range))) fail("INVALID_RANGE", "El rango solicitado no es válido.", 416);
     let metadata = await mediaMetadata(input.mediaId, true);
-    const fetchBinary = () => request(metadata.url, { method: "GET", headers: { Authorization: `Bearer ${cfg.token}` } }, metadata.size);
+    const fetchBinary = () => {
+      if (input.maxBytes !== undefined && (!Number.isSafeInteger(input.maxBytes) || input.maxBytes < 1 || metadata.size > input.maxBytes)) fail("UNSUPPORTED_MEDIA", "El archivo excede el límite autorizado.", 415);
+      return request(metadata.url, { method: "GET", headers: { Authorization: `Bearer ${cfg.token}` } }, metadata.size);
+    };
     let download: Awaited<ReturnType<typeof fetchBinary>>;
     try {
       download = await fetchBinary();

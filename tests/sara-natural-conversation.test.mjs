@@ -10,6 +10,9 @@ import {installSaraPlannerEstimates} from '../scripts/movil-ai-mfin/sara-planner
 import {installSaraNaturalConversation} from '../scripts/movil-ai-mfin/sara-natural-conversation.mjs'
 import {validateSofiaCommercialCopy} from '../scripts/movil-ai-mfin/sara-commercial-routing.mjs'
 import {recovery as oldRecovery} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
+import {installSaraEconomicModel,verifySaraEconomicModel,saraEconomicCatalog} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
+import {installSaraPaymentIntentRecovery,verifySaraPaymentIntentRecovery} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
+import {payment as officialPayment} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
 
 const owner=['MCOL-S-'+'1'.repeat(32),'OWNER-REV-0001','a'.repeat(64)]
 const phone='1162059967000416',waba='2148284059050848'
@@ -67,6 +70,179 @@ async function database(){
     return db
   }catch(error){await db.close();throw error}
 }
+
+test('dormant model preserves incumbent 2b1 worker definer allowlist and cannot execute model functions',async()=>{
+  const db=await database()
+  try{
+    const q=async(sql,args=[])=>(await db.query(sql,args)).rows
+    const oldAllowlist=async()=>{
+      await db.query('SET ROLE movil_collections_live_worker')
+      try{
+        return (await q(`SELECT NOT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+          WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
+            AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE')
+            AND NOT (n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document'))) AS ok`))[0].ok
+      }finally{await db.query('RESET ROLE')}
+    }
+    await installSaraNaturalConversation(db)
+    assert.equal(await oldAllowlist(),true)
+    await installSaraEconomicModel(db)
+    await installSaraEconomicModel(db)
+    assert.equal(await verifySaraEconomicModel(db),true)
+    await assert.rejects(verifySaraEconomicModel(db,{grantRuntime:true}),/Model function controls/)
+    await assert.rejects(installSaraEconomicModel(db,{grantRuntime:true}),/Model function controls/)
+    assert.equal(await oldAllowlist(),true)
+    const conv=randomUUID(),message=randomUUID(),wamid='wamid.'+message,contact='573000000098'
+    await q(`INSERT INTO public."AttentionConversation"(id,channel,"metaManaged",phone,status,mode,version)
+      VALUES($1,'whatsapp',true,$2,'pending','ai',1)`,[conv,'+'+contact])
+    await q('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[conv,phone,waba,contact])
+    await q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,"sentAt")
+      VALUES($1,$2,'meta:'||$3,'inbound',$4,$3,'Hola cómo estás buen día',clock_timestamp())`,[message,conv,wamid,phone])
+    await q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2`,[message,conv])
+    await db.query('COMMIT')
+    await db.query('BEGIN READ ONLY')
+    try{assert.equal(await verifySaraEconomicModel(db),true)}finally{await db.query('ROLLBACK')}
+    await db.query('SET ROLE movil_collections_live_worker')
+    try{
+      const [row]=await q('SELECT * FROM movil_collections_live.observe($1,$2,$3)',owner)
+      assert.equal(row.reply_text,greeting)
+      assert.equal(row.inbound_id,message)
+      await q("SELECT set_config('finser.sara_model_mode','v1',false)")
+      await assert.rejects(q('SELECT * FROM movil_collections_live.sara_model_admit($1,$2,$3,$4,1,$5,$6::bigint)',
+        [...owner,message,'morning_wellness',1000000000]),{code:'42501'})
+      await assert.rejects(q('SELECT movil_collections_live.sara_model_settle($1,$2,$3,$4,0,$5)',
+        [...owner,randomUUID(),'a']),{code:'42501'})
+      await assert.rejects(q('SELECT * FROM movil_collections_model.attempt'),{code:'42501'})
+    }finally{await db.query('RESET ROLE')}
+    const [ledger]=await q('SELECT count(*)::int n FROM movil_collections_model.attempt')
+    assert.equal(ledger.n,0)
+  }finally{await db.close()}
+})
+
+test('singular greetings and explicit future payments recover on the native route without changing completed payment or protected intents',async()=>{
+  const db=await database()
+  try{
+    const q=async(sql,args=[])=>(await db.query(sql,args)).rows
+    await installSaraNaturalConversation(db)
+    const policy=async(text,attachment=null)=>(await q('SELECT * FROM movil_collections_live.policy($1,$2::jsonb)',[text,attachment]))[0]
+    const protectedInputs=[
+      ['Ya realicé el pago',null],['No enviar mensajes',null],['¿Cuánto debo de mi cuota?',null],
+      ['Necesito una prórroga',null],['Quiero mi recibo',null],['Voy a pagar cuota',{type:'image'}],
+      ['Ya pagué la cuota',null],['Registraron mi pago',null],['Hola buenas tarde quiero un asesor humano',null],
+      ['Voy a pagar cuota, ¿cuánto debo?',null],['Hola buenas tarde necesito saber mi saldo',null],
+    ]
+    const before=[]
+    for(const [text,attachment] of protectedInputs)before.push(await policy(text,attachment===null?null:JSON.stringify(attachment)))
+    assert.equal((await policy('Hola buenas tarde')).action_kind,'clarification')
+    assert.equal((await policy('Voy a pagar cuota')).action_kind,'clarification')
+    await installSaraPaymentIntentRecovery(db)
+    await installSaraPaymentIntentRecovery(db)
+    assert.equal(await verifySaraPaymentIntentRecovery(db),true)
+    const after=[]
+    for(const [text,attachment] of protectedInputs)after.push(await policy(text,attachment===null?null:JSON.stringify(attachment)))
+    assert.deepEqual(after,before)
+    for(const [text,expected] of [
+      ['Hola buenas tarde','¡Buenas tardes! 😊 ¿En qué puedo ayudarte hoy?'],
+      ['Buenas tarde Sara cómo estás','¡Buenas tardes! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?'],
+      ['Hola buena noche','¡Buenas noches! 😊 ¿En qué puedo ayudarte hoy?'],
+    ])assert.deepEqual(await policy(text),{action_kind:'greeting',reply_text:expected})
+    for(const text of ['Voy a pagar cuota','Voy a pagar mi cuota','Hola buenas tarde voy a pagar la cuota','Quiero pagar cuota mañana','Voy a realizar el pago de mi cuota'])
+      assert.deepEqual(await policy(text),{action_kind:'payment-help',reply_text:officialPayment},text)
+    for(const [text,kind,body] of [
+      ['Hola buenas tarde','greeting','¡Buenas tardes! 😊 ¿En qué puedo ayudarte hoy?'],
+      ['Voy a pagar cuota','payment-help',officialPayment],
+    ]){
+      const conv=randomUUID(),message=randomUUID(),contact='573000000099',wamid='wamid.'+message
+      await q(`INSERT INTO public."AttentionConversation"(id,channel,"metaManaged",phone,status,mode,version)
+        VALUES($1,'whatsapp',true,$2,'pending','ai',1)`,[conv,'+'+contact])
+      await q('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[conv,phone,waba,contact])
+      await q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,"sentAt")
+        VALUES($1,$2,'meta:'||$3,'inbound',$4,$3,$5,clock_timestamp())`,[message,conv,wamid,phone,text])
+      await q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2`,[message,conv])
+      const [candidate]=await q('SELECT * FROM movil_collections_live.candidate($1,$2,$3,$4)',[...owner,message])
+      assert.deepEqual([candidate.action_kind,candidate.reply_text],[kind,body])
+      const reserve=copy=>q('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+        [...owner,message,1,'RECOVERY-'+message,'d'.repeat(64),kind,copy])
+      assert.deepEqual(await reserve('Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'),[])
+      const [reserved]=await reserve(body)
+      assert.equal(reserved.result,'reserved')
+      assert.equal((await q('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...owner,reserved.outbox_id,reserved.lease_token]))[0].ok,true)
+    }
+  }finally{await db.close()}
+})
+
+test('economic model uses only durable scoped native public variants through reserve and start, with strict budget and replay guards',async()=>{
+  const db=await database()
+  try{
+    const q=async(sql,args=[])=>(await db.query(sql,args)).rows
+    await installSaraNaturalConversation(db)
+    await installSaraEconomicModel(db,{grantRuntime:true})
+    await installSaraEconomicModel(db,{grantRuntime:true})
+    const catalog=await saraEconomicCatalog()
+    const entry=catalog.find(item=>item.descriptor==='morning_wellness')
+    async function inbound(text,attachment=null){
+      const conv=randomUUID(),message=randomUUID(),contact='573000000099',wamid='wamid.'+message
+      await q(`INSERT INTO public."AttentionConversation"(id,channel,"metaManaged",phone,status,mode,version)
+        VALUES($1,'whatsapp',true,$2,'pending','ai',1)`,[conv,'+'+contact])
+      await q(`INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)`,[conv,phone,waba,contact])
+      await q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,"sentAt",attachment)
+        VALUES($1,$2,'meta:'||$3,'inbound',$4,$3,$5,clock_timestamp(),$6::jsonb)`,[message,conv,wamid,phone,text,JSON.stringify(attachment)])
+      await q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1),version=version+1 WHERE id=$2`,[message,conv])
+      return {conv,message,wamid}
+    }
+    const candidate=async(row)=>(await q('SELECT * FROM movil_collections_live.candidate($1,$2,$3,$4)',[...owner,row.message]))[0]
+    const mode=value=>q("SELECT set_config('finser.sara_model_mode',$1,true)",[value])
+    const cap=7296000
+    const admit=async(row,descriptor='morning_wellness',budget=cap,proof=owner[2])=>q(
+      'SELECT * FROM movil_collections_live.sara_model_admit($1,$2,$3,$4,$5,$6,$7::bigint)',
+      [owner[0],owner[1],proof,row.message,2,descriptor,budget])
+    const settle=async(reservation,actual,choice)=>(await q(
+      'SELECT movil_collections_live.sara_model_settle($1,$2,$3,$4,$5::bigint,$6) AS chosen',
+      [...owner,reservation,actual,choice]))[0].chosen
+    const first=await inbound('Hola cómo estás buen día')
+    assert.equal((await candidate(first)).reply_text,entry.baselines[0])
+    assert.deepEqual(await admit(first),[])
+    await mode('v1')
+    assert.deepEqual(await admit(first,'clarification'),[])
+    assert.deepEqual(await admit(first,'morning_wellness',cap,'0'.repeat(64)),[])
+    assert.deepEqual(await admit(await inbound('¿Cuánto debo?')) ,[])
+    assert.deepEqual(await admit(await inbound('Hola cómo estás buen día',{kind:'audio'})),[])
+    const [one]=await admit(first)
+    assert.ok(one.reservation_ref)
+    assert.deepEqual(await admit(first),[])
+    assert.equal((await candidate(first)).reply_text,entry.baselines[0])
+    assert.equal(await settle(one.reservation_ref,210000,'a'),true)
+    assert.equal(await settle(one.reservation_ref,0,'b'),false)
+    assert.equal((await candidate(first)).reply_text,entry.variants[0])
+    const reserve=async(text)=>q('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9)',[
+      ...owner,first.message,2,'MODEL-'+first.message,'d'.repeat(64),'greeting',text])
+    assert.deepEqual(await reserve(entry.variants[1]),[])
+    assert.deepEqual(await reserve(entry.baselines[0]),[])
+    const [out]=await reserve(entry.variants[0])
+    assert.equal(out.result,'reserved')
+    await mode('')
+    assert.equal((await q('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...owner,out.outbox_id,out.lease_token]))[0].ok,true)
+    await mode('v1')
+    const second=await inbound('Hola cómo estás buen día')
+    assert.deepEqual(await admit(second,'morning_wellness',1000000000),[])
+    const [two]=await admit(second)
+    assert.ok(two.reservation_ref)
+    assert.equal(await settle(two.reservation_ref,null,null),false)
+    assert.deepEqual(await admit(second),[])
+    assert.equal((await candidate(second)).reply_text,entry.baselines[0])
+    assert.deepEqual(await admit(await inbound('Hola cómo estás buen día')),[])
+    const [ledger]=await q('SELECT spent_nanos::text,reserved_nanos::text,limit_nanos::text FROM movil_collections_model.daily_budget')
+    assert.deepEqual(ledger,{spent_nanos:'3858000',reserved_nanos:'0',limit_nanos:'7296000'})
+    const attempts=await q('SELECT native_digest,state,chosen FROM movil_collections_model.attempt ORDER BY state')
+    assert.equal(attempts.length,2)
+    assert.ok(attempts.every(item=>/^[a-f0-9]{64}$/.test(item.native_digest)))
+    assert.deepEqual(attempts.map(({state,chosen})=>({state,chosen})),[{state:'settled',chosen:'a'},{state:'uncertain',chosen:null}])
+    const [acl]=await q(`SELECT has_table_privilege('movil_collections_live_worker','movil_collections_model.attempt','SELECT,INSERT,UPDATE,DELETE') AS table_access,
+      has_function_privilege('movil_collections_live_worker','movil_collections_live.sara_model_admit(text,text,text,uuid,int,text,bigint)','EXECUTE') AS admit,
+      has_function_privilege('movil_collections_control_writer','movil_collections_live.sara_model_admit(text,text,text,uuid,int,text,bigint)','EXECUTE') AS control_access`)
+    assert.deepEqual(acl,{table_access:false,admit:true,control_access:false})
+  }finally{await db.close()}
+})
 
 test('natural greetings, real-contact intent and unmatched identity use the intended actor and preserve existing guards',async()=>{
   const db=await database()
