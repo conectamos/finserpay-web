@@ -15,14 +15,18 @@ RUN mkdir /artifacts \
        --output /artifacts/ggml-base-q8_0.bin \
     && echo 'c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9  /artifacts/ggml-base-q8_0.bin' | sha256sum --check \
     && cp /src/whisper/LICENSE /artifacts/whisper-license.txt
+RUN curl --fail --silent --show-error --location --retry 2 --proto '=https' --tlsv1.2 \
+       'https://huggingface.co/ggerganov/whisper.cpp/resolve/0b364b566045a405be7225ee1e415a073e04da77/ggml-small-q5_1.bin' \
+       --output /artifacts/ggml-small-q5_1.bin \
+    && echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  /artifacts/ggml-small-q5_1.bin' | sha256sum --check
 
 FROM node:24.14.1-bookworm-slim@sha256:b506e7321f176aae77317f99d67a24b272c1f09f1d10f1761f2773447d8da26c AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /artifacts/ /opt/whisper/
-RUN node -e "const fs=require('node:fs'),crypto=require('node:crypto'); const h=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'); fs.writeFileSync('/opt/whisper/manifest.json',JSON.stringify({cliSha256:h('/opt/whisper/whisper-cli'),ffmpegSha256:h('/usr/bin/ffmpeg'),modelSha256:h('/opt/whisper/ggml-base-q8_0.bin')}))" \
+RUN node -e "const fs=require('node:fs'),crypto=require('node:crypto'); const h=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'); fs.writeFileSync('/opt/whisper/manifest.json',JSON.stringify({cliSha256:h('/opt/whisper/whisper-cli'),ffmpegSha256:h('/usr/bin/ffmpeg'),modelSha256:h('/opt/whisper/ggml-base-q8_0.bin'),qualityModelSha256:h('/opt/whisper/ggml-small-q5_1.bin')}))" \
     && chmod 0555 /opt/whisper /opt/whisper/whisper-cli \
-    && chmod 0444 /opt/whisper/manifest.json /opt/whisper/ggml-base-q8_0.bin /opt/whisper/whisper-license.txt \
+    && chmod 0444 /opt/whisper/manifest.json /opt/whisper/ggml-base-q8_0.bin /opt/whisper/ggml-small-q5_1.bin /opt/whisper/whisper-license.txt \
     && /opt/whisper/whisper-cli --help >/dev/null 2>&1 \
     && /usr/bin/ffmpeg -version >/dev/null \
     && mkdir -p /data /tmp/movil-audio \

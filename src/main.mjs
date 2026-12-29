@@ -1,5 +1,5 @@
 import { readFile, realpath, stat, chmod } from 'node:fs/promises'
-import { createWhisperCpuProvider, MODEL_SHA, verifiedFile } from './transcriber.mjs'
+import { createWhisperCpuProvider, MODEL_SHA, QUALITY_MODEL_SHA, verifiedFile } from './transcriber.mjs'
 import { openLedger } from './ledger.mjs'
 import { createAudioServer } from './server.mjs'
 import { assertUnprivilegedRuntime } from './bootstrap.mjs'
@@ -8,6 +8,7 @@ await assertUnprivilegedRuntime()
 
 const CLI = '/opt/whisper/whisper-cli'
 const MODEL = '/opt/whisper/ggml-base-q8_0.bin'
+const QUALITY_MODEL = '/opt/whisper/ggml-small-q5_1.bin'
 const FFMPEG = '/usr/bin/ffmpeg'
 const LEDGER = '/data/audio-ledger.sqlite'
 const hashPattern = /^[a-f0-9]{64}$/
@@ -26,11 +27,13 @@ if (enabled) {
         (process.env.MOVIL_AUDIO_LEDGER_PATH ?? LEDGER) !== LEDGER) throw new Error('Invalid service config')
     stage = 'ENGINE_MANIFEST'
     const manifest = JSON.parse(await readFile('/opt/whisper/manifest.json', 'utf8'))
-    if (!hashPattern.test(manifest.cliSha256 ?? '') || !hashPattern.test(manifest.ffmpegSha256 ?? '') || manifest.modelSha256 !== MODEL_SHA) {
+    if (!hashPattern.test(manifest.cliSha256 ?? '') || !hashPattern.test(manifest.ffmpegSha256 ?? '') ||
+        manifest.modelSha256 !== MODEL_SHA || manifest.qualityModelSha256 !== QUALITY_MODEL_SHA) {
       throw new Error('Invalid engine manifest')
     }
     stage = 'ENGINE_INTEGRITY'
-    await Promise.all([verifiedFile(CLI, manifest.cliSha256), verifiedFile(FFMPEG, manifest.ffmpegSha256), verifiedFile(MODEL, MODEL_SHA)])
+    await Promise.all([verifiedFile(CLI, manifest.cliSha256), verifiedFile(FFMPEG, manifest.ffmpegSha256), verifiedFile(MODEL, MODEL_SHA),
+      verifiedFile(QUALITY_MODEL, QUALITY_MODEL_SHA)])
     stage = 'VOLUME_ACCESS'
     if (await realpath('/data') !== '/data' || !(await stat('/data')).isDirectory()) throw new Error('Invalid ledger directory')
     process.umask(0o077)
@@ -40,7 +43,7 @@ if (enabled) {
     await chmod(LEDGER, 0o600)
     ledger.maintain()
     stage = 'PROVIDER'
-    provider = createWhisperCpuProvider({ cliPath: CLI, cliSha256: manifest.cliSha256, modelPath: MODEL,
+    provider = createWhisperCpuProvider({ cliPath: CLI, cliSha256: manifest.cliSha256, modelPath: MODEL, qualityModelPath: QUALITY_MODEL,
       ffmpegPath: FFMPEG, ffmpegSha256: manifest.ffmpegSha256, tempRoot: '/tmp/movil-audio' })
   } catch {
     // Keep the service unavailable on invalid keys, volume or executable integrity.

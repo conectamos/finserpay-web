@@ -1,6 +1,6 @@
 import { createServer } from 'node:http'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { AUDIO_LIMITS, ENGINE_VERSION, normalizeSpanish, validateAudio } from './transcriber.mjs'
+import { AUDIO_LIMITS, ENGINE_VERSION, QUALITY_ENGINE_VERSION, normalizeSpanish, validateAudio } from './transcriber.mjs'
 
 const ROUTE = '/v1/transcribe'
 const TIMESTAMP_WINDOW = 60_000
@@ -57,10 +57,10 @@ async function readBody(req, length) {
 function normalizeResult(result, audio) {
   if (result?.status === 'transcribed') {
     const transcript = normalizeSpanish(result.transcript)
-    if (transcript && result.language === 'es' && result.engineVersion === ENGINE_VERSION &&
+    if (transcript && result.language === 'es' && [ENGINE_VERSION, QUALITY_ENGINE_VERSION].includes(result.engineVersion) &&
         result.durationMs === Math.round(audio.durationMs) && Number.isFinite(result.meanTokenProbability) &&
         result.meanTokenProbability >= 0.80 && result.meanTokenProbability <= 1) {
-      return { status: 'transcribed', language: 'es', engineVersion: ENGINE_VERSION, durationMs: result.durationMs,
+      return { status: 'transcribed', language: 'es', engineVersion: result.engineVersion, durationMs: result.durationMs,
         transcript, meanTokenProbability: result.meanTokenProbability }
     }
   }

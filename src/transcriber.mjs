@@ -8,6 +8,8 @@ import {promisify} from 'node:util'
 export const AUDIO_LIMITS = Object.freeze({bytes:4*1024*1024, durationMs:30_000, minimumMs:200, timeoutMs:30_000, transcriptChars:1600})
 export const ENGINE_VERSION = 'whisper.cpp/v1.8.3/base-q8_0'
 export const MODEL_SHA = 'c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9'
+export const QUALITY_ENGINE_VERSION = 'whisper.cpp/v1.8.3/small-q5_1'
+export const QUALITY_MODEL_SHA = 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'
 const execFileAsync = promisify(execFile)
 const sha256 = value => createHash('sha256').update(value).digest('hex')
 const hashPattern = /^[a-f0-9]{64}$/i
@@ -150,8 +152,8 @@ export function normalizeSpanish(value) {
 
 // Internal heuristic, not proof that spoken details are correct. A doubtful
 // transcription must remain held for clarification, especially in finance.
-export function parseWhisperTranscript(raw,durationMs) {
-  if(!raw||raw.result?.language!=='es'||raw.model?.type!=='base'||raw.model?.multilingual!==true||
+function inspectWhisperTranscript(raw,durationMs,modelType) {
+  if(!raw||raw.result?.language!=='es'||raw.model?.type!==modelType||raw.model?.multilingual!==true||
     !Array.isArray(raw.transcription)||raw.transcription.length<1||raw.transcription.length>100)return null
   const phrases=[]
   const probabilities=[]
@@ -172,10 +174,28 @@ export function parseWhisperTranscript(raw,durationMs) {
   if(probabilities.length<1||probabilities.length>2000)return null
   const mean=probabilities.reduce((sum,p)=>sum+p,0)/probabilities.length
   const fractionLow=probabilities.filter(p=>p<0.25).length/probabilities.length
-  if(mean<0.80||fractionLow>0.20)return null
   const transcript=normalizeSpanish(phrases.join(' '))
   if(!transcript)return null
-  return {transcript,meanTokenProbability:Math.round(mean*1000)/1000}
+  return {transcript,meanTokenProbability:Math.round(mean*1000)/1000,accepted:mean>=0.80&&fractionLow<=0.20}
+}
+
+export function parseWhisperTranscript(raw,durationMs,modelType='base') {
+  if(modelType!=='base'&&modelType!=='small')return null
+  const parsed=inspectWhisperTranscript(raw,durationMs,modelType)
+  if(!parsed?.accepted)return null
+  return {transcript:parsed.transcript,meanTokenProbability:parsed.meanTokenProbability}
+}
+
+/** Retry a well-formed but uncertain base transcription with a stronger
+ * local model. Do not use a prompt or change either confidence threshold.
+ * Invalid model output is held rather than selecting another interpretation. */
+export async function transcribeWhisperCandidates({decode,durationMs}) {
+  const primary=inspectWhisperTranscript(await decode('base'),durationMs,'base')
+  if(!primary)return null
+  const parsed=primary.accepted?primary:inspectWhisperTranscript(await decode('small'),durationMs,'small')
+  if(!parsed?.accepted)return null
+  return {transcript:parsed.transcript,meanTokenProbability:parsed.meanTokenProbability,
+    engineVersion:primary.accepted?ENGINE_VERSION:QUALITY_ENGINE_VERSION}
 }
 
 async function digestFile(path) {
@@ -200,7 +220,7 @@ async function runTool(bin,args,{cwd,timeout}) {
   await execFileAsync(bin,args,{cwd,timeout,killSignal:'SIGKILL',maxBuffer:256*1024,windowsHide:true,shell:false,env:childEnv(bin),encoding:'utf8'})
 }
 
-export function createWhisperCpuProvider({cliPath,cliSha256,modelPath,ffmpegPath,ffmpegSha256,tempRoot,runner=runTool,timeoutMs=AUDIO_LIMITS.timeoutMs}) {
+export function createWhisperCpuProvider({cliPath,cliSha256,modelPath,qualityModelPath,ffmpegPath,ffmpegSha256,tempRoot,runner=runTool,timeoutMs=AUDIO_LIMITS.timeoutMs}) {
   if(!isAbsolute(tempRoot)||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>AUDIO_LIMITS.timeoutMs)throw new Error('Invalid transcriber configuration')
   return {async transcribe(input){
     let root,dir
@@ -231,19 +251,20 @@ export function createWhisperCpuProvider({cliPath,cliSha256,modelPath,ffmpegPath
         const decodedInfo=parseWav(decoded)
         if(!decodedInfo.audible||Math.abs(decodedInfo.durationMs-audio.durationMs)>100||decodedInfo.durationMs>AUDIO_LIMITS.durationMs)return failure('uncertain')
       }
-      const prefix=join(dir,'result')
-      const decodingBudget=remaining()
-      if(decodingBudget===0)return failure('timeout')
-      await runner(cli,['-m',model,'-f',wav,'-l','es','-ng','-t','2','-ojf','-of',prefix],{cwd:dir,timeout:decodingBudget})
+      const parsed=await transcribeWhisperCandidates({durationMs:audio.durationMs,decode:async modelType=>{
+        const selected=modelType==='base'?model:await verifiedFile(qualityModelPath,QUALITY_MODEL_SHA)
+        const prefix=join(dir,'result-'+modelType)
+        const decodingBudget=remaining()
+        if(decodingBudget===0)return null
+        await runner(cli,['-m',selected,'-f',wav,'-l','es','-ng','-t','2','-ojf','-of',prefix],{cwd:dir,timeout:decodingBudget})
+        const output=prefix+'.json'
+        const size=await stat(output).catch(()=>null)
+        if(!size?.isFile()||size.size>512*1024)return null
+        try{return JSON.parse(await readFile(output,'utf8'))}catch{return null}
+      }})
       if(remaining()===0)return failure('timeout')
-      const output=prefix+'.json'
-      const size=await stat(output).catch(()=>null)
-      if(!size?.isFile()||size.size>512*1024)return failure('uncertain')
-      let raw
-      try{raw=JSON.parse(await readFile(output,'utf8'))}catch{return failure('uncertain')}
-      const parsed=parseWhisperTranscript(raw,audio.durationMs)
       if(!parsed)return failure('uncertain')
-      return {status:'transcribed',language:'es',engineVersion:ENGINE_VERSION,durationMs:Math.round(audio.durationMs),...parsed}
+      return {status:'transcribed',language:'es',durationMs:Math.round(audio.durationMs),...parsed}
     } catch(error) {
       if(error instanceof InvalidAudio)return failure('uncertain')
       if(error?.killed||error?.code==='ETIMEDOUT'||remaining()===0)return failure('timeout')

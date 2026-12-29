@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { openLedger } from '../src/ledger.mjs'
 import { createAudioServer, requestSignature, responseSignature } from '../src/server.mjs'
-import { AUDIO_LIMITS, ENGINE_VERSION, validateAudio } from '../src/transcriber.mjs'
+import { AUDIO_LIMITS, ENGINE_VERSION, QUALITY_ENGINE_VERSION, parseWhisperTranscript, transcribeWhisperCandidates, validateAudio } from '../src/transcriber.mjs'
 
 const key = randomBytes(32)
 const ledgerKey = randomBytes(32)
@@ -67,6 +67,58 @@ function checkOgg(bytes) {
 
 const result = { status: 'transcribed', language: 'es', engineVersion: ENGINE_VERSION,
   durationMs: 1000, transcript: fixturePhrase, meanTokenProbability: 0.93 }
+
+function whisperResult(modelType, text, probabilities, language = 'es') {
+  return { model: { type: modelType, multilingual: true }, result: { language },
+    transcription: [{ text, offsets: { from: 0, to: 1000 },
+      tokens: probabilities.map((p, id) => ({ id, text: 'palabra', p })) }] }
+}
+
+test('quality fallback uses the stronger local model only for uncertain valid Spanish output', async () => {
+  const calls = []
+  const decode = responses => async type => { calls.push(type); return responses[type] }
+  const high = whisperResult('base', 'Quiero un iPhone 13.', [0.89, 0.91])
+  const weak = whisperResult('base', 'Ahí fue un 13.', [0.61, 0.69])
+  const improved = whisperResult('small', 'iPhone 13, por favor.', [0.82, 0.90])
+  assert.deepEqual(await transcribeWhisperCandidates({ durationMs: 1000, decode: decode({ base: high }) }),
+    { transcript: 'Quiero un iPhone 13.', meanTokenProbability: 0.9, engineVersion: ENGINE_VERSION })
+  assert.deepEqual(calls.splice(0), ['base'])
+  assert.deepEqual(await transcribeWhisperCandidates({ durationMs: 1000, decode: decode({ base: weak, small: improved }) }),
+    { transcript: improved.transcription[0].text, meanTokenProbability: 0.86, engineVersion: QUALITY_ENGINE_VERSION })
+  assert.deepEqual(calls.splice(0), ['base', 'small'])
+  assert.equal(await transcribeWhisperCandidates({ durationMs: 1000, decode: decode({ base: weak,
+    small: whisperResult('small', 'Quiero pagar.', [0.77, 0.80]) }) }), null)
+  assert.deepEqual(calls.splice(0), ['base', 'small'])
+  for (const invalid of [null, whisperResult('small', 'iPhone.', [0.91]),
+    whisperResult('base', 'English.', [0.91], 'en'), whisperResult('base', '[inaudible]', [0.91])]) {
+    assert.equal(await transcribeWhisperCandidates({ durationMs: 1000, decode: decode({ base: invalid, small: improved }) }), null)
+    assert.deepEqual(calls.splice(0), ['base'])
+  }
+  assert.equal(parseWhisperTranscript(whisperResult('small', 'Frase.', [0.24, 1, 1, 1]), 1000, 'small'), null)
+  assert.equal(parseWhisperTranscript(improved, 1000), null)
+})
+
+test('signed quality result reports the true allowlisted version and replays identically', async t => {
+  let engine = QUALITY_ENGINE_VERSION
+  let confidence = 0.91
+  const lab = await setup(t, { provider: async () => ({ ...result, engineVersion: engine, meanTokenProbability: confidence }) })
+  const p = packet({ ref: job('quality-model') })
+  const first = await post(lab.url, p)
+  assert.equal(first.status, 200); assert.equal(first.value.engineVersion, QUALITY_ENGINE_VERSION); verify(first, p)
+  engine = 'whisper.cpp/v1.8.3/unapproved'
+  const invalid = packet({ ref: job('unknown-model') })
+  const held = await post(lab.url, invalid)
+  assert.equal(held.status, 422); assert.equal(held.value.reason, 'uncertain'); verify(held, invalid)
+  engine = QUALITY_ENGINE_VERSION; confidence = 0.79
+  const low = packet({ ref: job('uncertain-model') })
+  const lowHeld = await post(lab.url, low)
+  assert.equal(lowHeld.status, 422); verify(lowHeld, low)
+  const replay = await post(await lab.restart(), p)
+  assert.equal(replay.status, 200); assert.equal(replay.value.engineVersion, QUALITY_ENGINE_VERSION)
+  assert.deepEqual(replay.value, { ...first.value, replayed: true }); verify(replay, p)
+  assert.equal(lab.calls(), 3)
+})
+
 async function listen(server) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   return `http://127.0.0.1:${server.address().port}`
