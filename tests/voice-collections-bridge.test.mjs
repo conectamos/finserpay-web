@@ -87,8 +87,8 @@ async function discover(f){
   return (await scoped(f.db,'movil_collections_live_worker')('SELECT * FROM movil_audio.discover($1,$2,$3)',f.ownerArgs)).rows
 }
 
-async function previousFallbackFixture({priorJob=true}={}){
-  const f=await setup({dormantModel:true,...(priorJob?{}:{sha256:''})})
+async function previousFallbackFixture({priorJob=true,legacyLookupCopy=false}={}){
+  const f=await setup({dormantModel:true,legacyLookupCopy,...(priorJob?{}:{sha256:''})})
   if(priorJob)await assignToHumanQueue(f,25)
   await repairActiveVoice(f)
   if(priorJob)assert.equal(await f.runner(transcript,Buffer.from('invalid synthetic media')).tick(),'held')
@@ -182,8 +182,8 @@ test('exact owner retry can occupy the first slot if no prior job was created',a
   }finally{await f.db.close()}
 })
 
-test('Dapta upgrade after active exact voice retry rebinds only the candidate manifest and preserves the voice route',async()=>{
- const f=await previousFallbackFixture({priorJob:false})
+test('Dapta upgrade and credit lookup correction preserve exact voice retry, commercial continuity and permissions',async()=>{
+ const f=await previousFallbackFixture({priorJob:false,legacyLookupCopy:true})
  try{
   const retry=await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')
   const economic=await import('../scripts/movil-ai-mfin/sara-economic-model.mjs')
@@ -210,6 +210,38 @@ test('Dapta upgrade after active exact voice retry rebinds only the candidate ma
   await release.verifyVoiceOwnerRetryBoundary(f.db)
   await retry.verifyRetrySchema(f.db)
   assert.deepEqual(await manifest(),after)
+  const {installSaraCreditLookupCopy,installSaraHistoricalCreditRead}=await import('../scripts/movil-ai-mfin/sara-natural-conversation.mjs')
+  const snapshot=async()=>(await f.db.query(`SELECT p.oid::regprocedure::text AS signature,p.prosrc AS body,p.proowner::text AS owner,p.proacl::text AS acl,
+    p.procost AS cost,p.prorows AS estimate,p.provolatile AS volatility,p.prosecdef AS definer,p.proconfig::text AS config
+    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname IN ('movil_collections_live','movil_audio','movil_collections_identity','movil_collections_model') ORDER BY p.oid`)).rows
+  const beforeLookup=await snapshot()
+  const jobs=await f.count('movil_audio.job'),consents=await f.count('movil_audio.consent'),authority=await f.count('movil_audio.owner_retry_authority')
+  const daptaAttempts=await f.count('movil_collections_model.dapta_attempt')
+  const previous='No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'
+  const {saraCreditLookupUnverified:current}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+  assert.equal(beforeLookup.filter(row=>row.body.includes(previous)).length,3)
+  await retryTransaction(f,installSaraCreditLookupCopy)
+  await retryTransaction(f,installSaraCreditLookupCopy)
+  assert.deepEqual(await snapshot(),beforeLookup.map(row=>({...row,body:row.body.replaceAll(previous,current)})))
+  await f.db.query('ALTER TABLE public."Credito" ADD COLUMN "equalityService" text, ADD COLUMN "contratoSnapshot" jsonb')
+  const beforeHistorical=await snapshot()
+  await retryTransaction(f,installSaraHistoricalCreditRead)
+  await retryTransaction(f,installSaraHistoricalCreditRead)
+  const afterHistorical=await snapshot()
+  assert.deepEqual(afterHistorical.filter((item,index)=>item.body!==beforeHistorical[index].body).map(item=>item.signature),
+    ['movil_collections_identity.read_bundle(text,text,text,uuid,uuid)'])
+  assert.deepEqual(afterHistorical.map(({body,...metadata})=>metadata),beforeHistorical.map(({body,...metadata})=>metadata))
+  await retry.verifyRetrySchema(f.db)
+  await economic.verifySaraDaptaModel(f.db,{access:'active'})
+  await commercial.verifySofiaDaptaContinuity(f.db)
+  await release.verifyVoiceResidentBoundary(f.db,true,true)
+  assert.deepEqual((await manifest()).filter((item,index)=>item.function_sha!==after[index].function_sha).map(item=>item.signature),
+    ['movil_audio.native_candidate(text,text,text,uuid,uuid)','movil_collections_live.start_send(text,text,text,uuid,uuid)'])
+  assert.equal(await f.count('movil_audio.job'),jobs)
+  assert.equal(await f.count('movil_audio.consent'),consents)
+  assert.equal(await f.count('movil_audio.owner_retry_authority'),authority)
+  assert.equal(await f.count('movil_collections_model.dapta_attempt'),daptaAttempts)
   assert.deepEqual(await discover(f),[{inbound_id:f.targetId}])
   const runner=createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:Buffer.alloc(32,9),store:createScopedVoiceStore({query:scoped(f.db,'movil_collections_live_worker'),owner:f.owner,inboundId:f.targetId}),
     async download(){return {bytes,mimeType:'audio/ogg',status:200}},async transcribe(){return{text:transcript,confidence:.9,durationMs:6000}}})

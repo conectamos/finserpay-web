@@ -68,7 +68,7 @@ test('off, unsafe URLs, invalid credit caps and unrelated or private rows do not
   const model=createSaraDaptaModel(cfg)
   for(const changes of [{action_kind:'sales'},{action_kind:'document'},{action_kind:'payment-help'},{action_kind:'balance'},{action_kind:'handoff'},
     {source_digest:'a'.repeat(64)},{document_digest:'b'.repeat(64)},{reply_text:'Mi cédula es 1234567890'},
-    {action_kind:'clarification',reply_text:'No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'}])assert.equal(await model.prepare(owner,{...native,...changes}),false)
+    {action_kind:'clarification',reply_text:'Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'}])assert.equal(await model.prepare(owner,{...native,...changes}),false)
   assert.equal(queries,0)
 })
 

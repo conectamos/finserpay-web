@@ -18,7 +18,7 @@ const owner=['MCOL-S-'+'1'.repeat(32),'OWNER-REV-0001','a'.repeat(64)]
 const phone='1162059967000416',waba='2148284059050848'
 const copies=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json',import.meta.url),'utf8'))
 const greeting='¡Buenos días! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?'
-const unconfirmed='No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'
+const unconfirmed='Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
 
 test('Dapta Sofía continuity recognizes only delivered ledger-bound commercial questions and keeps native prices',async()=>{
   const db=await database()
@@ -583,6 +583,8 @@ test('five exact self-service titles keep public payment guidance separate from 
       assert.equal(await bundle(),null)
       assert.equal(await sourceDigest(),null)
       assert.deepEqual(await reserve('balance','Saldo de prueba inventado','a'.repeat(64)),[])
+      assert.deepEqual(await reserve('clarification',unconfirmed,'a'.repeat(64)),[])
+      await deliver('clarification',unconfirmed)
     }
     // Existing additional-contact permission is not a receipt permission or
     // an extension permission. The new title must use the same guard.

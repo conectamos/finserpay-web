@@ -46,13 +46,19 @@ test("Sara recovery predeploy requires an exact live resident release and offici
 test("Natural dialogue release requires its own exact selector and existing commercial authority", () => {
   const { FINSER_SARA_RECOVERY_RELEASE_COMMIT: _recovery, ...base } = approved;
   const natural = { ...base, FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: exact,
-    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "true" };
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "true",
+    FINSER_MOVIL_SARA_DAPTA_ENABLED: "true", FINSER_MOVIL_SARA_MODEL_ENABLED: "false" };
   assert.doesNotThrow(() => validateSaraNaturalConversationRelease(natural));
   for (const change of [
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "b".repeat(40) },
     { FINSER_SARA_RECOVERY_RELEASE_COMMIT: exact },
     { FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID: "11111111-1111-4111-8111-111111111111" },
     { FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "false" },
+    { FINSER_MOVIL_SARA_DAPTA_ENABLED: "false" },
+    { FINSER_MOVIL_SARA_MODEL_ENABLED: "true" },
+    { FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT: "d".repeat(40) },
+    { FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE: "activate" },
+    { FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT: exact },
     { FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT: exact },
     { FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT: exact },
     { FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED: "false" },

@@ -192,7 +192,8 @@ test('a completed lookup that cannot verify a credit sends the neutral reply onc
  assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
  assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+saraCreditLookupUnverified])
- assert.doesNotMatch(f.messages[0],/efecty|bancolombia|bre-b|https?:\/\/|medio de pago/i)
+ assert.doesNotMatch(f.messages[0],/efecty|bancolombia|bre-b|medio de pago/i)
+ assert.deepEqual(f.messages[0].match(/https?:\/\/[^\s]+/g),['https://finserpay.com/clientes.'])
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
 })
 

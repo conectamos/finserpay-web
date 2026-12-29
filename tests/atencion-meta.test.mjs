@@ -858,7 +858,8 @@ test("explicit legacy two-choice payment prompt retains reply buttons",async()=>
 
 test("Sara does not add payment buttons after a credit lookup without confirmed authorization",async()=>{
  const {saraCreditLookupUnverified,saraPublicRecovery,saraPublicMenu,saraPaymentHelp}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
- assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota|https?:\/\//);
+ assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota/);
+ assert.deepEqual(saraCreditLookupUnverified.match(/https?:\/\/[^\s]+/g),['https://finserpay.com/clientes.']);
  for(const body of [saraCreditLookupUnverified,saraPublicRecovery,saraPublicMenu,saraPaymentHelp]){
    const mock=transportMock();let claimed=0;
    const text='*Sara · FINSER PAY:*\n'+body;

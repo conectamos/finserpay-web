@@ -154,8 +154,9 @@ test('Sara accepts the public payment and extension replies without a credit sou
 
 test('an unconfirmed credit lookup accepts only the neutral response without financial evidence',async()=>{
   const {saraCreditLookupUnverified}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
-  assert.equal(saraCreditLookupUnverified,'No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?');
-  assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota|https?:\/\//);
+  assert.equal(saraCreditLookupUnverified,'Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.');
+  assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota|otra entidad|revisar el número/i);
+  assert.deepEqual(saraCreditLookupUnverified.match(/https?:\/\/[^\s]+/g),['https://finserpay.com/clientes.']);
   let row={...native,action_kind:'clarification',reply_text:saraCreditLookupUnverified};
   const source={observe:async()=>[row],prepareDocument:()=>assert.fail('No document permitted.'),receipt:()=>assert.fail('No receipt lookup permitted.')};
   const service=createCollectionsLiveExecutor({enabled:true,learningEnabled:true,source,provider:{verifyConnection:()=>assert.fail('Observation cannot call provider.')},referenceKey:Buffer.alloc(32,4),clock:()=>now});

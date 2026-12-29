@@ -44,11 +44,16 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
   function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean):CreditProjection|null{
     const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
+    const historicalImport=!!value&&typeof value==='object'&&'historicalImport' in value
+    if(historicalImport){
+      if(!balance||deviceRequested||value.historicalImport!==true)return null
+      fields.push('historicalImport')
+    }
     if(balance&&value&&typeof value==='object'&&Object.hasOwn(value,'payoffTerms'))fields.push('payoffTerms')
     if(deviceRequested)fields.push('deviceLock')
     if(!exact(value,fields)||
       !positiveId(value.id)||typeof value.folio!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(value.folio)||
-      typeof value.estado!=='string'||!states.includes(value.estado.trim().toUpperCase())||!money(value.montoCredito)||!money(value.valorCuota)||
+      typeof value.estado!=='string'||(historicalImport?value.estado.trim().toUpperCase()!=='GENERADO':!states.includes(value.estado.trim().toUpperCase()))||!money(value.montoCredito)||!money(value.valorCuota)||
       typeof value.frecuenciaPago!=='string'||!['QUINCENAL','MENSUAL','SEMANAL','CATORCENAL'].includes(value.frecuenciaPago)||!Array.isArray(value.abonos))return null
     const nextDue=dateOnly(value.fechaProximoPago),firstDue=value.fechaPrimerPago===null?nextDue:dateOnly(value.fechaPrimerPago)
     if(value.fechaProximoPago!==null&&!nextDue)return null
@@ -131,6 +136,11 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         if(!receivedAt||!ownerObservedAt||!ownerUntil||receivedAt>at.toISOString()||ownerObservedAt>at.toISOString()||ownerUntil<=at.toISOString()||at.getTime()-Date.parse(ownerObservedAt)>120_000)return unavailable('freshness')
         const creditos:CreditProjection[]=[]
         if(deviceRequested&&(grantRef!==null||bundle.intent!=='balance'))return unavailable('contact-authorization')
+        const historicalRead=bundle.credits.some(value=>!!value&&typeof value==='object'&&'historicalImport' in value)
+        if(historicalRead){
+          if(!supportTopic||deviceRequested||bundle.intent!=='balance')return unavailable('support-topic')
+          canExtend=false
+        }
         for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance',deviceRequested);if(!item)return unavailable('payment-plan');creditos.push(item)}
         if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable('ambiguous-plan')
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)

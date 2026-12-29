@@ -399,8 +399,12 @@ export async function upgradeSaraRecovery(env=process.env) {
 }
 
 export function validateSaraNaturalConversationRelease(env) {
- if(env.FINSER_SARA_RECOVERY_RELEASE_COMMIT || env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID ||
-    env[prefix+'SOFIA_COMMERCIAL_ENABLED']!=='true')throw fail('sara_natural_conversation_release');
+ const pin=env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT;
+ const competing=!!pin&&Object.keys(env).some(name=>name!=='FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin);
+ if(competing || env.FINSER_SARA_RECOVERY_RELEASE_COMMIT || env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID ||
+    env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT || env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE ||
+    env[prefix+'SOFIA_COMMERCIAL_ENABLED']!=='true' || env.FINSER_MOVIL_SARA_DAPTA_ENABLED!=='true' ||
+    env.FINSER_MOVIL_SARA_MODEL_ENABLED!=='false')throw fail('sara_natural_conversation_release');
  validateSaraRecoveryRelease({...env,
    FINSER_SARA_RECOVERY_RELEASE_COMMIT:env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT});
 }
@@ -423,8 +427,17 @@ export async function upgradeSaraNaturalConversation(env=process.env) {
    await run('sara_natural_conversation',async()=>{
     await db.query("SET LOCAL statement_timeout='5000ms'");
     await db.query("SET LOCAL jit=off");
-    const {installSaraNaturalConversation}=await import('./sara-natural-conversation.mjs');
-    await installSaraNaturalConversation(db);
+    await verifyVoiceOwnerRetryBoundary(db);
+    const economic=await import('./sara-economic-model.mjs');
+    const retry=await import('./voice-owner-retry.mjs');
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await retry.verifyRetrySchema(db);
+    const {installSaraCreditLookupCopy,installSaraHistoricalCreditRead}=await import('./sara-natural-conversation.mjs');
+    await installSaraCreditLookupCopy(db);
+    await installSaraHistoricalCreditRead(db);
+    await retry.verifyRetrySchema(db);
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await verifyVoiceOwnerRetryBoundary(db);
    });
   });
   console.log('sara-natural-conversation verified');

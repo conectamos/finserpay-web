@@ -54,7 +54,7 @@ export async function createAudioLabDatabase(){
 
 
 /** Synthetic owner pin and actual native marker, no seeded consent. */
-export async function createAudioLabFixture({sha256='c'.repeat(64),mimeType='audio/ogg',mediaId='123456789001',markerText='AUTORIZO PRUEBA DE AUDIO MOVIL AI',recipient='573000000001',grantRuntime=true,dormantModel=false}={}) {
+export async function createAudioLabFixture({sha256='c'.repeat(64),mimeType='audio/ogg',mediaId='123456789001',markerText='AUTORIZO PRUEBA DE AUDIO MOVIL AI',recipient='573000000001',grantRuntime=true,dormantModel=false,legacyLookupCopy=false}={}) {
   const db=await createAudioLabDatabase()
   try {
     const {installVoiceCollections,grantVoiceCollectionsAccess,verifyVoiceWorkerAccess}=await import('../scripts/movil-ai-mfin/voice-collections-install.mjs')
@@ -64,6 +64,19 @@ export async function createAudioLabFixture({sha256='c'.repeat(64),mimeType='aud
     await verifyVoiceResidentBoundary(db,false)
     await (await import('../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs')).installSaraPaymentIntentRecovery(db)
     await (await import('../scripts/movil-ai-mfin/sara-document-context.mjs')).installSaraDocumentContext(db)
+    if(legacyLookupCopy){
+      const previous='No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'
+      const current='Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
+      for(const [signature,count] of [
+        ['movil_collections_live.candidate(text,text,text,uuid,uuid)',1],
+        ['movil_collections_live.reserve(text,text,text,uuid,integer,text,text,text,text,text,text)',2],
+        ['movil_collections_live.start_send(text,text,text,uuid,uuid)',2],
+      ]){
+        const {rows:[row]}=await db.query('SELECT pg_get_functiondef($1::regprocedure) AS ddl',[signature])
+        if(row.ddl.split(current).length!==count+1)throw Error('Unexpected legacy lookup fixture')
+        await db.query(row.ddl.replaceAll(current,previous))
+      }
+    }
     const installer={query:(sql,args)=>sql.startsWith('-- Owner-test schema')?db.exec(sql):db.query(sql,args)}
     await installVoiceCollections(installer,approval)
     if(dormantModel)await (await import('../scripts/movil-ai-mfin/sara-economic-model.mjs')).installSaraEconomicModel(db)

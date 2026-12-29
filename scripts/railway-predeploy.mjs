@@ -3,6 +3,15 @@
 const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
 const exactPerformanceRelease = performanceCommit && performanceCommit === process.env.RAILWAY_GIT_COMMIT_SHA;
 
+// This exact conversational copy release preserves the installed Dapta and
+// voice boundaries, and must not replay a historical financial installer.
+if (process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT &&
+    process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  const {upgradeSaraNaturalConversation} = await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraNaturalConversation(process.env);
+  process.exit(0);
+}
+
 // Exact Dapta release: dormant installation and same-code activation are
 // independent of historical voice retries and financial installations.
 if (!exactPerformanceRelease &&
