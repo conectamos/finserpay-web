@@ -644,7 +644,7 @@ export function saraDaptaRelease(env=process.env){
   try{url=new URL(env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL)}catch{throw fail('dapta_flow')};
   const daily=env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS,timeout=env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??'6000';
   if(url.origin!=='https://api.dapta.ai'||url.username||url.password||url.hash||
-   url.pathname!=='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'||!/^\?x-api-key=LSdzg-[A-Za-z0-9-]{38}$/.test(url.search)||
+   url.pathname!=='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'||!/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(url.search)||
    !/^\d+$/.test(daily??'')||Number(daily)<10||Number(daily)>10000||
    !/^\d+$/.test(timeout)||Number(timeout)<1||Number(timeout)>8000)throw fail('dapta_flow');
  }

@@ -28,8 +28,8 @@ test('Dapta exact release separates dormant install from activation and rejects 
  assert.throws(()=>saraDaptaRelease({...env,FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:sha}),/dapta_release/)
  assert.throws(()=>saraDaptaRelease({...env,FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT:sha}),/dapta_release/)
  assert.equal(saraDaptaRelease({...env,FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:'e'.repeat(40)}),'install')
- const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'
- const key='LSdzg-'+'x'.repeat(38)
+ const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
+ const key='Il1GJ-'+'x'.repeat(38)
  const enabled={...env,FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE:'activate',FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',
   FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'1000',FINSER_MOVIL_SARA_DAPTA_FLOW_URL:endpoint+'?x-api-key='+key}
  assert.equal(saraDaptaRelease(enabled),'activate')

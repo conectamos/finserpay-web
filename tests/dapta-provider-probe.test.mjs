@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {verifyDaptaProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
 
-const key='LSdzg-'+'a'.repeat(38)
-const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'
+const key='Il1GJ-'+'a'.repeat(38)
+const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
 const env={FINSER_MOVIL_SARA_DAPTA_FLOW_URL:`${endpoint}?x-api-key=${key}`,FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS:'1000'}
 const reply=text=>Response.json({result:{version:1,intent:'greeting',reply:text}})
 

@@ -95,8 +95,8 @@ export function createSaraDaptaModel(input:Input){
   let endpoint:URL
   try{endpoint=new URL(flowUrl)}catch{return null}
   if(endpoint.origin!=='https://api.dapta.ai'||endpoint.username||endpoint.password||endpoint.hash||
-     endpoint.pathname!=='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'||
-     !/^\?x-api-key=LSdzg-[A-Za-z0-9-]{38}$/.test(endpoint.search))return null
+     endpoint.pathname!=='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'||
+     !/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(endpoint.search))return null
   // Dapta accepts the same flow key in its HTTP header. Avoid putting it in
   // the outbound URL, where transport and reverse-proxy logging can retain it.
   const apiKey=endpoint.searchParams.get('x-api-key')!

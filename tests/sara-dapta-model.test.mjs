@@ -23,7 +23,7 @@ const native={inbound_id:id(1),conversation_id:id(2),conversation_version:1,acti
   inbound_at:new Date(now.getTime()-1000),observed_at:new Date(now.getTime()-500),valid_until:new Date(now.getTime()+60000),proof_ref:'LAB-PROOF'}
 const reservation=id(3),reply='¡Hola! Con gusto te ayudo. ¿Qué necesitas?'
 const intro='¡Hola! Qué gusto saludarte hoy.'
-const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai',flowKey='LSdzg-'+'A'.repeat(38),flowUrl=`${endpoint}?x-api-key=${flowKey}`
+const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion',flowKey='Il1GJ-'+'A'.repeat(38),flowUrl=`${endpoint}?x-api-key=${flowKey}`
 const projected=(intent='greeting',text=reply)=>({result:{version:1,intent,reply:text}})
 const response=value=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}})
 
@@ -63,7 +63,7 @@ test('off, unsafe URLs, invalid credit caps and unrelated or private rows do not
     {flowUrl:flowUrl.replace('api.dapta.ai','api.dapta.ai.invalid')},{flowUrl:flowUrl+'&foo=bar'},
     {flowUrl:endpoint+'?x-api-key=short'},{flowUrl:'https://api.dapta.ai/other?x-api-key=synthetic-only-key'},
     {flowUrl:flowUrl.replace('7496b9a3ee788b2c','1111111111111111')},
-    {flowUrl:flowUrl.replace('LSdzg-','ZZZZZ-')},{flowUrl:flowUrl.replace('finser-pay-motor-conversacional-movil-ai','other-flow')},
+    {flowUrl:flowUrl.replace('Il1GJ-','ZZZZZ-')},{flowUrl:flowUrl.replace('finser-pay-motor-conversacional-movil-ai-produccion','other-flow')},
     {flowUrl:flowUrl+'#secret'},{dailyCredits:9},{dailyCredits:10001},{timeoutMs:8001}])assert.equal(createSaraDaptaModel({...cfg,...changes}),null)
   const model=createSaraDaptaModel(cfg)
   for(const changes of [{action_kind:'sales'},{action_kind:'document'},{action_kind:'payment-help'},{action_kind:'balance'},{action_kind:'handoff'},

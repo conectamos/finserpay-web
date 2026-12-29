@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs'
 
-const providerPath='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'
+const providerPath='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
 const responseLimit=2048
 const socialWords=new Set(JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/dapta-social-words.json',import.meta.url),'utf8')))
 
@@ -48,7 +48,7 @@ export async function verifyDaptaProvider({env=process.env,fetchImpl=fetch}={}){
   catch{throw Error('Dapta provider configuration unavailable')}
   const timeout=Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??6000)
   if(endpoint.origin!=='https://api.dapta.ai'||endpoint.pathname!==providerPath||endpoint.username||
-    endpoint.password||endpoint.hash||!/^\?x-api-key=LSdzg-[A-Za-z0-9-]{38}$/.test(endpoint.search)||
+    endpoint.password||endpoint.hash||!/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(endpoint.search)||
     !Number.isInteger(timeout)||timeout<1||timeout>8000)throw Error('Dapta provider configuration unavailable')
   const apiKey=endpoint.searchParams.get('x-api-key')
   endpoint.search=''
