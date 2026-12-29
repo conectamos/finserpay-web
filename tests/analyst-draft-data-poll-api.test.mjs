@@ -4,18 +4,27 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { PGlite } from "@electric-sql/pglite";
+import { createJiti } from "jiti";
 import { isDirectSalesProfile } from "../lib/solicitud-operation-access.ts";
 import { SecondCreditAuthorizationError } from "../lib/second-credit-authorization-core.ts";
 
 const source = readFileSync(new URL("../app/api/creditos/borradores/route.ts", import.meta.url), "utf8");
+const imeiConfirmation = await createJiti(import.meta.url, { fsCache: false }).import("../lib/credit-imei-confirmation.ts");
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const db = new PGlite();
 await db.exec(`
-  CREATE TABLE "Sede" ("id" integer PRIMARY KEY, "aliadoId" integer);
+  CREATE TABLE "Sede" ("id" integer PRIMARY KEY, "aliadoId" integer, "nombre" text);
+  CREATE TABLE "Usuario" ("id" integer, "nombre" text, "usuario" text);
+  CREATE TABLE "Vendedor" ("id" integer, "nombre" text, "documento" text);
+  CREATE TABLE "VeriffIdentityValidation" ("id" integer, "draftId" integer);
+  CREATE TABLE "FirmaSeguroProcess" ("id" integer, "draftId" integer, "processUuid" text,
+    "createdAt" timestamptz DEFAULT now(), "supersededAt" timestamptz, "draftPayload" jsonb);
   CREATE TABLE "CreditoBorrador" (
     "id" integer PRIMARY KEY, "estado" text, "vendedorId" integer, "sedeId" integer,
+    "usuarioId" integer, "currentStep" integer, "clienteNombre" text, "clienteTelefono" text,
+    "imei" text, "plataforma" text, "dataCreditoAssessmentId" text, "updatedAt" timestamptz, "closedAt" timestamptz,
     "clienteDocumento" text, "creditoId" integer, "createdAt" timestamptz DEFAULT NOW(),
     "expiresAt" timestamptz DEFAULT NOW() + INTERVAL '15 days', "payload" jsonb
   );
@@ -61,7 +70,7 @@ function fixture({ user = { id: 4, rolNombre: "VENDEDOR", aliadoId: 7 },
     "@/lib/datacredito/customer-identity": {},
     "@/lib/second-credit-authorization-core": { SecondCreditAuthorizationError },
     "@/lib/credit-client-step": {},
-    "@/lib/credit-imei-confirmation": { ImeiConfirmationError: class extends Error {} },
+    "@/lib/credit-imei-confirmation": imeiConfirmation,
     "@/lib/document-blacklist": { assertDocumentNotBlacklisted: async (document) => {
       blacklistDocuments.push(document);
       if (document === "bloqueado") throw Object.assign(new Error("bloqueado"), { blacklist: true });
@@ -168,4 +177,27 @@ test("la lectura ligera mantiene la lista negra y exige un identificador válido
   assert.equal((await f.route.GET(request(17))).status, 403);
   assert.equal((await f.route.GET(request("invalido"))).status, 400);
   assert.equal(f.queries.length, 1);
+});
+
+test("la búsqueda omite las fotos y la reapertura mantiene las evidencias y la validación de IMEI anterior", async () => {
+  const f = fixture();
+  const imei = "001234567890123";
+  await db.query('UPDATE "CreditoBorrador" SET imei=$1 WHERE id=11', [imei]);
+  await db.query(`INSERT INTO "FirmaSeguroProcess" ("id","draftId","processUuid","draftPayload")
+    VALUES (1,11,'anterior',$1::jsonb)`, [JSON.stringify({ imei, deviceUid: imei, ...correction })]);
+  const search = new Request("https://finser.test/api/creditos/borradores?search=111111");
+  const list = await (await f.route.GET(search)).json();
+  assert.equal(list.items.length, 1);
+  assert.equal(list.items[0].payload.fotoRemisionDataUrl, undefined);
+  assert.equal(list.items[0].payload.imeiConfirmationRequired, false);
+  assert.equal(list.items[0].currentStep, 4);
+  const [row] = (await db.query(f.queries[0], [7,80,"%111111%",12])).rows;
+  assert.deepEqual(row.firmaDraftPayload, { imei, deviceUid: imei, imeiConfirmation: null });
+  const detail = new Request("https://finser.test/api/creditos/borradores?id=11");
+  const full = await (await f.route.GET(detail)).json();
+  assert.equal(full.item.payload.fotoRemisionDataUrl, correction.fotoRemisionDataUrl);
+  await db.query(`UPDATE "FirmaSeguroProcess" SET "draftPayload" = "draftPayload" || '{"deviceUid":"123456789012345"}'::jsonb`);
+  const changed = await (await f.route.GET(detail)).json();
+  assert.equal(changed.item.payload.imeiConfirmationRequired, true);
+  assert.equal(changed.item.currentStep, 2);
 });

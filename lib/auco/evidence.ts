@@ -1,5 +1,6 @@
 import type { Prisma } from "@/app/generated/prisma/client";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
+import { DELIVERY_EVIDENCE_DRAFT_FIELDS } from "../delivery-evidence-draft";
 import { areReactivationRejectNotices, digest, emailSignatureNoticeMatches, fingerprint, isGuardianFaceReview, matchesAdministrativeFace, matchesEmailSignature, matchesFinalFace, matchesHistoricalEmailSignature, matchesSignatureReactivation, matchesMixedCaptureNotices, openReceipt, sealReceipt, type GuardianFaceReview, type Row, type Receipt, type Phase, type ReactivationRejectNotice } from "./record";
 import { productionAucoEnabled, productionKeys } from "./config";
 
@@ -444,14 +445,18 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
       !emailSignatureNoticeMatches(receipt.emailSignature,await emailFinishNoticeAt(db,row)))) ||
     await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.signatureReactivation?.notices)) return empty;
   if(creditoId===null) {
+    // fingerprint() already excludes these fields. Avoid transferring the delivery
+    // photos on each enrollment check, keeping legacy non-object payloads intact.
     const [draft]=await db.$queryRawUnsafe<DraftSnapshot[]>(`
-      SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei","payload"
+      SELECT "id","usuarioId","vendedorId","sedeId","clienteDocumento","imei",
+        CASE WHEN jsonb_typeof("payload")='object'
+          THEN "payload" - $2::text[] ELSE "payload" END AS "payload"
       FROM public."CreditoBorrador" WHERE "id"=$1 AND "estado"='ABIERTO' AND "creditoId" IS NULL
         AND COALESCE("expiresAt","createdAt"+interval '15 days')>now()
         AND NOT EXISTS(SELECT 1 FROM "VeriffIdentityValidation" WHERE "draftId"=$1)
         AND NOT EXISTS(SELECT 1 FROM "FirmaSeguroProcess" WHERE "draftId"=$1)
         AND NOT EXISTS(SELECT 1 FROM "FirmaSeguroDraftDispatch" WHERE "draftId"=$1)
-      ${lock?"FOR UPDATE":""}`,draftId);
+      ${lock?"FOR UPDATE":""}`,draftId,DELIVERY_EVIDENCE_DRAFT_FIELDS);
     if(!draft || fingerprint(draft)!==receipt.fingerprint) return empty;
   }
   const emailProof=receipt.emailSignature ?? receipt.historicalEmailSignature;

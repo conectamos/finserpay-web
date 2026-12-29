@@ -39,7 +39,17 @@ async function branches(tx: CutDb, access: CutAccess, filters: CutFilters) {
 }
 
 /** Read exclusively from credit-owned branches. A digital payment's collection branch grants no access. */
-async function readCredits(tx: CutDb, sedeIds: number[], firstCutDates?: readonly string[], includeDisplayNumbers = true): Promise<CutCredit[]> {
+// Detect optional columns in the same snapshot without converting entire credits
+// (including their photos) to JSON. The clock and metadata share one query.
+async function readCutContext(tx: CutDb) {
+  const [context] = await tx.$queryRawUnsafe<{ now: Date | string; columns: string[] }[]>(`SELECT CURRENT_TIMESTAMP AS now,
+    ARRAY(SELECT attname::text FROM pg_attribute
+      WHERE attrelid='"Credito"'::regclass AND attnum>0 AND NOT attisdropped
+      AND attname IN ('fechaCredito','planCapitalVigente','contratoSnapshot','equipoMarca')) AS columns`);
+  return context;
+}
+
+async function readCredits(tx: CutDb, sedeIds: number[], columns: string[], firstCutDates?: readonly string[], includeDisplayNumbers = true): Promise<CutCredit[]> {
   if (!sedeIds.length) return [];
   // Risk comparisons need only these initial-payment cohorts, not every loan
   // with a later installment in a selected cut. Dates remain SQL parameters.
@@ -47,8 +57,11 @@ async function readCredits(tx: CutDb, sedeIds: number[], firstCutDates?: readonl
   const parameters = firstCutDates ? [sedeIds, firstCutDates] : [sedeIds];
   const credits = await tx.$queryRawUnsafe<RawCredit[]>(`SELECT c.id,c.folio,c."clienteNombre",c."clienteDocumento",c."sedeId",
     s.nombre AS sede,s."aliadoId",a.nombre AS aliado,c.estado,c."montoCredito",c."valorCuota",c."plazoMeses",c."frecuenciaPago",
-    c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",(to_jsonb(c)->>'fechaCredito')::timestamp AS "originatedAt",to_jsonb(c)->'planCapitalVigente' AS "planCapitalVigente",
-    to_jsonb(c)->'contratoSnapshot'->'equipo'->>'plataforma' AS "contractPlatform",to_jsonb(c)->>'equipoMarca' AS "equipmentBrand"
+    c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",
+    ${columns.includes("fechaCredito") ? 'c."fechaCredito"::timestamp' : 'NULL::timestamp'} AS "originatedAt",
+    ${columns.includes("planCapitalVigente") ? 'c."planCapitalVigente"' : 'NULL::jsonb'} AS "planCapitalVigente",
+    ${columns.includes("contratoSnapshot") ? `c."contratoSnapshot"->'equipo'->>'plataforma'` : 'NULL::text'} AS "contractPlatform",
+    ${columns.includes("equipoMarca") ? 'c."equipoMarca"::text' : 'NULL::text'} AS "equipmentBrand"
     FROM "Credito" c JOIN "Sede" s ON s.id=c."sedeId" LEFT JOIN "Aliado" a ON a.id=s."aliadoId"
     WHERE c."sedeId"=ANY($1::integer[])${cohortClause} ORDER BY c.id`, ...parameters);
   const payments = await tx.$queryRawUnsafe<RawPayment[]>(`SELECT p.id,p."creditoId",p.valor,p.estado,p."metodoPago",p."fechaAbono",p."createdAt",p."anuladoAt"
@@ -127,11 +140,11 @@ export function createCutCollectionStore(database: CutDatabase) {
   async function assemble(tx: CutDb, access: CutAccess, filters: CutFilters, projectionId: string | null, saveKey?: string, historyPage = 0): Promise<CutReport> {
     const scope = await branches(tx, access, filters);
     const selectedIds = scope.selected.map(row => row.id);
-    const [{ now }] = await tx.$queryRawUnsafe<{ now: Date | string }[]>(`SELECT CURRENT_TIMESTAMP AS now`);
+    const { now, columns } = await readCutContext(tx);
     const asOf = iso(now);
     const available = await schemaAvailable(tx);
     if (projectionId || saveKey) requireSchema(available);
-    const current = await readCredits(tx, selectedIds);
+    const current = await readCredits(tx, selectedIds, columns);
     const cutDate = cutDateFromFilters(filters);
     let selected: Projection | undefined;
     if (saveKey) {
@@ -220,8 +233,8 @@ export function createCutCollectionStore(database: CutDatabase) {
     async directAutomaticAnalysis(access: CutAccess, filters: CutFilters): Promise<CutAutomaticAnalysis> {
       return database.$transaction(async tx => {
         const scope = await branches(tx, access, filters);
-        const [{ now }] = await tx.$queryRawUnsafe<{ now: Date | string }[]>(`SELECT CURRENT_TIMESTAMP AS now`);
-        const credits = await readCredits(tx, scope.selected.map(branch => branch.id), undefined, false);
+        const { now, columns } = await readCutContext(tx);
+        const credits = await readCredits(tx, scope.selected.map(branch => branch.id), columns, undefined, false);
         try { return buildCutAutomaticAnalysis(credits, filters, iso(now)); }
         catch { throw new CutCollectionError("No se pudo calcular el análisis del corte con los datos disponibles.", 409); }
       }, transactionOptions);
@@ -234,9 +247,9 @@ export function createCutCollectionStore(database: CutDatabase) {
       const dates = comparisonDates(cutDates);
       return database.$transaction(async tx => {
         const scope = await branches(tx, access, filters);
-        const [{ now }] = await tx.$queryRawUnsafe<{ now: Date | string }[]>(`SELECT CURRENT_TIMESTAMP AS now`);
+        const { now, columns } = await readCutContext(tx);
         const queriedAt = iso(now);
-        const scopedCredits = await readCredits(tx, scope.selected.map(branch => branch.id), dates);
+        const scopedCredits = await readCredits(tx, scope.selected.map(branch => branch.id), columns, dates);
         // Filter loans before measuring; each platform gets its own base of customers.
         // General preserves all loans, including legacy records without a known platform.
         const credits = !platform || platform === "GENERAL" ? scopedCredits : scopedCredits.filter(credit => credit.platform === platform);
@@ -256,10 +269,10 @@ export function createCutCollectionStore(database: CutDatabase) {
     async directReport(access: CutAccess, filters: CutFilters): Promise<CutReport> {
       return database.$transaction(async tx => {
         const scope = await branches(tx, access, filters);
-        const [{ now }] = await tx.$queryRawUnsafe<{ now: Date | string }[]>(`SELECT CURRENT_TIMESTAMP AS now`);
+        const { now, columns } = await readCutContext(tx);
         const asOf = iso(now);
         const cutDate = cutDateFromFilters(filters);
-        const credits = await readCredits(tx, scope.selected.map(branch => branch.id));
+        const credits = await readCredits(tx, scope.selected.map(branch => branch.id), columns);
         let calculated: ReturnType<typeof buildDirectCutRows>;
         try { calculated = buildDirectCutRows(credits, cutDate, asOf); }
         catch (error) { throw new CutCollectionError(error instanceof Error ? error.message : "No se pudo conciliar el cronograma y sus recaudos.", 409); }

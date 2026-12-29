@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createComplianceFixture } from "./mora-extension-compliance-fixture.mjs";
+import { moraExtensionComplianceSchemaStatements } from "../scripts/mora-extension-compliance-schema.mjs";
+
+test("la actualización de columnas de mora no bloquea las lecturas y pagos con el esquema vigente", async t => {
+  const { database } = await createComplianceFixture(t);
+  const upgrade = moraExtensionComplianceSchemaStatements().find(sql => sql.includes('ADD COLUMN IF NOT EXISTS "paymentDateReview"'));
+  await database.transaction(async tx => {
+    await tx.exec(upgrade);
+    const locks = await tx.query(`SELECT mode FROM pg_locks WHERE pid=pg_backend_pid()
+      AND relation IN ('"CreditoAbono"'::regclass,'"CreditMoraExtensionCompliance"'::regclass)
+      AND mode IN ('AccessExclusiveLock','ShareLock','ShareRowExclusiveLock')`);
+    assert.deepEqual(locks.rows, []);
+  });
+  await database.exec(`ALTER TABLE "CreditMoraExtensionCompliance" DROP COLUMN "paymentDateReview";
+    ALTER TABLE "CreditoAbono" DROP COLUMN "fechaEfectivaPagoVerificada";
+    DROP INDEX "CreditMoraExtensionCompliance_customer"; DROP INDEX "CreditMoraExtensionCompliance_due";`);
+  await database.exec(upgrade);
+  const restored = await database.query(`SELECT table_name, column_default FROM information_schema.columns
+    WHERE (table_name, column_name) IN (('CreditoAbono','fechaEfectivaPagoVerificada'),
+      ('CreditMoraExtensionCompliance','paymentDateReview')) AND is_nullable='NO' ORDER BY column_name`);
+  assert.deepEqual(restored.rows.map(row => row.column_default), ["true", "false"]);
+  const indexes = await database.query(`SELECT count(*)::int AS n FROM pg_indexes
+    WHERE indexname IN ('CreditMoraExtensionCompliance_customer','CreditMoraExtensionCompliance_due')`);
+  assert.equal(indexes.rows[0].n, 2);
+});
 
 test("concede dos días calendario completos y restringe treinta días desde incumplimiento", async t => {
   const f = await createComplianceFixture(t), request = await f.createRequest();

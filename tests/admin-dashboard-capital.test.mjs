@@ -89,7 +89,7 @@ test("el rendimiento agrupa por perfil y muestra monto y unidades de credito", a
 
   assert.match(uiSource, /data\.creditPerformance\.slice\(0, 4\)\.map/);
   assert.match(uiSource, /a\.units/);
-  assert.match(uiSource, /compact\(a\.value\)/);
+  assert.match(uiSource, /money\(a\.value\)/);
 });
 
 test("resuelve meses anteriores en Bogota y rechaza fechas futuras o invalidas", () => {
@@ -123,7 +123,8 @@ test("el dashboard conecta el selector mensual con las consultas del servidor", 
     "utf8"
   );
 
-  assert.match(pageSource, /month: requestedMonth/);
+  assert.match(pageSource, /const dashboardMonth = resolveDashboardMonth\(requestedMonth, dashboardNow\)\.key/);
+  assert.match(pageSource, /month: dashboardMonth/);
   assert.match(dataSource, /resolveDashboardMonth\(month, today\)/);
   assert.match(dataSource, /fechaAbono:\s*\{[\s\S]*gte: monthStart,[\s\S]*lt: nextMonthStart/);
   assert.match(dataSource, /credit\.fechaCredito >= monthStart/);

@@ -46,13 +46,18 @@ export async function readCommissionBags(tx: CommissionDbClient, now: Date, sell
       COALESCE(payments.paid,0)::double precision AS paid
     FROM selected_allies a
     LEFT JOIN "Sede" s ON s."aliadoId"=a.id
-    LEFT JOIN "Credito" c ON c."sedeId"=s.id
+    LEFT JOIN (
+      "Credito" c
+      LEFT JOIN LATERAL jsonb_to_record(
+        CASE WHEN jsonb_typeof(c."contratoSnapshot")='object' THEN c."contratoSnapshot" END
+      ) AS meta(comisiones jsonb, "isTest" text, "testMode" text, "modoPrueba" text, "duplicateOfCreditId" text) ON true
+    ) ON c."sedeId"=s.id AND c."pazYSalvoEmitidoAt" IS NULL
       AND upper(c.estado) NOT IN ('ANULADO','ANULADA','CANCELADO','CANCELADA','BORRADOR','PENDIENTE')
-      AND COALESCE(c."contratoSnapshot"#>>'{comisiones,isTest}','false')<>'true'
-      AND COALESCE(c."contratoSnapshot"->>'isTest','false')<>'true'
-      AND COALESCE(c."contratoSnapshot"->>'testMode','false')<>'true'
-      AND COALESCE(c."contratoSnapshot"->>'modoPrueba','false')<>'true'
-      AND COALESCE(c."contratoSnapshot"->>'duplicateOfCreditId','')=''
+      AND COALESCE(meta.comisiones->>'isTest','false')<>'true'
+      AND COALESCE(meta."isTest",'false')<>'true'
+      AND COALESCE(meta."testMode",'false')<>'true'
+      AND COALESCE(meta."modoPrueba",'false')<>'true'
+      AND COALESCE(meta."duplicateOfCreditId",'')=''
       AND NOT EXISTS(SELECT 1 FROM "CommissionCreditSource" cs WHERE cs."creditId"=c.id AND cs."isTest"=true)
     LEFT JOIN LATERAL (
       SELECT sum(ab.valor) AS paid FROM "CreditoAbono" ab

@@ -159,9 +159,11 @@ function actualPlanRoute({ credits = [], central = true, now = "2026-11-14T04:30
       calls.queries.push(query);
       // Emulate the actual Prisma payment predicate instead of prefiltering the
       // fixture: an annulment must stop contributing to the real payment plan.
-      const condition = query.include.abonos.where.estado;
+      const condition = query.select.abonos.where.estado;
       return credits.filter(credit => credit.sede.aliadoId == null || query.where.sede == null ||
-        credit.sede.aliadoId === query.where.sede.aliadoId).map(credit => ({ ...credit, abonos: credit.abonos.filter(payment =>
+        credit.sede.aliadoId === query.where.sede.aliadoId).map(credit => ({
+        ...Object.fromEntries(Object.keys(query.select).map(key => [key, credit[key]])),
+        abonos: credit.abonos.filter(payment =>
         (condition.not === undefined || payment.estado !== condition.not) &&
         (!condition.notIn || !condition.notIn.includes(payment.estado))) }));
     } } } },
@@ -371,7 +373,8 @@ test("Excel mora calcula cuotas vencidas parcialmente pagadas sin incluir hoy, f
     assert.equal(f.calls.currentInstants, 1, "La descarga captura una sola fecha efectiva");
     assert.equal(f.calls.extensions.length, 1);
     assert.ok(f.calls.plans.every(input => input.today === f.calls.extensions[0].today));
-    assert.equal(f.calls.queries[0].include.abonos.where.estado.not, "ANULADO");
+    assert.equal(f.calls.queries[0].select.abonos.where.estado.not, "ANULADO");
+    assert.doesNotMatch(Object.keys(f.calls.queries[0].select).join(" "), /DataUrl|equalityPayload/);
     assert.equal(f.calls.queries[0].where.sede.aliadoId, central ? 99 : 7);
     for (const label of [...REFERENCE_RATE_HEADERS, "Total cuota × plazo (informativo)", "Saldo obligacion", "Saldo fianza", "Saldo intereses", "Saldo seguro"]) {
       assert.equal(result.headers.includes(label), central, `${label} sigue reservado`);
@@ -666,7 +669,7 @@ test("Excel reconstruye el crédito legacy629 sobre su saldo vigente sin modific
   assert.equal(f.calls.informative[0].input.totalAbonado, 606_750);
   assert.equal(f.calls.queries.length, 1, "el adaptador solo permite findMany; cualquier DML abortaría la descarga");
   for (const field of ["valorFinanciado", "totalFianza", "totalInteres", "totalSeguro", "totalPagar"])
-    assert.equal(f.calls.queries[0].include.amortizacion.select[field], true, `selecciona ${field} documentado`);
+    assert.equal(f.calls.queries[0].select.amortizacion.select[field], true, `selecciona ${field} documentado`);
   const allied = actualPlanRoute({ credits: [credit], central: false });
   const own = await allied.get("cartera", "&includeFinancial=true&central=true");
   const ownCells = numericWorkbookCells(own);

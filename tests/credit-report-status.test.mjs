@@ -54,7 +54,10 @@ function fixture(id, changes = {}) {
 function harness(items, { user = admin, seller = null, paid = [], registrations = [] } = {}) {
   const calls = [];
   const database = {
-    credito: { async findMany(query) { calls.push({ kind: "credits", query: plain(query) }); return items; } },
+    credito: { async findMany(query) {
+      calls.push({ kind: "credits", query: plain(query) });
+      return items.map(row => Object.fromEntries(Object.keys(query.select).map(key => [key, row[key]])));
+    } },
     creditoAbono: { async groupBy(query) { calls.push({ kind: "payments", query: plain(query) }); return paid; } },
     creditSadminRegistration: { async findMany(query) {
       calls.push({ kind: "numbers", query: plain(query) });
@@ -173,7 +176,8 @@ test("el DTO agrega la etiqueta sin sobrescribir estado, divulgar revision ni ca
   assert.deepEqual(data.items.map(withoutDisplay), prior.items.map(withoutDisplay));
   assert.deepEqual(plain(reviewed), before);
   assert.ok(data.items.every(row => !("aprobacionAnalista" in row)));
-  assert.deepEqual(api.calls[0].query.include.aprobacionAnalista,
+  assert.doesNotMatch(Object.keys(api.calls[0].query.select).join(" "), /Foto|Selfie|Cedula|fotoEntrega|fotoRemision|equalityPayload/);
+  assert.deepEqual(api.calls[0].query.select.aprobacionAnalista,
     { select: { status: true, revision: true, approvedRevision: true,
       reviewHashVersion: true, approvedHashVersion: true } });
   assert.deepEqual(api.calls.find(call => call.kind === "payments").query.where.estado, { not: "ANULADO" });

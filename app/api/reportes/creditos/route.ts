@@ -212,7 +212,37 @@ export async function GET(req: Request) {
 
     const items = await prisma.credito.findMany({
       where,
-      include: {
+      select: {
+        id: true,
+        folio: true,
+        clienteNombre: true,
+        clienteDocumento: true,
+        clienteTelefono: true,
+        imei: true,
+        referenciaEquipo: true,
+        equipoMarca: true,
+        equipoModelo: true,
+        valorEquipoTotal: true,
+        saldoBaseFinanciado: true,
+        montoCredito: true,
+        cuotaInicial: true,
+        valorCuota: true,
+        plazoMeses: true,
+        frecuenciaPago: true,
+        estado: true,
+        deliverableReady: true,
+        deliverableLabel: true,
+        fechaCredito: true,
+        createdAt: true,
+        fechaPrimerPago: true,
+        fechaProximoPago: true,
+        // La asignación de importaciones sin firma depende de estos campos.
+        sedeId: true,
+        vendedorId: true,
+        contratoSnapshot: true,
+        contratoAceptadoAt: true,
+        pagareAceptadoAt: true,
+        contratoFirmaDataUrl: true,
         aprobacionAnalista: {
           select: {
             status: true,

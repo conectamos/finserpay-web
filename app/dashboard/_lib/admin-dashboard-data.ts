@@ -103,13 +103,11 @@ type AdminDashboardDataOptions = {
   includeDelinquencyCredits?: boolean;
 };
 
-function daysLate(dueDateIso: string, today: Date) {
+function daysLate(dueDateIso: string, todayUtc: number) {
   const [year, month, day] = dueDateIso.split("-").map(Number);
-  const current = colombiaDateParts(today);
   const due = Date.UTC(year, month - 1, day);
-  const base = Date.UTC(current.year, current.month - 1, current.day);
 
-  return Math.max(0, Math.floor((base - due) / 86_400_000));
+  return Math.max(0, Math.floor((todayUtc - due) / 86_400_000));
 }
 
 function riskBucket(days: number): PortfolioRiskBucket {
@@ -144,13 +142,13 @@ function colombiaDateParts(date: Date) {
   };
 }
 
+const colombiaDayFormatter = new Intl.DateTimeFormat("en-US", {
+  day: "numeric",
+  timeZone: "America/Bogota",
+});
+
 function colombiaDay(date: Date) {
-  return Number(
-    new Intl.DateTimeFormat("en-US", {
-      day: "numeric",
-      timeZone: "America/Bogota",
-    }).format(date)
-  );
+  return Number(colombiaDayFormatter.format(date));
 }
 
 export async function getAdminDashboardOverview({
@@ -161,6 +159,7 @@ export async function getAdminDashboardOverview({
 }: AdminDashboardDataOptions = {}): Promise<AdminDashboardOverview> {
   const today = new Date();
   const current = colombiaDateParts(today);
+  const todayUtc = Date.UTC(current.year, current.month - 1, current.day);
   const selectedMonth = resolveDashboardMonth(month, today);
   const monthStart = selectedMonth.start;
   const nextMonthStart = selectedMonth.end;
@@ -302,7 +301,7 @@ export async function getAdminDashboardOverview({
     );
     const lateDays = overdueInstallments.reduce(
       (max, installment) =>
-        Math.max(max, daysLate(installment.fechaVencimiento, today)),
+        Math.max(max, daysLate(installment.fechaVencimiento, todayUtc)),
       0
     );
 

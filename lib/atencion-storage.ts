@@ -31,9 +31,6 @@ type DraftRow = { id: number; clienteNombre: string | null; clienteDocumento: st
   dataCreditoAssessmentId: string | null; createdAt: Date | string };
 const options = { isolationLevel: "ReadCommitted" as const, timeout: 30000, maxWait: 10000 };
 const pageSize = 40;
-const messagePreviewSql = `CASE WHEN NULLIF(btrim(m.text),'') IS NOT NULL THEN left(m.text,160)
-  ELSE CASE to_jsonb(m)->'attachment'->>'kind' WHEN 'image' THEN 'Imagen' WHEN 'audio' THEN 'Audio'
-    WHEN 'video' THEN 'Video' WHEN 'document' THEN 'Documento' WHEN 'sticker' THEN 'Sticker' ELSE left(m.text,160) END END`;
 const iso = (value: Date | string) => new Date(value).toISOString();
 const maskDocument = (value: string | null) => value ? `••••${value.replace(/[\s.-]/g, "").slice(-4)}` : "Sin documento";
 const unassignedSql = `c."assigneeKey" IS NULL AND c."assigneeUserId" IS NULL AND c."assigneeSellerId" IS NULL`;
@@ -41,19 +38,28 @@ const unassignedSql = `c."assigneeKey" IS NULL AND c."assigneeUserId" IS NULL AN
 // not aggregate an entire history for every scoped conversation.
 const unreadConversationSql = `EXISTS(SELECT 1 FROM "AttentionMessage" m WHERE m."conversationId"=c.id
   AND m.direction='inbound' AND ${attentionUnreadPredicate})`;
-const unansweredConversationSql = `EXISTS(SELECT 1 FROM "AttentionMessage" m WHERE m."conversationId"=c.id
-  AND m.direction='inbound' AND m."sentAt">COALESCE((SELECT o."sentAt" FROM "AttentionMessage" o
-    WHERE o."conversationId"=c.id AND o.direction='outbound'
-      AND (to_jsonb(o)->>'deliveryStatus' IS NULL OR to_jsonb(o)->>'deliveryStatus' IN ('accepted','sent','delivered','read'))
-    ORDER BY o."sentAt" DESC,o.id DESC LIMIT 1),'-infinity'::timestamptz))`;
-// Provider history and acknowledged API/app sends count as replies. Pending,
-// uncertain and failed sends never clear a customer's unanswered message.
-const operationJoin = `LEFT JOIN LATERAL (
-  SELECT count(*) FILTER(WHERE ${attentionUnreadPredicate})::integer AS "unreadCount",
-    max(m."sentAt") AS "lastInboundAt",min(m."sentAt") FILTER(WHERE m."sentAt">COALESCE((SELECT max(o."sentAt") FROM "AttentionMessage" o
-      WHERE o."conversationId"=c.id AND o.direction='outbound' AND (to_jsonb(o)->>'deliveryStatus' IS NULL OR to_jsonb(o)->>'deliveryStatus' IN ('accepted','sent','delivered','read'))),'-infinity'::timestamptz)) AS "waitingSince"
-  FROM "AttentionMessage" m WHERE m."conversationId"=c.id AND m.direction='inbound'
-) op ON true`;
+type AttentionSchema = { ready: boolean; attachment: boolean; deliveryStatus: boolean };
+function messageViewSql(columns: AttentionSchema) {
+  // Older provider history has no delivery status. Read only the optional
+  // columns present in this transaction, never serialize whole messages.
+  const messagePreviewSql = columns.attachment ? `CASE WHEN NULLIF(btrim(m.text),'') IS NOT NULL THEN left(m.text,160)
+    ELSE CASE m.attachment->>'kind' WHEN 'image' THEN 'Imagen' WHEN 'audio' THEN 'Audio'
+      WHEN 'video' THEN 'Video' WHEN 'document' THEN 'Documento' WHEN 'sticker' THEN 'Sticker' ELSE left(m.text,160) END END`
+    : "left(m.text,160)";
+  const confirmed = columns.deliveryStatus
+    ? `AND (o."deliveryStatus" IS NULL OR o."deliveryStatus" IN ('accepted','sent','delivered','read'))` : "";
+  const lastReply = `COALESCE((SELECT o."sentAt" FROM "AttentionMessage" o
+    WHERE o."conversationId"=c.id AND o.direction='outbound' ${confirmed}
+    ORDER BY o."sentAt" DESC,o.id DESC LIMIT 1),'-infinity'::timestamptz)`;
+  const unansweredConversationSql = `EXISTS(SELECT 1 FROM "AttentionMessage" m WHERE m."conversationId"=c.id
+    AND m.direction='inbound' AND m."sentAt">${lastReply})`;
+  const operationJoin = `LEFT JOIN LATERAL (
+    SELECT count(*) FILTER(WHERE ${attentionUnreadPredicate})::integer AS "unreadCount",
+      max(m."sentAt") AS "lastInboundAt",min(m."sentAt") FILTER(WHERE m."sentAt">${lastReply}) AS "waitingSince"
+    FROM "AttentionMessage" m WHERE m."conversationId"=c.id AND m.direction='inbound'
+  ) op ON true`;
+  return { messagePreviewSql, unansweredConversationSql, operationJoin };
+}
 const operationSelect = `op."unreadCount",op."lastInboundAt",op."waitingSince"`;
 type ConversationIdentity = AttentionCreditResolution & { customerIdentity: AttentionConversation["customerIdentity"] };
 /** Optional legacy columns are detected without serializing a credit's full
@@ -129,7 +135,7 @@ export async function attentionConversationSearch(tx: AttentionDb, actor: Attent
 
 /** Read only the requested board page using the existing scoped card serializer. */
 export async function readAttentionBoardCards(tx: AttentionDb, actor: AttentionActor, filters:{sectionId:string|null;search:string;page:number}):Promise<AttentionBoardCards> {
-  await requireSchema(tx);
+  const { messagePreviewSql, operationJoin } = messageViewSql(await requireSchema(tx));
   const search=await attentionConversationSearch(tx,actor,filters.search),size=20;
   const where=`${search.sql} AND c."sectionId" IS NOT DISTINCT FROM $6::uuid`;
   const rows=await tx.$queryRawUnsafe<(ConversationRow&{sectionId:string|null;boardVersion:number})[]>(`SELECT c.*,${operationSelect},
@@ -140,16 +146,22 @@ export async function readAttentionBoardCards(tx: AttentionDb, actor: AttentionA
   const identities=await conversationIdentities(tx,actor,rows);
   return {sectionId:filters.sectionId,conversations:rows.map(row=>({...conversation(row,identities.get(row.id)!),sectionId:row.sectionId,boardVersion:row.boardVersion})),total:total.count,page:filters.page,pageSize:size};
 }
-async function schemaReady(tx: AttentionDb) {
-  const rows = await tx.$queryRawUnsafe<{ ready: boolean }[]>(`SELECT
+async function readSchema(tx: AttentionDb) {
+  const [schema] = await tx.$queryRawUnsafe<AttentionSchema[]>(`SELECT
     to_regclass('public."AttentionConversation"') IS NOT NULL AND to_regclass('public."AttentionMessage"') IS NOT NULL
     AND to_regclass('public."AttentionNote"') IS NOT NULL AND to_regclass('public."AttentionTask"') IS NOT NULL
     AND to_regclass('public."AttentionQuickReply"') IS NOT NULL AND to_regclass('public."AttentionAudit"') IS NOT NULL
     AND to_regclass('public."AttentionRequest"') IS NOT NULL AND to_regclass('public."AttentionReadState"') IS NOT NULL
-    AND to_regclass('public."AttentionTeamReadState"') IS NOT NULL AS ready`);
-  return rows[0]?.ready === true;
+    AND to_regclass('public."AttentionTeamReadState"') IS NOT NULL AS ready,
+    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='attachment' AND attnum>0 AND NOT attisdropped) AS attachment,
+    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='deliveryStatus' AND attnum>0 AND NOT attisdropped) AS "deliveryStatus"`);
+  return schema;
 }
-async function requireSchema(tx: AttentionDb) { if (!await schemaReady(tx)) throw new AttentionError("Atención requiere preparar su esquema de base de datos.", 503); }
+async function requireSchema(tx: AttentionDb) {
+  const schema = await readSchema(tx);
+  if (!schema?.ready) throw new AttentionError("Atención requiere preparar su esquema de base de datos.", 503);
+  return schema;
+}
 async function audit(tx: AttentionDb, actor: AttentionActor, action: string, id: string | null, metadata: object = {}) {
   await tx.$queryRawUnsafe(`INSERT INTO "AttentionAudit"("conversationId","userId","sellerId",action,metadata)
     VALUES ($1::uuid,$2,$3,$4,$5::jsonb) RETURNING id`, id, actor.userId, actor.sellerId, action, JSON.stringify(metadata));
@@ -292,7 +304,9 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
         const empty = { schemaReady: false, conversations: [], total: 0, page: filters.page, pageSize,
           metrics: { pending: 0, open: 0, closed: 0, mine: 0 }, operational: { unassigned: 0, unread: 0, unanswered: 0 },
           agendaCounts: { today: 0, overdue: 0, upcoming: 0, undated: 0, total: 0 }, availableTags: [], team: [], branches: [], quickReplies: [], actor };
-        if (!await schemaReady(tx)) return empty;
+        const schema = await readSchema(tx);
+        if (!schema?.ready) return empty;
+        const { messagePreviewSql, operationJoin, unansweredConversationSql } = messageViewSql(schema);
         const access = scope(actor);
         const collectionSql = filters.collection === "clients" ? ` AND NOT EXISTS(SELECT 1 FROM "AttentionWorkRequest" work WHERE work."conversationId"=c.id)` : "";
         if (collectionSql) {
@@ -372,7 +386,8 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
     async getAttentionDetail(actor: AttentionActor, id: string): Promise<AttentionDetail> {
       assertAttentionActor(actor);
       return transaction(actor, async tx => {
-        await requireSchema(tx); const row = await loadConversation(tx, actor, id);
+        const { operationJoin } = messageViewSql(await requireSchema(tx));
+        const row = await loadConversation(tx, actor, id);
         const access = scope(actor);
         const [operation] = await tx.$queryRawUnsafe<Pick<ConversationRow,"unreadCount"|"lastInboundAt"|"waitingSince">[]>(`SELECT ${operationSelect} FROM "AttentionConversation" c ${operationJoin} WHERE ${access.sql} AND c.id=$4::uuid`,...access.values,id);
         const { ready: metaReady, automation, requestedReceipts, appliedReceipts } = await attentionMetaSchemaFeatures(tx, true);

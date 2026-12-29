@@ -47,9 +47,10 @@ export default async function DashboardPage({
 
   const usuario = await prisma.usuario.findUnique({
     where: { id: session.id },
-    include: {
-      rol: true,
-      sede: true,
+    select: {
+      nombre: true,
+      rol: { select: { nombre: true } },
+      sede: { select: { nombre: true } },
     },
   });
 
@@ -70,7 +71,7 @@ export default async function DashboardPage({
 
   const sellerSession = admin ? null : await getSellerSessionUser(session);
   const sedeLabel = sellerSession?.sedeNombre ?? session.sedeNombre ?? sedeAccesoLabel;
-  const assignedSellers = admin
+  const assignedSellers = admin || sellerSession
     ? []
     : await prisma.sedeVendedor.findMany({
         where: {

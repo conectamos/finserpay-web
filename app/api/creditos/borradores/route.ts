@@ -46,6 +46,13 @@ const PRUNED_DRAFT_MEDIA_FIELDS = new Set([
   "firmaDataUrl",
   "contratoVideoAprobacionDataUrl",
 ]);
+// Remove the whole list in one operation, without rebuilding the JSON for each photo.
+const DRAFT_WITHOUT_PHOTOS_SQL = `d."payload" - ARRAY[
+  'iphoneSelfieCedulaDataUrl', 'fotoEntregaDataUrl', 'fotoRemisionDataUrl',
+  'contratoSelfieDataUrl', 'contratoFotoDataUrl',
+  'contratoCedulaFrenteDataUrl', 'cedulaFrenteDataUrl',
+  'contratoCedulaRespaldoDataUrl', 'cedulaRespaldoDataUrl'
+]::text[]`;
 
 type DraftPayload = Record<string, unknown>;
 type SaveDraftBody = {
@@ -72,9 +79,6 @@ type DraftRow = {
   plataforma: string | null;
   dataCreditoAssessmentId: string | null;
   veriffValidationId: number | null;
-  veriffStatus: string | null;
-  veriffDecision: string | null;
-  firmaStatus: string | null;
   firmaProcessUuid: string | null;
   firmaDraftPayload: unknown;
   payload: unknown;
@@ -257,24 +261,19 @@ async function readDrafts(
   take: number,
   includeEvidence: boolean
 ) {
-  const payload = includeEvidence
-    ? `d."payload"`
-    : `d."payload"
-        - 'iphoneSelfieCedulaDataUrl' - 'fotoEntregaDataUrl' - 'fotoRemisionDataUrl'
-        - 'contratoSelfieDataUrl' - 'contratoFotoDataUrl'
-        - 'contratoCedulaFrenteDataUrl' - 'cedulaFrenteDataUrl'
-        - 'contratoCedulaRespaldoDataUrl' - 'cedulaRespaldoDataUrl'`;
+  const payload = includeEvidence ? `d."payload"` : DRAFT_WITHOUT_PHOTOS_SQL;
   return prisma.$queryRawUnsafe<DraftRow[]>(
     `
       SELECT d."id", d."estado", d."usuarioId", d."vendedorId", d."sedeId",
         d."currentStep", d."clienteNombre", d."clienteDocumento",
         d."clienteTelefono", d."imei", d."plataforma", d."dataCreditoAssessmentId",
         latest_veriff."id" AS "veriffValidationId",
-        latest_veriff."status" AS "veriffStatus",
-        latest_veriff."decision" AS "veriffDecision",
-        latest_firma."status" AS "firmaStatus",
         latest_firma."processUuid" AS "firmaProcessUuid",
-        latest_firma."draftPayload" AS "firmaDraftPayload",
+        jsonb_build_object(
+          'imei', latest_firma."draftPayload"->'imei',
+          'deviceUid', latest_firma."draftPayload"->'deviceUid',
+          'imeiConfirmation', latest_firma."draftPayload"->'imeiConfirmation'
+        ) AS "firmaDraftPayload",
         ${payload} AS "payload",
         d."createdAt", d."updatedAt", d."closedAt",
         u."nombre" AS "usuarioNombre", u."usuario" AS "usuarioLogin",
@@ -285,14 +284,14 @@ async function readDrafts(
       LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
       LEFT JOIN LATERAL (
-        SELECT validation."id", validation."status", validation."decision"
+        SELECT validation."id"
         FROM "VeriffIdentityValidation" validation
         WHERE validation."draftId" = d."id"
         ORDER BY validation."id" DESC
         LIMIT 1
       ) latest_veriff ON TRUE
       LEFT JOIN LATERAL (
-        SELECT process."status", process."processUuid", process."draftPayload"
+        SELECT process."processUuid", process."draftPayload"
         FROM "FirmaSeguroProcess" process
         WHERE process."draftId" = d."id"
           AND process."supersededAt" IS NULL
@@ -351,9 +350,20 @@ export async function GET(req: Request) {
       if (analystDataOnly) {
         where.push(`d."creditoId" IS NULL`);
         where.push(`COALESCE(d."expiresAt", d."createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP`);
+        // Materialize just the scoped, photo-free row so polling eight fields
+        // doesn't repeatedly decompress the same multi-megabyte draft.
         const rows = await prisma.$queryRawUnsafe<{
           id: number; clienteDocumento: string | null; payload: DraftPayload;
         }[]>(`
+          WITH scoped AS MATERIALIZED (
+            SELECT d."id", d."clienteDocumento",
+              CASE WHEN jsonb_typeof(d."payload") = 'object'
+                THEN ${DRAFT_WITHOUT_PHOTOS_SQL} ELSE '{}'::jsonb END AS "payload"
+            FROM "CreditoBorrador" d
+            LEFT JOIN "Sede" s ON s."id" = d."sedeId"
+            WHERE ${where.join(" AND ")}
+            LIMIT 1
+          )
           SELECT d."id", d."clienteDocumento",
             jsonb_build_object(
               'analystDataRevision', COALESCE(d."payload"->'analystDataRevision', '0'::jsonb),
@@ -365,10 +375,7 @@ export async function GET(req: Request) {
               'analystEvidenceRevision', COALESCE(d."payload"->'analystEvidenceRevision', '0'::jsonb),
               'analystEvidenceCorrection', d."payload"->'analystEvidenceCorrection'
             ) AS "payload"
-          FROM "CreditoBorrador" d
-          LEFT JOIN "Sede" s ON s."id" = d."sedeId"
-          WHERE ${where.join(" AND ")}
-          LIMIT 1
+          FROM scoped d
         `, ...values);
         if (!rows[0]) {
           return NextResponse.json({ error: "Borrador no encontrado" }, { status: 404 });

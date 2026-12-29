@@ -9,7 +9,6 @@ export function moraExtensionComplianceSchemaStatements() {
     `INSERT INTO "MoraExtensionCompliancePolicy"(id,"graceDays","restrictionDays") VALUES(1,2,30) ON CONFLICT DO NOTHING`,
     `ALTER TABLE "CreditMoraExceptionRequest" ADD COLUMN IF NOT EXISTS "compliancePromiseAmount" NUMERIC(20,2)`,
     `ALTER TABLE "CreditMoraExceptionRequest" ADD COLUMN IF NOT EXISTS "centralComplianceAuthorization" JSONB`,
-    `ALTER TABLE "CreditoAbono" ADD COLUMN IF NOT EXISTS "fechaEfectivaPagoVerificada" BOOLEAN NOT NULL DEFAULT TRUE`,
     `CREATE TABLE IF NOT EXISTS "CreditMoraExtensionCompliance" (
       "requestId" UUID PRIMARY KEY REFERENCES "CreditMoraExceptionRequest"(id) ON DELETE RESTRICT,
       "creditoId" INTEGER NOT NULL REFERENCES "Credito"(id) ON DELETE RESTRICT,
@@ -24,9 +23,24 @@ export function moraExtensionComplianceSchemaStatements() {
       "releasedByUserId" INTEGER REFERENCES "Usuario"(id) ON DELETE RESTRICT,
       "releasedByName" TEXT, "releaseReason" TEXT, "releasedAt" TIMESTAMPTZ,
       CHECK ((state<>'WAIVED') OR ("releasedByUserId" IS NOT NULL AND length(trim("releaseReason"))>=5)))`,
-    `ALTER TABLE "CreditMoraExtensionCompliance" ADD COLUMN IF NOT EXISTS "paymentDateReview" BOOLEAN NOT NULL DEFAULT FALSE`,
-    `CREATE INDEX IF NOT EXISTS "CreditMoraExtensionCompliance_customer" ON "CreditMoraExtensionCompliance"("customerKey","enabledOn")`,
-    `CREATE INDEX IF NOT EXISTS "CreditMoraExtensionCompliance_due" ON "CreditMoraExtensionCompliance"("evaluatedAt") WHERE state NOT IN ('WAIVED','CANCELLED')`,
+    // IF NOT EXISTS on ALTER TABLE still takes an exclusive lock. On a warm schema
+    // avoid DDL on both tables. For upgrades follow the same order as refresh.
+    `DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='"CreditMoraExtensionCompliance"'::regclass
+        AND attname='paymentDateReview' AND attnum>0 AND NOT attisdropped) THEN
+        ALTER TABLE "CreditMoraExtensionCompliance" ADD COLUMN IF NOT EXISTS "paymentDateReview" BOOLEAN NOT NULL DEFAULT FALSE;
+      END IF;
+      IF to_regclass('"CreditMoraExtensionCompliance_customer"') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS "CreditMoraExtensionCompliance_customer" ON "CreditMoraExtensionCompliance"("customerKey","enabledOn");
+      END IF;
+      IF to_regclass('"CreditMoraExtensionCompliance_due"') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS "CreditMoraExtensionCompliance_due" ON "CreditMoraExtensionCompliance"("evaluatedAt") WHERE state NOT IN ('WAIVED','CANCELLED');
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='"CreditoAbono"'::regclass
+        AND attname='fechaEfectivaPagoVerificada' AND attnum>0 AND NOT attisdropped) THEN
+        ALTER TABLE "CreditoAbono" ADD COLUMN IF NOT EXISTS "fechaEfectivaPagoVerificada" BOOLEAN NOT NULL DEFAULT TRUE;
+      END IF;
+    END $$`,
     `CREATE TABLE IF NOT EXISTS "MoraExtensionComplianceEvent" (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(), "requestId" UUID REFERENCES "CreditMoraExtensionCompliance"("requestId"),
       action TEXT NOT NULL, payload JSONB NOT NULL, "actorUserId" INTEGER REFERENCES "Usuario"(id),

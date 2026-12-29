@@ -252,8 +252,28 @@ test("AUCO conserva la reserva, protege las evidencias y vincula una única vez 
       [JSON.stringify(payload),draft.id]);
     await changePayload({ ...draft.payload, cuotaInicial: draft.payload.cuotaInicial+1 });
     assert.equal((await check()).signed, false);
+    const delivery = { ...draft.payload, wizardStep:5, fotoEntregaDataUrl:"X".repeat(1_000_000),
+      contratoCedulaFrenteDataUrl:"foto", fotoRemisionCapturedAt:"fecha" };
+    await changePayload(delivery);
+    let projectedDraft;
+    const observingAdapter = {
+      async $queryRawUnsafe(query, ...values) {
+        const rows = await adapter.$queryRawUnsafe(query, ...values);
+        if (query.includes('FROM public."CreditoBorrador"')) projectedDraft = rows[0];
+        return rows;
+      },
+    };
+    assert.equal((await getAucoEvidenceForDraft(draft.id, observingAdapter)).signed, true);
+    assert.equal(projectedDraft.payload.fotoEntregaDataUrl, undefined);
+    assert.equal(projectedDraft.payload.contratoCedulaFrenteDataUrl, undefined);
+    assert.equal(projectedDraft.payload.fotoRemisionCapturedAt, undefined);
+    assert.equal(fingerprint(projectedDraft), fingerprint({ ...draft, payload: delivery }));
+    for (const legacy of [["fotoEntregaDataUrl"], "anterior", null]) {
+      await changePayload(legacy);
+      assert.equal((await getAucoEvidenceForDraft(draft.id, observingAdapter)).signed, false);
+      assert.deepEqual(projectedDraft.payload, legacy);
+    }
     await changePayload({ ...draft.payload, wizardStep:5, fotoEntregaDataUrl:"synthetic" });
-    assert.equal((await check()).signed, true);
     await db.query('UPDATE "AucoFactoryProcess" SET "sealed"=$1 WHERE "draftId"=$2',[reserved.sealed,draft.id]);
     await assert.rejects(check());
     await db.query('UPDATE "AucoFactoryProcess" SET "sealed"=$1 WHERE "draftId"=$2',[signed.sealed,draft.id]);

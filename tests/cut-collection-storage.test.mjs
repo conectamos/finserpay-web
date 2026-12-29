@@ -168,6 +168,7 @@ test("análisis automático lee una vez, conserva tres recaudos unitarios y no e
   assert(f.calls.every(({ sql }) => /^\s*SELECT\b/i.test(sql)));
   assert(!f.calls.some(({ sql }) => /CutCollectionProjection|CreditSadminRegistration|to_regclass|OFFSET/i.test(sql)));
   assert.equal(f.calls.filter(({ sql }) => sql.includes('FROM "Credito" c')).length, 1);
+  assert(!f.calls.some(({ sql }) => /to_jsonb\(c\)|DataUrl/.test(sql)), "evita serializar evidencias del crédito");
   assert.equal(f.calls.filter(({ sql }) => sql.includes('FROM "CreditoAbono" p')).length, 1);
   assert.equal(result.filters.status, "todos");
   assert.equal(selected.status, "pagado");

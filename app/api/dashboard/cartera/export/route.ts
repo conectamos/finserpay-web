@@ -195,7 +195,38 @@ export async function GET(req: Request) {
     const today = new Date();
     const creditos = await prisma.credito.findMany({
       where,
-      include: {
+      select: {
+        id: true,
+        folio: true,
+        estado: true,
+        clienteNombre: true,
+        clienteDocumento: true,
+        clienteTelefono: true,
+        clienteDireccion: true,
+        clienteFechaNacimiento: true,
+        clienteCorreo: true,
+        clienteGenero: true,
+        imei: true,
+        referenciaEquipo: true,
+        equipoMarca: true,
+        equipoModelo: true,
+        contratoSnapshot: true,
+        planCapitalVigente: true,
+        montoCredito: true,
+        valorCuota: true,
+        plazoMeses: true,
+        frecuenciaPago: true,
+        fechaCredito: true,
+        fechaPrimerPago: true,
+        fechaProximoPago: true,
+        pazYSalvoEmitidoAt: true,
+        saldoBaseFinanciado: true,
+        valorEquipoTotal: true,
+        cuotaInicial: true,
+        valorFianza: true,
+        valorInteres: true,
+        tasaInteresEa: true,
+        fianzaPorcentaje: true,
         abonos: {
           where: {
             estado: {

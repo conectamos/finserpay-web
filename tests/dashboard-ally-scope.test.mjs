@@ -204,6 +204,7 @@ test("la sesión comercial activa conserva vendedor/sede y no adopta el aliado d
     const f = harness({ session: { ...central, rolNombre: "VENDEDOR" }, sellerSession });
     const result = await f.render({ aliadoId: "42", month: "2026-07" });
     assert.equal(result.type, f.SellerDashboard);
+    assert.equal(f.sellerCalls.length, 0, "El perfil activo no necesita cargar el selector de vendedores");
     assert.equal(f.allyCalls.length, 0);
     assert.equal(f.overviewCalls.length, 0);
     assert.equal(f.creditCalls.length, 6);

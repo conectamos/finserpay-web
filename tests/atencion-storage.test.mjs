@@ -116,6 +116,32 @@ test("paginar sin filtro operativo limita las estadísticas a la página y conse
   assert.equal((await store.getAttentionInbox(central, { ...filters, filter: 'unread', includeDashboard: false })).total, 45);
 });
 
+test("la bandeja lee el estado de entrega y la clase de archivo sin convertir cada mensaje a JSON", async t => {
+  const f = await fixture(t), { id } = await f.create(), queries = [], store = createAttentionStore(adapter(f.db, queries));
+  await nativeMessage(f.db, id, { at: "2026-10-30T14:00:00Z" });
+  const outgoing = await nativeMessage(f.db, id, { direction: "outbound", at: "2026-10-30T14:02:00Z", status: "failed" });
+  await f.db.query(`UPDATE "AttentionMessage" SET text='',attachment=jsonb_build_object('kind','image','extra',repeat('private',5000)) WHERE id=$1`, [outgoing]);
+  const inbox = await store.getAttentionInbox(central, { ...filters, filter: "unanswered" });
+  assert.equal(inbox.operational.unanswered, 1);
+  assert.equal(inbox.conversations[0].preview, "Imagen");
+  assert.equal(inbox.conversations[0].waitingSince, "2026-10-30T14:00:00.000Z");
+  const reads = queries.filter(item => item.sql.includes('FROM "AttentionMessage" o'));
+  assert.ok(reads.length >= 4, "página, total, contadores y conversaciones activas");
+  for (const query of reads) {
+    assert.match(query.sql, /o\."deliveryStatus"/);
+    assert.doesNotMatch(query.sql, /to_jsonb\((m|o)\)/);
+  }
+  await f.db.exec(`ALTER TABLE "AttentionMessage" DROP COLUMN attachment CASCADE`);
+  const partial = await store.getAttentionInbox(central, filters);
+  assert.equal(partial.conversations[0].preview, "");
+  assert.equal(partial.operational.unanswered, 1);
+  await f.db.exec(`ALTER TABLE "AttentionMessage" DROP COLUMN "deliveryStatus" CASCADE`);
+  const legacy = await store.getAttentionInbox(central, filters);
+  assert.equal(legacy.operational.unanswered, 0);
+  assert.equal(legacy.conversations[0].waitingSince, null);
+  assert.equal(legacy.conversations[0].unreadCount, 1);
+});
+
 test("la identidad consulta columnas concretas sin serializar soportes grandes del crédito", async t => {
   const f = await fixture(t), { id } = await f.create(), queries = [], store = createAttentionStore(adapter(f.db, queries));
   await f.db.exec(`DELETE FROM "Credito" WHERE id=3;

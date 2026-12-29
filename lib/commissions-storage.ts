@@ -73,12 +73,14 @@ function validateReceipt(receipt: CommissionReceiptInput) {
   return { fileName: name || "comprobante", mimeType: mime, base64: bytes.toString("base64"), hash: createHash("sha256").update(bytes).digest("hex") };
 }
 
-async function lockSeller(tx: CommissionDbClient, sellerId: number, requireActiveSeller = true) {
-  if (!Number.isSafeInteger(sellerId) || sellerId <= 0) throw new CommissionError("Vendedor no válido.", 403);
+async function lockSellers(tx: CommissionDbClient, sellerIds: number[], requireActiveSeller = true) {
+  if (sellerIds.some(id => !Number.isSafeInteger(id) || id <= 0)) throw new CommissionError("Vendedor no válido.", 403);
   await tx.$queryRawUnsafe(`SELECT 1 AS locked FROM pg_advisory_xact_lock(721042, 1)`);
-  await tx.$queryRawUnsafe(`SELECT 1 AS locked FROM pg_advisory_xact_lock(721041, $1::integer)`, sellerId);
-  const sellers = await tx.$queryRawUnsafe<{ id: number }[]>(`SELECT id FROM "Vendedor" WHERE id=$1 AND (activo=true OR $2::boolean=false)`, sellerId, requireActiveSeller);
-  if (!sellers.length) throw new CommissionError("Vendedor no disponible.", 403);
+  // Keep the same global-then-seller order as the credit trigger.
+  await tx.$queryRawUnsafe(`SELECT pg_advisory_xact_lock(721041, id)::text AS locked
+    FROM (SELECT id FROM unnest($1::integer[]) AS ids(id) ORDER BY id) ordered`, sellerIds);
+  const sellers = await tx.$queryRawUnsafe<{ id: number }[]>(`SELECT id FROM "Vendedor" WHERE id=ANY($1::integer[]) AND (activo=true OR $2::boolean=false)`, sellerIds, requireActiveSeller);
+  if (sellers.length !== sellerIds.length) throw new CommissionError("Vendedor no disponible.", 403);
 }
 
 async function assertAdmin(tx: CommissionDbClient, actorId: number, requireActiveScope=false) {
@@ -96,16 +98,16 @@ async function audit(tx: CommissionDbClient, sellerId: number, period: string, a
 
 /** Canonical credits are ranked globally before filtering seller, so replays
  * assigned to another seller cannot create a second commission. */
-async function readCredits(tx: CommissionDbClient, sellerId: number|null, now: Date) {
+async function readCredits(tx: CommissionDbClient, sellerIds: number[] | null, now: Date) {
   return tx.$queryRawUnsafe<(Credit & { period: string; sellerId:number })[]>(`
     WITH candidates AS (
       SELECT c.id, c.folio AS code, c."vendedorId", origin_s.nombre AS "branchName",origin_s.id AS "branchId",
         COALESCE((j.snapshot->>'originAllyId')::integer,origin_s."aliadoId") AS "allyId",
         COALESCE(j."finalizedAt", GREATEST(c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt") AT TIME ZONE 'UTC') AS finalized,
-        COALESCE('solicitud:'||NULLIF(c."contratoSnapshot"#>>'{comisiones,solicitudId}',''),
-          'solicitud:'||NULLIF(c."contratoSnapshot"->>'solicitudId',''),
-          'firma:'||NULLIF(c."contratoSnapshot"#>>'{firma,procesoUuid}',''),
-          'assessment:'||NULLIF(c."contratoSnapshot"#>>'{comisiones,dataCreditoAssessmentId}',''), 'folio:'||c.folio) AS operation,
+        COALESCE('solicitud:'||NULLIF(meta.comisiones->>'solicitudId',''),
+          'solicitud:'||NULLIF(meta."solicitudId",''),
+          'firma:'||NULLIF(meta.firma->>'procesoUuid',''),
+          'assessment:'||NULLIF(meta.comisiones->>'dataCreditoAssessmentId',''), 'folio:'||c.folio) AS operation,
         regexp_replace(COALESCE(c."clienteDocumento",''),'[^0-9]','','g') || ':' || c.imei AS identity,
         c."createdAt",
         (c."vendedorId" IS NOT NULL AND c."contratoAceptadoAt" IS NOT NULL AND c."pagareAceptadoAt" IS NOT NULL
@@ -114,22 +116,26 @@ async function readCredits(tx: CommissionDbClient, sellerId: number|null, now: D
         AND c."createdAt" >= $2::timestamptz AT TIME ZONE 'UTC'
         AND c."fechaCredito" >= $2::timestamptz AT TIME ZONE 'UTC'
         AND COALESCE(j."isTest",false)=false
-        AND COALESCE(c."contratoSnapshot"#>>'{comisiones,isTest}','false') <> 'true'
-        AND COALESCE(c."contratoSnapshot"->>'isTest','false') <> 'true'
-        AND COALESCE(c."contratoSnapshot"->>'testMode','false') <> 'true'
-        AND COALESCE(c."contratoSnapshot"->>'modoPrueba','false') <> 'true'
-        AND COALESCE(c."contratoSnapshot"->>'duplicateOfCreditId','') = ''
+        AND COALESCE(meta.comisiones->>'isTest','false') <> 'true'
+        AND COALESCE(meta."isTest",'false') <> 'true'
+        AND COALESCE(meta."testMode",'false') <> 'true'
+        AND COALESCE(meta."modoPrueba",'false') <> 'true'
+        AND COALESCE(meta."duplicateOfCreditId",'') = ''
         AND upper(c."clienteNombre") !~ '(^|[^A-Z])(PRUEBA[S]?|TEST|DEMO)([^A-Z]|$)'
         AND COALESCE(c."observacionAdmin",'') NOT ILIKE '%modo prueba%') AS eligible
       FROM "Credito" c JOIN "Sede" s ON s.id=c."sedeId"
+      LEFT JOIN LATERAL jsonb_to_record(
+        CASE WHEN jsonb_typeof(c."contratoSnapshot")='object' THEN c."contratoSnapshot" END
+      ) AS meta(comisiones jsonb, firma jsonb, "solicitudId" text, "isTest" text,
+        "testMode" text, "modoPrueba" text, "duplicateOfCreditId" text) ON true
       LEFT JOIN "CommissionCreditSource" j ON j."creditId"=c.id
       LEFT JOIN "Sede" origin_s ON origin_s.id=COALESCE((j.snapshot->>'originBranchId')::integer,(j.snapshot->>'branchId')::integer,c."sedeId")
     ), ranked AS (
       SELECT *,row_number() OVER(PARTITION BY operation ORDER BY "createdAt",id) AS operation_rank,
         row_number() OVER(PARTITION BY identity ORDER BY "createdAt",id) AS identity_rank FROM candidates
     ) SELECT id,code,"branchName","branchId","allyId","vendedorId" AS "sellerId",finalized AS "finalizedAt",to_char(finalized AT TIME ZONE 'America/Bogota','YYYY-MM') AS period
-      FROM ranked WHERE ($1::integer IS NULL OR "vendedorId"=$1) AND eligible=true AND operation_rank=1 AND identity_rank=1 AND finalized >= $2::timestamptz AND finalized <= $3::timestamptz
-      ORDER BY finalized,id`, sellerId, COMMISSION_STARTS_AT, now.toISOString());
+      FROM ranked WHERE ($1::integer[] IS NULL OR "vendedorId"=ANY($1::integer[])) AND eligible=true AND operation_rank=1 AND identity_rank=1 AND finalized >= $2::timestamptz AND finalized <= $3::timestamptz
+      ORDER BY finalized,id`, sellerIds, COMMISSION_STARTS_AT, now.toISOString());
 }
 
 function balanceFilters(input:Partial<AdminCommissionBalanceFilters>,now:Date):AdminCommissionBalanceFilters{
@@ -203,9 +209,29 @@ async function projectAdminCommissionBalances(tx:CommissionDbClient,now:Date,fil
   return {...base,periods:[...periods].sort().reverse(),rows:rows.slice((filters.page-1)*40,filters.page*40),total:rows.length,totals};
 }
 
-async function syncPeriods(tx: CommissionDbClient, sellerId: number, now: Date): Promise<CommissionPeriod[]> {
-  const credits = await readCredits(tx, sellerId, now);
-  const existing = await tx.$queryRawUnsafe<PeriodRow[]>(`SELECT * FROM "CommissionPeriod" WHERE "sellerId"=$1`, sellerId);
+/** Read once under the commission locks. A single global ranking must precede grouping by seller. */
+async function readPeriodInputs(tx: CommissionDbClient, sellerIds: number[], now: Date) {
+  const credits = await readCredits(tx, sellerIds, now);
+  const periods = await tx.$queryRawUnsafe<(PeriodRow & { sellerId: number })[]>(`
+    SELECT "sellerId", period, "creditCount", rate, generated, credits
+    FROM "CommissionPeriod" WHERE "sellerId"=ANY($1::integer[])`, sellerIds);
+  const requests = await tx.$queryRawUnsafe<Pick<RequestRow, "id" | "sellerId" | "period" | "status" | "amount">[]>(`
+    SELECT id, "sellerId", period, status, amount FROM "CommissionRequest"
+    WHERE "sellerId"=ANY($1::integer[]) AND status IN ('PENDING','PAID')
+    ORDER BY "sellerId", period, "createdAt", id`, sellerIds);
+  return {
+    credits: Map.groupBy(credits, row => row.sellerId),
+    periods: Map.groupBy(periods, row => row.sellerId),
+    requests: Map.groupBy(requests, row => row.sellerId),
+  };
+}
+
+async function syncPeriods(tx: CommissionDbClient, sellerId: number, now: Date,
+  batch?: Awaited<ReturnType<typeof readPeriodInputs>>): Promise<CommissionPeriod[]> {
+  const inputs = batch ?? await readPeriodInputs(tx, [sellerId], now);
+  const credits = inputs.credits.get(sellerId) ?? [];
+  const existing = inputs.periods.get(sellerId) ?? [];
+  const requestsByPeriod = Map.groupBy(inputs.requests.get(sellerId) ?? [], row => row.period);
   const periods = new Set([commissionPeriodAt(now), ...existing.map(row => row.period), ...credits.map(credit => credit.period)]);
   const result: CommissionPeriod[] = [];
   for (const period of Array.from(periods).sort().reverse()) {
@@ -225,7 +251,7 @@ async function syncPeriods(tx: CommissionDbClient, sellerId: number, now: Date):
         { previous: previous ? { count: previous.creditCount, rate: previous.rate, generated: Number(previous.generated), credits: previous.credits } : null,
           current: { count: included.length, rate: calculated.rate, generated: calculated.generated, credits: included } }, now);
     }
-    const requests = await tx.$queryRawUnsafe<RequestRow[]>(`${requestSelection} WHERE r."sellerId"=$1 AND r.period=$2 ORDER BY r."createdAt",r.id`, sellerId, period);
+    const requests = requestsByPeriod.get(period) ?? [];
     const paid = requests.filter(row => row.status === "PAID").reduce((sum, row) => sum + Number(row.amount), 0);
     let capacity = Math.max(0, calculated.generated - paid);
     let reserved = 0;
@@ -264,7 +290,7 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
       const base = { active: commissionsAreActive(now), startsAt: COMMISSION_STARTS_AT, serverNow: now.toISOString(), currentPeriod: commissionPeriodAt(now), payoutsPaused: false };
       if (!base.active) return { ...base, periods: [], requests: [] };
       return transaction(async tx => {
-        await lockSeller(tx, sellerId);
+        await lockSellers(tx, [sellerId]);
         const periods = await syncPeriods(tx, sellerId, now);
         const payoutsPaused = (await readCommissionBags(tx, now, sellerId)).some(bag => bag.paused);
         const rows = await tx.$queryRawUnsafe<RequestRow[]>(`${requestSelection} WHERE r."sellerId"=$1 ORDER BY r."createdAt" DESC,r.id`, sellerId);
@@ -275,7 +301,7 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
       const now = clock(); requireActive(now);
       const input = validateCommissionRequest(rawInput, commissionPeriodAt(now));
       return transaction(async tx => {
-        await lockSeller(tx, sellerId);
+        await lockSellers(tx, [sellerId]);
         const prior = await tx.$queryRawUnsafe<RequestRow[]>(`${requestSelection} WHERE r."sellerId"=$1 AND r."idempotencyKey"=$2`, sellerId, input.idempotencyKey);
         if (prior[0]) {
           if (Number(prior[0].amount) !== input.amount || prior[0].nequi !== input.nequi || prior[0].period !== input.period) {
@@ -314,7 +340,14 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
       await assertAdmin(db, actorId);
       if (!commissionsAreActive(now)) return [];
       const sellers = await db.$queryRawUnsafe<{ sellerId: number }[]>(`SELECT DISTINCT "sellerId" FROM "CommissionRequest" ORDER BY "sellerId"`);
-      for (const seller of sellers) await transaction(async tx => { await lockSeller(tx, seller.sellerId, false); await syncPeriods(tx, seller.sellerId, now); });
+      if (sellers.length) {
+        await transaction(async tx => {
+          const sellerIds = sellers.map(row => row.sellerId);
+          await lockSellers(tx, sellerIds, false);
+          const inputs = await readPeriodInputs(tx, sellerIds, now);
+          for (const id of sellerIds) await syncPeriods(tx, id, now, inputs);
+        });
+      }
       const rows = await db.$queryRawUnsafe<Array<Pick<RequestRow, "id" | "period" | "amount" | "status" | "createdAt" | "sellerId"> & {
         sellerName: string; branchNames: (string | null)[]; nequiLast4: string;
       }>>(`SELECT r.id,r.period,r.amount,r.status,r."createdAt",r."sellerId",v.nombre AS "sellerName",
@@ -352,7 +385,7 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
       if (cleaned.length < 3 || cleaned.length > 1000) throw new CommissionError("Indica un motivo de rechazo entre 3 y 1000 caracteres.");
       return transaction(async tx => {
         await assertAdmin(tx, actorId);
-        const initial = await findRequest(tx, id); await lockSeller(tx, initial.sellerId, false);
+        const initial = await findRequest(tx, id); await lockSellers(tx, [initial.sellerId], false);
         const request = await findRequest(tx, id);
         if (request.status === "REJECTED") return serializeRequest(request);
         if (request.status !== "PENDING") throw new CommissionError("La solicitud ya está pagada.", 409);
@@ -365,7 +398,7 @@ export function createCommissionStore(db: CommissionDatabase, clock: () => Date 
       validateId(id); const now = clock(); requireActive(now); const receipt = validateReceipt(receiptInput);
       return transaction(async tx => {
         await assertAdmin(tx, actorId);
-        const initial = await findRequest(tx, id); await lockSeller(tx, initial.sellerId, false);
+        const initial = await findRequest(tx, id); await lockSellers(tx, [initial.sellerId], false);
         // Recalculate before confirming; a cancelled underlying credit invalidates
         // the reservation instead of authorizing an uncovered payment.
         const periods = await syncPeriods(tx, initial.sellerId, now);

@@ -107,6 +107,51 @@ test("paginación y totales aplican búsqueda global antes del límite y cartera
   await f.pg.query('UPDATE "Vendedor" SET nombre=\'Asesor 100% local\' WHERE id=$1',[wanted.sellerId]);assert.equal((await f.store.listAdminCommissionBalances(1,{search:"%"})).total,1);assert.equal((await f.store.listAdminCommissionBalances(1,{search:"' OR true --"})).total,0);assert.equal((await f.store.listAdminCommissionBalances(1,{search:"Sucursal aliada"})).total,41);
 });
 
+test("la bandeja recalcula en un lote y ajusta reservas por vendedor y periodo bajo los bloqueos", async t => {
+  const f = await fixture(t);
+  await f.credits(15);
+  await f.credits(14, { sellerId: 2 });
+  await f.credit({ sellerId: 2, snapshot: { solicitudId: "local-operation-1" } });
+  await f.credit({ sellerId: 2, snapshot: { modoPrueba: true } });
+  const valid = await f.movement({ sellerId: 1, amount: 200000 });
+  const duplicate = await f.movement({ sellerId: 2, amount: 100000 });
+  const next = await f.movement({ sellerId: 1, period: "2026-11", amount: 100000 });
+  f.trace.length = 0;
+  const rows = await f.store.listAdminCommissionRequests(1);
+  assert.equal(rows.find(row => row.id === valid).status, "PENDING");
+  assert.equal(rows.find(row => row.id === duplicate).status, "REJECTED");
+  assert.equal(rows.find(row => row.id === next).status, "REJECTED");
+  const reads = f.trace.filter(({ sql }) => sql.includes("WITH candidates AS"));
+  assert.equal(reads.length, 1);
+  const locks = f.trace.filter(({ sql }) => sql.includes("pg_advisory_xact_lock"));
+  assert.equal(locks.length, 2);
+  assert.deepEqual(locks[1].args[0], [1, 2]);
+  assert.ok(locks.every(lock => lock.tx === reads[0].tx && f.trace.indexOf(lock) < f.trace.indexOf(reads[0])));
+  assert.equal(f.trace.filter(({ sql }) => sql.includes("status IN ('PENDING','PAID')")).length, 1);
+  assert.equal((await f.store.getSellerCommissionDashboard(2)).periods.find(row => row.period === "2026-10").validCreditCount, 14);
+});
+
+test("las bolsas y los saldos respetan contratos heredados y marcas de prueba aun sin diario", async t => {
+  const f = await fixture(t);
+  await f.credits(9);
+  await f.pg.exec(`DELETE FROM "CommissionCreditSource";
+    ALTER TABLE "Credito" DISABLE TRIGGER finser_commission_credit_source_trigger;
+    UPDATE "Credito" SET "contratoSnapshot"=CASE id
+      WHEN 1 THEN NULL
+      WHEN 2 THEN 'null'::jsonb
+      WHEN 3 THEN '[]'::jsonb
+      WHEN 4 THEN '"firma antigua"'::jsonb
+      WHEN 5 THEN '{"isTest":true}'::jsonb
+      WHEN 6 THEN '{"comisiones":{"isTest":"true"}}'::jsonb
+      WHEN 7 THEN '{"modoPrueba":true}'::jsonb
+      WHEN 8 THEN '{"testMode":true}'::jsonb
+      WHEN 9 THEN '{"duplicateOfCreditId":123}'::jsonb END;`);
+  const dashboard = await f.store.getSellerCommissionDashboard(1);
+  assert.equal(dashboard.periods.find(row => row.period === "2026-10").validCreditCount, 4);
+  const bags = await f.store.listAdminCommissionBags(1);
+  assert.equal(bags.find(row => row.allyId === 1).totalBalance, 2000000);
+});
+
 test("cada reporte revalida administrador central y alcance activo dentro del snapshot",async t=>{
   const f=await fixture(t);await f.credits(15);for(const id of [2,3,999])await assert.rejects(f.store.listAdminCommissionBalances(id),{status:403});
   for(const [deny,restore] of [
