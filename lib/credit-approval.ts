@@ -15,6 +15,7 @@ import { getCreditApprovalReissueState } from "@/lib/credit-approval-reissue-sta
 import { isFirmaSeguroCompletedStatus } from "@/lib/firmaseguro";
 import { getColombiaDepartmentLabel } from "@/lib/colombia-locations";
 import { resolveContractualCreditImei } from "@/lib/credit-contract-imei";
+import { DATACREDITO_MAX_SCORE } from "@/lib/datacredito/policy";
 
 export type ApprovalDatabase = Pick<Prisma.TransactionClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 export type { ApprovalActor } from "@/lib/credit-approval-actor";
@@ -265,7 +266,7 @@ export function buildCreditApprovalDetail(credit: ApprovalCredit, review: Approv
   const offer = record(assessment?.offer);
   const savedTerms = record(record(record(credit.contratoSnapshot).financiero).dataCredito);
   const score = numeric(assessment?.score);
-  const validScore = score !== null && Number.isInteger(score) && score >= -1 && score <= 950;
+  const validScore = score !== null && Number.isInteger(score) && score >= -1 && score <= DATACREDITO_MAX_SCORE;
   const approved = isApprovedReview(review);
 
   // Same stored commercial installment precedence used by the credit factory.

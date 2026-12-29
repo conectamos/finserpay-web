@@ -101,7 +101,10 @@ async function requireSchema() {
 function rootEligible(root: Assessment) {
   if (root.providerStatus !== "ACCEPTED") return false;
   if (root.status === "NO_EVALUADO") {
-    return root.errorCode === "NO_EVALUABLE_INFORMATION" && [null, "-", "TX-", "07"].includes(root.transactionCode) &&
+    const retryableResult =
+      (root.errorCode === "NO_EVALUABLE_INFORMATION" && [null, "-", "TX-", "01", "07"].includes(root.transactionCode)) ||
+      (root.errorCode === "POLICY_SCORE_BAND_UNCONFIGURED" && root.transactionCode === "01");
+    return retryableResult &&
       root.score === null && root.decision === null && root.offer === null && root.durationMs !== null && root.durationMs >= 0;
   }
   return ["APROBADO", "RECHAZADO"].includes(root.status) && root.transactionCode === "01" &&

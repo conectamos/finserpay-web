@@ -21,6 +21,7 @@ import ManualCreditCapConsole from "@/app/dashboard/parametros-credito/manual-cr
 import SecondCreditAuthorizationConsole from "@/app/dashboard/parametros-credito/second-credit-authorization-console";
 import IndividualCreditAuthorizationConsole from "@/app/dashboard/parametros-credito/individual-credit-authorization-console";
 import {
+  DATACREDITO_LEGACY_MAX_SCORE,
   DATACREDITO_MAX_SCORE,
   DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT,
   DATACREDITO_MAX_INSTALLMENT_COUNT,
@@ -1026,6 +1027,25 @@ function parseInteger(value: string) {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
+function hasLegacyNumericCoverage(bands: EditableBand[], platform: DataCreditoPolicyPlatform) {
+  const ranges = bands
+    .filter((band) => band.platform === platform && !isNoInformationBand(band))
+    .map((band) => ({
+      min: parseInteger(band.scoreMin),
+      max: parseInteger(band.scoreMax),
+    }))
+    .sort((left, right) => (left.min ?? -1) - (right.min ?? -1));
+
+  return ranges[0]?.min === MIN_NUMERIC_SCORE &&
+    ranges.at(-1)?.max === DATACREDITO_LEGACY_MAX_SCORE &&
+    ranges.every((range, index) =>
+      range.min !== null && range.max !== null &&
+      range.min >= MIN_NUMERIC_SCORE && range.max <= DATACREDITO_LEGACY_MAX_SCORE &&
+      range.min <= range.max &&
+      (index === 0 || range.min === (ranges[index - 1].max ?? -2) + 1)
+    );
+}
+
 function validateDraftBands(bands: EditableBand[]): ValidationResult {
   const rowErrors: Record<string, string[]> = {};
   const platformErrors: Record<DataCreditoPolicyPlatform, string[]> = {
@@ -1071,7 +1091,7 @@ function validateDraftBands(bands: EditableBand[]): ValidationResult {
         addRowError(
           rowErrors,
           band.id,
-          "Los rangos solo admiten puntajes de 0 a 950. La regla Sin información no sustituye un puntaje inválido."
+          `Los rangos solo admiten puntajes de ${MIN_NUMERIC_SCORE} a ${MAX_NUMERIC_SCORE}. La regla Sin información no sustituye un puntaje inválido.`
         );
       } else {
         if (
@@ -1082,7 +1102,7 @@ function validateDraftBands(bands: EditableBand[]): ValidationResult {
           addRowError(
             rowErrors,
             band.id,
-            "El puntaje mínimo debe ser un entero entre 0 y 950."
+            `El puntaje mínimo debe ser un entero entre ${MIN_NUMERIC_SCORE} y ${MAX_NUMERIC_SCORE}.`
           );
         }
 
@@ -1094,7 +1114,7 @@ function validateDraftBands(bands: EditableBand[]): ValidationResult {
           addRowError(
             rowErrors,
             band.id,
-            "El puntaje máximo debe ser un entero entre 0 y 950."
+            `El puntaje máximo debe ser un entero entre ${MIN_NUMERIC_SCORE} y ${MAX_NUMERIC_SCORE}.`
           );
         }
       }
@@ -1250,7 +1270,11 @@ function validateDraftBands(bands: EditableBand[]): ValidationResult {
     }
 
     if (sorted.at(-1)?.scoreMax !== MAX_NUMERIC_SCORE) {
-      platformErrors[platform].push("La cobertura debe terminar en 950.");
+      platformErrors[platform].push(
+        hasLegacyNumericCoverage(bands, platform)
+          ? `Agrega una banda de ${DATACREDITO_LEGACY_MAX_SCORE + 1} a ${MAX_NUMERIC_SCORE} con su propia decisión y condiciones.`
+          : `La cobertura debe terminar en ${MAX_NUMERIC_SCORE}.`
+      );
     }
   }
 
@@ -1730,6 +1754,7 @@ function PlatformEditor({
 }) {
   const titleId = `datacredito-${platform.toLowerCase()}-policy-title`;
   const noInformationBand = bands.find(isNoInformationBand);
+  const hasUpperBandGap = hasLegacyNumericCoverage(bands, platform);
   const hasNoInformation = Boolean(noInformationBand);
   const noInformationPending = Boolean(
     noInformationBand && rowErrors[noInformationBand.id]?.length
@@ -1753,7 +1778,7 @@ function PlatformEditor({
               Bandas {platformLabel(platform)}
             </h2>
             <ParameterHelp title="Cobertura de puntajes">
-              Rangos inclusivos con cobertura continua de 0 a 950. Debe existir
+              Rangos inclusivos con cobertura continua de {MIN_NUMERIC_SCORE} a {MAX_NUMERIC_SCORE}. Debe existir
               una regla adicional para Sin información.
             </ParameterHelp>
           </div>
@@ -1781,7 +1806,9 @@ function PlatformEditor({
             disabled={disabled}
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            Agregar banda
+            {hasUpperBandGap
+              ? `Agregar banda ${DATACREDITO_LEGACY_MAX_SCORE + 1}–${MAX_NUMERIC_SCORE}`
+              : "Agregar banda"}
           </Button>
         </div>
       </div>
@@ -2572,8 +2599,21 @@ export default function DatacreditoPolicyConsole() {
   };
 
   const addBand = (platform: DataCreditoPolicyPlatform) => {
-    const nextBand = createDraftBand(platform);
-    setNotice(`Nueva banda agregada para ${platformLabel(platform)}.`);
+    const hasUpperBandGap = hasLegacyNumericCoverage(editableBands, platform);
+    const draft = createDraftBand(platform);
+    const nextBand = hasUpperBandGap
+      ? {
+          ...draft,
+          scoreMin: String(DATACREDITO_LEGACY_MAX_SCORE + 1),
+          scoreMax: String(MAX_NUMERIC_SCORE),
+          suretyPercentage: "",
+          installmentCount: "",
+          maxInstallmentAmount: "",
+        }
+      : draft;
+    setNotice(hasUpperBandGap
+      ? `Nueva banda ${DATACREDITO_LEGACY_MAX_SCORE + 1}–${MAX_NUMERIC_SCORE} agregada para ${platformLabel(platform)}. Completa su decisión y condiciones financieras.`
+      : `Nueva banda agregada para ${platformLabel(platform)}.`);
     setEditableBands((current) => [...current, nextBand]);
     focusPolicyBandEditor(nextBand.id);
   };

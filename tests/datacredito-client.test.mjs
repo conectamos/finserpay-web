@@ -314,6 +314,12 @@ test("distingue la respuesta explicita sin informacion del puntaje valido", () =
   );
   assert.equal(zeroScore.outcome, "SCORE");
   assert.equal(zeroScore.score, 0);
+
+  for (const score of ["950", "951", "1000", 951, 1000]) {
+    const result = parseDataCreditoQueryResponse(providerPayload({ score, transactionCode: "01" }), 3);
+    assert.equal(result.outcome, "SCORE");
+    assert.equal(result.score, Number(score));
+  }
 });
 
 test("mantiene cerrados los estados tecnicos o inconsistentes", () => {
@@ -330,7 +336,8 @@ test("mantiene cerrados los estados tecnicos o inconsistentes", () => {
     missingInformationFlag,
     providerPayload({ hasInformation: "desconocido" }),
     providerPayload({ score: "731.5" }),
-    providerPayload({ score: "951" }),
+    providerPayload({ score: "1001" }),
+    providerPayload({ score: 1001 }),
     providerPayload({ score: null }),
     providerPayload({ score: "sin-puntaje" }),
     providerPayload({ score: "-1" }),

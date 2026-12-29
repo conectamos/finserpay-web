@@ -1,5 +1,6 @@
 import "server-only";
 import type { ApprovalAssessment, ApprovalDatabase } from "@/lib/credit-approval";
+import { DATACREDITO_MAX_SCORE } from "@/lib/datacredito/policy";
 
 // The factory consumes Central's single-use authorization, never the original
 // assessment. Only a finalized sale has this chain. An open draft, a matching
@@ -60,7 +61,7 @@ export async function readConsumedManualSale(
       AND a."retainedUntil" > CURRENT_TIMESTAMP AND a."creditId" IS NULL AND a."consumedAt" IS NULL
       AND a."claimTokenHash" IS NULL
       AND ((a."status" IN ('APROBADO','RECHAZADO') AND a."decision" = a."status"
-            AND a."transactionCode" = '01' AND a."errorCode" IS NULL AND a."score" BETWEEN -1 AND 950
+            AND a."transactionCode" = '01' AND a."errorCode" IS NULL AND a."score" BETWEEN -1 AND ${DATACREDITO_MAX_SCORE}
             AND m."termsSource" = 'ASSESSMENT_OFFER' AND a."offer" = m."baselineOffer")
         OR (a."status" = 'NO_EVALUADO' AND a."decision" IS NULL AND a."score" IS NULL AND a."offer" IS NULL
             AND a."transactionCode" = '07' AND a."errorCode" = 'NO_EVALUABLE_INFORMATION'

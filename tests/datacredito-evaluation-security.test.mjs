@@ -12,6 +12,7 @@ import { DocumentBlacklistError } from "../lib/document-blacklist-core.ts";
 import { SecondCreditAuthorizationError } from "../lib/second-credit-authorization-core.ts";
 const jiti = createJiti(import.meta.url);
 const { createDataCreditoClient, DataCreditoError: RealDataCreditoError } = await jiti.import("../lib/datacredito/client.ts");
+const policyModule = await jiti.import("../lib/datacredito/policy.ts");
 
 const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -283,7 +284,7 @@ function evaluationFixture(options = {}) {
     hashDataCreditoRequestMetadata: () => "metadata-hash",
     isDataCreditoAuditConfigured: () => true,
     buildDataCreditoIdentityHashes: input => ({ documentHash: input.documentNumber, surnameHash: input.firstSurname }),
-    getAssignedDataCreditoPolicy: async () => ({ kind: "READY", policy: { version: 3, revisionId: 8 } }),
+    getAssignedDataCreditoPolicy: async () => ({ kind: "READY", policy: { version: 3, revisionId: 8, ...options.policy } }),
     getDataCreditoAssessmentById: async () => null,
     reuseDataCreditoAssessment: async input => { record("reuse", input); return state.cached; },
     reserveDataCreditoAssessment: async input => {
@@ -348,14 +349,20 @@ function evaluationFixture(options = {}) {
     "@/lib/datacredito/database-errors": { isDataCreditoUniqueViolation: () => false },
     "@/lib/datacredito/daily-quota": { serializeDataCreditoDailyQuota: value => value },
     "@/lib/datacredito/policy": {
-      DATACREDITO_MAX_SCORE: 999, DATACREDITO_MIN_SCORE: 0, DATACREDITO_NO_INFORMATION_SCORE: -1,
+      DATACREDITO_MAX_SCORE: policyModule.DATACREDITO_MAX_SCORE, DATACREDITO_LEGACY_MAX_SCORE: 950,
+      DATACREDITO_MIN_SCORE: 0, DATACREDITO_NO_INFORMATION_SCORE: -1,
       isDataCreditoNoInformationScore: score => score === -1,
       normalizeDataCreditoPlatform: platform => ["IPHONE", "ANDROID"].includes(platform) ? platform : null,
-      resolveDataCreditoDecision: () => ({ decision: options.decision || "APROBADO", offer: {} }),
+      resolveDataCreditoPolicyBand: (...args) => options.policy ? policyModule.resolveDataCreditoPolicyBand(...args) : {},
+      resolveDataCreditoDecision: (...args) => options.policy ? policyModule.resolveDataCreditoDecision(...args)
+        : ({ decision: options.decision || "APROBADO", offer: {} }),
     },
     "@/lib/datacredito/admin-storage": {
       storePendingDataCreditoSecureRecord: async input => record("secure", input),
-      failDataCreditoAssessmentWithSecureRecord: async input => record("fail-secure", input),
+      failDataCreditoAssessmentWithSecureRecord: async input => {
+        record("fail-secure", input);
+        if (input.errorCode === "POLICY_SCORE_BAND_UNCONFIGURED") state.cached = { kind: "REQUIRES_REVIEW" };
+      },
       completeDataCreditoAssessmentWithSecureRecord: async input => {
         record("complete", input);
         const assessment = { id: input.id, status: input.decision, offer: input.offer };
@@ -492,6 +499,50 @@ test("el endpoint conserva ceros iniciales, tildes, ñ y apellidos compuestos al
   assert.equal(provider.firstSurname, "DE LA PEÑA");
   assert.ok(api.calls.find(call => call.name === "reserve").input.consentAt instanceof Date);
   assert.equal(api.state.locked, false);
+});
+
+test("TX01 con puntaje superior a 950 requiere una nueva banda publicada antes de generar oferta", async () => {
+  const legacyBand = { id: "old", platform: "IPHONE", scoreMin: 0, scoreMax: 950, decision: "APROBADO",
+    initialPaymentPercentage: 40, suretyPercentage: 20, maxFinancedAmount: 1_000_000,
+    installmentCount: 24, maxInstallmentAmount: 160_000 };
+  const upperBand = { id: "high", platform: "IPHONE", scoreMin: 951, scoreMax: 1000, decision: "APROBADO",
+    initialPaymentPercentage: 20, suretyPercentage: 75, maxFinancedAmount: 4_000_000,
+    installmentCount: 48, maxInstallmentAmount: 160_000 };
+  const providerReply = score => ({ outcome: "SCORE", score, durationMs: 125, transactionCode: "01",
+    providerStatus: "ACCEPTED", providerPayload: { status: "ACCEPTED", content: {
+      respuesta: { informacionRiesgo: { conInformacion: true, score: String(score) } },
+    } } });
+  for (const score of [951, 1000]) {
+    const legacy = evaluationFixture({ policy: { bands: [legacyBand] }, provider: () => providerReply(score) });
+    const failure = await legacy.request({});
+    assert.equal(failure.status, 422);
+    assert.equal((await failure.json()).code, "POLICY_SCORE_BAND_UNCONFIGURED");
+    const stored = legacy.calls.find(call => call.name === "fail-secure").input;
+    assert.equal(stored.errorCode, "POLICY_SCORE_BAND_UNCONFIGURED");
+    assert.equal(stored.transactionCode, "01");
+    assert.equal(stored.providerStatus, "ACCEPTED");
+    const providerEnvelope = legacy.calls.find(call => call.name === "seal" && call.input.providerPayload.status === "ACCEPTED");
+    assert.equal(providerEnvelope.input.providerPayload.content.respuesta.informacionRiesgo.score, String(score));
+    assert.ok(!legacy.calls.some(call => call.name === "complete"));
+    const finalLink = legacy.calls.findLast(call => call.name === "attach");
+    assert.equal(finalLink.input.status, "NO_EVALUADO");
+    assert.equal(finalLink.input.errorCode, "POLICY_SCORE_BAND_UNCONFIGURED");
+    const retry = await legacy.request({});
+    assert.equal(retry.status, 409);
+    assert.equal((await retry.json()).code, "ASSESSMENT_REQUIRES_REVIEW");
+    assert.equal(legacy.calls.filter(call => call.name === "provider").length, 1);
+
+    const current = evaluationFixture({ policy: { bands: [legacyBand, upperBand] }, provider: () => providerReply(score) });
+    assert.equal((await current.request({})).status, 200);
+    const completed = current.calls.find(call => call.name === "complete").input;
+    assert.equal(completed.score, score);
+    assert.equal(completed.decision, "APROBADO");
+    assert.equal(completed.offer.maxFinancedAmount, 4_000_000);
+    assert.equal(completed.offer.initialPaymentPercentage, 20);
+    assert.equal(completed.offer.suretyPercentage, 75);
+    assert.equal(completed.offer.installmentCount, 48);
+    assert.equal(completed.offer.maxInstallmentAmount, 160_000);
+  }
 });
 
 test("un fallo verificando segundo crédito responde 503 antes de reservar evaluación o consultar al proveedor", async () => {

@@ -10,6 +10,7 @@ import ts from "typescript";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)) } });
 const draftApproval = jiti("../lib/datacredito/draft-approval.ts");
+const { DATACREDITO_MAX_SCORE } = jiti("../lib/datacredito/policy.ts");
 const storage = readFileSync(new URL("../lib/datacredito/storage.ts", import.meta.url), "utf8");
 const setup = readFileSync(new URL("../scripts/setup-datacredito.sql", import.meta.url), "utf8");
 const guardStart = setup.indexOf('CREATE OR REPLACE FUNCTION "finser_has_bound_datacredito_draft_v1"(');
@@ -79,7 +80,7 @@ async function fixture(t, documentNumber = "123456789") {
   const database = databaseFor(pg);
   const loaded = { exports: {} };
   runInNewContext(compiled, { module: loaded, exports: loaded.exports, prisma: database,
-    ...draftApproval, createHmac, randomBytes, Date, Number, String,
+    ...draftApproval, DATACREDITO_MAX_SCORE, createHmac, randomBytes, Date, Number, String,
     ensureDataCreditoSchema: async () => {}, getAuditHmacSecret: () => "fictitious-draft-approval-test-key",
   });
   const operations = loaded.exports;

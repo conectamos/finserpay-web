@@ -97,7 +97,7 @@ test("evidencia ausente, contenido incorrecto y PDF sin firma impiden aprobar", 
 });
 
 test("una evaluación pendiente o un score fuera de rango no habilita el OK", () => {
-  for (const score of [null, -2, 951, 700.5, "invalid"]) {
+  for (const score of [null, -2, 1001, 700.5, "invalid"]) {
     const fixture = approvalFixture();
     fixture.assessment.score = score;
     assert.equal(details(fixture).canApprove, false);
@@ -105,6 +105,16 @@ test("una evaluación pendiente o un score fuera de rango no habilita el OK", ()
   const pending = approvalFixture();
   pending.assessment.status = "PENDIENTE";
   assert.equal(details(pending).canApprove, false);
+});
+
+test("el expediente válido conserva los puntajes aprobados de la nueva banda", () => {
+  for (const score of [951, 1000]) {
+    const fixture = approvalFixture();
+    fixture.assessment.score = score;
+    const detail = details(fixture);
+    assert.equal(detail.score, score);
+    assert.equal(detail.canApprove, true);
+  }
 });
 
 test("históricos, pagados, anulados y créditos sin plataforma o valores válidos no reciben un nuevo OK", async (t) => {

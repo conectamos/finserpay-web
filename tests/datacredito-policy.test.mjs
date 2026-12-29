@@ -12,6 +12,8 @@ const {
   DATACREDITO_DEFAULT_ANDROID_INSTALLMENT_COUNT,
   DATACREDITO_DEFAULT_IPHONE_INSTALLMENT_COUNT,
   DATACREDITO_DEFAULT_IPHONE_MAX_INSTALLMENT_AMOUNT,
+  DATACREDITO_LEGACY_MAX_SCORE,
+  DATACREDITO_MAX_SCORE,
   DATACREDITO_NO_INFORMATION_SCORE,
   DATACREDITO_RISK_METRIC_VERSION,
   DataCreditoPolicyValidationError,
@@ -85,6 +87,30 @@ function completeBands() {
       suretyPercentage: 90,
       maxFinancedAmount: 600_000,
     },
+    {
+      id: "android-951-1000",
+      platform: "ANDROID",
+      scoreMin: 951,
+      scoreMax: 1000,
+      decision: "APROBADO",
+      initialPaymentPercentage: 0,
+      suretyPercentage: 75,
+      maxFinancedAmount: 2_500_000,
+      installmentCount: 16,
+      maxInstallmentAmount: null,
+    },
+    {
+      id: "iphone-951-1000",
+      platform: "IPHONE",
+      scoreMin: 951,
+      scoreMax: 1000,
+      decision: "APROBADO",
+      initialPaymentPercentage: 20,
+      suretyPercentage: 75,
+      maxFinancedAmount: 4_000_000,
+      installmentCount: 48,
+      maxInstallmentAmount: 160_000,
+    },
   ];
 }
 
@@ -97,6 +123,7 @@ function finserCommercialBands() {
     [501, 700, 10, 60, 1_800_000],
     [701, 800, 5, 40, 2_200_000],
     [801, 950, 0, 25, 2_500_000],
+    [951, 1000, 7, 30, 2_800_000],
   ];
 
   return ["ANDROID", "IPHONE"].flatMap((platform) =>
@@ -118,14 +145,14 @@ function finserCommercialBands() {
 function strictFinancingBands() {
   return completeBands().map((band) => ({
     ...band,
-    installmentCount:
+    installmentCount: band.installmentCount ?? (
       band.platform === "IPHONE"
         ? DATACREDITO_DEFAULT_IPHONE_INSTALLMENT_COUNT
-        : DATACREDITO_DEFAULT_ANDROID_INSTALLMENT_COUNT,
-    maxInstallmentAmount:
+        : DATACREDITO_DEFAULT_ANDROID_INSTALLMENT_COUNT),
+    maxInstallmentAmount: band.maxInstallmentAmount ?? (
       band.platform === "IPHONE"
         ? DATACREDITO_DEFAULT_IPHONE_MAX_INSTALLMENT_AMOUNT
-        : null,
+        : null),
   }));
 }
 
@@ -233,16 +260,18 @@ test("exige terminos financieros explicitos al publicar una politica", () => {
 
 test("acepta una regla sin informacion y cobertura completa por plataforma", () => {
   const parsed = parseDataCreditoPolicyBands(completeBands());
-  assert.equal(parsed.length, 6);
+  assert.equal(parsed.length, 8);
   assert.deepEqual(
     parsed.map((band) => `${band.platform}:${band.scoreMin}-${band.scoreMax}`),
     [
       "ANDROID:-1--1",
       "ANDROID:0-499",
       "ANDROID:500-950",
+      "ANDROID:951-1000",
       "IPHONE:-1--1",
       "IPHONE:0-699",
       "IPHONE:700-950",
+      "IPHONE:951-1000",
     ]
   );
   assert.equal(isDataCreditoNoInformationScore(-1), true);
@@ -315,14 +344,14 @@ test("rechaza huecos que producirian decisiones implicitas", () => {
 
 test("rechaza solapes y rangos fuera del score documentado", () => {
   const bands = completeBands();
-  bands[1] = { ...bands[1], scoreMin: 499, scoreMax: 951 };
+  bands[1] = { ...bands[1], scoreMin: 499, scoreMax: 1001 };
 
   assert.throws(
     () => parseDataCreditoPolicyBands(bands),
     (error) =>
       error instanceof DataCreditoPolicyValidationError &&
       error.issues.some((issue) => issue.includes("superponen")) &&
-      error.issues.some((issue) => issue.includes("entre 0 y 950"))
+      error.issues.some((issue) => issue.includes("entre 0 y 1000"))
   );
 });
 
@@ -962,7 +991,79 @@ test("resuelve decision y oferta desde la version exacta de politica", () => {
     },
   });
   assert.equal(resolveDataCreditoDecision(policy, "ANDROID", -2), null);
-  assert.equal(resolveDataCreditoDecision(policy, "ANDROID", 951), null);
+  assert.equal(resolveDataCreditoDecision(policy, "ANDROID", 1001), null);
+});
+
+test("preserva las revisiones históricas y exige una regla expresa para el nuevo rango 951–1000", () => {
+  assert.equal(DATACREDITO_LEGACY_MAX_SCORE, 950);
+  assert.equal(DATACREDITO_MAX_SCORE, 1000);
+  const legacy = completeBands().filter(band => band.scoreMin <= DATACREDITO_LEGACY_MAX_SCORE);
+  assert.throws(() => parseDataCreditoPolicyBands(legacy), DataCreditoPolicyValidationError);
+  const legacyPolicy = { version: 7, bands: parseDataCreditoPolicyBands(legacy, { allowLegacyCoverage: true }) };
+  const newPolicy = { version: 8, bands: parseDataCreditoPolicyBands(completeBands()) };
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    for (const score of [-1, 0, 499, 500, 699, 700, 950]) {
+      const historic = resolveDataCreditoDecision(legacyPolicy, platform, score);
+      const current = resolveDataCreditoDecision(newPolicy, platform, score);
+      assert.ok(historic);
+      assert.deepEqual(current, { ...historic, offer: { ...historic.offer, policyVersion: 8 } });
+    }
+    for (const score of [951, 1000]) {
+      assert.equal(resolveDataCreditoDecision(legacyPolicy, platform, score), null);
+      const current = resolveDataCreditoDecision(newPolicy, platform, score);
+      assert.equal(current.decision, "APROBADO");
+      const expected = platform === "ANDROID"
+        ? { initialPaymentPercentage: 0, suretyPercentage: 75, maxFinancedAmount: 2_500_000,
+          installmentCount: 16, maxInstallmentAmount: null, policyVersion: 8 }
+        : { initialPaymentPercentage: 20, suretyPercentage: 75, maxFinancedAmount: 4_000_000,
+          installmentCount: 48, maxInstallmentAmount: 160_000, policyVersion: 8 };
+      assert.deepEqual(current.offer, expected);
+    }
+    assert.equal(resolveDataCreditoDecision(newPolicy, platform, 1001), null);
+  }
+  const missingDecision = completeBands();
+  delete missingDecision.find(band => band.id === "iphone-951-1000").decision;
+  assert.throws(() => parseDataCreditoPolicyBands(missingDecision), DataCreditoPolicyValidationError);
+  const independentlyRejected = completeBands();
+  independentlyRejected.find(band => band.id === "iphone-951-1000").decision = "RECHAZADO";
+  const rejectedPolicy = { version: 9, bands: parseDataCreditoPolicyBands(independentlyRejected) };
+  assert.equal(resolveDataCreditoDecision(rejectedPolicy, "IPHONE", 950).decision, "APROBADO");
+  assert.equal(resolveDataCreditoDecision(rejectedPolicy, "IPHONE", 951).decision, "RECHAZADO");
+
+  const priorityPolicy = { ...newPolicy, priorityRules: parseDataCreditoPolicyPriorityRules({
+    telcoDelinquency: { enabled: true, rejectAboveCopByPlatform: { ANDROID: 100_000, IPHONE: 100_000 } },
+    totalDelinquency: { enabled: true, rejectAboveCopByPlatform: { ANDROID: 200_000, IPHONE: 200_000 } },
+  }) };
+  const risk = (telco, total) => ({ telcoDelinquencyInformationAvailable: true, telcoDelinquentBalanceCop: telco,
+    totalDelinquencyInformationAvailable: true, totalDelinquentBalanceCop: total });
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    for (const score of [951, 1000]) {
+      assert.equal(resolveDataCreditoDecision(priorityPolicy, platform, score, risk(100_000, 200_000)).decision, "APROBADO");
+      assert.equal(resolveDataCreditoDecision(priorityPolicy, platform, score, risk(100_001, 200_001)).decisionRule, "TELCO_DELINQUENCY_THRESHOLD");
+      assert.equal(resolveDataCreditoDecision(priorityPolicy, platform, score, risk(100_000, 200_001)).decisionRule, "TOTAL_DELINQUENCY_THRESHOLD");
+      assert.equal(resolveDataCreditoDecision(priorityPolicy, platform, score), null);
+    }
+  }
+});
+
+test("una revisión explícita puede fijar fianza de 75% en todas las bandas sin alterar sus demás decisiones y condiciones", () => {
+  const previous = { version: 1, bands: parseDataCreditoPolicyBands(
+    completeBands().filter(band => band.scoreMin <= 950), { allowLegacyCoverage: true }) };
+  const current = { version: 2, bands: parseDataCreditoPolicyBands(
+    completeBands().map(band => ({ ...band, suretyPercentage: 75 }))) };
+  assert.ok(current.bands.every(band => band.suretyPercentage === 75));
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    for (let score = -1; score <= 950; score++) {
+      const historic = resolveDataCreditoDecision(previous, platform, score);
+      assert.deepEqual(resolveDataCreditoDecision(current, platform, score),
+        { ...historic, offer: { ...historic.offer, suretyPercentage: 75, policyVersion: 2 } });
+    }
+    for (const score of [951, 1000]) {
+      const approval = resolveDataCreditoDecision(current, platform, score);
+      assert.equal(approval.decision, "APROBADO");
+      assert.equal(approval.offer.suretyPercentage, 75);
+    }
+  }
 });
 
 test("valida identificadores unicos y porcentajes financieros", () => {
@@ -1018,6 +1119,7 @@ test("aplica la política comercial en 885 y todos sus bordes", () => {
     [[501, 700], 10, 60, 1_800_000],
     [[701, 800], 5, 40, 2_200_000],
     [[801, 885, 950], 0, 25, 2_500_000],
+    [[951, 1000], 7, 30, 2_800_000],
   ];
 
   for (const platform of ["ANDROID", "IPHONE"]) {

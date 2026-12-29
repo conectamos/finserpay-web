@@ -1,5 +1,7 @@
 // Read-only projection of the separate authority for the single approved case.
 // The decision and its maximum remain authoritative in the grant table.
+import { DATACREDITO_MAX_SCORE } from "./policy";
+
 export function activePaidCreditCaseSql(input: {
   draft: "d";
   assessment: "dc";
@@ -32,7 +34,7 @@ export function activePaidCreditCaseSql(input: {
       AND COALESCE(${d}."expiresAt", ${d}."createdAt" + INTERVAL '15 days') > CURRENT_TIMESTAMP
       AND ${a}."status" = 'RECHAZADO' AND ${a}."decision" = 'RECHAZADO'
       AND ${a}."providerStatus" = 'ACCEPTED' AND ${a}."transactionCode" = '01' AND ${a}."errorCode" IS NULL
-      AND ${a}."score" BETWEEN 0 AND 950
+      AND ${a}."score" BETWEEN 0 AND ${DATACREDITO_MAX_SCORE}
       AND ${a}."offer"->>'decisionRule' = 'TOTAL_DELINQUENCY_THRESHOLD'
       AND paid_case."sourceDecisionRule" = ${a}."offer"->>'decisionRule'
       AND paid_case."providerStatus" = 'ACCEPTED' AND paid_case."transactionCode" = '01'

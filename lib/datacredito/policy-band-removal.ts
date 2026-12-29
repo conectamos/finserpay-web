@@ -1,4 +1,5 @@
 import {
+  DATACREDITO_LEGACY_MAX_SCORE,
   DATACREDITO_MAX_SCORE,
   DATACREDITO_MIN_SCORE,
   DATACREDITO_NO_INFORMATION_SCORE,
@@ -56,8 +57,9 @@ function noInformation(band: RemovablePolicyBand) {
 }
 
 function completeNumericCoverage(rows: readonly { range: NumericRange | null }[]) {
+  const lastScore = rows.at(-1)?.range?.scoreMax;
   return rows[0]?.range?.scoreMin === DATACREDITO_MIN_SCORE &&
-    rows.at(-1)?.range?.scoreMax === DATACREDITO_MAX_SCORE &&
+    (lastScore === DATACREDITO_MAX_SCORE || lastScore === DATACREDITO_LEGACY_MAX_SCORE) &&
     rows.every((item, index) => item.range !== null &&
       (index === 0 || item.range.scoreMin === rows[index - 1].range!.scoreMax + 1));
 }
@@ -94,10 +96,10 @@ export function getPolicyBandRemovalPlan(
     return { kind: "DIRECT", removedBandId: band.id };
   }
   if (numericBands.length === 1) {
-    return { kind: "BLOCKED", message: "Conserva al menos una banda que cubra los puntajes de 0 a 950. Puedes editar sus condiciones." };
+    return { kind: "BLOCKED", message: "Conserva al menos una banda numérica. Puedes editar sus condiciones." };
   }
   if (!completeNumericCoverage(numericBands)) {
-    return { kind: "BLOCKED", message: "Completa los rangos de esta plataforma de 0 a 950, sin huecos ni superposiciones, antes de quitar una banda." };
+    return { kind: "BLOCKED", message: "Completa los rangos de esta plataforma, sin huecos ni superposiciones, antes de quitar una banda." };
   }
 
   const removalOptions = numericBands.flatMap(({ band: candidate, range }) => {

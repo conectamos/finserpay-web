@@ -213,7 +213,7 @@ Al quitar una banda numérica, el administrador elige una banda vecina de la
 misma plataforma que cubrirá sus puntajes. La vista previa muestra el rango
 resultante y la decisión, inicial, cupo y plazo que recibirán esos puntajes.
 La confirmación prepara el borrador y la publicación crea la nueva revisión.
-Cada plataforma conserva cobertura completa de 0 a 950 y su regla obligatoria
+Cada plataforma conserva cobertura completa de 0 a 1000 y su regla obligatoria
 `Sin información`. Una fila nueva sin rango válido puede descartarse del borrador.
 
 ```json
@@ -221,7 +221,7 @@ Cada plataforma conserva cobertura completa de 0 a 950 y su regla obligatoria
   "id": "identificador-estable",
   "platform": "ANDROID",
   "scoreMin": 0,
-  "scoreMax": 950,
+  "scoreMax": 1000,
   "decision": "APROBADO",
   "initialPaymentPercentage": 20,
   "suretyPercentage": 60,
@@ -273,14 +273,42 @@ conducta: la mora total no se activa ni recibe umbrales por defecto. La consola
 la marca como pendiente y exige completar ambos topes y publicar una nueva
 revisión; esa publicación solo afecta consultas futuras.
 
-La administracion exige cobertura completa de 0 a 950 para cada plataforma,
-sin huecos ni solapes, y exactamente una regla `Sin informacion` adicional por
+La administracion exige cobertura completa de 0 a 1000 para cada plataforma al
+publicar una revisión nueva. Las revisiones almacenadas que terminan en 950 se
+pueden seguir leyendo y aplicando dentro de sus bandas, sin extender la banda
+superior automáticamente. Los puntajes de 951 a 1000 requieren una banda
+explícitamente autorizada dentro de una revisión nueva. La validación exige
+rangos sin huecos ni solapes y exactamente una regla `Sin informacion` adicional por
 plataforma. Esa regla se serializa internamente como el rango `-1..-1`; `-1` no
 es un puntaje de Experian, nunca se acepta desde el campo `score` del proveedor
 y no se muestra al asesor. Guardar genera una revisión nueva. Los umbrales, la
 decisión, la inicial, la fianza y el crédito máximo siguen siendo una definición
 comercial explícita de FINSER PAY; el perfil general solo conserva y asigna esa
 configuración.
+
+La cobertura interna ampliada admite el puntaje entero original hasta 1000.
+La documentación pública de MiDecisor continúa indicando 0–950, por lo que la
+ampliación se maneja como una decisión de política de FINSER PAY. Un valor fuera
+del rango interno sigue sin convertirse en una oferta.
+
+Para configurar la revisión solicitada, la banda independiente 951–1000 tiene
+decisión aprobada, inicial 0 %, cupo $2.500.000 y 16 cuotas para Android, e
+inicial 20 %, cupo $4.000.000, 48 cuotas y tope por cuota de $160.000 para iPhone.
+Las tres políticas activas deben publicar la revisión con fianza de 75 % en
+todas las bandas, y parámetros financieros de cuota fija ARES_FRANCES_V2,
+interés E.A. 29,24 %, fianza total 75 %, seguro por cuota 0,03 % y frecuencia
+quincenal. Las reglas de mora, el resto de los rangos, las iniciales, cupos y
+plazos vigentes se conservan. Cada revisión se registra por el flujo normal
+del administrador con concurrencia optimista; los expedientes y ofertas previos
+conservan su revisión original.
+
+La ampliación de rango se publica primero con compatibilidad de lectura para
+revisiones antiguas. Las nuevas revisiones de políticas se registran una vez
+comprobado el despliegue compatible. No se revierte a un binario con techo 950
+después de publicar revisiones con cobertura 1000: una reversión comercial
+requiere otra revisión explícita compatible con el rango. Las vinculaciones de
+MOVIL AI que exigen la última revisión activa requieren una revisión operativa
+de sus casos vigentes antes del cambio en la política asignada.
 
 ### API administrativa
 
@@ -703,9 +731,17 @@ cada periodo móvil de 15 días, compartida por todos los aliados y plataformas.
 Los flujos existentes para corrección TX06 y resultado técnico incierto mantienen
 sus condiciones específicas.
 
-La opción contempla respuestas aceptadas sin información evaluable (incluidos
-los códigos de transacción ausentes y el marcador `TX-`) y decisiones terminales evaluadas, siempre
-que la consulta original siga vigente y se pueda comprobar que no está en uso.
+La opción contempla respuestas aceptadas sin información evaluable, incluidas
+las transacciones `TX01` con resultado no evaluable, los códigos de transacción
+ausentes y `TX-`, así como decisiones terminales evaluadas. La consulta original
+debe seguir vigente y se comprueba que no esté en uso. La liberación de una
+respuesta `TX01` no evaluable exige mantener nulos el puntaje, la decisión y la
+oferta originales. Si una respuesta anterior fue no evaluable por superar el
+techo histórico de 950, esa respuesta queda intacta. Los puntajes de 951 a 1000
+son válidos para consultas nuevas, pero una evaluación con una revisión sin
+banda para ese puntaje queda `NO_EVALUADO` con código
+`POLICY_SCORE_BAND_UNCONFIGURED` y puede liberarse bajo los mismos controles
+cuando corresponde a una respuesta `ACCEPTED/TX01`.
 La autorización exige motivo, confirmación del posible cobro y el registro del
 administrador responsable. Se retira la vigencia reutilizable de la evaluación
 original y de sus reutilizaciones, conservando su respuesta, puntaje, decisión,
@@ -734,6 +770,10 @@ La publicación específica usa `FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT`, fijada 
 SHA autorizado, conserva los controles administrativos y porcentuales anteriores
 y prepara únicamente el esquema de la reconsulta, sin ejecutar los procesos
 financieros generales de predespliegue.
+La ampliación de puntaje y recuperación TX01 usa `FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT`
+fijada al SHA autorizado. Reemplaza exclusivamente la función de protección de
+reconsulta, comprueba su definición instalada y conserva las revisiones de
+política y el registro de autorizaciones existentes.
 La prueba integral nativa se activa con `DATACREDITO_EARLY_NATIVE=1` y
 `npm run test:datacredito`; crea un clúster PostgreSQL temporal local con datos
 sintéticos para comprobar la migración, las autorizaciones y las reservas.

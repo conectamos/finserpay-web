@@ -23,8 +23,8 @@ const deletionResult = { policyId, currentVersion: 3, alreadyRetired: false,
   preservedRevisionCount: 3, preservedAssignmentAuditCount: 2, preservedAssessmentCount: 4 };
 const catalog = { profiles: [{ id: policyId, version: 3 }], allies: [{ id: 8, policyId }] };
 const financialSettings = policy.DEFAULT_ARES_POLICY_FINANCIAL_SETTINGS;
-const bands = ["ANDROID", "IPHONE"].flatMap(platform => [-1, 0].map(scoreMin => ({
-  id: `${platform}-${scoreMin}`, platform, scoreMin, scoreMax: scoreMin < 0 ? -1 : 950,
+const bands = ["ANDROID", "IPHONE"].flatMap(platform => [-1, 0, 951].map(scoreMin => ({
+  id: `${platform}-${scoreMin}`, platform, scoreMin, scoreMax: scoreMin < 0 ? -1 : scoreMin === 0 ? 950 : 1000,
   decision: "APROBADO", initialPaymentPercentage: 30, suretyPercentage: 75,
   maxFinancedAmount: 2_000_000, installmentCount: 24, maxInstallmentAmount: platform === "IPHONE" ? 160_000 : null,
 })));
@@ -197,8 +197,10 @@ test("fallos de escritura o validación conservan 500/400 y nunca se anuncian co
   assert.deepEqual(failedWrite.committed, []);
   for (const invalid of [
     { method: "POST", body: { ...cases[0].body, name: "" } },
+    { method: "POST", body: { ...cases[0].body, bands: bands.filter(band => band.scoreMin < 951) } },
     { method: "PATCH", body: { action: "SAVE_REVISION", policyId: "invalid", expectedVersion: 3 } },
     { method: "PATCH", body: { ...cases[1].body, expectedVersion: 0 } },
+    { method: "PATCH", body: { ...cases[1].body, bands: bands.filter(band => band.scoreMin < 951) } },
     { method: "PATCH", body: { ...cases[3].body, dailyQueryLimit: -1 } },
     { method: "DELETE", body: { ...cases[4].body, expectedVersion: 0 } },
   ]) {

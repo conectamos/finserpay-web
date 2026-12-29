@@ -587,7 +587,7 @@ test("la ausencia explicita usa politica y puede consumirse sin exponer el senti
   assert.match(evaluationRoute, /isDataCreditoNoInformationScore/);
   assert.match(evaluationRoute, /DATACREDITO_NO_INFORMATION_SCORE/);
   assert.equal(
-    (storage.match(/"score" BETWEEN -1 AND 950/g) || []).length,
+    (storage.match(/"score" BETWEEN -1 AND \$\{DATACREDITO_MAX_SCORE\}/g) || []).length,
     2
   );
   assert.doesNotMatch(prequalificationGate, /scoreMin|scoreMax|score:\s/);

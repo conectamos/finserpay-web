@@ -26,7 +26,8 @@ export const QUERY_METRICS_SQL = `
             'NO_EVALUABLE_INFORMATION',
             'TELCO_RISK_METRIC_UNAVAILABLE',
             'TOTAL_DELINQUENCY_RISK_METRIC_UNAVAILABLE',
-            'POLICY_NO_MATCH'
+            'POLICY_NO_MATCH',
+            'POLICY_SCORE_BAND_UNCONFIGURED'
           )
         )) AS "isOriginalQuery"
   FROM "DataCreditoAssessment" assessment

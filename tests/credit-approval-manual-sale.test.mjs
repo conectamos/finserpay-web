@@ -148,8 +148,14 @@ test("solo se reconoce la autorización consumida y verificada del mismo expedie
     ["autorización revocada", { revoked: true }],
     ["consumo posterior al vencimiento", { late: true }],
     ["sin auditoría de consumo", { audit: false }],
-    ["puntaje fuera de rango", { score: 951 }],
+    ["puntaje fuera de rango", { score: 1001 }],
   ]) await check(name, options, blocked);
+
+  await check("reconoce una autorización con puntaje original de la nueva banda", { status: "APROBADO", score: 1000 }, async ({ id }) => {
+    const detail = await f.read(id);
+    assert.equal(detail.manualSaleAuthorized, true);
+    assert.equal(detail.score, 1000);
+  });
 
   await check("una evaluación ordinaria no sustituye la autorización ausente", { manual: false, status: "APROBADO" }, async row => {
     await pg.query('UPDATE "DataCreditoAssessment" SET "creditId"=$1, "consumedAt"=CURRENT_TIMESTAMP', [row.id]);

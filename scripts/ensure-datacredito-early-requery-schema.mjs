@@ -12,6 +12,13 @@ export function earlyRequeryControlSql(setupSql) {
   return lines.slice(starts[0] + 1, ends[0]).join("\n");
 }
 
+export function earlyRequeryProtectionSql(setupSql) {
+  const block = earlyRequeryControlSql(setupSql);
+  const matches = [...block.matchAll(/^CREATE OR REPLACE FUNCTION "FinserProtectEarlyRequeryAuthorization"\(\) RETURNS trigger LANGUAGE plpgsql AS \$\$([\s\S]*?)\$\$;/gm)];
+  if (matches.length !== 1) throw new Error("La función de protección de reconsulta no es inequívoca.");
+  return { sql: matches[0][0], body: matches[0][1] };
+}
+
 const schemaCheck = `
   WITH required_triggers(table_name, trigger_name, function_name, trigger_type) AS (VALUES
     ('DataCreditoEarlyRequeryAuthorization', 'EarlyRequeryAuthorization_protect', 'FinserProtectEarlyRequeryAuthorization', 31),
@@ -42,11 +49,12 @@ const schemaCheck = `
         AND i.indisvalid AND i.indisready)
   ) AS ready`;
 
-export async function ensureDataCreditoEarlyRequerySchema(env = process.env, createClient = config => new Client(config)) {
+async function prepareDataCreditoEarlyRequerySchema(env, createClient, protectionOnly) {
   const connectionString = String(env.DATABASE_URL || "").trim();
   if (!connectionString) throw new Error("Configuración de base de datos DataCredito incompleta.");
   const setup = await readFile(new URL("./setup-datacredito.sql", import.meta.url), "utf8");
-  const sql = earlyRequeryControlSql(setup);
+  const protection = protectionOnly ? earlyRequeryProtectionSql(setup) : null;
+  const sql = protection?.sql ?? earlyRequeryControlSql(setup);
   const client = createClient({ connectionString, connectionTimeoutMillis: 10_000,
     application_name: "finserpay-datacredito-early-requery-schema" });
   let begun = false;
@@ -59,6 +67,10 @@ export async function ensureDataCreditoEarlyRequerySchema(env = process.env, cre
     await client.query("SET LOCAL statement_timeout = '120s'");
     await verifyDataCreditoPercentageAuthorizationSchema(client);
     await client.query(`SELECT "percentageSolicitudId", "retainedUntil" FROM public."DataCreditoAssessment" LIMIT 0`);
+    if (protection) {
+      const { rows } = await client.query(schemaCheck);
+      if (rows.length !== 1 || rows[0].ready !== true) throw new Error("EARLY_REQUERY_SCHEMA_NOT_READY");
+    }
     await client.query(sql);
     await client.query(`SELECT "assessmentId", "mutationId", "documentHash", "providerEnvironment", "actorUserId",
       reason, "riskAcknowledged", "authorizedAt", "originalExpiresAt", "expiresAt", "retainedUntil", "familyAssessmentIds",
@@ -66,6 +78,13 @@ export async function ensureDataCreditoEarlyRequerySchema(env = process.env, cre
       FROM public."DataCreditoEarlyRequeryAuthorization" LIMIT 0`);
     const { rows } = await client.query(schemaCheck);
     if (rows.length !== 1 || rows[0].ready !== true) throw new Error("EARLY_REQUERY_SCHEMA_NOT_READY");
+    if (protection) {
+      const installed = await client.query(`SELECT prosrc AS body FROM pg_proc
+        WHERE oid=to_regprocedure('public."FinserProtectEarlyRequeryAuthorization"()')`);
+      if (installed.rows.length !== 1 || installed.rows[0].body?.trim() !== protection.body.trim()) {
+        throw new Error("EARLY_REQUERY_PROTECTION_NOT_READY");
+      }
+    }
     await client.query("COMMIT");
     begun = false;
   } catch (error) {
@@ -75,4 +94,14 @@ export async function ensureDataCreditoEarlyRequerySchema(env = process.env, cre
   } finally {
     await client.end().catch(() => undefined);
   }
+}
+
+export async function ensureDataCreditoEarlyRequerySchema(env = process.env, createClient = config => new Client(config)) {
+  return prepareDataCreditoEarlyRequerySchema(env, createClient, false);
+}
+
+// An existing release only needs to replace the protection function. Keep the
+// authorization ledger, expiry replay and all other triggers untouched.
+export async function upgradeDataCreditoEarlyRequeryProtection(env = process.env, createClient = config => new Client(config)) {
+  return prepareDataCreditoEarlyRequerySchema(env, createClient, true);
 }

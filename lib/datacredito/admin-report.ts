@@ -1,3 +1,5 @@
+import { DATACREDITO_MAX_SCORE, DATACREDITO_MIN_SCORE } from "./policy";
+
 const MAX_TEXT_LENGTH = 1_000;
 const MAX_SHORT_TEXT_LENGTH = 160;
 const MAX_CODES = 32;
@@ -327,7 +329,8 @@ function providerNumber(value: unknown): number | null {
 
 function providerScore(value: unknown) {
   const score = providerNumber(value);
-  return Number.isInteger(score) && score! >= 0 && score! <= 950 ? score : null;
+  return Number.isInteger(score) && score! >= DATACREDITO_MIN_SCORE &&
+    score! <= DATACREDITO_MAX_SCORE ? score : null;
 }
 
 function providerNonNegativeNumber(value: unknown) {

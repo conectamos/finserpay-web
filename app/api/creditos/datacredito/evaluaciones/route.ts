@@ -23,12 +23,14 @@ import {
   type DataCreditoDailyQuotaSnapshot,
 } from "@/lib/datacredito/daily-quota";
 import {
+  DATACREDITO_LEGACY_MAX_SCORE,
   DATACREDITO_MAX_SCORE,
   DATACREDITO_MIN_SCORE,
   DATACREDITO_NO_INFORMATION_SCORE,
   isDataCreditoNoInformationScore,
   normalizeDataCreditoPlatform,
   resolveDataCreditoDecision,
+  resolveDataCreditoPolicyBand,
 } from "@/lib/datacredito/policy";
 import {
   completeDataCreditoAssessmentWithSecureRecord,
@@ -1078,6 +1080,34 @@ export async function POST(request: Request) {
         correlationId,
         code: "NO_EVALUABLE_INFORMATION",
         error: "La respuesta de DataCrédito no contiene datos válidos suficientes para evaluar esta solicitud. Solicita revisión de la respuesta guardada antes de repetir la consulta.",
+        status: 422,
+      });
+    }
+
+    // Existing policy revisions keep their original bands. A newly valid high
+    // score requires a configured band and must not inherit earlier terms.
+    if (assessmentScore > DATACREDITO_LEGACY_MAX_SCORE &&
+        !resolveDataCreditoPolicyBand(policy, platform, assessmentScore)) {
+      await failDataCreditoAssessmentWithSecureRecord({
+        id: pending.id,
+        errorCode: "POLICY_SCORE_BAND_UNCONFIGURED",
+        transactionCode,
+        providerStatus,
+        durationMs,
+        secure: completedSecure,
+      });
+      await attachDataCreditoToSolicitud({
+        percentageControlled,
+        solicitudId,
+        assessmentId: pending.id,
+        status: "NO_EVALUADO",
+        errorCode: "POLICY_SCORE_BAND_UNCONFIGURED",
+        plataforma: platform,
+      });
+      return technicalResponse({
+        correlationId,
+        code: "POLICY_SCORE_BAND_UNCONFIGURED",
+        error: "La política vigente no tiene configurada una banda para puntajes de 951 a 1000. Solicita a Administración Central revisar la configuración antes de realizar una nueva consulta.",
         status: 422,
       });
     }

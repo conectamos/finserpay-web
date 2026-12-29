@@ -4,10 +4,12 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import { PGlite } from "@electric-sql/pglite";
+import { createJiti } from "jiti";
 import { isPaidCreditCaseScope, PAID_CREDIT_CASE_ASSESSMENT_ID as assessmentId,
   PAID_CREDIT_CASE_SOLICITUD_ID as solicitudId } from "../lib/datacredito/paid-credit-case-scope.ts";
-import { activePaidCreditCaseSql } from "../lib/datacredito/paid-credit-case-display-sql.ts";
 import { resolveSolicitudStage, resolveSolicitudProcessStage } from "../lib/solicitudes.ts";
+
+const { activePaidCreditCaseSql } = await createJiti(import.meta.url).import("../lib/datacredito/paid-credit-case-display-sql.ts");
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const exceptionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

@@ -16,7 +16,8 @@ export const DATACREDITO_FINANCIAL_PAYMENT_FREQUENCIES = [
 ] as const;
 export const DATACREDITO_NO_INFORMATION_SCORE = -1;
 export const DATACREDITO_MIN_SCORE = 0;
-export const DATACREDITO_MAX_SCORE = 950;
+export const DATACREDITO_LEGACY_MAX_SCORE = 950;
+export const DATACREDITO_MAX_SCORE = 1_000;
 // Defensive ceiling for an administratively configured credit offer (COP).
 export const DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT = 100_000_000;
 export const DATACREDITO_MAX_INSTALLMENT_COUNT = 60;
@@ -556,7 +557,7 @@ export function parseDataCreditoPolicyFinancialSettings(
  */
 export function parseDataCreditoPolicyBands(
   value: unknown,
-  options: { requireFinancingTerms?: boolean } = {}
+  options: { requireFinancingTerms?: boolean; allowLegacyCoverage?: boolean } = {}
 ): DataCreditoPolicyBand[] {
   const issues: string[] = [];
 
@@ -613,7 +614,7 @@ export function parseDataCreditoPolicyBands(
         (scoreMin! < DATACREDITO_MIN_SCORE ||
         scoreMin! > DATACREDITO_MAX_SCORE))
     ) {
-      issues.push(`El puntaje minimo de ${id || `la banda ${index + 1}`} debe ser -1 o estar entre 0 y 950`);
+      issues.push(`El puntaje minimo de ${id || `la banda ${index + 1}`} debe ser -1 o estar entre ${DATACREDITO_MIN_SCORE} y ${DATACREDITO_MAX_SCORE}`);
     }
     if (
       !Number.isInteger(scoreMax) ||
@@ -621,7 +622,7 @@ export function parseDataCreditoPolicyBands(
         (scoreMax! < DATACREDITO_MIN_SCORE ||
         scoreMax! > DATACREDITO_MAX_SCORE))
     ) {
-      issues.push(`El puntaje maximo de ${id || `la banda ${index + 1}`} debe ser -1 o estar entre 0 y 950`);
+      issues.push(`El puntaje maximo de ${id || `la banda ${index + 1}`} debe ser -1 o estar entre ${DATACREDITO_MIN_SCORE} y ${DATACREDITO_MAX_SCORE}`);
     }
     if (
       (scoreMin === DATACREDITO_NO_INFORMATION_SCORE ||
@@ -753,8 +754,10 @@ export function parseDataCreditoPolicyBands(
       }
     });
 
-    if (scoreBands.at(-1)?.scoreMax !== DATACREDITO_MAX_SCORE) {
-      issues.push(`Las bandas de ${platform} deben terminar en el puntaje 950`);
+    const coverageMax = scoreBands.at(-1)?.scoreMax;
+    const legacyCoverage = options.allowLegacyCoverage === true && coverageMax === DATACREDITO_LEGACY_MAX_SCORE;
+    if (coverageMax !== DATACREDITO_MAX_SCORE && !legacyCoverage) {
+      issues.push(`Las bandas de ${platform} deben terminar en el puntaje ${DATACREDITO_MAX_SCORE}`);
     }
   }
 

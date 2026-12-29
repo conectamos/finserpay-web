@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { Pool, types } from "pg";
 import ts from "typescript";
-import { ensureDataCreditoEarlyRequerySchema } from "../scripts/ensure-datacredito-early-requery-schema.mjs";
+import {
+  ensureDataCreditoEarlyRequerySchema, earlyRequeryProtectionSql, upgradeDataCreditoEarlyRequeryProtection,
+} from "../scripts/ensure-datacredito-early-requery-schema.mjs";
 
 // A fresh, loopback-only native PostgreSQL cluster is created for these tests.
 // No application data, external provider or configured database is used.
@@ -222,7 +224,7 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
 }, async t => {
   const f = await fixture(t);
   const { pool, rows, assessment, draft, lookupInput, authorizationInput, reserveInput, operations, storage, grant, current } = f;
-  const root = await assessment("900000001");
+  const root = await assessment("900000001", { transactionCode: "01" });
   const sourceDraft = await draft("900000001", root);
   await f.insert("AucoFactoryProcess", { draftId: sourceDraft.id, state: "READY", revision: 0 });
   const secure = await f.insert("DataCreditoAssessmentSecurePayload", {
@@ -242,8 +244,9 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
   assert.deepEqual(await current(root), root);
   assert.equal((await rows("DataCreditoEarlyRequeryAuthorization")).length, 0);
 
-  await t.test("solo Central, validación explícita y una operación idempotente", async () => {
+  await t.test("TX01 no evaluable: solo Central, validación explícita y una operación idempotente", async () => {
     const input = authorizationInput("900000001", root);
+    assert.equal((await storage.reserveDataCreditoAssessment(reserveInput("900000001", sourceDraft))).kind, "REQUIRES_REVIEW");
     const candidate = await operations.lookupEarlyRequery(lookupInput("900000001"));
     assert.equal(candidate.assessmentId, root.id);
     assert.equal(candidate.eligible, true);
@@ -334,6 +337,27 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
     assert.equal((await operations.lookupEarlyRequery(lookupInput("900000001"))).authorization.status, "USED");
     const snapshot = await rows("DataCreditoAssessment", 'ORDER BY id');
     const ledger = await rows("DataCreditoEarlyRequeryAuthorization");
+    const protection = earlyRequeryProtectionSql(setup);
+    const legacyProtection = protection.sql.replace(
+      `AND ((root."errorCode" = 'NO_EVALUABLE_INFORMATION' AND (root."transactionCode" IS NULL OR root."transactionCode" IN ('-','TX-','01','07')))
+              OR (root."errorCode" = 'POLICY_SCORE_BAND_UNCONFIGURED' AND root."transactionCode" = '01'))`,
+      `AND root."errorCode" = 'NO_EVALUABLE_INFORMATION'
+            AND (root."transactionCode" IS NULL OR root."transactionCode" IN ('-','TX-','07'))`);
+    assert.notEqual(legacyProtection, protection.sql, "Simula la protección desplegada antes de aceptar TX01 no evaluable");
+    const protectionBody = async () => (await pool.query(`SELECT prosrc AS body FROM pg_proc
+      WHERE oid=to_regprocedure('public."FinserProtectEarlyRequeryAuthorization"()')`)).rows[0].body;
+    const releaseTriggers = async () => (await pool.query(`SELECT oid,tgname,tgfoid,tgenabled,tgtype FROM pg_trigger
+      WHERE tgname IN ('EarlyRequeryAuthorization_protect','EarlyRequeryAuthorization_consume') ORDER BY tgname`)).rows;
+    const priorTriggers = await releaseTriggers();
+    await pool.query(legacyProtection);
+    assert.doesNotMatch(await protectionBody(), /POLICY_SCORE_BAND_UNCONFIGURED/);
+    for (let pass = 0; pass < 2; pass += 1) {
+      await upgradeDataCreditoEarlyRequeryProtection(setupEnvironment);
+      assert.equal((await protectionBody()).trim(), protection.body.trim());
+      assert.deepEqual(await releaseTriggers(), priorTriggers);
+      assert.deepEqual(await rows("DataCreditoAssessment", 'ORDER BY id'), snapshot);
+      assert.deepEqual(await rows("DataCreditoEarlyRequeryAuthorization"), ledger);
+    }
     for (let pass = 0; pass < 2; pass += 1) {
       await pool.query(setup);
       await ensureDataCreditoEarlyRequerySchema(setupEnvironment);
@@ -342,10 +366,17 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
     }
     assert.equal((await current(next)).expiresAt.toISOString(), next.expiresAt.toISOString());
     await assert.rejects(pool.query('UPDATE "DataCreditoEarlyRequeryAuthorization" SET "consumedAt"=NULL WHERE "assessmentId"=$1', [root.id]));
+    await pool.query(`UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',"providerStatus"='ACCEPTED',
+      "transactionCode"='01',"errorCode"='NO_EVALUABLE_INFORMATION',"durationMs"=55 WHERE id=$1`, [next.id]);
+    assert.equal((await storage.reserveDataCreditoAssessment(reserveInput("900000001", sourceDraft))).kind, "REQUIRES_REVIEW");
+    await assert.rejects(operations.authorizeEarlyRequery(authorizationInput("900000001", await current(next))));
+    assert.equal((await rows("DataCreditoDailyQuotaUsage", 'WHERE "allyId"=1'))[0].usedCount, 8);
   });
 
   await t.test("TX07, evaluación positiva/negativa y familia de reutilizaciones preservada", async () => {
-    for (const [i, variant] of [{ transactionCode: "07" }, { transactionCode: "-" }, { transactionCode: "TX-" }, approval, rejection].entries()) {
+    for (const [i, variant] of [{ transactionCode: "07" }, { transactionCode: "-" }, { transactionCode: "TX-" },
+      { transactionCode: null }, { transactionCode: "01", errorCode: "POLICY_SCORE_BAND_UNCONFIGURED" },
+      approval, rejection].entries()) {
       const document = `90000001${i}`;
       const original = await assessment(document, variant);
       const closed = await draft(document, original, { estado: "CERRADO", closedReason: "RECHAZADA", closedAt: original.createdAt });
@@ -421,6 +452,35 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
     assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).eligible, false);
     await assert.rejects(operations.authorizeEarlyRequery(authorizationInput(document, original)));
     assert.deepEqual(await current(original), original);
+  });
+
+  await t.test("TX01 sin decisión mantiene todas las guardas de liberación en aplicación y PostgreSQL", async () => {
+    const invalid = [
+      { score: 640 }, { decision: "APROBADO" }, { offer: { approved: true } },
+      { status: "PENDING" }, { status: "APROBADO" }, { status: "RECHAZADO" },
+      { providerStatus: "PRECONDITION_FAILED" }, { errorCode: null },
+      { errorCode: "PROVIDER_OUTCOME_AMBIGUOUS" }, { durationMs: null }, { durationMs: -1 },
+      { transactionCode: "02" }, { transactionCode: "17" },
+      { transactionCode: "07", errorCode: "POLICY_SCORE_BAND_UNCONFIGURED" },
+      { score: 951, errorCode: "POLICY_SCORE_BAND_UNCONFIGURED" },
+    ];
+    for (const [index, fields] of invalid.entries()) {
+      const document = String(900000150 + index);
+      const original = await assessment(document, { transactionCode: "01", ...fields });
+      const target = await draft(document, original);
+      assert.equal((await operations.lookupEarlyRequery(lookupInput(document))).eligible, false, JSON.stringify(fields));
+      await assert.rejects(operations.authorizeEarlyRequery(authorizationInput(document, original)));
+      const authorizedAt = (await pool.query(`SELECT date_trunc('milliseconds',now()) AS now`)).rows[0].now;
+      await assert.rejects(f.insert("DataCreditoEarlyRequeryAuthorization", {
+        assessmentId: original.id, mutationId: randomUUID(), documentHash: original.documentHash,
+        providerEnvironment: original.providerEnvironment, actorUserId: 77, reason: "Autorizar prueba aislada inválida",
+        riskAcknowledged: true, authorizedAt, originalExpiresAt: original.expiresAt, expiresAt: original.expiresAt,
+        retainedUntil: original.retainedUntil, familyAssessmentIds: [original.id], targetSolicitudId: target.id,
+      }), /Early requery source unavailable/);
+      assert.equal(await grant(original), undefined);
+      assert.deepEqual(await current(original), original);
+      assert.deepEqual(await rows("CreditoBorrador", 'WHERE id=$1', [target.id]), [target]);
+    }
   });
 
   await t.test("la autorización y el reinicio de la solicitud revierten juntos si falla una escritura", async () => {
@@ -680,10 +740,10 @@ test("reconsulta individual · PostgreSQL aislado, migración, custodia y reserv
     assert.equal((await rows("CreditoBorrador", 'WHERE id=$1', [canonical.id]))[0].estado, "CERRADO");
   });
 
-  await t.test("la canónica WAITING conserva el porcentaje configurado y sólo consume si se reserva una consulta", async () => {
+  await t.test("la canónica WAITING de TX01 conserva el porcentaje configurado y sólo consume si se reserva una consulta", async () => {
     for (const [i, queryPercentage] of [0, 100].entries()) {
       const document = String(900000110 + i);
-      const { historical, source, canonical } = await canonicalCase(document);
+      const { historical, source, canonical } = await canonicalCase(document, { rootChanges: { transactionCode: "01" } });
       const reserve = reserveInput(document, canonical, { percentageControlled: true });
       const identity = { ...reserve, actorUserId: canonical.usuarioId };
       await pool.query('UPDATE "DataCreditoPercentageControl" SET "queryPercentage"=$1,version=$2,"sequenceVersion"=$2 WHERE "allyId"=1',

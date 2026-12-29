@@ -309,6 +309,7 @@ test("historial administrativo conserva ausencia de puntaje y distingue cero rea
   const loaded = { exports: {} };
   runInNewContext(compile(`${declarations.map(node => node.getText(ast)).join("\n")}\nexport { serializeAdminAssessment };`), {
     module: loaded, exports: loaded.exports, Date,
+    DATACREDITO_MAX_SCORE: 1000, DATACREDITO_NO_INFORMATION_SCORE: -1,
     serializeOffer: value => value,
   });
   const row = {
@@ -316,7 +317,7 @@ test("historial administrativo conserva ausencia de puntaje y distingue cero rea
     providerEnvironment: "production", providerStatus: "ACCEPTED", transactionCode: "07",
     errorCode: "NO_EVALUABLE_INFORMATION", decision: null, offer: null,
   };
-  for (const [input, expected] of [[null, null], [undefined, null], [0, 0], ["0", 0], [-1, -1], [500, 500], [950, 950], [951, null], [NaN, null]]) {
+  for (const [input, expected] of [[null, null], [undefined, null], [0, 0], ["0", 0], [-1, -1], [500, 500], [950, 950], [951, 951], [1000, 1000], [1001, null], [NaN, null]]) {
     const result = loaded.exports.serializeAdminAssessment({ ...row, score: input });
     assert.equal(result.score, expected, `score ${String(input)}`);
     assert.equal(result.status, "NO_EVALUADO");

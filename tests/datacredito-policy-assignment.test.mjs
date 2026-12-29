@@ -556,7 +556,7 @@ test("cambiar Android a iPhone recalcula la oferta historica sin consultar", () 
     { id: "a", platform: "ANDROID", scoreMin: 0, scoreMax: 950, decision: "APROBADO", initialPaymentPercentage: 30, suretyPercentage: 80, maxFinancedAmount: 850000 },
     { id: "i-none", platform: "IPHONE", scoreMin: -1, scoreMax: -1, decision: "RECHAZADO", initialPaymentPercentage: 0, suretyPercentage: 0, maxFinancedAmount: 1 },
     { id: "i", platform: "IPHONE", scoreMin: 0, scoreMax: 950, decision: "APROBADO", initialPaymentPercentage: 5, suretyPercentage: 40, maxFinancedAmount: 2200000 },
-  ]);
+  ], { allowLegacyCoverage: true });
   const historicalPolicy = { version: 8, bands };
   assert.equal(
     resolveDataCreditoDecision(historicalPolicy, "ANDROID", 700).offer
@@ -568,6 +568,8 @@ test("cambiar Android a iPhone recalcula la oferta historica sin consultar", () 
       .initialPaymentPercentage,
     5
   );
+  assert.equal(resolveDataCreditoDecision(historicalPolicy, "ANDROID", 951), null);
+  assert.equal(resolveDataCreditoDecision(historicalPolicy, "IPHONE", 1000), null);
 
   const reuseStart = evaluationRoute.indexOf("reuseDataCreditoAssessment({");
   const providerCall = evaluationRoute.indexOf("queryDataCreditoNaturalPerson({");

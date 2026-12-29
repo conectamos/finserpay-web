@@ -5,7 +5,7 @@ import prisma from "@/lib/prisma";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
 import { hasCurrentCreditOriginationTerms } from "@/lib/credit-current-origination-terms";
 import { getDataCreditoPublicConfig } from "./config";
-import { parseDataCreditoPolicyBands, parseDataCreditoPolicyFinancialSettings, resolveDataCreditoOfferFinancingTerms, resolveDataCreditoPolicyBand, type DataCreditoOffer } from "./policy";
+import { DATACREDITO_MAX_SCORE, parseDataCreditoPolicyBands, parseDataCreditoPolicyFinancialSettings, resolveDataCreditoOfferFinancingTerms, resolveDataCreditoPolicyBand, type DataCreditoOffer } from "./policy";
 import { buildDataCreditoIdentityHashes, ensureDataCreditoSchema, hmacDataCreditoValue, readDataCreditoIdentitySource, type DataCreditoAssessmentMatchInput, type DataCreditoAssessmentRow } from "./storage";
 import type { CreditRiskExceptionRow } from "./risk-exception";
 import { isPaidCreditCaseScope, PAID_CREDIT_CASE_ASSESSMENT_ID, PAID_CREDIT_CASE_MAX_FINANCED_AMOUNT, PAID_CREDIT_CASE_SOLICITUD_ID } from "./paid-credit-case-scope";
@@ -58,7 +58,7 @@ async function source(db:Database,document:string,lockRows=false){
       AND d."usuarioId"=a."userId" AND d."vendedorId" IS NOT DISTINCT FROM a."sellerId" AND d."sedeId"=a."sedeId" AND s."aliadoId" IS NOT DISTINCT FROM a."aliadoId"
       AND UPPER(COALESCE(NULLIF(d."plataforma",''),d."payload"->>'plataformaDispositivo'))='ANDROID' AND a."platform"='ANDROID'
       AND (NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NULL OR d."payload"->>'dataCreditoAssessmentId'=a."id"::text)
-      AND a."status"='RECHAZADO' AND a."decision"='RECHAZADO' AND a."score" BETWEEN 0 AND 950
+      AND a."status"='RECHAZADO' AND a."decision"='RECHAZADO' AND a."score" BETWEEN 0 AND ${DATACREDITO_MAX_SCORE}
       AND a."providerStatus"='ACCEPTED' AND a."transactionCode"='01' AND a."errorCode" IS NULL
       AND a."offer"->>'decisionRule'='TOTAL_DELINQUENCY_THRESHOLD'
       AND a."consumedAt" IS NULL AND a."creditId" IS NULL AND a."claimTokenHash" IS NULL
@@ -74,7 +74,7 @@ async function source(db:Database,document:string,lockRows=false){
 function sourceOffer(row:SourceRow):DataCreditoOffer{
   const offer=row.offer;
   try{
-    const bands=parseDataCreditoPolicyBands(row.policy.bands,{requireFinancingTerms:true});
+    const bands=parseDataCreditoPolicyBands(row.policy.bands,{requireFinancingTerms:true,allowLegacyCoverage:true});
     const band=resolveDataCreditoPolicyBand({version:row.policyVersion,bands},row.platform,row.score);
     if(!offer||!band||band.decision!=="APROBADO"||offer.decisionRule!==RULE||offer.policyVersion!==row.policyVersion||
       !parseDataCreditoPolicyFinancialSettings(offer.financialSettings)||!hasCurrentCreditOriginationTerms(offer.financialSettings)||

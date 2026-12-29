@@ -276,6 +276,16 @@ test("conserva el score 885 y construye el resumen PN de mora y Telcos", () => {
   ]);
 });
 
+test("el informe conserva puntajes del rango superior y mantiene el límite de validez", () => {
+  for (const [input, expected] of [["950", 950], ["951", 951], ["1000", 1000], ["1001", null], ["-1", null], ["951.5", null]]) {
+    const payload = providerPayload();
+    payload.content.respuesta.informacionRiesgo.score = input;
+    const summary = buildDataCreditoAdminRiskSummary(payload);
+    assert.equal(summary.risk.score, expected);
+    assert.equal(payload.content.respuesta.informacionRiesgo.score, input);
+  }
+});
+
 test("reconstruye el payload con allowlist y elimina secretos a cualquier nivel", () => {
   const sanitized = sanitizeDataCreditoProviderPayload(providerPayload());
   assert.ok(sanitized);

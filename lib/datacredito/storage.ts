@@ -12,6 +12,7 @@ import { earlyRequeryMatchesTarget, earlyRequerySchemaReady, findActiveEarlyRequ
 import { syncDataCreditoBranchDailyQuotaUsage } from "@/lib/datacredito/branch-quota";
 import { boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId } from "@/lib/datacredito/draft-approval";
 import {
+  DATACREDITO_MAX_SCORE,
   DataCreditoPolicyValidationError,
   parseDataCreditoPolicyBands,
   parseDataCreditoPolicyFinancialSettings,
@@ -352,7 +353,7 @@ function policyFromRow(row: DataCreditoPolicyRow | null): DataCreditoPolicy | nu
     row.policy && typeof row.policy === "object" && !Array.isArray(row.policy)
       ? (row.policy as Record<string, unknown>)
       : {};
-  const bands = parseDataCreditoPolicyBands(payload.bands);
+  const bands = parseDataCreditoPolicyBands(payload.bands, { allowLegacyCoverage: true });
   const financialSettings = parseDataCreditoPolicyFinancialSettings(
     payload.financialSettings,
     { optional: true }
@@ -1937,7 +1938,8 @@ async function hasRecentDataCreditoReviewBlock(
             OR assessment."errorCode" IN (
               'PROVIDER_OUTCOME_AMBIGUOUS', 'NO_EVALUABLE_INFORMATION',
               'TELCO_RISK_METRIC_UNAVAILABLE',
-              'TOTAL_DELINQUENCY_RISK_METRIC_UNAVAILABLE', 'POLICY_NO_MATCH'
+              'TOTAL_DELINQUENCY_RISK_METRIC_UNAVAILABLE', 'POLICY_NO_MATCH',
+              'POLICY_SCORE_BAND_UNCONFIGURED'
             )
           )
       ) AS "active"
@@ -3348,7 +3350,7 @@ export async function getApprovedDataCreditoAssessmentForCredit(
         AND assessment."sedeId" = $8
         AND assessment."aliadoId" IS NOT DISTINCT FROM $9
         AND assessment."status" = 'APROBADO'
-        AND assessment."score" BETWEEN -1 AND 950
+        AND assessment."score" BETWEEN -1 AND ${DATACREDITO_MAX_SCORE}
         AND assessment."offer" IS NOT NULL
         AND (($10::integer IS NULL AND assessment."expiresAt" > CURRENT_TIMESTAMP)
           OR ($10::integer IS NOT NULL AND ${boundDataCreditoDraftExpirySql("assessment", "$10", "$11")} > clock_timestamp()))
@@ -3458,7 +3460,7 @@ export async function claimDataCreditoAssessment(input: DataCreditoAssessmentMat
           AND target."userId" = $6 AND target."sellerId" IS NOT DISTINCT FROM $7
           AND target."sedeId" = $8 AND target."aliadoId" IS NOT DISTINCT FROM $9
           AND target."status" = 'APROBADO'
-          AND target."score" BETWEEN -1 AND 950
+          AND target."score" BETWEEN -1 AND ${DATACREDITO_MAX_SCORE}
           AND target."offer" IS NOT NULL
           AND (($11::integer IS NULL AND target."expiresAt" > CURRENT_TIMESTAMP)
             OR ($11::integer IS NOT NULL AND ${boundDataCreditoDraftExpirySql("target", "$11", "$12")} > clock_timestamp()))

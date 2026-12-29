@@ -26,6 +26,7 @@ export function loadApprovalModule(path, dependencies = {}) {
 
 const importFlags = loadApprovalModule("lib/credit-import-flags.ts");
 const policy = loadApprovalModule("lib/credit-approval-policy.ts", { "./credit-import-flags": importFlags });
+export const dataCreditoPolicy = loadApprovalModule("lib/datacredito/policy.ts");
 const documentCore = loadApprovalModule("lib/document-blacklist-core.ts");
 const paymentsCore = loadApprovalModule("lib/ally-payments-core.ts");
 const colombiaDate = loadApprovalModule("lib/colombia-date.ts");
@@ -47,7 +48,8 @@ export const noveltyState = loadApprovalModule("lib/credit-approval-novelty-stat
   "@/lib/credit-approval-errors": approvalErrors, "@/lib/credit-approval-novelty-core": noveltyCore,
 });
 export const loadApprovalService = (extra = {}) => loadApprovalModule("lib/credit-approval.ts", {
-  "@/lib/credit-approval-manual-sale": loadApprovalModule("lib/credit-approval-manual-sale.ts"),
+  "@/lib/credit-approval-manual-sale": loadApprovalModule("lib/credit-approval-manual-sale.ts", { "@/lib/datacredito/policy": dataCreditoPolicy }),
+  "@/lib/datacredito/policy": dataCreditoPolicy,
   "@/lib/credit-factory": creditFactory,
   "@/lib/colombia-locations": colombiaLocations,
   "@/lib/credit-approval-call-state": callState,

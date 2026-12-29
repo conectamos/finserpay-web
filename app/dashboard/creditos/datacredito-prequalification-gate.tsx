@@ -237,6 +237,9 @@ function getAssessmentConflictMessage(payload: JsonRecord, response: Response) {
   if (response.status === 422 && getResponseCode(payload) === "NO_EVALUABLE_INFORMATION") {
     return "La respuesta de DataCrédito no contiene datos válidos suficientes para evaluar esta solicitud. Solicita revisión de la respuesta guardada antes de repetir la consulta.";
   }
+  if (response.status === 422 && getResponseCode(payload) === "POLICY_SCORE_BAND_UNCONFIGURED") {
+    return "La política vigente no tiene configurada una banda para este puntaje. Solicita a Administración Central revisar la configuración antes de realizar una nueva consulta.";
+  }
   if (response.status !== 409) return null;
   const messages: Record<string, string> = {
     ADMINISTRATIVE_REJECTION: "Solicitud rechazada por revisión administrativa de FINSER: información insuficiente para evaluar. La respuesta de DataCrédito se conserva sin cambios.",
@@ -518,7 +521,8 @@ function TechnicalErrorPanel({
 }) {
   const requiresReview = conflictCode === "ASSESSMENT_REQUIRES_REVIEW";
   const administrativelyRejected = conflictCode === "ADMINISTRATIVE_REJECTION";
-  const responseRequiresReview = conflictCode === "NO_EVALUABLE_INFORMATION";
+  const responseRequiresReview = conflictCode === "NO_EVALUABLE_INFORMATION" ||
+    conflictCode === "POLICY_SCORE_BAND_UNCONFIGURED";
   const earlyRequeryTargetMismatch = conflictCode === "EARLY_REQUERY_TARGET_MISMATCH";
   const conciseOutcome = administrativelyRejected || responseRequiresReview;
   const evaluationInProgress = conflictCode === "EVALUATION_IN_PROGRESS";
@@ -1237,7 +1241,8 @@ export default function DatacreditoPrequalificationGate({
 
   const submitAssessment = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
+    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "POLICY_SCORE_BAND_UNCONFIGURED" ||
+      conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
     if (financialTermsRecovery && financialReuseUnavailable) return;
     if (view === "daily-limit-reached") {
       // Reabre la explicación mediante una lectura, nunca una consulta pagada.
@@ -1370,7 +1375,8 @@ export default function DatacreditoPrequalificationGate({
   };
 
   const retryTechnicalFailure = () => {
-    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
+    if (conflictCode === "NO_EVALUABLE_INFORMATION" || conflictCode === "POLICY_SCORE_BAND_UNCONFIGURED" ||
+      conflictCode === "ADMINISTRATIVE_REJECTION" || conflictCode === "EARLY_REQUERY_TARGET_MISMATCH") return;
     if (retryMode === "bootstrap") {
       void loadInitialState();
       return;

@@ -154,8 +154,8 @@ test('consumo único, arrendamiento de cinco minutos y aplicación de inicial/cu
 test("Aprobaciones reconoce el consumo real de Central únicamente después de finalizar la misma solicitud", async () => {
   const f = await fixture();
   try {
-    const { loadApprovalModule } = await import("./credit-approval-test-loader.mjs");
-    const { readConsumedManualSale } = loadApprovalModule("lib/credit-approval-manual-sale.ts");
+    const { loadApprovalModule, dataCreditoPolicy } = await import("./credit-approval-test-loader.mjs");
+    const { readConsumedManualSale } = loadApprovalModule("lib/credit-approval-manual-sale.ts", { "@/lib/datacredito/policy": dataCreditoPolicy });
     const { authorization: grant } = await f.operations.createManualSaleAuthorization(f.input);
     const match = { ...f.match, exceptionId: grant.id };
     const { claimToken } = await f.operations.claimManualSaleAuthorization(match);

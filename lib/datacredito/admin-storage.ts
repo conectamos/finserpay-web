@@ -13,6 +13,8 @@ import {
 import { isDataCreditoUniqueViolation } from "@/lib/datacredito/database-errors";
 import { syncDataCreditoBranchDailyQuotaUsage } from "@/lib/datacredito/branch-quota";
 import {
+  DATACREDITO_MAX_SCORE,
+  DATACREDITO_NO_INFORMATION_SCORE,
   DEFAULT_ARES_POLICY_FINANCIAL_SETTINGS,
   parseDataCreditoPolicyBands,
   parseDataCreditoPolicyFinancialSettings,
@@ -214,7 +216,8 @@ function serializeAdminAssessment(row: AdminAssessmentRow) {
     platform: row.platform,
     providerEnvironment: row.providerEnvironment,
     status: row.status,
-    score: score !== null && score >= -1 && score <= 950 ? score : null,
+    score: score !== null && score >= DATACREDITO_NO_INFORMATION_SCORE &&
+      score <= DATACREDITO_MAX_SCORE ? score : null,
     decision: row.decision,
     offer: serializeOffer(row.offer, row.platform),
     policyVersion: row.policyVersion,
@@ -721,7 +724,7 @@ function policyPayload(value: unknown) {
   }
   const payload = value as Record<string, unknown>;
   return {
-    bands: parseDataCreditoPolicyBands(payload.bands),
+    bands: parseDataCreditoPolicyBands(payload.bands, { allowLegacyCoverage: true }),
     financialSettings: parseDataCreditoPolicyFinancialSettings(
       payload.financialSettings,
       { optional: true }

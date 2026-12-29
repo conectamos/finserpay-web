@@ -20,7 +20,7 @@ runInNewContext(ts.transpileModule(readFileSync(new URL("lib/datacredito/policy-
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { module: removalModule, exports: removalModule.exports, require(name) {
   assert.equal(name, "./policy");
-  return { DATACREDITO_MIN_SCORE: 0, DATACREDITO_MAX_SCORE: 950, DATACREDITO_NO_INFORMATION_SCORE: -1 };
+  return { DATACREDITO_MIN_SCORE: 0, DATACREDITO_LEGACY_MAX_SCORE: 950, DATACREDITO_MAX_SCORE: 1000, DATACREDITO_NO_INFORMATION_SCORE: -1 };
 } });
 const savedCap = { id: "cap-1", documentLast4: "6789", maxFinancedAmount: 3_200_000,
   reason: "Revisión administrativa completa", active: true, version: 4,
@@ -71,7 +71,7 @@ function mountConsole(sourceName, fetch, { renderTabChildren = false } = {}) {
         childComponents.add(loadedChild.default); return loadedChild;
       }
       if (name === "@/lib/datacredito/policy") return {
-        DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT: 100_000_000, DATACREDITO_MIN_SCORE: 0, DATACREDITO_MAX_SCORE: 950,
+        DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT: 100_000_000, DATACREDITO_MIN_SCORE: 0, DATACREDITO_LEGACY_MAX_SCORE: 950, DATACREDITO_MAX_SCORE: 1000,
         DATACREDITO_NO_INFORMATION_SCORE: -1, DATACREDITO_MAX_INSTALLMENT_COUNT: 60,
         DATACREDITO_DEFAULT_ANDROID_INSTALLMENT_COUNT: 16, DATACREDITO_DEFAULT_IPHONE_INSTALLMENT_COUNT: 24,
         DATACREDITO_DEFAULT_IPHONE_MAX_INSTALLMENT_AMOUNT: 160_000, DEFAULT_ARES_POLICY_FINANCIAL_SETTINGS: financialDefaults,
@@ -212,7 +212,7 @@ function catalog() {
   const bands = ["ANDROID", "IPHONE"].flatMap(platform => [
     { id: `${platform.toLowerCase()}-empty`, platform, scoreMin: -1, scoreMax: -1, decision: "RECHAZADO", initialPaymentPercentage: 40, suretyPercentage: 75, maxFinancedAmount: 600_000, installmentCount: 16, maxInstallmentAmount: platform === "IPHONE" ? 160_000 : null },
     { id: `${platform.toLowerCase()}-low`, platform, scoreMin: 0, scoreMax: 499, decision: "RECHAZADO", initialPaymentPercentage: 30, suretyPercentage: 75, maxFinancedAmount: 850_000, installmentCount: 24, maxInstallmentAmount: platform === "IPHONE" ? 160_000 : null },
-    { id: `${platform.toLowerCase()}-high`, platform, scoreMin: 500, scoreMax: 950, decision: "APROBADO", initialPaymentPercentage: 20, suretyPercentage: 75, maxFinancedAmount: 3_500_000, installmentCount: 48, maxInstallmentAmount: platform === "IPHONE" ? 160_000 : null },
+    { id: `${platform.toLowerCase()}-high`, platform, scoreMin: 500, scoreMax: 1000, decision: "APROBADO", initialPaymentPercentage: 20, suretyPercentage: 75, maxFinancedAmount: 3_500_000, installmentCount: 48, maxInstallmentAmount: platform === "IPHONE" ? 160_000 : null },
   ]);
   const priorityRules = {
     telcoDelinquency: { enabled: true, rejectAboveCopByPlatform: { ANDROID: 2_000_000, IPHONE: 2_000_000 } },
@@ -1271,10 +1271,10 @@ test("band removal requires a receiving rule, previews financial changes, and ca
   assert.match(text(byId(h, "policy-band-removal-preview")), /inicial 20 %/);
   assert.match(text(byId(h, "policy-band-removal-preview")), /3\.500\.000/);
   assert.match(text(byId(h, "policy-band-removal-preview")), /48 cuotas/);
-  assert.match(text(byId(h, "policy-band-removal-preview")), /0–950/);
+  assert.match(text(byId(h, "policy-band-removal-preview")), /0–1000/);
   policyButton(h, "Revisar eliminación").props.onClick(); await h.flush();
   assert.equal(removalDialog(h).props.open, true);
-  assert.match(removalDialog(h).props.description, /APROBADO.*inicial 20 %.*3\.500\.000.*48 cuotas.*0–950/);
+  assert.match(removalDialog(h).props.description, /APROBADO.*inicial 20 %.*3\.500\.000.*48 cuotas.*0–1000/);
   removalDialog(h).props.onCancel(); await h.flush();
   assert.equal(JSON.stringify(platformEditor(h).props.bands), before);
   policyButton(h, "Cancelar eliminación").props.onClick(); await h.flush();
@@ -1340,6 +1340,68 @@ test("Sin información and the last numeric band show an explanation; blank new 
   platformEditor(h).props.onRemove("android-high"); await h.flush();
   assert.match(h.text(), /al menos una banda/);
   assert.equal(platformEditor(h).props.bands.length, 2);
+});
+
+test("legacy coverage remains readable and requires explicit independent upper bands for publication", async () => {
+  const legacy = catalog();
+  legacy.profiles = legacy.profiles.map(profile => ({
+    ...profile,
+    bands: profile.bands.map(band => band.scoreMax === 1000 ? { ...band, scoreMax: 950 } : band),
+  }));
+  const original = JSON.stringify(legacy);
+  const requests = [];
+  const h = mountPolicy(async (url, options) => {
+    const body = options?.body ? JSON.parse(options.body) : null;
+    requests.push({ url, body });
+    const result = JSON.parse(original);
+    if (body?.action === "SAVE_REVISION") {
+      result.profiles[0].bands = body.bands;
+      result.profiles[0].version += 1;
+    }
+    return Response.json(result);
+  });
+  await h.flush();
+  assert.equal(policyButton(h, "Editar política").props.disabled, false);
+  await enablePolicyEditing(h);
+  assert.equal(policyButton(h, "Publicar nueva versión").props.disabled, true);
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    const existing = JSON.stringify(platformEditor(h, platform).props.bands);
+    assert.match(platformEditor(h, platform).props.errors.join(" "), /banda de 951 a 1000/);
+    platformEditor(h, platform).props.onAdd(platform); await h.flush();
+    const added = platformEditor(h, platform).props.bands.find(band => band.scoreMin === "951");
+    assert.equal(added.scoreMax, "1000");
+    for (const field of ["decision", "initialPaymentPercentage", "suretyPercentage", "maxFinancedAmount", "installmentCount", "maxInstallmentAmount"]) {
+      assert.equal(added[field], "", field);
+    }
+    assert.equal(JSON.stringify(platformEditor(h, platform).props.bands.filter(band => band.id !== added.id)), existing);
+    assert.equal(policyButton(h, "Publicar nueva versión").props.disabled, true);
+    platformEditor(h, platform).props.onRemove(added.id); await h.flush();
+    assert.equal(JSON.stringify(platformEditor(h, platform).props.bands), existing);
+    platformEditor(h, platform).props.onAdd(platform); await h.flush();
+    const upper = platformEditor(h, platform).props.bands.find(band => band.scoreMin === "951");
+    const terms = {
+      decision: "APROBADO", initialPaymentPercentage: "15", suretyPercentage: "60",
+      maxFinancedAmount: "2000000", installmentCount: "16",
+      maxInstallmentAmount: platform === "IPHONE" ? "160000" : "",
+    };
+    for (const [field, value] of Object.entries(terms)) {
+      platformEditor(h, platform).props.onChange(upper.id, field, value);
+      await h.flush();
+    }
+    assert.equal(policyButton(h, "Publicar nueva versión").props.disabled, platform === "ANDROID");
+  }
+  assert.equal(requests.length, 1);
+  policyButton(h, "Publicar nueva versión").props.onClick(); await h.flush();
+  assert.equal(requests.length, 1);
+  assert.equal(policyDialog(h, "Publicar nueva revisión").props.open, true);
+  await policyDialog(h, "Publicar nueva revisión").props.onConfirm(); await h.flush();
+  assert.equal(requests.length, 2);
+  const revision = requests[1].body;
+  assert.equal(revision.action, "SAVE_REVISION");
+  assert.equal(revision.expectedVersion, 10);
+  assert.deepEqual(revision.bands.filter(band => band.scoreMin <= 950), legacy.profiles[0].bands);
+  assert.equal(revision.bands.filter(band => band.scoreMin === 951 && band.scoreMax === 1000).length, 2);
+  assert.equal(JSON.stringify(legacy), original);
 });
 
 test("published invalid ranges and stale financial previews cannot remove a band", async () => {

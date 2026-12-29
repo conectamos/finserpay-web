@@ -990,7 +990,7 @@ function assertSavedResponseReviewPanel(harness) {
   assert.ok(html.includes('href="/dashboard/solicitudes?q=123456789"'));
   assert.ok(html.includes("Volver a solicitudes"));
   assert.equal(html.match(/<a\b/g)?.length, 1);
-  for (const forbidden of ["Revisar disponibilidad", "Continuar solicitud", "Corregir datos", "Revisar resultado guardado", "No se pudo evaluar", "Sensitive provider detail", "NO_EVALUABLE_INFORMATION", safeNoEvaluableMessage, "Solicita la revisión administrativa", "Código de seguimiento", "retained-response-get", "retained-response-post", "Volver a créditos"]) {
+  for (const forbidden of ["Revisar disponibilidad", "Continuar solicitud", "Corregir datos", "Revisar resultado guardado", "No se pudo evaluar", "Sensitive provider detail", "NO_EVALUABLE_INFORMATION", "POLICY_SCORE_BAND_UNCONFIGURED", safeNoEvaluableMessage, "Solicita la revisión administrativa", "Código de seguimiento", "retained-response-get", "retained-response-post", "Volver a créditos"]) {
     assert.ok(!html.includes(forbidden), `The review state must not expose ${forbidden}`);
   }
 }
@@ -1057,6 +1057,31 @@ test("la explicación de respuesta no evaluable exige su código y estado permit
     assert.equal(getMessage({ code, error: "Sensitive provider detail" }, new Response(null, { status })), null);
   }
   assert.equal(harness.functions.isRecoverableInitialAssessmentFailure(new Response(null, { status: 422 }), { code: "NO_EVALUABLE_INFORMATION" }), false);
+});
+
+test("una banda de puntaje sin configurar conserva la solicitud en revisión y no repite GET ni POST", async () => {
+  for (const operation of ["GET", "POST"]) {
+    const recovery = operation === "GET";
+    const harness = createGateHarness({
+      responses: [{ status: 422, body: {
+        ok: false, code: "POLICY_SCORE_BAND_UNCONFIGURED", error: "Sensitive provider detail",
+        correlationId: "retained-response-get", solicitudId: 88,
+      } }],
+      callbacks: ["loadInitialState", "retryTechnicalFailure", "submitAssessment"],
+      ...(recovery ? { overrides: { initialSolicitudId: 12, initialAssessmentId: approved.assessment.assessmentId } } : {}),
+    });
+    if (recovery) await harness.functions.loadInitialState();
+    else await harness.functions.submitAssessment({ preventDefault() {} });
+    assert.equal(harness.state.conflictCode, "POLICY_SCORE_BAND_UNCONFIGURED");
+    assert.match(harness.state.conflictMessage, /no tiene configurada una banda/);
+    assert.equal(harness.state.view, "technical-error");
+    assertSavedResponseReviewPanel(harness);
+    await harness.functions.retryTechnicalFailure();
+    await harness.functions.submitAssessment({ preventDefault() {} });
+    assert.deepEqual(harness.requests.map(request => request.method), [operation]);
+    assert.equal(harness.approvals.length, 0);
+    assert.equal(harness.state.view, "technical-error");
+  }
 });
 
 

@@ -21,7 +21,7 @@ function bands() {
     { id: `${platform}-middle`, platform, scoreMin: "450", scoreMax: "699", decision: "APROBADO",
       initialPaymentPercentage: "20", suretyPercentage: "75", maxFinancedAmount: "1200000",
       installmentCount: "24", maxInstallmentAmount: platform === "IPHONE" ? "150000" : "" },
-    { id: `${platform}-high`, platform, scoreMin: "700", scoreMax: "950", decision: "APROBADO",
+    { id: `${platform}-high`, platform, scoreMin: "700", scoreMax: "1000", decision: "APROBADO",
       initialPaymentPercentage: "10", suretyPercentage: "80", maxFinancedAmount: "2500000",
       installmentCount: "36", maxInstallmentAmount: platform === "IPHONE" ? "160000" : "" },
   ]);
@@ -66,7 +66,7 @@ test("la banda intermedia exige elegir expresamente la vecina y conserva sus con
   const plan = getPolicyBandRemovalPlan(original, "ANDROID-middle");
   assert.deepEqual(plan, { kind: "MERGE", removedBandId: "ANDROID-middle", options: [
     { targetBandId: "ANDROID-low", scoreMin: 0, scoreMax: 699 },
-    { targetBandId: "ANDROID-high", scoreMin: 450, scoreMax: 950 },
+    { targetBandId: "ANDROID-high", scoreMin: 450, scoreMax: 1000 },
   ] });
   assert.throws(() => applyPolicyBandRemoval(original, "ANDROID-middle"), /Selecciona una banda vecina/);
   const rejectedTarget = applyPolicyBandRemoval(original, "ANDROID-middle", "ANDROID-low");
@@ -89,7 +89,7 @@ test("Sin información y la última banda numérica tienen protección explícit
     assert.equal(getPolicyBandRemovalPlan(original, `${platform}-none`).kind, "BLOCKED");
     assert.throws(() => applyPolicyBandRemoval(original, `${platform}-none`), /Sin información es obligatoria/);
     const onlyNumeric = original.filter((row) => row.platform !== platform || row.id === `${platform}-none` || row.id === `${platform}-low`)
-      .map((row) => row.id === `${platform}-low` ? { ...row, scoreMax: "950" } : row);
+      .map((row) => row.id === `${platform}-low` ? { ...row, scoreMax: "1000" } : row);
     const plan = getPolicyBandRemovalPlan(onlyNumeric, `${platform}-low`);
     assert.equal(plan.kind, "BLOCKED");
     assert.match(plan.message, /al menos una banda/);
@@ -112,7 +112,7 @@ test("solo una fila nueva incompleta puede quitarse sin reasignar sus puntajes",
 });
 
 test("los rangos inválidos de una banda publicada bloquean la operación", () => {
-  for (const [scoreMin, scoreMax] of [["", "699"], ["450", ""], ["700", "699"], ["0.5", "699"], ["450", "951"], ["-1", "699"]]) {
+  for (const [scoreMin, scoreMax] of [["", "699"], ["450", ""], ["700", "699"], ["0.5", "699"], ["450", "1001"], ["-1", "699"]]) {
     const original = bands().map((row) => row.id === "ANDROID-middle" ? { ...row, scoreMin, scoreMax } : row);
     const plan = getPolicyBandRemovalPlan(original, "ANDROID-middle");
     assert.equal(plan.kind, "BLOCKED");
@@ -144,6 +144,22 @@ test("una banda nueva que cubre una división exige reasignar sus puntajes", () 
   assert.throws(() => applyPolicyBandRemoval(original, split.id, undefined, { isNewBand: true }), /Selecciona una banda vecina/);
   const result = applyPolicyBandRemoval(original, split.id, "ANDROID-middle", { isNewBand: true });
   assert.doesNotThrow(() => parseDataCreditoPolicyBands(canonical(result), { requireFinancingTerms: true }));
+});
+
+test("una política histórica admite edición y el descarte de una banda superior nueva sin publicar cobertura incompleta", () => {
+  const legacy = bands().map(row => row.scoreMax === "1000" ? { ...row, scoreMax: "950" } : row);
+  assert.doesNotThrow(() => parseDataCreditoPolicyBands(canonical(legacy), { requireFinancingTerms: true, allowLegacyCoverage: true }));
+  assert.throws(() => parseDataCreditoPolicyBands(canonical(legacy), { requireFinancingTerms: true }));
+  const plan = getPolicyBandRemovalPlan(legacy, "ANDROID-middle");
+  assert.equal(plan.kind, "MERGE");
+  const merged = applyPolicyBandRemoval(legacy, "ANDROID-middle", "ANDROID-high");
+  assert.equal(merged.find(row => row.id === "ANDROID-high").scoreMax, "950");
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    const upper = { ...legacy.find(row => row.platform === platform), id: `${platform}-upper`, scoreMin: "951", scoreMax: "1000" };
+    const draft = [...legacy, upper];
+    assert.deepEqual(getPolicyBandRemovalPlan(draft, upper.id, { isNewBand: true }), { kind: "DIRECT", removedBandId: upper.id });
+    assert.deepEqual(applyPolicyBandRemoval(draft, upper.id, undefined, { isNewBand: true }), legacy);
+  }
 });
 
 test("huecos, superposiciones e identificadores repetidos requieren corrección antes de reasignar", () => {

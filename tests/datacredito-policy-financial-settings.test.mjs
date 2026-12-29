@@ -62,6 +62,61 @@ test("valida y congela los parametros financieros en la oferta", () => {
   );
 });
 
+test("publicar fianza total de 75, interés de 29.24 y banda nueva conserva los snapshots históricos", () => {
+  const terms = [
+    { platform: "ANDROID", initialPaymentPercentage: 0, suretyPercentage: 75, maxFinancedAmount: 2_500_000,
+      installmentCount: 16, maxInstallmentAmount: null },
+    { platform: "IPHONE", initialPaymentPercentage: 20, suretyPercentage: 75, maxFinancedAmount: 4_000_000,
+      installmentCount: 48, maxInstallmentAmount: 160_000 },
+  ];
+  for (const calculoVersion of ["ARES_FRANCES_V1", "ARES_FRANCES_V2"]) {
+    const snapshot = { ...financialSettings, calculoVersion, tasaInteresEa: 29.24 };
+    const historicalSnapshot = { ...financialSettings, calculoVersion, fianzaTotalPorcentaje: 60 };
+    for (const term of terms) {
+      const oldBand = { id: "old", platform: term.platform, scoreMin: 0, scoreMax: 950,
+        decision: "APROBADO", initialPaymentPercentage: 40, suretyPercentage: 15, maxFinancedAmount: 1_000_000 };
+      const historicalPolicy = { version: 4, financialSettings: historicalSnapshot, bands: [oldBand] };
+      const historicOffer = resolveDataCreditoDecision(historicalPolicy, term.platform, 950).offer;
+      const policy = { version: 5, financialSettings: snapshot, bands: [
+        { ...oldBand, suretyPercentage: 75 },
+        { id: "new", scoreMin: 951, scoreMax: 1000, decision: "APROBADO", ...term },
+      ] };
+      const legacyOffer = resolveDataCreditoDecision(policy, term.platform, 950).offer;
+      assert.deepEqual(legacyOffer, { ...historicOffer, suretyPercentage: 75, policyVersion: 5, financialSettings: snapshot });
+      assert.equal(historicOffer.suretyPercentage, 15);
+      assert.deepEqual(historicOffer.financialSettings, historicalSnapshot);
+      const globalSettings = { tasaInteresEa: 20, fianzaCuotaPorcentaje: 1, seguroCuotaPorcentaje: 0,
+        frecuenciaPago: "MENSUAL", calculoVersion };
+      const historicalEffective = resolveCreditPolicyFinancialSettings({ globalSettings,
+        policyFinancialSettings: historicOffer.financialSettings,
+        legacyOfferSuretyPercentage: historicOffer.suretyPercentage, numeroCuotas: historicOffer.installmentCount });
+      assert.equal(historicalEffective.fianzaTotalPorcentaje, 60);
+      assert.equal(historicalEffective.fianzaCuotaPorcentaje, 60 / historicOffer.installmentCount);
+      assert.equal(historicalEffective.tasaInteresEa, 29.66);
+      for (const score of [951, 1000]) {
+        const { offer } = resolveDataCreditoDecision(policy, term.platform, score);
+        assert.deepEqual(offer.financialSettings, snapshot);
+        assert.equal(offer.suretyPercentage, term.suretyPercentage);
+        assert.equal(offer.installmentCount, term.installmentCount);
+        const effective = resolveCreditPolicyFinancialSettings({
+          globalSettings,
+          policyFinancialSettings: offer.financialSettings,
+          legacyOfferSuretyPercentage: offer.suretyPercentage,
+          numeroCuotas: offer.installmentCount,
+        });
+        assert.equal(effective.fianzaSource, "POLITICA");
+        assert.equal(effective.fianzaTotalPorcentaje, snapshot.fianzaTotalPorcentaje);
+        assert.equal(effective.fianzaCuotaPorcentaje, snapshot.fianzaTotalPorcentaje / offer.installmentCount);
+        assert.equal(effective.tasaInteresEa, 29.24);
+        assert.equal(effective.seguroCuotaPorcentaje, 0.03);
+        assert.equal(effective.frecuenciaPago, "QUINCENAL");
+        assert.equal(effective.calculoVersion, calculoVersion);
+      }
+      assert.deepEqual(resolveDataCreditoDecision(historicalPolicy, term.platform, 950).offer, historicOffer);
+    }
+  }
+});
+
 test("la politica publicada es la unica fuente financiera de una evaluacion", () => {
   const resolved = resolveCreditPolicyFinancialSettings({
     globalSettings: {

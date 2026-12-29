@@ -1,3 +1,29 @@
+// Score coverage is an independent release; installing this protection does not
+// publish credit policy revisions or run the previous Sara/financial installers.
+const scoreRangeCommit = process.env.FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT;
+if (scoreRangeCommit !== undefined) {
+  const currentCommit = process.env.RAILWAY_GIT_COMMIT_SHA;
+  const validCommit = value => /^[a-f0-9]{40}$/.test(value ?? "");
+  const priorCommits = [process.env.FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT,
+    process.env.FINSER_AUCO_ADMIN_REVIEW_PREDEPLOY_COMMIT,
+    process.env.FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT,
+    process.env.FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT,
+    process.env.FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT,
+    process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT];
+  if (!validCommit(scoreRangeCommit) || scoreRangeCommit !== currentCommit ||
+      !priorCommits.every(commit => validCommit(commit) && commit !== currentCommit)) {
+    throw new Error("La publicación del rango DataCredito no corresponde al commit autorizado.");
+  }
+  const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+  await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+  const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+  await verifyAucoAdminReviewRelease();
+  const { upgradeDataCreditoEarlyRequeryProtection } = await import("./ensure-datacredito-early-requery-schema.mjs");
+  await upgradeDataCreditoEarlyRequeryProtection();
+  console.log("Protección de reconsulta DataCredito actualizada. Esquemas anteriores verificados. Políticas y ejecuciones financieras bloqueadas.");
+  process.exit(0);
+}
+
 // Natural-language and commercial handoff are a separate exact release.
 if (process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT) {
   const { upgradeSaraNaturalConversation } = await import('./movil-ai-mfin/install-collections-live.mjs');

@@ -95,9 +95,9 @@ WITH seeded AS (
     {
       "bands": [
         {"id":"bootstrap_android_noinfo","platform":"ANDROID","scoreMin":-1,"scoreMax":-1,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1},
-        {"id":"bootstrap_android_all","platform":"ANDROID","scoreMin":0,"scoreMax":950,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1},
+        {"id":"bootstrap_android_all","platform":"ANDROID","scoreMin":0,"scoreMax":1000,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1},
         {"id":"bootstrap_iphone_noinfo","platform":"IPHONE","scoreMin":-1,"scoreMax":-1,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1},
-        {"id":"bootstrap_iphone_all","platform":"IPHONE","scoreMin":0,"scoreMax":950,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1}
+        {"id":"bootstrap_iphone_all","platform":"IPHONE","scoreMin":0,"scoreMax":1000,"decision":"RECHAZADO","initialPaymentPercentage":0,"suretyPercentage":0,"maxFinancedAmount":1}
       ]
     }
     $policy$::jsonb,
@@ -1714,8 +1714,9 @@ BEGIN
         AND root."retainedUntil" > NEW."authorizedAt" AND root."providerStatus" = 'ACCEPTED'
         AND ((root.status IN ('APROBADO','RECHAZADO') AND root."transactionCode" = '01'
           AND root."errorCode" IS NULL AND root.score IS NOT NULL AND root.decision = root.status AND root.offer IS NOT NULL)
-          OR (root.status = 'NO_EVALUADO' AND root."errorCode" = 'NO_EVALUABLE_INFORMATION'
-            AND (root."transactionCode" IS NULL OR root."transactionCode" IN ('-','TX-','07'))
+          OR (root.status = 'NO_EVALUADO'
+            AND ((root."errorCode" = 'NO_EVALUABLE_INFORMATION' AND (root."transactionCode" IS NULL OR root."transactionCode" IN ('-','TX-','01','07')))
+              OR (root."errorCode" = 'POLICY_SCORE_BAND_UNCONFIGURED' AND root."transactionCode" = '01'))
             AND root.score IS NULL AND root.decision IS NULL AND root.offer IS NULL AND root."durationMs" >= 0))
     ) OR EXISTS (
       SELECT 1 FROM unnest(NEW."familyAssessmentIds") AS listed(id)
