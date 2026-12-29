@@ -2,7 +2,7 @@ import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
-import { saraNaturalGreetings } from "./integraciones/movil-ai/collections-live/public-copy";
+import { saraNaturalGreetings, saraBirthyearOffer } from "./integraciones/movil-ai/collections-live/public-copy";
 import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
 import saraEconomicCatalog from "./integraciones/movil-ai/collections-live/sara-economic-copy.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -682,6 +682,11 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     const text=input.text;
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
+    if(body===saraBirthyearOffer&&env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'){
+      return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:[{
+        type:"reply",reply:{id:"sara-holder."+input.attemptId+".0",title:"VALIDAR IDENTIDAD"}
+      }]}}},beforeSend);
+    }
     const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
     const extensionLabels=saraExtensionLabels(menuBody);
     if(!extensionLabels.length&&(menuBody.includes("Ya revisé tu información")||menuBody.includes("Cuéntame, ¿qué necesitas")||

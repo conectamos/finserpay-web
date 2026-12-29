@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -64,4 +64,27 @@ test("Natural dialogue release requires its own exact selector and existing comm
     { FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED: "false" },
     { WHATSAPP_ATTENTION_SEND_ENABLED: "false" },
   ]) assert.throws(() => validateSaraNaturalConversationRelease({ ...natural, ...change }));
+});
+
+test("Birthyear verification requires an exact selector, explicit gate and installed resident context", () => {
+  const { FINSER_SARA_RECOVERY_RELEASE_COMMIT: _recovery, ...base } = approved;
+  const release = { ...base, FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT: exact,
+    FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED: "false", FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY: "false",
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "true",
+    FINSER_MOVIL_SARA_DAPTA_ENABLED: "true", FINSER_MOVIL_SARA_MODEL_ENABLED: "false" };
+  assert.doesNotThrow(() => validateSaraBirthyearRelease(release));
+  assert.doesNotThrow(() => validateSaraBirthyearRelease({ ...release, FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED: "true" }));
+  for (const change of [
+    { FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT: "b".repeat(40) },
+    { FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED: undefined },
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: exact },
+    { FINSER_SARA_RECOVERY_RELEASE_COMMIT: exact },
+    { FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT: "d".repeat(40) },
+    { FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE: "activate" },
+    { FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT: exact },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY: "true" },
+    { FINSER_MOVIL_SARA_DAPTA_ENABLED: "false" },
+    { FINSER_MOVIL_SARA_MODEL_ENABLED: "true" },
+    { WHATSAPP_ATTENTION_SEND_ENABLED: "false" },
+  ]) assert.throws(() => validateSaraBirthyearRelease({ ...release, ...change }));
 });

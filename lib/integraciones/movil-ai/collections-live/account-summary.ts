@@ -1,4 +1,4 @@
-import type {BalanceSupportTopic,CreditProjection} from './credit-context'
+import type {BalanceSupportTopic,ContactAccess,CreditProjection} from './credit-context'
 
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
 const dates=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
@@ -49,8 +49,9 @@ function describeCollectionsAccount(item:CreditProjection,topic:BalanceSupportTo
 
 /** The topic is obtained from the current authorized FINSER turn. A legacy
  * balance enquiry without a topic still receives a concise balance response. */
-export function collectionsAccountSummary(records:CreditProjection[],contact:'primary'|'additional',supportTopic:BalanceSupportTopic|null=null){
+export function collectionsAccountSummary(records:CreditProjection[],contact:ContactAccess,supportTopic:BalanceSupportTopic|null=null){
   if(!records.length)return null
+  if(contact==='session'&&(records.length!==1||supportTopic===null||supportTopic==='device-lock'))return null
   const topic=supportTopic??(records.some(item=>item.deviceLock!==null)?'device-lock':'balance')
   if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
   if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null

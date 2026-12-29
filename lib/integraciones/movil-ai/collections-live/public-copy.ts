@@ -13,6 +13,12 @@ export const saraPublicRecovery = 'No pude verificar la titularidad desde este W
 
 export const saraCreditLookupUnverified = 'Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
 
+export const saraBirthyearOffer = 'Para ayudarte con esa consulta desde este WhatsApp, podemos validar tu identidad. Pulsa VALIDAR IDENTIDAD para continuar.'
+export const saraBirthyearPrompt = 'Escribe tu año de nacimiento con cuatro dígitos para continuar.'
+export const saraBirthyearRetry = 'No pude validar tu acceso. Revisa el año e inténtalo nuevamente.'
+export const saraBirthyearBlocked = 'No pude validar tu acceso. Puedes consultar la información en https://finserpay.com/clientes.'
+export const saraBirthyearCopies:readonly string[] = [saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked]
+
 export const saraGeneralExtension = 'Las prórrogas de FINSER PAY son de uno o dos días a partir del vencimiento original de la cuota, siempre que el crédito cumpla las condiciones. Si quieres solicitarla, dime que deseas una prórroga y revisamos.'
 
 export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?'

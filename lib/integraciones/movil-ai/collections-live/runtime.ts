@@ -3,7 +3,7 @@ import {Pool,type PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
-import {saraCreditLookupUnverified} from './public-copy'
+import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked} from './public-copy'
 import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
@@ -95,6 +95,7 @@ const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
     WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
       AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE')
       AND NOT ((n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document','sara_model_admit','sara_model_settle','sara_dapta_admit','sara_dapta_settle'))
+        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.advance_birth_challenge(text,text,text,uuid)'),false)
         OR (n.nspname='movil_audio' AND p.proname IN ('discover','claim','check_claim','complete','fail')))) AS no_other_definers`
 type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
@@ -107,7 +108,7 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
 type FinancialHold='all'|ReadonlySet<string>
 type PendingObservation={pendingCount:number;oldestPendingAt:number|null}
 const oldest=(left:number|null,right:number|null)=>left===null?right:right===null?left:Math.min(left,right)
-type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'|'voice-discover'|'voice-store'|'model-admit'|'model-settle'|'dapta-admit'|'dapta-settle'
+type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'|'voice-discover'|'voice-store'|'model-admit'|'model-settle'|'dapta-admit'|'dapta-settle'|'birthyear-advance'
 type NativeQueryStage='connect'|'role'|'role-rejected'|'transaction'|'statement'|'rollback'
 const approvedSqlStates=['57014','55P03','40P01','40001','42501','42P01','42883','25P02','25006','08001','08003','08006','53300','57P01'] as const
 type NativeSqlState=typeof approvedSqlStates[number]|'unknown'
@@ -116,6 +117,7 @@ function sanitizedSqlState(error:unknown):NativeSqlState{
   return approvedSqlStates.find(state=>state===code)??'unknown'
 }
 function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
+  const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&holder!==null
   async function query(operation:NativeOperation,sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
     let client:Client|undefined,done=false,stage:NativeQueryStage='connect'
     try{
@@ -125,7 +127,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true)){stage='role-rejected';throw unavailable()}
       stage='transaction'
       await client.query(write?'BEGIN':'BEGIN READ ONLY')
-      if(operation==='voice-store'||operation==='dapta-admit'||operation==='dapta-settle')await client.query('SET LOCAL log_parameter_max_length_on_error=0')
+      if(operation==='voice-store'||operation==='dapta-admit'||operation==='dapta-settle'||operation==='birthyear-advance')await client.query('SET LOCAL log_parameter_max_length_on_error=0')
       // Candidate selection is latency-sensitive and its large guarded SQL
       // expression can trigger repeated LLVM compilation on PostgreSQL.
       if(purpose==='candidate')await client.query('SET LOCAL jit=off')
@@ -134,6 +136,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if(voiceEnabled&&purpose==='candidate')await client.query("SELECT set_config('finser.movil_audio_mode',$1,true)",['owner-test-v1'])
       if((model||daptaModel)&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_model_mode',$1,true)",['v1'])
       if(daptaModel&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_model_provider',$1,true)",['dapta-v1'])
+      if(birthyearEnabled&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_birthyear_mode',$1,true)",['v1'])
       stage='statement'
       const rows=(await client.query(sql,params)).rows
       stage='transaction'
@@ -158,9 +161,38 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   async function observation(owner:OwnerContext,extensionScan=false){
     return await query(extensionScan?'extension-observe':'observe',extensionScan?'SELECT * FROM movil_collections_live.observe($1,$2,$3) /* extension-preparation */':'SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as NativeRow[]
   }
+  async function advanceBirthyearTurns(owner:OwnerContext,rows:NativeRow[]){
+    if(!birthyearEnabled)return rows
+    const challenges=rows.filter(row=>row.action_kind==='clarification'&&saraBirthyearCopies.includes(row.reply_text))
+    if(!challenges.length)return rows
+    const results=new Map<string,string>()
+    const expectedCopies:Record<string,string>={'offer':saraBirthyearOffer,'ask-year':saraBirthyearPrompt,'retry':saraBirthyearRetry,'blocked':saraBirthyearBlocked}
+    for(const row of challenges){
+      try{
+        const result=await query('birthyear-advance','SELECT action FROM movil_collections_live.advance_birth_challenge($1,$2,$3,$4::uuid)',[...ownerArgs(owner),row.inbound_id],true,'candidate')
+        if(result.length===1&&exact(result[0],['action'])&&typeof result[0].action==='string'&&
+          (result[0].action==='verified'||Object.hasOwn(expectedCopies,result[0].action)))results.set(row.inbound_id,result[0].action)
+      }catch{/* A failed transition must not send its candidate. */}
+    }
+    // The SQL candidate reflects the transitioned session state and rechecks
+    // the latest native turn. Never substitute a new inbound into this batch.
+    try{
+      const expected=new Set(rows.map(row=>row.inbound_id)),challengeIds=new Set(challenges.map(row=>row.inbound_id))
+      return (await observation(owner)).filter(row=>{
+        if(!expected.has(row.inbound_id))return false
+        if(!challengeIds.has(row.inbound_id))return true
+        const action=results.get(row.inbound_id)
+        return action==='verified'?row.action_kind==='balance':!!action&&row.action_kind==='clarification'&&row.reply_text===expectedCopies[action]
+      })
+    }catch{
+      const candidates=new Set(challenges.map(row=>row.inbound_id))
+      return rows.filter(row=>!candidates.has(row.inbound_id))
+    }
+  }
   const native={
     async observe(owner:OwnerContext,financialHold?:FinancialHold,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void){
-      const rows=initialRows??await observation(owner)
+      const discoveredRows=initialRows??await observation(owner)
+      const rows=await advanceBirthyearTurns(owner,discoveredRows)
       const prepared:typeof rows=[]
       for(const row of rows){
         if(row.action_kind!=='balance'){prepared.push(row);continue}
@@ -196,7 +228,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if(reportExcluded){
         const preparedIds=new Set(prepared.map(row=>row.inbound_id))
         let pendingCount=0,oldestPendingAt:number|null=null
-        for(const row of rows){
+        for(const row of discoveredRows){
           if(preparedIds.has(row.inbound_id))continue
           pendingCount++
           const at=row.inbound_at instanceof Date?row.inbound_at.getTime():Date.parse(row.inbound_at)
@@ -216,6 +248,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   return{...native,
     modelEnabled:model!==null,
     daptaEnabled:daptaModel!==null,
+    birthyearEnabled,
     async prepareModel(owner:OwnerContext,rows:NativeRow[]){
       const row=rows.find(r=>daptaModel?(r.action_kind!=='sales'||commercial)&&saraDaptaCandidate(r):
         saraEconomicCatalog.some(entry=>entry.kind===r.action_kind&&entry.baselines.includes(r.reply_text)))
@@ -312,7 +345,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   const init=()=>{
     const {config,residentSource}=initSource()
     if(!residentProvider)residentProvider=provider()
-    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
+    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
     return {config,executor,residentSource,residentProvider}
   }
   const summary=async(owner:OwnerContext)=>{
@@ -406,7 +439,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         discovering=false
         return residentSource.observe(owner,financialHold,rows,reportExcluded)
       }}
-      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
+      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
         onResidentObservation:outcome=>{cycle.outcome=outcome}})
       const counts=await guardedExecutor.tick(context)
       const outcome=cycle.outcome

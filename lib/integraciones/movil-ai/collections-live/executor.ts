@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import {saraEconomicVariant} from './sara-economic-model'
@@ -82,7 +82,7 @@ const voiceCopies:Partial<Record<PublicKind,readonly string[]>>={
     'Entendí tu consulta. Para revisar un crédito, recibo o prórroga de forma segura, escribe tu solicitud y continúa con la verificación del chat.',
   ],
 }
-type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean;voiceEnabled?:boolean;modelEnabled?:boolean;daptaEnabled?:boolean}
+type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean;voiceEnabled?:boolean;modelEnabled?:boolean;daptaEnabled?:boolean;birthyearEnabled?:boolean}
 // The database regenerates this reply from the active catalog row when it
 // reserves a turn and immediately before the POST. This check limits its form.
 const iphoneVariant=/^(iPhone (?:[6-9]|1[0-9])(?: (?:Pro Max|Pro|Plus|mini))?)(?: de (?:32|64|128|256|512|1024) GB| de [12] TB)?(?: CPO| nuevo| de exhibición)?$/
@@ -113,12 +113,14 @@ function validCommercialPrice(message:string){
 }
 function validRow(row:NativeRow,now:Date,options:RoutingOptions){
   if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
+  if(saraBirthyearCopies.includes(row.reply_text)&&(row.action_kind!=='clarification'||options.birthyearEnabled!==true))return false
   return uuid.test(row.inbound_id)&&uuid.test(row.conversation_id)&&Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&
     ref(row.proof_ref)&&timeWindow(row,now)&&Object.hasOwn(publicReplies,row.action_kind)&&
     (row.action_kind==='balance'?sha(row.source_digest)&&row.document_digest===undefined&&row.reply_text.length>=8&&row.reply_text.length<=2000:
       row.action_kind==='document'?sha(row.source_digest)&&sha(row.document_digest)&&publicReplies.document.includes(row.reply_text):
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
         publicReplies[row.action_kind].includes(row.reply_text)||
+        options.birthyearEnabled===true&&row.action_kind==='clarification'&&saraBirthyearCopies.includes(row.reply_text)||
         options.voiceEnabled===true&&voiceCopies[row.action_kind]?.includes(row.reply_text)===true||
         options.modelEnabled===true&&saraEconomicVariant(row.action_kind,row.reply_text)||
         options.daptaEnabled===true&&saraDaptaSocialReply(row.action_kind,row.reply_text)||

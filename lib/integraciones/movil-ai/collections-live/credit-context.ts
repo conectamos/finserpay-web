@@ -14,7 +14,8 @@ function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
   return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
 }
 export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valorCuotaPendiente:number;ultimoAbono:AppliedPayment|null;ultimosAbonos:AppliedPayment[];deviceLock:DeviceLock|null;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
-type Context={status:'ready';contactAccess:'primary'|'additional';canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
+export type ContactAccess='primary'|'additional'|'session'
+type Context={status:'ready';contactAccess:ContactAccess;canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
 const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
@@ -38,7 +39,7 @@ function unavailable(reason:string):{status:'blocked';temporary?:true}{
  * The restricted SQL port returns only plan/payment fields; names, contacts,
  * raw document numbers and original text are never released. This does not
  * issue receipts, paz y salvo, discounts, extensions or payment instructions. */
-export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;clock?:()=>Date}){
+export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;birthyearEnabled?:boolean;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
@@ -113,6 +114,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         if(bundle&&typeof bundle==='object'&&'intent' in bundle&&bundle.intent==='receipt'&&'receiptLimit' in bundle&&bundle.receiptLimit===3)fields.push('receiptLimit')
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
         let grantRef:string|null=null
+        let sessionRef:string|null=null
         let canExtend=true
         let supportTopic:BalanceSupportTopic|null=null
         if(bundle&&typeof bundle==='object'&&'supportTopic' in bundle){
@@ -128,6 +130,13 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
           fields.push('alternateGrantRef','alternateCanExtend')
           canExtend=bundle.alternateCanExtend
           grantRef=bundle.alternateGrantRef
+        }
+        if(bundle&&typeof bundle==='object'&&'holderYearSessionRef' in bundle){
+          if(input.birthyearEnabled!==true||grantRef!==null||typeof bundle.holderYearSessionRef!=='string'||!uuid.test(bundle.holderYearSessionRef)||!nativeDigest||
+            !supportTopic||deviceRequested||!('intent' in bundle)||bundle.intent!=='balance'||!('credits' in bundle)||!Array.isArray(bundle.credits)||bundle.credits.length!==1)return unavailable('contact-authorization')
+          fields.push('holderYearSessionRef')
+          sessionRef=bundle.holderYearSessionRef
+          canExtend=false
         }
         if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
           !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
@@ -148,12 +157,14 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const documentRef=opaque(owner,'verified-document-event',JSON.stringify([conversationRef,inboundRef,holderRef]))
         const proofInputs=[documentRef,bundle.proofRef,owner.proofDigest,bundle.version]
         if(grantRef)proofInputs.push(grantRef,canExtend?'extend':'read')
+        if(sessionRef)proofInputs.push(sessionRef,'read-session')
         const proofRef=opaque(owner,'identity-proof',JSON.stringify(proofInputs))
         const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
         const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
         const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef]))
-        return{status:'ready',contactAccess:grantRef?'additional':'primary',canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:!grantRef&&input.nativeReceiptFlag===true,verified:false}}}
+        const contactAccess:ContactAccess=sessionRef?'session':grantRef?'additional':'primary'
+        return{status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
       }catch{return unavailable('read-error')}
     }
   }

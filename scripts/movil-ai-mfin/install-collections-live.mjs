@@ -444,6 +444,55 @@ export async function upgradeSaraNaturalConversation(env=process.env) {
  }finally{await db.end()}
 }
 
+export function validateSaraBirthyearRelease(env) {
+ const pin=env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||
+    !['true','false'].includes(env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED)||
+    env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT||env.FINSER_SARA_RECOVERY_RELEASE_COMMIT||
+    env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID||
+    env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT||env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE||
+    Object.keys(env).some(name=>name!=='FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin)||
+    env[prefix+'SOFIA_COMMERCIAL_ENABLED']!=='true'||env[prefix+'PUBLIC_ONLY']!=='false'||
+    env.FINSER_MOVIL_SARA_DAPTA_ENABLED!=='true'||env.FINSER_MOVIL_SARA_MODEL_ENABLED!=='false')throw fail('sara_birthyear_release');
+ validateSaraRecoveryRelease({...env,FINSER_SARA_RECOVERY_RELEASE_COMMIT:pin});
+}
+
+/** Isolated alternate-chat verification; financial-operation permissions are unchanged. */
+export async function upgradeSaraBirthyearAuth(env=process.env){
+ validateSaraBirthyearRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ const activate=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true';
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_birthyear',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    await verifyVoiceOwnerRetryBoundary(db);
+    const economic=await import('./sara-economic-model.mjs');
+    const retry=await import('./voice-owner-retry.mjs');
+    const birthyear=await import('./sara-birthyear-auth.mjs');
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await retry.verifyRetrySchema(db);
+    await birthyear.installSaraBirthyearAuth(db);
+    if(activate)await birthyear.activateSaraBirthyearAuth(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:activate?'active':'dormant'});
+    await retry.verifyRetrySchema(db);
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await verifyVoiceOwnerRetryBoundary(db);
+   });
+  });
+  console.log('sara birthyear verification schema verified',{active:activate});
+ }finally{await db.end()}
+}
+
 function voiceRelease(env,active){
  const sha=env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT;
  const recipient=env.FINSER_MOVIL_AUDIO_TEST_RECIPIENT,expiresAt=env.FINSER_MOVIL_AUDIO_TEST_EXPIRES_AT;
@@ -462,16 +511,20 @@ function voiceRelease(env,active){
 // The incumbent 2b1 worker must retain its original exact permissions.
 export async function verifyVoiceResidentBoundary(db,audioGranted,daptaGranted=false){
  if(typeof daptaGranted!=='boolean')throw fail('voice_resident_boundary');
+ const signature='movil_collections_live.advance_birth_challenge(text,text,text,uuid)';
+ const birthyear=(await db.query(`SELECT to_regprocedure($1::text) IS NOT NULL AS present,
+  CASE WHEN to_regprocedure($1::text) IS NOT NULL THEN has_function_privilege($2::text,to_regprocedure($1::text),'EXECUTE') ELSE false END AS active`,[signature,rolePlans[0][1]])).rows[0];
+ if(birthyear?.present)await (await import('./sara-birthyear-auth.mjs')).verifySaraBirthyearAuth(db,{access:birthyear.active?'active':'dormant'});
  const expected=[...rolePlans[0][2],...(daptaGranted?['sara_dapta_admit','sara_dapta_settle']:[])],audio=['discover','claim','check_claim','complete','fail'];
  const row=(await db.query(`SELECT
   (SELECT NOT(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_roles WHERE rolname=$1) AS restricted,
   NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
    AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE')
-   AND NOT ((n.nspname='movil_collections_live' AND p.proname=ANY($2::text[])) OR ($3::boolean AND n.nspname='movil_audio' AND p.proname=ANY($4::text[])))) AS no_other_definers,
+   AND NOT ((n.nspname='movil_collections_live' AND p.proname=ANY($2::text[])) OR ($3::boolean AND n.nspname='movil_audio' AND p.proname=ANY($4::text[])) OR ($5::boolean AND p.oid=to_regprocedure($6)))) AS no_other_definers,
   NOT EXISTS(SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=$1) AS no_memberships,
   NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f')
    AND (has_table_privilege($1,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege($1,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
-  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create`,[rolePlans[0][1],expected,audioGranted,audio])).rows[0];
+  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create`,[rolePlans[0][1],expected,audioGranted,audio,birthyear?.active===true,signature])).rows[0];
  if(!row||Object.values(row).some(value=>value!==true))throw fail('voice_resident_boundary');
 }
 

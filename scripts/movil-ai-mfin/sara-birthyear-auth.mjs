@@ -1,0 +1,384 @@
+import {createHash} from 'node:crypto'
+
+const identity='movil_collections_identity'
+const live='movil_collections_live'
+const worker='movil_collections_live_worker'
+const nativeSignature='movil_audio.native_candidate(text,text,text,uuid,uuid)'
+const candidateSignature=live+'.candidate(text,text,text,uuid,uuid)'
+const bundleSignature=identity+'.read_bundle(text,text,text,uuid,uuid)'
+const reserveSignature=live+'.reserve(text,text,text,uuid,integer,text,text,text,text,text,text)'
+const startSignature=live+'.start_send(text,text,text,uuid,uuid)'
+const advanceSignature=live+'.advance_birth_challenge(text,text,text,uuid)'
+const hash=value=>createHash('sha256').update(value).digest('hex')
+const quote=value=>"'"+value.replaceAll("'","''")+"'"
+export const birthYearCopy=Object.freeze({
+  offer:'Para ayudarte con esa consulta desde este WhatsApp, podemos validar tu identidad. Pulsa VALIDAR IDENTIDAD para continuar.',
+  'ask-year':'Escribe tu año de nacimiento con cuatro dígitos para continuar.',
+  retry:'No pude validar tu acceso. Revisa el año e inténtalo nuevamente.',
+  blocked:'No pude validar tu acceso. Puedes consultar la información en https://finserpay.com/clientes.',
+})
+const deniedCopy='Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
+const copies=Object.values(birthYearCopy).map(quote).join(',')
+const tables=['birth_secret','birth_manifest','birth_challenge','birth_event','birth_session']
+const helpers=[
+  'birth_enabled()','birth_key(text,text)','birth_topic(text)','birth_credit_eligible(text,text,jsonb)',
+  'birth_inbound(text,text,text,uuid)','birth_document_context(text,text,text,uuid)',
+  'birth_prompt_matches(text,text,text,uuid,uuid,text,boolean)','birth_active_context(text,text,text,uuid)',
+  'birth_next(text,text,text,uuid)','birth_copy(text)','birth_ready_to_send(text,text,text,uuid,text)',
+].map(name=>identity+'.'+name)
+
+const statements=[
+`CREATE TABLE ${identity}.birth_secret (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), secret bytea NOT NULL CHECK(octet_length(secret)=32)
+)`,
+`INSERT INTO ${identity}.birth_secret(secret) VALUES(decode(replace(gen_random_uuid()::text,'-','')||replace(gen_random_uuid()::text,'-',''),'hex'))`,
+`CREATE TABLE ${identity}.birth_manifest (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), active boolean NOT NULL DEFAULT false, functions jsonb NOT NULL CHECK(jsonb_typeof(functions)='object')
+)`,
+`CREATE TABLE ${identity}.birth_challenge (
+ challenge_ref uuid PRIMARY KEY DEFAULT gen_random_uuid(), conversation_id uuid NOT NULL,
+ scope_ref text NOT NULL, owner_revision text NOT NULL, proof_digest text NOT NULL,
+ origin_key text NOT NULL CHECK(origin_key~'^[a-f0-9]{64}$'), document_key text NOT NULL CHECK(document_key~'^[a-f0-9]{64}$'),
+ document_inbound_id uuid NOT NULL, request_inbound_id uuid NOT NULL, source_inbound_id uuid NOT NULL UNIQUE,
+ stage text NOT NULL CHECK(stage IN ('offer','year')), created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
+ consumed_at timestamptz, CHECK(expires_at>created_at AND expires_at<=created_at+interval '5 minutes'),
+ CHECK(consumed_at IS NULL OR consumed_at>=created_at)
+)`,
+`CREATE INDEX sara_birth_challenge_chat ON ${identity}.birth_challenge(conversation_id,created_at DESC)`,
+`CREATE TABLE ${identity}.birth_event (
+ inbound_id uuid PRIMARY KEY, conversation_id uuid NOT NULL, scope_ref text NOT NULL, owner_revision text NOT NULL, proof_digest text NOT NULL,
+ origin_key text NOT NULL CHECK(origin_key~'^[a-f0-9]{64}$'), document_key text NOT NULL CHECK(document_key~'^[a-f0-9]{64}$'),
+ action text NOT NULL CHECK(action IN ('offer','ask-year','verified','retry','blocked')),
+ challenge_ref uuid REFERENCES ${identity}.birth_challenge(challenge_ref), counted boolean NOT NULL DEFAULT false,
+ created_at timestamptz NOT NULL, CHECK(NOT counted OR action IN ('verified','retry','blocked'))
+)`,
+`CREATE INDEX sara_birth_attempt_origin ON ${identity}.birth_event(origin_key,created_at) WHERE counted`,
+`CREATE INDEX sara_birth_attempt_document ON ${identity}.birth_event(document_key,created_at) WHERE counted`,
+`CREATE TABLE ${identity}.birth_session (
+ session_ref uuid PRIMARY KEY DEFAULT gen_random_uuid(), conversation_id uuid NOT NULL, scope_ref text NOT NULL, owner_revision text NOT NULL, proof_digest text NOT NULL,
+ origin_key text NOT NULL CHECK(origin_key~'^[a-f0-9]{64}$'), document_key text NOT NULL CHECK(document_key~'^[a-f0-9]{64}$'),
+ document_inbound_id uuid NOT NULL, request_inbound_id uuid NOT NULL, verified_inbound_id uuid NOT NULL UNIQUE,
+ challenge_ref uuid NOT NULL UNIQUE REFERENCES ${identity}.birth_challenge(challenge_ref), credit_id integer NOT NULL,
+ holder_binding text NOT NULL CHECK(holder_binding~'^[a-f0-9]{64}$'), created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
+ CHECK(expires_at>created_at AND expires_at<=created_at+interval '10 minutes')
+)`,
+`CREATE INDEX sara_birth_session_chat ON ${identity}.birth_session(conversation_id,created_at DESC)`,
+`CREATE FUNCTION ${identity}.birth_enabled() RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ SELECT coalesce(current_setting('finser.sara_birthyear_mode',true)='v1',false) AND EXISTS(SELECT FROM ${identity}.birth_manifest WHERE singleton AND active)
+$body$`,
+`CREATE FUNCTION ${identity}.birth_key(domain text,raw text) RETURNS text LANGUAGE sql STABLE STRICT SET search_path=pg_catalog AS $body$
+ SELECT encode(sha256(secret||convert_to(jsonb_build_array('sara-birthyear-v1',domain,raw)::text,'UTF8')),'hex') FROM ${identity}.birth_secret WHERE singleton
+$body$`,
+`CREATE FUNCTION ${identity}.birth_topic(raw text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $body$
+ SELECT CASE WHEN ${live}.support_intent(raw)='balance' AND NOT ${live}.device_state_question(raw) AND NOT ${live}.natural_extension_request(raw)
+ AND ${live}.account_question_topic(raw) IN ('balance','installment-count','next-payment','payoff','status','credit-list','payment-history')
+ THEN ${live}.account_question_topic(raw) END
+$body$`,
+`CREATE FUNCTION ${identity}.birth_credit_eligible(state text,service text,snapshot jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $body$
+ SELECT upper(trim(state)) IN ('ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO')
+ OR (upper(trim(state))='GENERADO' AND coalesce(service,'')='IMPORTACION_MASIVA' AND coalesce(snapshot#>>'{origen,tipo}','')='IMPORTACION_MASIVA')
+$body$`,
+`CREATE FUNCTION ${identity}.birth_inbound(s text,rev text,proof text,inbound uuid)
+ RETURNS TABLE(conversation_id uuid,contact_key text,phone_number_id text,waba_id text,sent_at timestamptz,text text,reply_to_wamid text,linked_credit_id integer,origin_key text)
+ LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ SELECT c.id,b."contactId",a.phone_number_id,a.waba_id,m."sentAt",m.text,m."replyToWamid",c."linkedCreditId",
+ ${identity}.birth_key('origin',b."contactId")
+ FROM ${live}.authorized(s,rev,proof) a
+ JOIN public."AttentionMessage" m ON m.id=inbound AND m.direction='inbound' AND m."metaPhoneNumberId"=a.phone_number_id
+ JOIN public."AttentionConversation" c ON c.id=m."conversationId" AND c.channel='whatsapp' AND c."metaManaged" AND c.status<>'closed'
+ JOIN public."AttentionMetaBinding" b ON b."conversationId"=c.id AND b."phoneNumberId"=a.phone_number_id AND b."wabaId"=a.waba_id AND b."contactId"~'^573[0-9]{9}$'
+ WHERE ${identity}.birth_enabled() AND ${identity}.phone(c.phone)=b."contactId" AND m."metaWamid"~'^wamid[.][A-Za-z0-9_+/=.-]+$'
+ AND m."externalId"='meta:'||m."metaWamid" AND m."sentAt" BETWEEN a.paused_at AND clock_timestamp()
+ AND m."sentAt">clock_timestamp()-interval '23 hours' AND (m.attachment IS NULL OR m.attachment='null'::jsonb)
+ AND (SELECT count(*) FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id AND x."phoneNumberId"=a.phone_number_id AND x."wabaId"=a.waba_id)=1
+ AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE x."phoneNumberId"=a.phone_number_id AND x."contactId"=b."contactId" AND x."conversationId"<>c.id)
+$body$`,
+`CREATE FUNCTION ${identity}.birth_document_context(s text,rev text,proof text,inbound uuid)
+ RETURNS TABLE(document text,document_inbound_id uuid,request_inbound_id uuid)
+ LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ WITH active AS(SELECT * FROM ${identity}.birth_inbound(s,rev,proof,inbound)),
+ prior AS (SELECT m.* FROM active a JOIN public."AttentionMessage" m ON m."conversationId"=a.conversation_id
+   WHERE m.direction='inbound' AND m."metaPhoneNumberId"=a.phone_number_id AND m.id<>inbound
+   AND m."sentAt"<a.sent_at ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1),
+ direct AS (
+   SELECT ${identity}.sara_document_text(a.text) AS document,inbound AS document_inbound_id,p.id AS request_inbound_id
+   FROM active a CROSS JOIN prior p JOIN ${live}.turn t ON t.inbound_id=p.id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+   JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=a.conversation_id AND o."contactId"=a.contact_key
+     AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
+   WHERE ${identity}.sara_document_text(a.text) IS NOT NULL AND ${identity}.birth_topic(p.text) IS NOT NULL
+     AND p."sentAt">=a.sent_at-interval '10 minutes' AND o.status IN ('delivered','read') AND o."messageId" IS NOT NULL
+     AND t.action_kind IN ('request-document','clarification') AND o."sendStartedAt"<=a.sent_at
+ ), remembered AS (
+   SELECT d.document,d.document_inbound_id,inbound AS request_inbound_id
+   FROM active a CROSS JOIN LATERAL (
+     SELECT ${identity}.sara_document_text(m.text) AS document,m.id AS document_inbound_id,m."sentAt" AS document_at
+     FROM public."AttentionMessage" m JOIN ${live}.turn t ON t.inbound_id=m.id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+     JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=a.conversation_id AND o."contactId"=a.contact_key
+       AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id AND o."actorKey"='SYSTEM_MOVIL' AND o."authorName"='Sara · MOVIL AI' AND o."userId" IS NULL
+     WHERE m."conversationId"=a.conversation_id AND m.direction='inbound' AND m."metaPhoneNumberId"=a.phone_number_id
+       AND m."sentAt" BETWEEN a.sent_at-interval '24 hours' AND a.sent_at AND m.id<>inbound
+       AND ${identity}.sara_document_text(m.text) IS NOT NULL AND t.action_kind='clarification' AND t.source_digest IS NULL
+       AND o.status IN ('delivered','read') AND o.text IN (${quote(deniedCopy)},${quote(birthYearCopy.offer)})
+     ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1
+   ) d
+   WHERE ${identity}.birth_topic(a.text) IS NOT NULL AND NOT EXISTS(SELECT FROM public."AttentionMessage" m WHERE m."conversationId"=a.conversation_id AND m.direction='inbound'
+     AND m."sentAt" BETWEEN d.document_at AND a.sent_at AND ((${identity}.sara_document_text(m.text) IS NOT NULL AND ${identity}.sara_document_text(m.text)<>d.document) OR lower(trim(m.text)) IN ('cambiar cédula','cambiar cedula')))
+ ) SELECT * FROM direct UNION ALL SELECT * FROM remembered WHERE NOT EXISTS(SELECT FROM direct)
+$body$`,
+`CREATE FUNCTION ${identity}.birth_prompt_matches(s text,rev text,proof text,inbound uuid,source_inbound uuid,copy text,reply_required boolean)
+ RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ SELECT EXISTS(SELECT FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+ JOIN ${live}.turn t ON t.inbound_id=source_inbound AND t.conversation_id=a.conversation_id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+ JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=a.conversation_id AND o."contactId"=a.contact_key
+   AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id AND o."actorKey"='SYSTEM_MOVIL' AND o."authorName"='Sara · MOVIL AI' AND o."userId" IS NULL
+ JOIN public."AttentionMessage" sent ON sent.id=o."messageId" AND sent.direction='outbound' AND sent."conversationId"=a.conversation_id
+   AND sent."metaPhoneNumberId"=a.phone_number_id AND sent."metaWamid"=o.wamid AND sent.text=o.text AND sent.author='Sara · MOVIL AI'
+ JOIN public."AttentionMessage" origin ON origin.id=source_inbound AND origin."conversationId"=a.conversation_id
+ WHERE t.action_kind='clarification' AND t.source_digest IS NULL AND o.status IN ('delivered','read') AND o.text=copy
+ AND o.wamid~'^wamid[.][A-Za-z0-9_+/=.-]+$' AND (a.reply_to_wamid=o.wamid OR (NOT reply_required AND a.reply_to_wamid IS NULL))
+ AND sent."sentAt" BETWEEN origin."sentAt" AND a.sent_at AND o."sendStartedAt"<=a.sent_at
+ AND NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=a.conversation_id AND n.id NOT IN(inbound,sent.id)
+   AND ((n.direction='inbound' AND (n."sentAt",n.id)>(origin."sentAt",origin.id)) OR (n.direction='outbound' AND (n."sentAt",n.id)>(sent."sentAt",sent.id)))
+   AND n."sentAt"<=a.sent_at))
+$body$`,
+`CREATE FUNCTION ${identity}.birth_active_context(s text,rev text,proof text,inbound uuid)
+ RETURNS TABLE(session_ref uuid,credit_id integer,document text,request_text text,expires_at timestamptz)
+ LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ SELECT session.session_ref,credit.id,doc.value,CASE WHEN session.verified_inbound_id=inbound THEN request.text ELSE a.text END,session.expires_at
+ FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+ JOIN ${identity}.birth_session session ON session.conversation_id=a.conversation_id AND session.scope_ref=s AND session.owner_revision=rev AND session.proof_digest=proof
+   AND session.origin_key=a.origin_key AND session.expires_at>clock_timestamp() AND session.created_at<=clock_timestamp()
+ JOIN public."AttentionMessage" verified ON verified.id=session.verified_inbound_id AND verified."conversationId"=a.conversation_id AND verified."sentAt"<=a.sent_at
+ JOIN public."AttentionMessage" request ON request.id=session.request_inbound_id AND request."conversationId"=a.conversation_id AND request.direction='inbound' AND request."sentAt"<=verified."sentAt"
+ JOIN public."AttentionMessage" source ON source.id=session.document_inbound_id AND source."conversationId"=a.conversation_id AND source.direction='inbound'
+ CROSS JOIN LATERAL (SELECT ${identity}.sara_document_text(source.text) AS value) doc
+ JOIN public."Credito" credit ON credit.id=session.credit_id AND ${identity}.document(credit."clienteDocumento",credit."clienteTipoDocumento")=doc.value
+   AND ${identity}.birth_credit_eligible(credit.estado,credit."equalityService",credit."contratoSnapshot")
+ WHERE session.document_key=${identity}.birth_key('document',doc.value) AND ${identity}.phone(credit."clienteTelefono")<>a.contact_key
+ AND credit."clienteFechaNacimiento" IS NOT NULL AND ${identity}.birth_key('holder',jsonb_build_array(credit.id,credit.folio,doc.value,${identity}.phone(credit."clienteTelefono"),credit."clienteFechaNacimiento")::text)=session.holder_binding
+ AND (a.linked_credit_id IS NULL OR a.linked_credit_id=credit.id)
+ AND ${identity}.birth_topic(CASE WHEN session.verified_inbound_id=inbound THEN request.text ELSE a.text END) IS NOT NULL
+ AND NOT EXISTS(SELECT FROM ${identity}.birth_session newer WHERE newer.conversation_id=session.conversation_id AND newer.created_at>session.created_at)
+ AND (SELECT count(*) FROM (SELECT 1 FROM public."Credito" x WHERE ${identity}.document(x."clienteDocumento",x."clienteTipoDocumento")=doc.value AND ${identity}.birth_credit_eligible(x.estado,x."equalityService",x."contratoSnapshot") LIMIT 2) distinct_credits)=1
+ AND NOT EXISTS(SELECT FROM public."AttentionMessage" other WHERE other."conversationId"=a.conversation_id AND other.direction='inbound'
+   AND other."sentAt" BETWEEN source."sentAt" AND a.sent_at AND ((${identity}.sara_document_text(other.text) IS NOT NULL AND ${identity}.sara_document_text(other.text)<>doc.value) OR lower(trim(other.text)) IN ('cambiar cédula','cambiar cedula')))
+ AND NOT EXISTS(SELECT FROM public."AttentionMessage" h WHERE h."conversationId"=a.conversation_id AND h.direction='outbound' AND h.author IS DISTINCT FROM 'Sara · MOVIL AI' AND h."sentAt" BETWEEN verified."sentAt" AND a.sent_at)
+ AND NOT EXISTS(SELECT FROM public."AttentionAudit" h WHERE h."conversationId"=a.conversation_id AND h."createdAt" BETWEEN verified."sentAt" AND a.sent_at AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST'))
+ ORDER BY session.created_at DESC LIMIT 1
+$body$`,
+`CREATE FUNCTION ${identity}.birth_copy(action text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $body$
+ SELECT CASE action ${Object.entries(birthYearCopy).map(([action,copy])=>`WHEN ${quote(action)} THEN ${quote(copy)}`).join(' ')} END
+$body$`,
+`CREATE FUNCTION ${identity}.birth_next(s text,rev text,proof text,inbound uuid)
+ RETURNS TABLE(action text,challenge_ref uuid,document_inbound_id uuid,request_inbound_id uuid,document_key text)
+ LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ WITH active AS(SELECT * FROM ${identity}.birth_inbound(s,rev,proof,inbound)),
+ existing AS (SELECT e.action,e.challenge_ref,NULL::uuid AS document_inbound_id,NULL::uuid AS request_inbound_id,e.document_key
+   FROM active a JOIN ${identity}.birth_event e ON e.inbound_id=inbound AND e.conversation_id=a.conversation_id AND e.origin_key=a.origin_key
+   AND e.scope_ref=s AND e.owner_revision=rev AND e.proof_digest=proof),
+ session AS (SELECT 'verified'::text AS action,NULL::uuid AS challenge_ref,NULL::uuid AS document_inbound_id,NULL::uuid AS request_inbound_id,NULL::text AS document_key
+   FROM ${identity}.birth_active_context(s,rev,proof,inbound)),
+ current_challenge AS (SELECT c.* FROM active a JOIN ${identity}.birth_challenge c ON c.conversation_id=a.conversation_id AND c.scope_ref=s AND c.owner_revision=rev AND c.proof_digest=proof AND c.origin_key=a.origin_key
+   WHERE c.consumed_at IS NULL AND c.expires_at>clock_timestamp() ORDER BY c.created_at DESC LIMIT 1),
+ next_prompt AS (SELECT CASE c.stage WHEN 'offer' THEN 'ask-year' ELSE 'retry' END AS action,c.challenge_ref,c.document_inbound_id,c.request_inbound_id,c.document_key
+   FROM active a CROSS JOIN current_challenge c JOIN ${identity}.birth_event e ON e.inbound_id=c.source_inbound_id
+   WHERE (c.stage='offer' AND a.text='VALIDAR IDENTIDAD' AND ${identity}.birth_prompt_matches(s,rev,proof,inbound,c.source_inbound_id,${quote(birthYearCopy.offer)},true))
+     OR (c.stage='year' AND trim(a.text)~'^[0-9]{1,4}$' AND e.action IN ('ask-year','retry')
+      AND ${identity}.birth_prompt_matches(s,rev,proof,inbound,c.source_inbound_id,${identity}.birth_copy(e.action),false))),
+ offer AS (SELECT 'offer'::text AS action,NULL::uuid AS challenge_ref,d.document_inbound_id,d.request_inbound_id,${identity}.birth_key('document',d.document) AS document_key
+   FROM active a CROSS JOIN ${identity}.birth_document_context(s,rev,proof,inbound) d
+   WHERE NOT EXISTS(SELECT FROM public."Credito" x WHERE ${identity}.phone(x."clienteTelefono")=a.contact_key AND ${identity}.document(x."clienteDocumento",x."clienteTipoDocumento")=d.document)
+   AND NOT EXISTS(SELECT FROM ${identity}.additional_whatsapp g JOIN public."Credito" x ON x.id=g.credit_id WHERE g.phone=a.contact_key AND g.revoked_at IS NULL AND g.granted_at<=a.sent_at
+    AND ${identity}.document(x."clienteDocumento",x."clienteTipoDocumento")=d.document AND g.holder_binding=${identity}.additional_holder_binding(x.id,x.folio,d.document,${identity}.phone(x."clienteTelefono")))),
+ no_context AS (SELECT 'blocked'::text AS action,NULL::uuid AS challenge_ref,NULL::uuid AS document_inbound_id,NULL::uuid AS request_inbound_id,${identity}.birth_key('document','unlinked') AS document_key
+   FROM active a WHERE trim(a.text)~'^[0-9]{4}$' OR a.text='VALIDAR IDENTIDAD')
+ SELECT * FROM existing WHERE existing.action<>'verified' OR EXISTS(SELECT FROM session)
+ UNION ALL SELECT * FROM session WHERE NOT EXISTS(SELECT FROM existing)
+ UNION ALL SELECT * FROM next_prompt WHERE NOT EXISTS(SELECT FROM existing) AND NOT EXISTS(SELECT FROM session)
+ UNION ALL SELECT * FROM offer WHERE NOT EXISTS(SELECT FROM existing) AND NOT EXISTS(SELECT FROM session) AND NOT EXISTS(SELECT FROM next_prompt)
+ UNION ALL SELECT * FROM no_context WHERE NOT EXISTS(SELECT FROM existing) AND NOT EXISTS(SELECT FROM session) AND NOT EXISTS(SELECT FROM next_prompt) AND NOT EXISTS(SELECT FROM offer)
+$body$`,
+`CREATE FUNCTION ${identity}.birth_ready_to_send(s text,rev text,proof text,inbound uuid,copy text) RETURNS boolean
+ LANGUAGE sql STABLE SET search_path=pg_catalog AS $body$
+ SELECT CASE WHEN copy IN (${copies}) THEN EXISTS(SELECT FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+   JOIN ${identity}.birth_event e ON e.inbound_id=inbound AND e.conversation_id=a.conversation_id AND e.origin_key=a.origin_key AND e.scope_ref=s AND e.owner_revision=rev AND e.proof_digest=proof
+   WHERE ${identity}.birth_copy(e.action)=copy AND (e.action='blocked' OR EXISTS(
+    SELECT FROM ${identity}.birth_challenge c WHERE c.challenge_ref=e.challenge_ref AND c.source_inbound_id=inbound AND c.consumed_at IS NULL AND c.expires_at>clock_timestamp()))) ELSE true END
+$body$`,
+`CREATE FUNCTION ${live}.advance_birth_challenge(s text,rev text,proof text,inbound uuid) RETURNS TABLE(action text)
+ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $body$
+ DECLARE a record; pending record; chosen record; challenge record; prior record; now_at timestamptz; outcome text; next_ref uuid;
+   lock_origin bigint; lock_doc bigint; origin_count int; document_count int; counted boolean=false; same_year boolean=false; supplied_document text;
+ BEGIN
+  SELECT * INTO a FROM ${identity}.birth_inbound(s,rev,proof,inbound);
+  IF NOT FOUND THEN RETURN QUERY SELECT 'none'::text; RETURN; END IF;
+  PERFORM 1 FROM public."AttentionConversation" WHERE id=a.conversation_id FOR UPDATE;
+  SELECT * INTO prior FROM ${identity}.birth_event e WHERE e.inbound_id=inbound AND e.scope_ref=s AND e.owner_revision=rev AND e.proof_digest=proof AND e.conversation_id=a.conversation_id AND e.origin_key=a.origin_key;
+  IF FOUND THEN RETURN QUERY SELECT prior.action; RETURN; END IF;
+  SELECT * INTO pending FROM ${identity}.birth_next(s,rev,proof,inbound);
+  IF NOT FOUND OR pending.action='verified' THEN RETURN QUERY SELECT 'none'::text; RETURN; END IF;
+  IF NOT EXISTS(SELECT FROM ${live}.candidate(s,rev,proof,inbound,NULL) c WHERE c.action_kind='clarification' AND c.reply_text=${identity}.birth_copy(pending.action))
+  THEN RETURN QUERY SELECT 'none'::text; RETURN; END IF;
+  now_at:=clock_timestamp(); outcome:=pending.action;
+  IF pending.action IN ('ask-year','retry') THEN
+    SELECT * INTO challenge FROM ${identity}.birth_challenge c WHERE c.challenge_ref=pending.challenge_ref AND c.consumed_at IS NULL AND c.expires_at>now_at FOR UPDATE;
+    IF NOT FOUND THEN RETURN QUERY SELECT 'none'::text; RETURN; END IF;
+    UPDATE ${identity}.birth_challenge SET consumed_at=now_at WHERE challenge_ref=challenge.challenge_ref;
+  END IF;
+  IF pending.action='retry' THEN
+    lock_origin:=hashtextextended('sara-birth-origin:'||a.origin_key,0); lock_doc:=hashtextextended('sara-birth-document:'||pending.document_key,0);
+    PERFORM pg_advisory_xact_lock(least(lock_origin,lock_doc));
+    IF lock_origin<>lock_doc THEN PERFORM pg_advisory_xact_lock(greatest(lock_origin,lock_doc)); END IF;
+    now_at:=clock_timestamp();
+    SELECT count(*)::int INTO origin_count FROM ${identity}.birth_event e WHERE e.origin_key=a.origin_key AND e.counted AND e.created_at>now_at-interval '24 hours';
+    SELECT count(*)::int INTO document_count FROM ${identity}.birth_event e WHERE e.document_key=pending.document_key AND e.counted AND e.created_at>now_at-interval '24 hours';
+    IF challenge.expires_at<=now_at OR origin_count>=3 OR document_count>=3 THEN outcome:='blocked';
+    ELSE
+      counted:=true;
+      SELECT ${identity}.sara_document_text(m.text) INTO supplied_document FROM public."AttentionMessage" m WHERE m.id=pending.document_inbound_id AND m."conversationId"=a.conversation_id AND m.direction='inbound';
+      IF supplied_document IS NOT NULL AND ${identity}.birth_key('document',supplied_document)=pending.document_key AND trim(a.text)~'^[0-9]{4}$' THEN
+        SELECT count(*) AS matches,min(x.id) AS credit_id,min(x.folio) AS folio,min(${identity}.phone(x."clienteTelefono")) AS primary_phone,min(x."clienteFechaNacimiento") AS born
+        INTO chosen FROM (SELECT c.* FROM public."Credito" c WHERE ${identity}.document(c."clienteDocumento",c."clienteTipoDocumento")=supplied_document
+          AND ${identity}.birth_credit_eligible(c.estado,c."equalityService",c."contratoSnapshot") ORDER BY c.id LIMIT 2) x;
+        same_year:=chosen.matches=1 AND chosen.primary_phone IS NOT NULL AND chosen.primary_phone<>a.contact_key AND chosen.born IS NOT NULL
+          AND (a.linked_credit_id IS NULL OR a.linked_credit_id=chosen.credit_id) AND chosen.born<=now_at
+          AND extract(year FROM chosen.born)::int BETWEEN 1900 AND extract(year FROM (now_at AT TIME ZONE 'America/Bogota'))::int
+          AND extract(year FROM chosen.born)::int=trim(a.text)::int;
+      END IF;
+      IF same_year IS TRUE THEN
+        outcome:='verified';
+        INSERT INTO ${identity}.birth_session(conversation_id,scope_ref,owner_revision,proof_digest,origin_key,document_key,document_inbound_id,request_inbound_id,verified_inbound_id,challenge_ref,credit_id,holder_binding,created_at,expires_at)
+        VALUES(a.conversation_id,s,rev,proof,a.origin_key,pending.document_key,pending.document_inbound_id,pending.request_inbound_id,inbound,challenge.challenge_ref,chosen.credit_id,
+          ${identity}.birth_key('holder',jsonb_build_array(chosen.credit_id,chosen.folio,supplied_document,chosen.primary_phone,chosen.born)::text),now_at,now_at+interval '10 minutes');
+      ELSIF origin_count>=2 OR document_count>=2 THEN outcome:='blocked'; END IF;
+    END IF;
+  END IF;
+  IF outcome IN ('offer','ask-year','retry') THEN
+    UPDATE ${identity}.birth_challenge SET consumed_at=now_at WHERE conversation_id=a.conversation_id AND consumed_at IS NULL;
+    INSERT INTO ${identity}.birth_challenge(conversation_id,scope_ref,owner_revision,proof_digest,origin_key,document_key,document_inbound_id,request_inbound_id,source_inbound_id,stage,created_at,expires_at)
+    VALUES(a.conversation_id,s,rev,proof,a.origin_key,pending.document_key,pending.document_inbound_id,pending.request_inbound_id,inbound,CASE WHEN outcome='offer' THEN 'offer' ELSE 'year' END,now_at,now_at+interval '5 minutes') RETURNING challenge_ref INTO next_ref;
+  END IF;
+  INSERT INTO ${identity}.birth_event(inbound_id,conversation_id,scope_ref,owner_revision,proof_digest,origin_key,document_key,action,challenge_ref,counted,created_at)
+  VALUES(inbound,a.conversation_id,s,rev,proof,a.origin_key,pending.document_key,outcome,coalesce(next_ref,pending.challenge_ref),counted,now_at);
+  RETURN QUERY SELECT outcome;
+ END
+$body$`,
+]
+
+async function definition(db,signature){
+  const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text AS owner,p.proacl::text AS acl,p.proconfig::text AS config,p.provolatile AS volatility,p.prosecdef AS definer,p.prorows AS estimate,p.procost AS cost,p.proretset AS retset,p.prorettype::text AS rettype,p.proargtypes::text AS args,p.proargnames::text AS argnames FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,[signature])
+  if(rows.length!==1)throw Error('Missing birth-year function')
+  const {body,ddl,...authority}=rows[0]
+  return {body,ddl,authority}
+}
+function once(body,before,after){
+  if(body.split(before).length!==2)throw Error('Unexpected birth-year migration baseline')
+  return body.replace(before,()=>after)
+}
+async function replaceDefinition(db,signature,transform){
+  const prior=await definition(db,signature),body=transform(prior.body)
+  if(body===prior.body||prior.ddl.split(prior.body).length!==2)throw Error('Unexpected birth-year function baseline')
+  await db.query(once(prior.ddl,prior.body,body))
+  const next=await definition(db,signature)
+  if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Birth-year function metadata changed')
+  return {prior,next}
+}
+function candidateBody(body){
+  if(!body.includes(deniedCopy)||!body.includes('AttentionMetaBinding'))throw Error('Missing protected native candidate')
+  return `SELECT base.inbound_id,base.conversation_id,base.conversation_version,base.inbound_at,base.contact_key,base.inbound_wamid,
+    CASE WHEN birth.action='verified' THEN 'balance' WHEN birth.action IS NOT NULL THEN 'clarification' ELSE base.action_kind END,
+    CASE WHEN birth.action='verified' THEN '' WHEN birth.action IS NOT NULL THEN ${identity}.birth_copy(birth.action) ELSE base.reply_text END
+    FROM (${body}) base LEFT JOIN LATERAL (SELECT x.action FROM ${identity}.birth_next(s,rev,proof,inbound) x WHERE base.action_kind IN ('balance','clarification','handoff','request-document')) birth ON true`
+}
+function bundleBody(body){
+  if(!body.includes('historicalImport')||!body.includes('sara_prompted_document'))throw Error('Missing protected native identity bundle')
+  body=once(body,"a.observed_at,a.valid_until,CASE WHEN trim(m.text)~'^[0-9]{5,15}$'",`a.observed_at,least(a.valid_until,coalesce(year_session.expires_at,a.valid_until)) AS valid_until,year_session.session_ref AS holder_year_session,year_session.credit_id AS holder_year_credit,CASE WHEN year_session.session_ref IS NOT NULL THEN year_session.document WHEN trim(m.text)~'^[0-9]{5,15}$'`)
+  body=once(body,'coalesce(current_intent.value,recent.intent) AS intent',"CASE WHEN year_session.session_ref IS NOT NULL THEN 'balance' ELSE coalesce(current_intent.value,recent.intent) END AS intent")
+  body=once(body,'CASE WHEN current_intent.value IS NOT NULL THEN m.text ELSE recent.request_text END AS request_text','CASE WHEN year_session.session_ref IS NOT NULL THEN year_session.request_text WHEN current_intent.value IS NOT NULL THEN m.text ELSE recent.request_text END AS request_text')
+  body=once(body,'JOIN public."AttentionConversation" c ON c.id=k.conversation_id',`JOIN public."AttentionConversation" c ON c.id=k.conversation_id LEFT JOIN LATERAL ${identity}.birth_active_context(s,rev,proof,inbound) year_session ON true`)
+  body=once(body,"WHERE (trim(m.text)~'^[0-9]{5,15}$' OR", "WHERE (year_session.session_ref IS NOT NULL OR trim(m.text)~'^[0-9]{5,15}$' OR")
+  body=once(body,'AND coalesce(current_intent.value,recent.intent) IS NOT NULL','AND (year_session.session_ref IS NOT NULL OR coalesce(current_intent.value,recent.intent) IS NOT NULL)')
+  body=once(body,'WHERE g.phone=t.contact_key AND g.revoked_at IS NULL','WHERE t.holder_year_session IS NULL AND g.phone=t.contact_key AND g.revoked_at IS NULL')
+  body=once(body,'JOIN public."Credito" c ON CASE WHEN t.alternate_grant IS NOT NULL THEN c.id=t.alternate_credit','JOIN public."Credito" c ON CASE WHEN t.holder_year_session IS NOT NULL THEN c.id=t.holder_year_credit WHEN t.alternate_grant IS NOT NULL THEN c.id=t.alternate_credit')
+  body=once(body,"|| CASE WHEN t.alternate_grant IS NOT NULL THEN jsonb_build_object('alternateGrantRef',t.alternate_grant,'alternateCanExtend',t.can_extend) ELSE '{}'::jsonb END",`|| CASE WHEN t.holder_year_session IS NOT NULL THEN jsonb_build_object('holderYearSessionRef',t.holder_year_session) ELSE '{}'::jsonb END\n || CASE WHEN t.alternate_grant IS NOT NULL THEN jsonb_build_object('alternateGrantRef',t.alternate_grant,'alternateCanExtend',t.can_extend) ELSE '{}'::jsonb END`)
+  return body
+}
+async function installedState(db){
+  return (await db.query(`SELECT to_regprocedure($1) IS NOT NULL AS voice,to_regclass('movil_audio.owner_retry_manifest') IS NOT NULL AS retry,to_regclass('movil_collections_model.dapta_attempt') IS NOT NULL AS dapta,to_regclass('${identity}.birth_manifest') IS NOT NULL AS installed`,[nativeSignature])).rows[0]
+}
+async function verifyContinuity(db,state){
+  if(state.retry)await (await import('./voice-owner-retry.mjs')).verifyRetrySchema(db)
+  else if(state.voice)await (await import('./voice-collections-install.mjs')).verifyVoiceCollections(db,{access:'either'})
+  if(state.dapta){
+    await (await import('./sara-economic-model.mjs')).verifySaraDaptaModel(db,{access:'active'})
+    await (await import('./sara-commercial-routing.mjs')).verifySofiaDaptaContinuity(db)
+  }
+}
+async function manifestBody(db,signatures){
+  const entries=[]
+  for(const signature of signatures){const d=await definition(db,signature),{acl,...authority}=d.authority;entries.push([signature,{sha:hash(d.body),authority}])}
+  return Object.fromEntries(entries)
+}
+
+export async function installSaraBirthyearAuth(db){
+  const state=await installedState(db)
+  if(state.installed){
+    const {rows:[m]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton`)
+    return verifySaraBirthyearAuth(db,{access:m?.active?'active':'dormant'})
+  }
+  await verifyContinuity(db,state)
+  const target=state.voice?nativeSignature:candidateSignature
+  for(const statement of statements)await db.query(statement)
+  await db.query(`REVOKE ALL ON TABLE ${tables.map(t=>identity+'.'+t).join(',')} FROM PUBLIC,${worker},movil_collections_identity_reader,movil_collections_control_writer`)
+  for(const signature of [...helpers,advanceSignature])await db.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC,${worker},movil_collections_identity_reader,movil_collections_control_writer`)
+  const native=await replaceDefinition(db,target,candidateBody)
+  const reserve=await replaceDefinition(db,reserveSignature,body=>once(body,'IF NOT FOUND OR row.conversation_version<>expected_version THEN RETURN; END IF;',`IF NOT FOUND OR row.conversation_version<>expected_version THEN RETURN; END IF;\n IF NOT ${identity}.birth_ready_to_send(s,rev,proof,inbound,expected_reply) THEN RETURN; END IF;`))
+  const start=await replaceDefinition(db,startSignature,body=>once(body,'IF NOT FOUND OR current_row.conversation_version<>t.expected_version OR current_row.contact_key<>o."contactId" THEN RETURN false; END IF;',`IF NOT FOUND OR current_row.conversation_version<>t.expected_version OR current_row.contact_key<>o."contactId" THEN RETURN false; END IF;\n IF NOT ${identity}.birth_ready_to_send(s,rev,proof,t.inbound_id,o.text) THEN RETURN false; END IF;`))
+  await replaceDefinition(db,bundleSignature,bundleBody)
+  if(state.voice){
+    const {rows}=await db.query('UPDATE movil_audio.manifest SET native_sha=$1,guarded_sha=$2 WHERE native_sha=$3 AND guarded_sha=$4 RETURNING native_sha',[hash(native.next.body),hash(start.next.body),hash(native.prior.body),hash(start.prior.body)])
+    if(rows.length!==1)throw Error('Voice birth-year manifest baseline changed')
+    if(state.retry){
+      for(const [signature,result] of [[target,native],[startSignature,start]]){
+        const {rows}=await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$2 AND function_sha=$3 RETURNING signature',[hash(result.next.body),signature,hash(result.prior.body)])
+        if(rows.length!==1)throw Error('Voice retry birth-year manifest baseline changed')
+      }
+    }
+  }
+  await db.query(`INSERT INTO ${identity}.birth_manifest(active,functions) VALUES(false,$1::jsonb)`,[JSON.stringify(await manifestBody(db,[...helpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature]))])
+  await verifyContinuity(db,state)
+  return verifySaraBirthyearAuth(db,{access:'dormant'})
+}
+
+export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
+  if(access!=='active'&&access!=='dormant')throw Error('Invalid birth-year access mode')
+  const state=await installedState(db),target=state.voice?nativeSignature:candidateSignature
+  const {rows:[manifest]}=await db.query(`SELECT active,functions FROM ${identity}.birth_manifest WHERE singleton`)
+  const actual=await manifestBody(db,[...helpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature])
+  const canonical=value=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort().map(([k,v])=>[k,canonical(v)])):value
+  if(!manifest||manifest.active!==(access==='active')||JSON.stringify(canonical(manifest.functions))!==JSON.stringify(canonical(actual)))throw Error('Birth-year manifest drift')
+  const roles=[worker,'movil_collections_identity_reader','movil_collections_control_writer']
+  for(const table of tables){
+    const {rows:[acl]}=await db.query(`SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee<>c.relowner) AS private,
+      NOT EXISTS(SELECT FROM unnest($2::text[]) r WHERE has_table_privilege(r,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) AS restricted
+      FROM pg_class c WHERE c.oid=to_regclass($1)`,[identity+'.'+table,roles])
+    if(!acl?.private||!acl.restricted)throw Error('Birth-year table permissions changed')
+  }
+  for(const signature of [...helpers,advanceSignature]){
+    const {rows:[acl]}=await db.query(`SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner AND NOT ($2::boolean AND a.grantee=to_regrole($3)::oid AND NOT a.is_grantable AND a.privilege_type='EXECUTE')) AS exact,
+      has_function_privilege($3,to_regprocedure($1),'EXECUTE') AS worker,
+      has_function_privilege('movil_collections_identity_reader',to_regprocedure($1),'EXECUTE') AS reader,
+      has_function_privilege('movil_collections_control_writer',to_regprocedure($1),'EXECUTE') AS controller FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,[signature,signature===advanceSignature&&access==='active',worker])
+    if(!acl?.exact||acl.worker!==(signature===advanceSignature&&access==='active')||acl.reader||acl.controller)throw Error('Birth-year function permissions changed')
+  }
+  return true
+}
+
+export async function activateSaraBirthyearAuth(db){
+  const {rows:[manifest]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton FOR UPDATE`)
+  if(manifest?.active)return verifySaraBirthyearAuth(db,{access:'active'})
+  await verifySaraBirthyearAuth(db,{access:'dormant'})
+  await db.query(`GRANT EXECUTE ON FUNCTION ${advanceSignature} TO ${worker}`)
+  await db.query(`UPDATE ${identity}.birth_manifest SET active=true WHERE singleton AND NOT active`)
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}

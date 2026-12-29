@@ -870,6 +870,23 @@ test("Sara does not add payment buttons after a credit lookup without confirmed 
  }
 });
 
+test("Sara asks for identity with one explicit native button only when the birth-year feature is enabled",async()=>{
+ const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ for(const [enabled,body,button] of [[true,saraBirthyearOffer,true],[false,saraBirthyearOffer,false],
+   [true,saraBirthyearPrompt,false],[true,saraBirthyearRetry,false],[true,saraBirthyearBlocked,false]]){
+   const mock=transportMock();let claims=0;
+   const text='*Sara · FINSER PAY:*\n'+body;
+   await adapter({env:{...env,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:enabled?'true':'false'},fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claims++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(claims,1);
+   if(button){
+     assert.equal(payload.type,'interactive');assert.equal(payload.interactive.type,'button');assert.equal(payload.interactive.body.text,text);
+     assert.deepEqual(payload.interactive.action.buttons,[{type:'reply',reply:{id:'sara-holder.'+input.attemptId+'.0',title:'VALIDAR IDENTIDAD'}}]);
+   }else{assert.equal(payload.type,'text');assert.equal(payload.text.body,text)}
+   assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith('/messages')).length,1);
+ }
+});
+
 test("Sara renders only the offered days and the specific commitment as native WhatsApp replies",async()=>{
  const {saraExtensionOffer,saraExtensionCommitment}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-extension-copy.ts');
  const one={days:1,expiresOn:'2026-10-03',promiseAmount:107800};

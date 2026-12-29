@@ -1,0 +1,151 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {X509Certificate} from 'node:crypto'
+import {fileURLToPath} from 'node:url'
+import path from 'node:path'
+import {createJiti} from 'jiti'
+
+const base=fileURLToPath(new URL('..',import.meta.url))
+const jiti=createJiti(import.meta.url,{alias:{'@':base,'server-only':path.join(base,'node_modules/next/dist/compiled/server-only/empty.js')}})
+const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
+const {createIdentityReadPort,officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
+const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
+const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
+const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
+const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts')
+const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+
+const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-FIXTURE-0001',proofDigest:'a'.repeat(64)}
+const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
+const stamp=(date,offset=0)=>new Date(date.getTime()+offset).toISOString()
+const date=new Date('2026-12-29T12:00:00.000Z')
+const sourceDigest='b'.repeat(64)
+const credit={id:1,folio:'LAB-0001',estado:'ACTIVO',montoCredito:300000,valorCuota:100000,plazoMeses:3,frecuenciaPago:'QUINCENAL',
+  fechaPrimerPago:'2026-12-17',fechaProximoPago:'2027-01-02',pazYSalvoEmitidoAt:null,planCapitalVigente:null,
+  abonos:[{id:1,valor:100000,fechaAbono:'2026-12-17'}]}
+const bundle=(now=date,inboundId=id(1))=>({conversationId:id(2),inboundId,version:1,receivedAt:stamp(now,-1000),proofRef:'LAB-PROOF-0001',
+ ownerObservedAt:stamp(now,-500),validUntil:stamp(now,60000),credits:[credit],intent:'balance',supportTopic:'installment-count',
+ holderYearSessionRef:id(66),nativeDigest:sourceDigest})
+const native=(now=date,body=saraBirthyearOffer,inboundId=id(1))=>({inbound_id:inboundId,conversation_id:id(2),conversation_version:1,
+ action_kind:'clarification',reply_text:body,inbound_at:stamp(now,-1000),observed_at:stamp(now,-500),valid_until:stamp(now,60000),proof_ref:'LAB-PROOF-0001'})
+const roleRow=role=>({login:role,role,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true})
+
+test('birth-year session is an exact one-credit read-only projection and cannot acquire other financial permissions',async()=>{
+ const read=async(data,enabled=true)=>createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:enabled,nativeReceiptFlag:true,
+   reader:{read:async()=>data},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4),clock:()=>date}).read(owner,id(1),'LAB-BIRTHYEAR-REQUEST')
+ const good=await read(bundle())
+ assert.equal(good.status,'ready');assert.equal(good.contactAccess,'session');assert.equal(good.canExtend,false)
+ assert.equal(good.context.existingPaymentAutomation.active,false);assert.deepEqual(good.context.source.documents,[])
+ assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','installment-count'),'Te quedan 2 cuotas pendientes.')
+ assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','credit-list'),'El crédito que puedes consultar está al día.')
+ assert.doesNotMatch(JSON.stringify(good),/holderYearSessionRef|00000000-0000-4000/)
+ const historical=await read({...bundle(),credits:[{...credit,estado:'GENERADO',historicalImport:true}]})
+ assert.equal(historical.status,'ready');assert.equal(historical.canExtend,false)
+ assert.equal((await read(bundle(),false)).status,'blocked')
+ for(const malformed of [
+   {...bundle(),holderYearSessionRef:'inventado'},
+   {...bundle(),credits:[credit,{...credit,id:2,folio:'LAB-0002'}]},
+   {...bundle(),alternateGrantRef:id(7),alternateCanExtend:true},
+   {...bundle(),intent:'receipt'},
+   {...bundle(),intent:'paz-y-salvo'},
+   {...bundle(),supportTopic:'device-lock'},
+   {...bundle(),supportTopic:'unsupported'},
+   {...bundle(),nativeDigest:null},
+   {...bundle(),validUntil:stamp(date,-1)},
+ ])assert.equal((await read(malformed)).status,'blocked')
+ const {supportTopic,...withoutTopic}=bundle()
+ assert.equal((await read(withoutTopic)).status,'blocked')
+ assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','device-lock'),null)
+ assert.equal(collectionsAccountSummary(good.context.source.creditos,'session',null),null)
+ assert.equal(collectionsAccountSummary([...good.context.source.creditos,...good.context.source.creditos],'session','balance'),null)
+ assert.doesNotMatch(collectionsAccountSummary(good.context.source.creditos,'session','payment-history'),/te envío|recibo/i)
+})
+
+test('identity SQL gate and public challenge copies are fixed, and Dapta never receives these turns',async()=>{
+ for(const enabled of [false,true]){
+  const calls=[]
+  const reader=createIdentityReadPort({async connect(){return {async query(sql,params){calls.push({sql,params});
+   if(sql.startsWith('SELECT session_user'))return {rows:[roleRow('movil_collections_identity_reader')]}
+   if(sql.startsWith('SELECT movil_collections_identity'))return {rows:[{bundle:{fixture:true},source_digest:sourceDigest}]}
+   return {rows:[]}
+  },release(){}}}},owner.scopeRef,enabled)
+  assert.deepEqual(await reader.read(owner,id(1)),{fixture:true,nativeDigest:sourceDigest})
+  assert.equal(calls.filter(call=>call.sql.includes('finser.sara_birthyear_mode')).length,enabled?1:0)
+  if(enabled)assert.deepEqual(calls.find(call=>call.sql.includes('finser.sara_birthyear_mode')).params,['v1'])
+  for(const body of saraBirthyearCopies){
+    const row=native(date,body)
+    const execution=createCollectionsLiveExecutor({enabled:true,birthyearEnabled:enabled,daptaEnabled:true,source:{observe:async()=>[row]},provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>date})
+    const result=await execution.observe(owner)
+    if(enabled){assert.equal(result.status,'observed');assert.equal(result.turns[0].decision.message,body);assert.equal(result.turns[0].decision.agent,'Sara')}
+    else assert.deepEqual(result,{status:'blocked',reason:'source-invalid'})
+    assert.equal(saraDaptaCandidate(row),false)
+  }
+ }
+})
+
+test('resident advances gated challenge and reobserves before reading the verified financial turn',async t=>{
+ const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
+ const ca=new X509Certificate(pem),now=new Date(Date.parse(ca.validFrom)+10_000)
+ const workerRole='movil_collections_live_worker',identityRole='movil_collections_identity_reader'
+ const live='FINSER_MOVIL_COLLECTIONS_LIVE_',identity='FINSER_MOVIL_COLLECTIONS_IDENTITY_'
+ const password=Buffer.alloc(32,5).toString('base64url')
+ const settings={
+  [live+'ENABLED']:'true',[live+'RESIDENT_ENABLED']:'true',[live+'DISPATCHER']:'finser-resident',[live+'PUBLIC_ONLY']:'false',[live+'FINANCIAL_ENABLED']:'true',
+  [live+'SARA_EXTENSIONS_ENABLED']:'true',[live+'SCOPE_REF']:owner.scopeRef,[live+'PG_ROLE']:workerRole,
+  [live+'DATABASE_URL']:`postgresql://${workerRole}:${password}@postgres.railway.internal/railway`,[live+'PG_CA_PEM']:pem,[live+'PG_CA_SHA256']:ca.fingerprint256,
+  [live+'REQUEST_KEY_ID']:'request-fixture',[live+'REQUEST_KEY_HEX']:Buffer.alloc(32,1).toString('hex'),[live+'RESPONSE_KEY_ID']:'response-fixture',[live+'RESPONSE_KEY_HEX']:Buffer.alloc(32,2).toString('hex'),[live+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),
+  [identity+'ENABLED']:'true',[identity+'APPROVED']:'true',[identity+'PG_ROLE']:identityRole,[identity+'SCOPE_REF']:owner.scopeRef,
+  [identity+'DATABASE_URL']:`postgresql://${identityRole}:${password}@postgres.railway.internal/railway`,[identity+'PG_CA_PEM']:pem,[identity+'PG_CA_SHA256']:ca.fingerprint256,
+  WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',
+  FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'500',
+  FINSER_MOVIL_SARA_DAPTA_FLOW_URL:'https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion?x-api-key=Il1GJ-'+'A'.repeat(38)
+ }
+ const transport=t.mock.method(globalThis,'fetch',async()=>{assert.fail('Challenge must never be sent to Dapta')})
+ try{
+  for(const enabled of [false,true]){
+   const events=[],posts=[];let current=1,verified=false,status=null,reserved=null
+   const row=()=>verified?{...native(now,'',id(current)),action_kind:'balance'}:native(now,
+      enabled?[saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked][current-1]:saraCreditLookupUnverified,id(current))
+   const runtime=createCollectionsLiveRuntime({...settings,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:enabled?'true':'false'},()=>({
+    async verifyConnection(){},async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.birthyear-fixture',recipient:input.recipient}}
+   }),config=>({async connect(){const role=config.user??workerRole;return {async query(sql,params){
+    if(sql.startsWith('SELECT session_user'))return {rows:[roleRow(role)]}
+    if(sql.includes('set_config')){events.push({role,sql,params});return {rows:[]}}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.resident_admit'))return {rows:[{owner_revision:owner.ownerRevision,proof_digest:owner.proofDigest}]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.observe')){events.push({kind:'observe',verified});return {rows:status?[]:[row()]}}
+    if(sql.startsWith('SELECT action FROM movil_collections_live.advance_birth_challenge')){
+     assert.equal(role,workerRole);assert.deepEqual(params,[...Object.values(owner),id(current)])
+     events.push({kind:'advance',current});if(current===3)verified=true
+     return {rows:[{action:['offer','ask-year','verified','blocked'][current-1]}]}
+    }
+    if(sql.startsWith('SELECT movil_collections_identity.read_bundle')){
+     assert.equal(verified,true);assert.deepEqual(params,[...Object.values(owner),id(current)]);assert.equal(role,identityRole)
+     events.push({kind:'holder',current});const {nativeDigest,...value}=bundle(now,id(current))
+     return {rows:[{bundle:value,source_digest:nativeDigest}]}
+    }
+    if(sql.startsWith('SELECT * FROM movil_collections_live.reserve')){
+     events.push({kind:'reserve',current});reserved={kind:params[7],text:params[8]}
+     assert.equal(params[9],verified?sourceDigest:null)
+     return {rows:[{result:'reserved',outbox_id:id(5),lease_token:id(6),contact_key:'573000000000',inbound_at:row().inbound_at,inbound_wamid:'wamid.demo',reply_text:reserved.text}]}
+    }
+    if(sql.startsWith('SELECT movil_collections_live.start_send'))return {rows:[{started:true}]}
+    if(sql.startsWith('SELECT movil_collections_live.finish_send')){status='accepted';return {rows:[{state:status}]}}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:id(current),conversation_id:id(2),outbox_id:id(5),expected_version:1,received_at:row().inbound_at,action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]}
+    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    assert.fail('Unexpected database statement')
+   },release(){}}}}),()=>now)
+   for(const state of enabled?[1,2,3]:[1]){
+    current=state;status=null;reserved=null;verified=false
+    assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})
+    assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
+   }
+   const expected=enabled?[saraBirthyearOffer,saraBirthyearPrompt,'Te quedan 2 cuotas pendientes.']:[saraCreditLookupUnverified]
+   assert.deepEqual(posts,expected.map(body=>'*Sara · FINSER PAY:*\n'+body))
+   assert.equal(events.some(event=>event.sql?.includes('finser.sara_birthyear_mode')),enabled)
+   assert.equal(events.some(event=>event.kind==='advance'),enabled)
+   if(enabled)assert.ok(events.findIndex(event=>event.kind==='advance'&&event.current===3)<events.findIndex(event=>event.kind==='holder'&&event.current===3))
+  }
+  assert.equal(transport.mock.callCount(),0)
+ }finally{transport.mock.restore()}
+})

@@ -29,13 +29,14 @@ async function verifyRole(client:Client){
   const check=(await client.query(roleQuery)).rows[0] as Record<string,unknown>|undefined
   if(!check||check.login!==role||check.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(k=>check[k]!==true))throw unavailable()
 }
-export function createIdentityReadPort(pool:DriverPool,scopeRef:string):CheckedReader{
+export function createIdentityReadPort(pool:DriverPool,scopeRef:string,birthyearEnabled=false):CheckedReader{
   return {async verify(){const client=await pool.connect();let confirmed=false;try{await verifyRole(client);confirmed=true;return true}catch{return false}finally{client.release(!confirmed)}},async read(owner,inboundId){
     if(owner.scopeRef!==scopeRef)throw unavailable()
     const client=await pool.connect();let done=false
     try{
       await verifyRole(client)
       await client.query('BEGIN READ ONLY')
+      if(birthyearEnabled)await client.query("SELECT set_config('finser.sara_birthyear_mode',$1,true)",['v1'])
       const {rows}=await client.query(`SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) AS bundle,
         movil_collections_identity.source_digest($1,$2,$3,$4::uuid) AS source_digest`,[owner.scopeRef,owner.ownerRevision,owner.proofDigest,inboundId])
       await client.query('COMMIT');done=true
@@ -74,7 +75,8 @@ export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKe
     if(pem.length>65_536||!/^-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----$/.test(pem.trim())||!ca.ca||ca.subject!==ca.issuer||!ca.verify(ca.publicKey)||
       ca.fingerprint256.replaceAll(':','').toLowerCase()!==pin||at<Date.parse(ca.validFrom)||at>=Date.parse(ca.validTo))throw unavailable()
     const pool=makePool({host:url.hostname,port:Number(url.port||5432),user:role,password,database:decodeURIComponent(url.pathname.slice(1)),ssl:{rejectUnauthorized:true,ca:ca.toString()},max:2,connectionTimeoutMillis:5000,idleTimeoutMillis:30_000,statement_timeout:8000})
-    const reader=createIdentityReadPort(pool,scopeRef)
-    return {...createVerifiedHolderCreditSource({enabled:true,reader,canonical:officialCreditPlanPorts,referenceKey,clock,nativeReceiptFlag:env.ATENCION_PAYMENT_RECEIPT_AUTOMATION_ENABLED==='true'}),verify:()=>reader.verify()}
+    const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'
+    const reader=createIdentityReadPort(pool,scopeRef,birthyearEnabled)
+    return {...createVerifiedHolderCreditSource({enabled:true,reader,canonical:officialCreditPlanPorts,referenceKey,clock,birthyearEnabled,nativeReceiptFlag:env.ATENCION_PAYMENT_RECEIPT_AUTOMATION_ENABLED==='true'}),verify:()=>reader.verify()}
   }catch{return null}
 }
