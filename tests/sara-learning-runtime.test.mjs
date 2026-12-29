@@ -63,11 +63,18 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
      holderReads++
      throw Error('sensitive simulated holder error')
    }
+   if(options.connectFailure)throw Object.assign(Error('sensitive simulated connect error'),{code:'08006'})
    const tx={mode:null,sales:null,name:null,started:false,completed:false}
    txs.push(tx)
    return {async query(sql,args=[]){
-     if(sql.startsWith('SELECT session_user'))return {rows:[{login:role,role,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
-     if(sql.startsWith('BEGIN')){tx.started=true;return {rows:[]}}
+     if(sql.startsWith('SELECT session_user')){
+       if(options.roleFailure)throw Object.assign(Error('sensitive simulated role query error'),{code:'57014'})
+       return {rows:[{login:role,role,encrypted:!options.roleRejected,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
+     }
+     if(sql.startsWith('BEGIN')){
+       if(options.transactionFailure)throw Object.assign(Error('sensitive simulated transaction error'),{code:'secret-non-sqlstate'})
+       tx.started=true;return {rows:[]}
+     }
      if(sql==='COMMIT'||sql==='ROLLBACK'){tx.completed=true;return {rows:[]}}
      assert.equal(tx.started,true)
      if(sql==="SELECT set_config('finser.sara_learning_mode',$1,true)"){
@@ -83,16 +90,16 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
          if(tx.mode==='refresh-v1'){if(await review()===false)return {rows:[]}}
          else assert.equal(tx.mode,null)
          if(options.denyOwner)return {rows:[]}
-         if(options.admissionFailure)throw Error('sensitive simulated admission error')
+         if(options.admissionFailure)throw Object.assign(Error('sensitive simulated admission error'),{code:'42501'})
          return {rows:[{owner_revision:revision,proof_digest:proof}]}
        case 'observe':{
          assert.equal(tx.mode,modeCopy)
-         if(sql.startsWith('SELECT inbound_id FROM')){
+         if(sql.includes('/* extension-preparation */')){
            tx.extensionScan=true
-           if(options.extensionFailure)throw Error('sensitive simulated extension error')
-           return {rows:options.financialRow?[{inbound_id:financialTurn.inbound_id}]:[]}
+           if(options.extensionFailure)throw Object.assign(Error('sensitive simulated extension error'),{code:'57014'})
          }
-         const rows=sent?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:reply}]
+         const changed=options.changeAfterExtension&&!tx.extensionScan
+         const rows=sent?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:changed?'¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?':reply}]
          return {rows:options.financialRow?[financialTurn,...rows]:rows}
        }
        case 'reserve':assert.equal(tx.mode,modeCopy);assert.equal(args[3],turn.inbound_id);return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:turn.inbound_at,inbound_wamid:'wamid.lab',reply_text:reply}]}
@@ -143,7 +150,7 @@ test('an unavailable extension scan holds financial rows and still sends an ordi
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
  assert.equal(f.holderReads(),0)
  assert.ok(f.txs.every(tx=>tx.completed))
- assert.deepEqual(warns,['[collections-resident] held extension-scan-unavailable'])
+ assert.deepEqual(warns,['[collections-resident] held db-extension-observe-statement-57014','[collections-resident] held extension-scan-unavailable'])
 })
 
 test('a failed verified holder read holds only its financial row while Sara sends an ordinary greeting',async t=>{
@@ -169,6 +176,22 @@ test('a failed holder read during extension preparation is not retried during it
  assert.deepEqual(warns,['[collections-resident] held extension-scan-unavailable'])
 })
 
+test('a successful extension feed is read once for discovery and each actual dispatch re-observes',async t=>{
+ const f=lab(false,undefined,false,{extensions:true})
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.equal(f.txs.filter(tx=>tx.extensionScan).length,2)
+ assert.equal(f.txs.filter(tx=>tx.name==='observe'&&!tx.extensionScan).length,1)
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ const changed=lab(false,undefined,false,{extensions:true,changeAfterExtension:true})
+ assert.deepEqual(await changed.runtime.tick(),{observed:1,accepted:0,held:1})
+ assert.equal(changed.txs.filter(tx=>tx.extensionScan).length,1)
+ assert.equal(changed.txs.filter(tx=>tx.name==='observe'&&!tx.extensionScan).length,1)
+ assert.deepEqual(changed.messages,[])
+ assert.equal(changed.txs.filter(tx=>tx.name==='reserve').length,0)
+})
+
 test('missing or unavailable owner admission never opens a financial scan or dispatches',async t=>{
  const warns=[]
  t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
@@ -180,7 +203,25 @@ test('missing or unavailable owner admission never opens a financial scan or dis
    assert.equal(f.holderReads(),0)
    assert.ok(f.txs.every(tx=>tx.completed))
  }
- assert.deepEqual(warns,['[collections-resident] held owner-admission-denied','[collections-resident] held owner-admission-unavailable'])
+ assert.deepEqual(warns,['[collections-resident] held owner-admission-denied','[collections-resident] held db-admit-statement-42501','[collections-resident] held owner-admission-unavailable'])
+})
+
+test('native database diagnostics distinguish connect, role, rejection and transaction without exposing error data',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ for(const options of [{connectFailure:true},{roleFailure:true},{roleRejected:true},{transactionFailure:true}]){
+   const f=lab(false,undefined,false,options)
+   for(let attempt=0;attempt<2;attempt++)assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:1})
+   assert.deepEqual(f.messages,[])
+   assert.ok(f.txs.every(tx=>tx.completed))
+ }
+ assert.deepEqual(warns.filter(message=>message.includes('db-')),[
+   '[collections-resident] held db-admit-connect-08006',
+   '[collections-resident] held db-admit-role-57014',
+   '[collections-resident] held db-admit-role-rejected-unknown',
+   '[collections-resident] held db-admit-transaction-unknown'
+ ])
+ assert.ok(warns.every(message=>!message.includes('sensitive')&&!message.includes('secret')))
 })
 
 test('invalid runtime configuration is held before opening databases or creating a provider',async t=>{

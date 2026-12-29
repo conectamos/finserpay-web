@@ -311,17 +311,17 @@ export function validateSaraRecoveryRelease(env) {
 export async function recoveryCaseEvidence(db,env) {
  const conversation=env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID;
  if(!conversation)return null;
+ const errorCode=error=>['57014','55P03','42501','42P01','42703','42883','XX000'].includes(error?.code)?error.code:'unavailable';
+ let facts;
  await db.query('SAVEPOINT recovery_case_read');
  try {
   if(env[prefix+'LEARNING_ENABLED']==='true')await db.query("SELECT set_config('finser.sara_learning_mode','copy-v1',true)");
   if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await db.query("SELECT set_config('finser.sofia_commercial_mode','v1',true)");
   const {rows}=await db.query(`WITH c AS (
-    SELECT * FROM public."AttentionConversation" WHERE id=$2::uuid AND channel='whatsapp'
+    SELECT * FROM public."AttentionConversation" WHERE id=$1::uuid AND channel='whatsapp'
    ), m AS (
     SELECT msg.* FROM public."AttentionMessage" msg JOIN c ON msg."conversationId"=c.id
     WHERE msg.direction='inbound' ORDER BY msg."sentAt" DESC,msg.id DESC LIMIT 1
-   ), g AS (
-    SELECT * FROM movil_collections_live.control WHERE scope_ref=$1
    )
    SELECT EXISTS(SELECT 1 FROM c) AS "conversationFound",
     EXISTS(SELECT 1 FROM c,m WHERE c."metaLastInboundAt"=m."sentAt" AND m."metaWamid" IS NOT NULL) AS "nativeLatest",
@@ -333,16 +333,30 @@ export async function recoveryCaseEvidence(db,env) {
       WHERE o.status IN ('queued','sending','uncertain')) AS "attentionBlockers",
     (SELECT count(*)::int FROM public."WhatsAppAutomationMetaOutbox" o JOIN c ON o."conversationId"=c.id
       WHERE o.status IN ('queued','sending','uncertain')) AS "automationBlockers",
-    EXISTS(SELECT 1 FROM movil_collections_live.turn t JOIN m ON t.inbound_id=m.id) AS "priorTurn",
-    EXISTS(SELECT 1 FROM g CROSS JOIN m CROSS JOIN LATERAL movil_collections_live.candidate(g.scope_ref,g.owner_revision,g.proof_digest,m.id)) AS "candidate",
-    EXISTS(SELECT 1 FROM g CROSS JOIN m CROSS JOIN LATERAL movil_collections_live.observe(g.scope_ref,g.owner_revision,g.proof_digest) observed
-      WHERE observed.inbound_id=m.id) AS "observed"`,[env[prefix+'SCOPE_REF'],conversation]);
+    EXISTS(SELECT 1 FROM movil_collections_live.turn t JOIN m ON t.inbound_id=m.id) AS "priorTurn"`,[conversation]);
   await db.query('RELEASE SAVEPOINT recovery_case_read');
-  return rows[0]??{available:false};
- }catch{
+  facts=rows[0];
+ }catch(error){
   await db.query('ROLLBACK TO SAVEPOINT recovery_case_read');
   await db.query('RELEASE SAVEPOINT recovery_case_read');
-  return {available:false};
+  return {available:false,factsStatus:errorCode(error)};
+ }
+ if(!facts)return {available:false,factsStatus:'unavailable'};
+ await db.query('SAVEPOINT recovery_candidate_read');
+ try{
+  const {rows}=await db.query(`WITH m AS (
+      SELECT id FROM public."AttentionMessage" WHERE "conversationId"=$2::uuid AND direction='inbound'
+      ORDER BY "sentAt" DESC,id DESC LIMIT 1
+    ), g AS (SELECT * FROM movil_collections_live.control WHERE scope_ref=$1)
+    SELECT EXISTS(SELECT 1 FROM g CROSS JOIN m CROSS JOIN LATERAL
+      movil_collections_live.candidate(g.scope_ref,g.owner_revision,g.proof_digest,m.id,NULL)) AS candidate`,
+    [env[prefix+'SCOPE_REF'],conversation]);
+  await db.query('RELEASE SAVEPOINT recovery_candidate_read');
+  return {...facts,factsStatus:'ready',candidate:rows[0]?.candidate??null,candidateStatus:'ready',observed:null};
+ }catch(error){
+  await db.query('ROLLBACK TO SAVEPOINT recovery_candidate_read');
+  await db.query('RELEASE SAVEPOINT recovery_candidate_read');
+  return {...facts,factsStatus:'ready',candidate:null,candidateStatus:errorCode(error),observed:null};
  }
 }
 
@@ -367,6 +381,8 @@ export async function upgradeSaraRecovery(env=process.env) {
     caseBefore=await recoveryCaseEvidence(db,env);
     const {installSaraInboundRecovery}=await import('./sara-inbound-recovery.mjs');
     await installSaraInboundRecovery(db);
+    const {installSaraObservePerformance}=await import('./sara-observe-performance.mjs');
+    await installSaraObservePerformance(db);
     caseAfter=await recoveryCaseEvidence(db,env);
    });
   });

@@ -29,7 +29,7 @@ test('central authorization and exact UUID precede all reads; unavailable errors
   assert.equal(rejected.reason,'read_unavailable')
 })
 
-test('read-only database snapshot uses actual candidate/observe, groups blocker age, omits private rows and checks current admin',async()=>{
+test('read-only exact-chat facts survive candidate failure, omit private rows and never scan global observe',async()=>{
   const db=new PGlite()
   try {
     await db.exec(`CREATE TABLE public."Usuario"(id int,activo boolean,"rolId" int,"sedeId" int,nombre text);
@@ -53,18 +53,23 @@ test('read-only database snapshot uses actual candidate/observe, groups blocker 
       await db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId") SELECT $1,$2,$3,'inbound','Hola',"metaLastInboundAt",$3,$4 FROM public."AttentionConversation" WHERE id=$2`,[id(n+10),id(n),'wamid.FIXTURE_PRIVATE'+n,phoneId])
     }
     let observedConfig=null
+    let candidateFails=false
     const read=async(actor,conversationId,config)=>{
       await db.exec('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
       try {
-        const result=await queryAttentionAiDiagnosticRows(db,actor,conversationId,config)
-        observedConfig=(await db.query(`SELECT current_setting('transaction_read_only') AS readonly,current_setting('finser.sara_learning_mode',true) AS learning,current_setting('finser.sofia_commercial_mode',true) AS commercial`)).rows[0]
+        const result=await queryAttentionAiDiagnosticRows({query:async(sql,args)=>{
+          assert.doesNotMatch(sql,/movil_collections_live\.observe\(/)
+          if(candidateFails&&sql.includes('movil_collections_live.candidate('))return db.query('SELECT nonexistent_fixture_function()')
+          return db.query(sql,args)
+        }},actor,conversationId,config)
+        observedConfig=(await db.query(`SELECT current_setting('transaction_read_only') AS readonly,current_setting('finser.sara_learning_mode',true) AS learning,current_setting('finser.sofia_commercial_mode',true) AS commercial,current_setting('statement_timeout') AS timeout`)).rows[0]
         await db.exec('COMMIT');return result
       } catch(error){await db.exec('ROLLBACK');throw error}
     }
     const load=()=>loadAttentionAiDiagnostic(admin,id(1),{env,read})
     const ready=await load()
-    assert.equal(ready.reason,'in_observe_batch',JSON.stringify(ready));assert.deepEqual(ready.feed,{candidate:true,action:'greeting',inObserve:true,position:2,batchCount:2})
-    assert.deepEqual(observedConfig,{readonly:'on',learning:'copy-v1',commercial:'v1'})
+    assert.equal(ready.reason,'candidate_eligible',JSON.stringify(ready));assert.deepEqual(ready.feed,{candidate:true,action:'greeting',candidateStatus:'ready',inObserve:null,position:null,batchCount:null})
+    assert.deepEqual(observedConfig,{readonly:'on',learning:'copy-v1',commercial:'v1',timeout:'3s'})
     assert.doesNotMatch(JSON.stringify(ready),/57300000000|wamid|FIXTURE_PRIVATE|MCOL-S-|00000000-0000|PRIVATE_ADMIN|Hola/)
     const installerEnv={...env,FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID:id(1)}
     const predeployEvidence=async()=>{
@@ -72,13 +77,19 @@ test('read-only database snapshot uses actual candidate/observe, groups blocker 
       try{return await recoveryCaseEvidence(db,installerEnv)}finally{await db.exec('ROLLBACK')}
     }
     assert.deepEqual(await predeployEvidence(),{conversationFound:true,nativeLatest:true,hasLaterOutbound:false,
-      receiptBlockers:0,attentionBlockers:0,automationBlockers:0,priorTurn:false,candidate:true,observed:true})
+      receiptBlockers:0,attentionBlockers:0,automationBlockers:0,priorTurn:false,factsStatus:'ready',candidate:true,candidateStatus:'ready',observed:null})
+    candidateFails=true
+    const partial=await load();assert.equal(partial.state,'ready');assert.equal(partial.factsStatus,'ready');assert.equal(partial.reason,'candidate_unavailable')
+    assert.deepEqual(partial.feed,{candidate:null,action:null,candidateStatus:'function_missing',inObserve:null,position:null,batchCount:null})
+    assert.deepEqual(partial.inbound,ready.inbound);assert.equal(partial.owner.scopeRecordActive,true);assert.equal(partial.owner.scopeActive,null)
+    assert.doesNotMatch(JSON.stringify(partial),/nonexistent_fixture_function|FIXTURE_PRIVATE/)
+    candidateFails=false
     await db.query(`INSERT INTO public."AttentionPaymentReceiptJob" VALUES($1,$2,'wamid.old-private','UNKNOWN',now()-interval '25 hours')`,[id(1),phoneId])
     await db.query(`INSERT INTO public."WhatsAppAutomationMetaOutbox" VALUES($1,'uncertain',now()-interval '1 hour'),($2,'queued',now())`,[id(1),id(2)])
     const blocked=await load();assert.equal(blocked.reason,'blocking_outbox_or_job');assert.equal(blocked.feed.candidate,false)
     assert.deepEqual(blocked.blockers,[{kind:'automation_outbox',status:'uncertain',age:'10m_to_23h',currentInbound:false,count:1},{kind:'receipt_job',status:'UNKNOWN',age:'at_least_23h',currentInbound:false,count:1}])
     const evidence=await predeployEvidence()
-    assert.equal(evidence.candidate,false);assert.equal(evidence.observed,false)
+    assert.equal(evidence.candidate,false);assert.equal(evidence.candidateStatus,'ready');assert.equal(evidence.observed,null)
     assert.equal(evidence.receiptBlockers,1);assert.equal(evidence.automationBlockers,1)
     assert.doesNotMatch(JSON.stringify(evidence),/FIXTURE_PRIVATE|wamid|57300000000|00000000-0000/)
     await db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=now() WHERE id=$1`,[id(1)])

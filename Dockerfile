@@ -79,6 +79,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-daily-learning.mjs \
   /app/scripts/movil-ai-mfin/sara-commercial-routing.mjs \
   /app/scripts/movil-ai-mfin/sara-inbound-recovery.mjs \
+  /app/scripts/movil-ai-mfin/sara-observe-performance.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \

@@ -1,6 +1,6 @@
 import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto'
 import {Pool,type PoolConfig} from 'pg'
-import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource } from './executor'
+import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow } from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
 import {saraPublicRecovery} from './public-copy'
@@ -98,24 +98,45 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
  return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
 }
 type FinancialHold='all'|ReadonlySet<string>
+type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'
+type NativeQueryStage='connect'|'role'|'role-rejected'|'transaction'|'statement'|'rollback'
+const approvedSqlStates=['57014','55P03','40P01','40001','42501','42P01','42883','25P02','25006','08001','08003','08006','53300','57P01'] as const
+type NativeSqlState=typeof approvedSqlStates[number]|'unknown'
+function sanitizedSqlState(error:unknown):NativeSqlState{
+  const code=error&&typeof error==='object'&&'code' in error?error.code:undefined
+  return approvedSqlStates.find(state=>state===code)??'unknown'
+}
 function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void){
-  async function query(sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
-    const client=await pool.connect()
-    let done=false
+  async function query(operation:NativeOperation,sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
+    let client:Client|undefined,done=false,stage:NativeQueryStage='connect'
     try{
+      client=await pool.connect()
+      stage='role'
       const limit=(await client.query(roleQuery)).rows[0] as Record<string,unknown>|undefined
-      if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true))throw unavailable()
+      if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true)){stage='role-rejected';throw unavailable()}
+      stage='transaction'
       await client.query(write?'BEGIN':'BEGIN READ ONLY')
       if(learning&&purpose)await client.query("SELECT set_config('finser.sara_learning_mode',$1,true)",[purpose==='candidate'?'copy-v1':'refresh-v1'])
       if(commercial&&purpose==='candidate')await client.query("SELECT set_config('finser.sofia_commercial_mode',$1,true)",['v1'])
+      stage='statement'
       const rows=(await client.query(sql,params)).rows
+      stage='transaction'
       await client.query('COMMIT');done=true;return rows
-    }finally{if(!done)await client.query('ROLLBACK').catch(()=>undefined);client.release(!done)}
+    }catch(error){report(`db-${operation}-${stage}-${sanitizedSqlState(error)}`);throw error}
+    finally{
+      if(client){
+        if(!done)await client.query('ROLLBACK').catch(error=>report(`db-${operation}-rollback-${sanitizedSqlState(error)}`))
+        client.release(!done)
+      }
+    }
   }
   const ownerArgs=(owner:OwnerContext)=>[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
+  async function observation(owner:OwnerContext,extensionScan=false){
+    return await query(extensionScan?'extension-observe':'observe',extensionScan?'SELECT * FROM movil_collections_live.observe($1,$2,$3) /* extension-preparation */':'SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as NativeRow[]
+  }
   const native={
-    async observe(owner:OwnerContext,financialHold?:FinancialHold){
-      const rows=await query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as Awaited<ReturnType<LiveSource['observe']>>
+    async observe(owner:OwnerContext,financialHold?:FinancialHold,initialRows?:NativeRow[]){
+      const rows=initialRows??await observation(owner)
       const prepared:typeof rows=[]
       for(const row of rows){
         if(row.action_kind!=='balance'){prepared.push(row);continue}
@@ -148,30 +169,31 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       }
       return prepared
     },
-    async reserve(owner,row,claim){const rows=await query('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true,'candidate');return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
+    async reserve(owner,row,claim){const rows=await query('reserve','SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true,'candidate');return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
     async prepareDocument(owner,row,except){return row.source_digest&&documents?await documents.read(owner,row.inbound_id,except,row.source_digest):null},
-    async attachDocument(owner,id,lease,documentDigest,mediaId,fileName,size,bytesDigest){const rows=await query('SELECT movil_collections_live.attach_document($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10) AS attached',[...ownerArgs(owner),id,lease,documentDigest,mediaId,fileName,size,bytesDigest],true);return (rows[0] as {attached:boolean}|undefined)?.attached===true},
-    async start(owner,id,lease){const rows=await query('SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true,'candidate');return (rows[0] as {started:boolean}|undefined)?.started===true},
-    async finish(owner,id,lease,providerId,uncertain){const rows=await query('SELECT movil_collections_live.finish_send($1,$2,$3,$4::uuid,$5::uuid,$6,$7) AS state',[...ownerArgs(owner),id,lease,providerId,uncertain],true);return (rows[0] as {state:string}|undefined)?.state??'blocked'},
-    async receipt(owner,claim){const rows=await query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
+    async attachDocument(owner,id,lease,documentDigest,mediaId,fileName,size,bytesDigest){const rows=await query('attach-document','SELECT movil_collections_live.attach_document($1,$2,$3,$4::uuid,$5::uuid,$6,$7,$8,$9,$10) AS attached',[...ownerArgs(owner),id,lease,documentDigest,mediaId,fileName,size,bytesDigest],true);return (rows[0] as {attached:boolean}|undefined)?.attached===true},
+    async start(owner,id,lease){const rows=await query('start','SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true,'candidate');return (rows[0] as {started:boolean}|undefined)?.started===true},
+    async finish(owner,id,lease,providerId,uncertain){const rows=await query('finish','SELECT movil_collections_live.finish_send($1,$2,$3,$4::uuid,$5::uuid,$6,$7) AS state',[...ownerArgs(owner),id,lease,providerId,uncertain],true);return (rows[0] as {state:string}|undefined)?.state??'blocked'},
+    async receipt(owner,claim){const rows=await query('receipt','SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
   } satisfies LiveSource
   return{...native,
     async confirmedExtensions(owner:OwnerContext){
       const held=new Set<string>()
-      if(!extensions||!holder)return held
-      const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false,'candidate') as {inbound_id:string}[]
+      if(!extensions||!holder)return{held}
+      const rows=await observation(owner,true)
       for(const row of rows){
+        if(row.action_kind!=='balance')continue
         try{
           const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
           if(verified.status==='blocked'&&verified.temporary){held.add(row.inbound_id);continue}
           if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance'&&verified.supportTopic===null)await extension(owner,row.inbound_id,true)
         }catch{held.add(row.inbound_id)}
       }
-      return held
+      return {held,rows}
     },
-    async residentAdmit(scopeRef:string,refresh=false){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'learning-review':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
-    async serviceState(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
-    async serviceCounts(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_counts($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceCounts:null}
+    async residentAdmit(scopeRef:string,refresh=false){const rows=await query('admit','SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'learning-review':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
+    async serviceState(scopeRef:string){const rows=await query('service-state','SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
+    async serviceCounts(scopeRef:string){const rows=await query('service-counts','SELECT * FROM movil_collections_live.service_counts($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceCounts:null}
   }
 }
 async function readBody(request:Request){
@@ -185,7 +207,7 @@ async function readBody(request:Request){
   }finally{reader.releaseLock()}
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
-type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'
+type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
 export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env)){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
@@ -270,16 +292,23 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       // Exclude affected financial turns for this cycle. Ordinary replies still
       // use the same owner, source revalidation, reservation and transport.
       let financialHold:FinancialHold|undefined
+      let initialRows:NativeRow[]|undefined
       if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true'){
         try{
-          const held=await residentSource.confirmedExtensions(context)
+          const {held,rows}=await residentSource.confirmedExtensions(context)
+          initialRows=rows
           if(held.size>0)financialHold=held
         }catch{financialHold='all'}
         if(financialHold)reportResidentStage('extension-scan-unavailable')
       }
       stage='dispatch-cycle-unavailable'
-      if(financialHold){
-        const guardedSource={...residentSource,observe:(owner:OwnerContext)=>residentSource.observe(owner,financialHold)}
+      if(financialHold||initialRows){
+        const guardedSource={...residentSource,observe:(owner:OwnerContext)=>{
+          // Only the initial discovery uses this cycle's feed; dispatch always
+          // takes a fresh observation before reservation and send.
+          const rows=initialRows;initialRows=undefined
+          return residentSource.observe(owner,financialHold,rows)
+        }}
         const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
         return await guardedExecutor.tick(context)
       }
