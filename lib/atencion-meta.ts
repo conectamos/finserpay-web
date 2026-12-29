@@ -2,6 +2,7 @@ import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
+import { saraNaturalGreetings } from "./integraciones/movil-ai/collections-live/public-copy";
 import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import { metaAutomationHeaderUrl } from "./whatsapp-automation-meta-config";
@@ -19,6 +20,9 @@ export const META_ATTENTION_LINE = Object.freeze({
 });
 export const META_ATTENTION_MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 export const META_ATTENTION_MAX_WEBHOOK_BYTES = 1024 * 1024;
+export const SARA_MENU_CHOICES = [
+  "PAGAR CUOTA", "MEDIOS DE PAGOS", "LIQUIDAR DEUDA", "COPIA DE RECIBO", "EXTENSIÓN FECHA DE PAGO",
+] as const;
 export type MetaScope = { phoneNumberId: string; wabaId: string };
 export type MetaMediaKind = "image" | "audio" | "video" | "document" | "sticker";
 export type MetaInboundMessage = {
@@ -26,6 +30,7 @@ export type MetaInboundMessage = {
   userId?: string | null; username?: string | null;
   type: "text" | MetaMediaKind; text?: string; replyToId?: string;
   paymentReceiptRequested?: true;
+  saraMenuSelection?: {id:string;title:typeof SARA_MENU_CHOICES[number]};
   welcomePermission?: {decision:"granted"|"declined";payload:string};
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
 };
@@ -185,7 +190,14 @@ function mediaHash(value: unknown): string | undefined {
 function paymentReceiptLabel(text: string | undefined) {
   return typeof text==="string"&&text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase()==="YA REALICE EL PAGO";
 }
-function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested" | "welcomePermission"> | null {
+function readSaraMenuSelection(payload:unknown,text:string|undefined,replyToId:string|undefined):MetaInboundMessage["saraMenuSelection"] {
+  if(typeof payload!=="string"||!replyToId)return undefined;
+  const parts=payload.split(".");
+  if(parts.length!==3||parts[0]!=="sara"||!UUID.test(parts[1])||!/^[0-4]$/.test(parts[2]))return undefined;
+  const title=SARA_MENU_CHOICES[Number(parts[2])];
+  return title&&text===title?{id:payload,title}:undefined;
+}
+function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested" | "welcomePermission" | "saraMenuSelection"> | null {
   const context = WAMID.test(str(dict(message.context).id)) ? { replyToId: str(dict(message.context).id) } : {};
   if (message.type === "text") {
     const text = safeText(dict(message.text).body, 16_000);
@@ -201,7 +213,10 @@ function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text"
     const paymentReceiptRequested=(message.type==="button"||kind==="button_reply")&&paymentReceiptLabel(text);
     const payload=message.type==="button" ? dict(message.button).payload : kind==="button_reply" ? dict(interactive[kind]).id : undefined;
     const welcomePermission=parseWelcomePermissionButton(payload,text,context.replyToId);
-    return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{}),...(welcomePermission?{welcomePermission}:{})} : null;
+    // A list selection records only the requested topic. It never establishes
+    // credit access, payment evidence, or consent to a financial operation.
+    const saraMenuSelection=message.type==="interactive"&&kind==="list_reply"?readSaraMenuSelection(dict(interactive[kind]).id,text,context.replyToId):undefined;
+    return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{}),...(welcomePermission?{welcomePermission}:{}),...(saraMenuSelection?{saraMenuSelection}:{})} : null;
   }
   if (!["image", "audio", "video", "document", "sticker"].includes(str(message.type))) return null;
   const type = message.type as MetaMediaKind, media = dict(message[type]), mimeType = mime(media.mime_type);
@@ -667,11 +682,14 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
     const menuBody=saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
-    const labels=menuBody.includes("Ya tengo la cédula")||menuBody.includes("No pude verificar la titularidad")
-      ? ["Continuar","Pagar cuota","Cambiar cédula"]
-      : menuBody.includes("Ya revisé tu información") ? ["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]
-      : menuBody.includes("Cuéntame, ¿qué necesitas") ? ["Cuántas cuotas debo","Quiero mi recibo","Quiero una prórroga"]
-      : menuBody.includes("elige Pagar cuota") ? ["Pagar cuota","Cambiar cédula"] : saraExtensionLabels(menuBody);
+    const extensionLabels=saraExtensionLabels(menuBody);
+    if(!extensionLabels.length&&(menuBody.includes("Ya revisé tu información")||menuBody.includes("Cuéntame, ¿qué necesitas")||
+      (saraNaturalGreetings as readonly string[]).includes(menuBody))){
+      return send(input,{type:"interactive",interactive:{type:"list",body:{text},action:{
+        button:"Ver opciones",sections:[{rows:SARA_MENU_CHOICES.map((title,index)=>({id:"sara."+input.attemptId+"."+index,title}))}]
+      }}},beforeSend);
+    }
+    const labels=extensionLabels.length?extensionLabels:menuBody.includes("elige Pagar cuota")?["Pagar cuota","Cambiar cédula"]:[];
     if(!labels.length)return sendText(input,beforeSend);
     // The receiver verifies the prior delivered terms, inbound context and current credit under lock.
     return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:labels.map((title,index)=>({

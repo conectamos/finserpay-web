@@ -11,7 +11,7 @@ import ExcelJS from "exceljs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root, "server-only": path.join(root, "node_modules/next/dist/compiled/server-only/empty.js") } });
-const { createMetaAttentionAdapter, getMetaAttentionScope, META_ATTENTION_LINE, validateMetaAttentionMedia } = await jiti.import("../lib/atencion-meta.ts");
+const { createMetaAttentionAdapter, getMetaAttentionScope, META_ATTENTION_LINE, SARA_MENU_CHOICES, validateMetaAttentionMedia } = await jiti.import("../lib/atencion-meta.ts");
 const { readMetaManualTemplate } = await jiti.import("../lib/atencion-meta-templates.ts");
 const now = Date.parse("2026-10-30T18:00:00Z");
 const env = {
@@ -83,6 +83,31 @@ test("botón o frase exacta firmada solicita comprobante; otros textos, listas y
   ])assert.equal(parse(message).paymentReceiptRequested,undefined);
   const [raw]=sign(envelope([{...inbound,type:"button",button:{text:"YA REALICE EL PAGO"}}]));
   assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
+});
+test("the signed Sara list retains the exact topic and context without becoming financial authorization",()=>{
+ const context={id:"wamid.sara-menu"},matches=["PAGAR CUOTA","MEDIOS DE PAGOS","LIQUIDAR DEUDA","COPIA DE RECIBO","EXTENSIÓN FECHA DE PAGO"];
+ assert.deepEqual([...SARA_MENU_CHOICES],matches);
+ const a=adapter();
+ const selected=(id,title,replyContext=context)=>({...inbound,type:"interactive",context:replyContext,
+   interactive:{type:"list_reply",list_reply:{id,title,description:"untrusted description"}}});
+ for(const [index,title] of matches.entries()){
+   const id="sara."+input.attemptId+"."+index;
+   const result=a.parseWebhook(...sign(envelope([selected(id,title)]))).messages[0];
+   assert.equal(result.type,"text");
+   assert.equal(result.text,title);
+   assert.equal(result.replyToId,context.id);
+   assert.deepEqual(result.saraMenuSelection,{id,title});
+   assert.equal(result.paymentReceiptRequested,undefined);
+   assert.equal(result.welcomePermission,undefined);
+   assert.ok(!JSON.stringify(result).includes("untrusted description"));
+ }
+ for(const message of [selected("RUN_COMMAND",matches[0]),selected("sara."+input.attemptId+".4",matches[0]),
+  selected("sara."+input.attemptId+".5",matches[0]),selected("sara."+input.attemptId+".0",matches[0],{})]){
+   const result=a.parseWebhook(...sign(envelope([message]))).messages[0];
+   assert.equal(result.text,matches[0]);assert.equal(result.saraMenuSelection,undefined);
+ }
+ const [raw]=sign(envelope([selected("sara."+input.attemptId+".0",matches[0])]));
+ assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
 });
 function transportMock(options = {}) {
   const requests = [];
@@ -796,17 +821,44 @@ test("tipos habituales de audio se normalizan sin aceptar archivo incompatible",
   assert.equal(validateMetaAttentionMedia({bytes:Buffer.from("OggS synthetic OpusHead"),mimeType:"application/ogg",fileName:"audio.ogg"}).mimeType,"audio/ogg");
   assert.throws(()=>validateMetaAttentionMedia({bytes:Buffer.from("not opus"),mimeType:"application/ogg",fileName:"audio.ogg"}),{code:"INVALID_MEDIA_CONTENT"});
 });
-test("Sara sends native menus once with no identity data in button IDs",async()=>{
- for(const [body,labels] of [
-  ["Ya tengo la cédula que compartiste.",["Continuar","Pagar cuota","Cambiar cédula"]],
-  ["Ya revisé tu información en FINSER PAY.",["Pagar cuota","Quiero mi recibo","Quiero una prórroga"]],
-  ["No pude verificar la titularidad desde este WhatsApp.",["Continuar","Pagar cuota","Cambiar cédula"]]]){
+test("Sara sends the five requested options in a single native list with stable identifiers",async()=>{
+ for(const body of ["Ya revisé tu información en FINSER PAY.","¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?"]){
  const mock=transportMock();let claims=0;
- await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:"*Sara · FINSER PAY:*\n"+body},async()=>{claims++});
+ const text="*Sara · FINSER PAY:*\n"+body;
+ await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claims++});
  const payload=JSON.parse(mock.requests[2].init.body);
  assert.equal(claims,1);assert.equal(payload.type,"interactive");
- assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),labels);
- assert.ok(payload.interactive.action.buttons.every((x,i)=>x.reply.id==="sara."+input.attemptId+"."+i&&x.reply.title.length<=20));
+ assert.equal(payload.interactive.type,"list");
+ assert.equal(payload.interactive.body.text,text);
+ assert.equal(payload.interactive.action.button,"Ver opciones");
+ assert.equal(payload.interactive.action.sections.length,1);
+ const rows=payload.interactive.action.sections[0].rows;
+ assert.deepEqual(rows,SARA_MENU_CHOICES.map((title,i)=>({id:"sara."+input.attemptId+"."+i,title})));
+ assert.ok(rows.every(row=>row.title.length<=24));
+ assert.equal(payload.interactive.action.buttons,undefined);
+ assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith("/messages")).length,1);
+ }
+});
+
+test("explicit legacy two-choice payment prompt retains reply buttons",async()=>{
+ const mock=transportMock();let claims=0;
+ const text="*Sara · FINSER PAY:*\nSi solo quieres pagar, elige Pagar cuota.";
+ await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claims++});
+ const payload=JSON.parse(mock.requests[2].init.body);
+ assert.equal(payload.interactive.type,"button");assert.equal(claims,1);
+ assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),["Pagar cuota","Cambiar cédula"]);
+});
+
+test("Sara does not add payment buttons after a credit lookup without confirmed authorization",async()=>{
+ const {saraCreditLookupUnverified,saraPublicRecovery,saraPublicMenu,saraPaymentHelp}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota|https?:\/\//);
+ for(const body of [saraCreditLookupUnverified,saraPublicRecovery,saraPublicMenu,saraPaymentHelp]){
+   const mock=transportMock();let claimed=0;
+   const text='*Sara · FINSER PAY:*\n'+body;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claimed++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(payload.type,'text');assert.equal(payload.text.body,text);
+   assert.equal(payload.interactive,undefined);assert.equal(claimed,1);
  }
 });
 
@@ -843,6 +895,21 @@ test("each catalog alternative retains the baseline menu and the selected text o
    assert.equal(baseline.type,alternative.type);
    assert.deepEqual(baseline.interactive?.action,alternative.interactive?.action);
    assert.equal(alternative.interactive?.body?.text??alternative.text?.body,'*Sara · FINSER PAY:*\n'+entry.alternative);
+ }
+});
+
+test("all new natural greetings attach the same optional five-choice list",async()=>{
+ const {saraNaturalGreetings}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ for(const body of saraNaturalGreetings){
+   const mock=transportMock();let claimed=0;
+   const text='*Sara · FINSER PAY:*\n'+body;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claimed++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(payload.type,'interactive');assert.equal(payload.interactive.type,'list');
+   assert.equal(payload.interactive.body.text,text);
+   assert.equal(payload.interactive.action.button,'Ver opciones');
+   assert.deepEqual(payload.interactive.action.sections[0].rows,SARA_MENU_CHOICES.map((title,i)=>({id:"sara."+input.attemptId+"."+i,title})));
+   assert.equal(claimed,1);
  }
 });
 

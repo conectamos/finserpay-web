@@ -236,11 +236,16 @@ async function installSendGuards(db) {
   }
 }
 
-export async function installSaraCommercialRouting(db) {
-  const c=JSON.parse(await readFile(catalogPath,'utf8'))
-  const keys=['askModeIphone13','askMode','askModel','askCapacity','askCondition','askVariant','priceUnavailable']
-  if(Object.keys(c).length!==keys.length||!keys.every(k=>typeof c[k]==='string'&&c[k].trim()===c[k]&&c[k].length>=20&&c[k].length<=250)||
+export function validateSofiaCommercialCopy(c) {
+  const keys=['askModeIphone13','askMode','askModel','askCapacity','askCondition','askVariant','priceUnavailable',
+    'contactNeiva','contactSeller','contactCity','contactPriorSeller']
+  if(!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).length!==keys.length||!keys.every(k=>typeof c[k]==='string'&&c[k].trim()===c[k]&&c[k].length>=20&&c[k].length<=250)||
     new Set(Object.values(c)).size!==keys.length)throw Error('Invalid approved Sofía commercial copy')
+  return c
+}
+
+export async function installSaraCommercialRouting(db) {
+  const c=validateSofiaCommercialCopy(JSON.parse(await readFile(catalogPath,'utf8')))
   await installConstraints(db)
   await installActorBinding(db)
   await db.query(actorProof)

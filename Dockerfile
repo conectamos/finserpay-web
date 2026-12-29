@@ -81,6 +81,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-inbound-recovery.mjs \
   /app/scripts/movil-ai-mfin/sara-observe-performance.mjs \
   /app/scripts/movil-ai-mfin/sara-planner-estimates.mjs \
+  /app/scripts/movil-ai-mfin/sara-natural-conversation.mjs \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \

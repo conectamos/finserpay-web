@@ -8,7 +8,8 @@ import {PGlite} from '@electric-sql/pglite';
 import {createJiti} from 'jiti';
 const root=fileURLToPath(new URL('..',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}});
-const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts');
+const {createCollectionsLiveExecutor,signedCollectionsCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts');
+const {saraNaturalGreetings}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
 const {createCollectionsLiveRuntime,livePath}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts');
 const scope='MCOL-S-'+'1'.repeat(32),revision='OWNER-REV-0001',proof='a'.repeat(64);
 const owner={scopeRef:scope,ownerRevision:revision,proofDigest:proof};
@@ -18,6 +19,30 @@ const now=new Date('2026-12-28T01:00:00.000Z');
 const native={inbound_id:rowIds(1),conversation_id:rowIds(2),conversation_version:1,inbound_at:'2026-12-28T00:59:20.000Z',action_kind:'greeting',
   reply_text:'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?',proof_ref:'OWNER-PROOF-0001',observed_at:'2026-12-28T00:59:40.000Z',valid_until:'2026-12-28T01:01:00.000Z'};
 const hash=v=>createHash('sha256').update(v).digest('hex');
+
+test('natural compound greetings stay with Sara and do not require adaptive learning',async()=>{
+  let row=native;
+  const source={observe:async()=>[row]};
+  const service=learningEnabled=>createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled:true,source,provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  assert.equal(saraNaturalGreetings.length,8);
+  assert.equal(new Set(saraNaturalGreetings).size,8);
+  for(const reply of saraNaturalGreetings){
+    row={...native,reply_text:reply};
+    for(const enabled of [false,true]){
+      const observation=await service(enabled).observe(owner);
+      assert.equal(observation.status,'observed');
+      const {decision}=observation.turns[0];
+      assert.equal(decision.agent,'Sara');
+      assert.equal(decision.type,'public-greeting');
+      assert.equal(decision.message,reply);
+      assert.equal(signedCollectionsCopy(decision.message,'greeting'),'*Sara · FINSER PAY:*\n'+reply);
+    }
+    for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'sales'},{reply_text:reply+' Tu crédito está aprobado.'}]){
+      row={...native,reply_text:reply,...change};
+      assert.equal((await service(true).observe(owner)).status,'blocked');
+    }
+  }
+});
 
 test('only the enabled commercial actor accepts catalog sales copy without financial evidence',async()=>{
   const copy=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json',import.meta.url),'utf8'));
@@ -30,6 +55,7 @@ test('only the enabled commercial actor accepts catalog sales copy without finan
     const {decision}=(await service(true).observe(owner)).turns[0];
     assert.equal(decision.message,message);assert.equal(decision.agent,'Sofía');
     assert.equal(decision.type,'commercial-reply');assert.equal(decision.reason,'phone-purchase-inquiry');
+    assert.equal(signedCollectionsCopy(decision.message,'sales'),'*Sofía · MOVIL AI:*\n'+message);
     for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'handoff'},{action_kind:'payment-help'},
       {reply_text:'El equipo cuesta $1.000.'}]){
       row={...native,action_kind:'sales',reply_text:message,...change};
@@ -126,6 +152,23 @@ test('Sara accepts the public payment and extension replies without a credit sou
   assert.deepEqual(turns.map(turn=>turn.decision.message),replies);
 });
 
+test('an unconfirmed credit lookup accepts only the neutral response without financial evidence',async()=>{
+  const {saraCreditLookupUnverified}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+  assert.equal(saraCreditLookupUnverified,'No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?');
+  assert.doesNotMatch(saraCreditLookupUnverified,/Bre-B|Bancolombia|Efecty|Pagar cuota|https?:\/\//);
+  let row={...native,action_kind:'clarification',reply_text:saraCreditLookupUnverified};
+  const source={observe:async()=>[row],prepareDocument:()=>assert.fail('No document permitted.'),receipt:()=>assert.fail('No receipt lookup permitted.')};
+  const service=createCollectionsLiveExecutor({enabled:true,learningEnabled:true,source,provider:{verifyConnection:()=>assert.fail('Observation cannot call provider.')},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  const observed=await service.observe(owner);
+  assert.equal(observed.status,'observed');
+  assert.equal(observed.turns[0].decision.type,'public-clarification');
+  assert.equal(observed.turns[0].decision.message,saraCreditLookupUnverified);
+  for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'balance'},{action_kind:'document'},{action_kind:'payment-help'}]){
+    row={...native,action_kind:'clarification',reply_text:saraCreditLookupUnverified,...change};
+    assert.equal((await service.observe(owner)).status,'blocked');
+  }
+});
+
 test('public-only executor binds authority, action digest, latest source and native outbox, one beforeSend',async()=>{
   const events=[];let sent=false,started=false,receiptStatus='queued';
   const outboxId=rowIds(12);
@@ -155,6 +198,42 @@ test('public-only executor binds authority, action digest, latest source and nat
   assert.equal(duplicate.status,'accepted');assert.equal(events.length,6);
   const closed=createCollectionsLiveExecutor({enabled:false,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
   assert.equal((await closed.observe(owner)).status,'blocked');
+});
+
+test('resident-only observation telemetry reports healthy empty and oldest unconfirmed turn without identifiers',async()=>{
+  const outcomes=[];
+  const accepted={...native,inbound_at:'2026-12-28T00:59:10.000Z'};
+  const pendingLater={...native,inbound_id:rowIds(3),inbound_at:'2026-12-28T00:59:30.000Z'};
+  const pendingEarlier={...native,inbound_id:rowIds(4),inbound_at:'2026-12-28T00:59:25.000Z'};
+  let rows=[],failed=false,sent=false;
+  const source={
+    async observe(){if(failed)throw Error('Unavailable.');return sent?rows.filter(row=>row.inbound_id!==accepted.inbound_id):rows},
+    async reserve(_owner,row){
+      if(row.inbound_id!==accepted.inbound_id)return null;
+      return {result:'reserved',outbox_id:rowIds(12),lease_token:rowIds(13),contact_key:'573000000000',inbound_at:accepted.inbound_at,inbound_wamid:'wamid.demo',reply_text:accepted.reply_text};
+    },
+    async start(){return true},
+    async finish(){sent=true;return 'accepted'},
+    async receipt(){return {inbound_id:accepted.inbound_id,conversation_id:accepted.conversation_id,outbox_id:rowIds(12),expected_version:1,received_at:accepted.inbound_at,action_kind:'greeting',status:'accepted',occurred_at:now.toISOString(),human_queued:false}}
+  };
+  const provider={async verifyConnection(){},async sendText(payload,beforeSend){await beforeSend();return {providerMessageId:'wamid.outbound',recipient:payload.recipient}}};
+  const service=createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now,
+    onResidentObservation(outcome){outcomes.push(outcome);throw Error('Monitoring sink unavailable.')}});
+  assert.equal((await service.observe(owner)).status,'observed');
+  assert.deepEqual(outcomes,[]);
+  assert.deepEqual(await service.tick(owner),{observed:0,accepted:0,held:0});
+  assert.deepEqual(outcomes.pop(),{healthy:true,pendingCount:0,oldestPendingAt:null});
+  rows=[accepted,pendingLater,pendingEarlier];
+  assert.deepEqual(await service.tick(owner),{observed:3,accepted:1,held:2});
+  assert.deepEqual(outcomes.pop(),{healthy:true,pendingCount:2,oldestPendingAt:Date.parse(pendingEarlier.inbound_at)});
+  assert.deepEqual(outcomes,[]);
+  failed=true;
+  assert.deepEqual(await service.tick(owner),{observed:0,accepted:0,held:1});
+  assert.deepEqual(outcomes.pop(),{healthy:false,pendingCount:0,oldestPendingAt:null});
+  failed=false;rows=[{...pendingLater,reply_text:'Respuesta no autorizada.'}];
+  assert.deepEqual(await service.tick(owner),{observed:0,accepted:0,held:1});
+  assert.deepEqual(outcomes.pop(),{healthy:false,pendingCount:0,oldestPendingAt:null});
+  assert.deepEqual(outcomes,[]);
 });
 
 test('Sara sends one signed WhatsApp document with the three latest official receipts; replay and stale payment cannot send again', async () => {

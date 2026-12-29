@@ -20,16 +20,22 @@ declare global {var __finserCollectionsResident:ResidentState|undefined}
 /** Production server worker, using only FINSER's configured Meta transport.
  * In disabled/shadow mode no client/financial/provider calls are made. */
 export function startCollectionsResidentWorker(
-  getRuntime:()=>Pick<ReturnType<typeof createCollectionsLiveRuntime>,'tick'|'refreshLearning'>=residentCollectionsRuntime,
+  getRuntime:()=>Pick<ReturnType<typeof createCollectionsLiveRuntime>,'tick'|'refreshLearning'>&Partial<Pick<ReturnType<typeof createCollectionsLiveRuntime>,'checkObservationHealth'>>=residentCollectionsRuntime,
   resumePermissions:()=>Promise<unknown>=async()=>(await import('@/lib/finser-native-welcome-permission')).resumeWelcomePermissionGrants({env:process.env}),
 ){
   if(process.env.NODE_ENV!=='production'||process.env.NEXT_PHASE==='phase-production-build'||
     process.env.FINSER_MOVIL_COLLECTIONS_LIVE_ENABLED!=='true'||process.env.FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED!=='true'||
     process.env.FINSER_MOVIL_COLLECTIONS_LIVE_DISPATCHER!=='finser-resident'||globalThis.__finserCollectionsResident)return
   const tick=async()=>{
-    const state=globalThis.__finserCollectionsResident;if(!state||state.running)return
+    const state=globalThis.__finserCollectionsResident;if(!state)return
+    let active:ReturnType<typeof getRuntime>
+    try{active=getRuntime()}catch{if(!state.running)console.warn('[collections-resident] pending; no duplicate send attempted');return}
+    // Check freshness even when a dispatch cycle is still waiting on a
+    // dependency. The watchdog never starts another overlapping cycle.
+    try{active.checkObservationHealth?.()}catch{/* Keep the main cycle independent of monitoring. */}
+    if(state.running)return
     state.running=true
-    try{await getRuntime().tick()}
+    try{await active.tick()}
     catch{console.warn('[collections-resident] pending; no duplicate send attempted')}
     finally{state.running=false}
   }

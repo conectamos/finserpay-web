@@ -1,9 +1,10 @@
 import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto'
 import {Pool,type PoolConfig} from 'pg'
-import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow } from './executor'
+import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
-import {saraPublicRecovery} from './public-copy'
+import {saraCreditLookupUnverified} from './public-copy'
+import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
 import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
@@ -98,6 +99,8 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
  return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
 }
 type FinancialHold='all'|ReadonlySet<string>
+type PendingObservation={pendingCount:number;oldestPendingAt:number|null}
+const oldest=(left:number|null,right:number|null)=>left===null?right:right===null?left:Math.min(left,right)
 type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'
 type NativeQueryStage='connect'|'role'|'role-rejected'|'transaction'|'statement'|'rollback'
 const approvedSqlStates=['57014','55P03','40P01','40001','42501','42P01','42883','25P02','25006','08001','08003','08006','53300','57P01'] as const
@@ -138,7 +141,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     return await query(extensionScan?'extension-observe':'observe',extensionScan?'SELECT * FROM movil_collections_live.observe($1,$2,$3) /* extension-preparation */':'SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as NativeRow[]
   }
   const native={
-    async observe(owner:OwnerContext,financialHold?:FinancialHold,initialRows?:NativeRow[]){
+    async observe(owner:OwnerContext,financialHold?:FinancialHold,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void){
       const rows=initialRows??await observation(owner)
       const prepared:typeof rows=[]
       for(const row of rows){
@@ -148,7 +151,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         try{
           const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
           if(credit.status==='blocked'&&credit.temporary){report('financial-row-unavailable');continue}
-          if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraPublicRecovery});continue}
+          if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraCreditLookupUnverified});continue}
           if(credit.intent!=='balance'){
             const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
             if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
@@ -169,6 +172,19 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           if(!reply)continue
           prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
         }catch{report('financial-row-unavailable')}
+      }
+      // For the initial resident discovery only, account for eligible native
+      // rows withheld during preparation without retaining customer data.
+      if(reportExcluded){
+        const preparedIds=new Set(prepared.map(row=>row.inbound_id))
+        let pendingCount=0,oldestPendingAt:number|null=null
+        for(const row of rows){
+          if(preparedIds.has(row.inbound_id))continue
+          pendingCount++
+          const at=row.inbound_at instanceof Date?row.inbound_at.getTime():Date.parse(row.inbound_at)
+          if(Number.isFinite(at))oldestPendingAt=oldest(oldestPendingAt,at)
+        }
+        reportExcluded({pendingCount,oldestPendingAt})
       }
       return prepared
     },
@@ -215,6 +231,18 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
+  const residentEnabled=()=>env[prefix+'ENABLED']==='true'&&internallyOwned()
+  const observationHealth=createResidentHealth({clock:()=>clock().getTime()})
+  function checkObservationHealth(){
+    if(residentEnabled()){observationHealth.enable();observationHealth.check()}
+    else observationHealth.disable()
+  }
+  const unavailableCycle=()=>{
+    const counts={observed:0,accepted:0,held:1}
+    if(residentEnabled())observationHealth.record({...counts,healthy:false,pendingCount:0,oldestPendingAt:null})
+    else observationHealth.disable()
+    return counts
+  }
   const learningEnabled=env[prefix+'LEARNING_ENABLED']==='true'
   const commercialEnabled=env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true'
   let learningInFlight:Promise<boolean>|null=null
@@ -269,7 +297,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     const mode=dispatch?'live':state?.mode==='shadow'?'shadow':'off',ownerLabel=state?.mode==='live'&&match?'movil-exclusive-confirmed':'diana-or-native',dispatcher=dispatch?'finser-resident':'none'
     return{state,at,heartbeat:heartbeat&&Number.isFinite(heartbeat.getTime())?heartbeat.toISOString():null,mode,ownerLabel,dispatcher,dispatch,identity,match,documents,rollback,welcome,providerVerified}
   }
-  return{async refreshLearning(){
+  return{checkObservationHealth,observationHealth:()=>observationHealth.snapshot(),async refreshLearning(){
     if(!learningEnabled||env[prefix+'ENABLED']!=='true'||!internallyOwned())return false
     if(learningInFlight)return learningInFlight
     const {config,residentSource}=initSource()
@@ -277,18 +305,19 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       .then(admitted=>!!admitted&&ref(admitted.owner_revision)&&hex(admitted.proof_digest))
     try{return await learningInFlight}finally{learningInFlight=null}
   },async tick(){
-    if(env[prefix+'ENABLED']!=='true'||!internallyOwned())return{observed:0,accepted:0,held:0}
+    checkObservationHealth()
+    if(!residentEnabled())return{observed:0,accepted:0,held:0}
     // Admission is local and authoritative. Shadow/idle passes must not
     // consume Meta API calls. The executor verifies the provider immediately
     // before each actual reservation, and the transport revalidates on send.
     let stage:ResidentFailureStage='runtime-init-unavailable'
     try{
-      const {config,executor,residentSource,residentProvider}=init()
+      const {config,residentSource,residentProvider}=init()
       stage='owner-admission-unavailable'
       const owner=await residentSource.residentAdmit(config.scopeRef)
       if(!owner||!ref(owner.owner_revision)||!hex(owner.proof_digest)){
         reportResidentStage('owner-admission-denied')
-        return{observed:0,accepted:0,held:1}
+        return unavailableCycle()
       }
       const context={scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest}
       // Extension preparation may fail independently of ordinary customer replies.
@@ -305,20 +334,28 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         if(financialHold)reportResidentStage('extension-scan-unavailable')
       }
       stage='dispatch-cycle-unavailable'
-      if(financialHold||initialRows){
-        const guardedSource={...residentSource,observe:(owner:OwnerContext)=>{
-          // Only the initial discovery uses this cycle's feed; dispatch always
-          // takes a fresh observation before reservation and send.
-          const rows=initialRows;initialRows=undefined
-          return residentSource.observe(owner,financialHold,rows)
-        }}
-        const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
-        return await guardedExecutor.tick(context)
-      }
-      return await executor.tick(context)
+      const cycle:{outcome:ResidentObservationOutcome|null;excluded:PendingObservation}={outcome:null,excluded:{pendingCount:0,oldestPendingAt:null}}
+      let discovering=true
+      const guardedSource={...residentSource,observe:(owner:OwnerContext)=>{
+        // Only the initial discovery uses this cycle's feed and health counts;
+        // dispatch always takes a fresh observation before reservation and send.
+        const rows=initialRows;initialRows=undefined
+        const reportExcluded=discovering?(pending:PendingObservation)=>{cycle.excluded=pending}:undefined
+        discovering=false
+        return residentSource.observe(owner,financialHold,rows,reportExcluded)
+      }}
+      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
+        onResidentObservation:outcome=>{cycle.outcome=outcome}})
+      const counts=await guardedExecutor.tick(context)
+      const outcome=cycle.outcome
+      if(residentEnabled())observationHealth.record({...counts,healthy:outcome?.healthy===true,
+        pendingCount:outcome?.healthy?outcome.pendingCount+cycle.excluded.pendingCount:0,
+        oldestPendingAt:outcome?.healthy?oldest(outcome.oldestPendingAt,cycle.excluded.oldestPendingAt):null})
+      else observationHealth.disable()
+      return counts
     }catch{
       reportResidentStage(stage)
-      return{observed:0,accepted:0,held:1}
+      return unavailableCycle()
     }
   },async POST(request:Request){
     if(env[prefix+'ENABLED']!=='true')return blocked()

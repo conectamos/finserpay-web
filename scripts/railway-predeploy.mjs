@@ -1,3 +1,10 @@
+// Natural-language and commercial handoff are a separate exact release.
+if (process.env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT) {
+  const { upgradeSaraNaturalConversation } = await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraNaturalConversation(process.env);
+  process.exit(0);
+}
+
 // Install only the explicitly approved resident recovery changes.
 if (process.env.FINSER_SARA_RECOVERY_RELEASE_COMMIT) {
   const { upgradeSaraRecovery } = await import('./movil-ai-mfin/install-collections-live.mjs');

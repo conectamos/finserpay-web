@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 
@@ -20,6 +20,7 @@ type SendBase={recipient:string;attemptId:string;replyToId:string;lastInboundAt:
 export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>}
 export type ObserveResult={status:'observed';turns:{authority:Authority;decision:PublicDecision;receivedAt:string}[]}
 export type LiveResult=ObserveResult|{status:'blocked'|'duplicate'|'uncertain'|'accepted'|'delivered'|'read'|'failed';reason?:string;receipt?:{claimRef:string;receiptRef:string;inboundRef:string;actionDigest:string;occurredAt:string;delivery:string;humanQueued:boolean}}
+export type ResidentObservationOutcome={healthy:boolean;pendingCount:number;oldestPendingAt:number|null}
 
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const wamid=/^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/
@@ -43,9 +44,9 @@ const decisionType:Record<PublicKind,{type:PublicDecision['type'];reason:string}
 }
 const publicReplies:Record<PublicKind,readonly string[]>={
   sales:Object.values(sofiaCommercialCopy),
-  greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?'],
+  greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?',...saraNaturalGreetings],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
-  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
+  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
   'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.'],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
@@ -113,8 +114,11 @@ function reportHeld(stage:string){
   nextDiagnostic=Date.now()+60000
   console.warn('[collections-resident] held',stage)
 }
-export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date}){
+export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date;onResidentObservation?:(outcome:ResidentObservationOutcome)=>void}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(v=>v===0))throw Error('Invalid live reference key.')
+  function reportObservation(outcome:ResidentObservationOutcome){
+    try{input.onResidentObservation?.(outcome)}catch{/* Supervision cannot interrupt dispatch. */}
+  }
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
   function project(owner:OwnerContext,row:NativeRow,at:Date){
@@ -198,15 +202,25 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
      * by this same executor. HTTP callers cannot forge this internal claim. */
     async tick(owner:OwnerContext){
       const observation=await this.observe(owner)
-      if(observation.status!=='observed'){reportHeld(observation.reason??'observe');return {observed:0,accepted:0,held:1}}
-      let accepted=0,held=0
-      for(const {authority,decision} of observation.turns){
+      if(observation.status!=='observed'){
+        reportHeld(observation.reason??'observe')
+        reportObservation({healthy:false,pendingCount:0,oldestPendingAt:null})
+        return {observed:0,accepted:0,held:1}
+      }
+      let accepted=0,held=0,oldestPendingAt:number|null=null
+      for(const {authority,decision,receivedAt} of observation.turns){
         const claim:Claim={scopeRef:owner.scopeRef,ownerRevision:owner.ownerRevision,proofDigest:owner.proofDigest,proofRef:authority.proofRef,conversationRef:authority.conversationRef,inboundRef:authority.inboundRef,
           eventDigest:authority.eventDigest,actionKind:decision.type==='human-review'?'handoff':decision.type==='offer-official-document'?'document':'reply',actionDigest:hash(JSON.stringify(decision)),claimedAt:now().toISOString(),claimRef:opaque(owner,'claim',authority.inboundRef)}
         const result=await this.dispatch(owner,claim,decision)
         if(result.status==='accepted'||result.status==='delivered'||result.status==='read')accepted++
-        else {held++;reportHeld(result.status==='blocked'?result.reason??'blocked':result.status)}
+        else {
+          held++
+          const pendingAt=Date.parse(receivedAt)
+          if(Number.isFinite(pendingAt))oldestPendingAt=oldestPendingAt===null?pendingAt:Math.min(oldestPendingAt,pendingAt)
+          reportHeld(result.status==='blocked'?result.reason??'blocked':result.status)
+        }
       }
+      reportObservation({healthy:true,pendingCount:held,oldestPendingAt})
       return{observed:observation.turns.length,accepted,held}
     },
     async receipt(owner:OwnerContext,claim:Claim):Promise<LiveResult>{

@@ -57,10 +57,17 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
  const modeCopy=enabled?'copy-v1':null
  const greeting=catalog.find(item=>item.kind==='greeting')
  const reply=commercial?sofiaCopy.askModeIphone13:enabled?greeting.alternative:greeting.baseline
- const financialTurn={...turn,inbound_id:uuid(11),conversation_id:uuid(12),action_kind:'balance',reply_text:''}
+ const financialTurn={...turn,inbound_id:uuid(11),conversation_id:uuid(12),action_kind:'balance',reply_text:'',
+   ...(options.financialAgeMilliseconds?{inbound_at:new Date(now-options.financialAgeMilliseconds)}:{})}
  const pool=(config)=>({async connect(){
    if(config.user==='movil_collections_identity_reader'){
      holderReads++
+     if(options.holderNoMatch)return {async query(sql){
+       if(sql.startsWith('SELECT session_user'))return {rows:[{login:config.user,role:config.user,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
+       if(sql.includes('movil_collections_identity.read_bundle'))return {rows:[{bundle:null,source_digest:null}]}
+       if(sql==='BEGIN READ ONLY'||sql==='COMMIT'||sql==='ROLLBACK')return {rows:[]}
+       assert.fail('unexpected identity operation')
+     },release(){}}
      throw Error('sensitive simulated holder error')
    }
    if(options.connectFailure)throw Object.assign(Error('sensitive simulated connect error'),{code:'08006'})
@@ -98,25 +105,31 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
          return {rows:[{owner_revision:revision,proof_digest:proof}]}
        case 'observe':{
          assert.equal(tx.mode,modeCopy)
+         if(options.observationFailure)throw Object.assign(Error('sensitive simulated observe error'),{code:'57014'})
          if(sql.includes('/* extension-preparation */')){
            tx.extensionScan=true
            if(options.extensionFailure)throw Object.assign(Error('sensitive simulated extension error'),{code:'57014'})
          }
+         if(options.financialOnly)return {rows:sent?[]:[financialTurn]}
          const changed=options.changeAfterExtension&&!tx.extensionScan
-         const rows=sent?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:changed?'¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?':reply}]
+         const rows=sent||options.empty?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:changed?'¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?':reply}]
          return {rows:options.financialRow?[financialTurn,...rows]:rows}
        }
-       case 'reserve':assert.equal(tx.mode,modeCopy);assert.equal(args[3],turn.inbound_id);return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:turn.inbound_at,inbound_wamid:'wamid.lab',reply_text:reply}]}
+       case 'reserve':{
+         const source=options.financialOnly?financialTurn:turn
+         assert.equal(tx.mode,modeCopy);assert.equal(args[3],source.inbound_id)
+         return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:source.inbound_at,inbound_wamid:'wamid.lab',reply_text:options.financialOnly?args[8]:reply}]}
+       }
        case 'start_send':assert.equal(tx.mode,modeCopy);return {rows:[{started:true}]}
        case 'finish_send':assert.equal(tx.mode,null);sent=true;return {rows:[{state:'accepted'}]}
-       case 'read_receipt':assert.equal(tx.mode,null);return {rows:[{...turn,outbox_id:uuid(3),occurred_at:now,status:'accepted'}]}
+       case 'read_receipt':assert.equal(tx.mode,null);return {rows:[{...(options.financialOnly?financialTurn:turn),outbox_id:uuid(3),occurred_at:now,status:'accepted'}]}
        default:assert.fail('unexpected data operation')
      }
    },release(){assert.ok(tx.completed)}}
  }})
  const env=environment(enabled)
  if(commercial)env[prefix+'SOFIA_COMMERCIAL_ENABLED']='true'
- if(options.financialRow||options.extensions){
+ if(options.financialRow||options.financialOnly||options.extensions){
    const identity='FINSER_MOVIL_COLLECTIONS_IDENTITY_'
    const identityRole='movil_collections_identity_reader'
    Object.assign(env,{[prefix+'PUBLIC_ONLY']:'false',[prefix+'FINANCIAL_ENABLED']:'true',
@@ -130,8 +143,8 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
    return {verifyConnection:async()=>{},sendText:async(input,start)=>{
      await start();messages.push(input.text);return {providerMessageId:'wamid.synth',recipient:input.recipient}
    }}
- },pool,()=>now)
- return {runtime,txs,messages,providers:()=>providers,holderReads:()=>holderReads,reply}
+ },pool,options.clock??(()=>now))
+ return {runtime,txs,messages,providers:()=>providers,holderReads:()=>holderReads,reply,env}
 }
 
 test('baseline runtime does no review work, and no custom SQL setting appears on dispatch',async()=>{
@@ -141,6 +154,65 @@ test('baseline runtime does no review work, and no custom SQL setting appears on
  assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
  assert.ok(f.txs.every(tx=>tx.mode===null))
+})
+
+test('the resident distinguishes successful empty observations from an admission or feed failure',async t=>{
+ const warnings=[]
+ t.mock.method(console,'warn',(...args)=>warnings.push(args[1]))
+ let at=+now
+ const live=lab(false,undefined,false,{empty:true,clock:()=>new Date(at)})
+ assert.deepEqual(await live.runtime.tick(),{observed:0,accepted:0,held:0})
+ at+=20_000
+ assert.equal(live.runtime.observationHealth().lastHealthyAgeMs,20_000)
+ assert.deepEqual(await live.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.equal(live.runtime.observationHealth().lastHealthyAgeMs,0)
+ assert.equal(live.runtime.observationHealth().consecutiveFailures,0)
+ at+=29_999;live.runtime.checkObservationHealth()
+ assert.ok(!warnings.includes('observation-stalled'))
+ at++;live.runtime.checkObservationHealth();live.runtime.checkObservationHealth()
+ assert.equal(warnings.filter(stage=>stage==='observation-stalled').length,1)
+ assert.deepEqual(await live.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.ok(warnings.includes('observation-recovered'))
+ for(const unavailable of [{denyOwner:true},{observationFailure:true}]){
+   const failing=lab(false,undefined,false,{...unavailable,clock:()=>new Date(at)})
+   assert.deepEqual(await failing.runtime.tick(),{observed:0,accepted:0,held:1})
+   assert.equal(failing.runtime.observationHealth().lastHealthyAgeMs,null)
+   assert.equal(failing.runtime.observationHealth().consecutiveFailures,1)
+ }
+ live.env[prefix+'RESIDENT_ENABLED']='false'
+ live.runtime.checkObservationHealth()
+ assert.equal(live.runtime.observationHealth().enabled,false)
+ assert.equal(live.runtime.observationHealth().lastHealthyAgeMs,null)
+})
+
+test('a completed lookup that cannot verify a credit sends the neutral reply once without payment instructions',async t=>{
+ t.mock.method(console,'warn',()=>{})
+ const f=lab(false,undefined,false,{financialOnly:true,holderNoMatch:true})
+ const {saraCreditLookupUnverified}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+saraCreditLookupUnverified])
+ assert.doesNotMatch(f.messages[0],/efecty|bancolombia|bre-b|https?:\/\/|medio de pago/i)
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
+})
+
+test('a temporary credit read failure stays unsent and contributes only aggregate aged-pending evidence',async t=>{
+ const warnings=[]
+ t.mock.method(console,'warn',(...args)=>warnings.push(args))
+ let at=+now
+ const f=lab(false,undefined,false,{financialOnly:true,financialAgeMilliseconds:130_000,clock:()=>new Date(at)})
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.equal(f.runtime.observationHealth().pendingCount,1)
+ assert.equal(f.runtime.observationHealth().oldestPendingAgeMs,130_000)
+ at+=30_000
+ // The excluded financial row is observed again, without creating a reply.
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.equal(f.messages.length,0)
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,0)
+ const aged=warnings.find(args=>args[1]==='aged-pending')
+ assert.equal(aged?.[2].pendingCount,1)
+ assert.equal(aged?.[2].oldestPendingAgeMs,160_000)
+ assert.doesNotMatch(JSON.stringify(aged),/sensitive|wamid|5730|00000000-0000/)
 })
 
 test('an unavailable extension scan holds financial rows and still sends an ordinary greeting once',async t=>{
@@ -337,6 +409,30 @@ test('resident retries a pending daily review after five minutes and a confirmed
  startCollectionsResidentWorker(()=>runtime);await settle()
  timers[4].run();await settle()
  assert.deepEqual(timers.map(timer=>timer.ms),[1000,5*60_000,5*60_000,30*60_000,30*60_000,1000]);assert.equal(reviews,4)
+})
+
+test('the scheduled watchdog still checks while a resident dispatch is in flight without launching another dispatch',async t=>{
+ const {startCollectionsResidentWorker}=await jiti.import('../lib/integraciones/movil-ai/collections-live/resident.ts')
+ const settings={NODE_ENV:'production',NEXT_PHASE:'',...environment(false),DAPTA_BIENVENIDA_ENABLED:'false'}
+ const original=Object.fromEntries(Object.keys(settings).map(key=>[key,process.env[key]]))
+ const priorState=globalThis.__finserCollectionsResident
+ Object.assign(process.env,settings);delete globalThis.__finserCollectionsResident
+ t.after(()=>{
+   for(const [key,value] of Object.entries(original))if(value===undefined)delete process.env[key];else process.env[key]=value
+   if(priorState)globalThis.__finserCollectionsResident=priorState;else delete globalThis.__finserCollectionsResident
+ })
+ const timers=[]
+ t.mock.method(globalThis,'setInterval',(run,ms)=>{const timer={ms,run,unref(){}};timers.push(timer);return timer})
+ let ticks=0,checks=0,release
+ const pending=new Promise(resolve=>{release=resolve})
+ const runtime={checkObservationHealth(){checks++},async tick(){ticks++;if(ticks===1)await pending;return {observed:0,accepted:0,held:0}},async refreshLearning(){return false}}
+ startCollectionsResidentWorker(()=>runtime)
+ assert.equal(checks,1);assert.equal(ticks,1)
+ timers[0].run();timers[0].run()
+ assert.equal(checks,3);assert.equal(ticks,1)
+ release();await new Promise(resolve=>setImmediate(resolve))
+ timers[0].run();await new Promise(resolve=>setImmediate(resolve))
+ assert.equal(checks,4);assert.equal(ticks,2)
 })
 
 test('welcome permission recovery uses a dedicated 20-second clock and never overlaps dispatch, itself or a new worker',async t=>{

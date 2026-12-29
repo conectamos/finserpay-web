@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -41,4 +41,21 @@ test("Sara recovery predeploy requires an exact live resident release and offici
   ]) {
     assert.throws(() => validateSaraRecoveryRelease({ ...approved, ...change }), /sara_recovery_release/);
   }
+});
+
+test("Natural dialogue release requires its own exact selector and existing commercial authority", () => {
+  const { FINSER_SARA_RECOVERY_RELEASE_COMMIT: _recovery, ...base } = approved;
+  const natural = { ...base, FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: exact,
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "true" };
+  assert.doesNotThrow(() => validateSaraNaturalConversationRelease(natural));
+  for (const change of [
+    { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "b".repeat(40) },
+    { FINSER_SARA_RECOVERY_RELEASE_COMMIT: exact },
+    { FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID: "11111111-1111-4111-8111-111111111111" },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED: "false" },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT: exact },
+    { FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT: exact },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED: "false" },
+    { WHATSAPP_ATTENTION_SEND_ENABLED: "false" },
+  ]) assert.throws(() => validateSaraNaturalConversationRelease({ ...natural, ...change }));
 });

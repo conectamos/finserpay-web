@@ -11,6 +11,8 @@ export const saraPaymentHelp = [
 
 export const saraPublicRecovery = 'No pude verificar la titularidad desde este WhatsApp. Puedo orientarte con los pagos y las prórrogas. Para consultar los datos de un crédito o aplicar una prórroga necesito una autorización vigente del titular.\n\n' + saraPaymentHelp
 
+export const saraCreditLookupUnverified = 'No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'
+
 export const saraGeneralExtension = 'Las prórrogas de FINSER PAY son de uno o dos días a partir del vencimiento original de la cuota, siempre que el crédito cumpla las condiciones. Si quieres solicitarla, dime que deseas una prórroga y revisamos.'
 
 export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?'
@@ -18,3 +20,16 @@ export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos
 export const saraPublicMenu = 'Ya tengo la cédula que compartiste. Puedes pagar o revisar las opciones de autogestión.'
 
 export const saraPublicContinue = 'Puedo orientarte con los pagos y las prórrogas. Para consultar un crédito o aplicar una prórroga necesito una autorización vigente del titular. Los recibos se envían al WhatsApp principal.'
+
+// These greetings invite a natural conversation. The SQL classifier chooses
+// the greeting from the received words without guessing a local time of day.
+export const saraNaturalGreetings = [
+  '¡Hola! 😊 ¿En qué puedo ayudarte hoy?',
+  '¡Buenos días! 😊 ¿En qué puedo ayudarte hoy?',
+  '¡Buenas tardes! 😊 ¿En qué puedo ayudarte hoy?',
+  '¡Buenas noches! 😊 ¿En qué puedo ayudarte hoy?',
+  '¡Hola! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?',
+  '¡Buenos días! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?',
+  '¡Buenas tardes! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?',
+  '¡Buenas noches! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?',
+] as const

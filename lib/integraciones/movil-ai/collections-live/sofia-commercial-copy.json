@@ -5,6 +5,10 @@
   "askCapacity": "¿Qué capacidad de almacenamiento prefieres para ese modelo?",
   "askCondition": "¿Lo prefieres nuevo, de exhibición o CPO?",
   "askVariant": "¿Qué versión exacta del iPhone y qué capacidad te interesan?",
-  "priceUnavailable": "Por ahora no tengo un precio confirmado para esa referencia y modalidad."
+  "priceUnavailable": "Por ahora no tengo un precio confirmado para esa referencia y modalidad.",
+  "contactNeiva": "¡Claro! Te ayudo con el vendedor de Neiva. ¿Buscas comprar un equipo o contactar al vendedor que ya te atendió?",
+  "contactSeller": "¡Claro! Te ayudo con el contacto del vendedor. ¿Buscas comprar un equipo o contactar al vendedor que ya te atendió?",
+  "contactCity": "¡Claro! Te ayudo con el contacto de ventas. ¿En qué ciudad estás?",
+  "contactPriorSeller": "Entiendo. ¿Recuerdas el nombre del vendedor o el punto de venta donde te atendieron? Así podemos ubicar el contacto correcto."
 }
 

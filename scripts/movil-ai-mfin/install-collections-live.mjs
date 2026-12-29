@@ -398,6 +398,39 @@ export async function upgradeSaraRecovery(env=process.env) {
  }finally{await db.end()}
 }
 
+export function validateSaraNaturalConversationRelease(env) {
+ if(env.FINSER_SARA_RECOVERY_RELEASE_COMMIT || env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID ||
+    env[prefix+'SOFIA_COMMERCIAL_ENABLED']!=='true')throw fail('sara_natural_conversation_release');
+ validateSaraRecoveryRelease({...env,
+   FINSER_SARA_RECOVERY_RELEASE_COMMIT:env.FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT});
+}
+
+/** Install only the reviewed dialogue behavior, keeping the recovered planner. */
+export async function upgradeSaraNaturalConversation(env=process.env) {
+ validateSaraNaturalConversationRelease(env);
+ const owner=new URL(env.DATABASE_URL);
+ const cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try {
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_natural_conversation',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query("SET LOCAL jit=off");
+    const {installSaraNaturalConversation}=await import('./sara-natural-conversation.mjs');
+    await installSaraNaturalConversation(db);
+   });
+  });
+  console.log('sara-natural-conversation verified');
+ }finally{await db.end()}
+}
+
 async function upgradeSupport(db,candidate,base){
  const identity=(await readFile(new URL('../setup-movil-collections-identity-read.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
  function extract(name,src=base){
