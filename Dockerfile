@@ -83,6 +83,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-planner-estimates.mjs \
   /app/scripts/movil-ai-mfin/sara-natural-conversation.mjs \
   /app/scripts/movil-ai-mfin/sara-birthyear-auth.mjs \
+  /app/scripts/movil-ai-mfin/sara-payoff-context.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \

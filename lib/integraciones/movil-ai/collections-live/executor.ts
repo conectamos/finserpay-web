@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import {saraEconomicVariant} from './sara-economic-model'
@@ -49,7 +49,7 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?',...saraNaturalGreetings],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
   clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
-  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.'],
+  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',...Object.values(saraPayoffGuidance)],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']

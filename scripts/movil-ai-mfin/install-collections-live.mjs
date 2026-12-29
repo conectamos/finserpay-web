@@ -493,6 +493,49 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
  }finally{await db.end()}
 }
 
+export function validateSaraPayoffContextRelease(env){
+ const pin=env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||
+    env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT||env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED!=='true')throw fail('sara_payoff_context_release');
+ validateSaraBirthyearRelease({...env,FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT:'',FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT:pin});
+}
+
+/** Preserve all installed identity and conversational boundaries while repairing payoff dialogue. */
+export async function upgradeSaraPayoffContext(env=process.env){
+ validateSaraPayoffContextRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_payoff_context',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    const retry=await import('./voice-owner-retry.mjs');
+    const economic=await import('./sara-economic-model.mjs');
+    const birthyear=await import('./sara-birthyear-auth.mjs');
+    await verifyVoiceOwnerRetryBoundary(db);
+    await retry.verifyRetrySchema(db);
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    const {installSaraPayoffContext}=await import('./sara-payoff-context.mjs');
+    await installSaraPayoffContext(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await retry.verifyRetrySchema(db);
+    await verifyVoiceOwnerRetryBoundary(db);
+   });
+  });
+  console.log('sara payoff context verified');
+ }finally{await db.end()}
+}
+
 function voiceRelease(env,active){
  const sha=env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT;
  const recipient=env.FINSER_MOVIL_AUDIO_TEST_RECIPIENT,expiresAt=env.FINSER_MOVIL_AUDIO_TEST_EXPIRES_AT;

@@ -9,7 +9,8 @@ import {createJiti} from 'jiti';
 const root=fileURLToPath(new URL('..',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}});
 const {createCollectionsLiveExecutor,signedCollectionsCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts');
-const {saraNaturalGreetings}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+const {saraNaturalGreetings,saraPayoffGuidance}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+const {createSaraDaptaModel,saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts');
 const {createCollectionsLiveRuntime,livePath}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts');
 const scope='MCOL-S-'+'1'.repeat(32),revision='OWNER-REV-0001',proof='a'.repeat(64);
 const owner={scopeRef:scope,ownerRevision:revision,proofDigest:proof};
@@ -40,6 +41,37 @@ test('natural compound greetings stay with Sara and do not require adaptive lear
     for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'sales'},{reply_text:reply+' Tu crédito está aprobado.'}]){
       row={...native,reply_text:reply,...change};
       assert.equal((await service(true).observe(owner)).status,'blocked');
+    }
+  }
+});
+
+test('payoff guidance and IMEI context request the titular document without model or financial authority',async()=>{
+  const {saraPayoffGuidance:sqlGuidance}=await import('../scripts/movil-ai-mfin/sara-payoff-context.mjs');
+  assert.deepEqual(saraPayoffGuidance,sqlGuidance);
+  let row;
+  const source={observe:async()=>[row],prepareDocument:()=>assert.fail('No document permitted.')};
+  const service=createCollectionsLiveExecutor({enabled:true,learningEnabled:true,daptaEnabled:true,modelEnabled:true,commercialEnabled:true,source,
+    provider:{verifyConnection:()=>assert.fail('Observation cannot call provider.')},referenceKey:Buffer.alloc(32,4),clock:()=>now});
+  const model=createSaraDaptaModel({enabled:true,dailyCredits:500,flowUrl:'https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion?x-api-key=Il1GJ-'+'A'.repeat(38),
+    query:async()=>assert.fail('No Dapta budget should be requested.'),fetchImpl:async()=>assert.fail('No Dapta request permitted.')});
+  assert.ok(model);
+  assert.equal(new Set(Object.values(saraPayoffGuidance)).size,4);
+  for(const reply of Object.values(saraPayoffGuidance)){
+    row={...native,action_kind:'request-document',reply_text:reply};
+    const result=await service.observe(owner);
+    assert.equal(result.status,'observed');
+    assert.equal(result.turns[0].decision.type,'request-document');
+    assert.equal(result.turns[0].decision.agent,'Sara');
+    assert.equal(result.turns[0].decision.message,reply);
+    assert.equal(signedCollectionsCopy(reply,'request-document'),'*Sara · FINSER PAY:*\n'+reply);
+    assert.equal(saraDaptaCandidate(row),false);
+    assert.equal(await model.prepare(owner,row),false);
+    assert.doesNotMatch(reply,/\d{5,}|\$|aprobado|pago confirmado/);
+    for(const change of [{source_digest:proof},{document_digest:proof},{action_kind:'clarification'},
+      {action_kind:'balance'},{action_kind:'sales'},{reply_text:reply+' Tu saldo es $1.'}]){
+      row={...native,action_kind:'request-document',reply_text:reply,...change};
+      assert.equal((await service.observe(owner)).status,'blocked');
+      assert.equal(saraDaptaCandidate(row),false);
     }
   }
 });

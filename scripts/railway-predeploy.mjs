@@ -3,6 +3,13 @@
 const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
 const exactPerformanceRelease = performanceCommit && performanceCommit === process.env.RAILWAY_GIT_COMMIT_SHA;
 
+if (process.env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT &&
+    process.env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  const {upgradeSaraPayoffContext}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraPayoffContext(process.env);
+  process.exit(0);
+}
+
 // A separately pinned verification rollout cannot run a historical installer.
 if (process.env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT &&
     process.env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT === process.env.RAILWAY_GIT_COMMIT_SHA) {
@@ -108,6 +115,9 @@ if (scoreRangeCommit !== undefined) {
 }
 
 // Natural-language and commercial handoff are a separate exact release.
+if (process.env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT) {
+  throw new Error('FINSER_SARA_PAYOFF_CONTEXT_RELEASE_MISMATCH');
+}
 if (process.env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT) {
   throw new Error('FINSER_SARA_BIRTHYEAR_RELEASE_MISMATCH');
 }

@@ -13,6 +13,13 @@ export const saraPublicRecovery = 'No pude verificar la titularidad desde este W
 
 export const saraCreditLookupUnverified = 'Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
 
+export const saraPayoffGuidance = {
+  request: 'Claro, te ayudo a revisar el valor para cancelar la deuda. Compárteme el número de cédula del titular del crédito.',
+  device: 'Gracias por compartir el IMEI. Para revisar la liquidación necesito la cédula del titular.',
+  followUp: 'Con gusto, te ayudo a encontrar la solución. Estoy pendiente de la cédula del titular para revisar la liquidación.',
+  secondDevice: 'Recibí el segundo IMEI. Con la cédula del titular revisamos los créditos y el valor para liquidarlos.',
+} as const
+
 export const saraBirthyearOffer = 'Para ayudarte con esa consulta desde este WhatsApp, podemos validar tu identidad. Pulsa VALIDAR IDENTIDAD para continuar.'
 export const saraBirthyearPrompt = 'Escribe tu año de nacimiento con cuatro dígitos para continuar.'
 export const saraBirthyearRetry = 'No pude validar tu acceso. Revisa el año e inténtalo nuevamente.'
