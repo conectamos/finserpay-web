@@ -1,6 +1,12 @@
+// Only the exact code-only pin selects the read-only checks below. They
+// reject competing pins and never replay previous Dapta or voice installers.
+const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
+const exactPerformanceRelease = performanceCommit && performanceCommit === process.env.RAILWAY_GIT_COMMIT_SHA;
+
 // Exact Dapta release: dormant installation and same-code activation are
 // independent of historical voice retries and financial installations.
-if (process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT || process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE) {
+if (!exactPerformanceRelease &&
+    (process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT || process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE)) {
   const {installSaraDaptaRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
   await installSaraDaptaRelease(process.env);
   process.exit(0);
@@ -9,11 +15,7 @@ if (process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT || process.env.FINSER_MOV
 // Owner-only exact second-note release. Installation keeps the prospective
 // authority empty. After the private engine is upgraded, a separately signed
 // short Spanish fixture must prove the stronger engine before activation.
-// An exact performance release validates the installed state below, including
-// rejecting competing pins. A previous voice retry must not run its installer.
-const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
-if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT &&
-    !(performanceCommit && performanceCommit === process.env.RAILWAY_GIT_COMMIT_SHA)) {
+if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT && !exactPerformanceRelease) {
   const {normalizeVoiceRetryRelease,verifyVoiceOwnerRetryRelease,applyVoiceOwnerRetryRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
   const {verifyAudioTranscriber,verifyAudioTranscriberQuality}=await import('./movil-ai-mfin/verify-audio-transcriber.mjs');
   const env=process.env,phase=env.FINSER_MOVIL_AUDIO_RETRY_PHASE;

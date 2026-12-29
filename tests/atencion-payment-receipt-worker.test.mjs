@@ -25,7 +25,8 @@ async function fixture(t, settings = {}) {
     CREATE TABLE "AttentionMetaBinding"(id uuid,"conversationId" uuid,"phoneNumberId" text,"wabaId" text,"contactId" text);
     CREATE TABLE "AttentionMetaOutbox"(id uuid,"conversationId" uuid,status text);
     CREATE TABLE "AttentionAudit"(id bigserial PRIMARY KEY,"conversationId" uuid,"actorKind" text,"actorKey" text,action text,metadata jsonb);
-    CREATE TABLE "AttentionMetaDelivery"(id uuid DEFAULT gen_random_uuid(),"phoneNumberId" text,"wabaId" text,wamid text,recipient text,status text,"eventAt" timestamptz,"requestId" uuid);
+    CREATE TABLE "AttentionMetaDelivery"(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),"phoneNumberId" text,"wabaId" text,wamid text,recipient text,status text,"eventAt" timestamptz,"requestId" uuid,
+      UNIQUE("phoneNumberId",wamid,status,"eventAt"));
     CREATE TABLE "Credito"(id int PRIMARY KEY,folio text,"clienteNombre" text,"clienteDocumento" text,"clienteTipoDocumento" text DEFAULT 'CC',"clienteTelefono" text,
       estado text DEFAULT 'ACTIVO',"montoCredito" numeric DEFAULT 400,"valorCuota" numeric DEFAULT 100,"plazoMeses" int DEFAULT 4,"frecuenciaPago" text DEFAULT 'QUINCENAL',
       "fechaPrimerPago" timestamp DEFAULT '2026-12-02 12:00:00',"fechaProximoPago" timestamp,"pazYSalvoEmitidoAt" timestamp,"planCapitalVigente" jsonb);
@@ -88,6 +89,50 @@ async function fixture(t, settings = {}) {
     setClock: value => { clock = new Date(value); },
     ackFailureWithCallback: () => { failAck = true; rollbackCallback = async () => delivery((await outboxes())[0]); } };
 }
+
+test("receipt polling limits the oldest unmatched events after scoped, duplicate-safe matching without spilling", async t => {
+  const f = await fixture(t, { payments: 2 });
+  await f.button();
+  await f.run();
+  await f.run();
+  const poll = f.queries.find(sql => sql.includes('"AttentionMetaDelivery"') && sql.includes('"AttentionPaymentReceiptOutbox"'));
+  assert.ok(poll);
+  const [a, b] = await f.outboxes();
+  const scopeValues = [scope.phoneNumberId, scope.wabaId, contactId];
+  const reference = `SELECT d.wamid AS id,d.recipient,d.status,d."eventAt" AS timestamp,d."requestId",d."phoneNumberId",d."wabaId"
+    FROM "AttentionMetaDelivery" d JOIN "AttentionPaymentReceiptOutbox" o ON o."phoneNumberId"=d."phoneNumberId" AND o."wabaId"=d."wabaId"
+      AND (o.wamid=d.wamid OR o.id=d."requestId")
+    WHERE o."sendStartedAt" IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "AttentionPaymentReceiptDelivery" e
+      WHERE e."outboxId"=o.id AND e.status=d.status AND e."eventAt"=d."eventAt") ORDER BY d."eventAt",d.id LIMIT 50`;
+  const compare = async count => {
+    const expected = (await f.pg.query(reference)).rows;
+    assert.equal(expected.length, count);
+    assert.deepEqual((await f.pg.query(poll)).rows, expected);
+  };
+  await f.pg.query(`INSERT INTO "AttentionMetaDelivery"("phoneNumberId","wabaId",recipient,wamid,status,"eventAt","requestId") VALUES
+    ($1,$2,$3,$4,'sent','2026-12-03T17:00Z',NULL),
+    ($1,$2,$3,$4,'read','2026-12-03T17:00Z',$5),
+    ($1,$2,$3,$4,'delivered','2026-12-03T17:01Z',$5),
+    ($1,$2,$3,'wamid.recovered','delivered','2026-12-03T17:02Z',$6),
+    ($1,$2,$3,$4,'delivered','2026-12-03T17:03Z',$6),
+    ('other',$2,$3,$4,'read','2026-12-03T17:04Z',$5),
+    ($1,'other',$3,$4,'read','2026-12-03T17:05Z',$5)`, [...scopeValues, a.wamid, a.id, b.id]);
+  await f.pg.query('UPDATE "AttentionPaymentReceiptOutbox" SET wamid=NULL WHERE id=$1', [b.id]);
+  await f.pg.query(`INSERT INTO "AttentionPaymentReceiptDelivery" VALUES ($1,'sent','2026-12-03T17:00Z')`, [a.id]);
+  // An ambiguous event retains both candidates for the existing rejection check.
+  await compare(5);
+  await f.pg.query('UPDATE "AttentionPaymentReceiptOutbox" SET "sendStartedAt"=NULL WHERE id=$1', [b.id]);
+  await compare(3);
+
+  await f.pg.query(`INSERT INTO "AttentionMetaDelivery"("phoneNumberId","wabaId",recipient,wamid,status,"eventAt","requestId")
+    SELECT $1,$2,$3,CASE WHEN n<=60 THEN $4 ELSE 'wamid.' || repeat('x',64) || n END,'sent',
+      '2026-12-04'::timestamptz + n * interval '1 second',NULL FROM generate_series(1,15000) n`, [...scopeValues, a.wamid]);
+  await f.pg.exec(`ANALYZE "AttentionMetaDelivery"; ANALYZE "AttentionPaymentReceiptOutbox"; SET work_mem='256kB'`);
+  await compare(50);
+  const plan = (await f.pg.query("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) " + poll)).rows[0]["QUERY PLAN"][0].Plan;
+  assert.equal(plan["Temp Written Blocks"], 0);
+  assert.equal(f.posts.length, 2);
+});
 
 test("all official PDFs are accepted before the exact closure text, and only then is the chat closed", async t => {
   const f = await fixture(t, { payments: 2 }); await f.button();

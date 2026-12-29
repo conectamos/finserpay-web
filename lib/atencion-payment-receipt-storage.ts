@@ -168,11 +168,37 @@ export function createAttentionPaymentReceiptStore(database: AttentionDatabase, 
         const db = database;
         const [table] = await db.$queryRawUnsafe<Array<{ ready: boolean }>>(`SELECT to_regclass('public."AttentionMetaDelivery"') IS NOT NULL AS ready`);
         if (!table?.ready) return [];
-        return db.$queryRawUnsafe<Array<MetaDeliveryStatus & { phoneNumberId: string; wabaId: string }>>(`SELECT d.wamid AS id,d.recipient,d.status,d."eventAt" AS timestamp,d."requestId",d."phoneNumberId",d."wabaId"
-          FROM "AttentionMetaDelivery" d JOIN "AttentionPaymentReceiptOutbox" o ON o."phoneNumberId"=d."phoneNumberId" AND o."wabaId"=d."wabaId"
-            AND (o.wamid=d.wamid OR o.id=d."requestId")
-          WHERE o."sendStartedAt" IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "AttentionPaymentReceiptDelivery" e
-            WHERE e."outboxId"=o.id AND e.status=d.status AND e."eventAt"=d."eventAt") ORDER BY d."eventAt",d.id LIMIT 50`);
+        // Equijoins let Postgres match receipts before sorting, instead of
+        // sorting the full delivery history on every five-second poll.
+        // Exclude only the same pair from the second branch. A receipt with
+        // no WAMID yet can still be recovered by request ID.
+        return db.$queryRawUnsafe<Array<MetaDeliveryStatus & { phoneNumberId: string; wabaId: string }>>(`
+        WITH pending AS (
+          SELECT d.id, d."eventAt"
+          FROM (
+            SELECT d.id, d."eventAt", d.status, o.id AS "outboxId"
+            FROM "AttentionPaymentReceiptOutbox" o
+            JOIN "AttentionMetaDelivery" d ON d.wamid = o.wamid
+              AND d."phoneNumberId" = o."phoneNumberId" AND d."wabaId" = o."wabaId"
+            WHERE o."sendStartedAt" IS NOT NULL
+            UNION ALL
+            SELECT d.id, d."eventAt", d.status, o.id AS "outboxId"
+            FROM "AttentionPaymentReceiptOutbox" o
+            JOIN "AttentionMetaDelivery" d ON d."requestId" = o.id
+              AND d."phoneNumberId" = o."phoneNumberId" AND d."wabaId" = o."wabaId"
+            WHERE o."sendStartedAt" IS NOT NULL AND d."requestId" IS NOT NULL
+              AND d.wamid IS DISTINCT FROM o.wamid
+          ) d
+          WHERE NOT EXISTS (
+            SELECT 1 FROM "AttentionPaymentReceiptDelivery" e
+            WHERE e."outboxId" = d."outboxId" AND e.status = d.status AND e."eventAt" = d."eventAt"
+          )
+          ORDER BY d."eventAt", d.id LIMIT 50
+        )
+        SELECT d.wamid AS id, d.recipient, d.status, d."eventAt" AS timestamp,
+          d."requestId", d."phoneNumberId", d."wabaId"
+        FROM pending p JOIN "AttentionMetaDelivery" d ON d.id = p.id
+        ORDER BY p."eventAt", p.id`);
       })();
       let count = 0;
       for (const event of events) if (await transact(db => applyAttentionPaymentReceiptDelivery(db, { ...event, timestamp: new Date(event.timestamp).toISOString() }, event))) count++;
