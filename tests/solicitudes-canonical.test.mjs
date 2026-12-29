@@ -355,9 +355,9 @@ test("el muro usa columnas livianas de DataCredito y no abre el payload de cada 
   );
   assert.match(
     draftQuery,
-    /WHERE assessment\."id" = d\."dataCreditoAssessmentId"/
+    /LEFT JOIN "DataCreditoAssessment" dc ON dc\."id" = d\."dataCreditoAssessmentId"/
   );
-  assert.doesNotMatch(draftQuery, /assessment\."id"::text/);
+  assert.doesNotMatch(draftQuery, /ON dc\."id"::text|SELECT assessment\.\*/);
   assert.doesNotMatch(draftQuery, /d\."payload"/);
   assert.match(source, /solicitudOrigen: "DATACREDITO"/);
   assert.match(source, /dataCreditoStatus: "PENDING"/);

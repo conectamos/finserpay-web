@@ -2924,9 +2924,15 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         COALESCE(dc."status", NULLIF(d."dataCreditoStatus", '')) AS "dataCreditoStatus",
         COALESCE(dc."errorCode", NULLIF(d."dataCreditoErrorCode", '')) AS "dataCreditoErrorCode",
         COALESCE(dc."updatedAt", d."updatedAt") AS "dataCreditoUpdatedAt",
-        ${activeRiskExceptionSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRiskExceptionAuthorized",
-        ${activePaidCreditCaseSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "creditRejectedCaseAuthorized",
-        ${activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })} AS "manualSaleAuthorized",
+        CASE WHEN d."creditRiskExceptionId" IS NOT NULL THEN
+          ${activeRiskExceptionSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })}
+          ELSE FALSE END AS "creditRiskExceptionAuthorized",
+        CASE WHEN d."creditRiskExceptionId" IS NOT NULL THEN
+          ${activePaidCreditCaseSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })}
+          ELSE FALSE END AS "creditRejectedCaseAuthorized",
+        CASE WHEN d."manualSaleAuthorizationId" IS NOT NULL THEN
+          ${activeManualSaleAuthorizationSql({ draft: "d", assessment: "dc", allyId: 's."aliadoId"' })}
+          ELSE FALSE END AS "manualSaleAuthorized",
         d."manualSaleAuthorizationId"::text AS "manualSaleAuthorizationId",
         dc."id"::text AS "dataCreditoAssessmentId",
         auco.phase AS "aucoPhase", auco."hasDocument" AS "aucoHasDocument", auco."updatedAt" AS "aucoUpdatedAt", auco."completedAt" AS "aucoCompletedAt",
@@ -2940,12 +2946,7 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
       LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
       LEFT JOIN "Aliado" a ON a."id" = s."aliadoId"
-      LEFT JOIN LATERAL (
-        SELECT assessment.*
-        FROM "DataCreditoAssessment" assessment
-        WHERE assessment."id" = d."dataCreditoAssessmentId"
-        ORDER BY assessment."updatedAt" DESC LIMIT 1
-      ) dc ON TRUE
+      LEFT JOIN "DataCreditoAssessment" dc ON dc."id" = d."dataCreditoAssessmentId"
       LEFT JOIN LATERAL (
         SELECT validation."status", validation."updatedAt"
         FROM "VeriffIdentityValidation" validation
@@ -3037,13 +3038,7 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
   );
 }
 
-function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
-  const ownership: SolicitudOwnership = {
-    aliadoId: row.aliadoId,
-    sedeId: row.sedeId,
-    vendedorId: row.vendedorId,
-    usuarioId: row.usuarioId,
-  };
+function solicitudListState(row: SolicitudRow) {
   const signals = {
     source: row.source,
     draftState: row.rawState,
@@ -3073,6 +3068,17 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
           hasDeliveryEvidence: row.hasDeliveryEvidence,
         })
       : null;
+  return { estado, processStage, deliveryStage };
+}
+
+function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer, state = solicitudListState(row)) {
+  const { estado, processStage, deliveryStage } = state;
+  const ownership: SolicitudOwnership = {
+    aliadoId: row.aliadoId,
+    sedeId: row.sedeId,
+    vendedorId: row.vendedorId,
+    usuarioId: row.usuarioId,
+  };
   const sensitive = canSeeSensitiveSolicitudData(viewer);
   const id = `${row.source === "DRAFT" ? "D" : "C"}-${row.entityId}`;
   const internallyClosed = row.source === "DRAFT" && row.rawState === "CERRADO" &&
@@ -3206,7 +3212,7 @@ function serializeSolicitudRow(row: SolicitudRow, viewer: SolicitudViewer) {
 }
 
 function matchesState(
-  item: ReturnType<typeof serializeSolicitudRow>,
+  item: ReturnType<typeof solicitudListState>,
   state: SolicitudFilterState | ""
 ) {
   if (!state) return true;
@@ -3248,7 +3254,7 @@ function rawRowMatchesQuery(row: SolicitudRow, query: string) {
 
 function matchesOperationalFilters(
   row: SolicitudRow,
-  item: ReturnType<typeof serializeSolicitudRow>,
+  item: ReturnType<typeof solicitudListState>,
   filters: SolicitudFilters,
   queryGroupKeys: ReadonlySet<string> | null
 ) {
@@ -3390,8 +3396,10 @@ export async function listSolicitudes(input: {
   const selectedRows = canAuthorize
     ? [...new Set([...canonicalRows, ...drafts.filter((row) => row.withdrawalPending)])]
     : canonicalRows;
+  // Canonical selection and state filters apply to the entire authorized set.
+  // Only build timelines, actions and masked fields for the requested page.
   const all = selectedRows
-    .map((row) => ({ row, item: serializeSolicitudRow(row, input.viewer) }))
+    .map((row) => ({ row, item: solicitudListState(row), operationAt: toIso(row.operationAt) }))
     .filter(({ item }) =>
       isSolicitudVisibleOnWall(item.estado, input.filters.estado)
     )
@@ -3401,13 +3409,11 @@ export async function listSolicitudes(input: {
     .sort(
       (left, right) =>
         (canAuthorize
-          ? Number(right.item.withdrawalPending) - Number(left.item.withdrawalPending)
+          ? Number(right.row.withdrawalPending === true) - Number(left.row.withdrawalPending === true)
           : 0) ||
-        String(right.item.operationAt || "").localeCompare(
-          String(left.item.operationAt || "")
-        ) ||
-        right.item.entityId - left.item.entityId ||
-        right.item.source.localeCompare(left.item.source)
+        String(right.operationAt || "").localeCompare(String(left.operationAt || "")) ||
+        right.row.entityId - left.row.entityId ||
+        right.row.source.localeCompare(left.row.source)
     );
   const total = all.length;
   const totalPages = Math.max(1, Math.ceil(total / input.filters.pageSize));
@@ -3416,7 +3422,7 @@ export async function listSolicitudes(input: {
   return {
     items: all
       .slice(start, start + input.filters.pageSize)
-      .map(({ item }) => item),
+      .map(({ row, item }) => serializeSolicitudRow(row, input.viewer, item)),
     total,
     page,
     pageSize: input.filters.pageSize,

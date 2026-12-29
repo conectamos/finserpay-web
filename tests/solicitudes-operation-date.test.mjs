@@ -17,6 +17,7 @@ const seller = { ...supervisor, kind: "SELLER", vendedorId: 100 };
 const filters = (values = {}) => core.normalizeSolicitudFilters(new URLSearchParams({ pageSize: "100", ...values }));
 let pg;
 let storage;
+let actionCalls = 0;
 const statements = [];
 const db = {
   $queryRawUnsafe: async (sql, ...values) => {
@@ -41,6 +42,7 @@ before(async () => {
   pg = new PGlite();
   await pg.exec(EXPORT_FIXTURE_SQL + `
     ALTER TABLE "CreditoBorrador" ADD COLUMN IF NOT EXISTS "manualSaleAuthorizationId" uuid;
+    ALTER TABLE "CreditoBorrador" ADD COLUMN IF NOT EXISTS "creditRiskExceptionId" uuid;
     TRUNCATE "Credito", "CreditoBorrador", "DataCreditoAssessment", "VeriffIdentityValidation", "FirmaSeguroProcess", "CreditSadminRegistration";
     CREATE TABLE "Usuario" (id integer PRIMARY KEY, nombre text);
     INSERT INTO "Usuario" VALUES (1,'Usuario de prueba');
@@ -93,10 +95,26 @@ before(async () => {
     "@/lib/approval-request-financial-correction-core": {},
     "@/lib/approval-request-evidence-correction-core": {},
     "@/lib/credit-imei-confirmation": {},
-    "@/lib/solicitudes": core,
+    "@/lib/solicitudes": { ...core, getSolicitudActions(input) {
+      actionCalls++;
+      return core.getSolicitudActions(input);
+    } },
   }, { process: { env: { NODE_ENV: "production" } } });
 });
 after(async () => { await pg?.close(); });
+
+test("la página mantiene el orden, las fechas y el alcance sin preparar acciones fuera de ella", async () => {
+  for (const viewer of [central, ally, supervisor, seller]) {
+    const full = await list("2026-10-17", viewer);
+    assert.ok(full.total > 1);
+    actionCalls = 0;
+    const second = await list("2026-10-17", viewer, { pageSize: "1", page: "2" });
+    assert.equal(actionCalls, 1);
+    assert.equal(second.total, full.total);
+    assert.equal(second.page, 2);
+    assert.deepEqual(second.items[0], full.items[1]);
+  }
+});
 
 test("consulta del 13 finalizada el 17: operación y finalización del crédito, inicio histórico intacto", async () => {
   const response = await list("2026-10-17");
