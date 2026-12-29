@@ -196,6 +196,7 @@ COPY --from=builder \
   /app/scripts/setup-sara-additional-whatsapp.sql \
   /app/scripts/verify-fianza-registry-release.mjs \
   /app/scripts/verify-auco-admin-review-release.mjs \
+  /app/scripts/verify-cartera-performance-release.mjs \
   /app/scripts/setup-auco-webhook.sql \
   /app/scripts/setup-auco-factory.sql \
   /app/scripts/setup-auco-reissue.sql \

@@ -1,6 +1,5 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { resolveCreditAssignedAdministrator } from "@/lib/credit-assigned-seller";
 import { redirect } from "next/navigation";
 import { headers } from "next/headers";
 import type { Prisma } from "@/app/generated/prisma/client";
@@ -291,7 +290,36 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
   const [creditos, gastosOperacion, openWarranties] = await Promise.all([
     prisma.credito.findMany({
       where: filteredCreditWhere,
-      include: {
+      // The portfolio uses financial and schedule data. Avoid transferring the
+      // document photos, signatures and other evidence stored on the credit.
+      select: {
+        id: true,
+        folio: true,
+        clienteNombre: true,
+        clienteDocumento: true,
+        clienteTelefono: true,
+        estado: true,
+        imei: true,
+        deviceUid: true,
+        referenciaEquipo: true,
+        equipoMarca: true,
+        equipoModelo: true,
+        contratoSnapshot: true,
+        planCapitalVigente: true,
+        montoCredito: true,
+        valorCuota: true,
+        plazoMeses: true,
+        frecuenciaPago: true,
+        fechaPrimerPago: true,
+        fechaProximoPago: true,
+        pazYSalvoEmitidoAt: true,
+        saldoBaseFinanciado: true,
+        valorEquipoTotal: true,
+        cuotaInicial: true,
+        valorFianza: true,
+        valorInteres: true,
+        tasaInteresEa: true,
+        fianzaPorcentaje: true,
         amortizacion: adminCentral ? {
           select: {
             calculoVersion: true,
@@ -342,11 +370,6 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
                 redescuentoIphonePorcentaje: true,
               },
             },
-          },
-        },
-        vendedor: {
-          select: {
-            nombre: true,
           },
         },
       },
@@ -476,7 +499,6 @@ export default async function CarteraPage({ searchParams }: CarteraPageProps) {
         respaldo: paidSettlement
           ? Number(paidSettlement.valorIntermediacion)
           : Math.round((creditoAutorizado - investment.amount) * 100) / 100,
-        vendedor: resolveCreditAssignedAdministrator(credito)?.nombre || credito.vendedor?.nombre || "Sin vendedor",
         cuotaInicial: Number(credito.cuotaInicial || 0),
         creditoAutorizado,
         montoCredito: Number(credito.montoCredito || 0),

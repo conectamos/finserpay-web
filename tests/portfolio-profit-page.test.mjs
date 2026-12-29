@@ -61,7 +61,14 @@ function credit(id,{paid=false,historical=false,late=false,ally=1,platform="IPHO
 async function render({rows,params={},central=true,ownAlly=1,warranties=[],claimRegistry=false,host="127.0.0.1:3000"}={}){
  const calls={};const captured={};let navigation;
  const fits=(row,where)=>!where||(!where.sede||row.sede.aliado.id===where.sede.aliadoId)&&(!where.id||where.id.in.includes(row.id))&&(!where.AND||where.AND.every(w=>fits(row,w)));
- const prisma={aliado:{findMany:async()=>central?allies:allies.filter(x=>x.id===ownAlly)},credito:{findMany:async args=>{if(args.include)calls.credit=args;return rows.filter(r=>fits(r,args.where));}},gastoCartera:{findMany:async args=>{calls.expense=args;return [{valor:100_000}];}}};
+ const project=(row,select)=>Object.fromEntries(Object.entries(select).filter(([,field])=>Boolean(field)).map(([key,field])=>{
+  const value=row[key];
+  return [key,field===true||value==null?value:Array.isArray(value)?value.map(item=>project(item,field.select)):project(value,field.select)];
+ }));
+ const prisma={aliado:{findMany:async()=>central?allies:allies.filter(x=>x.id===ownAlly)},credito:{findMany:async args=>{
+  if(args.select?.abonos)calls.credit=args;
+  return rows.filter(r=>fits(r,args.where)).map(row=>args.select?project(row,args.select):row);
+ }},gastoCartera:{findMany:async args=>{calls.expense=args;return [{valor:100_000}];}}};
  const deps={
   ...modules, "react/jsx-runtime":jsxRuntime, "next/link":{default:Link},
   "next/navigation":{redirect:()=>{throw Error("redirect");}}, "lucide-react":new Proxy({},{get:()=>Icon}),
@@ -125,7 +132,7 @@ test("usa netos registrados sin compensar recaudos, conserva pagados y estima hi
  const {captured,calls,html}=await render({rows:fixtures()});
  assert.deepEqual({...captured.input},{outstandingBalance:2_200_000,accumulatedCollections:2_600_000,accumulatedInvestment:4_400_000,operatingExpenses:100_000,recognizedProfit:400_000});
  assert.equal(captured.total,-100_000);assert.equal(captured.estimatedInvestment,900_000);assert.equal(captured.estimatedCount,1);
- assert.equal(calls.credit.include.liquidacionAliadoCredito.select.valorPagar,true);assert.equal(calls.credit.take,undefined);
+ assert.equal(calls.credit.select.liquidacionAliadoCredito.select.valorPagar,true);assert.equal(calls.credit.take,undefined);
  assert.match(html,/Inversión acumulada/);assert.doesNotMatch(html,/Inversion activa/);
  const profit = renderToStaticMarkup(jsxRuntime.jsx(PortfolioProfitBreakdown, captured));
  for (const [label, signedAmount] of [
@@ -142,6 +149,20 @@ test("usa netos registrados sin compensar recaudos, conserva pagados y estima hi
  assert.match(profit,/<h[2-6][^>]*id="portfolio-profit-calculation"/);
  assert.match(profit,/<details(?![^>]*\bopen\b)[^>]*>\s*<summary[^>]*>[\s\S]*?Cómo se calcula[\s\S]*?<\/summary>/);
 });
+test("Cartera conserva las cifras sin solicitar fotos ni firma de los expedientes",async()=>{
+ const sensitiveFields=["contratoFirmaDataUrl","contratoFotoDataUrl","contratoSelfieDataUrl","contratoCedulaFrenteDataUrl","contratoCedulaRespaldoDataUrl","iphoneSelfieCedulaDataUrl","fotoEntregaDataUrl","fotoRemisionDataUrl","equalityPayload"];
+ for (const central of [true,false]) {
+  const baseline=await render({rows:fixtures(),central});
+  const rows=fixtures();
+  for(const row of rows)for(const field of sensitiveFields)Object.defineProperty(row,field,{get(){throw new Error("No solicitar "+field);}});
+  const result=await render({rows,central});
+  assert.equal(result.calls.credit.include,undefined);
+  for(const field of sensitiveFields)assert.ok(!(field in result.calls.credit.select),field);
+  assert.deepEqual(structuredClone(result.captured.input),structuredClone(baseline.captured.input));
+  assert.equal(result.html,baseline.html);
+ }
+});
+
 test("los filtros conservan el mismo alcance de créditos e inversión y no omiten gastos por producto",async()=>{
  const {captured,calls}=await render({rows:fixtures(),params:{aliadoId:"1",plataforma:"IPHONE"}});
  assert.equal(calls.credit.where.AND[0].sede.aliadoId,1);assert.equal(calls.expense.where.sede.aliadoId,1);
@@ -223,7 +244,7 @@ test("discrimina el saldo completo de créditos en mora, conserva el abono y exc
  assert.equal(rendered.captured.input.outstandingBalance,2_200_000);
  assert.equal(rendered.captured.input.accumulatedCollections,300_000);
  assert.equal(rendered.captured.total,-1_200_000,"el saldo comprometido no se descuenta otra vez");
- assert.equal(rendered.calls.credit.include.amortizacion.select.totalSeguro,true);
+ assert.equal(rendered.calls.credit.select.amortizacion.select.totalSeguro,true);
 });
 test("el administrador aliado no recibe el desglose de mora ni ganancia al solicitar la vista financiera",async()=>{
  const debt=credit(9,{late:true});
@@ -231,7 +252,7 @@ test("el administrador aliado no recibe el desglose de mora ni ganancia al solic
   rows:[...fixtures(),debt],central:false,params:{aliadoId:"2",plataforma:"IPHONE",vista:"financiera"},
  });
  expectAllyFinancialHidden(rendered);
- assert.equal(rendered.calls.credit.include.amortizacion,false);
+ assert.equal(rendered.calls.credit.select.amortizacion,false);
  assert.equal(rendered.calls.credit.where.AND[0].sede.aliadoId,1);
  assert.doesNotMatch(rendered.html,/cartera-tab-financial|Saldo comprometido en mora|Total comprometido/);
  assert.ok(!linksIn(rendered.html).some(href=>href.startsWith("/dashboard/financiero/cartera")));

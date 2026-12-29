@@ -1,3 +1,18 @@
+// Exact code-only release: validate the installed controls without running
+// historical financial or voice installers.
+if (process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT) {
+  const { selectsCarteraPerformanceRelease, verifyCarteraPerformanceRelease } = await import("./verify-cartera-performance-release.mjs");
+  if (selectsCarteraPerformanceRelease(process.env)) {
+    const { verifyClaimsRelease } = await import("./verify-fianza-registry-release.mjs");
+    await verifyClaimsRelease(process.env, undefined, { verifyInitialBatch: false });
+    const { verifyAucoAdminReviewRelease } = await import("./verify-auco-admin-review-release.mjs");
+    await verifyAucoAdminReviewRelease();
+    await verifyCarteraPerformanceRelease();
+    console.log("Optimización de Cartera y controles financieros verificados en modo lectura.");
+    process.exit(0);
+  }
+}
+
 // Independently pinned audio release. Installation verifies private audio before
 // dormant schema changes without new worker grants. Once the new application is
 // live, same-commit activation verifies installed state and its distinct synthetic
