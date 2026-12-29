@@ -975,7 +975,7 @@ function toEditableBand(band: DataCreditoPolicyBand): EditableBand {
   };
 }
 
-function createDraftBand(platform: DataCreditoPolicyPlatform): EditableBand {
+function createDraftBand(platform: DataCreditoPolicyPlatform, suretyPercentage: string): EditableBand {
   draftSequence += 1;
   const id =
     typeof globalThis.crypto?.randomUUID === "function"
@@ -989,7 +989,7 @@ function createDraftBand(platform: DataCreditoPolicyPlatform): EditableBand {
     scoreMax: "",
     decision: "",
     initialPaymentPercentage: "",
-    suretyPercentage: String(DEFAULT_FINANCIAL_SETTINGS.fianzaTotalPorcentaje),
+    suretyPercentage,
     maxFinancedAmount: "",
     installmentCount: String(
       platform === "IPHONE"
@@ -1004,10 +1004,11 @@ function createDraftBand(platform: DataCreditoPolicyPlatform): EditableBand {
 }
 
 function createNoInformationDraftBand(
-  platform: DataCreditoPolicyPlatform
+  platform: DataCreditoPolicyPlatform,
+  suretyPercentage: string
 ): EditableBand {
   return {
-    ...createDraftBand(platform),
+    ...createDraftBand(platform, suretyPercentage),
     scoreMin: String(DATACREDITO_NO_INFORMATION_SCORE),
     scoreMax: String(DATACREDITO_NO_INFORMATION_SCORE),
   };
@@ -1483,7 +1484,8 @@ function PolicyBandRow({
     >
       <summary className={styles.bandSummary}>
         <span><strong>{noInformation ? rowLabel : `${band.scoreMin || "…"}–${band.scoreMax || "…"}`}</strong>
-          <small>{band.decision === "APROBADO" ? "Aprobado" : band.decision === "RECHAZADO" ? "Rechazado" : "Decisión pendiente"}</small></span>
+          <small>{band.decision === "APROBADO" ? "Aprobado" : band.decision === "RECHAZADO" ? "Rechazado" : "Decisión pendiente"}
+            {" · "}{band.suretyPercentage ? `Fianza ${band.suretyPercentage} %` : "Fianza pendiente"}</small></span>
         <span><strong>{band.initialPaymentPercentage || "0"} % de inicial</strong>
           <small>Hasta {formatCop(readFiniteNumber(band.maxFinancedAmount))} · {band.installmentCount || "…"} cuotas</small></span>
         <ChevronDown size={18} aria-hidden="true" />
@@ -2131,6 +2133,14 @@ export default function DatacreditoPolicyConsole() {
   const newPolicyBandValidation = useMemo(() => validateDraftBands(newPolicyBands), [newPolicyBands]);
   const editableBands = createOpen ? newPolicyBands : bands;
   const editableBandValidation = createOpen ? newPolicyBandValidation : validation;
+  const currentSurety = readFiniteNumber(
+    createOpen ? newPolicyFinancialSettings.fianzaTotalPorcentaje : financialSettings.fianzaTotalPorcentaje
+  );
+  const validCurrentSurety = currentSurety !== null && currentSurety >= 0 && currentSurety <= 100;
+  const draftSuretyPercentage = validCurrentSurety ? String(currentSurety) : "";
+  const bandsHaveCurrentSurety = validCurrentSurety && editableBands.every(
+    (band) => readFiniteNumber(band.suretyPercentage) === currentSurety
+  );
   const financialValidation = useMemo(
     () => validateFinancialSettings(financialSettings),
     [financialSettings]
@@ -2600,13 +2610,12 @@ export default function DatacreditoPolicyConsole() {
 
   const addBand = (platform: DataCreditoPolicyPlatform) => {
     const hasUpperBandGap = hasLegacyNumericCoverage(editableBands, platform);
-    const draft = createDraftBand(platform);
+    const draft = createDraftBand(platform, draftSuretyPercentage);
     const nextBand = hasUpperBandGap
       ? {
           ...draft,
           scoreMin: String(DATACREDITO_LEGACY_MAX_SCORE + 1),
           scoreMax: String(MAX_NUMERIC_SCORE),
-          suretyPercentage: "",
           installmentCount: "",
           maxInstallmentAmount: "",
         }
@@ -2627,7 +2636,7 @@ export default function DatacreditoPolicyConsole() {
       return;
     }
 
-    const nextBand = createNoInformationDraftBand(platform);
+    const nextBand = createNoInformationDraftBand(platform, draftSuretyPercentage);
     setNotice(
       `Regla Sin información agregada para ${platformLabel(platform)}. Completa la decisión y las condiciones financieras.`
     );
@@ -2657,6 +2666,36 @@ export default function DatacreditoPolicyConsole() {
       )
     );
   };
+
+  const applySuretyToAllBands = () => {
+    if (mutationBusyRef.current || catalogRecoveryRef.current || loading || pendingBandRemoval ||
+      (!createOpen && !policyEditing) || !validCurrentSurety || bandsHaveCurrentSurety) return;
+    setEditableBands((current) => current.map((band) => ({
+      ...band,
+      suretyPercentage: draftSuretyPercentage,
+    })));
+    setNotice(`Fianza total de ${draftSuretyPercentage} % aplicada a todas las bandas del borrador.`);
+  };
+
+  const applySuretyButton = (
+    <div className="mt-4 flex flex-wrap items-center gap-3">
+      <Button
+        variant="secondary"
+        onClick={applySuretyToAllBands}
+        disabled={!validCurrentSurety || bandsHaveCurrentSurety || !editableBands.length || loading || saving ||
+          savingAssignments || creating || deleting || Boolean(pendingBandRemoval) || Boolean(catalogRecovery)}
+      >
+        Aplicar fianza total a todas las bandas
+      </Button>
+      <p className="text-sm text-[var(--fp-muted)]">
+        {!validCurrentSurety
+          ? "Ingresa una fianza total válida entre 0 % y 100 %."
+          : bandsHaveCurrentSurety
+            ? `Todas las bandas tienen una fianza de ${draftSuretyPercentage} %.`
+            : `Aplica ${draftSuretyPercentage} % a las bandas Android, iPhone y Sin información de este borrador.`}
+      </p>
+    </div>
+  );
 
   const updateFinancialSetting = (
     field: keyof EditableFinancialSettings,
@@ -3828,6 +3867,7 @@ export default function DatacreditoPolicyConsole() {
                         </Select>
                       </label>
                     </div>
+                    {applySuretyButton}
                     {newPolicyFinancialValidation.issues.length ? <ul className={styles.error} role="alert">
                       {newPolicyFinancialValidation.issues.map((issue) => <li key={issue}>{issue}</li>)}
                     </ul> : null}
@@ -4019,6 +4059,7 @@ export default function DatacreditoPolicyConsole() {
                   </label>
                 </div>
 
+                {applySuretyButton}
                 {financialValidation.issues.length ? (
                   <ul className="mt-4 list-disc space-y-1 rounded-[var(--fp-radius-md)] border border-[var(--fp-danger)] bg-[var(--fp-danger-soft)] px-5 py-4 text-sm font-semibold text-[var(--fp-danger)]">
                     {financialValidation.issues.map((issue) => (

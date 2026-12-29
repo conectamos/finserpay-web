@@ -1370,7 +1370,8 @@ test("legacy coverage remains readable and requires explicit independent upper b
     platformEditor(h, platform).props.onAdd(platform); await h.flush();
     const added = platformEditor(h, platform).props.bands.find(band => band.scoreMin === "951");
     assert.equal(added.scoreMax, "1000");
-    for (const field of ["decision", "initialPaymentPercentage", "suretyPercentage", "maxFinancedAmount", "installmentCount", "maxInstallmentAmount"]) {
+    assert.equal(added.suretyPercentage, String(legacy.profiles[0].financialSettings.fianzaTotalPorcentaje));
+    for (const field of ["decision", "initialPaymentPercentage", "maxFinancedAmount", "installmentCount", "maxInstallmentAmount"]) {
       assert.equal(added[field], "", field);
     }
     assert.equal(JSON.stringify(platformEditor(h, platform).props.bands.filter(band => band.id !== added.id)), existing);
@@ -1380,7 +1381,7 @@ test("legacy coverage remains readable and requires explicit independent upper b
     platformEditor(h, platform).props.onAdd(platform); await h.flush();
     const upper = platformEditor(h, platform).props.bands.find(band => band.scoreMin === "951");
     const terms = {
-      decision: "APROBADO", initialPaymentPercentage: "15", suretyPercentage: "60",
+      decision: "APROBADO", initialPaymentPercentage: "15",
       maxFinancedAmount: "2000000", installmentCount: "16",
       maxInstallmentAmount: platform === "IPHONE" ? "160000" : "",
     };
@@ -1402,6 +1403,97 @@ test("legacy coverage remains readable and requires explicit independent upper b
   assert.deepEqual(revision.bands.filter(band => band.scoreMin <= 950), legacy.profiles[0].bands);
   assert.equal(revision.bands.filter(band => band.scoreMin === 951 && band.scoreMax === 1000).length, 2);
   assert.equal(JSON.stringify(legacy), original);
+});
+
+test("the explicit total surety action updates every band, including new and no-information rules, without changing other terms", async () => {
+  const original = catalog();
+  original.profiles = original.profiles.map(profile => ({
+    ...profile,
+    bands: profile.bands.map((band, index) => ({
+      ...band, suretyPercentage: index % 2 ? 30 : 85,
+      ...(band.scoreMax === 1000 ? { scoreMax: 950 } : {}),
+    })),
+  }));
+  const initial = JSON.stringify(original);
+  const requests = [];
+  const h = mountPolicy(async (url, options) => {
+    const body = options?.body ? JSON.parse(options.body) : null;
+    requests.push({ url, body });
+    const result = JSON.parse(initial);
+    if (body?.action === "SAVE_REVISION") {
+      result.profiles[0] = { ...result.profiles[0], bands: body.bands, financialSettings: body.financialSettings, version: 11 };
+    }
+    return Response.json(result);
+  });
+  await h.flush(); await enablePolicyEditing(h);
+  const allDraftBands = () => ["ANDROID", "IPHONE"].flatMap(platform => platformEditor(h, platform).props.bands);
+  const action = () => policyButton(h, "Aplicar fianza total a todas las bandas");
+  const setSurety = async value => {
+    const label = h.find(node => node.type === "label" && text(node).includes("Aval/fianza total del crédito (%)"));
+    nodes(label).find(node => node.type === "Input").props.onChange({ target: { value } });
+    await h.flush();
+  };
+  await setSurety("");
+  assert.equal(action().props.disabled, true);
+  platformEditor(h, "ANDROID").props.onAdd("ANDROID"); await h.flush();
+  assert.equal(allDraftBands().find(band => band.scoreMin === "951").suretyPercentage, "");
+  await setSurety("75");
+  platformEditor(h, "IPHONE").props.onAdd("IPHONE"); await h.flush();
+  assert.equal(allDraftBands().find(band => band.platform === "IPHONE" && band.scoreMin === "951").suretyPercentage, "75");
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    const band = allDraftBands().find(band => band.platform === platform && band.scoreMin === "951");
+    const terms = {
+      decision: "APROBADO", initialPaymentPercentage: platform === "ANDROID" ? "0" : "20",
+      maxFinancedAmount: platform === "ANDROID" ? "2500000" : "4000000",
+      installmentCount: platform === "ANDROID" ? "16" : "48",
+      maxInstallmentAmount: platform === "IPHONE" ? "160000" : "",
+    };
+    for (const [field, value] of Object.entries(terms)) {
+      platformEditor(h, platform).props.onChange(band.id, field, value);
+      await h.flush();
+    }
+  }
+  assert.equal(policyButton(h, "Publicar nueva versión").props.disabled, true, "La banda creada con una fianza inválida exige corrección");
+  const draftBefore = JSON.parse(JSON.stringify(allDraftBands()));
+  assert.equal(action().props.disabled, false);
+  action().props.onClick(); await h.flush();
+  assert.equal(action().props.disabled, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(allDraftBands())), draftBefore.map(band => ({ ...band, suretyPercentage: "75" })));
+  assert.equal(policyButton(h, "Publicar nueva versión").props.disabled, false);
+  assert.equal(requests.length, 1);
+  policyButton(h, "Publicar nueva versión").props.onClick(); await h.flush();
+  assert.equal(requests.length, 1);
+  await policyDialog(h, "Publicar nueva revisión").props.onConfirm(); await h.flush();
+  assert.equal(requests.length, 2);
+  const revision = requests[1].body;
+  assert.equal(revision.action, "SAVE_REVISION");
+  assert.ok(revision.bands.every(band => band.suretyPercentage === 75));
+  assert.deepEqual(revision.financialSettings, original.profiles[0].financialSettings);
+  assert.deepEqual(revision.bands.filter(band => band.scoreMin <= 950), original.profiles[0].bands.map(band => ({ ...band, suretyPercentage: 75 })));
+  assert.equal(JSON.stringify(original), initial);
+});
+
+test("a policy copy uses its own total surety and the explicit action never modifies the source", async () => {
+  const snapshot = catalog();
+  const before = JSON.stringify(snapshot);
+  const requests = [];
+  const h = mountPolicy(async (url, options) => { requests.push({ url, options }); return Response.json(snapshot); });
+  await h.flush();
+  await beginPolicyCopy(h);
+  await openCopyFinancialSettings(h);
+  const input = byId(h, "new-policy-fianzaTotalPorcentaje");
+  input.props.onChange({ target: { value: "42" } }); await h.flush();
+  platformEditor(h).props.onAdd("ANDROID"); await h.flush();
+  const newBand = platformEditor(h).props.bands.find(band => !band.scoreMin);
+  assert.equal(newBand.suretyPercentage, "42");
+  const action = policyButton(h, "Aplicar fianza total a todas las bandas");
+  assert.equal(action.props.disabled, false);
+  action.props.onClick(); await h.flush();
+  for (const platform of ["ANDROID", "IPHONE"]) {
+    assert.ok(platformEditor(h, platform).props.bands.every(band => band.suretyPercentage === "42"));
+  }
+  assert.equal(JSON.stringify(snapshot), before);
+  assert.equal(requests.length, 1);
 });
 
 test("published invalid ranges and stale financial previews cannot remove a band", async () => {
