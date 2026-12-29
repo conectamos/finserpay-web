@@ -87,8 +87,10 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
   /app/scripts/movil-ai-mfin/voice-collections-install.mjs \
   /app/scripts/movil-ai-mfin/voice-collections.sql \
+  /app/scripts/movil-ai-mfin/voice-owner-retry.mjs \
   /app/scripts/movil-ai-mfin/verify-audio-transcriber.mjs \
   /app/scripts/movil-ai-mfin/audio-transcriber-probe.wav \
+  /app/scripts/movil-ai-mfin/audio-transcriber-quality-probe.wav \
   /app/scripts/movil-ai-mfin/settlement-historical-hold.mjs \
   /app/scripts/movil-ai-mfin/origination-documents.json \
   /app/scripts/movil-ai-mfin/register-origination-scope.mjs \
