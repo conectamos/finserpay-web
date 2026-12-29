@@ -423,7 +423,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   // the approved invitation, creating a second face, or inventing its date.
   const actualPhone="+573000000009";
   const contactDigest=record.digest("prueba de aprobación del contacto activo");
-  let reportedPhone=actualPhone, contactProof=contactDigest, contactReads=0, contactRechecks=0;
+  let reportedPhone=actualPhone, contactProof=contactDigest, contactReads=0, contactRechecks=0, manualContactAt;
   async function setupContact(byEmail = false) {
     await setup("REVIEW",10_000,true,false,byEmail);
     const row=await current();
@@ -433,7 +433,21 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
     return {row,prior:record.openReceipt(row)};
   }
   const contactDependencies={...dependencies,"./client":{createAucoCreditClient:()=>({
+    async inspectValidatedContactMismatch(input,contactAt,noticeAt,nameParts) {
+      contactReads++;
+      assert.equal(input.code,code);
+      assert.equal(input.reference,(await current()).processUuid);
+      assert.equal(input.phone,phone);
+      assert.equal(input.documentNumber,documentNumber);
+      assert.equal(input.name,fullName);
+      assert.equal(input.channel,"whatsapp");
+      assert.equal(contactAt,receipt.contactAuthorizedAt);
+      assert.equal(noticeAt,manualContactAt);
+      assert.deepEqual(nameParts,record.finalFaceNameParts(receipt.snapshot,fullName));
+      return {phone:reportedPhone,digest:contactProof};
+    },
     async inspectApprovedContactMismatch(input,contactAt,noticeAt) {
+      assert.equal(manualContactAt,undefined);
       contactReads++;
       assert.equal(input.code,code);
       assert.equal(input.reference,(await current()).processUuid);
@@ -451,7 +465,7 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
       const row=await current(), value=record.openReceipt(row);
       assert.equal(row.state,"FACE_APPROVED");
       assert.equal(row.docHash,null);
-      assert.equal(value.identityAt,value.contactAuthorizedAt+1000);
+      assert.equal(value.identityAt,manualContactAt??value.contactAuthorizedAt+1000);
       assert.equal(value.contactAuthorizedAt,receipt.contactAuthorizedAt);
       assert.equal(value.phone,phone);
       assert.equal(value.destination.phone,actualPhone);
@@ -460,7 +474,17 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
       assert.equal(value.destination.approvedReconciliation.reason,reason);
       assert.equal(value.destination.approvedReconciliation.previousPhone,phone);
       assert.ok(value.destination.approvedReconciliation.at>=value.identityAt);
-      assert.equal(record.matchesFinalFace(row,value,value.finalFace),true);
+      if (manualContactAt!==undefined) {
+        assert.equal(value.destination.approvedReconciliation.manualValidation,true);
+        assert.equal(value.finalFace,undefined);
+        assert.equal(value.administrativeFace.source,"AUCO_VALIDATED");
+        assert.equal(value.administrativeFace.reviewedAt,manualContactAt);
+        assert.equal(record.matchesAdministrativeFace(row,value,contactDigest),true);
+        assert.equal(await evidence.hasAlerts(prisma,row,undefined,undefined,value.administrativeFace),false);
+      } else {
+        assert.equal(value.destination.approvedReconciliation.manualValidation,undefined);
+        assert.equal(record.matchesFinalFace(row,value,value.finalFace),true);
+      }
       contactRechecks++;
       return {state:"FACE_APPROVED",message:"Identidad aprobada"};
     }
@@ -523,4 +547,101 @@ test("la revisión administrativa vincula la decisión actual a un único folio 
   assert.equal(contactRechecks,0);
   assert.equal((await contactInspect()).available,false);
   assert.ok(contactReads>0);
+
+  // One initial invitation, a generic block and a subsequent manual decision.
+  // Set both delivery times explicitly so PostgreSQL never ties their order.
+  async function setupValidatedContact({byEmail=false,elapsed=10_000}={}) {
+    await setup("REVIEW",elapsed,true,false,byEmail);
+    const row=await current();
+    reportedPhone=actualPhone; contactProof=contactDigest; contactReads=0; contactRechecks=0;
+    const keys=evidence.providerValidatedNoticeKeys(row);
+    manualContactAt=receipt.contactAuthorizedAt+3000;
+    await db.query(`INSERT INTO "AucoWebhookInbox" ("eventKey",kind,"processHash",status,finished,"needsReview","receivedAt") VALUES
+      ($1,'veriface',$3,'BLOCKED',true,true,$4),($2,'veriface',$3,'VALIDATED',true,true,$5)`,
+      [keys[1],keys[3],faceHash,new Date(manualContactAt-1000),new Date(manualContactAt)]);
+    return {row,prior:record.openReceipt(row),events:(await notices()).rows};
+  }
+
+  await setupValidatedContact({byEmail:true});
+  assert.equal((await contactInspect()).available,false);
+  await setupValidatedContact({elapsed:86_400_001});
+  assert.equal((await contactInspect()).available,false);
+  for (const change of [
+    `DELETE FROM "AucoWebhookInbox" WHERE status='BLOCKED'`,
+    `UPDATE "AucoWebhookInbox" SET "receivedAt"="receivedAt"-interval '2 seconds' WHERE status='VALIDATED'`,
+    `UPDATE "AucoWebhookInbox" SET finished=false WHERE status='BLOCKED'`,
+    `UPDATE "AucoWebhookInbox" SET "needsReview"=false WHERE status='VALIDATED'`,
+    `UPDATE "AucoWebhookInbox" SET "eventKey"=repeat('f',64) WHERE status='BLOCKED'`,
+  ]) {
+    await setupValidatedContact();
+    await db.exec(change);
+    assert.equal((await contactInspect()).available,false,change);
+  }
+  await setupValidatedContact();
+  await insertNotice(faceHash,"BLOCKED",record.digest("alerta adicional"));
+  assert.equal((await contactInspect()).available,false);
+  assert.equal(contactRechecks,0);
+
+  const racing=await setupValidatedContact();
+  const racingOffer=await contactInspect();
+  assert.equal(racingOffer.manualValidation,true);
+  duringAuthorization=()=>insertNotice(faceHash,"INVALIDATED",record.digest("alerta posterior a la revisión manual"));
+  await assert.rejects(contactConfirm(racingOffer.proof),/cambió/);
+  assert.deepEqual(await current(),racing.row);
+  assert.equal(contactRechecks,0);
+  assert.equal((await notices()).rows.filter(event=>event.needsReview).length,3);
+
+  const original=await setupValidatedContact();
+  const manualContact=await contactInspect();
+  assert.equal(manualContact.available,true);
+  assert.equal(manualContact.manualValidation,true);
+  assert.equal(manualContact.suffix,actualPhone.slice(-4));
+  assert.equal(manualContact.registeredSuffix,phone.slice(-4));
+  assert.equal(JSON.stringify(manualContact).includes(actualPhone),false);
+  assert.equal(JSON.stringify(manualContact).includes(contactDigest),false);
+  await assert.rejects(contactConfirm(manualContact.proof,"3000000008"),/cambió/);
+  await assert.rejects(contactConfirm(manualContact.proof,actualPhone.slice(3),actor+1),/cambió/);
+  reportedPhone="+573000000008";
+  await assert.rejects(contactConfirm(manualContact.proof),/cambió/);
+  reportedPhone=actualPhone; contactProof=pastDigest;
+  await assert.rejects(contactConfirm(manualContact.proof),/cambió/);
+  contactProof=contactDigest;
+  assert.deepEqual(await current(),original.row);
+  assert.deepEqual((await notices()).rows,original.events);
+  assert.equal(contactRechecks,0);
+  const unrelated=record.digest("otro proceso");
+  await insertNotice(unrelated,"BLOCKED",record.digest("bloqueo de otro proceso"));
+  const competing=await Promise.allSettled([contactConfirm(manualContact.proof),contactConfirm(manualContact.proof)]);
+  if (competing.every(result=>result.status==="rejected")) throw competing[0].reason;
+  assert.equal(competing.filter(result=>result.status==="fulfilled").length,1);
+  await assert.rejects(contactConfirm(manualContact.proof),/cambió/);
+  assert.equal((await contactInspect()).available,false);
+  assert.equal(contactRechecks,1);
+  const approvedRow=await current(), approvedReceipt=record.openReceipt(approvedRow);
+  const decision=approvedReceipt.destination.approvedReconciliation;
+  assert.equal(decision.previousSealed,original.row.sealed);
+  assert.equal(decision.noticeAt,manualContactAt);
+  assert.equal(decision.confirmedPhone,actualPhone);
+  assert.equal(decision.sameCustomer,true);
+  assert.equal(decision.evidenceDigest,contactDigest);
+  assert.equal(approvedReceipt.fingerprint,original.prior.fingerprint);
+  assert.deepEqual(approvedReceipt.snapshot,original.prior.snapshot);
+  assert.equal(approvedReceipt.face,original.prior.face);
+  assert.equal(approvedRow.processUuid,original.row.processUuid);
+  assert.equal(approvedRow.faceHash,faceHash);
+  assert.deepEqual((await db.query('SELECT state FROM "AucoFactoryAudit" ORDER BY revision')).rows.map(r=>r.state),
+    ["FACE_RESERVED","FACE_PENDING","REVIEW","FACE_APPROVED"]);
+  const resolved=(await notices()).rows;
+  assert.deepEqual(resolved.filter(event=>event.processHash===faceHash),original.events.map(event=>({...event,needsReview:false})));
+  assert.equal(resolved.find(event=>event.processHash===unrelated).needsReview,true);
+  assert.equal(await evidence.providerValidatedNoticesClear(prisma,approvedRow),true);
+  assert.equal(record.matchesAdministrativeFace(approvedRow,approvedReceipt,pastDigest),false);
+  for (const patch of [{manualValidation:false},{confirmedPhone:phone},{evidenceDigest:pastDigest},
+    {actorId:actor+1},{reason:"Otro motivo no registrado"},{sameCustomer:false},{noticeAt:manualContactAt+1},
+    {previousSealed:approvedRow.sealed}]) {
+    const tampered={...approvedReceipt,destination:{...approvedReceipt.destination,approvedReconciliation:{...decision,...patch}}};
+    assert.equal(record.matchesAdministrativeFace(approvedRow,tampered,contactDigest),false,Object.keys(patch)[0]);
+  }
+  await insertNotice(faceHash,"INVALIDATED",record.digest("invalidación posterior al comprobante"));
+  assert.equal(await evidence.hasAlerts(prisma,approvedRow,undefined,undefined,approvedReceipt.administrativeFace),true);
 });

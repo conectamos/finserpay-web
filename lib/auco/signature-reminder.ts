@@ -127,7 +127,8 @@ export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, 
     const guardianReview = receipt.administrativeFace.guardianReview;
     const proof = receipt.administrativeFace.source === "AUCO_VALIDATED"
       ? await api.inspectProviderValidatedFace({ ...person, code: face }, contactAuthorizedAt,
-        receipt.administrativeFace.reviewedAt, finalFaceNameParts(receipt.snapshot,receipt.fullName))
+        receipt.administrativeFace.reviewedAt, finalFaceNameParts(receipt.snapshot,receipt.fullName), false,
+        receipt.destination?.approvedReconciliation?.manualValidation === true)
       : guardianReview
       ? receipt.administrativeFace.guardianPortalReview === true
         ? await api.inspectGuardianPortalFace({ ...person, code: face }, contactAuthorizedAt,

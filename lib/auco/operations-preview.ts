@@ -8,7 +8,7 @@ import { productionKeys } from "./config";
 import { inspectAucoFaceRestart } from "./face-restart";
 import { inspectAucoFolioRedirect } from "./folio-redirect";
 import { inspectAucoHistoricalEmail } from "./historical-email-signature";
-import { planAucoOperations, type AucoPreview, type AucoTool } from "./operations-control";
+import { planAucoOperations, toolsForAucoPreview, type AucoPreview, type AucoTool } from "./operations-control";
 import { readAucoOperationsContext, sameAucoOperationsContext } from "./operations-diagnosis";
 import { inspectAucoPortalEvidence } from "./portal-evidence";
 import { digest, fingerprint } from "./record";
@@ -19,6 +19,7 @@ type Context = Awaited<ReturnType<typeof readAucoOperationsContext>>;
 type Actor = { id:number; central:boolean; nominalReview:boolean };
 type Offer = {
   available:boolean; canSend?:boolean; guardianReview?:boolean; allowAlternatePhone?:boolean;
+  manualValidation?:boolean; signatureChannel?:string;
   review?:string; reason?:string; proof?:string; suffix?:string; emailMasked?:string;
 };
 
@@ -73,7 +74,8 @@ async function readProvider(context:Context,api:AucoCreditClient,view:AucoPrevie
 function applicable(tool:AucoTool,context:Context,view:AucoPreview) {
   const {row,receipt}=context;
   switch(tool) {
-    case "contact": return row.state==="REVIEW" && row.revision===3 && view.contact==="DIFFERENT" && view.status==="APPROVED";
+    case "contact": return row.state==="REVIEW" && row.revision===3 && view.contact==="DIFFERENT" &&
+      (view.status==="APPROVED" || view.status==="VALIDATED");
     case "portal": return !!receipt?.faceRestart?.additionalCapture && view.status==="APPROVED";
     case "manual": case "guardian": return view.status==="VALIDATED";
     case "surname": return view.status==="APPROVED" && view.contact==="MATCH";
@@ -123,13 +125,17 @@ export async function previewAucoOperations(id:number,actor:Actor,signal:AbortSi
   }
   // Serial inspection bounds DB pressure. The preview client makes at most
   // one GET per resource/code and is discarded at the end of the request.
-  for (const tool of plan.tools) {
+  for (const tool of toolsForAucoPreview(plan,control,view)) {
     if (signal.aborted) return null;
     if (tool==="initial" || !applicable(tool,context,view)) continue;
+    if (tool==="contact" && (!actor.central || !actor.nominalReview)) continue;
     if (tool==="capture" && (view.partial || view.tools.length)) continue;
     if (tool==="redirect" && view.partial) continue;
     try {
       const offer=await inspect(tool,id,actor,api);
+      if (tool==="contact" && (view.status==="VALIDATED"
+        ? offer.manualValidation!==true || offer.signatureChannel==="email"
+        : offer.manualValidation!==undefined)) continue;
       if (offer.available!==true ||
           (tool==="capture" && plan.mixedOnly && offer.review!=="MIXED_CAPTURE")) {
         view.reason??=message(tool,offer);

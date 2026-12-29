@@ -51,6 +51,7 @@ export type Receipt = {
       sameCustomer: true; destinationProof: string;
     };
     approvedReconciliation?: {
+      manualValidation?: true;
       actorId: number; at: number; reason: string; sameCustomer: true;
       previousPhone: string; confirmedPhone: string; sourceRevision: number; faceHash: string;
       noticeAt: number; evidenceDigest: string; previousSealed: string;
@@ -410,7 +411,10 @@ export function matchesAdministrativeFace(row: Row, receipt: Receipt, proof: str
     return !receipt.directFace && decision.actorId === undefined && decision.attributed === undefined &&
       decision.guardianReview === undefined && decision.centralPortalReview === undefined &&
       decision.guardianPortalReview === undefined && Number.isSafeInteger(decision.sourceRevision) &&
-      decision.sourceRevision >= 2 && providerValidatedContact(row, receipt) && proof === decision.digest;
+      decision.sourceRevision >= 2 && proof === decision.digest &&
+      (receipt.destination?.approvedReconciliation
+        ? matchesApprovedContactReconciliation(row,receipt)
+        : providerValidatedContact(row, receipt));
   }
   const providerDecision = decision.source === "AUCO";
   if (providerDecision) {
@@ -588,7 +592,16 @@ export function matchesMixedCaptureRestart(row:Row,receipt:Receipt) {
 }
 
 function matchesApprovedContactReconciliation(row: Row, receipt: Receipt) {
-  const destination = receipt.destination, decision = receipt.finalFace, approval = destination?.approvedReconciliation;
+  const destination = receipt.destination, approval = destination?.approvedReconciliation;
+  const manual = receipt.administrativeFace;
+  if (approval?.manualValidation !== undefined) {
+    if (approval.manualValidation !== true || !manual || manual.source !== "AUCO_VALIDATED" ||
+        receipt.finalFace || receipt.signatureDelivery || manual.sourceRevision !== approval.sourceRevision ||
+        manual.reason !== approval.reason || (row.revision===approval.sourceRevision+1 && receipt.recheckedBy!==approval.actorId)) return false;
+  } else if (manual) return false;
+  const decision = manual
+    ? {digest:manual.digest, approvedAt:manual.reviewedAt, noticeAt:manual.reviewedAt}
+    : receipt.finalFace;
   if (!destination || !decision || !approval || !receipt.contactAuthorizedAt || receipt.faceRestart || receipt.folioRedirect ||
       approval.sameCustomer !== true || !Number.isSafeInteger(approval.actorId) || approval.actorId <= 0 ||
       approval.sourceRevision !== 3 || approval.sourceRevision >= row.revision || approval.faceHash !== row.faceHash ||

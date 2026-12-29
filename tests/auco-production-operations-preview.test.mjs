@@ -40,7 +40,7 @@ const failure = new Error("private-provider-detail");
 
 function fixture({ code = "FACE_PENDING", phase = "FACE_PENDING", central = true, nominalReview = true,
   reservations = 1, hasDocument = false, rowPatch, receiptPatch, status = "INPROGRESS", contact = "MATCH",
-  signerStatus, offers = {}, current = true, abortAt } = {}) {
+  signerStatus, offers = {}, current = true, abortAt, guardianCandidate = false } = {}) {
   const actor = { id: 7, central, nominalReview };
   const stop = new AbortController();
   const row = { draftId: id, state: phase, revision: 3, step: 4, clienteDocumento: binding.clienteDocumento,
@@ -50,7 +50,7 @@ function fixture({ code = "FACE_PENDING", phase = "FACE_PENDING", central = true
     documentNumber: binding.clienteDocumento, fullName: binding.clienteNombre, snapshot: binding,
     phone: "+573000000000", email: "private@example.invalid", ...(hasDocument ? { original, signature, identityAt: 123 } : {}),
     ...receiptPatch };
-  const control = controls.projectAucoControl(row, receipt, code, code === "FACE_PROOF_REVIEW", 2, central);
+  const control = controls.projectAucoControl(row, receipt, code, code === "FACE_PROOF_REVIEW", 2, central, guardianCandidate);
   const reads = [], probes = [], clients = [];
   function recordRead(kind, input) {
     reads.push({ kind, ...input });
@@ -168,6 +168,39 @@ test("las capturas ya aprobadas priorizan la conciliación y no ofrecen otro con
     offers: { portal: offer(), capture: offer() } });
   assert.deepEqual((await f.run()).tools, ["portal"]);
   assert.ok(!f.inspected().includes("capture"));
+});
+
+test("VALIDATED con otro WhatsApp solo ofrece confirmar el contacto tras inspección nominal de la misma captura", async () => {
+  const base = { phase:"REVIEW", status:"VALIDATED", contact:"DIFFERENT", code:"AUCO_ALERT", rowPatch:{issue:"ALERT"},
+    offers:{ contact:offer({manualValidation:true}), manual:offer(), capture:offer() } };
+  for (const patch of [{}, {guardianCandidate:true}, {code:"MANUAL_FACE",rowPatch:{issue:"MANUAL_FACE"}},
+    {code:"AUCO_FACE_CONTACT_MISMATCH",rowPatch:{}}, {code:"FACE_REVIEW",rowPatch:{}}]) {
+    const f=fixture({...base,...patch});
+    const view=await f.run();
+    assert.deepEqual(view.tools,["contact"]);
+    assert.deepEqual(f.inspected(),["contact"]);
+    assert.equal(f.reads.length,1);
+    assert.equal(view.partial,false);
+    const plan=controls.planAucoOperations(f.control,view.code);
+    assert.deepEqual(controls.toolsForAucoPreview(plan,f.control,view),["contact"]);
+  }
+  for (const patch of [{central:false},{nominalReview:false},{phase:"BLOCKED"},{reservations:2},
+    {rowPatch:{issue:"ALERT",revision:4}},{rowPatch:{withdrawalPending:true}},
+    {receiptPatch:{signatureDelivery:{channel:"email"}}},{hasDocument:true},
+    {code:"IDENTITY_INVALIDATION",rowPatch:{issue:"INVALIDATION"}},{code:"IDENTITY_REJECTED"},
+    {status:"INVALIDATED"},{status:"BLOCKED"},{status:"UNKNOWN"}]) {
+    const f=fixture({...base,...patch});
+    assert.deepEqual((await f.run())?.tools??[],[],JSON.stringify(patch));
+    assert.ok(!f.inspected().includes("contact"));
+  }
+  for (const contact of [{available:false},offer(),offer({manualValidation:"true"}),
+    offer({manualValidation:true,signatureChannel:"email"}),offer({manualValidation:true,proof:""}),failure]) {
+    const f=fixture({...base,offers:{...base.offers,contact}});
+    assert.deepEqual((await f.run()).tools,[]);
+    assert.deepEqual(f.inspected(),["contact"]);
+  }
+  const automatic=fixture({...base,status:"APPROVED",code:"FACE_PROOF_REVIEW",rowPatch:{}});
+  assert.deepEqual((await automatic.run()).tools,[]);
 });
 
 test("la revisión nominal distingue Guardián de aprobación manual con una sola consulta", async () => {

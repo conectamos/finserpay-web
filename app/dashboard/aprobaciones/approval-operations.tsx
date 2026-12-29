@@ -14,7 +14,7 @@ import AucoInbox from "./auco-inbox";
 import AucoHistory from "./auco-history";
 import AucoCaptureViewer from "./auco-capture-viewer";
 import AucoWithdrawal from "./auco-withdrawal";
-import { aucoTools, controlLabels, isAucoControl, planAucoOperations, providerLabels, validAucoPreview,
+import { aucoTools, controlLabels, isAucoControl, planAucoOperations, providerLabels, toolsForAucoPreview, validAucoPreview,
   type AucoControl, type AucoPreview, type AucoTool } from "@/lib/auco/operations-control";
 import { AnalystAucoAdministrativeReview, AnalystAucoDestination, AnalystAucoPortalEvidence, AnalystAucoSurnameReview } from "./centro/analyst-center";
 
@@ -201,6 +201,8 @@ function useAucoPreview(control:AucoControl|undefined,code:string|undefined,scop
 
 function liveGuidance(view:AucoPreview,control:AucoControl) {
   if (view.tools.includes("email")) return "El cliente firmó por correo. Confirma el cambio de canal para verificar el documento.";
+  if (view.status==="VALIDATED" && view.contact==="DIFFERENT" && view.tools.includes("contact"))
+    return "AUCO validó la identidad manualmente con otro WhatsApp. Verifica la alerta de identidad y la autorización del titular antes de enviar el folio.";
   if (view.code.startsWith("PDF_") || (!view.tools.length && ["AUCO_ALERT","IDENTITY_INVALIDATION"].includes(view.code))) return null;
   if (view.status==="SIGN_RECORDED") return "El cliente ya firmó. Espera a que AUCO termine el documento y actualiza el estado.";
   if (view.status==="FINISH") return "El cliente ya firmó. Verifica el documento para continuar con la entrega.";
@@ -866,8 +868,9 @@ export default function ApprovalOperations({ onOpenApproval, active = true, mode
   const toolScope = diagnosticScope+"-"+control?.revision+"-"+aucoOfferRevision+"-"+displayedDiagnosis?.code;
   const liveScope=candidates && (candidates.check || candidates.tools.length>0) ? toolScope : null;
   const {preview,loading:previewLoading}=useAucoPreview(control,diagnostic.data?.code,liveScope);
+  const allowedTools=candidates && control && preview ? toolsForAucoPreview(candidates,control,preview) : [];
   const plan=candidates && {...candidates,tools:(preview?.tools??[]).filter(key=>
-    candidates.tools.includes(key) || (control?.central && candidates.tools.includes("manual") && key==="guardian"))};
+    allowedTools.includes(key) || (control?.central && allowedTools.includes("manual") && key==="guardian"))};
   const contactRequired=preview?.contact==="DIFFERENT" && plan?.tools.includes("contact");
   const waitingForCustomer=preview?.status==="INPROGRESS" && preview.attempts===0 && diagnostic.data?.code==="FACE_PENDING";
   const canRecheckAuco = showAucoDraft && !!plan?.check && !previewLoading && !contactRequired && !waitingForCustomer &&

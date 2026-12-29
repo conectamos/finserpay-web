@@ -117,6 +117,18 @@ export type AucoPlan = {
 };
 const cannot = (guidance:string):AucoPlan => ({check:null,tools:[],mixedOnly:false,guidance});
 
+// A manual decision at a different WhatsApp needs a single, combined
+// inspection. Never offer the ordinary manual review or a fresh capture
+// against the previous phone. Only the server inspector can enable the form.
+export function toolsForAucoPreview(plan:AucoPlan,c:AucoControl,view:AucoPreview):AucoTool[] {
+  if (view.status!=="VALIDATED" || view.contact!=="DIFFERENT") return plan.tools;
+  if (!c.central || c.paused || c.hasDocument || c.signature!=="NONE" || c.channel!=="WHATSAPP" ||
+      c.phase!=="REVIEW" || c.revision!==3 || c.reservations!==1 || view.partial ||
+      c.draftId!==view.draftId || c.revision!==view.revision ||
+      (c.identity!=="NOTICE" && c.identity!=="REVIEW")) return [];
+  return plan.tools.some(tool=>tool==="manual" || tool==="guardian" || tool==="contact") ? ["contact"] : [];
+}
+
 // The only place where the workspace decides which checks can be offered.
 // Every backend mutation must also recheck the active receipt, actor and locks.
 export function planAucoOperations(c:AucoControl, code:string, manualChecked=false):AucoPlan {

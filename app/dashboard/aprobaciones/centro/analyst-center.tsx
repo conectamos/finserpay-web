@@ -492,7 +492,7 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
   onUpdated: (signal: AbortSignal, message: string) => Promise<void>;
 }) {
   const endpoint = `/api/aprobaciones/centro/auco/${draftId}/${approvedEmailSignature ? "confirmar-firma-correo" : approvedContact ? "confirmar-contacto-aprobado" : "revision-administrativa"}`;
-  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix?: string; registeredSuffix?: string; emailMasked?: string; signal: AbortSignal; email:boolean; guardianReview:boolean; centralPortalReview:boolean; guardianPortalReview:boolean } | null>(null);
+  const [offer, setOffer] = useState<{ endpoint: string; proof: string; suffix?: string; registeredSuffix?: string; emailMasked?: string; signal: AbortSignal; email:boolean; guardianReview:boolean; centralPortalReview:boolean; guardianPortalReview:boolean; manualValidation:boolean } | null>(null);
   const [phase, setPhase] = useState<"idle" | "editing" | "sending" | "check" | "consulting" | "finished">("idle");
   const [verificationInput, setVerificationInput] = useState("");
   const [reason, setReason] = useState("");
@@ -531,12 +531,15 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
             (!approvedContact || (typeof data.registeredSuffix === "string" && /^\d{4}$/.test(data.registeredSuffix)));
         const validReview = (guardianReview ? data?.guardianReview === true
           : data?.guardianReview === undefined || data.guardianReview === false) &&
+          (data?.manualValidation === undefined || (data.manualValidation === true && approvedContact &&
+            !guardianReview && !approvedEmailSignature && data.signatureChannel !== "email")) &&
           (data?.centralPortalReview !== true || (!guardianReview && !approvedContact && !approvedEmailSignature)) &&
           (data?.guardianPortalReview !== true || (guardianReview && !approvedContact && !approvedEmailSignature));
         if (!request.signal.aborted && data?.available === true && validReview && typeof data.proof === "string" &&
             /^\d{13}\.[a-f0-9]{64}$/.test(data.proof) && Number(data.proof.slice(0, 13)) > Date.now() && validTarget) {
           if (openContact) setPhase("editing");
           setOffer({ endpoint, proof: data.proof, suffix: data.suffix,email:data.signatureChannel==="email", guardianReview,
+            manualValidation: data.manualValidation===true,
             centralPortalReview: data.centralPortalReview===true, guardianPortalReview: data.guardianPortalReview===true,
             ...(approvedContact ? { registeredSuffix: data.registeredSuffix } : {}),
             ...(approvedEmailSignature ? { emailMasked: data.emailMasked } : {}), signal: request.signal });
@@ -706,13 +709,16 @@ export function AnalystAucoAdministrativeReview({ draftId, approvedContact = fal
         <Input type="text" required minLength={8} maxLength={500} autoComplete="off"
           disabled={disabled} value={reason} aria-invalid={Boolean(reason) && !validReason}
           onChange={event => { invalidateForm(); setReason(event.currentTarget.value); setConfirmed(false); }} />
-        <span>{approvedEmailSignature ? "Describe cómo confirmaste que el mismo cliente autorizó y completó la firma por correo." : approvedContact ? "Describe cómo confirmaste que ese WhatsApp corresponde al mismo cliente." : guardianReview ? "Explica cómo comprobaste al titular y su WhatsApp autorizado y cómo aclaraste las alertas presentes antes de aprobar en AUCO." : "Describe el resultado de tu revisión de identidad."}</span>
+        <span>{eligible.manualValidation ? "Explica cómo aclaraste la alerta de identidad y confirmaste que el titular autorizó el nuevo WhatsApp."
+          : approvedEmailSignature ? "Describe cómo confirmaste que el mismo cliente autorizó y completó la firma por correo." : approvedContact ? "Describe cómo confirmaste que ese WhatsApp corresponde al mismo cliente." : guardianReview ? "Explica cómo comprobaste al titular y su WhatsApp autorizado y cómo aclaraste las alertas presentes antes de aprobar en AUCO." : "Describe el resultado de tu revisión de identidad."}</span>
       </label>
       <label className={styles.aucoConsent}>
         <input type="checkbox" required checked={confirmed} disabled={disabled || !validEvidence || !validReason}
           onChange={event => { invalidateForm(); setConfirmed(event.currentTarget.checked); }} />
         <span>{approvedEmailSignature
           ? "Confirmo que el correo registrado pertenece al mismo cliente, que autorizó el cambio de canal y que completó personalmente la firma del folio por correo electrónico."
+          : eligible.manualValidation
+          ? "Verifiqué la aprobación manual en AUCO y aclaré la alerta de identidad. Confirmo que este WhatsApp pertenece al mismo titular y que autorizó recibir allí el folio y el código de firma (OTP)."
           : approvedContact && eligible.email
           ? "Confirmo que el cliente autorizó este WhatsApp para la validación facial y su correo registrado para firmar el folio."
           : approvedContact

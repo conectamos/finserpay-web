@@ -193,7 +193,8 @@ export async function transition(input:{
       const proof = receipt.contactAuthorizedAt
         ? await readProvider(receipt.administrativeFace.source === "AUCO_VALIDATED"
           ? ports.api.inspectProviderValidatedFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,
-            receipt.administrativeFace.reviewedAt, finalFaceNameParts(receipt.snapshot,receipt.fullName))
+            receipt.administrativeFace.reviewedAt, finalFaceNameParts(receipt.snapshot,receipt.fullName), false,
+            receipt.destination?.approvedReconciliation?.manualValidation === true)
           : guardianReview
           ? receipt.administrativeFace.guardianPortalReview === true
             ? ports.api.inspectGuardianPortalFace({ ...person, code: receipt.face }, receipt.contactAuthorizedAt,

@@ -182,7 +182,8 @@ export async function resolveLateProviderValidatedNotice(row:Row,receipt:Receipt
   const proof=await api.inspectProviderValidatedFace({code:receipt.face,reference:receipt.destination?.reference??row.processUuid,
     channel:"whatsapp",phone:receipt.destination?.phone??receipt.phone,
     name:receipt.fullName,documentNumber:receipt.documentNumber},contactAt,decision.reviewedAt,
-    finalFaceNameParts(receipt.snapshot,receipt.fullName),needsGuardianCorroboration(row,notices));
+    finalFaceNameParts(receipt.snapshot,receipt.fullName),needsGuardianCorroboration(row,notices),
+    receipt.destination?.approvedReconciliation?.manualValidation === true);
   if (!matchesAdministrativeFace(row,receipt,proof)) return;
   await prisma.$transaction(async tx=>{
     await lockAucoNotices(tx,[row.faceHash,row.docHash,receipt.faceRestart?.previousFaceHash,receipt.faceRestart?.additionalCapture?.previousFaceHash]);

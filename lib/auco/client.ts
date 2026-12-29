@@ -652,14 +652,69 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
     return new Set(words.filter(word => readWords.includes(word))).size >= 2;
   }
 
+  function oneGivenNameEdit(expected: string, observed: string) {
+    const [short, long] = [Array.from(expected), Array.from(observed)].sort((a, b) => a.length - b.length);
+    if (short.length < 4 || long.length - short.length > 1 || expected === observed) return false;
+    let i = 0;
+    while (i < short.length && short[i] === long[i]) i++;
+    // Skip one substitution or one extra character. Reordering is not an edit here.
+    return short.slice(i + (short.length === long.length ? 1 : 0)).join("") === long.slice(i + 1).join("");
+  }
+
+  // A prior card corroborates spelling only. No prior capture is considered
+  // accepted and no image is used to replace the final provider decision.
+  function corroboratedContactName(input: FaceQuery, root: unknown, attempts: { attempt: Json }[]) {
+    const words = canonicalName(input.name).split(" ");
+    const simple = (word: string) => /^\p{Script=Latin}{2,50}$/u.test(word) && /^\p{L}+$/u.test(word) && !nameParticles.has(word);
+    if (attempts.length < 2 || words.length !== 3 || !words.every(simple)) return null;
+    const [given, first, second] = words;
+    const family = first + " " + second;
+    const read = (value: unknown, previous: boolean) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      const card = object(value);
+      if (!matchesOcrNumber(card.documentNumber, input.documentNumber)) return null;
+      const grouped = card.givenNames != null || card.surname != null;
+      if (!grouped && (!previous || card.fullName == null)) return null;
+      if (grouped && (typeof card.givenNames !== "string" || !matchesName(card.surname, family))) return null;
+      const name = typeof card.givenNames === "string" ? canonicalName(card.givenNames) : given;
+      if (!simple(name) || (previous ? name !== given : !oneGivenNameEdit(given, name))) return null;
+      const full = name + " " + family;
+      if ((card.name != null && !matchesName(card.name, full)) ||
+          (card.fullName != null && !matchesName(card.fullName, full) && !matchesName(card.fullName, family + " " + name))) return null;
+      return full;
+    };
+    const variant = read(root, false);
+    if (!variant || read(attempts.at(-1)?.attempt.identificationCardData, false) !== variant) return null;
+    return attempts.slice(0, -1).some(({ attempt }) => read(attempt.identificationCardData, true)) ? variant : null;
+  }
+
   // A final, authenticated GET is authoritative for the provider's manual
   // decision. It does not establish individual photo acceptance or attribute
   // the decision to anyone when AUCO omits emailValidated.
   async function inspectProviderValidatedFace(input: FaceQuery, contactAt: number, observedAt: number,
-    nameParts?: AucoNameParts, requireKnownGuardianSignal = false): Promise<string | null> {
+    nameParts?: AucoNameParts, requireKnownGuardianSignal = false, reconciledContact = false): Promise<string | null> {
+    if (reconciledContact && (requireKnownGuardianSignal || input.channel !== "whatsapp")) return null;
     if (!Number.isSafeInteger(contactAt) || contactAt <= 0 ||
         !Number.isSafeInteger(observedAt) || observedAt < contactAt || observedAt > Date.now() + 60_000) return null;
     const data = await readFace(input);
+    return providerValidatedEvidence(data, input, contactAt, observedAt, nameParts,
+      requireKnownGuardianSignal ? "guardian" : reconciledContact ? "changed-contact" : "standard");
+  }
+
+  // Only a candidate for a separate, authenticated contact confirmation.
+  // Never trust a new phone from the caller or relax the ordinary readFace binding.
+  async function inspectValidatedContactMismatch(input: FaceQuery, contactAt: number, observedAt: number,
+    nameParts?: AucoNameParts) {
+    if (!validFinalFaceWindow(input, contactAt, observedAt)) return null;
+    const data = await readBoundFace(input);
+    const phone = explicitColombianWhatsapp(data.phone);
+    if (!phone || phone === input.phone) return null;
+    const digest = providerValidatedEvidence(data, { ...input, phone }, contactAt, observedAt, nameParts, "changed-contact");
+    return digest ? { phone, digest } : null;
+  }
+
+  function providerValidatedEvidence(data: Json, input: FaceQuery, contactAt: number, observedAt: number,
+    nameParts: AucoNameParts | undefined, mode: "standard" | "guardian" | "changed-contact"): string | null {
     if (data.status !== "VALIDATED" ||
         (data.finish !== undefined && data.finish !== true) || (data.finished !== undefined && data.finished !== true) ||
         typeof data.hash !== "string" || !data.hash.trim() || data.hash.length > 512 ||
@@ -680,6 +735,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
         (attempt.similarity != null && (typeof attempt.similarity !== "number" ||
           !Number.isFinite(attempt.similarity) || attempt.similarity < 0 || attempt.similarity > 100)))) return null;
 
+    const contactVariant = mode === "changed-contact" ? corroboratedContactName(input, data.ocrData, attempts) : null;
     const finalNames: FinalApprovalName[] = [];
     let finalDocumentRead = false;
     let hasKnownGuardianSignal = false;
@@ -705,7 +761,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
       const hasName = [ocr.name, ocr.fullName, ocr.givenNames, ocr.surname].some(field => field != null);
       const parsed = readFinalApprovalName(ocr, input, data.name);
       if (final && hasName) {
-        if (!parsed || !providerReadingNameMatches(parsed, input.name, nameParts) ||
+        if (!parsed || (!providerReadingNameMatches(parsed, input.name, nameParts) && (!contactVariant || parsed.value !== contactVariant)) ||
             finalNames.some(previous => !finalApprovalNamesAgree(previous, parsed))) return false;
         finalNames.push(parsed);
       }
@@ -726,7 +782,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
       if (!meta || ocr.includes(false)) return null;
       history.push([at, attempt.successful ?? null, attempt.similarity ?? null, ocr, meta]);
     }
-    if (!finalDocumentRead || !finalNames.length || (requireKnownGuardianSignal && !hasKnownGuardianSignal)) return null;
+    if (!finalDocumentRead || !finalNames.length || (mode === "guardian" && !hasKnownGuardianSignal) ||
+        (mode === "changed-contact" && hasKnownGuardianSignal)) return null;
     return createHash("sha256").update(JSON.stringify([
       "finser.auco.provider-validated-face.v1", creator, input.reference, input.code, input.channel ?? "web",
       input.phone ?? null, input.documentNumber, canonicalName(input.name), contactAt, createdAt,
@@ -2322,7 +2379,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectCentralPortalValidatedMismatch, inspectMixedCaptureRestart, inspectInvalidatedMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation,
-    inspectProviderValidatedFace, readFaceCaptures, previewFace };
+    inspectProviderValidatedFace, inspectValidatedContactMismatch, readFaceCaptures, previewFace };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

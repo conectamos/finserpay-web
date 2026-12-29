@@ -16,7 +16,7 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
   value && typeof value === "object" ? text(value.props?.children) : "";
 const components = { Button: "finser-button", Input: "finser-input" };
 
-function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, onDismiss,
+function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, onDismiss, manualValidation,
   guardianReview = false, guardianOffer, centralPortalReview, guardianPortalReview, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
@@ -58,7 +58,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
     module: loaded, exports: loaded.exports, Date, AbortController, AbortSignal,
     async fetch(url, options) {
       requests.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : undefined });
-      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,centralPortalReview,guardianPortalReview,
+      if (options.method === "GET") return { ok: true, json: async () => ({ available, proof,signatureChannel,guardianReview:guardianOffer,centralPortalReview,guardianPortalReview,manualValidation,
         ...(approvedEmailSignature ? { emailMasked } : { suffix }), ...(approvedContact ? { registeredSuffix } : {}) }) };
       if (loseResponse) throw new Error("Respuesta perdida");
       return { ok: true, json: async () => ({ state: postState }) };
@@ -302,6 +302,41 @@ test("confirmar el WhatsApp facial conserva el consentimiento de firma por corre
   assert.match(view.contents(), /WhatsApp para la validación facial y su correo registrado para firmar/);
   assert.doesNotMatch(view.contents(), /recibir allí el folio/);
   assert.ok(view.requests.every(r=>r.method!=="POST"));
+});
+
+test("la confirmación de WhatsApp tras VALIDATED exige aclarar la alerta y confirmar el destino antes de un único envío", async () => {
+  const view=harness({approvedContact:true,manualValidation:true,onDismiss:()=>{}});
+  await view.open();
+  assert.match(view.contents(),/aprobación manual en AUCO y aclaré la alerta de identidad/);
+  assert.match(view.contents(),/WhatsApp pertenece al mismo titular.*autorizó recibir allí el folio y el código/);
+  assert.equal(view.input(props=>props.maxLength===16),undefined);
+  const change=(length,value)=>{
+    view.input(props=>props.maxLength===length).props.onChange({currentTarget:{value}});
+    view.render();
+  };
+  const enabled=()=>!view.button("Confirmar contacto y enviar folio").props.disabled;
+  const reason="Revisé la alerta y el titular autorizó este WhatsApp.";
+  change(500,reason);
+  change(10,"3120005678");
+  assert.equal(view.checkbox().props.disabled,true);
+  change(10,"3120001234");
+  assert.equal(enabled(),false);
+  assert.equal(view.requests.length,1);
+  view.checkbox().props.onChange({currentTarget:{checked:true}});
+  view.render();
+  assert.equal(enabled(),true);
+  await view.send();
+  assert.deepEqual(view.requests.map(item=>item.method),["GET","POST"]);
+  assert.deepEqual(view.requests[1].body,{proof:view.proof,phone:"3120001234",reason,confirm:true});
+});
+
+test("una oferta manual incompatible no abre el formulario de contacto", async () => {
+  for (const patch of [{manualValidation:"true"},{signatureChannel:"email"},{guardianOffer:true},{centralPortalReview:true}]) {
+    const view=harness({approvedContact:true,manualValidation:true,onDismiss:()=>{},...patch});
+    await view.open();
+    assert.equal(view.form(),undefined);
+    assert.deepEqual(view.requests.map(item=>item.method),["GET"]);
+  }
 });
 
 test("confirmar contacto exige número completo y autorización registrada y descarta un formulario anterior", async () => {

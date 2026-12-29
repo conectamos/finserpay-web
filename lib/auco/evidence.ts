@@ -432,7 +432,8 @@ async function evidence(key:"draftId"|"creditoId",id:number,tx?:Db,lock=false): 
     (receipt.faceRestart?.manualMismatch && (receipt.manualFace || receipt.portalFace || receipt.surnameReview)) ||
     (receipt.faceRestart?.mixedCapture && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
     (receipt.administrativeFace && !matchesAdministrativeFace(row,receipt,receipt.administrativeFace.digest)) ||
-    (receipt.destination?.approvedReconciliation && !matchesFinalFace(row,receipt,receipt.finalFace??null)) ||
+    (receipt.destination?.approvedReconciliation && (receipt.destination.approvedReconciliation.manualValidation
+      ? !receipt.administrativeFace : !matchesFinalFace(row,receipt,receipt.finalFace??null))) ||
     (receipt.portalFace && !await hasPortalFaceNotice(db,row,receipt.portalFace)) ||
     (receipt.finalFace && await finalFaceNoticeAt(db,row)!==receipt.finalFace.noticeAt) ||
     (receipt.reactivationRequest && !receipt.signatureReactivation) ||
