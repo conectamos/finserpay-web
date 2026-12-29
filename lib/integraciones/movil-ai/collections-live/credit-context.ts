@@ -28,7 +28,10 @@ const money=(value:unknown):value is number=>typeof value==='number'&&Number.isF
 const positiveId=(value:unknown):value is number=>Number.isSafeInteger(value)&&Number(value)>0
 const states=['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
 const round=(value:number)=>Math.round(value*100)/100
-function unavailable(reason:string){console.warn("collections-read-blocked",reason);return{status:'blocked' as const}}
+function unavailable(reason:string):{status:'blocked';temporary?:true}{
+  if(reason==='read-error')return{status:'blocked',temporary:true}
+  console.warn("collections-read-blocked",reason);return{status:'blocked'}
+}
 
 /** A short-lived, server-derived context for one current Meta inbound from
  * a registered phone or an additional contact authorized for one credit.

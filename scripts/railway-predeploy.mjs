@@ -1,3 +1,10 @@
+// Install only the explicitly approved resident recovery changes.
+if (process.env.FINSER_SARA_RECOVERY_RELEASE_COMMIT) {
+  const { upgradeSaraRecovery } = await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraRecovery(process.env);
+  process.exit(0);
+}
+
 // Independently pinned welcome-only upgrade. It cannot rerun historical
 // holder, resident, credit or other financial installation paths.
 if (process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT) {

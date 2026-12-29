@@ -51,13 +51,18 @@ function environment(enabled){
    WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848'}
 }
 
-function lab(enabled,review=async()=>{},commercial=false){
+function lab(enabled,review=async()=>{},commercial=false,options={}){
  const txs=[],messages=[]
- let sent=false,providers=0
+ let sent=false,providers=0,holderReads=0
  const modeCopy=enabled?'copy-v1':null
  const greeting=catalog.find(item=>item.kind==='greeting')
  const reply=commercial?sofiaCopy.askModeIphone13:enabled?greeting.alternative:greeting.baseline
- const pool=()=>({async connect(){
+ const financialTurn={...turn,inbound_id:uuid(11),conversation_id:uuid(12),action_kind:'balance',reply_text:''}
+ const pool=(config)=>({async connect(){
+   if(config.user==='movil_collections_identity_reader'){
+     holderReads++
+     throw Error('sensitive simulated holder error')
+   }
    const tx={mode:null,sales:null,name:null,started:false,completed:false}
    txs.push(tx)
    return {async query(sql,args=[]){
@@ -77,9 +82,20 @@ function lab(enabled,review=async()=>{},commercial=false){
        case 'resident_admit':
          if(tx.mode==='refresh-v1'){if(await review()===false)return {rows:[]}}
          else assert.equal(tx.mode,null)
+         if(options.denyOwner)return {rows:[]}
+         if(options.admissionFailure)throw Error('sensitive simulated admission error')
          return {rows:[{owner_revision:revision,proof_digest:proof}]}
-       case 'observe':assert.equal(tx.mode,modeCopy);return {rows:sent?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:reply}]}
-       case 'reserve':assert.equal(tx.mode,modeCopy);return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:turn.inbound_at,inbound_wamid:'wamid.lab',reply_text:reply}]}
+       case 'observe':{
+         assert.equal(tx.mode,modeCopy)
+         if(sql.startsWith('SELECT inbound_id FROM')){
+           tx.extensionScan=true
+           if(options.extensionFailure)throw Error('sensitive simulated extension error')
+           return {rows:options.financialRow?[{inbound_id:financialTurn.inbound_id}]:[]}
+         }
+         const rows=sent?[]:[{...turn,action_kind:commercial?'sales':'greeting',reply_text:reply}]
+         return {rows:options.financialRow?[financialTurn,...rows]:rows}
+       }
+       case 'reserve':assert.equal(tx.mode,modeCopy);assert.equal(args[3],turn.inbound_id);return {rows:[{result:'reserved',outbox_id:uuid(3),lease_token:uuid(4),contact_key:'573000000000',inbound_at:turn.inbound_at,inbound_wamid:'wamid.lab',reply_text:reply}]}
        case 'start_send':assert.equal(tx.mode,modeCopy);return {rows:[{started:true}]}
        case 'finish_send':assert.equal(tx.mode,null);sent=true;return {rows:[{state:'accepted'}]}
        case 'read_receipt':assert.equal(tx.mode,null);return {rows:[{...turn,outbox_id:uuid(3),occurred_at:now,status:'accepted'}]}
@@ -89,13 +105,22 @@ function lab(enabled,review=async()=>{},commercial=false){
  }})
  const env=environment(enabled)
  if(commercial)env[prefix+'SOFIA_COMMERCIAL_ENABLED']='true'
+ if(options.financialRow||options.extensions){
+   const identity='FINSER_MOVIL_COLLECTIONS_IDENTITY_'
+   const identityRole='movil_collections_identity_reader'
+   Object.assign(env,{[prefix+'PUBLIC_ONLY']:'false',[prefix+'FINANCIAL_ENABLED']:'true',
+     [prefix+'SARA_EXTENSIONS_ENABLED']:options.extensions?'true':'false',
+     [identity+'ENABLED']:'true',[identity+'APPROVED']:'true',[identity+'SCOPE_REF']:scope,[identity+'PG_ROLE']:identityRole,
+     [identity+'DATABASE_URL']:'postgresql://'+identityRole+':'+Buffer.alloc(32,6).toString('base64url')+'@postgres.railway.internal/lab',
+     [identity+'PG_CA_PEM']:ca.toString(),[identity+'PG_CA_SHA256']:ca.fingerprint256})
+ }
  const runtime=createCollectionsLiveRuntime(env,()=>{
    providers++
    return {verifyConnection:async()=>{},sendText:async(input,start)=>{
      await start();messages.push(input.text);return {providerMessageId:'wamid.synth',recipient:input.recipient}
    }}
  },pool,()=>now)
- return {runtime,txs,messages,providers:()=>providers,reply}
+ return {runtime,txs,messages,providers:()=>providers,holderReads:()=>holderReads,reply}
 }
 
 test('baseline runtime does no review work, and no custom SQL setting appears on dispatch',async()=>{
@@ -105,6 +130,68 @@ test('baseline runtime does no review work, and no custom SQL setting appears on
  assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
  assert.ok(f.txs.every(tx=>tx.mode===null))
+})
+
+test('an unavailable extension scan holds financial rows and still sends an ordinary greeting once',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ const f=lab(false,undefined,false,{extensions:true,extensionFailure:true,financialRow:true})
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ assert.equal(f.txs.filter(tx=>tx.extensionScan).length,2)
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
+ assert.equal(f.holderReads(),0)
+ assert.ok(f.txs.every(tx=>tx.completed))
+ assert.deepEqual(warns,['[collections-resident] held extension-scan-unavailable'])
+})
+
+test('a failed verified holder read holds only its financial row while Sara sends an ordinary greeting',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ const f=lab(false,undefined,false,{financialRow:true})
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
+ assert.equal(f.holderReads(),3)
+ assert.deepEqual(warns,['[collections-resident] held financial-row-unavailable'])
+})
+
+test('a failed holder read during extension preparation is not retried during its dispatch cycle',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ const f=lab(false,undefined,false,{extensions:true,financialRow:true})
+ assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
+ assert.equal(f.holderReads(),1)
+ assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
+ assert.deepEqual(warns,['[collections-resident] held extension-scan-unavailable'])
+})
+
+test('missing or unavailable owner admission never opens a financial scan or dispatches',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ for(const options of [{denyOwner:true},{admissionFailure:true}]){
+   const f=lab(false,undefined,false,{extensions:true,financialRow:true,...options})
+   for(let attempt=0;attempt<2;attempt++)assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:1})
+   assert.deepEqual(f.messages,[])
+   assert.deepEqual(f.txs.map(tx=>tx.name),['resident_admit','resident_admit'])
+   assert.equal(f.holderReads(),0)
+   assert.ok(f.txs.every(tx=>tx.completed))
+ }
+ assert.deepEqual(warns,['[collections-resident] held owner-admission-denied','[collections-resident] held owner-admission-unavailable'])
+})
+
+test('invalid runtime configuration is held before opening databases or creating a provider',async t=>{
+ const warns=[]
+ t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
+ const env={...environment(false),[prefix+'PG_CA_SHA256']:'b'.repeat(64)}
+ let opened=0,providers=0
+ const runtime=createCollectionsLiveRuntime(env,()=>{providers++;throw Error('unexpected transport')},()=>{opened++;throw Error('unexpected database')},()=>now)
+ for(let attempt=0;attempt<2;attempt++)assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:1})
+ assert.equal(opened,0);assert.equal(providers,0)
+ assert.deepEqual(warns,['[collections-resident] held runtime-init-unavailable'])
 })
 
 test('Sofía sends one reply from the ordinary outbox independent of whether Sara learns',async()=>{

@@ -293,6 +293,88 @@ export async function upgradeWelcomePlanV3Templates(env=process.env){
  }finally{await db.end()}
 }
 
+export function validateSaraRecoveryRelease(env) {
+ const sha=env.FINSER_SARA_RECOVERY_RELEASE_COMMIT;
+ const conversation=env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID;
+ if(!/^[a-f0-9]{40}$/.test(sha??'') || sha!==env.RAILWAY_GIT_COMMIT_SHA ||
+    selectsCollectionsLiveRelease(env) || env[prefix+'ROUTING_COMMIT'] || env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT ||
+    env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT===sha || env.FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT===sha ||
+    env[prefix+'ENABLED']!=='true' || env[prefix+'RESIDENT_ENABLED']!=='true' ||
+    env[prefix+'DISPATCHER']!=='finser-resident' || env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta' ||
+    env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true' || env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true' ||
+    env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416' ||
+    env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848' ||
+    (conversation&&!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(conversation)))throw fail('sara_recovery_release');
+}
+
+/** Compare eligibility of the authorized conversation without logging private content. */
+export async function recoveryCaseEvidence(db,env) {
+ const conversation=env.FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID;
+ if(!conversation)return null;
+ await db.query('SAVEPOINT recovery_case_read');
+ try {
+  if(env[prefix+'LEARNING_ENABLED']==='true')await db.query("SELECT set_config('finser.sara_learning_mode','copy-v1',true)");
+  if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await db.query("SELECT set_config('finser.sofia_commercial_mode','v1',true)");
+  const {rows}=await db.query(`WITH c AS (
+    SELECT * FROM public."AttentionConversation" WHERE id=$2::uuid AND channel='whatsapp'
+   ), m AS (
+    SELECT msg.* FROM public."AttentionMessage" msg JOIN c ON msg."conversationId"=c.id
+    WHERE msg.direction='inbound' ORDER BY msg."sentAt" DESC,msg.id DESC LIMIT 1
+   ), g AS (
+    SELECT * FROM movil_collections_live.control WHERE scope_ref=$1
+   )
+   SELECT EXISTS(SELECT 1 FROM c) AS "conversationFound",
+    EXISTS(SELECT 1 FROM c,m WHERE c."metaLastInboundAt"=m."sentAt" AND m."metaWamid" IS NOT NULL) AS "nativeLatest",
+    EXISTS(SELECT 1 FROM c,m WHERE EXISTS(SELECT 1 FROM public."AttentionMessage" sent
+      WHERE sent."conversationId"=c.id AND sent.direction='outbound' AND sent."sentAt">=m."sentAt")) AS "hasLaterOutbound",
+    (SELECT count(*)::int FROM public."AttentionPaymentReceiptJob" j JOIN m ON j."conversationId"=m."conversationId"
+      WHERE j."phoneNumberId"=m."metaPhoneNumberId" AND (j."inboundWamid"=m."metaWamid" OR j.status IN ('PENDING','PROCESSING','UNKNOWN'))) AS "receiptBlockers",
+    (SELECT count(*)::int FROM public."AttentionMetaOutbox" o JOIN c ON o."conversationId"=c.id
+      WHERE o.status IN ('queued','sending','uncertain')) AS "attentionBlockers",
+    (SELECT count(*)::int FROM public."WhatsAppAutomationMetaOutbox" o JOIN c ON o."conversationId"=c.id
+      WHERE o.status IN ('queued','sending','uncertain')) AS "automationBlockers",
+    EXISTS(SELECT 1 FROM movil_collections_live.turn t JOIN m ON t.inbound_id=m.id) AS "priorTurn",
+    EXISTS(SELECT 1 FROM g CROSS JOIN m CROSS JOIN LATERAL movil_collections_live.candidate(g.scope_ref,g.owner_revision,g.proof_digest,m.id)) AS "candidate",
+    EXISTS(SELECT 1 FROM g CROSS JOIN m CROSS JOIN LATERAL movil_collections_live.observe(g.scope_ref,g.owner_revision,g.proof_digest) observed
+      WHERE observed.inbound_id=m.id) AS "observed"`,[env[prefix+'SCOPE_REF'],conversation]);
+  await db.query('RELEASE SAVEPOINT recovery_case_read');
+  return rows[0]??{available:false};
+ }catch{
+  await db.query('ROLLBACK TO SAVEPOINT recovery_case_read');
+  await db.query('RELEASE SAVEPOINT recovery_case_read');
+  return {available:false};
+ }
+}
+
+/** Scoped install only: leave other departments, roles and financial records intact. */
+export async function upgradeSaraRecovery(env=process.env) {
+ validateSaraRecoveryRelease(env);
+ const owner=new URL(env.DATABASE_URL);
+ const cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try {
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  let caseBefore=null,caseAfter=null;
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_recovery',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    caseBefore=await recoveryCaseEvidence(db,env);
+    const {installSaraInboundRecovery}=await import('./sara-inbound-recovery.mjs');
+    await installSaraInboundRecovery(db);
+    caseAfter=await recoveryCaseEvidence(db,env);
+   });
+  });
+  console.log('sara-inbound-recovery verified');
+  if(caseBefore||caseAfter)console.log('sara-inbound-recovery case diagnostic',{before:caseBefore,after:caseAfter});
+ }finally{await db.end()}
+}
+
 async function upgradeSupport(db,candidate,base){
  const identity=(await readFile(new URL('../setup-movil-collections-identity-read.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
  function extract(name,src=base){

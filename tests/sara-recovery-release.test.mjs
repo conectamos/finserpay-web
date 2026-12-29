@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { validateSaraRecoveryRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+
+const exact = "a".repeat(40);
+const approved = {
+  FINSER_SARA_RECOVERY_RELEASE_COMMIT: exact,
+  RAILWAY_GIT_COMMIT_SHA: exact,
+  FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT: "b".repeat(40),
+  FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT: "c".repeat(40),
+  FINSER_MOVIL_COLLECTIONS_LIVE_ENABLED: "true",
+  FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED: "true",
+  FINSER_MOVIL_COLLECTIONS_LIVE_DISPATCHER: "finser-resident",
+  WHATSAPP_AUTOMATIONS_PROVIDER: "meta",
+  WHATSAPP_ATTENTION_SEND_ENABLED: "true",
+  WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "true",
+  WHATSAPP_ATTENTION_PHONE_NUMBER_ID: "1162059967000416",
+  WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: "2148284059050848",
+};
+
+test("Sara recovery predeploy requires an exact live resident release and official line", () => {
+  assert.doesNotThrow(() => validateSaraRecoveryRelease(approved));
+  assert.doesNotThrow(() => validateSaraRecoveryRelease({ ...approved,
+    FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID: "11111111-1111-4111-8111-111111111111" }));
+  for (const change of [
+    { RAILWAY_GIT_COMMIT_SHA: "d".repeat(40) },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT: exact },
+    { FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT: exact },
+    { FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT: exact },
+    { FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT: exact },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_INSTALL_ENABLED: "true" },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_ENABLED: "false" },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED: "false" },
+    { FINSER_MOVIL_COLLECTIONS_LIVE_DISPATCHER: "external" },
+    { WHATSAPP_AUTOMATIONS_PROVIDER: "dapta" },
+    { WHATSAPP_ATTENTION_SEND_ENABLED: "false" },
+    { WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED: "false" },
+    { WHATSAPP_ATTENTION_PHONE_NUMBER_ID: "other" },
+    { WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID: "other" },
+    { FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID: "all" },
+  ]) {
+    assert.throws(() => validateSaraRecoveryRelease({ ...approved, ...change }), /sara_recovery_release/);
+  }
+});

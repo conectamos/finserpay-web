@@ -97,7 +97,8 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
  const {default:prisma}=await import('@/lib/prisma')
  return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
 }
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions=false,learning=false,commercial=false){
+type FinancialHold='all'|ReadonlySet<string>
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void){
   async function query(sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
     const client=await pool.connect()
     let done=false
@@ -112,35 +113,38 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     }finally{if(!done)await client.query('ROLLBACK').catch(()=>undefined);client.release(!done)}
   }
   const ownerArgs=(owner:OwnerContext)=>[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
-  const native:LiveSource={
-    async observe(owner){
+  const native={
+    async observe(owner:OwnerContext,financialHold?:FinancialHold){
       const rows=await query('SELECT * FROM movil_collections_live.observe($1,$2,$3)',ownerArgs(owner),false,'candidate') as Awaited<ReturnType<LiveSource['observe']>>
       const prepared:typeof rows=[]
       for(const row of rows){
         if(row.action_kind!=='balance'){prepared.push(row);continue}
-        if(!holder)continue
-        const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
-        if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraPublicRecovery});continue}
-        if(credit.intent!=='balance'){
-          const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
-          if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
-          if(credit.intent==='receipt'){
-            const reply=credit.context.source.creditos.every(item=>item.pagos.length===0)?
-              'Todavía no aparecen pagos registrados en tu crédito. Cuando se registre un pago podrás pedirme el recibo por aquí.':
-              'No pude preparar un comprobante verificado para esta consulta. Puedes revisar los pagos de cada crédito en https://finserpay.com/clientes.'
-            prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
-            continue
+        if(financialHold==='all'||financialHold?.has(row.inbound_id))continue
+        if(!holder){report('financial-row-unavailable');continue}
+        try{
+          const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
+          if(credit.status==='blocked'&&credit.temporary){report('financial-row-unavailable');continue}
+          if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraPublicRecovery});continue}
+          if(credit.intent!=='balance'){
+            const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
+            if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
+            if(credit.intent==='receipt'){
+              const reply=credit.context.source.creditos.every(item=>item.pagos.length===0)?
+                'Todavía no aparecen pagos registrados en tu crédito. Cuando se registre un pago podrás pedirme el recibo por aquí.':
+                'No pude preparar un comprobante verificado para esta consulta. Puedes revisar los pagos de cada crédito en https://finserpay.com/clientes.'
+              prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
+              continue
+            }
+            prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
           }
-          prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
-        }
-        if(extensions&&credit.canExtend&&credit.supportTopic===null){
-          let reply:string|null
-          try{reply=await extension(owner,row.inbound_id,false)}catch{continue}
-          if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
-        }
-        const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess,credit.supportTopic)
-        if(!reply)continue
-        prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
+          if(extensions&&credit.canExtend&&credit.supportTopic===null){
+            const reply=await extension(owner,row.inbound_id,false)
+            if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
+          }
+          const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess,credit.supportTopic)
+          if(!reply)continue
+          prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
+        }catch{report('financial-row-unavailable')}
       }
       return prepared
     },
@@ -150,17 +154,20 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     async start(owner,id,lease){const rows=await query('SELECT movil_collections_live.start_send($1,$2,$3,$4::uuid,$5::uuid) AS started',[...ownerArgs(owner),id,lease],true,'candidate');return (rows[0] as {started:boolean}|undefined)?.started===true},
     async finish(owner,id,lease,providerId,uncertain){const rows=await query('SELECT movil_collections_live.finish_send($1,$2,$3,$4::uuid,$5::uuid,$6,$7) AS state',[...ownerArgs(owner),id,lease,providerId,uncertain],true);return (rows[0] as {state:string}|undefined)?.state??'blocked'},
     async receipt(owner,claim){const rows=await query('SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
-  }
+  } satisfies LiveSource
   return{...native,
     async confirmedExtensions(owner:OwnerContext){
-      if(!extensions||!holder)return
+      const held=new Set<string>()
+      if(!extensions||!holder)return held
       const rows=await query("SELECT inbound_id FROM movil_collections_live.observe($1,$2,$3) WHERE action_kind='balance'",ownerArgs(owner),false,'candidate') as {inbound_id:string}[]
       for(const row of rows){
         try{
           const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
+          if(verified.status==='blocked'&&verified.temporary){held.add(row.inbound_id);continue}
           if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance'&&verified.supportTopic===null)await extension(owner,row.inbound_id,true)
-        }catch{continue}
+        }catch{held.add(row.inbound_id)}
       }
+      return held
     },
     async residentAdmit(scopeRef:string,refresh=false){const rows=await query('SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'learning-review':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
     async serviceState(scopeRef:string){const rows=await query('SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
@@ -178,6 +185,7 @@ async function readBody(request:Request){
   }finally{reader.releaseLock()}
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
+type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'
 export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env)){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
@@ -185,12 +193,20 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   const learningEnabled=env[prefix+'LEARNING_ENABLED']==='true'
   const commercialEnabled=env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true'
   let learningInFlight:Promise<boolean>|null=null
+  const nextDiagnostic=new Map<ResidentFailureStage,number>()
+  function reportResidentStage(stage:ResidentFailureStage){
+    const at=Date.now()
+    if(at<(nextDiagnostic.get(stage)??0))return
+    nextDiagnostic.set(stage,at+60_000)
+    // Only a fixed stage code is logged; errors may contain private data.
+    console.warn('[collections-resident] held',stage)
+  }
   const initSource=()=>{
     if(!config)config=readConfig(env,clock())
     if(!residentSource){
-      holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,undefined,clock):null
+      holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock):null
       documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
-      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled)
+      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage)
     }
     return {config,residentSource}
   }
@@ -240,11 +256,38 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     // Admission is local and authoritative. Shadow/idle passes must not
     // consume Meta API calls. The executor verifies the provider immediately
     // before each actual reservation, and the transport revalidates on send.
-    try{const {config,executor,residentSource}=init();const owner=await residentSource.residentAdmit(config.scopeRef)
-      if(!owner)return{observed:0,accepted:0,held:1}
-      if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true')await residentSource.confirmedExtensions({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
-      return executor.tick({scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest})
-    }catch{return{observed:0,accepted:0,held:1}}
+    let stage:ResidentFailureStage='runtime-init-unavailable'
+    try{
+      const {config,executor,residentSource,residentProvider}=init()
+      stage='owner-admission-unavailable'
+      const owner=await residentSource.residentAdmit(config.scopeRef)
+      if(!owner||!ref(owner.owner_revision)||!hex(owner.proof_digest)){
+        reportResidentStage('owner-admission-denied')
+        return{observed:0,accepted:0,held:1}
+      }
+      const context={scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest}
+      // Extension preparation may fail independently of ordinary customer replies.
+      // Exclude affected financial turns for this cycle. Ordinary replies still
+      // use the same owner, source revalidation, reservation and transport.
+      let financialHold:FinancialHold|undefined
+      if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true'){
+        try{
+          const held=await residentSource.confirmedExtensions(context)
+          if(held.size>0)financialHold=held
+        }catch{financialHold='all'}
+        if(financialHold)reportResidentStage('extension-scan-unavailable')
+      }
+      stage='dispatch-cycle-unavailable'
+      if(financialHold){
+        const guardedSource={...residentSource,observe:(owner:OwnerContext)=>residentSource.observe(owner,financialHold)}
+        const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
+        return await guardedExecutor.tick(context)
+      }
+      return await executor.tick(context)
+    }catch{
+      reportResidentStage(stage)
+      return{observed:0,accepted:0,held:1}
+    }
   },async POST(request:Request){
     if(env[prefix+'ENABLED']!=='true')return blocked()
     try{
