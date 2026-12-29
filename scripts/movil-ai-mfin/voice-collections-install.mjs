@@ -64,6 +64,62 @@ export async function grantVoiceCollectionsAccess(db){
   await verifyVoiceCollections(db,{access:'active'})
 }
 
+const resumeSupport="policy.action_kind IN ('payment-help','request-document','balance','greeting','clarification','thanks')"
+
+// The existing native policies classify attachments as handoffs before the
+// voice projection. Only a signed, current owner-test audio may use the
+// existing explicit-return or ten-minute inactivity paths for an assigned chat.
+// This predicate is independent of marker(), which calls native_candidate().
+const ownerTestAudio=`(
+    policy.action_kind='handoff' AND current_setting('finser.movil_audio_mode',true)='owner-test-v1'
+    AND m.direction='inbound' AND m.text='' AND m."externalId"='meta:'||m."metaWamid"
+    AND a.phone_number_id='1162059967000416' AND a.waba_id='2148284059050848'
+    AND m.attachment->>'kind'='audio' AND m.attachment->>'mimeType'='audio/ogg'
+    AND m.attachment->>'mediaId'~'^[0-9]{5,30}$'
+    AND m.attachment->>'sha256'~'^([A-Fa-f0-9]{64}|[A-Za-z0-9+/]{43}=)$'
+    AND EXISTS(SELECT FROM movil_audio.gate g
+      CROSS JOIN LATERAL (
+        SELECT p.* FROM public."AttentionMessage" p
+        WHERE p."conversationId"=c.id AND p.direction='inbound'
+          AND (p."sentAt",p.id)<(m."sentAt",m.id)
+        ORDER BY p."sentAt" DESC,p.id DESC LIMIT 1
+      ) prior
+      WHERE g.scope_ref=s AND g.owner_revision=rev AND g.proof_digest=proof
+        AND g.recipient_key=b."contactId" AND c.phone='+'||g.recipient_key
+        AND g.approved AND g.approved_at<=prior."sentAt" AND g.expires_at>clock_timestamp()
+        AND prior.text='AUTORIZO PRUEBA DE AUDIO MOVIL AI'
+        AND (prior.attachment IS NULL OR prior.attachment='null'::jsonb)
+        AND prior."metaPhoneNumberId"=m."metaPhoneNumberId" AND prior."externalId"='meta:'||prior."metaWamid"
+        AND prior."metaWamid"~'^wamid\\.[A-Za-z0-9_+/=.-]+$' AND length(prior."metaWamid")<=506
+        AND prior."sentAt"<m."sentAt" AND prior."sentAt"+interval '20 minutes'>clock_timestamp())
+  ) /* voice_owner_resume_v1 */`
+
+const patchedSupport=`(${resumeSupport} OR ${ownerTestAudio})`
+
+/** The caller must hold the existing owner activation locks and verify the
+ * unused approved scope. Repair only the private candidate's two resume paths. */
+export async function repairVoiceOwnerResume(db){
+  await verifyVoiceCollections(db,{access:'active'})
+  const before=await definition(db,privateSignature)
+  const count=(body,fragment)=>body.split(fragment).length-1
+  if(count(before.body,patchedSupport)===2&&count(before.body,'voice_owner_resume_v1')===2&&count(before.body,resumeSupport)===2)return false
+  if(count(before.body,'voice_owner_resume_v1')!==0||count(before.body,resumeSupport)!==2||
+     !before.body.includes('return_to_ia.resumed_at IS NOT NULL')||
+     !before.body.includes("clock_timestamp()>=greatest(m.\"sentAt\",activity.last_at)+interval '10 minutes'")||
+     count(before.ddl,before.body)!==1)throw Error('Unexpected voice owner resume baseline')
+  const manifest=(await db.query('SELECT native_sha FROM movil_audio.manifest FOR UPDATE')).rows
+  if(manifest.length!==1||manifest[0].native_sha!==hash(before.body))throw Error('Voice owner resume manifest changed')
+  const body=before.body.replaceAll(resumeSupport,()=>patchedSupport)
+  await db.query(before.ddl.replace(before.body,()=>body))
+  const after=await definition(db,privateSignature)
+  if(after.body!==body||['owner','acl','volatility','definer','config','estimate'].some(key=>after[key]!==before[key]))
+    throw Error('Voice owner resume authority changed')
+  const updated=(await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',[hash(body),hash(before.body)])).rows
+  if(updated.length!==1||updated[0].native_sha!==hash(body))throw Error('Voice owner resume manifest changed')
+  await verifyVoiceCollections(db,{access:'active'})
+  return true
+}
+
 /** Retain the exact native candidate as a private function. Existing observe,
  * reserve, finish and receipt continue to use the original inbound and outbox. */
 export async function installVoiceCollections(db,{scopeRef,recipient,expiresAt}){

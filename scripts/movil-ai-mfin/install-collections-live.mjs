@@ -534,8 +534,9 @@ export async function verifyVoiceCollectionsActivation(env=process.env){
 /** The proof-first predeploy calls this only after the new dormant app has
  * been installed and verified. No schema, role, consent or message is added. */
 export async function activateVoiceCollectionsAccessInTransaction(db,approval){
- await verifyVoiceActivationState(db,approval,true);
+ const access=await verifyVoiceActivationState(db,approval,true);
  const voice=await import('./voice-collections-install.mjs');
+ if(access==='active')await voice.repairVoiceOwnerResume(db);
  await voice.grantVoiceCollectionsAccess(db);
  await voice.verifyVoiceCollections(db,{access:'active'});
  await verifyVoiceResidentBoundary(db,true);

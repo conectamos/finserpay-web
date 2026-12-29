@@ -40,8 +40,8 @@ function scoped(db,role){return async(sql,params=[])=>{
   await db.query('SET ROLE '+role)
   try{return await db.query(sql,params)}finally{await db.query('RESET ROLE')}
 }}
-async function setup(){
-  const f=await createAudioLabFixture({sha256})
+async function setup(options={}){
+  const f=await createAudioLabFixture({sha256,...options})
   const {db,owner,ownerArgs,inboundId}=f
   await db.query("SELECT set_config('finser.sofia_commercial_mode','v1',false)")
   assert.deepEqual(f.markerCandidate,[],'Exact pinned signed marker creates no reply')
@@ -66,6 +66,119 @@ async function setup(){
   const count=async(table)=>(await db.query('SELECT count(*)::int AS n FROM '+table)).rows[0].n
   return{...f,source,runner,executor,posts,count,calls:()=>calls}
 }
+
+async function assignToHumanQueue(f,minutes=25){
+  await f.db.query(`UPDATE public."AttentionConversation" SET status='open',mode='human_requested',
+    "assigneeKey"='analyst:51',"assigneeUserId"=51 WHERE id=$1`,[f.conversationId])
+  await f.db.query(`INSERT INTO public."AttentionAudit"("conversationId",action,"createdAt","actorKind")
+    VALUES($1,'CONVERSATION_HUMAN_REQUEST',clock_timestamp()-($2::int*interval '1 minute'),'system')`,[f.conversationId,minutes])
+}
+
+async function repairActiveVoice(f){
+  const {activateVoiceCollectionsAccessInTransaction}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
+  await f.db.query('BEGIN')
+  try{
+    await activateVoiceCollectionsAccessInTransaction(f.db,f.approval)
+    await f.db.query('COMMIT')
+  }catch(error){await f.db.query('ROLLBACK');throw error}
+}
+
+async function discover(f){
+  return (await scoped(f.db,'movil_collections_live_worker')('SELECT * FROM movil_audio.discover($1,$2,$3)',f.ownerArgs)).rows
+}
+
+test('active release repairs assigned, aged voice test without modifying other guards or duplicating Sofía dispatch',async()=>{
+  const f=await setup({dormantModel:true})
+  try{
+    await assignToHumanQueue(f)
+    assert.deepEqual(await discover(f),[],'reproduce the original human_requested audio exclusion')
+    const manifest=async()=>(await f.db.query('SELECT * FROM movil_audio.manifest')).rows[0]
+    const before=await manifest()
+    await repairActiveVoice(f)
+    const after=await manifest()
+    assert.notEqual(after.native_sha,before.native_sha)
+    assert.deepEqual({...after,native_sha:before.native_sha},before)
+    await repairActiveVoice(f)
+    assert.deepEqual(await manifest(),after)
+    const {verifyVoiceWorkerAccess}=await import('../scripts/movil-ai-mfin/voice-collections-install.mjs')
+    assert.equal(await verifyVoiceWorkerAccess(f.db),'active')
+    assert.deepEqual(await discover(f),[{inbound_id:f.inboundId}])
+    assert.equal(await f.runner().tick(),'completed')
+    assert.deepEqual(await f.executor().tick(f.owner),{observed:1,accepted:1,held:0})
+    assert.equal(f.posts[0].text,'*Sofía · MOVIL AI:*\n'+reply)
+    assert.equal((await f.db.query('SELECT action_kind FROM movil_collections_live.turn')).rows[0].action_kind,'sales')
+    assert.equal(await f.count('movil_audio.job'),1)
+    assert.equal(await f.count('movil_audio.consent'),1)
+    assert.deepEqual(await f.executor().tick(f.owner),{observed:0,accepted:0,held:0})
+    assert.equal(f.posts.length,1)
+    assert.equal(f.calls(),1)
+  }finally{await f.db.close()}
+})
+
+test('assigned voice exception requires exact signed, fresh owner marker and native media; text remains subject to current resume policy',async()=>{
+  const f=await setup({dormantModel:true})
+  try{
+    await assignToHumanQueue(f)
+    await repairActiveVoice(f)
+    const privateCandidate=async()=>(await f.db.query('SELECT * FROM movil_audio.native_candidate($1,$2,$3,$4,NULL)',[...f.ownerArgs,f.inboundId])).rows
+    const assertBlocked=async()=>{
+      assert.deepEqual(await discover(f),[])
+      assert.deepEqual(await privateCandidate(),[])
+      assert.equal(await f.count('movil_audio.job'),0)
+      assert.equal(await f.count('movil_audio.consent'),0)
+    }
+    await f.db.query("SELECT set_config('finser.movil_audio_mode','',false)")
+    await assertBlocked()
+    await f.db.query("SELECT set_config('finser.movil_audio_mode','owner-test-v1',false)")
+    await f.db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',['Hola',f.markerId])
+    await assertBlocked()
+    await f.db.query('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',['AUTORIZO PRUEBA DE AUDIO MOVIL AI',f.markerId])
+    await f.db.query('UPDATE public."AttentionMessage" SET "externalId"=$1 WHERE id=$2',['unverified-marker',f.markerId])
+    await assertBlocked()
+    await f.db.query('UPDATE public."AttentionMessage" SET "externalId"=\'meta:\'||"metaWamid" WHERE id=$1',[f.markerId])
+    await f.db.query('UPDATE public."AttentionMessage" SET "metaPhoneNumberId"=$1 WHERE id=$2',['1234567890',f.markerId])
+    await assertBlocked()
+    await f.db.query('UPDATE public."AttentionMessage" SET "metaPhoneNumberId"=(SELECT "metaPhoneNumberId" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2',[f.inboundId,f.markerId])
+    await f.db.query("UPDATE movil_audio.gate SET recipient_key='573000000002'")
+    await assertBlocked()
+    await f.db.query('UPDATE movil_audio.gate SET recipient_key=$1',[f.approval.recipient])
+    const markerAt=(await f.db.query('SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1',[f.markerId])).rows[0].sentAt
+    const approvedAt=(await f.db.query('SELECT approved_at FROM movil_audio.gate')).rows[0].approved_at
+    await f.db.query("UPDATE movil_audio.gate SET approved_at=clock_timestamp()-interval '30 minutes'")
+    await f.db.query('UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval \'21 minutes\' WHERE id=$1',[f.markerId])
+    await assertBlocked()
+    await f.db.query('UPDATE public."AttentionMessage" SET "sentAt"=$1 WHERE id=$2',[markerAt,f.markerId])
+    await f.db.query('UPDATE movil_audio.gate SET approved_at=$1',[approvedAt])
+    const audio=(await f.db.query('SELECT attachment FROM public."AttentionMessage" WHERE id=$1',[f.inboundId])).rows[0].attachment
+    for(const attachment of [{...audio,kind:'image'},{...audio,mimeType:'audio/mp4'},{...audio,sha256:null}]){
+      await f.db.query('UPDATE public."AttentionMessage" SET attachment=$1::jsonb WHERE id=$2',[JSON.stringify(attachment),f.inboundId])
+      await assertBlocked()
+    }
+    await f.db.query('UPDATE public."AttentionMessage" SET attachment=NULL,text=$1 WHERE id=$2',['Hola',f.inboundId])
+    assert.equal((await privateCandidate())[0].action_kind,'greeting','ordinary aged text uses the existing policy')
+    assert.deepEqual(await discover(f),[])
+    await f.db.query('UPDATE public."AttentionMessage" SET attachment=$1::jsonb,text=\'\' WHERE id=$2',[JSON.stringify(audio),f.inboundId])
+    assert.deepEqual(await discover(f),[{inbound_id:f.inboundId}])
+  }finally{await f.db.close()}
+})
+
+test('recent human activity blocks assigned audio until an authorized administrator explicitly returns it to institutional AI',async()=>{
+  const f=await setup({dormantModel:true})
+  try{
+    await assignToHumanQueue(f,1)
+    await repairActiveVoice(f)
+    assert.deepEqual(await discover(f),[])
+    await f.db.exec(`INSERT INTO public."Rol"(id,nombre) VALUES(1,'ADMIN'),(2,'ANALISTA_APROBACION');
+      INSERT INTO public."Aliado"(id,activo,codigo) VALUES(1,true,'FINSERPAY');
+      INSERT INTO public."Sede"(id,"aliadoId",activa) VALUES(1,1,true);
+      INSERT INTO public."Usuario"(id,nombre,activo,"rolId","sedeId") VALUES(1,'Administrator',true,1,1),(51,'Agente IA',true,2,1)`)
+    await f.db.query(`INSERT INTO public."AttentionAudit"("conversationId",action,"createdAt","actorKind","userId",metadata)
+      VALUES($1,'CONVERSATION_TRANSFER',clock_timestamp(),'user',1,'{"assigneeKey":"analyst:51"}'::jsonb)`,[f.conversationId])
+    assert.deepEqual(await discover(f),[{inbound_id:f.inboundId}])
+    await f.db.query('UPDATE public."Usuario" SET activo=false WHERE id=1')
+    assert.deepEqual(await discover(f),[],'inactive administrator cannot authorize an explicit return')
+  }finally{await f.db.close()}
+})
 
 test('voice uses original native inbound, actual guarded reservation and accepted outbox once',async()=>{
   const f=await setup()
