@@ -116,6 +116,9 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if(!limit||limit.login!==role||limit.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(key=>limit[key]!==true)){stage='role-rejected';throw unavailable()}
       stage='transaction'
       await client.query(write?'BEGIN':'BEGIN READ ONLY')
+      // Candidate selection is latency-sensitive and its large guarded SQL
+      // expression can trigger repeated LLVM compilation on PostgreSQL.
+      if(purpose==='candidate')await client.query('SET LOCAL jit=off')
       if(learning&&purpose)await client.query("SELECT set_config('finser.sara_learning_mode',$1,true)",[purpose==='candidate'?'copy-v1':'refresh-v1'])
       if(commercial&&purpose==='candidate')await client.query("SELECT set_config('finser.sofia_commercial_mode',$1,true)",['v1'])
       stage='statement'

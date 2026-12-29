@@ -343,7 +343,11 @@ export async function recoveryCaseEvidence(db,env) {
  }
  if(!facts)return {available:false,factsStatus:'unavailable'};
  await db.query('SAVEPOINT recovery_candidate_read');
+ const startedAt=Date.now();
+ let jit='unavailable';
  try{
+  const settings=await db.query("SELECT current_setting('jit') AS jit");
+  if(['on','off'].includes(settings.rows[0]?.jit))jit=settings.rows[0].jit;
   const {rows}=await db.query(`WITH m AS (
       SELECT id FROM public."AttentionMessage" WHERE "conversationId"=$2::uuid AND direction='inbound'
       ORDER BY "sentAt" DESC,id DESC LIMIT 1
@@ -352,11 +356,11 @@ export async function recoveryCaseEvidence(db,env) {
       movil_collections_live.candidate(g.scope_ref,g.owner_revision,g.proof_digest,m.id,NULL)) AS candidate`,
     [env[prefix+'SCOPE_REF'],conversation]);
   await db.query('RELEASE SAVEPOINT recovery_candidate_read');
-  return {...facts,factsStatus:'ready',candidate:rows[0]?.candidate??null,candidateStatus:'ready',observed:null};
+  return {...facts,factsStatus:'ready',candidate:rows[0]?.candidate??null,candidateStatus:'ready',observed:null,jit,candidateMs:Date.now()-startedAt};
  }catch(error){
   await db.query('ROLLBACK TO SAVEPOINT recovery_candidate_read');
   await db.query('RELEASE SAVEPOINT recovery_candidate_read');
-  return {...facts,factsStatus:'ready',candidate:null,candidateStatus:errorCode(error),observed:null};
+  return {...facts,factsStatus:'ready',candidate:null,candidateStatus:errorCode(error),observed:null,jit,candidateMs:Date.now()-startedAt};
  }
 }
 
@@ -383,6 +387,9 @@ export async function upgradeSaraRecovery(env=process.env) {
     await installSaraInboundRecovery(db);
     const {installSaraObservePerformance}=await import('./sara-observe-performance.mjs');
     await installSaraObservePerformance(db);
+    const {installSaraPlannerEstimates}=await import('./sara-planner-estimates.mjs');
+    await installSaraPlannerEstimates(db);
+    await db.query("SET LOCAL jit=off");
     caseAfter=await recoveryCaseEvidence(db,env);
    });
   });

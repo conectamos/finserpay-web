@@ -59,24 +59,29 @@ test('read-only exact-chat facts survive candidate failure, omit private rows an
       try {
         const result=await queryAttentionAiDiagnosticRows({query:async(sql,args)=>{
           assert.doesNotMatch(sql,/movil_collections_live\.observe\(/)
-          if(candidateFails&&sql.includes('movil_collections_live.candidate('))return db.query('SELECT nonexistent_fixture_function()')
+          if(sql.includes('movil_collections_live.candidate(')){
+            assert.equal((await db.query("SELECT current_setting('jit') AS jit")).rows[0].jit,'off')
+            if(candidateFails)return db.query('SELECT nonexistent_fixture_function()')
+          }
           return db.query(sql,args)
         }},actor,conversationId,config)
-        observedConfig=(await db.query(`SELECT current_setting('transaction_read_only') AS readonly,current_setting('finser.sara_learning_mode',true) AS learning,current_setting('finser.sofia_commercial_mode',true) AS commercial,current_setting('statement_timeout') AS timeout`)).rows[0]
+        observedConfig=(await db.query(`SELECT current_setting('transaction_read_only') AS readonly,current_setting('finser.sara_learning_mode',true) AS learning,current_setting('finser.sofia_commercial_mode',true) AS commercial,current_setting('statement_timeout') AS timeout,current_setting('jit') AS jit`)).rows[0]
         await db.exec('COMMIT');return result
       } catch(error){await db.exec('ROLLBACK');throw error}
     }
     const load=()=>loadAttentionAiDiagnostic(admin,id(1),{env,read})
     const ready=await load()
     assert.equal(ready.reason,'candidate_eligible',JSON.stringify(ready));assert.deepEqual(ready.feed,{candidate:true,action:'greeting',candidateStatus:'ready',inObserve:null,position:null,batchCount:null})
-    assert.deepEqual(observedConfig,{readonly:'on',learning:'copy-v1',commercial:'v1',timeout:'3s'})
+    assert.deepEqual(observedConfig,{readonly:'on',learning:'copy-v1',commercial:'v1',timeout:'3s',jit:'off'})
     assert.doesNotMatch(JSON.stringify(ready),/57300000000|wamid|FIXTURE_PRIVATE|MCOL-S-|00000000-0000|PRIVATE_ADMIN|Hola/)
     const installerEnv={...env,FINSER_SARA_RECOVERY_DIAGNOSTIC_CONVERSATION_ID:id(1)}
     const predeployEvidence=async()=>{
       await db.exec('BEGIN READ ONLY')
       try{return await recoveryCaseEvidence(db,installerEnv)}finally{await db.exec('ROLLBACK')}
     }
-    assert.deepEqual(await predeployEvidence(),{conversationFound:true,nativeLatest:true,hasLaterOutbound:false,
+    const {candidateMs:predeployMs,jit:predeployJit,...predeploy}=await predeployEvidence()
+    assert.equal(typeof predeployMs,'number');assert.ok(Number.isFinite(predeployMs)&&predeployMs>=0);assert.ok(['on','off'].includes(predeployJit))
+    assert.deepEqual(predeploy,{conversationFound:true,nativeLatest:true,hasLaterOutbound:false,
       receiptBlockers:0,attentionBlockers:0,automationBlockers:0,priorTurn:false,factsStatus:'ready',candidate:true,candidateStatus:'ready',observed:null})
     candidateFails=true
     const partial=await load();assert.equal(partial.state,'ready');assert.equal(partial.factsStatus,'ready');assert.equal(partial.reason,'candidate_unavailable')

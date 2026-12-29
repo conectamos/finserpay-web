@@ -64,7 +64,7 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
      throw Error('sensitive simulated holder error')
    }
    if(options.connectFailure)throw Object.assign(Error('sensitive simulated connect error'),{code:'08006'})
-   const tx={mode:null,sales:null,name:null,started:false,completed:false}
+   const tx={mode:null,sales:null,jitDisabled:false,name:null,started:false,completed:false}
    txs.push(tx)
    return {async query(sql,args=[]){
      if(sql.startsWith('SELECT session_user')){
@@ -77,6 +77,9 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
      }
      if(sql==='COMMIT'||sql==='ROLLBACK'){tx.completed=true;return {rows:[]}}
      assert.equal(tx.started,true)
+     if(sql==='SET LOCAL jit=off'){
+       assert.equal(tx.name,null);assert.equal(tx.jitDisabled,false);tx.jitDisabled=true;return {rows:[]}
+     }
      if(sql==="SELECT set_config('finser.sara_learning_mode',$1,true)"){
        assert.equal(tx.name,null);tx.mode=args[0];return {rows:[]}
      }
@@ -84,6 +87,7 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
        assert.equal(tx.name,null);assert.deepEqual(args,['v1']);tx.sales=args[0];return {rows:[]}
      }
      tx.name=/movil_collections_live[.](\w+)/.exec(sql)?.[1]
+     assert.equal(tx.jitDisabled,['observe','reserve','start_send'].includes(tx.name))
      assert.equal(tx.sales,commercial&&['observe','reserve','start_send'].includes(tx.name)?'v1':null)
      switch(tx.name){
        case 'resident_admit':

@@ -57,6 +57,7 @@ export async function queryAttentionAiDiagnosticRows(db: QueryPort, actor: Atten
   const conversationId = attentionUuid(id)
   await command(db,"SET LOCAL statement_timeout='3000ms'")
   await command(db,"SET LOCAL lock_timeout='1000ms'")
+  await command(db,'SET LOCAL jit=off')
   const actorRows = (await db.query<{ allowed: boolean }>(`SELECT EXISTS(SELECT 1 FROM public."Usuario" u
     JOIN public."Rol" r ON r.id=u."rolId" JOIN public."Sede" s ON s.id=u."sedeId" JOIN public."Aliado" a ON a.id=s."aliadoId"
     WHERE u.id=$1 AND u.activo AND s.activa AND a.activo AND upper(trim(a.codigo))='FINSERPAY'

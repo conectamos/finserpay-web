@@ -228,6 +228,7 @@ DO $$ BEGIN
   END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS "AttentionDaptaEvent_pending" ON "AttentionDaptaEvent"("nextAttemptAt",id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS "AttentionDaptaEvent_collections_conflict" ON "AttentionDaptaEvent"("workspaceId","agentId","agentChannelId","phoneNumberId","wabaId",event,status,"messageAt","conversationId");
 CREATE TABLE IF NOT EXISTS "AttentionRequest" (
   "actorKey" text NOT NULL, "requestId" uuid NOT NULL, fingerprint text NOT NULL, "resultId" uuid,
   "createdAt" timestamptz NOT NULL DEFAULT now(), PRIMARY KEY("actorKey","requestId")
