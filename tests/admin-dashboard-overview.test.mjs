@@ -6,16 +6,17 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { createJiti } from "jiti";
+import { PGlite } from "@electric-sql/pglite";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": projectRoot } });
 const [{ resolveCapitalOriginal }, { buildCreditPaymentPlan }, { resolveDashboardMonth },
   { resolveAllyPaymentPlatform }, { summarizeProductPortfolioHealth }, { resolveCreditPaymentSummary },
-  { summarizeDashboardDelinquency, resolveDashboardDelinquencySellerIdentity }, { resolveCreditAssignedAdministrator }] = await Promise.all([
+  { summarizeDashboardDelinquency, resolveDashboardDelinquencySellerIdentity }] = await Promise.all([
   jiti.import("../lib/credit-capital.ts"), jiti.import("../lib/credit-payment-plan.ts"),
   jiti.import("../lib/dashboard-month.ts"), jiti.import("../lib/ally-payments-core.ts"),
   jiti.import("../lib/product-portfolio-health.ts"), jiti.import("../lib/credit-factory.ts"),
-  jiti.import("../lib/dashboard-delinquency.ts"), jiti.import("../lib/credit-assigned-seller.ts"),
+  jiti.import("../lib/dashboard-delinquency.ts"),
 ]);
 const dashboardSource = await readFile(path.join(projectRoot, "app/dashboard/_lib/admin-dashboard-data.ts"), "utf8");
 const executableSource = stripTypeScriptTypes(dashboardSource)
@@ -53,6 +54,7 @@ function mockDatabase(credits, payments) {
     key, selection === true ? item[key] : item[key] ? project(item[key], selection.select) : null,
   ]));
   const creditMatches = (item, where = {}) => {
+    if (where.sedeId != null && item.sedeId !== where.sedeId) return false;
     if (where.sede?.aliadoId != null && item.sede.aliadoId !== where.sede.aliadoId) return false;
     if (where.estado?.not != null && item.estado === where.estado.not) return false;
     if (where.estado?.notIn?.includes(item.estado)) return false;
@@ -73,8 +75,14 @@ function mockDatabase(credits, payments) {
   return { calls, prisma: {
     $queryRaw: async (strings, ...values) => {
       const ids = values[0];
-      calls.push({ operation: "signaturePresence", ids, query: strings.join("?") });
-      return credits.filter(item => ids.includes(item.id) && item.contratoFirmaDataUrl).map(({ id }) => ({ id }));
+      calls.push({ operation: "contracts", ids, query: strings.join("?") });
+      return ids.map(id => {
+        const item = creditById.get(id);
+        return {
+          id, plataforma: item.contratoSnapshot?.equipo?.plataforma,
+          imported: item.contratoSnapshot, signed: Boolean(item.contratoFirmaDataUrl),
+        };
+      });
     },
     credito: { findMany: async args => {
       calls.push({ operation: "credits", ...args });
@@ -106,7 +114,7 @@ async function overview(credits, payments = [], options = { aliadoId: 7, month: 
   const getOverview = runInNewContext(executableSource + "\ngetAdminDashboardOverview", {
     prisma, Date: FixedDate, resolveCapitalOriginal, buildCreditPaymentPlan,
     resolveDashboardMonth, resolveAllyPaymentPlatform, summarizeProductPortfolioHealth, resolveCreditPaymentSummary,
-    summarizeDashboardDelinquency, resolveDashboardDelinquencySellerIdentity, resolveCreditAssignedAdministrator,
+    summarizeDashboardDelinquency, resolveDashboardDelinquencySellerIdentity,
   });
   const result = await getOverview(options);
   return { result, calls };
@@ -335,12 +343,46 @@ test("valida presencia de firma en imports sin traer imágenes ni salir del alia
   ]);
   const creditQuery = calls.find(call => call.operation === "credits");
   assert.equal(Object.hasOwn(creditQuery.select, "contratoFirmaDataUrl"), false);
-  const presence = calls.find(call => call.operation === "signaturePresence");
+  assert.equal(Object.hasOwn(creditQuery.select, "contratoSnapshot"), false);
+  const presence = calls.find(call => call.operation === "contracts");
   assert.deepEqual(JSON.parse(JSON.stringify(presence.ids)), [1, 2]);
   assert.match(presence.query, /"id" = ANY\(\?::int\[\]\)/);
   assert.equal(result.delinquencyDetail.sellers.find(group => group.key === "usuario:15").overdueCredits, 1);
   assert.equal(result.delinquencyDetail.sellers.find(group => group.unassigned).overdueCredits, 1);
   assert.equal(result.delinquencyDetail.sellers.some(group => group.key === "usuario:700"), false);
+});
+
+test("proyección PostgreSQL mantiene la plataforma, firma y sello únicamente para saldos del alcance", async () => {
+  const imported = {
+    equipo: { plataforma: "ANDROID" }, cliente: { datos: "privados" },
+    origen: { tipo: "IMPORTACION_MASIVA", sinFirmaDigital: true },
+    asignacion: { tipoResponsable: "ADMINISTRADOR", vendedorId: null, sedeId: 70,
+      responsableUsuarioId: 15, vendedor: "Responsable importado" },
+    financiero: { selloFinanciero: { vigente: true }, cuotas: ["privadas"] },
+  };
+  const { calls } = await overview([
+    credit(1), credit(2), credit(3), credit(4, { siteId: 71 }), credit(5, { allyId: 8 }),
+    credit(6, { estado: "ANULADO" }), credit(7),
+  ], [payment(1, 7, 1000)], { aliadoId: 7, sedeId: 70 });
+  const { query, ids } = calls.find(call => call.operation === "contracts");
+  assert.deepEqual([...ids], [1, 2, 3]);
+  const db = new PGlite();
+  try {
+    await db.exec('CREATE TABLE "Credito" ("id" int, "contratoSnapshot" jsonb, "vendedorId" int, "contratoFirmaDataUrl" text)');
+    await db.query(`INSERT INTO "Credito" VALUES (1, $1, NULL, 'firma-privada'), (2, $1, 9, NULL),
+      (3, NULL, NULL, ''), (4, $1, NULL, NULL)`, [JSON.stringify(imported)]);
+    const { rows } = await db.query(query.replace("?", "$1") + " ORDER BY id", [[...ids]]);
+    assert.deepEqual(rows, [
+      { id: 1, plataforma: "ANDROID", imported: { origen: imported.origen, asignacion: imported.asignacion,
+        financiero: { selloFinanciero: { vigente: true } } }, signed: true },
+      { id: 2, plataforma: "ANDROID", imported: null, signed: false },
+      { id: 3, plataforma: null, imported: null, signed: false },
+    ]);
+  } finally {
+    await db.close();
+  }
+  const empty = await overview([credit(1)], [payment(1, 1, 1000)]);
+  assert.equal(empty.calls.some(call => call.operation === "contracts"), false);
 });
 
 test("salud y detalle calculan cambio de día y frontera15/16 por Bogotá independientemente del servidor", async () => {

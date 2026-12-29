@@ -337,8 +337,8 @@ test("el muro usa columnas livianas de DataCredito y no abre el payload de cada 
   const source = await readProjectFile("lib/solicitudes-storage.ts");
   const draftQuery = sourceBetween(
     source,
-    "async function readDraftRows",
-    "async function readCreditRows"
+    "function draftQueryScope",
+    "function creditQueryScope"
   );
 
   assert.match(

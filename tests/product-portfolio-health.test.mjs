@@ -30,6 +30,9 @@ function credit(id, brand, balance, days, ally=1, extra={}) {
 function loadOverview(credits, payments=[]) {
   const calls = {};
   const prisma = {
+    $queryRaw: async (_strings, ids) => ids.map(id => ({
+      id, plataforma: credits.find(c => c.id === id)?.contratoSnapshot?.equipo?.plataforma,
+    })),
     credito: { findMany: async args => {
       calls.credits = args;
       const excludedStates = args.where.estado.notIn || [args.where.estado.not];
@@ -88,7 +91,7 @@ test("respeta el filtro de aliado y comparte la actualización mensual de la gen
 
 test("reutiliza la plataforma contractual, su fallback histórico y no inventa productos", async () => {
   const {get,calls}=loadOverview([credit(1,"Apple",100,1,1,{contratoSnapshot:{equipo:{plataforma:"ANDROID"}}}),credit(2,"Apple iPhone",200,0),credit(3,"",300,16)]);
-  const data=await get();assert.equal(calls.credits.select.contratoSnapshot,true);assert.equal(calls.credits.select.equipoMarca,true);
+  const data=await get();assert.equal(calls.credits.select.contratoSnapshot,undefined);assert.equal(calls.credits.select.equipoMarca,true);
   assert.equal(data.productHealth.ANDROID.totalBalance,100);assert.equal(data.productHealth.IPHONE.totalBalance,200);
   assert.equal(data.unclassifiedPortfolioBalance,300);assert.equal(data.criticalBalance,300);
 });

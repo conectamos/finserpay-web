@@ -1,7 +1,11 @@
 // Owner-only exact second-note release. Installation keeps the prospective
 // authority empty. After the private engine is upgraded, a separately signed
 // short Spanish fixture must prove the stronger engine before activation.
-if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT) {
+// An exact performance release validates the installed state below, including
+// rejecting competing pins. A previous voice retry must not run its installer.
+const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
+if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT &&
+    !(performanceCommit && performanceCommit === process.env.RAILWAY_GIT_COMMIT_SHA)) {
   const {normalizeVoiceRetryRelease,verifyVoiceOwnerRetryRelease,applyVoiceOwnerRetryRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
   const {verifyAudioTranscriber,verifyAudioTranscriberQuality}=await import('./movil-ai-mfin/verify-audio-transcriber.mjs');
   const env=process.env,phase=env.FINSER_MOVIL_AUDIO_RETRY_PHASE;

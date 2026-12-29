@@ -24,6 +24,8 @@ const protection = earlyRequeryProtectionSql(setupSql).body;
 test("Cartera exige su commit exacto y conserva los selectores anteriores", () => {
   assert.equal(selectsCarteraPerformanceRelease({}), false);
   assert.equal(selectsCarteraPerformanceRelease(env), true);
+  assert.equal(selectsCarteraPerformanceRelease({ ...env, FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT: voice }), true);
+  assert.throws(() => selectsCarteraPerformanceRelease({ ...env, FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT: cartera }), /COMPETING_RELEASE/);
   assert.equal(selectsCarteraPerformanceRelease({ ...env, RAILWAY_GIT_COMMIT_SHA: voice }), false);
   assert.equal(selectsCarteraPerformanceRelease({ ...env, RAILWAY_GIT_COMMIT_SHA: score }), false);
   assert.throws(() => selectsCarteraPerformanceRelease({ ...env, RAILWAY_GIT_COMMIT_SHA: "d".repeat(40) }), /RELEASE_COMMIT/);
@@ -75,6 +77,9 @@ test("el predeploy exacto de Cartera solo llama verificaciones y termina antes d
   writeFileSync(path.join(root, "verify-fianza-registry-release.mjs"), 'export async function verifyClaimsRelease(){console.log("claims checked")}');
   writeFileSync(path.join(root, "verify-auco-admin-review-release.mjs"), 'export async function verifyAucoAdminReviewRelease(){console.log("auco checked")}');
   // The voice and other installation modules are deliberately absent.
-  const output = execFileSync(process.execPath, [entry], { env, encoding: "utf8" });
+  const output = execFileSync(process.execPath, [entry], {
+    env: { ...env, FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT: voice },
+    encoding: "utf8",
+  });
   assert.match(output, /claims checked\r?\nauco checked\r?\ncartera checked/);
 });

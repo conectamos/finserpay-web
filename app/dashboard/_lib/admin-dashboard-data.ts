@@ -4,7 +4,6 @@ import { resolveCreditPaymentSummary } from "@/lib/credit-factory";
 import { buildCreditPaymentPlan } from "@/lib/credit-payment-plan";
 import { resolveDashboardMonth } from "@/lib/dashboard-month";
 import { summarizeDashboardDelinquency, resolveDashboardDelinquencySellerIdentity, type AdminDashboardDelinquencyDetail } from "@/lib/dashboard-delinquency";
-import { resolveCreditAssignedAdministrator } from "@/lib/credit-assigned-seller";
 import type { DashboardDelinquencyCreditView } from "@/lib/dashboard-delinquency-view";
 import prisma from "@/lib/prisma";
 
@@ -14,7 +13,6 @@ import { summarizeProductPortfolioHealth, type PortfolioRiskBucket } from "@/lib
 export type { AdminDashboardDelinquencyDetail, AdminDashboardDelinquencyGroup } from "@/lib/dashboard-delinquency";
 
 export const adminDashboardCreditSelect = {
-  contratoSnapshot: true,
   contratoAceptadoAt: true,
   pagareAceptadoAt: true,
   equipoMarca: true,
@@ -49,6 +47,33 @@ export const adminDashboardCreditSelect = {
   valorFianza: true,
   valorInteres: true,
 } as const satisfies Prisma.CreditoSelect;
+
+// The full contract contains documents and financial schedules. Only the
+// platform and, for imports, seller attribution are used in this report.
+// Restrict the projection to IDs authorized by the Prisma query above.
+async function readDashboardContracts(ids: number[]) {
+  const rows = ids.length ? await prisma.$queryRaw<Array<{
+    id: number;
+    plataforma: unknown;
+    imported: Record<string, unknown> | null;
+    signed: boolean;
+  }>>`
+    SELECT "id", "contratoSnapshot" #> '{equipo,plataforma}' AS plataforma,
+      CASE WHEN "vendedorId" IS NULL THEN
+        CASE WHEN "contratoSnapshot" #>> '{origen,tipo}' = 'IMPORTACION_MASIVA' THEN
+          jsonb_build_object(
+            'origen', "contratoSnapshot" -> 'origen',
+            'asignacion', "contratoSnapshot" -> 'asignacion',
+            'financiero', jsonb_build_object('selloFinanciero', "contratoSnapshot" #> '{financiero,selloFinanciero}')
+          )
+        END
+      END AS imported,
+      CASE WHEN "vendedorId" IS NULL THEN COALESCE(octet_length("contratoFirmaDataUrl"), 0) > 0 ELSE false END AS signed
+    FROM "Credito"
+    WHERE "id" = ANY(${ids}::int[])
+  ` : [];
+  return new Map(rows.map(row => [row.id, row]));
+}
 
 export type AdminDashboardDailyPoint = {
   day: number;
@@ -227,21 +252,6 @@ export async function getAdminDashboardOverview({
     }),
   ]);
 
-  // Imported administrative assignments are only valid before a signature.
-  // Read presence for eligible IDs, keeping large signature images out of the
-  // dashboard query and never widening the authenticated ally's credit scope.
-  const assignmentCandidateIds = credits
-    .filter((credit) => resolveCreditAssignedAdministrator(credit))
-    .map((credit) => credit.id);
-  const signedAssignments = assignmentCandidateIds.length > 0
-    ? await prisma.$queryRaw<Array<{ id: number }>>`
-      SELECT "id" FROM "Credito"
-      WHERE "id" = ANY(${assignmentCandidateIds}::int[])
-        AND COALESCE("contratoFirmaDataUrl", '') <> ''
-    `
-    : [];
-  const signedAssignmentIds = new Set(signedAssignments.map((credit) => credit.id));
-
   const paidByCreditId = new Map(
     paymentTotals.map((payment) => [
       payment.creditoId,
@@ -254,12 +264,8 @@ export async function getAdminDashboardOverview({
       totalAbonado: paidByCreditId.get(credit.id) || 0,
     });
     const common = {
-      delinquencySource: {
-        ...credit,
-        contratoFirmaDataUrl: signedAssignmentIds.has(credit.id) ? "PRESENTE" : null,
-      },
+      source: credit,
       fullyPaid: paymentSummary.montoCredito > 0 && Math.round(paymentSummary.saldoPendiente * 100) === 0,
-      platform: resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca),
       aliadoNombre: credit.sede.aliado?.nombre || "Sin aliado",
       capitalColocado: resolveCapitalOriginal({
         cuotaInicial: credit.cuotaInicial,
@@ -318,7 +324,20 @@ export async function getAdminDashboardOverview({
   });
   const investedCapital = portfolio.reduce((sum, credit) => sum + credit.capitalColocado, 0);
   const closedCredits = portfolio.filter((credit) => credit.fullyPaid).length;
-  const activePortfolio = portfolio.filter((credit) => credit.saldoPendiente > 0);
+  const active = portfolio.filter((credit) => credit.saldoPendiente > 0);
+  const contracts = await readDashboardContracts(active.map(({ source }) => source.id));
+  const activePortfolio = active.map(({ source, ...credit }) => {
+    const contract = contracts.get(source.id);
+    return {
+      ...credit,
+      platform: resolveAllyPaymentPlatform({ equipo: { plataforma: contract?.plataforma } }, source.equipoMarca),
+      delinquencySource: {
+        ...source,
+        contratoSnapshot: contract?.imported,
+        contratoFirmaDataUrl: contract?.signed ? "PRESENTE" : null,
+      },
+    };
+  });
   const delinquencyDetail = summarizeDashboardDelinquency(activePortfolio.map((credit) => ({
     ...credit.delinquencySource,
     saldoPendiente: credit.saldoPendiente,

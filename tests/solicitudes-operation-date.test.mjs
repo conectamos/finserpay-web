@@ -20,6 +20,15 @@ let storage;
 let actionCalls = 0;
 const statements = [];
 const db = {
+  $transaction: (run, options) => {
+    assert.equal(options.isolationLevel, "RepeatableRead");
+    return pg.transaction((tx) => run({
+      $queryRawUnsafe: async (sql, ...values) => {
+        statements.push({ sql, values });
+        return (await tx.query(sql, values)).rows;
+      },
+    }));
+  },
   $queryRawUnsafe: async (sql, ...values) => {
     statements.push({ sql, values });
     return (await pg.query(sql, values)).rows;
@@ -141,7 +150,15 @@ test("Bogotá incluye exactamente el día operativo y ordena por operación, no 
   assert.deepEqual(ids((await list("2026-10-18")).items), ["C-105"]);
   assert.equal((await list("2026-10-22")).total, 0, "la importación posterior no cambia el periodo del crédito");
   const first = await list("2026-10-17", central, { pageSize: "2" });
+  const before = statements.length;
   const second = await list("2026-10-17", central, { pageSize: "2", page: "2" });
+  const pageQueries = statements.slice(before).filter(({ sql }) => sql.includes('AS "entityId"'));
+  assert.equal(pageQueries.length, 3, "dos lecturas de selección y solo un detalle para créditos");
+  for (const { sql } of pageQueries.slice(0, 2)) {
+    assert.doesNotMatch(sql, /FirmaSeguroProcess|VeriffIdentityValidation|contratoSnapshot|clienteNombre|CreditSadminRegistration/);
+  }
+  assert.match(pageQueries[2].sql, /c\."id" = ANY/);
+  assert.deepEqual(Array.from(pageQueries[2].values.at(-1)), [108, 107]);
   assert.equal(first.total, 7);
   assert.deepEqual(ids(first.items), ["C-104", "C-101"]);
   assert.deepEqual(ids(second.items), ["C-108", "C-107"]);

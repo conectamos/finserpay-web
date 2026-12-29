@@ -2876,7 +2876,15 @@ function buildCommonWhere(input: {
   return { conditions, values };
 }
 
-async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters) {
+type WallKey = Pick<SolicitudRow,
+  | "source" | "entityId" | "clienteDocumento" | "rawState" | "closedReason"
+  | "currentStep" | "createdAt" | "operationAt" | "canonicalCreditCreatedAt"
+  | "withdrawalPending" | "vendedorId" | "sedeId" | "aliadoId"
+> & Partial<Pick<SolicitudRow, "plataforma" | "clienteNombre" | "imei" | "numero" | "numeroCreditoVisible">>;
+
+type WallPageScope = { db: Prisma.TransactionClient; ids: number[] };
+
+function draftQueryScope(viewer: SolicitudViewer, filters: SolicitudFilters) {
   const platform = `COALESCE(NULLIF(d."plataforma", ''), dc."platform")`;
   const where = buildCommonWhere({
     alias: "d",
@@ -2907,8 +2915,19 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
       )
     )
   `);
+  return { where, platform };
+}
 
-  return prisma.$queryRawUnsafe<SolicitudRow[]>(
+async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters, page?: WallPageScope) {
+  if (page && !page.ids.length) return [];
+  const db = page?.db ?? prisma;
+  const { where, platform } = draftQueryScope(viewer, filters);
+  if (page) {
+    where.values.push(page.ids);
+    where.conditions.push(`d."id" = ANY($${where.values.length}::int[])`);
+  }
+
+  return db.$queryRawUnsafe<SolicitudRow[]>(
     `
       SELECT 'DRAFT'::text AS "source", d."id" AS "entityId",
         ('SOL-' || LPAD(d."id"::text, 6, '0')) AS "numero",
@@ -2941,7 +2960,7 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
         firma."updatedAt" AS "firmaUpdatedAt",
         NULL::boolean AS "deliverableReady", NULL::boolean AS "hasDeliveryEvidence"
       FROM "CreditoBorrador" d
-      ${aucoRequestJoin(await hasAucoRequests(prisma), "d")}
+      ${aucoRequestJoin(await hasAucoRequests(db), "d")}
       LEFT JOIN "Usuario" u ON u."id" = d."usuarioId"
       LEFT JOIN "Vendedor" v ON v."id" = d."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = d."sedeId"
@@ -2966,7 +2985,15 @@ async function readDraftRows(viewer: SolicitudViewer, filters: SolicitudFilters)
   );
 }
 
-async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters) {
+const visibleCreditNumber = `COALESCE((SELECT NULLIF(BTRIM(sadmin."numeroCredito"),'') FROM "CreditSadminRegistration" sadmin
+          WHERE sadmin."creditoId"=c."id" AND sadmin."numeroCreditoConfirmado"),c."folio")`;
+const firstDraftJoin = `LEFT JOIN LATERAL (
+        SELECT MIN(draft."createdAt") AS "createdAt"
+        FROM "CreditoBorrador" draft
+        WHERE draft."creditoId" = c."id"
+      ) solicitud ON TRUE`;
+
+function creditQueryScope(viewer: SolicitudViewer, filters: SolicitudFilters) {
   const platform = `COALESCE(NULLIF(c."contratoSnapshot"#>>'{equipo,plataforma}', ''), dc."platform")`;
   const createdAt = `COALESCE(solicitud."createdAt", c."createdAt" AT TIME ZONE 'UTC')`;
   const operationAt = `(c."fechaCredito" AT TIME ZONE 'UTC')`;
@@ -2980,12 +3007,22 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
     operationAtExpression: operationAt,
   });
   where.conditions.unshift("TRUE");
+  return { where, platform, createdAt, operationAt };
+}
 
-  return prisma.$queryRawUnsafe<SolicitudRow[]>(
+async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters, page?: WallPageScope) {
+  if (page && !page.ids.length) return [];
+  const db = page?.db ?? prisma;
+  const { where, platform, createdAt, operationAt } = creditQueryScope(viewer, filters);
+  if (page) {
+    where.values.push(page.ids);
+    where.conditions.push(`c."id" = ANY($${where.values.length}::int[])`);
+  }
+
+  return db.$queryRawUnsafe<SolicitudRow[]>(
     `
       SELECT 'CREDIT'::text AS "source", c."id" AS "entityId", c."folio" AS "numero",
-        COALESCE((SELECT NULLIF(BTRIM(sadmin."numeroCredito"),'') FROM "CreditSadminRegistration" sadmin
-          WHERE sadmin."creditoId"=c."id" AND sadmin."numeroCreditoConfirmado"),c."folio") AS "numeroCreditoVisible",
+        ${visibleCreditNumber} AS "numeroCreditoVisible",
         c."estado" AS "rawState", NULL::text AS "closedReason", NULL::integer AS "currentStep",
         c."usuarioId", c."vendedorId", c."sedeId", s."aliadoId",
         c."clienteNombre", c."clienteDocumento", c."imei", ${platform} AS "plataforma",
@@ -3003,16 +3040,12 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
         firma."updatedAt" AS "firmaUpdatedAt", c."deliverableReady",
         (c."fotoEntregaDataUrl" IS NOT NULL OR c."fotoRemisionDataUrl" IS NOT NULL) AS "hasDeliveryEvidence"
       FROM "Credito" c
-      ${aucoRequestJoin(await hasAucoRequests(prisma), "c")}
+      ${aucoRequestJoin(await hasAucoRequests(db), "c")}
       LEFT JOIN "Usuario" u ON u."id" = c."usuarioId"
       LEFT JOIN "Vendedor" v ON v."id" = c."vendedorId"
       LEFT JOIN "Sede" s ON s."id" = c."sedeId"
       LEFT JOIN "Aliado" a ON a."id" = s."aliadoId"
-      LEFT JOIN LATERAL (
-        SELECT MIN(draft."createdAt") AS "createdAt"
-        FROM "CreditoBorrador" draft
-        WHERE draft."creditoId" = c."id"
-      ) solicitud ON TRUE
+      ${firstDraftJoin}
       LEFT JOIN LATERAL (
         SELECT assessment."status", assessment."errorCode", assessment."platform", assessment."updatedAt"
         FROM "DataCreditoAssessment" assessment
@@ -3036,6 +3069,44 @@ async function readCreditRows(viewer: SolicitudViewer, filters: SolicitudFilters
     `,
     ...where.values
   );
+}
+
+// Keep the entire authorized document history for canonical selection, including
+// matches on older requests. Only search requests need names, IMEIs and SADMIN.
+async function readWallIndex(
+  db: Prisma.TransactionClient,
+  viewer: SolicitudViewer,
+  scope: SolicitudFilters,
+  search: boolean
+) {
+  const draft = draftQueryScope(viewer, scope);
+  const credit = creditQueryScope(viewer, scope);
+  const drafts = await db.$queryRawUnsafe<WallKey[]>(
+    `SELECT 'DRAFT'::text AS "source", d."id" AS "entityId",
+        d."estado" AS "rawState", d."closedReason", d."currentStep", d."clienteDocumento",
+        d."createdAt", d."createdAt" AS "operationAt",
+        (d."withdrawalRequestedAt" IS NOT NULL AND d."estado" = 'ABIERTO') AS "withdrawalPending",
+        d."vendedorId", d."sedeId", s."aliadoId"
+        ${search ? `, d."clienteNombre", d."imei", ('SOL-' || LPAD(d."id"::text, 6, '0')) AS "numero"` : ""}
+      FROM "CreditoBorrador" d
+      LEFT JOIN "Sede" s ON s."id" = d."sedeId"
+      WHERE ${draft.where.conditions.join(" AND ")}`,
+    ...draft.where.values
+  );
+  const credits = await db.$queryRawUnsafe<WallKey[]>(
+    `SELECT 'CREDIT'::text AS "source", c."id" AS "entityId",
+        c."estado" AS "rawState", NULL::text AS "closedReason", NULL::integer AS "currentStep",
+        c."clienteDocumento", ${credit.createdAt} AS "createdAt", ${credit.operationAt} AS "operationAt",
+        (c."createdAt" AT TIME ZONE 'UTC') AS "canonicalCreditCreatedAt",
+        c."vendedorId", c."sedeId", s."aliadoId"
+        ${search ? `, c."clienteNombre", c."imei", c."folio" AS "numero", ${visibleCreditNumber} AS "numeroCreditoVisible"` : ""}
+      FROM "Credito" c
+      LEFT JOIN "Sede" s ON s."id" = c."sedeId"
+      ${firstDraftJoin}
+      WHERE ${credit.where.conditions.join(" AND ")}`,
+    ...credit.where.values
+  );
+  return { drafts, credits };
 }
 
 function solicitudListState(row: SolicitudRow) {
@@ -3223,14 +3294,14 @@ function matchesState(
   );
 }
 
-function solicitudRowGroupKey(row: SolicitudRow) {
+function solicitudRowGroupKey(row: WallKey) {
   return (
     canonicalSolicitudDocumentKey(row.clienteDocumento) ||
     `${row.source}:${row.entityId}`
   );
 }
 
-function rawRowMatchesQuery(row: SolicitudRow, query: string) {
+function rawRowMatchesQuery(row: WallKey, query: string) {
   const normalizedQuery = query.trim().toLowerCase();
   if (!normalizedQuery) return true;
   const textMatch = [
@@ -3253,7 +3324,7 @@ function rawRowMatchesQuery(row: SolicitudRow, query: string) {
 }
 
 function matchesOperationalFilters(
-  row: SolicitudRow,
+  row: WallKey,
   item: ReturnType<typeof solicitudListState>,
   filters: SolicitudFilters,
   queryGroupKeys: ReadonlySet<string> | null
@@ -3378,11 +3449,65 @@ export async function listSolicitudes(input: {
   ]);
   await expireStaleSolicitudes();
   const scopeFilters = scopeOnlyFilters(input.filters);
-  const [drafts, credits, options] = await Promise.all([
-    readDraftRows(input.viewer, scopeFilters),
-    readCreditRows(input.viewer, scopeFilters),
+  // Filtering by process, delivery or platform needs the complete signals.
+  if (input.filters.estado || input.filters.plataforma) {
+    const [drafts, credits, options] = await Promise.all([
+      readDraftRows(input.viewer, scopeFilters),
+      readCreditRows(input.viewer, scopeFilters),
+      getFilterOptions(input.viewer),
+    ]);
+    const { rows, ...meta } = selectWallPage(input, drafts, credits, solicitudListState);
+    return {
+      items: rows.map(({ row, item }) => serializeSolicitudRow(row, input.viewer, item)),
+      ...meta,
+      options,
+    };
+  }
+
+  // Read the page and its details in one snapshot so a concurrent finalization
+  // cannot replace a draft between selection and hydration.
+  const [result, options] = await Promise.all([
+    prisma.$transaction(async (db) => {
+      const { drafts, credits } = await readWallIndex(db, input.viewer, scopeFilters, Boolean(input.filters.q));
+      // Without a state filter only cancellations affect visibility. Resolve
+      // them from the stored state and close reason, never publish this projection.
+      const { rows, ...meta } = selectWallPage(input, drafts, credits, (row) => ({
+        estado: resolveSolicitudStage({
+          source: row.source,
+          draftState: row.rawState,
+          closedReason: row.closedReason,
+          creditState: row.rawState,
+        }),
+        processStage: null,
+        deliveryStage: null,
+      }));
+      const idsFor = (source: WallKey["source"]) =>
+        rows.filter(({ row }) => row.source === source).map(({ row }) => row.entityId);
+      const fullDrafts = await readDraftRows(input.viewer, scopeFilters, { db, ids: idsFor("DRAFT") });
+      const fullCredits = await readCreditRows(input.viewer, scopeFilters, { db, ids: idsFor("CREDIT") });
+      const byId = new Map([...fullDrafts, ...fullCredits].map((row) => [`${row.source}:${row.entityId}`, row]));
+      const selected = rows.map(({ row }) => {
+        const full = byId.get(`${row.source}:${row.entityId}`);
+        if (!full) throw new Error("No se pudo obtener el detalle de la solicitud seleccionada.");
+        return full;
+      });
+      return { selected, meta };
+    }, { isolationLevel: "RepeatableRead", timeout: 15_000 }),
     getFilterOptions(input.viewer),
   ]);
+  return {
+    items: result.selected.map((row) => serializeSolicitudRow(row, input.viewer)),
+    ...result.meta,
+    options,
+  };
+}
+
+function selectWallPage<T extends WallKey>(
+  input: { viewer: SolicitudViewer; filters: SolicitudFilters },
+  drafts: T[],
+  credits: T[],
+  stateFor: (row: T) => ReturnType<typeof solicitudListState>
+) {
   const rawRows = [...drafts, ...credits];
   const queryGroupKeys = input.filters.q
     ? new Set(
@@ -3399,7 +3524,7 @@ export async function listSolicitudes(input: {
   // Canonical selection and state filters apply to the entire authorized set.
   // Only build timelines, actions and masked fields for the requested page.
   const all = selectedRows
-    .map((row) => ({ row, item: solicitudListState(row), operationAt: toIso(row.operationAt) }))
+    .map((row) => ({ row, item: stateFor(row), operationAt: toIso(row.operationAt) }))
     .filter(({ item }) =>
       isSolicitudVisibleOnWall(item.estado, input.filters.estado)
     )
@@ -3420,14 +3545,11 @@ export async function listSolicitudes(input: {
   const page = Math.min(input.filters.page, totalPages);
   const start = (page - 1) * input.filters.pageSize;
   return {
-    items: all
-      .slice(start, start + input.filters.pageSize)
-      .map(({ row, item }) => serializeSolicitudRow(row, input.viewer, item)),
+    rows: all.slice(start, start + input.filters.pageSize),
     total,
     page,
     pageSize: input.filters.pageSize,
     filters: { ...input.filters, page },
-    options,
   };
 }
 
