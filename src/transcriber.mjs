@@ -186,12 +186,27 @@ export function parseWhisperTranscript(raw,durationMs,modelType='base') {
   return {transcript:parsed.transcript,meanTokenProbability:parsed.meanTokenProbability}
 }
 
+// Preserve the originating application's voice policy when the primary
+// candidate is uncertain. A possible stop or sensitive/financial request
+// cannot turn into a commercial request solely because a second model disagrees.
+function uncertainSensitiveIntent(transcript) {
+  const accents={'á':'a','é':'e','í':'i','ó':'o','ú':'u','ü':'u'}
+  const message=transcript.toLowerCase().replace(/[áéíóúü]/g,letter=>accents[letter])
+    .replace(/[\p{P}\p{White_Space}]+/gu,' ').trim()
+  const stop=/(^| )(no (me )?(envien|envie|envies|manden|mande|mandes|escriban|escriba|escribas|contacten|contacte|llamen|llame|vuelvan a escribir|vuelva a escribir|vuelvas a escribir|volver a escribir)( mas)?( mensajes)?|no enviar mensajes|no quiero (mas )?mensajes|no quiero que me (manden|envien|escriban)|dejen de escribirme|deja de escribirme|dejen de contactarme|detener mensajes|stop)( |$)/
+  const sensitive=/(^| )(cedula|documento|dni|identidad|identific[a-z]*|pin|otp|clave|autoriz[a-z]*|consent[a-z]*|consient[a-z]*|confirm[a-z]*|recibo(s)?|comprobante(s)?|paz y salvo|prorroga(s)?|extension|compromiso|ya (realice|hice|pague|abone)|pago realizado)( |$)/
+  const financial=/(^| )(mi credito|mi cuota|mis cuotas|mi deuda|saldo|vencimiento|mora|deuda|pagar|pago(s)?|garantia|bloque[a-z]*|desbloque[a-z]*|no quiero|asesor humano)( |$)/
+  const withoutCapacity=message.replace(/\b(?:32|64|128|256|512|1024) ?gb\b/g,' ')
+  return stop.test(message)||sensitive.test(message)||financial.test(message)||/[0-9]{3,}/.test(withoutCapacity)
+}
+
 /** Retry a well-formed but uncertain base transcription with a stronger
  * local model. Do not use a prompt or change either confidence threshold.
- * Invalid model output is held rather than selecting another interpretation. */
+ * Invalid output or ambiguous opt-outs and sensitive requests are held. */
 export async function transcribeWhisperCandidates({decode,durationMs}) {
   const primary=inspectWhisperTranscript(await decode('base'),durationMs,'base')
   if(!primary)return null
+  if(!primary.accepted&&uncertainSensitiveIntent(primary.transcript))return null
   const parsed=primary.accepted?primary:inspectWhisperTranscript(await decode('small'),durationMs,'small')
   if(!parsed?.accepted)return null
   return {transcript:parsed.transcript,meanTokenProbability:parsed.meanTokenProbability,

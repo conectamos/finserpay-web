@@ -119,6 +119,30 @@ test('signed quality result reports the true allowlisted version and replays ide
   assert.equal(lab.calls(), 3)
 })
 
+test('an uncertain possible opt-out or sensitive financial request cannot be retried into a commercial intent', async () => {
+  const highSales=whisperResult('small','Quiero comprar un iPhone 13.',[0.92,0.94])
+  for(const possible of ['No me escriban más.', 'No quiero que me envíen mensajes.', 'Mi cédula es 12345678.',
+    'Mi crédito.', 'Quiero pagar mi cuota.', 'Solicito una prórroga.', 'Ya hice un pago.', 'Autorizo consultar.']) {
+    const calls=[]
+    const result=await transcribeWhisperCandidates({durationMs:1000,decode:async model=>{
+      calls.push(model);return model==='base'?whisperResult('base',possible,[0.65,0.70]):highSales
+    }})
+    assert.equal(result,null);assert.deepEqual(calls,['base'])
+  }
+  for(const text of ['No me escriban más.', 'Quiero pagar mi cuota.','Mi cédula es 12345678.']) {
+    const calls=[]
+    const result=await transcribeWhisperCandidates({durationMs:1000,decode:async model=>{
+      calls.push(model);return whisperResult('base',text,[0.91,0.93])
+    }})
+    assert.equal(result.transcript,text);assert.equal(result.engineVersion,ENGINE_VERSION);assert.deepEqual(calls,['base'])
+  }
+  const calls=[]
+  const result=await transcribeWhisperCandidates({durationMs:1000,decode:async model=>{
+    calls.push(model);return model==='base'?whisperResult('base','Quiero iPhone 13 de 128 GB.',[0.67,0.70]):highSales
+  }})
+  assert.equal(result.engineVersion,QUALITY_ENGINE_VERSION);assert.deepEqual(calls,['base','small'])
+})
+
 async function listen(server) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   return `http://127.0.0.1:${server.address().port}`
