@@ -1,11 +1,12 @@
 import "server-only";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal, type FinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { resolveActivationFirstPaymentDate } from "@/lib/credit-factory";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { AUCO_FACE_RESERVATION_LIMIT, aucoFaceLimitMessage, aucoFaceReservationCountSql, finalFaceNoticeAt, hasAlerts, lockAucoNotices, writeReceipt } from "./evidence";
@@ -144,13 +145,12 @@ function firstPaymentChangeForRestart(prior: FinancingTermsSeal, current: Financ
   const { fechaPrimerPago: previous, ...priorTerms } = prior.snapshot;
   const { fechaPrimerPago: next, ...currentTerms } = current.snapshot;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(previous) || !/^\d{4}-\d{2}-\d{2}$/.test(next) || next <= previous) return null;
-  if (Object.keys(priorTerms).length !== Object.keys(currentTerms).length ||
-      Object.keys(priorTerms).some(key => !Object.hasOwn(currentTerms, key) ||
-        priorTerms[key as keyof typeof priorTerms] !== currentTerms[key as keyof typeof currentTerms])) return null;
+  // Rebuilding the seal creates a fresh copy of the holder's authorization checklist.
+  if (!isDeepStrictEqual(priorTerms, currentTerms)) return null;
   return { previous, next, priorChecksum: prior.checksum, newChecksum: current.checksum };
 }
 
-async function inspect(id: number, nominalReview = false) {
+async function inspect(id: number, nominalReview = false, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
   if (!keys.whatsapp) return unavailable();
@@ -222,7 +222,7 @@ async function inspect(id: number, nominalReview = false) {
     snapshot: { ...prior.snapshot, fechaPrimerPago: firstPaymentChange.next, financialTermsSeal: currentSeal },
   };
 
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   const input = { reference, documentNumber: prior.documentNumber, name: prior.fullName,
     code: prior.face, channel: "whatsapp" as const, phone };
   if (source==="MIXED_CAPTURE" || source==="INVALIDATED_CAPTURE") {
@@ -350,9 +350,9 @@ function makeProof({ row, prior, phone, recovery, allowAlternatePhone, additiona
   return `${expiresAt}.${mac}`;
 }
 
-export async function inspectAucoFaceRestart(id: number, actorId: number, nominalReview = false) {
+export async function inspectAucoFaceRestart(id: number, actorId: number, nominalReview = false, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw changed();
-  const current = await inspect(id, nominalReview);
+  const current = await inspect(id, nominalReview, preview);
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline, Date.now() + proofWindow);
   if (expiresAt <= Date.now()) return unavailable();

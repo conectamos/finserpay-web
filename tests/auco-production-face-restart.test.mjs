@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { PGlite } from "@electric-sql/pglite";
@@ -425,6 +426,7 @@ const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("
 const load = name => jiti.import("../lib/" + name + ".ts");
 const record = await load("auco/record");
 const contract = await load("credit-amortization-contract");
+const { createCreditAuthorizationChecklist } = await load("credit-authorizations");
 const evidence = await load("auco/evidence");
 const errors = await load("credit-approval-errors");
 const { calculateFrenchAmortization } = await load("credit-amortization");
@@ -573,8 +575,8 @@ function draftFixture() {
   row.payload.clienteCorreo = credit.clienteCorreo = "cliente@demo.local";
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei };
-  const sealFor = (fechaPrimerPago, changes = {}) => contract.createFinancingTermsSeal({
-    folio: credit.folio, documento: row.clienteDocumento,
+  const sealFor = (fechaPrimerPago, changes = {}, autorizacionesTitular) => contract.createFinancingTermsSeal({
+    folio: credit.folio, documento: row.clienteDocumento, autorizacionesTitular,
     contrato: { ...row.payload, tipoDocumento: row.payload.clienteTipoDocumento },
     amortizacion: calculateFrenchAmortization({
       calculoVersion: credit.calculoVersion, valorVenta: credit.valorEquipoTotal, cuotaInicial: credit.cuotaInicial,
@@ -806,7 +808,7 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     async uploadDocument() { assert.fail("El reintento facial no envía un folio"); },
   };
   const service = compile("face-restart", {
-    "server-only": {}, "node:crypto": crypto,
+    "server-only": {}, "node:crypto": crypto, "node:util": { isDeepStrictEqual },
     "@/lib/prisma": { default: prisma }, "@/lib/credit-amortization-contract": contract,
     "@/lib/credit-factory": { resolveActivationFirstPaymentDate: ({ frequency }) => {
       assert.equal(frequency, currentPrepared.snapshot.frecuenciaPago);
@@ -1103,9 +1105,9 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     }
   });
 
-  async function setupExpired(reason = "UNUSED") {
+  async function setupExpired(reason = "UNUSED", snapshot = receipt.snapshot) {
     const contactAt = Date.now() - 25 * 60 * 60 * 1000;
-    const row = await setup({startedAt:contactAt,contactAuthorizedAt:contactAt},
+    const row = await setup({startedAt:contactAt,contactAuthorizedAt:contactAt,snapshot},
       reason==="INCOMPLETE" ? "REVIEW" : "BLOCKED");
     let eventKey;
     let noticeAt;
@@ -1195,6 +1197,44 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
       priorChecksum:receipt.snapshot.financialTermsSeal.checksum,
       newChecksum:currentPrepared.snapshot.financialTermsSeal.checksum});
     assert.equal(calls.length,1);
+  });
+
+  await t.test("renovar la fecha conserva las autorizaciones por valor y bloquea todo cambio, alta o pérdida", async () => {
+    const checklist = createCreditAuthorizationChecklist({
+      tratamientoDatos: true, centralesRiesgo: true, gestionCartera: true,
+      whatsappCredito: true, comunicacionesComerciales: false,
+    });
+    const modified = createCreditAuthorizationChecklist({ ...checklist.choices, whatsappCredito: false });
+    const previous = receipt.snapshot.fechaPrimerPago;
+    const financialTermsSeal = sealFor(new Date(previous + "T12:00:00Z"), {}, checklist);
+    const snapshot = { ...receipt.snapshot, financialTermsSeal };
+    const { row: before } = await setupExpired("UNUSED", snapshot);
+    const draftBefore = await draftRow();
+    const next = recomputeTerms(1, {}, structuredClone(checklist));
+    const offer = await inspect();
+    assert.equal(offer.available, true);
+    assert.deepEqual({ ...offer.firstPaymentChange }, { previous, next });
+    await assert.rejects(restart(offer.proof), /solicitud cambió/);
+    for (const changed of [modified, undefined]) {
+      recomputeTerms(1, {}, changed);
+      assert.equal((await inspect()).available, false);
+      await assert.rejects(restartWithDate(offer.proof, next), /solicitud cambió/);
+      assert.deepEqual(await processRow(), before);
+      assert.deepEqual(await draftRow(), draftBefore);
+      assert.equal(calls.length, 0);
+    }
+    recomputeTerms(1, {}, structuredClone(checklist));
+    assert.equal((await restartWithDate(offer.proof, next)).state, "FACE_PENDING");
+    const renewed = record.openReceipt(await processRow());
+    assert.deepEqual(renewed.snapshot.financialTermsSeal.snapshot.autorizacionesTitular, checklist);
+    assert.equal(renewed.faceRestart.previousSealed, before.sealed);
+    assert.equal(calls.length, 1);
+
+    const legacy = await setupExpired();
+    recomputeTerms(1, {}, checklist);
+    assert.equal((await inspect()).available, false);
+    assert.deepEqual(await processRow(), legacy.row);
+    assert.equal(calls.length, 0);
   });
 
   await t.test("la aprobación final recupera una revisión previa al folio tras una lectura de AUCO", async t => {
@@ -1330,13 +1370,13 @@ test("un nuevo intento se reserva y envía una vez en el borrador existente", as
     });
   });
 
-  function recomputeTerms(periods, changes) {
+  function recomputeTerms(periods, changes, autorizacionesTitular) {
     const previousDate = prepared.snapshot.fechaPrimerPago;
     const previous = new Date(previousDate + "T12:00:00Z");
     const earlier = new Date(Date.UTC(previous.getUTCFullYear(), previous.getUTCMonth() - (previous.getUTCDate() === 2 ? 1 : 0),
       previous.getUTCDate() === 2 ? 17 : 2, 12));
     const date = periods < 0 ? earlier : addPaymentFrequency(previous, prepared.snapshot.frecuenciaPago, periods);
-    const financialTermsSeal = sealFor(date, changes);
+    const financialTermsSeal = sealFor(date, changes, autorizacionesTitular);
     reservationDate = financialTermsSeal.snapshot.fechaPrimerPago;
     currentPrepared = { ...prepared, snapshot: { ...prepared.snapshot, fechaPrimerPago: reservationDate, financialTermsSeal } };
     return reservationDate;

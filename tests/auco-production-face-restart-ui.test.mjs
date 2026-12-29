@@ -157,6 +157,16 @@ test("la consulta de diagnóstico usa GET, descarta una respuesta de otro expedi
   assert.equal(reopened.current().loading, true);
 });
 
+test("al elegir cambio de WhatsApp se abre el destino directamente y cancelar no envía",async()=>{
+  let closed=false;
+  const ui=mount({onDismiss:()=>{closed=true;}});
+  await ui.reply({...offer,allowAlternatePhone:true,review:"REPLACEMENT"});
+  assert.match(ui.snapshot(),/Otro WhatsApp del mismo cliente/);
+  ui.click("Cancelar");
+  assert.ok(closed);
+  assert.equal(ui.requests.length,1);
+});
+
 test("el diagnóstico separa la incertidumbre de la ayuda y solo copia la referencia de la solicitud", async () => {
   let refreshed = 0;
   const support = { ...diagnosis, code: "UNCLEAR_EVIDENCE", action: "support" };

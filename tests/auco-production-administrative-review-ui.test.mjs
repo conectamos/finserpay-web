@@ -16,7 +16,7 @@ const text = value => Array.isArray(value) ? value.map(text).join(" ") : typeof 
   value && typeof value === "object" ? text(value.props?.children) : "";
 const components = { Button: "finser-button", Input: "finser-input" };
 
-function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false,
+function harness({ available = true, loseResponse = false, failRead = false, approvedContact = false, contactMismatch = false, approvedEmailSignature = false, onDismiss,
   guardianReview = false, guardianOffer, centralPortalReview, guardianPortalReview, emailMasked = "a***@example.com", registeredSuffix = "5678", suffix = "1234", postState = "SIGN_PENDING",signatureChannel } = {}) {
   const slots = [], requests = [], refreshes = [], pending = [];
   let cursor = 0, effects = [], tree;
@@ -41,6 +41,7 @@ function harness({ available = true, loseResponse = false, failRead = false, app
   };
   const props = {
     draftId: 8835,
+    onDismiss,
     contactMismatch,
     approvedContact,
     approvedEmailSignature,
@@ -220,6 +221,18 @@ test("el contacto aprobado solo se ofrece con una autorización vigente y ambos 
   assert.match(view.contents(), /AUCO aprobó la identidad con el WhatsApp terminado en\s+1234.*contacto autorizado en la solicitud termina en\s+5678/);
   assert.ok(view.button("Confirmar WhatsApp aprobado en AUCO"));
   assert.equal(view.requests[0].url, "/api/aprobaciones/centro/auco/8835/confirmar-contacto-aprobado");
+});
+
+test("la acción de contacto abre el formulario sin confirmar el número ni hacer envíos", async () => {
+  let closed=false;
+  const view=harness({approvedContact:true,onDismiss:()=>{closed=true;}});
+  await view.open();
+  assert.ok(view.form());
+  assert.equal(view.button("Confirmar contacto y enviar folio").props.disabled,true);
+  assert.match(view.contents(),/5678.*1234/);
+  view.button("Cancelar").props.onClick();
+  assert.ok(closed);
+  assert.equal(view.requests.length,1);
 });
 
 test("la discrepancia de WhatsApp explica una confirmación no disponible sin ofrecer envíos", async () => {

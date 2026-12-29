@@ -91,7 +91,7 @@ export async function verifyPriorFolioCancellation(row: Row, receipt: Receipt, a
   return !!input && await api.confirmCancellation(input, transfer.at, true);
 }
 
-async function inspect(id: number) {
+async function inspect(id: number, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return unavailable();
   const keys = productionKeys();
   if (!keys.whatsapp) return unavailable();
@@ -120,7 +120,7 @@ async function inspect(id: number) {
   const file = checkedOriginal(receipt, draft);
   if (!file) return unavailable();
   await signatureLayout(file.bytes, receipt.fullName);
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   if (!await api.inspectUnsignedCancellationTarget(input)) return unavailable();
   return { available: true as const, row, receipt, input, api, keys, deadline,
     prior: { sealed: row.sealed, faceHash: row.faceHash, docHash: row.docHash } };
@@ -151,9 +151,9 @@ async function hasCompletedSourceSignature(api: AucoCreditClient,
   }
 }
 
-export async function inspectAucoFolioRedirect(id: number, actor: number) {
+export async function inspectAucoFolioRedirect(id: number, actor: number, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actor) || actor <= 0) throw changed();
-  const offer = await inspect(id);
+  const offer = await inspect(id, preview);
   if (!offer.available) return offer;
   const expires = Math.min(offer.deadline, Date.now() + proofWindow);
   return { available: true as const, suffix: offer.input.phone.slice(-4), proof: proofFor(offer, actor, expires) };

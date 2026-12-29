@@ -3,7 +3,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
 import prisma from "@/lib/prisma";
-import { createAucoCreditClient, type AucoSurnameReview } from "./client";
+import { type AucoCreditClient, createAucoCreditClient, type AucoSurnameReview } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
 import { hasAlerts, writeReceipt } from "./evidence";
@@ -86,13 +86,13 @@ async function validHistory(row: Selected, receipt: Receipt) {
   return previous === "REVIEW" ? events?.clean === true : events?.clean === null;
 }
 
-async function inspect(id: number, actor: number) {
+async function inspect(id: number, actor: number, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actor) || actor <= 0) throw new SurnameReviewError(closed, 403);
-  const result = await inspectEvidence(id);
+  const result = await inspectEvidence(id, false, preview);
   return result?.candidate ? result : null;
 }
 
-async function inspectEvidence(id: number, automatic = false) {
+async function inspectEvidence(id: number, automatic = false, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return null;
   const keys = productionKeys();
   if (!keys.whatsapp) return null;
@@ -111,7 +111,7 @@ async function inspectEvidence(id: number, automatic = false) {
   const terms = readFinancingTermsSeal(receipt.snapshot.financialTermsSeal);
   if (!terms || terms.snapshot.documento !== receipt.documentNumber ||
       terms.snapshot.folio !== receipt.snapshot.aucoFolio || receipt.snapshot.clienteNombre !== receipt.fullName) return null;
-  const api = createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   const query = {
     reference: receipt.destination?.reference ?? row.processUuid, code: receipt.face,
     name: receipt.fullName, documentNumber: receipt.documentNumber, channel: "whatsapp" as const, phone,
@@ -151,8 +151,8 @@ function proofFor(row: Selected, actor: number, candidate: AucoSurnameReview, ex
   return String(expiresAt) + "." + mac;
 }
 
-export async function inspectAnalystSurname(id: number, actor: number) {
-  const result = await inspect(id, actor);
+export async function inspectAnalystSurname(id: number, actor: number, preview?: AucoCreditClient) {
+  const result = await inspect(id, actor, preview);
   if (!result) return { available: false, reason: closed };
   const { row, receipt, candidate, phone } = result;
   const expiresAt = Math.min(Date.now() + proofLifetime, receipt.startedAt + windowMs);

@@ -16,6 +16,7 @@ export type AucoOperationsDiagnosis = {
 type Database = Pick<typeof prisma, "$queryRawUnsafe">;
 type Selected = Row & Parameters<typeof fingerprint>[0] & {
   issue: AucoInboxIssue | null; step: number; withdrawalPending: boolean; reservations: number; guardianNotice: boolean;
+  documentFinished: boolean; draftVersion:string; processVersion:string; noticesVersion:string;
 };
 const diagnosis = (code: string, title: string, detail: string, action: AucoOperationsDiagnosis["action"]): AucoOperationsDiagnosis =>
   ({ code, title, detail, action });
@@ -70,12 +71,23 @@ function pdfDiagnosis(stage: Receipt["pdfReview"]) {
 }
 
 export async function readAucoOperationsDiagnosis(id: number, db: Database = prisma, central=false) {
+  return (await readAucoOperationsContext(id,db,central)).diagnosis;
+}
+
+// Internal only. Never return the context (including the sealed receipt) from an HTTP handler.
+export async function readAucoOperationsContext(id: number, db: Database = prisma, central=false) {
   const item = await getOperationalCase("DRAFT", id, db);
   if (item.signature.provider !== "AUCO") throw notFound();
   const [row] = await db.$queryRawUnsafe<Selected[]>(`
     SELECT p.*, d.id, d."usuarioId", d."vendedorId", d."sedeId", d."clienteDocumento", d.imei,
       d.payload, d."currentStep" AS step, (d."withdrawalRequestedAt" IS NOT NULL) AS "withdrawalPending",
+      d.xmin::text AS "draftVersion", p.xmin::text AS "processVersion",
+      (SELECT coalesce(string_agg(w.xmin::text,',' ORDER BY w."eventKey"),'') FROM public."AucoWebhookInbox" w
+        WHERE w."processHash" IN (p."faceHash",p."docHash")) AS "noticesVersion",
       ${aucoFaceReservationCountSql('p."draftId"')} AS reservations, ${aucoInboxIssueSql} AS issue,
+      EXISTS (SELECT 1 FROM public."AucoWebhookInbox" f
+        WHERE f."processHash"=p."docHash" AND f.kind='document' AND f.status='FINISH'
+          AND f.finished IS NULL AND f."needsReview" IS FALSE) AS "documentFinished",
       (SELECT count(*)=2
         AND count(*) FILTER (WHERE kind='veriface' AND status='BLOCKED' AND finished IS TRUE AND "needsReview"
           AND "eventKey"=encode(sha256(convert_to('finser.auco.blocked-face-alert.v1:'||p."faceHash"||':1','UTF8')),'hex'))=1
@@ -102,7 +114,20 @@ export async function readAucoOperationsDiagnosis(id: number, db: Database = pri
     ? diagnosis("AUCO_ALERT","AUCO informó una aprobación manual",
       "Revalida con AUCO la aprobación y la captura de esta misma solicitud antes de enviar el folio.", "revalidate")
     : await explain(db,row,receipt,approved,item.signature.status==="SIGNED");
-  return {...result,control:projectAucoControl(row,receipt,result.code,approved,AUCO_FACE_RESERVATION_LIMIT,central,guardianCandidate)};
+  const control=projectAucoControl(row,receipt,result.code,approved,AUCO_FACE_RESERVATION_LIMIT,central,guardianCandidate);
+  return {diagnosis:{...result,control},row,receipt};
+}
+
+export async function sameAucoOperationsContext(row:Selected, db: Database = prisma) {
+  const [current] = await db.$queryRawUnsafe<{ok:boolean}[]>(`
+    SELECT TRUE AS ok FROM public."AucoFactoryProcess" p JOIN public."CreditoBorrador" d ON d.id=p."draftId"
+    WHERE p."draftId"=$1 AND p.xmin::text=$2 AND d.xmin::text=$3
+      AND p."creditoId" IS NULL AND d."creditoId" IS NULL AND d.estado='ABIERTO' AND d."withdrawalRequestedAt" IS NULL
+      AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>clock_timestamp()
+      AND (SELECT coalesce(string_agg(w.xmin::text,',' ORDER BY w."eventKey"),'') FROM public."AucoWebhookInbox" w
+        WHERE w."processHash" IN (p."faceHash",p."docHash"))=$4`,
+    row.draftId,row.processVersion,row.draftVersion,row.noticesVersion);
+  return current?.ok===true;
 }
 
 async function explain(db: Database,row:Selected,receipt:Receipt|undefined,approved:boolean,verified:boolean):Promise<AucoOperationsDiagnosis> {
@@ -146,22 +171,34 @@ async function explain(db: Database,row:Selected,receipt:Receipt|undefined,appro
     return diagnosis("DRAFT_CHANGED", "Los datos de la solicitud cambiaron",
       "Revisa el expediente con Administración Central antes de autorizar otro envío.", "support");
   }
-  if (receipt?.reactivationRequest && hasDocument && (row.issue==="SIGN_REJECT" || row.issue==="SIGN_EXPIRED")) {
-    if (await hasAlerts(db,row,receipt.faceRestart,receipt.folioRedirect,receipt.administrativeFace,receipt.reactivationRequest.notices)) {
-      return diagnosis("AUCO_ALERT", "AUCO requiere revisar una alerta",
-        "Revisa los avisos del folio reactivado en AUCO. La entrega sigue bloqueada.", "support");
-    }
-    return receipt.reactivationRequest.status==="ACCEPTED"
+  const adverseDocument = row.issue==="SIGN_REJECT" || row.issue==="SIGN_EXPIRED";
+  const reactivation = hasDocument && adverseDocument ? receipt?.reactivationRequest : undefined;
+  if (reactivation && await hasAlerts(db,row,receipt?.faceRestart,receipt?.folioRedirect,receipt?.administrativeFace,reactivation.notices)) {
+    return diagnosis("AUCO_ALERT", "AUCO requiere revisar una alerta",
+      "Revisa los avisos del folio reactivado en AUCO. La entrega sigue bloqueada.", "support");
+  }
+  const pdf = hasDocument ? pdfDiagnosis(receipt?.pdfReview) : null;
+  const cause = receipt?.reviewCause?.revision===row.revision && (row.state==="BLOCKED" || row.state==="REVIEW")
+    ? receipt.reviewCause : undefined;
+  // FINISH rules out a second delivery, regardless of webhook order. It does
+  // not resolve a prior notice or establish that the PDF is authentic.
+  if (hasDocument && row.documentFinished && (adverseDocument || row.issue==="MANUAL_FACE" ||
+      cause?.code==="SIGN_REJECTED" || cause?.code==="SIGN_EXPIRED")) {
+    return pdf ?? diagnosis("FINISH_REVIEW", "AUCO notificó la finalización del folio",
+      row.issue==="MANUAL_FACE"
+        ? "Falta conciliar la aprobación manual con el folio. Verifica la firma y el PDF de esta misma solicitud."
+        : "También hay un aviso de rechazo o vencimiento. Verifica la firma y el PDF del mismo folio antes de continuar.", "verify");
+  }
+  if (reactivation) {
+    return reactivation.status==="ACCEPTED"
       ? diagnosis("REACTIVATED", "AUCO aceptó la reactivación del folio",
         "Cuando el cliente complete la firma, verifica la firma y el PDF del mismo folio.", "verify")
       : diagnosis("REACTIVATION_UNCONFIRMED", "Reactivación pendiente de confirmar",
         "Consulta el envío en AUCO. Evita enviar otra invitación y verifica el PDF cuando el cliente firme.", "verify");
   }
   if (notice && row.issue !== "VERIFY_PDF") return notice;
-  const pdf = hasDocument ? pdfDiagnosis(receipt?.pdfReview) : null;
   if (pdf) return pdf;
-  const cause = receipt?.reviewCause;
-  if (cause && cause.revision===row.revision && (row.state==="BLOCKED" || row.state==="REVIEW")) {
+  if (cause) {
     switch (cause.code) {
       case "AUCO_FACE_CONTACT_MISMATCH":
         if (!hasDocument) return diagnosis(cause.code,"AUCO reporta otro WhatsApp",

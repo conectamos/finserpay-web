@@ -43,7 +43,7 @@ function mockDiagnostic(row) {
     code,false,2,true);
   return response({control,code,title:"Diagnóstico",detail:"Consulta de prueba",action:doc?"verify":"revalidate"});
 }
-async function workspace({ item = fixture(), sync, openLegacy = true, routeProps, diagnostic=mockDiagnostic } = {}) {
+async function workspace({ item = fixture(), sync, openLegacy = true, routeProps, diagnostic=mockDiagnostic, preview } = {}) {
   const slots = [], requests = [];
   let poll, missing = false;
   let hookIndex = 0, dirty = true, effects = [], tree;
@@ -72,6 +72,18 @@ async function workspace({ item = fixture(), sync, openLegacy = true, routeProps
     window: { setInterval: fn => {poll=fn;return 1;}, clearInterval() {poll=undefined;} },
     document: { get hidden(){ return !missing; }, addEventListener() {}, removeEventListener() {} },
     fetch: async (url, options = {}) => {
+      if (url.endsWith("/acciones")) {
+        assert.equal(options.method,"GET");
+        assert.equal(options.cache,"no-store");
+        const row=items.get(Number(url.split("/").at(-2)));
+        const {control,code}=await mockDiagnostic(row).json();
+        const status=control.hasDocument?"CREATED":code==="FACE_NOT_STARTED"?"LOCAL":code==="MANUAL_FACE"?"VALIDATED":
+          code==="FACE_PENDING"?"INPROGRESS":"UNKNOWN";
+        const sample={draftId:row.id,revision:control.revision,code,status,
+          attempts:null,contact:"UNKNOWN",alternate:false,partial:false,reason:null,
+          tools:aucoControl.planAucoOperations(control,code,true).tools};
+        return preview ? preview(sample,options) : response(sample);
+      }
       if (url.endsWith("/diagnostico")) {
         assert.equal(options.method, "GET");
         return diagnostic(items.get(Number(url.split("/").at(-2))));
@@ -285,6 +297,73 @@ test("abre una sola herramienta por expediente y bloquea las demás durante una 
   } finally { ui.dispose(); }
 });
 
+test("solo muestra la gestión confirmada y diferencia la consulta de un envío",async()=>{
+  const ui=await workspace({item:aucoDraft(),openLegacy:false,preview:sample=>
+    response({...sample,status:"APPROVED",contact:"DIFFERENT",tools:["contact"],attempts:3})});
+  try {
+    assert.match(text(ui.tree()),/Identidad aprobada/);
+    assert.match(text(ui.tree()),/3 intentos de captura/);
+    assert.match(text(ui.tree()),/WhatsApp diferente/);
+    assert.equal(nodes(ui.tree()).some(n=>n.type==="./auco-capture-viewer"),false);
+    assert.equal(recheck(ui),undefined);
+    assert.equal(nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.hasAction,true);
+    assert.ok(button(ui.tree(),aucoControl.aucoTools.contact));
+    for (const key of ["surname","manual","capture","portal"]) assert.equal(button(ui.tree(),aucoControl.aucoTools[key]),undefined);
+    assert.equal(posts(ui).length,0);
+  } finally {ui.dispose();}
+});
+
+test("una aprobación tiene prioridad sobre el aviso genérico de captura y no se envía al abrir",async()=>{
+  const ui=await workspace({item:aucoDraft(),openLegacy:false,preview:sample=>
+    response({...sample,status:"APPROVED",tools:[],contact:"MATCH",reason:"Esta solicitud no admite una nueva captura."})});
+  try {
+    assert.ok(recheck(ui));
+    assert.match(nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.liveHint,/Si coinciden, AUCO enviará el folio/);
+    assert.equal(posts(ui).length,0);
+  } finally {ui.dispose();}
+});
+
+test("distingue el segundo consumo de editar el contacto y no ofrece imágenes sin capturas",async()=>{
+  const ui=await workspace({item:aucoDraft(18,"FACE_PENDING"),openLegacy:false,preview:sample=>
+    response({...sample,tools:["capture"],alternate:true,attempts:0})});
+  try {
+    assert.ok(button(ui.tree(),"Nueva validación o cambio de WhatsApp"));
+    assert.equal(recheck(ui),undefined);
+    assert.equal(nodes(ui.tree()).some(n=>n.type==="./auco-capture-viewer"),false);
+    assert.match(nodes(ui.tree()).find(n=>n.type?.name==="AucoCaseDiagnostic").props.liveHint,/segundo y último/);
+    assert.equal(posts(ui).length,0);
+  } finally {ui.dispose();}
+});
+
+for (const invalid of [{draftId:19},{revision:7},{status:"REJECT_PRIVATE"},{tools:["foo"]},{reason:"http://private"},null]) {
+  test("no monta opciones ante una respuesta inválida o de otra revisión "+JSON.stringify(invalid),async()=>{
+    const ui=await workspace({item:aucoDraft(),openLegacy:false,preview:sample=>invalid ? response({...sample,...invalid}) : response(null,false)});
+    try {
+      assert.match(text(ui.tree()),/No se pudo confirmar el estado actual/);
+      for (const label of Object.values(aucoControl.aucoTools)) assert.equal(button(ui.tree(),label),undefined);
+      assert.equal(posts(ui).length,0);
+    } finally {ui.dispose();}
+  });
+}
+
+test("descarta una respuesta tardía al cambiar de expediente sin enviar ni transferir acciones",async()=>{
+  let release,first;
+  const ui=await workspace({item:aucoDraft(),openLegacy:false,preview:(sample,options)=>{
+    if (sample.draftId!==18) return response({...sample,tools:[],status:"FINISH"});
+    first=options.signal;
+    return new Promise(resolve=>{release=()=>resolve(response({...sample,tools:["capture"]}));});
+  }});
+  try {
+    await ui.select(aucoDraft(19,"SIGN_PENDING"));
+    assert.ok(first.aborted);
+    release();
+    await ui.flush();
+    assert.match(text(ui.tree()),/Folio finalizado/);
+    assert.equal(button(ui.tree(),aucoControl.aucoTools.capture),undefined);
+    assert.equal(posts(ui).length,0);
+  } finally {ui.dispose();}
+});
+
 test("un desistimiento incierto suspende la recuperación hasta comprobar el cierre de la misma solicitud",async()=>{
   const ui=await workspace({item:aucoDraft(),openLegacy:false});
   const withdrawal=()=>nodes(ui.tree()).find(n=>n.type==="./auco-withdrawal").props;
@@ -384,7 +463,7 @@ test("la revisión manual ofrece revalidar antes de pedir fotos y confirma el po
     return response({ state: "SIGN_PENDING", message: "AUCO recibió el folio." });
   } });
   try {
-    assert.match(text(ui.tree()), /Validación manual de AUCO/);
+    assert.match(text(ui.tree()), /Identidad validada manualmente/);
     assert.match(text(ui.tree()), /Revalidar con AUCO/);
     assert.doesNotMatch(text(ui.tree()), /aprobada|nuevas fotos|«Validado»/i);
     assert.equal(button(ui.tree(), "Verificar firma y PDF"), undefined);

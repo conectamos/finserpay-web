@@ -1,4 +1,5 @@
 import "server-only";
+import type { AucoCreditClient } from "./client";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import prisma from "@/lib/prisma";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
@@ -25,7 +26,7 @@ const held = `p.state IN ('BLOCKED','REVIEW') AND p."creditoId" IS NULL AND p."c
 const fromPending = `EXISTS (SELECT 1 FROM public."AucoFactoryAudit" WHERE "draftId"=p."draftId"
   AND "revision"=p."revision"-1 AND state='SIGN_PENDING')`;
 
-async function inspect(id: number) {
+async function inspect(id: number, preview?: AucoCreditClient) {
   const invalid = unavailable("Verifica la firma y el PDF. Solo se puede reactivar el mismo folio rechazado o vencido, sin firma ni alertas.");
   if (!productionAucoEnabled()) return invalid;
   const keys = productionKeys();
@@ -49,7 +50,7 @@ async function inspect(id: number) {
       (row.pendingManualFaceNotice && !receipt.administrativeFace) ||
       digest("document:" + receipt.signature.code) !== row.docHash || digest("veriface:" + receipt.face) !== row.faceHash) return invalid;
 
-  const checked = await verifyAucoWhatsappSigner(row,receipt,keys);
+  const checked = await verifyAucoWhatsappSigner(row, receipt, keys, preview);
   if (!checked.available) return checked;
   const { api, input, deadline, identityAt } = checked;
   const trace = await api.inspectDocumentReactivation(input, identityAt);
@@ -75,9 +76,9 @@ function makeProof({row,receipt,trace,notices,input}:Offer, actorId:number, expi
   return `${expiresAt}.${mac}`;
 }
 
-export async function inspectAucoReactivation(id:number,actorId:number) {
+export async function inspectAucoReactivation(id:number,actorId:number, preview?: AucoCreditClient) {
   if (!Number.isSafeInteger(actorId) || actorId<=0) throw changed();
-  const current = await inspect(id);
+  const current = await inspect(id, preview);
   if (!current.available) return current;
   const expiresAt = Math.min(current.deadline,Date.now()+windowMs);
   if (expiresAt<=Date.now()) throw changed();

@@ -11,6 +11,11 @@ type Delivery = { channel?: "web" | "whatsapp" };
 type WithPhone = Delivery & { phone?: string };
 type Person = { reference: string; documentNumber: string; name: string };
 type FaceQuery = Person & WithPhone & { code: string };
+type FacePreview = {
+  status: "INPROGRESS" | "APPROVED" | "VALIDATED" | "BLOCKED" | "INVALIDATED" | "EXPIRED" | "UNKNOWN";
+  attempts: number | null;
+  contact: "MATCH" | "DIFFERENT" | "UNKNOWN";
+};
 export type AucoNameParts = {
   given: readonly [string, string];
   surnames: readonly [string, string];
@@ -441,14 +446,34 @@ function requireProduction() {
       process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") throw Error("AUCO_DISABLED");
 }
 
-export function createAucoCreditClient({ puk, prk, creator }: Keys) {
+export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { preview: true; signal?:AbortSignal }) {
   requireProduction();
   if (!matches(puk, /^puk_[a-zA-Z0-9_-]{16,400}$/) || !matches(prk, /^prk_[a-zA-Z0-9_-]{16,400}$/) ||
       !matches(creator, mail) || creator.length > 254) throw Error("AUCO_KEY");
 
-  async function request(path: "/veriface" | "/document/upload" | "/document" | "/document/roadmap" |
-    "/document/reminder" | "/document/reactivate" | "/document/cancel", input: string | Json) {
+  // One preview instance per diagnostic request. Keep the serialized response
+  // for this request only, including a failed read, and parse it per inspector.
+  // The regular client always goes back to AUCO before committing an action.
+  const reads = options?.preview === true ? new Map<string, Promise<string>>() : null;
+  type Path = "/veriface" | "/document/upload" | "/document" | "/document/roadmap" |
+    "/document/reminder" | "/document/reactivate" | "/document/cancel";
+  async function request(path: Path, input: string | Json) {
     requireProduction();
+    if (!reads) return send(path, input);
+    if (options?.signal?.aborted) throw Error("AUCO_UNAVAILABLE");
+    if (typeof input !== "string" || !["/veriface", "/document", "/document/roadmap"].includes(path)) {
+      throw Error("AUCO_PREVIEW_READ_ONLY");
+    }
+    const key = path + ":" + input;
+    let result = reads.get(key);
+    if (!result) {
+      result = send(path, input).then(value => JSON.stringify(value));
+      reads.set(key, result);
+    }
+    return object(JSON.parse(await result));
+  }
+
+  async function send(path: Path, input: string | Json) {
     const url = new URL(base + path);
     const read = typeof input === "string";
     if (read) url.searchParams.set("code", input);
@@ -458,7 +483,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
       response = await fetch(url, {
         method: read ? "GET" : path === "/document/reactivate" ? "PUT" : "POST",
         redirect: "error", cache: "no-store", credentials: "omit",
-        signal: AbortSignal.timeout(20000),
+        signal: options?.signal ? AbortSignal.any([options.signal,AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
         headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: read ? puk : prk },
         body: read ? undefined : JSON.stringify(input),
       });
@@ -530,6 +555,22 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
         data.identificationNumber !== documentNumber) throw Error("AUCO_MISMATCH");
     if (!matchesName(data.name, name)) throw Error("AUCO_MISMATCH");
     return data;
+  }
+
+  // Display metadata only. Neither a provider status nor a matching contact
+  // authenticates a person or replaces the approval checks in readFace.
+  async function previewFace(input: FaceQuery): Promise<FacePreview> {
+    if (!reads) throw Error("AUCO_PREVIEW_REQUIRED");
+    const data = await readBoundFace(input);
+    const phone = input.channel === "whatsapp" ? explicitColombianWhatsapp(data.phone) : null;
+    const { status, attempts } = data;
+    return {
+      status: status === "INPROGRESS" || status === "APPROVED" || status === "VALIDATED" ||
+        status === "BLOCKED" || status === "INVALIDATED" || status === "EXPIRED" ? status : "UNKNOWN",
+      attempts: Array.isArray(attempts) && attempts.length <= 3 &&
+        attempts.every(item => item && typeof item === "object" && !Array.isArray(item)) ? attempts.length : null,
+      contact: !phone ? "UNKNOWN" : phone === input.phone ? "MATCH" : "DIFFERENT",
+    };
   }
 
   async function readFace(input: FaceQuery) {
@@ -2262,6 +2303,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
   }
 
   async function cancelUnsignedDocument(input: DocumentQuery): Promise<true> {
+    if (reads) throw Error("AUCO_PREVIEW_READ_ONLY");
     if (!await inspectUnsignedCancellationTarget(input)) throw Error("AUCO_CANCEL_CONFLICT");
     const requestedAt = Date.now();
     const reply = await request("/document/cancel", {
@@ -2280,7 +2322,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys) {
     inspectPortalApprovedFace, inspectFinalFaceApproval, inspectApprovedContactMismatch, inspectExpiredFaceRestart, inspectManualMismatchRestart, inspectCentralPortalValidatedMismatch, inspectMixedCaptureRestart, inspectInvalidatedMixedCaptureRestart, uploadDocument, getDocument, getRoadmap, inspectHistoricalEmailSignature, remindDocument,
     inspectDocumentReactivation, reactivateDocument,
     inspectUnsignedCancellationTarget, cancelUnsignedDocument, confirmCancellation,
-    inspectProviderValidatedFace, readFaceCaptures };
+    inspectProviderValidatedFace, readFaceCaptures, previewFace };
 }
 
 export type AucoCreditClient = ReturnType<typeof createAucoCreditClient>;

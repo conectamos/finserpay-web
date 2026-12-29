@@ -4,7 +4,7 @@ import prisma from "@/lib/prisma";
 import { readFinancingTermsSeal } from "@/lib/credit-amortization-contract";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { tryAcquireSolicitudOperationLock } from "@/lib/firmaseguro-storage";
-import { createAucoCreditClient } from "./client";
+import { type AucoCreditClient, createAucoCreditClient } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { recoverSignedDocument } from "./document-recovery";
 import { prepare } from "./draft";
@@ -39,7 +39,7 @@ const query=`
     AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroProcess" x WHERE x."draftId"=d.id)
     AND NOT EXISTS (SELECT 1 FROM public."FirmaSeguroDraftDispatch" x WHERE x."draftId"=d.id)`;
 
-async function inspect(id:number) {
+async function inspect(id:number, preview?: AucoCreditClient) {
   if (!productionAucoEnabled()) return null;
   const keys=productionKeys();
   if (!keys.whatsapp) return null;
@@ -69,7 +69,7 @@ async function inspect(id:number) {
       draft.snapshot.aucoFolio!==original.folio || receipt.snapshot.aucoFolio!==original.folio ||
       draft.fingerprint!==receipt.fingerprint || draft.signer.identification!==receipt.documentNumber ||
       draft.signer.name!==receipt.fullName || draft.signer.email!==receipt.email || draft.signer.phone!==receipt.phone) return null;
-  const api=createAucoCreditClient(keys);
+  const api = preview ?? createAucoCreditClient(keys);
   try {
     const parts=receipt.faceRestart?.mixedCapture?undefined:finalFaceNameParts(receipt.snapshot,receipt.fullName);
     const face=await api.inspectFinalFaceApproval({...person,code:receipt.face},contactAuthorizedAt,faceNoticeAt,parts,
@@ -78,7 +78,8 @@ async function inspect(id:number) {
     const proof=await api.inspectHistoricalEmailSignature({...person,...signature,email:receipt.email,
       originalSha256:original.sha},identityAt);
     if (!proof || proof.signedAt>finishNoticeAt+60_000 || historicalEmailProofDigest(row,receipt,proof)!==proof.digest) return null;
-    const {url:_,...timeline}=proof;
+    const {digest,notifiedAt,whatsappReadAt,remindedAt,updatedAt,signerUpdatedAt,readAt,signedAt}=proof;
+    const timeline={digest,notifiedAt,whatsappReadAt,remindedAt,updatedAt,signerUpdatedAt,readAt,signedAt};
     return {row,receipt,draft,keys,api,deadline,timeline,finishNoticeAt,checksum:terms.checksum};
   } catch(error) {
     if (error instanceof Error && /^AUCO_(?:MISMATCH|SCHEMA|INPUT|URL|SIGNER_CONFIG)$/.test(error.message)) return null;
@@ -97,9 +98,9 @@ function offerProof({row,receipt,timeline,finishNoticeAt,checksum}:Eligible,acto
       finishNoticeAt,checksum,timeline.digest])).digest("hex")}`;
 }
 
-export async function inspectAucoHistoricalEmail(id:number,actorId:number) {
+export async function inspectAucoHistoricalEmail(id:number,actorId:number, preview?: AucoCreditClient) {
   if (!validId(id) || !validId(actorId)) throw conflict();
-  const candidate=await inspect(id);
+  const candidate=await inspect(id, preview);
   if (!candidate) return unavailable();
   const expiresAt=Math.min(candidate.deadline,Date.now()+proofWindow);
   if (expiresAt<=Date.now()) return unavailable();
