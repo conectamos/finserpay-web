@@ -1,3 +1,19 @@
+// Owner-only exact second-note release. Installation keeps the prospective
+// authority empty. After the private engine is upgraded, a separately signed
+// short Spanish fixture must prove the stronger engine before activation.
+if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT) {
+  const {normalizeVoiceRetryRelease,verifyVoiceOwnerRetryRelease,applyVoiceOwnerRetryRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  const {verifyAudioTranscriber,verifyAudioTranscriberQuality}=await import('./movil-ai-mfin/verify-audio-transcriber.mjs');
+  const env=process.env,phase=env.FINSER_MOVIL_AUDIO_RETRY_PHASE;
+  const normalized=normalizeVoiceRetryRelease(env);
+  await verifyVoiceOwnerRetryRelease(env);
+  const proof=phase==='install'?await verifyAudioTranscriber(normalized):await verifyAudioTranscriberQuality(env);
+  if(proof?.verified!==true||proof.mode!==(phase==='install'?'activation':'retry'))throw Error('FINSER_AUDIO_RETRY_PROOF');
+  await applyVoiceOwnerRetryRelease(env);
+  console.log('MOVIL audio owner retry private synthetic proof verified',JSON.stringify(proof));
+  process.exit(0);
+}
+
 // Exact code-only release: validate the installed controls without running
 // historical financial or voice installers.
 if (process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT) {

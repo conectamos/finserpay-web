@@ -558,6 +558,66 @@ export async function activateVoiceCollectionsPermissions(env=process.env){
  }finally{await db.end()}
 }
 
+/** Distinct exact release: first install without a prospective authority. */
+export function normalizeVoiceRetryRelease(env=process.env){
+ const commit=env.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT;
+ if(env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT||!/^[a-f0-9]{40}$/.test(commit??'')||commit!==env.RAILWAY_GIT_COMMIT_SHA)
+  throw fail('voice_retry_release');
+ const normalized={...env,FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT:commit};
+ delete normalized.FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT;
+ return normalized;
+}
+
+async function retryBoundary(db){
+ const logging=(await db.query(`SELECT current_setting('log_parameter_max_length')='0' OR
+   (current_setting('log_statement')='none' AND current_setting('log_min_duration_statement')='-1'
+     AND current_setting('log_min_duration_sample')='-1' AND current_setting('log_transaction_sample_rate')='0') AS safe`)).rows[0];
+ if(logging?.safe!==true)throw fail('voice_transcript_logging');
+ await (await import('./voice-collections-install.mjs')).verifyVoiceCollections(db,{access:'active'});
+ await verifyVoiceResidentBoundary(db,true);
+ await (await import('./sara-payment-intent-recovery.mjs')).verifySaraPaymentIntentRecovery(db);
+ await (await import('./sara-document-context.mjs')).verifySaraDocumentContext(db);
+ await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
+}
+
+export async function verifyVoiceOwnerRetryRelease(env=process.env){
+ const {owner,cfg,recipient,expiresAt,scopeRef}=voiceRelease(normalizeVoiceRetryRelease(env),true);
+ const retry=await import('./voice-owner-retry.mjs');
+ const config=retry.ownerRetryConfig(env,{recipient,expiresAt,scopeRef});
+ const db=new pg.Client(connection(owner,cfg.ca));
+ const runtime=new pg.Client(connection(cfg.url,cfg.ca));
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await db.query('BEGIN READ ONLY');
+  await retryBoundary(db);
+  const row=config.phase==='install'?await retry.verifyRetryInstallationState(db,config):await retry.verifyOwnerRetrySource(db,config);
+  if(config.phase==='activate')await retry.verifyRetryDormant(db);
+  await db.query('COMMIT');
+  await runtime.connect();await roleVerified(runtime,rolePlans[0][1]);
+  console.log('voice owner retry preflight verified',{phase:config.phase,priorJobs:row.jobs});
+ }finally{await runtime.end().catch(()=>undefined);await db.end()}
+}
+
+export async function applyVoiceOwnerRetryRelease(env=process.env){
+ const {owner,cfg,recipient,expiresAt,scopeRef}=voiceRelease(normalizeVoiceRetryRelease(env),true);
+ const retry=await import('./voice-owner-retry.mjs');
+ const config=retry.ownerRetryConfig(env,{recipient,expiresAt,scopeRef});
+ const db=new pg.Client(connection(owner,cfg.ca));
+ let result;
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await withRoutingLockRetry(db,async run=>{
+   await run('voice_owner_retry',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL jit=off");
+    await retryBoundary(db);
+    result=config.phase==='install'?await retry.installOwnerRetrySchema(db,config):await retry.activateOwnerRetry(db,config);
+    await retryBoundary(db);
+   });
+  });
+ }finally{await db.end()}
+ console.log('voice owner retry exact phase committed',{phase:config.phase,priorJobs:result?.priorJobs,attemptSlot:result?.attemptSlot});
+}
+
 async function upgradeSupport(db,candidate,base){
  const identity=(await readFile(new URL('../setup-movil-collections-identity-read.sql',import.meta.url),'utf8')).replaceAll('\r\n','\n')
  function extract(name,src=base){

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { verifyAudioTranscriber, validateVoiceProbeEnvironment, runVoiceReleasePredeploy } from './verify-audio-transcriber.mjs';
+import { verifyAudioTranscriber, verifyAudioTranscriberQuality, validateVoiceProbeEnvironment, runVoiceReleasePredeploy } from './verify-audio-transcriber.mjs';
 
 const key = Buffer.alloc(32, 81);
 const commit = 'a'.repeat(40);
@@ -28,6 +28,16 @@ const value = {
   durationMs: 6145, transcript: 'Hola, me interesa comprar un iPhone 13. ¿De cuánto sería la cuota inicial?',
   meanTokenProbability: .885, replayed: false
 };
+const qualityValue = {
+  status: 'transcribed', language: 'es', engineVersion: 'whisper.cpp/v1.8.3/small-q5_1',
+  durationMs: 2665, transcript: 'iPhone 13, por favor.', meanTokenProbability: .821, replayed: false
+};
+const qualitySha = 'aed24ee2286cccfc10ae69fac9114f31c0dac60339287c56a137f37d00cd8998';
+const retryEnv = {
+  ...env, FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT: undefined,
+  FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT: commit,
+  FINSER_MOVIL_AUDIO_RETRY_PHASE: 'activate', FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED: 'true'
+};
 function fakeService(options = {}) {
   const calls = [];
   const fetcher = async (url, init) => {
@@ -45,12 +55,12 @@ function fakeService(options = {}) {
     assert.match(ref, /^[a-f0-9]{64}$/);
     assert.equal(timestamp, String(time));
     assert.equal(headers['content-type'], 'audio/wav');
-    assert.equal(headers['content-length'], '196686');
+    assert.equal(headers['content-length'], options.quality ? '85326' : '196686');
     assert.equal(hash(init.body), sha);
-    assert.equal(sha, '2d6a17078963764d4195aa223da685a653cb52de2d5d15bf4806bec6781c25a0');
+    assert.equal(sha, options.quality ? qualitySha : '2d6a17078963764d4195aa223da685a653cb52de2d5d15bf4806bec6781c25a0');
     assert.equal(headers['x-movil-audio-signature'], mac(['v1', 'POST', '/v1/transcribe', ref, timestamp, 'audio/wav', sha].join('\n')));
     calls.at(-1).ref = ref;
-    const payload = JSON.stringify(options.result ?? value);
+    const payload = JSON.stringify(options.result ?? (options.quality ? qualityValue : value));
     const status = options.status ?? 200;
     const signature = mac(['v1', 'RESPONSE', ref, timestamp, String(status), hash(payload)].join('\n'));
     return new Response(payload, { status, headers: { 'content-type': 'application/json',
@@ -86,6 +96,8 @@ test('signed synthetic proof only publishes model and aggregate result, exact re
   assert.deepEqual(proof, { verified: true, mode:'installation', provider: 'private-whisper-cpu', engineVersion: value.engineVersion,
     language: 'es', durationMs: 6145, meanTokenProbability: .885, replayed: false, elapsedMs: 0 });
   assert.equal(first.calls.length, 2);
+  assert.equal(first.calls[1].ref, createHmac('sha256', Buffer.alloc(32,82)).update(
+    `finser-audio-predeploy-v1\ninstallation\n${commit}\n2d6a17078963764d4195aa223da685a653cb52de2d5d15bf4806bec6781c25a0`).digest('hex'));
   const second = fakeService({ result: { ...value, replayed: true } });
   assert.equal((await verifyAudioTranscriber(env, { fetcher: second.fetcher, clock: () => time })).replayed, true);
   assert.equal(first.calls[1].ref, second.calls[1].ref);
@@ -97,6 +109,66 @@ test('signed synthetic proof only publishes model and aggregate result, exact re
   assert.equal((await verifyAudioTranscriber(activationEnv,{fetcher:activationReplay.fetcher,clock:()=>time})).replayed,true);
   assert.equal(activation.calls[1].ref,activationReplay.calls[1].ref);
   assert.equal(JSON.stringify(proof).includes('transcript'), false);
+});
+
+test('synthetic proof reports the actual approved signed engine, including replay',async()=>{
+  for(const engineVersion of ['whisper.cpp/v1.8.3/base-q8_0','whisper.cpp/v1.8.3/small-q5_1']){
+    for(const replayed of [false,true]){
+      const fake=fakeService({result:{...value,engineVersion,replayed}});
+      const proof=await verifyAudioTranscriber(env,{fetcher:fake.fetcher,clock:()=>time});
+      assert.equal(proof.engineVersion,engineVersion);
+      assert.equal(proof.replayed,replayed);
+      assert.equal(JSON.stringify(proof).includes('transcript'),false);
+    }
+  }
+});
+
+test('quality retry activation proves the stronger engine on the separate signed short synthetic fixture', async () => {
+  const first = fakeService({ quality: true });
+  const proof = await verifyAudioTranscriberQuality(retryEnv, { fetcher: first.fetcher, clock: () => time });
+  assert.deepEqual(proof, { verified: true, mode: 'retry', provider: 'private-whisper-cpu', engineVersion: qualityValue.engineVersion,
+    language: 'es', durationMs: 2665, meanTokenProbability: .821, replayed: false, elapsedMs: 0 });
+  assert.equal(first.calls.length, 2);
+  assert.equal(first.calls[1].ref, createHmac('sha256', Buffer.alloc(32,82)).update(
+    `finser-audio-quality-retry-v1\nretry\n${commit}\n${qualitySha}`).digest('hex'));
+  const replay = fakeService({ quality: true, result: { ...qualityValue, replayed: true } });
+  assert.equal((await verifyAudioTranscriberQuality(retryEnv, { fetcher: replay.fetcher, clock: () => time })).replayed, true);
+  assert.equal(first.calls[1].ref, replay.calls[1].ref);
+  const normal = fakeService();
+  await verifyAudioTranscriber({ ...env,FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED:'true' },{fetcher:normal.fetcher,clock:()=>time});
+  assert.notEqual(first.calls[1].ref, normal.calls[1].ref);
+  assert.equal(JSON.stringify(proof).includes('transcript'), false);
+});
+
+test('quality proof is activation-only on the exact retry release and rejects competing selectors before network access', async () => {
+  const cases = [
+    { FINSER_MOVIL_AUDIO_RETRY_PHASE:'install' }, { FINSER_MOVIL_AUDIO_RETRY_PHASE:undefined },
+    { FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT:'b'.repeat(40) }, { FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT:undefined },
+    { FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT:commit }, { FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT:'b'.repeat(40) },
+    { FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED:'false' }, { FINSER_MOVIL_SARA_MODEL_ENABLED:'true' },
+    { FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:commit }, { RAILWAY_GIT_COMMIT_SHA:'c'.repeat(40) },
+    { FINSER_MOVIL_AUDIO_ENDPOINT:'https://external.invalid' }
+  ];
+  for(const patch of cases){
+    const fake=fakeService({quality:true});
+    await assert.rejects(verifyAudioTranscriberQuality({...retryEnv,...patch},{fetcher:fake.fetcher,clock:()=>time}),/FINSER_AUDIO_PROBE_CONFIGURATION/);
+    assert.equal(fake.calls.length,0);
+  }
+});
+
+test('quality proof rejects base, unknown engines, invalid signature or ambiguous speech without retry', async () => {
+  for(const options of [
+    {badSignature:true}, {status:422,result:{status:'held',reason:'uncertain'}},
+    {result:{...qualityValue,engineVersion:'whisper.cpp/v1.8.3/base-q8_0'}},
+    {result:{...qualityValue,engineVersion:'whisper.cpp/v1.8.3/small-q5_0'}},
+    {result:{...qualityValue,meanTokenProbability:.799}}, {result:{...qualityValue,durationMs:6145}},
+    {result:{...qualityValue,transcript:'iPhone 13, cuota inicial.'}},
+    {result:{...qualityValue,transcript:'iPhone 13, por favor, otro producto.'}}
+  ]){
+    const fake=fakeService({quality:true,...options});
+    await assert.rejects(verifyAudioTranscriberQuality(retryEnv,{fetcher:fake.fetcher,clock:()=>time}),/FINSER_AUDIO_PROBE_/);
+    assert.equal(fake.calls.length,2);
+  }
 });
 
 test('dormant installation has no grant; same-commit activation verifies read-only and proof before narrow grant', async()=>{
@@ -139,6 +211,8 @@ test('signature, confidence, exact model, semantic anchors and bounds fail close
   for (const options of [
     { badSignature: true }, { status: 422, result: { status: 'held', reason: 'uncertain' } },
     { result: { ...value, meanTokenProbability: .7 } }, { result: { ...value, engineVersion: 'other' } },
+    { result: { ...value, engineVersion: 'whisper.cpp/v1.8.3/small-q5_0' } },
+    { result: { ...value, engineVersion: 'whisper.cpp/v1.8.3/small-q5_1 ' } },
     { result: { ...value, transcript: 'Hola, este texto no tiene las palabras verificadas.' } },
     { result: { ...value, durationMs: 4000 } }, { result: { ...value, transcript: 'a'.repeat(9000) } }
   ]) {

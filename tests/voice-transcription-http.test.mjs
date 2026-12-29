@@ -36,10 +36,22 @@ test('private voice client signs exact bytes and verifies the authenticated resp
   assert.deepEqual(await client(job),{text:result.transcript,confidence:.92,durationMs:2300})
 })
 
+test('private voice client accepts both exact signed engines and their recorded replays',async()=>{
+  for(const engineVersion of ['whisper.cpp/v1.8.3/base-q8_0','whisper.cpp/v1.8.3/small-q5_1']){
+    for(const replayed of [false,true]){
+      const client=createPrivateVoiceTranscriber({endpoint,key,clock:()=>time,
+        fetcher:async()=>response({...result,engineVersion,replayed})})
+      assert.deepEqual(await client(job),{text:result.transcript,confidence:.92,durationMs:2300})
+    }
+  }
+})
+
 test('unexpected network, signature, service status or hash is rejected without retry',async()=>{
   for(const endpoint of ['https://movil-ai-audio.railway.internal:8080/v1/transcribe','http://example.org:8080/v1/transcribe','http://movil-ai-audio.railway.internal:8080/v1/transcribe?x=1'])
     assert.throws(()=>createPrivateVoiceTranscriber({endpoint,key}),/Invalid private voice endpoint/)
-  for(const reply of [response(result,200,false),response({status:'held'},409),response({...result,engineVersion:'other'}),response({...result,transcript:'a'.repeat(9000)})]){
+  for(const reply of [response(result,200,false),response({status:'held'},409),response({...result,engineVersion:'other'}),
+    response({...result,engineVersion:'whisper.cpp/v1.8.3/small-q5_0'}),
+    response({...result,engineVersion:'whisper.cpp/v1.8.3/small-q5_1 '}),response({...result,transcript:'a'.repeat(9000)})]){
     let calls=0
     const client=createPrivateVoiceTranscriber({endpoint,key,clock:()=>time,fetcher:async()=>{calls++;return reply}})
     await assert.rejects(client(job))

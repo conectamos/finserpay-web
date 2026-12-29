@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import {createJiti} from 'jiti'
 import {createAudioLabFixture} from './voice-collections-fixture.mjs'
 
@@ -61,7 +61,7 @@ async function setup(options={}){
   })
   const posts=[]
   const executor=(beforeReserve=async()=>{},beforeStart=async()=>{},voiceEnabled=true)=>createCollectionsLiveExecutor({enabled:true,commercialEnabled:true,voiceEnabled,source,referenceKey:Buffer.alloc(32,3),provider:{
-    verifyConnection:beforeReserve,async sendText(input,beforePost){await beforeStart();await beforePost();posts.push(input);return{providerMessageId:'wamid.labvoice',recipient:input.recipient}},
+    verifyConnection:beforeReserve,async sendText(input,beforePost){await beforeStart();await beforePost();posts.push(input);return{providerMessageId:posts.length===1?'wamid.labvoice':'wamid.labvoice'+posts.length,recipient:input.recipient}},
   }})
   const count=async(table)=>(await db.query('SELECT count(*)::int AS n FROM '+table)).rows[0].n
   return{...f,source,runner,executor,posts,count,calls:()=>calls}
@@ -86,6 +86,119 @@ async function repairActiveVoice(f){
 async function discover(f){
   return (await scoped(f.db,'movil_collections_live_worker')('SELECT * FROM movil_audio.discover($1,$2,$3)',f.ownerArgs)).rows
 }
+
+async function previousFallbackFixture({priorJob=true}={}){
+  const f=await setup({dormantModel:true,...(priorJob?{}:{sha256:''})})
+  if(priorJob)await assignToHumanQueue(f,25)
+  await repairActiveVoice(f)
+  if(priorJob)assert.equal(await f.runner(transcript,Buffer.from('invalid synthetic media')).tick(),'held')
+  const first=await f.executor().tick(f.owner)
+  assert.equal(first.accepted,1)
+  assert.equal(f.posts.length,1)
+  assert.match(f.posts[0].text,/Recibí tu audio, pero no lo pude entender/)
+  const reply=(await f.db.query('SELECT o."messageId" AS id,o.id AS outbox FROM movil_collections_live.turn t JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id WHERE t.inbound_id=$1',[f.inboundId])).rows[0]
+  await f.db.query(`UPDATE public."AttentionMetaOutbox" SET status='read',"deliveryAt"=clock_timestamp() WHERE id=$1`,[reply.outbox])
+  await f.db.query(`UPDATE public."AttentionMessage" SET "deliveryStatus"='read' WHERE id=$1`,[reply.id])
+  const targetId=randomUUID(),wamid='wamid.'+targetId
+  await f.db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId",attachment)
+    VALUES($1,$2,$3,'inbound','',clock_timestamp(),$4,'1162059967000416',$5::jsonb)`,[targetId,f.conversationId,'meta:'+wamid,wamid,
+    JSON.stringify({kind:'audio',mediaId:'123456789002',mimeType:'audio/ogg',sha256})])
+  await f.db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$2),version=version+1 WHERE id=$1`,[f.conversationId,targetId])
+  const approvedAt=(await f.db.query('SELECT clock_timestamp() AS now')).rows[0].now.toISOString()
+  return {...f,reply,targetId,retryConfig:{...f.approval,markerId:f.markerId,previousAudioId:f.inboundId,previousReplyId:reply.id,targetId,
+    approvedAt,retryExpiresAt:new Date(Date.parse(approvedAt)+600000).toISOString(),approvalDigest:'a'.repeat(64)}}
+}
+
+async function retryTransaction(f,action){
+  await f.db.query('BEGIN')
+  try{const result=await action(f.db,f.retryConfig);await f.db.query('COMMIT');return result}
+  catch(error){await f.db.query('ROLLBACK');throw error}
+}
+
+test('exact owner retry remains dormant until a separate authority grants only the second note, then Sofía sends once',async()=>{
+  const f=await previousFallbackFixture()
+  try{
+    const retry=await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')
+    assert.equal(await f.count('movil_audio.job'),1)
+    assert.equal(await f.count('movil_audio.consent'),1)
+    const old=(await f.db.query('SELECT inbound_id,grant_ref,status,failure_code,finished_at FROM movil_audio.job')).rows[0]
+    assert.equal(old.status,'rejected')
+    assert.deepEqual(await discover(f),[])
+    assert.deepEqual(await retryTransaction(f,retry.installOwnerRetrySchema),{priorJobs:1})
+    await retry.verifyRetryDormant(f.db)
+    assert.equal(await f.count('movil_audio.owner_retry_authority'),0)
+    assert.deepEqual(await discover(f),[])
+    assert.deepEqual(await retryTransaction(f,retry.activateOwnerRetry),{priorJobs:1,attemptSlot:2})
+    await f.db.query("SET statement_timeout='3000ms'")
+    await f.db.query(`UPDATE public."AttentionMessage" SET text='retirar autorización' WHERE id=$1`,[f.markerId])
+    assert.deepEqual(await discover(f),[])
+    await f.db.query(`UPDATE public."AttentionMessage" SET text='AUTORIZO PRUEBA DE AUDIO MOVIL AI' WHERE id=$1`,[f.markerId])
+    await f.db.query(`UPDATE public."AttentionMetaOutbox" SET status='uncertain' WHERE id=$1`,[f.reply.outbox])
+    assert.deepEqual(await discover(f),[])
+    await f.db.query(`UPDATE public."AttentionMetaOutbox" SET status='read' WHERE id=$1`,[f.reply.outbox])
+    assert.deepEqual(await discover(f),[{inbound_id:f.targetId}])
+    const runner=createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:Buffer.alloc(32,9),store:createScopedVoiceStore({query:scoped(f.db,'movil_collections_live_worker'),owner:f.owner,inboundId:f.targetId}),
+      async download(){return {bytes,mimeType:'audio/ogg',status:200}},async transcribe(){return{text:transcript,confidence:.9,durationMs:6000}}})
+    assert.equal(await runner.tick(),'completed')
+    assert.equal((await f.executor().tick(f.owner)).accepted,1)
+    assert.equal(f.posts.length,2)
+    assert.match(f.posts[1].text,/Sofía/)
+    assert.match(f.posts[1].text,/cuota inicial/)
+    assert.deepEqual((await f.db.query('SELECT inbound_id,grant_ref,status,failure_code,finished_at FROM movil_audio.job WHERE attempt_slot=1')).rows[0],old)
+    const grants=(await f.db.query('SELECT native_inbound_id,authority_kind,retry_authority_id FROM movil_audio.consent ORDER BY authority_kind')).rows
+    assert.deepEqual(grants,[{native_inbound_id:f.markerId,authority_kind:'native-marker',retry_authority_id:null},
+      {native_inbound_id:f.targetId,authority_kind:'owner-chat-retry',retry_authority_id:f.targetId}])
+    assert.equal(await runner.tick(),'idle')
+    assert.equal((await f.executor().tick(f.owner)).accepted,0)
+    assert.equal(f.posts.length,2)
+    assert.equal(await f.count('movil_audio.job'),2)
+    const thirdMarker=randomUUID(),thirdAudio=randomUUID()
+    for(const [id,text,attachment] of [[thirdMarker,'AUTORIZO PRUEBA DE AUDIO MOVIL AI',null],[thirdAudio,'',JSON.stringify({kind:'audio',mimeType:'audio/ogg',mediaId:'123456789003',sha256})]]){
+      const wamid='wamid.'+id
+      await f.db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId",attachment)
+        VALUES($1,$2,$3,'inbound',$4,clock_timestamp(),$5,'1162059967000416',$6::jsonb)`,[id,f.conversationId,'meta:'+wamid,text,wamid,attachment])
+    }
+    await f.db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$2) WHERE id=$1`,[f.conversationId,thirdAudio])
+    assert.deepEqual(await discover(f),[])
+  }finally{await f.db.close()}
+})
+
+test('exact owner retry can occupy the first slot if no prior job was created',async()=>{
+  const f=await previousFallbackFixture({priorJob:false})
+  try{
+    const retry=await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')
+    assert.equal(await f.count('movil_audio.job'),0)
+    assert.equal(await f.count('movil_audio.consent'),0)
+    assert.deepEqual(await retryTransaction(f,retry.installOwnerRetrySchema),{priorJobs:0})
+    assert.deepEqual(await retryTransaction(f,retry.activateOwnerRetry),{priorJobs:0,attemptSlot:1})
+    assert.deepEqual(await discover(f),[{inbound_id:f.targetId}])
+    const runner=createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:Buffer.alloc(32,9),store:createScopedVoiceStore({query:scoped(f.db,'movil_collections_live_worker'),owner:f.owner,inboundId:f.targetId}),
+      async download(){return {bytes,mimeType:'audio/ogg',status:200}},async transcribe(){return{text:transcript,confidence:.9,durationMs:6000}}})
+    assert.equal(await runner.tick(),'completed')
+    assert.equal((await f.executor().tick(f.owner)).accepted,1)
+    assert.match(f.posts[1].text,/Sofía/)
+    assert.equal(await f.count('movil_audio.job'),1)
+    assert.equal((await f.db.query('SELECT attempt_slot FROM movil_audio.job')).rows[0].attempt_slot,1)
+  }finally{await f.db.close()}
+})
+
+test('exact owner retry cannot activate if prior receipt changes or a newer message withdraws the target',async()=>{
+  const f=await previousFallbackFixture()
+  try{
+    const retry=await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')
+    await retryTransaction(f,retry.installOwnerRetrySchema)
+    await f.db.query(`UPDATE public."AttentionMetaOutbox" SET status='uncertain' WHERE id=$1`,[f.reply.outbox])
+    await assert.rejects(retryTransaction(f,retry.activateOwnerRetry),/FINSER_AUDIO_RETRY_SOURCE/)
+    await f.db.query(`UPDATE public."AttentionMetaOutbox" SET status='read' WHERE id=$1`,[f.reply.outbox])
+    const newer=randomUUID(),wamid='wamid.'+newer
+    await f.db.query(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId")
+      VALUES($1,$2,$3,'inbound','no enviar mensajes',clock_timestamp(),$4,'1162059967000416')`,[newer,f.conversationId,'meta:'+wamid,wamid])
+    await f.db.query(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$2) WHERE id=$1`,[f.conversationId,newer])
+    await assert.rejects(retryTransaction(f,retry.activateOwnerRetry),/FINSER_AUDIO_RETRY_SOURCE/)
+    assert.equal(await f.count('movil_audio.owner_retry_authority'),0)
+    assert.equal(await f.count('movil_audio.job'),1)
+  }finally{await f.db.close()}
+})
 
 test('active release repairs assigned, aged voice test without modifying other guards or duplicating Sofía dispatch',async()=>{
   const f=await setup({dormantModel:true})

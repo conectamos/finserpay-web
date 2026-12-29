@@ -6,7 +6,11 @@ const healthEndpoint = 'http://movil-ai-audio.railway.internal:8080/health';
 const fixtureSha = '2d6a17078963764d4195aa223da685a653cb52de2d5d15bf4806bec6781c25a0';
 const fixtureLength = 196_686;
 const expectedDurationMs = 6145;
-const engineVersion = 'whisper.cpp/v1.8.3/base-q8_0';
+const supportedEngines = new Set(['whisper.cpp/v1.8.3/base-q8_0', 'whisper.cpp/v1.8.3/small-q5_1']);
+const qualityEngine = 'whisper.cpp/v1.8.3/small-q5_1';
+const qualityFixtureSha = 'aed24ee2286cccfc10ae69fac9114f31c0dac60339287c56a137f37d00cd8998';
+const qualityFixtureLength = 85_326;
+const qualityExpectedDurationMs = 2665;
 const hex64 = /^[a-f0-9]{64}$/;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const hmac = (key, message) => createHmac('sha256', key).update(message, 'utf8').digest('hex');
@@ -86,12 +90,41 @@ function expectedSpanish(text) {
   return /\biphone\s*(?:13|trece)\b/u.test(normalized) && /\bcuota inicial\b/u.test(normalized);
 }
 
+function expectedQualitySpanish(text) {
+  if (typeof text !== 'string' || text.length > 1600) return false;
+  const normalized = text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return /^iphone\s*(?:13|trece) por favor$/u.test(normalized);
+}
+
 /** One synthetic audio reference per exact release and purpose. No FINSER DB,
  * Meta Graph, real customer content, financial operation or external host. */
 export async function verifyAudioTranscriber(env = process.env, { fetcher = fetch, clock = Date.now } = {}) {
-  const { commit, mode, key, jobKey } = validateVoiceProbeEnvironment(env, clock());
-  const audio = await readFile(new URL('./audio-transcriber-probe.wav', import.meta.url)).catch(() => { throw fail('FIXTURE'); });
-  if (audio.byteLength !== fixtureLength || digest(audio) !== fixtureSha) throw fail('FIXTURE');
+  return verifySyntheticTranscription(validateVoiceProbeEnvironment(env, clock()), {
+    file: './audio-transcriber-probe.wav', sha: fixtureSha, length: fixtureLength,
+    durationMs: expectedDurationMs, engines: supportedEngines, expected: expectedSpanish,
+    domain: 'finser-audio-predeploy-v1'
+  }, { fetcher, clock });
+}
+
+/** Retry activation must prove the small fallback on a separate short, entirely
+ * synthetic commercial fixture. The normal install/activation proof is unchanged. */
+export async function verifyAudioTranscriberQuality(env = process.env, { fetcher = fetch, clock = Date.now } = {}) {
+  const { FINSER_MOVIL_COLLECTIONS_VOICE_RETRY_COMMIT: retryCommit, ...baseEnv } = env;
+  if (!/^[a-f0-9]{40}$/.test(retryCommit ?? '') || env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT ||
+      env.FINSER_MOVIL_AUDIO_RETRY_PHASE !== 'activate' || env.FINSER_MOVIL_COLLECTIONS_VOICE_ENABLED !== 'true') {
+    throw fail('CONFIGURATION');
+  }
+  const config = validateVoiceProbeEnvironment({ ...baseEnv, FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT: retryCommit }, clock());
+  return verifySyntheticTranscription({ ...config, mode: 'retry' }, {
+    file: './audio-transcriber-quality-probe.wav', sha: qualityFixtureSha, length: qualityFixtureLength,
+    durationMs: qualityExpectedDurationMs, engines: new Set([qualityEngine]), expected: expectedQualitySpanish,
+    domain: 'finser-audio-quality-retry-v1'
+  }, { fetcher, clock });
+}
+
+async function verifySyntheticTranscription({ commit, mode, key, jobKey }, fixture, { fetcher, clock }) {
+  const audio = await readFile(new URL(fixture.file, import.meta.url)).catch(() => { throw fail('FIXTURE'); });
+  if (audio.byteLength !== fixture.length || digest(audio) !== fixture.sha) throw fail('FIXTURE');
 
   const health = await fetcher(healthEndpoint, { method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000) })
     .catch(() => { throw fail('PRIVATE_NETWORK'); });
@@ -103,16 +136,16 @@ export async function verifyAudioTranscriber(env = process.env, { fetcher = fetc
 
   // Each exact phase gets its own domain-bound synthetic job, and retries of
   // the same phase reconcile that existing entry instead of running again.
-  const ref = hmac(jobKey, `finser-audio-predeploy-v1\n${mode}\n${commit}\n${fixtureSha}`);
+  const ref = hmac(jobKey, `${fixture.domain}\n${mode}\n${commit}\n${fixture.sha}`);
   const timestamp = String(clock());
   if (!/^[0-9]{13}$/.test(timestamp)) throw fail('TIMESTAMP');
   const mime = 'audio/wav';
-  const signature = hmac(key, ['v1', 'POST', '/v1/transcribe', ref, timestamp, mime, fixtureSha].join('\n'));
+  const signature = hmac(key, ['v1', 'POST', '/v1/transcribe', ref, timestamp, mime, fixture.sha].join('\n'));
   const started = clock();
   const response = await fetcher(endpoint, { method: 'POST', cache: 'no-store', redirect: 'error',
     signal: AbortSignal.timeout(40_000), body: audio,
-    headers: { 'content-type': mime, 'content-length': String(fixtureLength), 'x-movil-audio-job': ref,
-      'x-movil-audio-timestamp': timestamp, 'x-movil-audio-sha256': fixtureSha, 'x-movil-audio-signature': signature }
+    headers: { 'content-type': mime, 'content-length': String(fixture.length), 'x-movil-audio-job': ref,
+      'x-movil-audio-timestamp': timestamp, 'x-movil-audio-sha256': fixture.sha, 'x-movil-audio-signature': signature }
   }).catch(() => { throw fail('TRANSCRIBE_NETWORK'); });
   const bytes = await boundedJsonBody(response, 'RESPONSE');
   const expected = hmac(key, ['v1', 'RESPONSE', ref, timestamp, String(response.status), digest(bytes)].join('\n'));
@@ -121,15 +154,15 @@ export async function verifyAudioTranscriber(env = process.env, { fetcher = fetc
   let result;
   try { result = JSON.parse(bytes.toString('utf8')); }
   catch { throw fail('RESPONSE'); }
-  if (result?.status !== 'transcribed' || result.language !== 'es' || result.engineVersion !== engineVersion ||
+  if (result?.status !== 'transcribed' || result.language !== 'es' || !fixture.engines.has(result.engineVersion) ||
       typeof result.replayed !== 'boolean' || !Number.isFinite(result.durationMs) ||
-      Math.abs(result.durationMs - expectedDurationMs) > 100 || !Number.isFinite(result.meanTokenProbability) ||
-      result.meanTokenProbability < .80 || result.meanTokenProbability > 1 || !expectedSpanish(result.transcript)) {
+      Math.abs(result.durationMs - fixture.durationMs) > 100 || !Number.isFinite(result.meanTokenProbability) ||
+      result.meanTokenProbability < .80 || result.meanTokenProbability > 1 || !fixture.expected(result.transcript)) {
     throw fail('RESULT');
   }
   // The returned evidence contains only synthetic execution facts, not text,
   // request signatures, bodies, paths or customer identifiers.
-  return { verified: true, mode, provider: 'private-whisper-cpu', engineVersion, language: result.language,
+  return { verified: true, mode, provider: 'private-whisper-cpu', engineVersion: result.engineVersion, language: result.language,
     durationMs: result.durationMs, meanTokenProbability: result.meanTokenProbability,
     replayed: result.replayed, elapsedMs: Math.max(0, clock() - started) };
 }

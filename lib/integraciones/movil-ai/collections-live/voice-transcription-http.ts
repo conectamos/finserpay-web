@@ -5,6 +5,7 @@ const PATH='/v1/transcribe'
 const HOST='movil-ai-audio.railway.internal'
 const MAX_RESPONSE_BYTES=8192
 const MAX_INPUT_BYTES=4*1024*1024
+const supportedEngines=new Set<string>(['whisper.cpp/v1.8.3/base-q8_0','whisper.cpp/v1.8.3/small-q5_1'])
 const hex64=/^[a-f0-9]{64}$/
 const hash=(value:Uint8Array)=>createHash('sha256').update(value).digest('hex')
 const sign=(key:Uint8Array,canonical:string)=>createHmac('sha256',key).update(canonical,'utf8').digest('hex')
@@ -66,7 +67,7 @@ export function createPrivateVoiceTranscriber(input:{endpoint:string;key:Uint8Ar
     const expected=sign(input.key,['v1','RESPONSE',job.jobRef,timestamp,String(response.status),hash(bytes)].join('\n'))
     if(!equalSignature(expected,response.headers.get('x-movil-audio-response-signature'))||response.status!==200)throw Error('Voice response unavailable')
     const value=JSON.parse(bytes.toString('utf8')) as Record<string,unknown>
-    if(value.status!=='transcribed'||value.language!=='es'||value.engineVersion!=='whisper.cpp/v1.8.3/base-q8_0'||
+    if(value.status!=='transcribed'||value.language!=='es'||typeof value.engineVersion!=='string'||!supportedEngines.has(value.engineVersion)||
       typeof value.transcript!=='string'||typeof value.meanTokenProbability!=='number'||typeof value.durationMs!=='number')
       throw Error('Voice result not confirmed')
     return{text:value.transcript,confidence:value.meanTokenProbability,durationMs:value.durationMs}
