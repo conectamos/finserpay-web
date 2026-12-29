@@ -4,7 +4,7 @@ Servicio HTTP aislado para audios de WhatsApp en español. Usa exclusivamente CP
 
 ## Arranque y límites
 
-La imagen se inicia con el servicio desactivado. No requiere secretos ni acceso de escritura a `/data` en ese estado. `GET /health` devuelve `200` con `{"status":"disabled","busy":false}`. Si se habilita sin configuración completa, devuelve `503` con estado `unavailable`. En estado habilitado y verificado devuelve `200` con `status: ready` y la marca `busy` del proceso. Los endpoints de transcripción exigen autenticación HMAC.
+La imagen se inicia con el servicio desactivado. No requiere secretos ni abre SQLite en ese estado, pero verifica los permisos del directorio `/data` antes de iniciar el proceso sin privilegios. `GET /health` devuelve `200` con `{"status":"disabled","busy":false}`. Si se habilita sin configuración completa, devuelve `503` con estado `unavailable`. En estado habilitado y verificado devuelve `200` con `status: ready` y la marca `busy` del proceso. Los endpoints de transcripción exigen autenticación HMAC.
 
 | Variable | Uso |
 | --- | --- |
@@ -14,7 +14,7 @@ La imagen se inicia con el servicio desactivado. No requiere secretos ni acceso 
 | `MOVIL_AUDIO_LEDGER_KEY_HEX` | 32 bytes distintos de la clave HMAC, para cifrado AES-256-GCM de respuestas. |
 | `MOVIL_AUDIO_LEDGER_PATH` | Ruta opcional fija `/data/audio-ledger.sqlite`. |
 
-Se debe utilizar una única réplica privada, sin dominio público, con un volumen persistente dedicado de 500 MB en `/data` y permisos restringidos para UID 1000. La imagen ejecuta Node como usuario `node`. Si el proveedor monta el volumen sin permiso de escritura para ese usuario, la activación queda indisponible hasta corregirlo. Valor inicial de recursos propuesto: 1 GB de RAM, 2 vCPU. Whisper usa exactamente 2 hilos, FFmpeg 1 hilo de decodificación. Máximo 4 MiB por cuerpo, audio de 200 ms a 30 s y presupuesto local de procesamiento de 30 s. El servicio limita a 8 conexiones y una inferencia simultánea, incluso si más de un proceso accede a la misma base de reconciliación.
+Se debe utilizar una única réplica privada, sin dominio público, con un volumen persistente dedicado de 500 MB en `/data`. Como Railway monta los volúmenes con propiedad de root, el arranque ajusta exclusivamente el directorio `/data` a UID/GID 1000 y modo 0700, usando un descriptor que rechaza enlaces simbólicos. Los archivos SQLite existentes deben pertenecer ya al servicio y tener permisos privados. Inmediatamente después, el proceso elimina grupos suplementarios, abandona permanentemente sus privilegios y comprueba UID/GID reales, efectivos y guardados y capacidades Linux antes de leer la configuración, verificar el modelo o abrir la red. Cualquier fallo deja el servicio indisponible con diagnóstico de etapa sin datos sensibles. Escucha privada dual-stack IPv4/IPv6. Valor inicial de recursos propuesto: 1 GB de RAM, 2 vCPU. Whisper usa exactamente 2 hilos, FFmpeg 1 hilo de decodificación. Máximo 4 MiB por cuerpo, audio de 200 ms a 30 s y presupuesto local de procesamiento de 30 s. El servicio limita a 8 conexiones y una inferencia simultánea, incluso si más de un proceso accede a la misma base de reconciliación.
 
 El ensayo previo en Windows con Whisper.cpp v1.8.3/base-q8_0 usó 4 hilos y registró unos 234 MiB de memoria de trabajo y 2,4 s de tiempo de pared para audio sintético de 6,145 s. Es una medición de laboratorio separada. No acredita aún latencia ni consumo del contenedor Linux con 2 hilos.
 

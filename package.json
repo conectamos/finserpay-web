@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": "24.14.1" },
   "scripts": {
-    "start": "node --no-warnings src/main.mjs",
-    "test": "node --no-warnings --test tests/service.test.mjs"
+    "start": "node --no-warnings src/entrypoint.mjs",
+    "test": "node --no-warnings --test tests/service.test.mjs tests/bootstrap.test.mjs"
   }
 }

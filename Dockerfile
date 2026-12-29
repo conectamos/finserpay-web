@@ -32,7 +32,7 @@ WORKDIR /app
 COPY package.json ./
 COPY src ./src/
 ENV NODE_ENV=production MOVIL_AUDIO_ENABLED=false PORT=8080
-USER node
+USER root
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["node","-e","fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
-CMD ["node", "--no-warnings", "src/main.mjs"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["node","--no-warnings","--input-type=module","-e","if(process.getuid()===0){process.setgroups([]);process.setgid(1000);process.setuid(1000)};const {assertUnprivilegedRuntime}=await import('./src/bootstrap.mjs');await assertUnprivilegedRuntime();const r=await fetch('http://127.0.0.1:'+process.env.PORT+'/health');if(!r.ok)process.exit(1)"]
+CMD ["node", "--no-warnings", "src/entrypoint.mjs"]
