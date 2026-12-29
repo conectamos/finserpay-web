@@ -62,8 +62,26 @@ function oggPageCrc(data,start,end) {
   return crc
 }
 const noGranule=0xffffffffffffffffn
+
+function standaloneOpusTags(data,start,end,laces) {
+  if(end-start<16||data.toString('ascii',start,start+8)!=='OpusTags'||laces[laces.length-1]===255||
+    laces.subarray(0,-1).some(lace=>lace!==255))return false
+  let offset=start+12+data.readUInt32LE(start+8)
+  if(offset+4>end)return false
+  const comments=data.readUInt32LE(offset)
+  offset+=4
+  if(comments>Math.floor((end-offset)/4))return false
+  for(let i=0;i<comments;i++) {
+    if(offset+4>end)return false
+    offset+=4+data.readUInt32LE(offset)
+    if(offset>end)return false
+  }
+  return true
+}
+
 function parseOggOpus(data) {
   let offset=0,sequence=0,lastGranule=0n,serial=null,preSkip=0,continued=false,closed=false
+  let hasOpusTags=false,completeTerminalPageWithoutEos=false
   while(offset<data.length) {
     validate(!closed && offset+27<=data.length && data.toString('ascii',offset,offset+4)==='OggS' && data[offset+4]===0)
     const flags=data[offset+5],granule=data.readBigUInt64LE(offset+6),pageSerial=data.readUInt32LE(offset+14)
@@ -82,6 +100,13 @@ function parseOggOpus(data) {
     } else {
       validate(!(flags&2) && pageSerial===serial)
     }
+    if(sequence===1)hasOpusTags=flags===0&&granule===0n&&standaloneOpusTags(data,payloadStart,end,laces)
+    // WhatsApp can omit the EOS bit on its final Opus page. Accept that
+    // variant only at the authenticated file boundary, after valid headers,
+    // with a complete packet and an advancing, finite audio granule.
+    if(!(flags&4)&&end===data.length&&sequence>=2&&hasOpusTags) {
+      completeTerminalPageWithoutEos=laces[laces.length-1]<255&&end>payloadStart&&granule!==noGranule&&granule>lastGranule
+    }
     if(granule!==noGranule) {
       validate(granule>=lastGranule)
       validate(granule<=BigInt(preSkip+AUDIO_LIMITS.durationMs*48), 'duration')
@@ -95,7 +120,7 @@ function parseOggOpus(data) {
     offset=end
     sequence++
   }
-  validate(closed && sequence>=3 && lastGranule>BigInt(preSkip))
+  validate((closed||completeTerminalPageWithoutEos) && sequence>=3 && lastGranule>BigInt(preSkip))
   return Number(lastGranule-BigInt(preSkip))/48
 }
 

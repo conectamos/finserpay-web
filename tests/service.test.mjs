@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { openLedger } from '../src/ledger.mjs'
 import { createAudioServer, requestSignature, responseSignature } from '../src/server.mjs'
-import { AUDIO_LIMITS, ENGINE_VERSION } from '../src/transcriber.mjs'
+import { AUDIO_LIMITS, ENGINE_VERSION, validateAudio } from '../src/transcriber.mjs'
 
 const key = randomBytes(32)
 const ledgerKey = randomBytes(32)
@@ -24,6 +24,47 @@ function wav(duration = 1000, amplitude = 1000) {
   for (let i = 0; i < samples; i++) output.writeInt16LE(Math.round(Math.sin(i / 12) * amplitude), 44 + i * 2)
   return output
 }
+
+// Synthetic single-stream voice note: OpusHead, OpusTags, then Opus silence.
+function oggPage(sequence, flags, granule, packets, serial = 0) {
+  const laces = []
+  for (const p of packets) {
+    let size = p.length
+    while (size >= 255) { laces.push(255); size -= 255 }
+    laces.push(size)
+  }
+  const header = Buffer.alloc(27 + laces.length)
+  header.write('OggS'); header[5] = flags; header.writeBigUInt64LE(granule, 6)
+  header.writeUInt32LE(serial, 14); header.writeUInt32LE(sequence, 18); header[26] = laces.length
+  Buffer.from(laces).copy(header, 27)
+  return withPageCrc(Buffer.concat([header, ...packets]))
+}
+
+function withPageCrc(page) {
+  page.writeUInt32LE(0, 22)
+  let crc = 0
+  for (const byte of page) {
+    crc ^= byte << 24
+    for (let bit = 0; bit < 8; bit++) crc = crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1
+  }
+  page.writeUInt32LE(crc >>> 0, 22)
+  return page
+}
+
+function oggPages({ eos = true, granule = 48_312n, terminalSerial = 0, terminalSequence = 2, malformedTags = false } = {}) {
+  const head = Buffer.alloc(19)
+  head.write('OpusHead'); head[8] = 1; head[9] = 1; head.writeUInt16LE(312, 10); head.writeUInt32LE(48_000, 12)
+  const vendor = Buffer.from('synthetic')
+  const tags = Buffer.alloc(16 + vendor.length)
+  tags.write('OpusTags'); tags.writeUInt32LE(malformedTags ? 1_000 : vendor.length, 8); vendor.copy(tags, 12)
+  const packets = Array.from({ length: 51 }, () => Buffer.from([0xf8, 0xff, 0xfe]))
+  return [oggPage(0, 2, 0n, [head]), oggPage(1, 0, 0n, [tags]), oggPage(terminalSequence, eos ? 4 : 0, granule, packets, terminalSerial)]
+}
+
+function checkOgg(bytes) {
+  return validateAudio({ bytes, contentType: 'audio/ogg; codecs=opus', sha256: hash(bytes) })
+}
+
 const result = { status: 'transcribed', language: 'es', engineVersion: ENGINE_VERSION,
   durationMs: 1000, transcript: fixturePhrase, meanTokenProbability: 0.93 }
 async function listen(server) {
@@ -138,6 +179,60 @@ test('valid request returns signed result, exact retry replays, conflicting hash
   const mismatch = await post(lab.url, mismatchPacket)
   assert.equal(mismatch.status, 409); verify(mismatch, mismatchPacket)
   assert.equal(lab.calls(), 1)
+})
+
+test('complete WhatsApp Ogg/Opus without the EOS flag reaches the signed transcriber once', async t => {
+  const pages = oggPages()
+  const ordinary = Buffer.concat(pages)
+  const finalPageWithoutEos = Buffer.from(pages[2])
+  finalPageWithoutEos[5] &= ~4
+  const whatsapp = Buffer.concat([pages[0], pages[1], withPageCrc(finalPageWithoutEos)])
+  assert.equal(checkOgg(ordinary).durationMs, 1000)
+  assert.equal(checkOgg(whatsapp).durationMs, 1000)
+  const lab = await setup(t, { provider: audio => {
+    assert.equal(audio.format, 'ogg'); assert.equal(audio.durationMs, 1000)
+    assert.deepEqual(audio.bytes, whatsapp)
+    return result
+  } })
+  const p = packet({ bytes: whatsapp, mime: 'audio/ogg; codecs=opus' })
+  const first = await post(lab.url, p)
+  assert.equal(first.status, 200); verify(first, p)
+  const replay = await post(lab.url, p)
+  assert.equal(replay.status, 200); verify(replay, p)
+  assert.equal(replay.value.replayed, true)
+  assert.equal(lab.calls(), 1)
+})
+
+test('no-EOS compatibility preserves page integrity, packet boundaries and defined timing', async t => {
+  const pages = oggPages({ eos: false })
+  const complete = Buffer.concat(pages)
+  const badCrc = Buffer.from(complete)
+  badCrc[badCrc.length-1] ^= 1
+  const unfinished = oggPage(2, 0, 48_312n, [Buffer.alloc(255)])
+  // Remove the final zero lacing value from an exact 255-byte packet so the
+  // last packet claims continuation; keep page CRC correct for this test.
+  const partial = Buffer.concat([unfinished.subarray(0, 28), unfinished.subarray(29)])
+  partial[26] = 1
+  withPageCrc(partial)
+  const invalid = [
+    complete.subarray(0, -1), badCrc, Buffer.concat([pages[0], pages[1]]),
+    Buffer.concat([pages[0], pages[1], partial]),
+    Buffer.concat(oggPages({ eos: false, granule: 0xffffffffffffffffn })),
+    Buffer.concat(oggPages({ eos: false, granule: 0n })),
+    Buffer.concat(oggPages({ eos: false, granule: 48_000n * 31n })),
+    Buffer.concat(oggPages({ eos: false, terminalSerial: 1 })),
+    Buffer.concat(oggPages({ eos: false, terminalSequence: 3 })),
+    Buffer.concat(oggPages({ eos: false, malformedTags: true })),
+  ]
+  const lab = await setup(t)
+  for (let i = 0; i < invalid.length; i++) {
+    assert.throws(() => checkOgg(invalid[i]))
+    const p = packet({ ref: job(`invalid-ogg-${i}`), bytes: invalid[i], mime: 'audio/ogg; codecs=opus' })
+    const response = await post(lab.url, p)
+    assert.equal(response.status, 422); verify(response, p)
+    assert.equal(response.value.reason, 'invalid-audio')
+  }
+  assert.equal(lab.calls(), 0)
 })
 
 test('single concurrency holds competing claims and replay is encrypted across restart', async t => {
