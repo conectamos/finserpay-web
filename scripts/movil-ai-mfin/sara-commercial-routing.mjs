@@ -1,4 +1,5 @@
 import {readFile} from 'node:fs/promises'
+import {salesChanges} from './sara-natural-conversation.mjs'
 
 const live='movil_collections_live'
 const mode="current_setting('finser.sofia_commercial_mode',true)='v1'"
@@ -244,14 +245,91 @@ export function validateSofiaCommercialCopy(c) {
   return c
 }
 
+async function approvedCommercialCopy(){
+  return validateSofiaCommercialCopy(JSON.parse(await readFile(catalogPath,'utf8')))
+}
+
+const salesSignature=live+'.sofia_commercial_reply(text,text,text,uuid,text)'
+const store='movil_collections_model'
+const normalizeBody=body=>body.replaceAll('\r\n','\n')
+const daptaSalesBaselines=[
+  ['sales_ask_model','askModel'],['sales_ask_mode','askMode'],['sales_ask_variant','askVariant'],
+  ['sales_ask_condition','askCondition'],['sales_ask_capacity','askCapacity'],
+]
+
+/** Reconstruct the exact installed natural-conversation body from the two
+ * historical migrations. The only new logic canonicalizes a previously
+ * delivered, proven Sofía question; it never emits or quotes a Dapta reply. */
+function sofiaDaptaBodies(copy){
+  const original=salesReply(copy).split('$sales$')
+  if(original.length!==3)throw Error('Unexpected commercial definition')
+  let baseline=normalizeBody(original[1])
+  for(const [before,after] of salesChanges(copy))baseline=replaceOnce(baseline,before,after)
+  const approved=daptaSalesBaselines.map(([descriptor,key])=>`(${quote(descriptor)},${quote(copy[key])})`).join(',')
+  let next=replaceOnce(baseline,' SELECT o.text,origin.text AS question INTO prior',
+    ' SELECT coalesce(dapta_prior.baseline,o.text) AS text,origin.text AS question INTO prior')
+  const anchor='   WHERE '+live+'.sofia_confirmed_outbound(s,rev,proof,sent."conversationId",sent.id)'
+  next=replaceOnce(next,anchor,`   LEFT JOIN LATERAL (
+     SELECT min(p.baseline) AS baseline FROM ${store}.dapta_attempt d
+     JOIN ${store}.dapta_catalog() p ON p.descriptor=d.descriptor AND p.kind='sales'
+     JOIN (VALUES ${approved}) approved(descriptor,baseline) ON approved.descriptor=p.descriptor AND approved.baseline=p.baseline
+     WHERE d.native_digest=${store}.native_digest(origin."metaPhoneNumberId",origin."metaWamid")
+       AND d.scope_ref=t.scope_ref AND d.owner_revision=t.owner_revision AND d.proof_digest=t.proof_digest
+       AND d.inbound_id=t.inbound_id AND d.conversation_version=t.expected_version AND d.state='settled'
+       AND d.reserved_at>=origin."sentAt" AND d.settled_at>=d.reserved_at AND d.settled_at<=o."sendStartedAt"
+       AND ${store}.dapta_is_social_copy(d.reply_text) AND length(d.reply_text) BETWEEN 2 AND 80 AND d.reply_text!~'[?¿]'
+       AND o.text=d.reply_text||chr(10)||chr(10)||p.baseline
+       HAVING count(*)=1
+   ) dapta_prior ON true /* sofia_dapta_continuity_v1 */
+${anchor}`)
+  return {baseline,installed:next}
+}
+
+async function sofiaDaptaDefinition(db){
+  const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text AS owner,
+    p.proowner=current_user::regrole AS owned,p.proacl::text AS acl,p.prosecdef AS definer,p.provolatile AS volatility,
+    p.proconfig::text AS config,p.prorows::int AS estimate,p.procost::int AS cost,l.lanname AS language,
+    p.proretset AS returns_set,pg_get_function_result(p.oid) AS result,p.proargnames::text AS args,
+    p.proargmodes::text AS modes,p.proisstrict AS strict,p.proparallel AS parallel,p.proleakproof AS leakproof,
+    NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner) AS owner_acl
+    FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1)`,[salesSignature])
+  if(rows.length!==1)throw Error('Missing commercial Dapta continuity function')
+  const {body,ddl,...authority}=rows[0]
+  if(!authority.owned||!authority.owner_acl||!authority.definer||authority.volatility!=='s'||
+     authority.language!=='plpgsql'||authority.config!=='{search_path=pg_catalog}'||authority.estimate!==0||
+     authority.returns_set||authority.result!=='text'||authority.args!=='{s,rev,proof,inbound,contact}')
+    throw Error('Unexpected commercial Dapta continuity authority')
+  return {body:normalizeBody(body),ddl:normalizeBody(ddl),authority}
+}
+
+async function ensureSofiaDaptaContinuity(db,readOnly){
+  const bodies=sofiaDaptaBodies(await approvedCommercialCopy())
+  const before=await sofiaDaptaDefinition(db)
+  if(before.body!==bodies.installed){
+    if(readOnly||before.body!==bodies.baseline)throw Error('Unexpected commercial Dapta continuity baseline')
+    await db.query(replaceOnce(before.ddl,before.body,bodies.installed))
+  }
+  const after=await sofiaDaptaDefinition(db)
+  if(after.body!==bodies.installed||JSON.stringify(after.authority)!==JSON.stringify(before.authority))
+    throw Error('Commercial Dapta continuity authority changed')
+  return true
+}
+
+// Called only after installation of the private Dapta ledger and catalog.
+// Historical Dapta questions remain recognizable if the model is disabled.
+export const installSofiaDaptaContinuity=db=>ensureSofiaDaptaContinuity(db,false)
+export const verifySofiaDaptaContinuity=db=>ensureSofiaDaptaContinuity(db,true)
+
 export async function installSaraCommercialRouting(db) {
-  const c=validateSofiaCommercialCopy(JSON.parse(await readFile(catalogPath,'utf8')))
+  const c=await approvedCommercialCopy()
   await installConstraints(db)
   await installActorBinding(db)
   await db.query(actorProof)
   await db.query(iphonePriceSQL(c))
   await db.query(androidPriceSQL)
-  await db.query(salesReply(c))
+  const {rows:[dapta]}=await db.query("SELECT to_regclass('movil_collections_model.dapta_attempt') IS NOT NULL AS installed")
+  if(dapta.installed)await verifySofiaDaptaContinuity(db)
+  else await db.query(salesReply(c))
   for(const sig of ['sofia_confirmed_outbound(text,text,text,uuid,uuid)','sofia_commercial_reply(text,text,text,uuid,text)','sofia_finser_iphone_price(text,boolean)','sofia_finser_android_price(text,boolean)'])
     await db.query('REVOKE ALL ON FUNCTION '+live+'.'+sig+' FROM PUBLIC')
   await installCandidate(db)

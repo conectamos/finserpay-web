@@ -51,7 +51,7 @@ const contactContextCity='^(en |de |soy de |estoy en )?'
 const knownCities='(bogota|medellin|cali|barranquilla|cartagena|bucaramanga|ibague|pereira|manizales|santa marta|villavicencio|cucuta|armenia|pasto|popayan|monteria|valledupar|sincelejo|tunja|pitalito|garzon|la plata)'
 const priorPurchase='^((quiero|quisiera|necesito|busco) )?(comprar|comprar (un )?(celular|equipo|telefono)|una compra nueva|compra nueva|equipo nuevo|un equipo nuevo)$'
 const priorSeller='^((quiero|quisiera|necesito|prefiero) )?((contactar|hablar con) (el |al |la )?(vendedor(a)? (que )?(ya )?me atendio|mi vendedor(a)?)|(el |al |la )?(vendedor(a)? que ya me atendio|que me atendio)|ya me atendieron|ya compre|compra anterior|compra que ya hice)$'
-function salesChanges(copy){
+export function salesChanges(copy){
   const declaration='menu_family text;selected_label text;'
   const early=" device:='"
   const contextual=" IF FOUND AND starts_with(prior.text,'Precios base de FINSER PAY para iPhone ') THEN"

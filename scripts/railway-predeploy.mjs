@@ -1,3 +1,11 @@
+// Exact Dapta release: dormant installation and same-code activation are
+// independent of historical voice retries and financial installations.
+if (process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT || process.env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE) {
+  const {installSaraDaptaRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await installSaraDaptaRelease(process.env);
+  process.exit(0);
+}
+
 // Owner-only exact second-note release. Installation keeps the prospective
 // authority empty. After the private engine is upgraded, a separately signed
 // short Spanish fixture must prove the stronger engine before activation.

@@ -182,6 +182,45 @@ test('exact owner retry can occupy the first slot if no prior job was created',a
   }finally{await f.db.close()}
 })
 
+test('Dapta upgrade after active exact voice retry rebinds only the candidate manifest and preserves the voice route',async()=>{
+ const f=await previousFallbackFixture({priorJob:false})
+ try{
+  const retry=await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')
+  const economic=await import('../scripts/movil-ai-mfin/sara-economic-model.mjs')
+  const commercial=await import('../scripts/movil-ai-mfin/sara-commercial-routing.mjs')
+  const release=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
+  await retryTransaction(f,retry.installOwnerRetrySchema)
+  await retryTransaction(f,retry.activateOwnerRetry)
+  const manifest=async()=> (await f.db.query('SELECT signature,function_sha FROM movil_audio.owner_retry_manifest ORDER BY signature')).rows
+  const voiceManifest=async()=> (await f.db.query('SELECT * FROM movil_audio.manifest')).rows
+  const before=await manifest(),voiceBefore=await voiceManifest()
+  await retryTransaction(f,async db=>{
+   await economic.installSaraDaptaModel(db)
+   await commercial.installSofiaDaptaContinuity(db)
+  })
+  await retry.verifyRetrySchema(f.db)
+  await release.verifyVoiceResidentBoundary(f.db,true,false)
+  await release.verifyVoiceOwnerRetryBoundary(f.db)
+  const after=await manifest()
+  assert.deepEqual(after.filter((item,index)=>item.function_sha!==before[index].function_sha).map(item=>item.signature),
+    ['movil_collections_live.candidate(text,text,text,uuid,uuid)'])
+  assert.deepEqual(await voiceManifest(),voiceBefore)
+  await retryTransaction(f,economic.grantSaraDaptaModelRuntime)
+  await release.verifyVoiceResidentBoundary(f.db,true,true)
+  await release.verifyVoiceOwnerRetryBoundary(f.db)
+  await retry.verifyRetrySchema(f.db)
+  assert.deepEqual(await manifest(),after)
+  assert.deepEqual(await discover(f),[{inbound_id:f.targetId}])
+  const runner=createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:Buffer.alloc(32,9),store:createScopedVoiceStore({query:scoped(f.db,'movil_collections_live_worker'),owner:f.owner,inboundId:f.targetId}),
+    async download(){return {bytes,mimeType:'audio/ogg',status:200}},async transcribe(){return{text:transcript,confidence:.9,durationMs:6000}}})
+  assert.equal(await runner.tick(),'completed')
+  assert.equal((await f.executor().tick(f.owner)).accepted,1)
+  assert.match(f.posts[1].text,/Sofía/)
+  assert.equal(await runner.tick(),'idle')
+  assert.equal((await f.executor().tick(f.owner)).accepted,0)
+ }finally{await f.db.close()}
+})
+
 test('exact owner retry cannot activate if prior receipt changes or a newer message withdraws the target',async()=>{
   const f=await previousFallbackFixture()
   try{

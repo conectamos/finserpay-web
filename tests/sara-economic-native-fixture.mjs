@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {installSaraEconomicModel,verifySaraEconomicModel} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
+import {installSaraEconomicModel,verifySaraEconomicModel,installSaraDaptaModel,grantSaraDaptaModelRuntime,verifySaraDaptaModel} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
 
 // Native PostgreSQL18 TLS fixture. Connections are the actual restricted
 // worker login, and transactions overlap on the same physical database.
@@ -55,5 +55,43 @@ export async function testEconomicModelContention(db,a,b,scope){
     await assert.rejects(a.query('SELECT * FROM movil_collections_model.attempt'),{code:'42501'})
     const ledger=(await db.query('SELECT spent_nanos::text,reserved_nanos::text FROM movil_collections_model.daily_budget')).rows[0]
     assert.deepEqual(ledger,{spent_nanos:'3858000',reserved_nanos:'0'})
+  }finally{await a.query('ROLLBACK')}
+
+  // Switch only this disposable TLS fixture to the separate Dapta budget.
+  // Production uses the staged release and exact predeploy provider proof.
+  await db.query('BEGIN')
+  await db.query('REVOKE EXECUTE ON FUNCTION movil_collections_live.sara_model_admit(text,text,text,uuid,int,text,bigint),movil_collections_live.sara_model_settle(text,text,text,uuid,bigint,text) FROM movil_collections_live_worker')
+  await installSaraDaptaModel(db)
+  await verifySaraDaptaModel(db,{access:'dormant'})
+  await grantSaraDaptaModelRuntime(db)
+  await verifySaraDaptaModel(db,{access:'active'})
+  await db.query('COMMIT')
+  await db.query('SELECT * FROM movil_collections_live.resident_admit($1)',[scope.scopeRef])
+  const fourth=await incoming(),fifth=await incoming(),sixth=await incoming()
+  await Promise.all([a,b].map(conn=>conn.query("SET finser.sara_model_provider='dapta-v1'")))
+  const daptaAdmit=(conn,id)=>conn.query('SELECT * FROM movil_collections_live.sara_dapta_admit($1,$2,$3,$4,1,$5,$6::bigint)',[...owner,id,'hello',20])
+  const daptaSettle=(conn,id,reply)=>conn.query('SELECT movil_collections_live.sara_dapta_settle($1,$2,$3,$4,$5) AS chosen',[...owner,id,reply])
+  const prior=(await db.query('SELECT * FROM movil_collections_model.daily_budget')).rows
+  assert.equal((await daptaAdmit(a,first)).rowCount,0,'an old OpenAI attempt is never retried')
+  await a.query('BEGIN')
+  try{
+   const one=await daptaAdmit(a,fourth)
+   assert.equal(one.rowCount,1)
+   assert.equal((await daptaAdmit(b,fourth)).rowCount,0)
+   assert.equal((await daptaAdmit(b,fifth)).rowCount,0)
+   assert.equal((await db.query('SELECT count(*)::int n FROM movil_collections_model.dapta_attempt')).rows[0].n,0)
+   await a.query('COMMIT')
+   assert.equal((await daptaAdmit(b,fourth)).rowCount,0)
+   const two=await daptaAdmit(b,fifth)
+   assert.equal(two.rowCount,1)
+   assert.equal((await daptaAdmit(a,sixth)).rowCount,0)
+   assert.equal((await daptaSettle(a,one.rows[0].reservation_ref,'¡Hola! Con gusto te ayudo. ¿Qué necesitas?')).rows[0].chosen,true)
+   assert.equal((await daptaSettle(b,two.rows[0].reservation_ref,null)).rows[0].chosen,false)
+   assert.equal((await daptaAdmit(a,sixth)).rowCount,0)
+   assert.equal((await daptaAdmit(b,fifth)).rowCount,0)
+   await assert.rejects(a.query('SELECT * FROM movil_collections_model.dapta_attempt'),{code:'42501'})
+   assert.deepEqual((await db.query('SELECT * FROM movil_collections_model.daily_budget')).rows,prior)
+   const ledger=(await db.query('SELECT spent_credits::text,limit_credits::text FROM movil_collections_model.dapta_daily_budget')).rows[0]
+   assert.deepEqual(ledger,{spent_credits:'20',limit_credits:'20'})
   }finally{await a.query('ROLLBACK')}
 }

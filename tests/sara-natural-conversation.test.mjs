@@ -8,9 +8,9 @@ import {installSaraInboundRecovery} from '../scripts/movil-ai-mfin/sara-inbound-
 import {installSaraObservePerformance} from '../scripts/movil-ai-mfin/sara-observe-performance.mjs'
 import {installSaraPlannerEstimates} from '../scripts/movil-ai-mfin/sara-planner-estimates.mjs'
 import {installSaraNaturalConversation} from '../scripts/movil-ai-mfin/sara-natural-conversation.mjs'
-import {validateSofiaCommercialCopy} from '../scripts/movil-ai-mfin/sara-commercial-routing.mjs'
+import {validateSofiaCommercialCopy,installSofiaDaptaContinuity,verifySofiaDaptaContinuity} from '../scripts/movil-ai-mfin/sara-commercial-routing.mjs'
 import {recovery as oldRecovery} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
-import {installSaraEconomicModel,verifySaraEconomicModel,saraEconomicCatalog} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
+import {installSaraEconomicModel,verifySaraEconomicModel,saraEconomicCatalog,installSaraDaptaModel} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
 import {installSaraPaymentIntentRecovery,verifySaraPaymentIntentRecovery} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
 import {payment as officialPayment} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
 
@@ -19,6 +19,103 @@ const phone='1162059967000416',waba='2148284059050848'
 const copies=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json',import.meta.url),'utf8'))
 const greeting='¡Buenos días! 😊 Muy bien, gracias. ¿En qué puedo ayudarte hoy?'
 const unconfirmed='No pude confirmar un crédito de FINSER PAY con la cédula que compartiste. ¿Puedes revisar el número o decirme con qué entidad tienes tu financiación?'
+
+test('Dapta Sofía continuity recognizes only delivered ledger-bound commercial questions and keeps native prices',async()=>{
+  const db=await database()
+  try{
+    const q=async(sql,args=[])=>(await db.query(sql,args)).rows
+    await installSaraNaturalConversation(db)
+    await installSaraEconomicModel(db)
+    await installSaraDaptaModel(db)
+    await assert.rejects(verifySofiaDaptaContinuity(db),/continuity baseline/)
+    assert.equal(await installSofiaDaptaContinuity(db),true)
+    assert.equal(await installSofiaDaptaContinuity(db),true)
+    assert.equal(await verifySofiaDaptaContinuity(db),true)
+    const actor='Sofía · MOVIL AI',contact='573000000099',conv=randomUUID(),prefix='¡Con mucho gusto!'
+    const provider=val=>q("SELECT set_config('finser.sara_model_provider',$1,true)",[val])
+    await q("SELECT set_config('finser.sofia_commercial_mode','v1',true),set_config('finser.sara_model_mode','v1',true)")
+    await provider('dapta-v1')
+    await q(`INSERT INTO public."AttentionConversation"(id,channel,"metaManaged",phone,status,mode,version) VALUES($1,'whatsapp',true,$2,'pending','ai',1)`,[conv,'+'+contact])
+    await q(`INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)`,[conv,phone,waba,contact])
+    let message
+    const input=async(text,context=null)=>{
+      message=randomUUID()
+      const wamid='wamid.'+message
+      await q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,"sentAt","replyToWamid")
+        VALUES($1,$2,'meta:'||$3,'inbound',$4,$3,$5,clock_timestamp(),$6)`,[message,conv,wamid,phone,text,context])
+      await q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1),version=version+1 WHERE id=$2`,[message,conv])
+    }
+    const candidate=async()=>(await q('SELECT * FROM movil_collections_live.candidate($1,$2,$3,$4)',[...owner,message]))[0]
+    const deliver=async(descriptor,key)=>{
+      await provider('dapta-v1')
+      let row=await candidate()
+      assert.deepEqual([row?.action_kind,row?.reply_text],['sales',copies[key]])
+      const [attempt]=await q('SELECT * FROM movil_collections_live.sara_dapta_admit($1,$2,$3,$4,$5,$6,$7::bigint)',[...owner,message,row.conversation_version,descriptor,100])
+      assert.ok(attempt?.reservation_ref,descriptor)
+      assert.equal((await q('SELECT movil_collections_live.sara_dapta_settle($1,$2,$3,$4,$5) AS settled',[...owner,attempt.reservation_ref,prefix]))[0].settled,true)
+      const dynamic=prefix+'\n\n'+copies[key]
+      row=await candidate()
+      assert.equal(row?.reply_text,dynamic,descriptor)
+      const reserve=reply=>q('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9)',[...owner,message,row.conversation_version,'DAPTA-SALES-'+message,'d'.repeat(64),'sales',reply])
+      assert.deepEqual(await reserve('Una oferta inventada'),[])
+      const [outbox]=await reserve(dynamic)
+      assert.equal(outbox.result,'reserved')
+      assert.equal((await q('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS started',[...owner,outbox.outbox_id,outbox.lease_token]))[0].started,true)
+      const wamid='wamid.delivery.'+message
+      assert.equal((await q('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...owner,outbox.outbox_id,outbox.lease_token,wamid]))[0].state,'accepted')
+      const [sent]=await q(`UPDATE public."AttentionMetaOutbox" SET status='delivered' WHERE id=$1 RETURNING "messageId" AS id,"authorName",text`,[outbox.outbox_id])
+      assert.deepEqual([sent.authorName,sent.text],[actor,dynamic])
+      await q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[sent.id])
+      return {inbound:message,wamid,sent:sent.id,outbox:outbox.outbox_id,dynamic}
+    }
+    await input('Quiero comprar un celular')
+    const model=await deliver('sales_ask_model','askModel')
+    // Active/inactive provider transitions cannot make a delivered Dapta
+    // question lose its verified commercial context.
+    await provider('')
+    await q("SELECT set_config('finser.sara_model_mode','',true)")
+    await input('Samsung Galaxy A07',model.wamid)
+    assert.deepEqual([(await candidate())?.action_kind,(await candidate())?.reply_text],['sales',copies.askMode])
+    const rejectAlteredPrior=async(sql,args)=>{
+      await q('SAVEPOINT dapta_altered')
+      try{
+        await q(sql,args)
+        assert.notEqual((await candidate())?.action_kind,'sales')
+      }finally{await q('ROLLBACK TO dapta_altered');await q('RELEASE SAVEPOINT dapta_altered')}
+      assert.equal((await candidate())?.reply_text,copies.askMode)
+    }
+    const attemptTable='movil_collections_model.dapta_attempt'
+    await rejectAlteredPrior(`UPDATE ${attemptTable} SET proof_digest=$2 WHERE inbound_id=$1`,[model.inbound,'b'.repeat(64)])
+    await rejectAlteredPrior(`UPDATE ${attemptTable} SET conversation_version=conversation_version+1 WHERE inbound_id=$1`,[model.inbound])
+    await rejectAlteredPrior(`UPDATE ${attemptTable} SET descriptor='sales_ask_condition' WHERE inbound_id=$1`,[model.inbound])
+    await rejectAlteredPrior(`UPDATE ${attemptTable} SET reply_text='Con gusto.' WHERE inbound_id=$1`,[model.inbound])
+    await rejectAlteredPrior(`DELETE FROM ${attemptTable} WHERE inbound_id=$1`,[model.inbound])
+    await rejectAlteredPrior(`UPDATE public."AttentionMessage" SET text='Un mensaje ajeno al outbox' WHERE id=$1`,[model.sent])
+    await rejectAlteredPrior(`UPDATE public."AttentionMessage" SET "replyToWamid"='wamid.other' WHERE id=$1`,[message])
+    await q("SELECT set_config('finser.sara_model_mode','v1',true)")
+    const mode=await deliver('sales_ask_mode','askMode')
+    await input('De contado',mode.wamid)
+    assert.deepEqual([(await candidate())?.action_kind,(await candidate())?.reply_text],['sales',copies.askCapacity])
+
+    await q(`CREATE TABLE public."CatalogoEquipoModelo"(id int PRIMARY KEY,marca text,modelo text,activo boolean,"precioBaseVenta" double precision)`)
+    await q(`INSERT INTO public."CatalogoEquipoModelo" VALUES(1,'IPHONE','13 128GB NUEVO',true,1100100),
+      (2,'IPHONE','13 256GB CPO',true,1234500),(3,'IPHONE','13 128GB CPO',true,1000100),(4,'IPHONE','13 512GB CPO',true,1400000),
+      (5,'IPHONE','14 64GB',true,1600000),(6,'IPHONE','14 128GB',true,1700000),(7,'IPHONE','14 256GB',true,1800000),(8,'IPHONE','14 512GB',true,1900000)`)
+    await input('Precio del iPhone 13 Max')
+    const variant=await deliver('sales_ask_variant','askVariant')
+    await input('iPhone 14 de 128 GB',variant.wamid)
+    assert.equal((await candidate())?.reply_text,'El precio base del iPhone 14 de 128 GB en FINSER PAY es $1.700.000. ¿Lo quieres de contado o financiado?')
+    await input('Precio del iPhone 13')
+    const condition=await deliver('sales_ask_condition','askCondition')
+    await input('Nuevo',condition.wamid)
+    assert.equal((await candidate())?.reply_text,'El precio base del iPhone 13 de 128 GB nuevo en FINSER PAY es $1.100.100. ¿Lo quieres de contado o financiado?')
+    await input('Precio del iPhone 14')
+    const capacity=await deliver('sales_ask_capacity','askCapacity')
+    await input('128 GB',capacity.wamid)
+    assert.equal((await candidate())?.reply_text,'El precio base del iPhone 14 de 128 GB en FINSER PAY es $1.700.000. ¿Lo quieres de contado o financiado?')
+    assert.equal((await q(`SELECT count(*)::int AS n FROM ${attemptTable} WHERE state='settled' AND reply_text=$1`,[prefix]))[0].n,5)
+  }finally{await db.close()}
+})
 
 test('commercial copy accepts only the exact approved price and contact keys',()=>{
   assert.deepEqual(validateSofiaCommercialCopy({...copies}),copies)

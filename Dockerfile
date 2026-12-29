@@ -85,6 +85,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
+  /app/scripts/movil-ai-mfin/dapta-provider-probe.mjs \
   /app/scripts/movil-ai-mfin/voice-collections-install.mjs \
   /app/scripts/movil-ai-mfin/voice-collections.sql \
   /app/scripts/movil-ai-mfin/voice-owner-retry.mjs \
@@ -266,6 +267,7 @@ COPY --from=builder /app/lib/solicitudes-export-schema-statements.json ./lib/sol
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json ./lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json ./lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-economic-copy.json ./lib/integraciones/movil-ai/collections-live/sara-economic-copy.json
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-social-words.json ./lib/integraciones/movil-ai/collections-live/dapta-social-words.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json
 COPY --from=builder /app/scripts/generated/firmaseguro-portal.mjs ./scripts/generated/firmaseguro-portal.mjs
 COPY --from=builder /app/scripts/verify-firmaseguro-portal-runtime.mjs ./scripts/verify-firmaseguro-portal-runtime.mjs

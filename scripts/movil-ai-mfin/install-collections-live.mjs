@@ -447,8 +447,9 @@ function voiceRelease(env,active){
 }
 
 // The incumbent 2b1 worker must retain its original exact permissions.
-export async function verifyVoiceResidentBoundary(db,audioGranted){
- const expected=rolePlans[0][2],audio=['discover','claim','check_claim','complete','fail'];
+export async function verifyVoiceResidentBoundary(db,audioGranted,daptaGranted=false){
+ if(typeof daptaGranted!=='boolean')throw fail('voice_resident_boundary');
+ const expected=[...rolePlans[0][2],...(daptaGranted?['sara_dapta_admit','sara_dapta_settle']:[])],audio=['discover','claim','check_claim','complete','fail'];
  const row=(await db.query(`SELECT
   (SELECT NOT(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_roles WHERE rolname=$1) AS restricted,
   NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
@@ -489,6 +490,15 @@ export async function upgradeVoiceCollections(env=process.env,{installModel}={})
  }finally{await db.end()}
 }
 
+// Later audio releases retain the exact conversational provider manifest.
+// The old boundary is still checked when Dapta is absent or dormant.
+async function verifyInstalledConversationProvider(db){
+ const economic=await import('./sara-economic-model.mjs');
+ const access=await economic.saraDaptaModelAccess(db);
+ if(access!==null)await (await import('./sara-commercial-routing.mjs')).verifySofiaDaptaContinuity(db);
+ return access==='active';
+}
+
 async function verifyVoiceActivationState(db,{recipient,expiresAt,scopeRef},lock=false){
  const logging=(await db.query(`SELECT current_setting('log_parameter_max_length')='0' OR
    (current_setting('log_statement')='none' AND current_setting('log_min_duration_statement')='-1'
@@ -509,10 +519,9 @@ async function verifyVoiceActivationState(db,{recipient,expiresAt,scopeRef},lock
  const voice=await import('./voice-collections-install.mjs');
  await voice.verifyVoiceCollections(db,{access:'either'});
  const access=await voice.verifyVoiceWorkerAccess(db);
- await verifyVoiceResidentBoundary(db,access==='active');
+ await verifyVoiceResidentBoundary(db,access==='active',await verifyInstalledConversationProvider(db));
  await (await import('./sara-payment-intent-recovery.mjs')).verifySaraPaymentIntentRecovery(db);
  await (await import('./sara-document-context.mjs')).verifySaraDocumentContext(db);
- await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
  return access;
 }
 
@@ -539,8 +548,7 @@ export async function activateVoiceCollectionsAccessInTransaction(db,approval){
  if(access==='active')await voice.repairVoiceOwnerResume(db);
  await voice.grantVoiceCollectionsAccess(db);
  await voice.verifyVoiceCollections(db,{access:'active'});
- await verifyVoiceResidentBoundary(db,true);
- await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
+ await verifyVoiceResidentBoundary(db,true,await verifyInstalledConversationProvider(db));
 }
 
 export async function activateVoiceCollectionsPermissions(env=process.env){
@@ -554,7 +562,7 @@ export async function activateVoiceCollectionsPermissions(env=process.env){
     await activateVoiceCollectionsAccessInTransaction(db,{recipient,expiresAt,scopeRef});
    });
   });
-  console.log('voice worker permissions verified; five restricted functions, no model access');
+  console.log('voice worker permissions verified; five restricted voice functions, conversational permissions unchanged');
  }finally{await db.end()}
 }
 
@@ -568,16 +576,15 @@ export function normalizeVoiceRetryRelease(env=process.env){
  return normalized;
 }
 
-async function retryBoundary(db){
+export async function verifyVoiceOwnerRetryBoundary(db){
  const logging=(await db.query(`SELECT current_setting('log_parameter_max_length')='0' OR
    (current_setting('log_statement')='none' AND current_setting('log_min_duration_statement')='-1'
      AND current_setting('log_min_duration_sample')='-1' AND current_setting('log_transaction_sample_rate')='0') AS safe`)).rows[0];
  if(logging?.safe!==true)throw fail('voice_transcript_logging');
  await (await import('./voice-collections-install.mjs')).verifyVoiceCollections(db,{access:'active'});
- await verifyVoiceResidentBoundary(db,true);
+ await verifyVoiceResidentBoundary(db,true,await verifyInstalledConversationProvider(db));
  await (await import('./sara-payment-intent-recovery.mjs')).verifySaraPaymentIntentRecovery(db);
  await (await import('./sara-document-context.mjs')).verifySaraDocumentContext(db);
- await (await import('./sara-economic-model.mjs')).verifySaraEconomicModel(db);
 }
 
 export async function verifyVoiceOwnerRetryRelease(env=process.env){
@@ -589,7 +596,7 @@ export async function verifyVoiceOwnerRetryRelease(env=process.env){
  try{
   await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
   await db.query('BEGIN READ ONLY');
-  await retryBoundary(db);
+  await verifyVoiceOwnerRetryBoundary(db);
   const row=config.phase==='install'?await retry.verifyRetryInstallationState(db,config):await retry.verifyOwnerRetrySource(db,config);
   if(config.phase==='activate')await retry.verifyRetryDormant(db);
   await db.query('COMMIT');
@@ -609,13 +616,86 @@ export async function applyVoiceOwnerRetryRelease(env=process.env){
   await withRoutingLockRetry(db,async run=>{
    await run('voice_owner_retry',async()=>{
     await db.query("SET LOCAL statement_timeout='5000ms'");await db.query("SET LOCAL jit=off");
-    await retryBoundary(db);
+    await verifyVoiceOwnerRetryBoundary(db);
     result=config.phase==='install'?await retry.installOwnerRetrySchema(db,config):await retry.activateOwnerRetry(db,config);
-    await retryBoundary(db);
+    await verifyVoiceOwnerRetryBoundary(db);
    });
   });
  }finally{await db.end()}
  console.log('voice owner retry exact phase committed',{phase:config.phase,priorJobs:result?.priorJobs,attemptSlot:result?.attemptSlot});
+}
+
+/** Install dormant storage first, then grant exactly two functions on the same
+ * already-running code release. The incumbent worker must not see new grants
+ * before its definer allowlist supports them. */
+export function saraDaptaRelease(env=process.env){
+ const pin=env.FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT,phase=env.FINSER_MOVIL_SARA_DAPTA_RELEASE_PHASE;
+ const competing=Object.keys(env).some(name=>name!=='FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT'&&
+  name.endsWith('_COMMIT')&&env[name]===pin);
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||!['install','activate'].includes(phase)||
+    competing||env.FINSER_MOVIL_SARA_MODEL_ENABLED!=='false'||
+    env.FINSER_MOVIL_SARA_DAPTA_ENABLED!==(phase==='activate'?'true':'false')||
+    env[prefix+'ENABLED']!=='true'||env[prefix+'RESIDENT_ENABLED']!=='true'||env[prefix+'DISPATCHER']!=='finser-resident'||
+    env.WHATSAPP_ATTENTION_SEND_ENABLED!=='true'||env.WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED!=='true'||
+    env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848'||
+    !/^MCOL-S-[a-f0-9]{32}$/.test(env[prefix+'SCOPE_REF']??''))throw fail('dapta_release');
+ if(phase==='activate'){
+  let url;
+  try{url=new URL(env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL)}catch{throw fail('dapta_flow')};
+  const daily=env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS,timeout=env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??'6000';
+  if(url.origin!=='https://api.dapta.ai'||url.username||url.password||url.hash||
+   url.pathname!=='/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai'||!/^\?x-api-key=LSdzg-[A-Za-z0-9-]{38}$/.test(url.search)||
+   !/^\d+$/.test(daily??'')||Number(daily)<10||Number(daily)>10000||
+   !/^\d+$/.test(timeout)||Number(timeout)<1||Number(timeout)>8000)throw fail('dapta_flow');
+ }
+ return phase;
+}
+export async function installSaraDaptaRelease(env=process.env){
+ const phase=saraDaptaRelease(env),owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('dapta_ca');
+ if(phase==='activate'){
+  const proof=await (await import('./dapta-provider-probe.mjs')).verifyDaptaProvider({env});
+  if(proof?.verified!==true||JSON.stringify(proof.actors)!=='["sara","sofia"]'||!Number.isSafeInteger(proof.maxObservedMs)||
+    proof.maxObservedMs<0||proof.maxObservedMs>8000)throw fail('dapta_provider_proof');
+  console.log('Dapta synthetic provider verified',{actors:proof.actors,maxObservedMs:proof.maxObservedMs});
+ }
+ const db=new pg.Client(connection(owner,cfg.ca)),runtime=new pg.Client(connection(cfg.url,cfg.ca));
+ const economic=await import('./sara-economic-model.mjs'),voice=await import('./voice-collections-install.mjs'),
+  retry=await import('./voice-owner-retry.mjs'),commercial=await import('./sara-commercial-routing.mjs');
+ try{
+  await db.connect();await roleVerified(db,decodeURIComponent(owner.username));
+  await runtime.connect();await roleVerified(runtime,rolePlans[0][1]);
+  await withRoutingLockRetry(db,async run=>{
+   await run('dapta_owner',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query("SET LOCAL jit=off");
+    if((await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']])).rowCount!==1)
+     throw fail('dapta_owner');
+   });
+   await run('dapta_install',async()=>{
+    await voice.verifyVoiceCollections(db,{access:'active'});
+    await retry.verifyRetrySchema(db);
+    await (await import('./sara-payment-intent-recovery.mjs')).verifySaraPaymentIntentRecovery(db);
+    await (await import('./sara-document-context.mjs')).verifySaraDocumentContext(db);
+    const access=await economic.saraDaptaModelAccess(db);
+    await verifyVoiceResidentBoundary(db,true,access==='active');
+    if(phase==='install'){
+     if(access==='active')throw fail('dapta_already_active');
+     await economic.installSaraDaptaModel(db);
+     await commercial.installSofiaDaptaContinuity(db);
+     await economic.verifySaraDaptaModel(db,{access:'dormant'});
+    }else{
+     if(access===null)throw fail('dapta_schema_required');
+     await commercial.verifySofiaDaptaContinuity(db);
+     await economic.grantSaraDaptaModelRuntime(db);
+     await economic.verifySaraDaptaModel(db,{access:'active'});
+    }
+    await retry.verifyRetrySchema(db);
+    await verifyVoiceResidentBoundary(db,true,phase==='activate');
+   });
+  });
+  console.log('Dapta public conversation schema and permissions verified',{phase});
+ }finally{await runtime.end().catch(()=>undefined);await db.end()}
 }
 
 async function upgradeSupport(db,candidate,base){
