@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {readFileSync,writeFileSync} from 'node:fs'
+import {existsSync,readFileSync,writeFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import ts from 'typescript'
@@ -27,8 +27,13 @@ const sha=value=>createHash('sha256').update(value).digest('hex')
 /** Build standalone reviewed host exports; no external require, filesystem or network at runtime. */
 export function buildOfficialIndividualQuoteArtifact(sourceRoot){
   const modules=[]
+  const policySnapshot=resolve(sourceRoot,'scripts/movil-ai-mfin/accredited/528f0e2/datacredito-policy.ts.txt')
   for(const [name,expected] of Object.entries(reviewed)){
-    const source=readFileSync(resolve(sourceRoot,'lib',name+'.ts'),'utf8').replace(/\r\n/g,'\n')
+    // The live risk-policy module can evolve independently of the accredited
+    // quote engine. Keep its reviewed source byte-for-byte, with the original
+    // digest and compiler filename. A historical source root has no snapshot.
+    const sourcePath=name==='datacredito/policy'&&existsSync(policySnapshot)?policySnapshot:resolve(sourceRoot,'lib',name+'.ts')
+    const source=readFileSync(sourcePath,'utf8').replace(/\r\n/g,'\n')
     if(sha(source)!==expected)throw Error('El módulo oficial no corresponde a la revisión acreditada: '+name)
     const compiled=ts.transpileModule(source,{fileName:name+'.ts',reportDiagnostics:true,compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}})
     if(compiled.diagnostics?.some(item=>item.category===ts.DiagnosticCategory.Error))throw Error('Módulo oficial no compilable: '+name)
