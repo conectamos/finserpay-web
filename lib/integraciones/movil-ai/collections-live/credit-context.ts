@@ -2,7 +2,7 @@ import {createHmac} from 'node:crypto'
 import type {OwnerContext} from './executor'
 
 type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;abonos:Array<{valor:number;fechaAbono:string}>;today:Date;settled:boolean}
-type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean}>}
+type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean;fechaVencimiento?:string}>}
 type PayoffTerms={saldoBaseFinanciado:number;valorInteres:number;valorFianza:number}
 export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:unknown):boolean;payoff(input:PlanInput & PayoffTerms):{eligible:boolean;capitalPendiente:number;saldoObligacion:number}}
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
@@ -13,7 +13,10 @@ const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','
 function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
   return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
 }
-export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valorCuotaPendiente:number;ultimoAbono:AppliedPayment|null;ultimosAbonos:AppliedPayment[];deviceLock:DeviceLock|null;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean}
+export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valorCuotaPendiente:number;ultimoAbono:AppliedPayment|null;ultimosAbonos:AppliedPayment[];deviceLock:DeviceLock|null;creditRef:string;folio:string;estado:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;saldoVencido:number;valorAPagar:number;fechaVencimiento:string|null;capitalLiquidacion:number|null;pagos:Array<{reference:string;status:'ACREDITADO'}>;pazYSalvoElegible:boolean
+  planPendiente?:AppliedPayment[]
+  historialAbonos?:AppliedPayment[]
+}
 export type ContactAccess='primary'|'additional'|'session'
 type Context={status:'ready';contactAccess:ContactAccess;canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -43,7 +46,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
   const now=input.clock??(()=>new Date())
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
-  function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean):CreditProjection|null{
+  function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean,topic:BalanceSupportTopic|null):CreditProjection|null{
     const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
     const historicalImport=!!value&&typeof value==='object'&&'historicalImport' in value
     if(historicalImport){
@@ -101,7 +104,17 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         capitalLiquidacion=quote.capitalPendiente
       }
     }
-    return{cuotasPendientes:plan.installments.filter(i=>i.saldoPendiente>0).length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
+    // Project date and amount only for the requested, authorized answer.
+    // Never recalculate a date from the customer’s usual collection cycle.
+    const pendientes=plan.installments.filter(i=>i.saldoPendiente>0)
+    const details:Pick<CreditProjection,'planPendiente'|'historialAbonos'>={}
+    if(topic==='payment-history'){
+      details.historialAbonos=abonos.map(p=>({fecha:dateOnly(p.fechaAbono)!,valor:p.valor})).reverse()
+    }
+    if(topic==='installment-count'&&pendientes.every(i=>dateOnly(i.fechaVencimiento))){
+      details.planPendiente=pendientes.map(i=>({fecha:dateOnly(i.fechaVencimiento)!,valor:i.saldoPendiente}))
+    }
+    return{...details,cuotasPendientes:pendientes.length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
       cuotasVencidas:plan.installments.filter(i=>i.estaEnMora&&i.saldoPendiente>0).length,valorCuotaPendiente:proxima?.saldoPendiente??0,
       valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,ultimoAbono,ultimosAbonos,deviceLock,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
   }
@@ -150,7 +163,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
           if(!supportTopic||deviceRequested||bundle.intent!=='balance')return unavailable('support-topic')
           canExtend=false
         }
-        for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance',deviceRequested);if(!item)return unavailable('payment-plan');creditos.push(item)}
+        for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance',deviceRequested,supportTopic);if(!item)return unavailable('payment-plan');creditos.push(item)}
         if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable('ambiguous-plan')
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
         const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))

@@ -3,7 +3,7 @@ import { AttentionError, assertAttentionActor, attentionText, attentionUuid } fr
 import type { AttentionActor, AttentionMessage } from "./atencion-types";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import type { MetaScope, MetaWebhookEvents, MetaDeliveryStatus, MetaInboundMessage } from "./atencion-meta";
-import { META_ATTENTION_LINE } from "./atencion-meta";
+import { META_ATTENTION_LINE, saraMenuChoice } from "./atencion-meta";
 import { saraIdentifiedMenu, saraReadSessionPrompt, saraReadSessionRetry } from "./integraciones/movil-ai/collections-live/public-copy";
 import { applyWhatsAppAutomationDelivery } from "./whatsapp-automation-meta-storage";
 import { compileMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -529,13 +529,13 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
                !/^(19|20)[0-9]{2}$/.test(message.text??"")||
                !await saraPromptMatches(db,scope,conversationId,message,message.saraYearAttemptId,[saraReadSessionPrompt,saraReadSessionRetry]))continue;
           }
-          let verifiedMenuLogout = false;
-          if (!echo && message.saraMenuSelection &&
-            (message.saraMenuSelection.title === "CERRAR SESIÓN" || message.text === "CERRAR SESIÓN")) {
-            const attempted = /^sara\.([0-9a-f-]{36})\.5$/i.exec(message.saraMenuSelection.id);
-            if (!attempted || message.saraMenuSelection.title !== "CERRAR SESIÓN" || message.text !== "CERRAR SESIÓN" ||
-              !await saraPromptMatches(db,scope,conversationId,message,attempted[1],[saraIdentifiedMenu])) continue;
-            verifiedMenuLogout = true;
+          let menuCommand: string | undefined;
+          if (message.saraMenuSelection) {
+            const choice = saraMenuChoice(message.saraMenuSelection.id, message.text);
+            if (echo || message.paymentReceiptRequested || message.welcomePermission || !choice ||
+              choice.selection.title !== message.saraMenuSelection.title ||
+              !await saraPromptMatches(db,scope,conversationId,message,choice.attemptId,[saraIdentifiedMenu])) continue;
+            menuCommand = choice.command;
           }
           if (!conversationId && phone) {
             const candidates = await db.$queryRawUnsafe<{id: string}[]>(`SELECT c.id FROM "AttentionConversation" c WHERE c.channel='whatsapp' AND c.phone=$1
@@ -575,8 +575,9 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             attachment = { kind: message.type as StoredAttachment["kind"], mediaId: strictId(message.media.id), mimeType: attentionText(message.media.mimeType,120),
               fileName: message.media.fileName ? attentionText(message.media.fileName,240) : null, ...(message.media.sha256 ? {sha256:attentionText(message.media.sha256,128)} : {}) };
           }
-          // Under LC_CTYPE=C lower('Ó') remains 'Ó'. Persist the canonical signed command.
-          const text = verifiedMenuLogout ? "Cerrar sesión" : attentionText(message.text || message.media?.caption || "",16000,false);
+          // Under LC_CTYPE=C lower('Ó') remains 'Ó'. Use the canonical command
+          // only after authenticating the originating menu in this conversation.
+          const text = menuCommand ?? attentionText(message.text || message.media?.caption || "",16000,false);
           if (!text && !attachment) throw new AttentionError("Mensaje vacío.");
           if (echo) {
             await db.$queryRawUnsafe(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId",attachment,"replyToWamid","deliveryStatus","deliveryAt","teamReadReply")

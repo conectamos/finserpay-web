@@ -259,6 +259,6 @@ test('native holder reader is gated and checks restricted role before read-only 
   const calls=[];
   const reader=createIdentityReadPort({async connect(){return{async query(sql,params){calls.push({sql,params});if(sql.startsWith('SELECT session_user'))return{rows:[{login:'movil_collections_identity_reader',role:'movil_collections_identity_reader',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]};if(sql.startsWith('SELECT movil_collections_identity'))return{rows:[{bundle:{fixture:true},source_digest:'a'.repeat(64)}]};return{rows:[]}},release(){}}}},owner.scopeRef);
   assert.deepEqual(await reader.read(owner,row(10)),{fixture:true,nativeDigest:'a'.repeat(64)});
-  assert.deepEqual(calls.map(c=>c.sql.startsWith('SELECT session_user')?'role':c.sql.startsWith('SELECT movil_collections_identity')?'bundle':c.sql),['role','BEGIN READ ONLY','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0','bundle','COMMIT']);
-  await assert.rejects(reader.read({...owner,scopeRef:'MCOL-S-foreign'},row(10)));assert.equal(calls.length,6);
+  assert.deepEqual(calls.map(c=>c.sql.startsWith('SELECT session_user')?'role':c.sql.startsWith('SELECT movil_collections_identity')?'bundle':c.sql),['role','BEGIN READ ONLY','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0','bundle','COMMIT']);
+  await assert.rejects(reader.read({...owner,scopeRef:'MCOL-S-foreign'},row(10)));assert.equal(calls.length,7);
 });

@@ -65,7 +65,7 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
      if(options.holderNoMatch)return {async query(sql){
        if(sql.startsWith('SELECT session_user'))return {rows:[{login:config.user,role:config.user,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
        if(sql.includes('movil_collections_identity.read_bundle'))return {rows:[{bundle:null,source_digest:null}]}
-       if(['BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+       if(['BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
        assert.fail('unexpected identity operation')
      },release(){}}
      throw Error('sensitive simulated holder error')

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {registerHooks} from 'node:module'
 import {readFileSync} from 'node:fs'
 import {upgradeSaraBirthyearBindings,upgradeSaraIdentifiedMenu,upgradeSaraReadContinuity,readSessionPrompt,saraMenuCopy,birthYearCopy} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
@@ -23,6 +24,25 @@ const {contextFixture}=await import(fixtureUrl)
 hook.deregister()
 const ref='MCOL-S-'+'1'.repeat(32)
 const due=new Date(Date.now()+14*86400000).toISOString().slice(0,10)
+const native='movil_audio.native_candidate(text,text,text,uuid,uuid)'
+const projection='OFFSET 0\n) AS base(inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text)) base('
+const digest=body=>createHash('sha256').update(body).digest('hex')
+const nativeState=async f=>(await f.q(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,
+  to_jsonb(p)-'prosrc' AS authority,p.xmin::text AS version FROM pg_proc p WHERE p.oid=$1::regprocedure`,[native]))[0]
+
+// Reconstruct the previous release that already has the lookup indexes.
+// Only the projection boundary and its three manifest digests differ.
+async function restoreIndexedRelease(f,prior){
+  assert.equal(prior.body.split(projection).length,2)
+  const original=prior.body.replace(projection,projection.slice('OFFSET 0\n'.length))
+  await f.q(prior.ddl.replace(prior.body,()=>original))
+  const old=digest(original)
+  await f.q(`UPDATE movil_collections_identity.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+    WHERE singleton AND active`,[native,old])
+  await f.q('UPDATE movil_audio.manifest SET native_sha=$1',[old])
+  await f.q('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$2',[old,native])
+  await verifyVoiceOwnerRetryBoundary(f.db)
+}
 
 test('indexed lookups preserve primary and verified historical reads, ambiguity checks, manifests and write isolation',{timeout:180000},async()=>{
   const f=await contextFixture()
@@ -82,8 +102,18 @@ test('indexed lookups preserve primary and verified historical reads, ambiguity 
     const before=await f.protectedCounts()
     assert.equal(await ensureSaraLookupIndexes(f.db),2)
     await release(true)
+    const projected=await nativeState(f)
+    await restoreIndexedRelease(f,projected)
+    const indexed=await nativeState(f)
+    assert.deepEqual(indexed.authority,projected.authority)
+    assert.equal((await f.bundle(primaryId)).nativeDigest,original.nativeDigest)
+    await release(true)
+    const upgraded=await nativeState(f)
+    assert.equal(upgraded.body,projected.body)
+    assert.deepEqual(upgraded.authority,indexed.authority)
     assert.equal(await ensureSaraLookupIndexes(f.db),0)
     await release(true)
+    assert.deepEqual(await nativeState(f),upgraded,'an idempotent rerun must not replace the candidate again')
     assert.deepEqual(await f.protectedCounts(),before)
     const fresh=await f.bundle(primaryId)
     assert.equal(fresh.nativeDigest,original.nativeDigest)

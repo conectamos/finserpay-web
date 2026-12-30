@@ -84,7 +84,7 @@ test('context scheduling handles two conversations concurrently, completes each 
       const entry=[...outbox].find(([,item])=>item.claim===params[3]&&item.actionDigest===params[4]);assert.ok(entry);const [oid,item]=entry
       return {rows:[{inbound_id:item.native.inbound_id,conversation_id:item.native.conversation_id,outbox_id:oid,expected_version:1,received_at:item.native.inbound_at,action_kind:item.native.action_kind,status:item.status,occurred_at:date,human_queued:false}]}
     }
-    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
     assert.fail('Unexpected SQL')
   },release(){}}}}),()=>date)
   try{

@@ -2,7 +2,7 @@ import { unrestrictedMetaRateLimitFixture } from "./meta-rate-limit-legacy-fixtu
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createJiti } from "jiti";
@@ -84,9 +84,8 @@ test("botón o frase exacta firmada solicita comprobante; otros textos, listas y
   const [raw]=sign(envelope([{...inbound,type:"button",button:{text:"YA REALICE EL PAGO"}}]));
   assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
 });
-test("the signed Sara list retains the exact topic and context without becoming financial authorization",()=>{
+test("legacy signed Sara rows retain their original meaning including logout at index five",()=>{
  const context={id:"wamid.sara-menu"},matches=["PAGAR CUOTA","MEDIOS DE PAGOS","LIQUIDAR DEUDA","COPIA DE RECIBO","EXTENSIÓN FECHA DE PAGO","CERRAR SESIÓN"];
- assert.deepEqual([...SARA_MENU_CHOICES],matches);
  const a=adapter();
  const selected=(id,title,replyContext=context)=>({...inbound,type:"interactive",context:replyContext,
    interactive:{type:"list_reply",list_reply:{id,title,description:"untrusted description"}}});
@@ -113,6 +112,78 @@ test("the signed Sara list retains the exact topic and context without becoming 
  const [raw]=sign(envelope([selected("sara."+input.attemptId+".0",matches[0])]));
  assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
 });
+test("versioned Sara rows require the exact title, index, context and signature",()=>{
+ const titles=["PAGAR CUOTA","MEDIOS DE PAGOS","RECOGER DEUDA","DESCARGAR ÚLTIMO RECIBO","EXTENSIÓN FECHA DE PAGO",
+   "CUOTAS PENDIENTES","HISTORIAL DE PAGOS","ASESOR","CERRAR SESIÓN"];
+ assert.deepEqual([...SARA_MENU_CHOICES],titles);
+ const a=adapter(),prefix="sara-v2."+input.attemptId+".";
+ const parse=(id,title,context={id:"wamid.menu-v2"},type="list_reply")=>{
+   const message={...inbound,type:"interactive",context,interactive:{type,[type]:{id,title,description:"untrusted body"}}};
+   return a.parseWebhook(...sign(envelope([message]))).messages;
+ };
+ for(const [i,title] of titles.entries()){
+   const id=prefix+i;
+   const [message]=parse(id,title);
+   assert.deepEqual(message.saraMenuSelection,{id,title});
+   assert.equal(message.text,title);
+   assert.equal(message.replyToId,"wamid.menu-v2");
+   assert.equal(message.paymentReceiptRequested,undefined);
+   assert.equal(message.welcomePermission,undefined);
+   assert.ok(!JSON.stringify(message).includes("untrusted body"));
+   assert.deepEqual(parse(id,titles[(i+1)%titles.length]),[]);
+   assert.deepEqual(parse(id,title,{}),[]);
+   assert.deepEqual(parse(id,title,undefined,"button_reply"),[]);
+ }
+ for(const [id,title] of [[prefix+5,"CERRAR SESIÓN"],["sara."+input.attemptId+".5","CUOTAS PENDIENTES"],
+   [prefix+9,"ASESOR"],[prefix+"01","MEDIOS DE PAGOS"],[prefix+"4.extra",titles[4]],
+   ["sara-v2.invalid.6",titles[6]],["sara-v3."+input.attemptId+".7","ASESOR"],
+   ["not-a-menu","CERRAR SESIÓN"],["not-a-menu","DESCARGAR ÚLTIMO RECIBO"]])assert.deepEqual(parse(id,title),[]);
+});
+
+test("only an authenticated list from Sara's delivered menu in this chat becomes a canonical CRM command",async()=>{
+ const {PGlite}=await import('@electric-sql/pglite');
+ const {createAttentionMetaStore}=await jiti.import('../lib/atencion-meta-storage.ts');
+ const {saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ const db=new PGlite();
+ try{
+   await db.exec('CREATE TABLE "Usuario"(id integer PRIMARY KEY); CREATE TABLE "Vendedor"(id integer PRIMARY KEY); CREATE TABLE "Sede"(id integer PRIMARY KEY); CREATE TABLE "Credito"(id integer PRIMARY KEY);');
+   await db.exec(readFileSync(new URL('../scripts/setup-atencion.sql',import.meta.url),'utf8'));
+   await db.exec('ALTER TABLE "AttentionMetaOutbox" ALTER COLUMN "userId" DROP NOT NULL');
+   const database=sql=>({$queryRawUnsafe:async(query,...args)=>(await sql.query(query,args)).rows,$transaction:fn=>sql.transaction(tx=>fn(database(tx)))});
+   const scope=getMetaAttentionScope(env),a=adapter();
+   const store=createAttentionMetaStore(database(db),{scope,onPaymentReceiptRequested:()=>assert.fail('An option cannot authorize sending a receipt')});
+   const contact='573000000010',other='573000000011',prompt='wamid.menu-v2';
+   const parse=(from,extra={})=>a.parseWebhook(...sign(userEnvelope(
+     [{...inbound,id:'wamid.'+randomUUID(),from,...extra}],[{wa_id:from}])));
+   for(const from of [contact,other])assert.equal((await store.ingest(parse(from))).messagesImported,1);
+   const [{id:chat}]=(await db.query('SELECT id FROM "AttentionConversation" WHERE phone=$1',['+'+contact])).rows;
+   const messageId=randomUUID(),sentAt=new Date(now-120000).toISOString();
+   await db.query(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId","deliveryStatus")
+     VALUES($1,$2,$3,'outbound',$4,$5,'Sara · MOVIL AI',$6,$7,'read')`,[messageId,chat,'meta:'+prompt,saraIdentifiedMenu,sentAt,prompt,scope.phoneNumberId]);
+   await db.query(`INSERT INTO "AttentionMetaOutbox"(id,"conversationId","actorKey","authorName","requestId",fingerprint,"conversationVersion","phoneNumberId","wabaId","contactId",text,status,"sendStartedAt","acceptedAt",wamid,"messageId")
+     VALUES($1,$2,'SYSTEM_MOVIL','Sara · MOVIL AI',$3,'test',1,$4,$5,$6,$7,'delivered',$8,$8,$9,$10)`,
+     [input.attemptId,chat,randomUUID(),scope.phoneNumberId,scope.wabaId,contact,saraIdentifiedMenu,sentAt,prompt,messageId]);
+   const select=(index,{from=contact,attempt=input.attemptId,reply=prompt,version='sara-v2',title=SARA_MENU_CHOICES[index]}={})=>
+     parse(from,{type:'interactive',context:{id:reply},interactive:{type:'list_reply',list_reply:{id:version+'.'+attempt+'.'+index,title}}});
+   const altered=select(3);altered.messages[0].text='CERRAR SESIÓN';
+   for(const event of [select(5,{from:other}),select(3,{attempt:randomUUID()}),select(2,{reply:'wamid.other'}),altered])
+     assert.equal((await store.ingest(event)).messagesImported,0);
+   await db.query("UPDATE \"AttentionMetaOutbox\" SET status='failed'");
+   assert.equal((await store.ingest(select(7))).messagesImported,0);
+   await db.query("UPDATE \"AttentionMetaOutbox\" SET status='read'");
+   const check=async(event,expected)=>{
+     assert.equal((await store.ingest(event)).messagesImported,1);
+     assert.equal((await store.ingest(event)).messagesImported,0);
+     const rows=(await db.query('SELECT text,"replyToWamid" FROM "AttentionMessage" WHERE "conversationId"=$1 AND "metaWamid"=$2',[chat,event.messages[0].id])).rows;
+     assert.deepEqual(rows,[{text:expected,replyToWamid:prompt}]);
+   };
+   const commands=['PAGAR CUOTA','MEDIOS DE PAGOS','LIQUIDAR DEUDA','COPIA DE RECIBO','Extensión fecha de pago',
+     'Cuántas cuotas debo','Mis pagos','Quiero hablar con un asesor','Cerrar sesión'];
+   for(const [i,expected] of commands.entries())await check(select(i),expected);
+   await check(select(5,{version:'sara',title:'CERRAR SESIÓN'}),'Cerrar sesión');
+ }finally{await db.close()}
+});
+
 function transportMock(options = {}) {
   const requests = [];
   const transport = async (url, init) => {
@@ -832,7 +903,7 @@ test("tipos habituales de audio se normalizan sin aceptar archivo incompatible",
   assert.equal(validateMetaAttentionMedia({bytes:Buffer.from("OggS synthetic OpusHead"),mimeType:"application/ogg",fileName:"audio.ogg"}).mimeType,"audio/ogg");
   assert.throws(()=>validateMetaAttentionMedia({bytes:Buffer.from("not opus"),mimeType:"application/ogg",fileName:"audio.ogg"}),{code:"INVALID_MEDIA_CONTENT"});
 });
-test("Sara sends five services and logout only with the exact identified-credit reply",async()=>{
+test("Sara sends eight services and logout only with the exact identified-credit reply",async()=>{
  const {saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
  assert.equal(saraIdentifiedMenu,'¡Listo! ¿Qué quieres revisar de tu crédito?');
  const mock=transportMock();let claims=0;
@@ -845,7 +916,8 @@ test("Sara sends five services and logout only with the exact identified-credit 
  assert.equal(payload.interactive.action.button,"Ver opciones");
  assert.equal(payload.interactive.action.sections.length,1);
  const rows=payload.interactive.action.sections[0].rows;
- assert.deepEqual(rows,SARA_MENU_CHOICES.map((title,i)=>({id:"sara."+input.attemptId+"."+i,title})));
+ assert.deepEqual(rows,SARA_MENU_CHOICES.map((title,i)=>({id:"sara-v2."+input.attemptId+"."+i,title,...(i===3?{description:"De pago · PDF"}:{})})));
+ assert.equal(rows.length,9);assert.equal(new Set(rows.map(row=>row.id)).size,9);
  assert.ok(rows.every(row=>row.title.length<=24));
  assert.equal(payload.interactive.action.buttons,undefined);
  assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith("/messages")).length,1);

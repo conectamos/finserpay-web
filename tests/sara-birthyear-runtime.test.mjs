@@ -38,7 +38,7 @@ test('birth-year session is an exact one-credit read-only projection and cannot 
  const good=await read(bundle())
  assert.equal(good.status,'ready');assert.equal(good.contactAccess,'session');assert.equal(good.canExtend,false)
  assert.equal(good.context.existingPaymentAutomation.active,false);assert.deepEqual(good.context.source.documents,[])
- assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','installment-count'),'Te quedan 2 cuotas pendientes.')
+ assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','installment-count'),expectedSchedule)
  assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','credit-list'),'El crédito que puedes consultar está al día.')
  assert.doesNotMatch(JSON.stringify(good),/holderYearSessionRef|00000000-0000-4000/)
  const historical=await read({...bundle(),credits:[{...credit,estado:'GENERADO',historicalImport:true}]})
@@ -153,7 +153,7 @@ test('resident advances gated challenge and reobserves before reading the verifi
     if(sql.startsWith('SELECT movil_collections_live.start_send'))return {rows:[{started:true}]}
     if(sql.startsWith('SELECT movil_collections_live.finish_send')){status='accepted';return {rows:[{state:status}]}}
     if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:id(current),conversation_id:id(2),outbox_id:id(5),expected_version:1,received_at:row().inbound_at,action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]}
-    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
     assert.fail('Unexpected database statement')
    },release(){}}}}),()=>now)
    for(const state of enabled?[1,2,3]:[1]){
@@ -161,7 +161,7 @@ test('resident advances gated challenge and reobserves before reading the verifi
     assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})
     assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
    }
-   const expected=enabled?[saraBirthyearOffer,saraReadSessionPrompt,'Te quedan 2 cuotas pendientes.']:[saraCreditLookupUnverified]
+   const expected=enabled?[saraBirthyearOffer,saraReadSessionPrompt,expectedSchedule]:[saraCreditLookupUnverified]
    assert.deepEqual(posts,expected.map(body=>'*Sara · FINSER PAY:*\n'+body))
    assert.equal(events.some(event=>event.sql?.includes('finser.sara_birthyear_mode')),enabled)
    assert.equal(events.some(event=>event.kind==='advance'),enabled)
@@ -170,6 +170,8 @@ test('resident advances gated challenge and reobserves before reading the verifi
   assert.equal(transport.mock.callCount(),0)
  }finally{transport.mock.restore()}
 })
+
+const expectedSchedule='Te quedan 2 cuotas pendientes.\n\n*Plan de pagos pendiente*\n02/01/2027 · $\u00a0100.000\n17/01/2027 · $\u00a0100.000'
 
 test('resident reobserves a verified birth-year service turn and accepts only its approved public service result',async t=>{
   const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
@@ -251,7 +253,7 @@ test('resident reobserves a verified birth-year service turn and accepts only it
             return {rows:[{state:status}]}
           }
           if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:id(10),conversation_id:id(2),outbox_id:id(5),expected_version:1,received_at:row().inbound_at,action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]}
-          if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+          if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
           assert.fail('Unexpected database statement')
         },release(){}}
       }}),()=>now)

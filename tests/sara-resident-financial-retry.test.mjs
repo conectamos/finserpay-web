@@ -79,7 +79,7 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
       if(sql.startsWith('SELECT movil_collections_live.finish_send')){status='accepted';return {rows:[{state:status}]}}
       if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:reserved&&status?[{inbound_id:id(1),conversation_id:id(2),outbox_id:id(5),expected_version:version,received_at:row().inbound_at,
         action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]:[]}
-      if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+      if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
       assert.fail('Unexpected native operation')
     },release(){}}
   }}),()=>now)

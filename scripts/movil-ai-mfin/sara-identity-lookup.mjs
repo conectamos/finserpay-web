@@ -46,6 +46,17 @@ const edits=[
   [identity+'.read_bundle(text,text,text,uuid,uuid)',[...menu('k.contact_key'),phone('primary_credit','t.contact_key'),candidates]],
   [native,[unique,...menu('b."contactId"'),phone('x','a.contact_key'),phone('conflict','a.contact_key')]],
 ]
+
+// PostgreSQL flattens the nested routing layers. That replicates the entire
+// document/turn lookup in each reference to action_kind or reply_text. Keep
+// the first projection intact, including all its filters, and consume its
+// columns in the outer layers. OFFSET 0 does not skip or cap any rows.
+const endOfPolicy='AND o."leaseToken" IS NULL AND o."leaseUntil" IS NULL),false))))'
+const baseProjection=') AS base(inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text)) base('
+const projectionEdit=body=>{
+  const eol=body.includes(endOfPolicy+'\r\n')?'\r\n':'\n'
+  return [[endOfPolicy+eol+baseProjection,endOfPolicy+eol+'OFFSET 0'+eol+baseProjection]]
+}
 function state(body,changes){
   const installed=changes.every(([before,after])=>{
     const rest=body.split(after)
@@ -74,23 +85,36 @@ export async function upgradeSaraIdentityLookup(db){
     plan.push({signature,changes,prior,status:state(prior.body,changes)})
   }
   if(plan.some(item=>item.status!==plan[0].status))throw Error('Partial Sara lookup upgrade')
-  if(plan[0].status==='installed')return true
-  for(const {signature,changes,prior} of plan){
-    const body=changes.reduce((sql,[before,after])=>sql.replace(before,()=>after),prior.body)
-    if(state(body,changes)!=='installed'||prior.ddl.split(prior.body).length!==2)throw Error('Invalid Sara lookup patch')
-    await db.query(prior.ddl.replace(prior.body,()=>body))
-    const next=await definition(db,signature)
-    if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara lookup function authority changed')
-    const hashes=[hash(next.body),hash(prior.body)]
-    const result=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
-      WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,...hashes])
-    if(result.rows.length!==1)throw Error('Sara lookup manifest mismatch')
-    if(signature===native){
-      if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)
-        throw Error('Sara lookup voice manifest mismatch')
-      if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
-        throw Error('Sara lookup retry manifest mismatch')
-    }
+  const nativeBody=plan.find(item=>item.signature===native).prior.body
+  const projection=projectionEdit(nativeBody)
+  const projectionState=state(nativeBody,projection)
+  if(plan[0].status==='original'&&projectionState!=='original')throw Error('Partial Sara projection upgrade')
+  if(plan[0].status==='original'){
+    for(const item of plan)await applyLookupEdit(db,item)
+  }
+  // Indexed releases also need this step. Read the new definition after the
+  // index prefilters so every manifest comparison uses the current digest.
+  if(projectionState==='original'){
+    const prior=await definition(db,native)
+    await applyLookupEdit(db,{signature:native,changes:projection,prior})
   }
   return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
+async function applyLookupEdit(db,{signature,changes,prior}){
+  const body=changes.reduce((sql,[before,after])=>sql.replace(before,()=>after),prior.body)
+  if(state(body,changes)!=='installed'||prior.ddl.split(prior.body).length!==2)throw Error('Invalid Sara lookup patch')
+  await db.query(prior.ddl.replace(prior.body,()=>body))
+  const next=await definition(db,signature)
+  if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara lookup function authority changed')
+  const hashes=[hash(next.body),hash(prior.body)]
+  const result=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+    WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,...hashes])
+  if(result.rows.length!==1)throw Error('Sara lookup manifest mismatch')
+  if(signature===native){
+    if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)
+      throw Error('Sara lookup voice manifest mismatch')
+    if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
+      throw Error('Sara lookup retry manifest mismatch')
+  }
 }

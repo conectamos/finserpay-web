@@ -7,6 +7,21 @@ const spanishDate=(date:string)=>dates.format(new Date(date+'T00:00:00Z'))
 const remaining=(count:number)=>count===0?'No tienes cuotas pendientes':count===1?'Te queda 1 cuota pendiente':`Te quedan ${count} cuotas pendientes`
 const creditStatus=(item:CreditProjection)=>item.estado==='MORA'?'en mora':item.estado==='PAGADO'?'pagado':'al día'
 
+function datedAmounts(entries:{fecha:string;valor:number}[],heading=''){
+  const rows=entries.map(({fecha,valor})=>fecha.split('-').reverse().join('/')+' · '+cop.format(valor))
+  const all=[heading,...rows].filter(Boolean).join('\n')
+  if(all.length<=2000)return all
+  // A single reserved reply cannot be split into multiple WhatsApp sends.
+  // Never cut a value or silently present a partial ledger as complete.
+  const tail='\nMás movimientos en https://finserpay.com/clientes'
+  let text=heading
+  for(const row of rows){
+    if(text.length+row.length+1+tail.length>2000)break
+    text+=(text?'\n':'')+row
+  }
+  return text+tail
+}
+
 function deviceStatus(item:CreditProjection){
   const lock=item.deviceLock
   if(!lock)return null
@@ -16,10 +31,13 @@ function deviceStatus(item:CreditProjection){
   return 'El registro de FINSER PAY no permite confirmar el estado de bloqueo.'
 }
 
-function describeCollectionsAccount(item:CreditProjection,topic:BalanceSupportTopic):string|null{
+function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'>):string|null{
   switch(topic){
-    case 'installment-count':
-      return remaining(item.cuotasPendientes)+'.'
+    case 'installment-count': {
+      const count=remaining(item.cuotasPendientes)+'.'
+      if(!item.cuotasPendientes||item.planPendiente?.length!==item.cuotasPendientes)return count
+      return datedAmounts(item.planPendiente,count+'\n\n*Plan de pagos pendiente*')
+    }
     case 'payoff':
       if(item.estado==='PAGADO')return 'Tu crédito ya está pagado.'
       return item.capitalLiquidacion===null?'Por ahora no está disponible la liquidación anticipada de tu crédito.':`Puedes terminar de pagar tu crédito hoy con ${cop.format(item.capitalLiquidacion)}.`
@@ -29,10 +47,6 @@ function describeCollectionsAccount(item:CreditProjection,topic:BalanceSupportTo
       return item.estado==='MORA'
         ?`Tu cuota pendiente de ${cop.format(item.valorCuotaPendiente)} venció el ${spanishDate(item.fechaVencimiento)}.`
         :`Tu próxima cuota es de ${cop.format(item.valorCuotaPendiente)} y vence el ${spanishDate(item.fechaVencimiento)}.`
-    case 'payment-history':
-      if(!item.ultimoAbono)return 'Todavía no figuran pagos registrados.'
-      if(item.pagos.length===1)return `Tu último pago fue de ${cop.format(item.ultimoAbono.valor)} el ${spanishDate(item.ultimoAbono.fecha)}.`
-      return `Tienes ${item.pagos.length} pagos registrados. Los últimos ${item.ultimosAbonos.length}: ${item.ultimosAbonos.map(p=>cop.format(p.valor)+' el '+spanishDate(p.fecha)).join(', ')}.`
     case 'status':
       return item.estado==='MORA'?`Tienes ${item.cuotasVencidas===1?'1 cuota vencida':item.cuotasVencidas+' cuotas vencidas'} por ${cop.format(item.saldoVencido)}.`:`Tu crédito está ${creditStatus(item)}.`
     case 'credit-list':
@@ -55,11 +69,22 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
   const topic=supportTopic??(records.some(item=>item.deviceLock!==null)?'device-lock':'balance')
   if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
   if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null
+  if(topic==='payment-history'){
+    // Only dates and values, including when the same holder has several credits.
+    const entries:{fecha:string;valor:number}[]=[]
+    for(const item of records){
+      const rows=item.historialAbonos??item.ultimosAbonos
+      if(rows.length!==item.pagos.length)return null
+      entries.push(...rows)
+    }
+    if(!entries.length)return 'Todavía no figuran pagos registrados.'
+    return datedAmounts(entries.sort((a,b)=>b.fecha.localeCompare(a.fecha)))
+  }
   const descriptions=records.map(item=>describeCollectionsAccount(item,topic))
   if(descriptions.some(item=>item===null))return null
   const footer=topic==='device-lock'?'El estado del teléfono en tiempo real puede variar.':
-    topic==='payoff'&&records.some(item=>item.capitalLiquidacion!==null)?'En https://finserpay.com/clientes puedes elegir «Liquidar crédito».':
-    topic==='payment-history'&&contact==='primary'&&records.length===1&&records[0].pagos.length>0?'Si quieres, te envío los últimos 3 recibos.':''
+    topic==='payoff'&&records.some(item=>item.estado!=='PAGADO'&&item.capitalLiquidacion!==null)?
+      '💚 Puedes pagar por *Bre-B* con la llave *902052909* de FINSER PAY.\nTambién puedes elegir «Liquidar crédito» en https://finserpay.com/clientes.':''
   if(records.length===1){
     const reply=topic==='credit-list'
       ?contact==='primary'?`Tienes 1 crédito registrado, ${creditStatus(records[0])}.`:`El crédito que puedes consultar está ${creditStatus(records[0])}.`

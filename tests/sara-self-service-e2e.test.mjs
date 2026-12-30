@@ -30,6 +30,36 @@ function balanceFixture(){
   return bundle
 }
 
+test('verified collections menu answers with the pending schedule, every credited payment and Bre-B only for a live payoff',async()=>{
+  const source=balanceFixture()
+  source.credits[0].abonos=[10000,20000,30000,40000,10000].map((valor,index)=>({
+    id:10+index,valor,fechaAbono:'2026-12-'+(17+index)
+  }))
+  for(const authorized of [source,{...source,alternateGrantRef:grant,alternateCanExtend:false}]){
+    async function answer(supportTopic){
+      const result=await safeReader({...authorized,supportTopic})
+      assert.equal(result.status,'ready')
+      const items=result.context.source.creditos
+      assert.equal('planPendiente' in items[0],supportTopic==='installment-count')
+      assert.equal('historialAbonos' in items[0],supportTopic==='payment-history')
+      return collectionsAccountSummary(items,result.contactAccess,supportTopic).replaceAll('\u00a0',' ')
+    }
+    assert.equal(await answer('payment-history'),[
+      '21/12/2026 · $ 10.000','20/12/2026 · $ 40.000','19/12/2026 · $ 30.000',
+      '18/12/2026 · $ 20.000','17/12/2026 · $ 10.000'
+    ].join('\n'))
+    assert.equal(await answer('installment-count'),'Te quedan 2 cuotas pendientes.\n\n*Plan de pagos pendiente*\n17/01/2027 · $ 90.000\n02/02/2027 · $ 100.000')
+    const payoff=await answer('payoff')
+    assert.match(payoff,/hoy con \$ [\d.,]+\.\n💚 .*Bre-B.*902052909.*FINSER PAY/)
+    assert.match(payoff,/https:\/\/finserpay\.com\/clientes/)
+    assert.doesNotMatch(payoff,/LAB-|folio|abonos|pagos registrados/)
+  }
+  source.credits[0].abonos=[{id:32,valor:300000,fechaAbono:'2026-12-18'}]
+  const paid=await safeReader({...source,supportTopic:'payoff'})
+  assert.equal(paid.status,'ready')
+  assert.equal(collectionsAccountSummary(paid.context.source.creditos,'primary','payoff'),'Tu crédito ya está pagado.')
+})
+
 function executorObservation(rows,bundle){
   const native={conversation_id:bundle.conversationId,conversation_version:bundle.version,inbound_at:bundle.receivedAt,
     proof_ref:bundle.proofRef,observed_at:bundle.ownerObservedAt,valid_until:bundle.validUntil}
@@ -66,7 +96,7 @@ test('Sara laboratory: payment and general extension guidance for anyone; accoun
     assert.match(reply,/160\.000/)
     assert.doesNotMatch(reply,/recibos|LAB-/)
     const history=collectionsAccountSummary([credit],authorized.contactAccess,'payment-history')
-    assert.equal(/últimos 3 recibos/.test(history),authorized.contactAccess==='primary')
+    assert.match(history,/^26\/12\/2026 · \$\s?100\.000$/)
   }
   assert.equal(primary.canExtend,true)
   assert.equal(extra.canExtend,true)
@@ -131,10 +161,10 @@ test('Sara laboratory: authorized credit list and registered device restriction,
 test('Sara laboratory: verified balance topics are specific and never accepted from an unbound or document request',async()=>{
   const bundle=balanceFixture()
   const examples={
-    'installment-count':/Te quedan 2 cuotas pendientes\.$/,
+    'installment-count':/^Te quedan 2 cuotas pendientes\.\n\n\*Plan de pagos pendiente\*\n/,
     payoff:/Puedes terminar de pagar tu crédito hoy con \$\s?160\.000/,
     'next-payment':/Tu próxima cuota es de \$\s?100\.000 y vence el /,
-    'payment-history':/Tu último pago fue de \$\s?100\.000 el 26 de diciembre de 2026/,
+    'payment-history':/^26\/12\/2026 · \$\s?100\.000$/,
     balance:/Te quedan 2 cuotas pendientes por un total de \$\s?200\.000/,
     status:/Tu crédito está al día\.$/,
     'credit-list':/Tienes 1 crédito registrado, al día\.$/,
@@ -148,7 +178,8 @@ test('Sara laboratory: verified balance topics are specific and never accepted f
     const reply=collectionsAccountSummary(result.context.source.creditos,result.contactAccess,result.supportTopic)
     assert.match(reply,pattern)
     assert.doesNotMatch(reply,/LAB-CREDITO|folio/)
-    assert.ok(reply.split('\n').length<=3)
+    if(topic==='installment-count')assert.equal(reply.split('\n').length,5)
+    else assert.ok(reply.split('\n').length<=3)
   }
   assert.equal(new Set(digests).size,digests.length)
   assert.equal((await safeReader({...bundle,supportTopic:'unknown'})).status,'blocked')

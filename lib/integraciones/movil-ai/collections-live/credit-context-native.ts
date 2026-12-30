@@ -44,6 +44,9 @@ export function createIdentityReadPort(pool:DriverPool,scopeRef:string,birthyear
       // The worker and reader use separate pools. Apply the same planning
       // policy to both, including the nested read used by source_digest.
       await client.query('SET LOCAL jit=off')
+      // Reuse the same plan for the nested candidate lookup in the source
+      // digest. This setting ends at COMMIT/ROLLBACK and affects no writes.
+      await client.query('SET LOCAL plan_cache_mode=force_generic_plan')
       await client.query('SET LOCAL log_parameter_max_length_on_error=0')
       if(birthyearEnabled)await client.query("SELECT set_config('finser.sara_birthyear_mode',$1,true)",['v1'])
       stage='statement'

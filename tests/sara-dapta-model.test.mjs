@@ -173,7 +173,7 @@ test('resident integration reserves and settles before reobservation, sends once
           if(sql.startsWith('SELECT movil_collections_live.start_send')){assert.equal(started,false);started=true;events.push('start');return {rows:[{started:true}]}}
           if(sql.startsWith('SELECT movil_collections_live.finish_send')){events.push('finish');status='accepted';return {rows:[{state:status}]}}
           if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:row.inbound_id,conversation_id:row.conversation_id,outbox_id:id(5),expected_version:1,received_at:row.inbound_at,action_kind:row.action_kind,status,occurred_at:date,human_queued:false}]}
-          if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+          if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
           assert.fail('Unexpected database statement')
         },release(){}}}}),()=>date)
       assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})

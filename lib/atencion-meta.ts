@@ -21,9 +21,30 @@ export const META_ATTENTION_LINE = Object.freeze({
 });
 export const META_ATTENTION_MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 export const META_ATTENTION_MAX_WEBHOOK_BYTES = 1024 * 1024;
-export const SARA_MENU_CHOICES = [
+const SARA_LEGACY_CHOICES = [
   "PAGAR CUOTA", "MEDIOS DE PAGOS", "LIQUIDAR DEUDA", "COPIA DE RECIBO", "EXTENSIÓN FECHA DE PAGO", "CERRAR SESIÓN",
 ] as const;
+const SARA_MENU_VERSION = "sara-v2";
+export const SARA_MENU_CHOICES = [
+  "PAGAR CUOTA", "MEDIOS DE PAGOS", "RECOGER DEUDA", "DESCARGAR ÚLTIMO RECIBO", "EXTENSIÓN FECHA DE PAGO",
+  "CUOTAS PENDIENTES", "HISTORIAL DE PAGOS", "ASESOR", "CERRAR SESIÓN",
+] as const;
+type SaraMenuTitle = typeof SARA_MENU_CHOICES[number] | typeof SARA_LEGACY_CHOICES[number];
+// The stored text must go through the existing credit, receipt, handoff and
+// session policies. A list selection never authorizes an operation on its own.
+const SARA_MENU_COMMANDS: Record<SaraMenuTitle, string> = {
+  "PAGAR CUOTA": "PAGAR CUOTA",
+  "MEDIOS DE PAGOS": "MEDIOS DE PAGOS",
+  "RECOGER DEUDA": "LIQUIDAR DEUDA",
+  "LIQUIDAR DEUDA": "LIQUIDAR DEUDA",
+  "DESCARGAR ÚLTIMO RECIBO": "COPIA DE RECIBO",
+  "COPIA DE RECIBO": "COPIA DE RECIBO",
+  "EXTENSIÓN FECHA DE PAGO": "Extensión fecha de pago",
+  "CUOTAS PENDIENTES": "Cuántas cuotas debo",
+  "HISTORIAL DE PAGOS": "Mis pagos",
+  "ASESOR": "Quiero hablar con un asesor",
+  "CERRAR SESIÓN": "Cerrar sesión",
+};
 export type MetaScope = { phoneNumberId: string; wabaId: string };
 export type MetaMediaKind = "image" | "audio" | "video" | "document" | "sticker";
 export type MetaInboundMessage = {
@@ -31,7 +52,7 @@ export type MetaInboundMessage = {
   userId?: string | null; username?: string | null;
   type: "text" | MetaMediaKind; text?: string; replyToId?: string;
   paymentReceiptRequested?: true;
-  saraMenuSelection?: {id:string;title:typeof SARA_MENU_CHOICES[number]};
+  saraMenuSelection?: {id:string;title:SaraMenuTitle};
   saraYearAttemptId?: string;
   welcomePermission?: {decision:"granted"|"declined";payload:string};
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
@@ -192,12 +213,14 @@ function mediaHash(value: unknown): string | undefined {
 function paymentReceiptLabel(text: string | undefined) {
   return typeof text==="string"&&text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase()==="YA REALICE EL PAGO";
 }
-function readSaraMenuSelection(payload:unknown,text:string|undefined,replyToId:string|undefined):MetaInboundMessage["saraMenuSelection"] {
-  if(typeof payload!=="string"||!replyToId)return undefined;
-  const parts=payload.split(".");
-  if(parts.length!==3||parts[0]!=="sara"||!UUID.test(parts[1])||!/^[0-5]$/.test(parts[2]))return undefined;
-  const title=SARA_MENU_CHOICES[Number(parts[2])];
-  return title&&text===title?{id:payload,title}:undefined;
+export function saraMenuChoice(payload:unknown,text:unknown) {
+  if(typeof payload!=="string")return undefined;
+  const [version,attemptId,index,...extra]=payload.split(".");
+  const choices=version===SARA_MENU_VERSION?SARA_MENU_CHOICES:version==="sara"?SARA_LEGACY_CHOICES:null;
+  if(!choices||extra.length||!UUID.test(attemptId)||!/^\d$/.test(index))return undefined;
+  const title=choices[Number(index)];
+  if(!title||text!==title)return undefined;
+  return {attemptId,command:SARA_MENU_COMMANDS[title],selection:{id:payload,title}};
 }
 // Separate from the retired financing-data lab. The token associates a
 // response with an outbound attempt. It never authorizes a financial read.
@@ -247,9 +270,16 @@ function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text"
     const welcomePermission=parseWelcomePermissionButton(payload,text,context.replyToId);
     // A list selection records only the requested topic. It never establishes
     // credit access, payment evidence, or consent to a financial operation.
-    const saraMenuSelection=message.type==="interactive"&&kind==="list_reply"?readSaraMenuSelection(dict(interactive[kind]).id,text,context.replyToId):undefined;
+    const list=message.type==="interactive"&&kind==="list_reply"?dict(interactive[kind]):undefined;
+    const saraMenuSelection=list&&context.replyToId?saraMenuChoice(list.id,label)?.selection:undefined;
+    const actionId=str(list?list.id:payload);
+    // Legacy malformed public payment labels can still be read as ordinary
+    // text. Never reinterpret a damaged versioned action as a typed command.
+    const reservedListTitle = list && text && text !== "PAGAR CUOTA" && text !== "MEDIOS DE PAGOS" &&
+      Object.hasOwn(SARA_MENU_COMMANDS,text);
+    if(!saraMenuSelection && (actionId.startsWith("sara-v") || reservedListTitle))return null;
     const logoutLabel=/^(cerrar sesi[oó]n|olvidar este whatsapp)$/iu.test(text??"");
-    const logoutId=/^sara\.[^.]+\.5$/.test(str(kind==="list_reply"?dict(interactive[kind]).id:payload));
+    const logoutId=/^sara\.[^.]+\.5$/.test(actionId);
     if((logoutLabel||logoutId)&&saraMenuSelection?.title!=="CERRAR SESIÓN")return null;
     return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{}),...(welcomePermission?{welcomePermission}:{}),...(saraMenuSelection?{saraMenuSelection}:{})} : null;
   }
@@ -734,7 +764,10 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     // Ordinary greetings, clarification and unverified lookups remain text.
     if(body===saraIdentifiedMenu){
       return send(input,{type:"interactive",interactive:{type:"list",body:{text},action:{
-        button:"Ver opciones",sections:[{rows:SARA_MENU_CHOICES.map((title,index)=>({id:"sara."+input.attemptId+"."+index,title}))}]
+        button:"Ver opciones",sections:[{rows:SARA_MENU_CHOICES.map((title,index)=>({
+          id:SARA_MENU_VERSION+"."+input.attemptId+"."+index,title,
+          ...(title==="DESCARGAR ÚLTIMO RECIBO"?{description:"De pago · PDF"}:{}),
+        }))}]
       }}},beforeSend);
     }
     const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
