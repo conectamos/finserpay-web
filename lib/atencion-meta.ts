@@ -748,12 +748,18 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
     if(body===saraReadSessionPrompt||body===saraReadSessionRetry){
+      // Keep the challenge text used to verify a reply in the outbox intact.
+      // Explain the scope of a session before opening the Flow or typing a year.
+      const disclosure=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&env.FINSER_MOVIL_COLLECTIONS_LIVE_SARA_EXTENSIONS_ENABLED==='true'
+        ?'\n\nDurante esa sesión también podrás confirmar prórrogas si tu crédito aplica.':'';
+      const prompt=text+disclosure;
       const flow=saraYearFlow(env,input.recipient);
       if(flow&&UUID.test(input.attemptId)&&input.replyToId&&WAMID.test(input.replyToId)){
         const parameters={mode:"published",flow_message_version:"3",flow_id:flow.id,
           flow_token:flow.token(input.attemptId,Math.floor(now()/1000)),flow_cta:"Ingresar año",flow_action:"navigate",flow_action_payload:{screen:"SARA_YEAR"}};
-        return send(input,{type:"interactive",interactive:{type:"flow",body:{text},action:{name:"flow",parameters}}},beforeSend);
+        return send(input,{type:"interactive",interactive:{type:"flow",body:{text:prompt},action:{name:"flow",parameters}}},beforeSend);
       }
+      return sendText({...input,text:prompt},beforeSend);
     }
     if(body===saraBirthyearOffer&&env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'){
       return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:[{

@@ -354,7 +354,8 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
   if(access!=='active'&&access!=='dormant')throw Error('Invalid birth-year access mode')
   const state=await installedState(db),target=state.voice?nativeSignature:candidateSignature
   const {rows:[manifest]}=await db.query(`SELECT active,functions FROM ${identity}.birth_manifest WHERE singleton`)
-  const actual=await manifestBody(db,[...helpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature])
+  const managedHelpers=manifest?.functions?.[extensionAuthorization]?[...helpers,extensionParent,extensionAuthorization]:helpers
+  const actual=await manifestBody(db,[...managedHelpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature])
   const canonical=value=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort().map(([k,v])=>[k,canonical(v)])):value
   if(!manifest||manifest.active!==(access==='active')||JSON.stringify(canonical(manifest.functions))!==JSON.stringify(canonical(actual)))throw Error('Birth-year manifest drift')
   const roles=[worker,'movil_collections_identity_reader','movil_collections_control_writer']
@@ -364,7 +365,8 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
       FROM pg_class c WHERE c.oid=to_regclass($1)`,[identity+'.'+table,roles])
     if(!acl?.private||!acl.restricted)throw Error('Birth-year table permissions changed')
   }
-  for(const signature of [...helpers,advanceSignature]){
+  if(managedHelpers!==helpers)await verifySessionExtensionBindings(db,actual)
+  for(const signature of [...managedHelpers,advanceSignature]){
     const {rows:[acl]}=await db.query(`SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner AND NOT ($2::boolean AND a.grantee=to_regrole($3)::oid AND NOT a.is_grantable AND a.privilege_type='EXECUTE')) AS exact,
       has_function_privilege($3,to_regprocedure($1),'EXECUTE') AS worker,
       has_function_privilege('movil_collections_identity_reader',to_regprocedure($1),'EXECUTE') AS reader,
@@ -569,6 +571,190 @@ export async function upgradeSaraExtensionGrantPriority(db){
 }
 
 const readDelayed='Disculpa la demora. No pude consultar el crédito en este momento. Vuelve a elegir la opción en unos segundos o entra a https://finserpay.com/clientes.'
+
+// A session can authorize only a new, exact request or a response to its own
+// delivered offer. Keep this association private on the native turn. A later
+// grant, a new login and a principal phone cannot inherit that commitment.
+const extensionParent=identity+'.birth_extension_parent(text,text,text,uuid,uuid)'
+const extensionAuthorization=identity+'.birth_extension_authorized(text,text,text,uuid,uuid,integer,uuid)'
+const extensionActive=identity+'.birth_active_context(text,text,text,uuid)'
+const parentBody=`
+ SELECT o.id
+ FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+ JOIN ${identity}.birth_session b ON b.session_ref=expected_session AND b.conversation_id=a.conversation_id
+   AND b.scope_ref=s AND b.owner_revision=rev AND b.proof_digest=proof AND b.origin_key=a.origin_key
+   AND b.expires_at>clock_timestamp() AND b.created_at<=a.sent_at
+ JOIN public."AttentionMetaOutbox" o ON o."conversationId"=a.conversation_id AND o."contactId"=a.contact_key
+   AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id AND o."actorKey"='SYSTEM_MOVIL'
+   AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI' AND o.status IN ('delivered','read')
+   AND o."acceptedAt" BETWEEN a.sent_at-interval '10 minutes' AND a.sent_at AND o."acceptedAt">clock_timestamp()-interval '10 minutes'
+ JOIN ${live}.turn t ON t.outbox_id=o.id AND t.conversation_id=a.conversation_id AND t.scope_ref=s AND t.owner_revision=rev
+   AND t.proof_digest=proof AND t.action_kind='balance' AND t.source_digest IS NOT NULL AND t.birth_extension_session=b.session_ref
+ JOIN public."AttentionMessage" origin ON origin.id=t.inbound_id AND origin."conversationId"=a.conversation_id AND origin.direction='inbound'
+   AND origin."metaPhoneNumberId"=a.phone_number_id AND (origin."sentAt">=b.created_at OR origin.id=b.verified_inbound_id)
+ JOIN public."AttentionMessage" sent ON sent.id=o."messageId" AND sent."conversationId"=a.conversation_id AND sent.direction='outbound'
+   AND sent."metaPhoneNumberId"=a.phone_number_id AND sent."metaWamid"=o.wamid AND sent."externalId"='meta:'||o.wamid
+   AND o.wamid~'^wamid[.][A-Za-z0-9_+/=.-]+$' AND sent.author=o."authorName" AND sent.text=o.text
+   AND sent."sentAt" BETWEEN origin."sentAt" AND a.sent_at AND o."sendStartedAt" BETWEEN origin."sentAt" AND a.sent_at
+ WHERE a.sent_at>clock_timestamp()-interval '10 minutes'
+   AND (a.reply_to_wamid IS NULL OR a.reply_to_wamid=o.wamid)
+   AND NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=a.conversation_id
+     AND n.id NOT IN(inbound,sent.id) AND n."sentAt">=sent."sentAt")
+   AND CASE WHEN translate(lower(trim(a.text)),'ÓÍóí','oioi')~'^confirmo prorroga [12] dias? por [0-9]+ el [0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      THEN o.text LIKE 'Elige el plazo de tu prórroga para la cuota %'
+      ELSE o.id=${live}.extension_button_parent(s,rev,proof,inbound) END
+ ORDER BY o."acceptedAt" DESC LIMIT 1
+`
+
+// Caller already holds the conversation and credit locks. Check again after
+// locking the original session, including the latest Meta message and the
+// exact offer/prompt, without granting either reader access to a table.
+const authorizationBody=`
+ BEGIN
+  PERFORM 1 FROM ${identity}.birth_session b
+   JOIN public."AttentionMessage" d ON d.id=b.document_inbound_id AND d."conversationId"=b.conversation_id
+   JOIN public."AttentionMessage" r ON r.id=b.request_inbound_id AND r."conversationId"=b.conversation_id
+   JOIN public."AttentionMessage" v ON v.id=b.verified_inbound_id AND v."conversationId"=b.conversation_id
+   JOIN public."AttentionMetaBinding" x ON x."conversationId"=b.conversation_id
+   WHERE b.session_ref=expected_session AND b.credit_id=expected_credit
+    AND b.scope_ref=s AND b.owner_revision=rev AND b.proof_digest=proof FOR SHARE OF b,d,r,v,x;
+  IF NOT FOUND THEN RETURN false; END IF;
+  RETURN EXISTS(SELECT FROM ${identity}.birth_active_context(s,rev,proof,inbound) ctx
+   JOIN public."AttentionMessage" m ON m.id=inbound
+   WHERE ctx.session_ref=expected_session AND ctx.credit_id=expected_credit AND ctx.expires_at>clock_timestamp()
+     AND ${identity}.birth_topic(ctx.request_text) IS NULL
+     AND NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=m."conversationId" AND n.id<>inbound AND n."sentAt">=m."sentAt")
+     AND (expected_parent IS NULL OR expected_parent=${identity}.birth_extension_parent(s,rev,proof,inbound,expected_session)));
+ END
+`
+
+const activeText=`CASE WHEN session.verified_inbound_id=inbound THEN coalesce(${identity}.sara_dapta_context_request_text(s,rev,proof,request.id),coalesce(${identity}.sara_payoff_request_text(s,rev,proof,request.id),request.text)) ELSE a.text END`
+const sessionText='CASE WHEN session.verified_inbound_id=inbound THEN request.text ELSE a.text END'
+const extensionText=`translate(${sessionText},'ÓÍ','óí')`
+const regularTopic=`${identity}.birth_topic(${activeText}) IS NOT NULL`
+const expandedTopic=`(${regularTopic} OR (
+   session.expires_at-session.created_at=interval '1440 hours' AND upper(trim(credit.estado))<>'GENERADO'
+   AND (session.verified_inbound_id=inbound OR session.created_at<=a.sent_at)
+   AND ((${live}.support_intent(${extensionText})='balance' AND ${live}.natural_extension_request(${extensionText}))
+     OR (session.verified_inbound_id<>inbound
+       AND translate(lower(trim(a.text)),'ÓÍóí','oioi')~'^(si|confirmar prorroga|(prorroga )?[12]( dias?)?|confirmo prorroga [12] dias? por [0-9]+ el [0-9]{4}-[0-9]{2}-[0-9]{2})$'
+       AND ${identity}.birth_extension_parent(s,rev,proof,inbound,session.session_ref) IS NOT NULL))
+   AND NOT EXISTS(SELECT FROM ${identity}.additional_whatsapp g
+      WHERE g.credit_id=credit.id AND g.phone=a.contact_key AND g.can_extend AND g.revoked_at IS NULL
+       AND g.granted_at<=a.sent_at AND source."sentAt">=a.sent_at-interval '24 hours' AND session.verified_inbound_id<>inbound
+       AND g.holder_binding=${identity}.additional_holder_binding(credit.id,credit.folio,doc.value,${identity}.phone(credit."clienteTelefono")))
+ ))`
+const oldService=`(${serviceTopic(sessionText)}) IS NOT NULL`
+export const historicalExtensionCopy='Por ahora, este crédito solo permite consultas por WhatsApp. No se registró ninguna prórroga.'
+export const staleExtensionCopy='Ese botón ya no está vigente. No hice ningún cambio. Si quieres revisar los plazos disponibles, escribe «prórroga».'
+const confirmButton="trim(a.text)='CONFIRMAR PRÓRROGA' AND a.reply_to_wamid IS NOT NULL"
+const menuRequests="OR trim(a.text)~'^[0-9]{4}$' OR "+identity+'.sara_document_text(a.text) IS NOT NULL'
+// A second click has a new inbound id, even if the original confirmation
+// has already been used. Reply without disclosing the previous decision.
+const staleConfirmation=`WHEN original.action_kind IN ('clarification','request-document') AND ${confirmButton}
+       AND EXISTS(SELECT FROM ${live}.turn t JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id
+         WHERE t.conversation_id=a.conversation_id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+           AND t.birth_extension_session IS NOT NULL AND t.action_kind='balance'
+           AND o."conversationId"=a.conversation_id AND o.wamid=a.reply_to_wamid AND o."contactId"=a.contact_key
+           AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id AND o."actorKey"='SYSTEM_MOVIL'
+           AND o."authorName"='Sara · MOVIL AI' AND o.status IN ('delivered','read')
+           AND o.text LIKE 'Vas a solicitar una prórroga de %')
+       AND ${live}.extension_button_parent(s,rev,proof,inbound) IS NULL THEN ${quote(staleExtensionCopy)}`
+const extensionNotice="WHEN EXISTS(SELECT FROM verified_service WHERE topic='extension') THEN "+quote(saraMenuCopy.extension)
+const sessionService=`${oldService}
+ AND NOT (original.action_kind='balance' AND ${live}.natural_extension_request(${sessionText})
+   AND EXISTS(SELECT FROM ${identity}.birth_active_context(s,rev,proof,inbound) ext
+    WHERE ext.session_ref=session.session_ref AND ext.credit_id=credit.id AND ${identity}.birth_topic(ext.request_text) IS NULL))`
+const sessionField=`jsonb_build_object('holderYearSessionRef',t.holder_year_session)`
+const extensionField=`${sessionField}
+   || CASE WHEN t.holder_year_extension THEN jsonb_build_object('holderYearExtension',true) ELSE '{}'::jsonb END`
+const oldIntent=`intent:=${identity}.read_bundle(s,rev,proof,inbound)->>'intent';`
+const sessionIntent=`verified_bundle:=${identity}.read_bundle(s,rev,proof,inbound);
+   intent:=verified_bundle->>'intent';`
+const sessionPatches=[
+  [extensionActive,[[regularTopic,expandedTopic]]],
+  [nativeSignature,[
+    [oldService,sessionService],
+    [menuRequests,`OR (${confirmButton}) ${menuRequests}`],
+    [explicitExtensionMenuTopic,`${explicitExtensionMenuTopic},
+      (upper(trim(credit.estado))='GENERADO' AND ${live}.natural_extension_request(${sessionText})) AS historical_extension`],
+    [extensionNotice,`${staleConfirmation}
+      WHEN EXISTS(SELECT FROM verified_service WHERE historical_extension) THEN ${quote(historicalExtensionCopy)}
+      ${extensionNotice}`],
+  ]],
+  [bundleSignature,[
+    ['year_session.session_ref AS holder_year_session,',`year_session.session_ref AS holder_year_session,
+     (year_session.session_ref IS NOT NULL AND ${identity}.birth_topic(year_session.request_text) IS NULL) AS holder_year_extension,`],
+    ['WHERE t.supplied_document IS NOT NULL AND ',`WHERE t.supplied_document IS NOT NULL AND (NOT t.holder_year_extension OR t.action_kind='balance')
+     AND (t.parent_button_outbox IS NULL OR EXISTS(SELECT FROM ${live}.turn parent WHERE parent.outbox_id=t.parent_button_outbox
+       AND parent.birth_extension_session IS NOT DISTINCT FROM t.holder_year_session)) AND `],
+    [sessionField,extensionField],
+    [`THEN jsonb_build_object('supportTopic',${live}.account_question_topic(t.request_text))`,
+      `AND NOT t.holder_year_extension THEN jsonb_build_object('supportTopic',${live}.account_question_topic(t.request_text))`],
+  ]],
+  [reserveSignature,[
+    ['lease uuid; intent text;','lease uuid; intent text; verified_bundle jsonb;'],
+    [oldIntent,sessionIntent],
+    ['expected_version,outbox_id)','expected_version,outbox_id,birth_extension_session)'],
+    ['expected_document_digest,expected_version,oid);',`expected_document_digest,expected_version,oid,
+   CASE WHEN expected_kind='balance' AND verified_bundle->'holderYearExtension'='true'::jsonb
+     THEN (verified_bundle->>'holderYearSessionRef')::uuid END);`],
+  ]],
+]
+
+async function verifySessionExtensionBindings(db,actual){
+  if(actual[extensionParent]?.sha!==hash(parentBody)||actual[extensionAuthorization]?.sha!==hash(authorizationBody))
+    throw Error('Sara extension helper drift')
+  const {rows}=await db.query(`SELECT a.atttypid='uuid'::regtype AND NOT a.attnotnull AND NOT a.atthasdef
+    AND NOT EXISTS(SELECT FROM unnest($1::text[]) r WHERE has_column_privilege(r,a.attrelid,a.attnum,'SELECT,INSERT,UPDATE,REFERENCES')) AS private
+    FROM pg_attribute a WHERE a.attrelid='${live}.turn'::regclass AND a.attname='birth_extension_session' AND NOT a.attisdropped`,
+    [[worker,'movil_collections_identity_reader','movil_collections_control_writer']])
+  if(rows.length!==1||!rows[0].private)throw Error('Sara extension turn binding drift')
+}
+
+// Only the existing release transaction may install these private definitions.
+// No session, credit, prior turn, eligibility rule or attempt counter is reset.
+export async function upgradeSaraSessionExtensions(db){
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  const {rows:[manifest]}=await db.query(`SELECT functions FROM ${identity}.birth_manifest WHERE singleton AND active FOR UPDATE`)
+  const installed=!!manifest?.functions?.[extensionAuthorization]
+  const current=await definition(db,nativeSignature)
+  if(!current.body.includes(explicitExtensionMenuTopic)||!current.body.includes('olvidar este whatsapp'))
+    throw Error('Sara session extensions require active grant priority and logout')
+  const {rows}=await db.query(`SELECT m.native_sha,r.function_sha FROM movil_audio.manifest m
+    CROSS JOIN movil_audio.owner_retry_manifest r WHERE r.signature=$1`,[nativeSignature])
+  if(rows.length!==1||rows[0].native_sha!==hash(current.body)||rows[0].function_sha!==hash(current.body))
+    throw Error('Sara session extension voice manifest drift')
+  for(const [signature,changes] of sessionPatches){
+    const {body}=await definition(db,signature)
+    if(!changes.every(([before,after])=>body.split(installed?after:before).length===2&&(installed||!body.includes(after))))
+      throw Error('Partial Sara session extension migration: '+signature)
+  }
+  if(installed)return true
+  await db.query(`ALTER TABLE ${live}.turn ADD COLUMN birth_extension_session uuid`)
+  await db.query(`CREATE FUNCTION ${identity}.birth_extension_parent(s text,rev text,proof text,inbound uuid,expected_session uuid)
+    RETURNS uuid LANGUAGE sql STABLE SET search_path=pg_catalog AS $p$${parentBody}$p$`)
+  await db.query(`CREATE FUNCTION ${identity}.birth_extension_authorized(s text,rev text,proof text,inbound uuid,expected_session uuid,expected_credit integer,expected_parent uuid DEFAULT NULL)
+    RETURNS boolean LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog AS $p$${authorizationBody}$p$`)
+  for(const signature of [extensionParent,extensionAuthorization])
+    await db.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC,${worker},movil_collections_identity_reader,movil_collections_control_writer`)
+  const helpers=await manifestBody(db,[extensionParent,extensionAuthorization])
+  await db.query(`UPDATE ${identity}.birth_manifest SET functions=functions||$1::jsonb WHERE singleton AND active`,[JSON.stringify(helpers)])
+  for(const [signature,changes] of sessionPatches){
+    const change=await replaceDefinition(db,signature,body=>changes.reduce((value,[before,after])=>once(value,before,after),body))
+    const hashes=[hash(change.next.body),hash(change.prior.body)]
+    const updated=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+      WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,...hashes])
+    if(updated.rows.length!==1)throw Error('Sara session extension manifest mismatch')
+    if(signature===nativeSignature){
+      if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)
+        throw Error('Sara session extension voice manifest mismatch')
+      if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
+        throw Error('Sara session extension retry manifest mismatch')
+    }
+  }
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
 const issueSession=ttl=>"now_at,now_at+interval '"+ttl+"');"
 export const readSessionPrompt='Escribe tu año de nacimiento con 4 dígitos. Al validarlo, podrás consultar tu crédito desde este WhatsApp durante 60 días. Si el teléfono es prestado, escribe «Cerrar sesión» al terminar.'
 export const readSessionRetry='Revisa tu año de nacimiento e inténtalo de nuevo. El acceso para consultas dura 60 días. Para terminarlo, escribe «Cerrar sesión».'

@@ -201,8 +201,18 @@ export function createAttentionFinancialStore(database: AttentionDatabase, setti
 }
 
 
-async function extensionCredit(db: AttentionDb, conversation: Conversation, creditId: number, grantRef?: string | null) {
-  if (grantRef == null) {
+type SaraSessionAccess = { kind: 'session'; owner: OwnerContext; inbound: string; sessionRef: string; parent?: string };
+type SaraExtensionAccess = SaraSessionAccess | { kind: 'additional'; grantRef: string };
+
+async function sessionExtensionAuthorized(db: AttentionDb, access: SaraSessionAccess, creditId: number) {
+  const { owner, inbound, sessionRef, parent } = access;
+  const [permission] = await db.$queryRawUnsafe<{ allowed: boolean }[]>(`SELECT movil_collections_identity.birth_extension_authorized(
+    $1,$2,$3,$4::uuid,$5::uuid,$6::integer,$7::uuid) AS allowed`, owner.scopeRef, owner.ownerRevision, owner.proofDigest, inbound, sessionRef, creditId, parent ?? null);
+  return permission?.allowed === true;
+}
+
+async function extensionCredit(db: AttentionDb, conversation: Conversation, creditId: number, access?: SaraExtensionAccess) {
+  if (!access) {
     const match = await matchedCredits(db, conversation, true);
     return match.credits.find(row => row.id === creditId);
   }
@@ -210,21 +220,24 @@ async function extensionCredit(db: AttentionDb, conversation: Conversation, cred
   // The administrative setter/revoker takes this same credit lock first.
   const [credit] = await db.$queryRawUnsafe<Credit[]>(`SELECT ${creditColumns} FROM "Credito" c WHERE c.id=$1 FOR UPDATE OF c`, creditId);
   if (!credit) return;
+  const normalized = { ...credit, montoCredito: Number(credit.montoCredito), valorCuota: Number(credit.valorCuota) };
+  if (access.kind === 'session') return await sessionExtensionAuthorized(db, access, creditId) ? normalized : undefined;
   const [permission] = await db.$queryRawUnsafe<{ allowed: boolean }[]>(`SELECT true AS allowed
     FROM movil_collections_identity.additional_whatsapp g JOIN "Credito" c ON c.id=g.credit_id
     WHERE g.grant_id=$1::uuid AND g.credit_id=$2 AND g.revoked_at IS NULL AND g.can_extend
       AND g.phone=movil_collections_identity.phone($3) AND g.holder_binding=movil_collections_identity.additional_holder_binding(
         c.id,c.folio,movil_collections_identity.document(c."clienteDocumento",c."clienteTipoDocumento"),movil_collections_identity.phone(c."clienteTelefono"))
-    FOR SHARE OF g`, grantRef, creditId, conversation.phone);
-  return permission?.allowed ? { ...credit, montoCredito: Number(credit.montoCredito), valorCuota: Number(credit.valorCuota) } : undefined;
+    FOR SHARE OF g`, access.grantRef, creditId, conversation.phone);
+  return permission?.allowed ? normalized : undefined;
 }
 
-async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conversation:Conversation},input:AttentionExtensionInput,fingerprint:string,now:()=>Date,grantRef?:string|null):Promise<AttentionExtensionResult>{
+async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conversation:Conversation},input:AttentionExtensionInput,fingerprint:string,now:()=>Date,access?:SaraExtensionAccess):Promise<AttentionExtensionResult>{
  const {actor,conversation:{id:conversationId}}=scope
  if(actor.key==='SYSTEM_SARA_EXTENSION'&&![1,2].includes(input.days))throw new AttentionError('Plazo no autorizado',403)
         // Conversation then credit is the global financial lock order. The credit lock also serializes payments and other extensions.
-        if (grantRef && actor.key !== 'SYSTEM_SARA_EXTENSION') throw new AttentionError('Permiso adicional no autorizado.', 403);
-        const credit = await extensionCredit(db, scope.conversation, input.creditId, grantRef);
+        if (access && actor.key !== 'SYSTEM_SARA_EXTENSION') throw new AttentionError('Permiso adicional no autorizado.', 403);
+        if (access?.kind === 'session' && (!access.parent || access.inbound !== input.requestId)) throw new AttentionError('Confirmación de sesión inválida.', 403);
+        const credit = await extensionCredit(db, scope.conversation, input.creditId, access);
         if (!credit) throw new AttentionError("El crédito no corresponde a la identidad verificada de este chat.", 404);
         // Share the message/cancellation request lock so the same UUID cannot
         // race into a financial operation and an outbox on different chats.
@@ -258,6 +271,8 @@ async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conver
         if(compliance.phase!=='NONE')throw new AttentionError(moraComplianceMessage(compliance),409);
         const choice = eligibility.choices.find(c => c.days === input.days);
         if (!eligibility.canGrant || !choice || !eligibility.dueDate || !eligibility.installmentNumber) throw new AttentionError(eligibility.blockedReason || "El plazo solicitado ya venció.", 409);
+        if (actor.key === 'SYSTEM_SARA_EXTENSION' && (choice.expiresOn !== input.promiseDate || eligibility.promise.amount !== input.promiseAmount))
+          throw new AttentionError("El valor o la fecha del compromiso cambiaron. Vuelve a confirmar la prórroga.", 409);
         if (input.installmentNumber !== eligibility.installmentNumber || input.installmentDueDate !== eligibility.dueDate)
           throw new AttentionError("La cuota pendiente cambió o no fue confirmada. Actualiza y revisa su vencimiento antes de conceder la prórroga.", 409);
         const plan = financialPlan(planCredit, now())!;
@@ -274,6 +289,9 @@ async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conver
         const id = randomUUID(), eventId = randomUUID(), managementId = randomUUID();
         const actedAt = now(), nextFollowUpAt = extensionFollowUp(input.promiseDate);
         if (input.promiseDate < colombiaDateKey(actedAt) || nextFollowUpAt <= actedAt) throw new AttentionError("El compromiso cambió de vigencia. Revisa la fecha antes de conceder la prórroga.", 409);
+        // The row locks prevent revocation races, but they cannot stop the clock during the policy checks.
+        if (access?.kind === 'session' && !await sessionExtensionAuthorized(db, access, credit.id))
+          throw new AttentionError("La sesión o la confirmación de la prórroga dejó de ser válida.", 409);
         // This narrowly scoped permission never impersonates ADMIN or uses CENTRAL_DIRECT.
         await db.$queryRawUnsafe(`INSERT INTO "CreditMoraExceptionRequest"(id,"creditoId",type,status,version,source,"installmentNumber","installmentDueDate","expiresOn","promiseAmount","promiseDate",reason,observation,
           "createdByUserId","createdByName","decidedByUserId","decidedByName","decidedAt","decisionReason","createIdempotencyKey","createRequestHash")
@@ -293,7 +311,9 @@ async function commitExtension(db:AttentionDb,scope:{actor:AttentionActor;conver
           VALUES($1::uuid,$2::uuid,$3,1,'APPROVED',NULL,'APPROVED',$4::jsonb,$5,$6,$7::uuid,$8) RETURNING id`, eventId, id, credit.id, JSON.stringify(payload), actor.userId, scope.actor.name, input.requestId, fingerprint);
         await db.$queryRawUnsafe(`INSERT INTO "AttentionRequest"("actorKey","requestId",fingerprint,"resultId") VALUES($1,$2::uuid,$3,$4::uuid) RETURNING "requestId"`, actor.key, input.requestId, fingerprint, id);
         const [updated] = await db.$queryRawUnsafe<{ version: number }[]>(`UPDATE "AttentionConversation" SET version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING version`, conversationId);
-        await financialAudit(db, scope.actor, conversationId, "EXTENSION_GRANTED", { creditId: credit.id, extensionId: id, requestId: input.requestId, expiresOn: choice.expiresOn, days: input.days, managementId, ...(grantRef ? { additionalWhatsAppGrant: grantRef } : {}) });
+        await financialAudit(db, scope.actor, conversationId, "EXTENSION_GRANTED", { creditId: credit.id, extensionId: id, requestId: input.requestId, expiresOn: choice.expiresOn, days: input.days, managementId,
+          ...(access?.kind === 'additional' ? { additionalWhatsAppGrant: access.grantRef } : {}),
+          ...(access?.kind === 'session' ? { holderSessionDigest: digest(access.sessionRef), confirmedOutbox: access.parent } : {}) });
         return { extension: { id, creditId: credit.id, status: "APPROVED", expiresOn: choice.expiresOn, installmentNumber: eligibility.installmentNumber, installmentDueDate: eligibility.dueDate }, version: updated.version, unchanged: false,
           management: { id: managementId, creditId: credit.id, nextFollowUpAt: nextFollowUpAt.toISOString() } };
 }
@@ -304,88 +324,124 @@ import type {OwnerContext} from './integraciones/movil-ai/collections-live/execu
 
 // Only resident dispatch may commit. No phone, amount, date or credit ID
 // from an HTTP body is accepted. Re-read the Meta turn under the same lock.
-export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerContext,inbound:string,commit:boolean,now=()=>new Date(),sync=async(id:number)=>{await (await import("./credit-mora-sync")).syncCreditMoraById(id,{forceRemoteAudit:true,preventNewMoraBlock:true})}){
+export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerContext,inbound:string,commit:boolean,now=()=>new Date(),sync=async(id:number)=>{await (await import("./credit-mora-sync")).syncCreditMoraById(id,{forceRemoteAudit:true,preventNewMoraBlock:true})},holderYearSessionRef?:string,onCommitted?:()=>void){
+ const sessionRef=holderYearSessionRef===undefined?null:attentionUuid(holderYearSessionRef)
  const result=await database.$transaction(async db=>{
   const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest,inbound]
+  // Prisma uses a different connection from the native reader. Never enable session routing on a primary/grant turn.
+  if(sessionRef){
+    await db.$queryRawUnsafe(`SELECT set_config('finser.sara_birthyear_mode','v1',true),
+      set_config('jit','off',true),set_config('log_parameter_max_length_on_error','0',true)`)
+    // Match the resident's control → scope order so draining cannot race the financial write.
+    const [live]=await db.$queryRawUnsafe<{active:boolean}[]>(`WITH control AS MATERIALIZED (
+      SELECT scope_ref,owner_revision,proof_digest FROM movil_collections_live.control
+      WHERE scope_ref=$1 AND owner_revision=$2 AND proof_digest=$3 AND mode='live' AND conflict_at IS NULL FOR SHARE)
+      SELECT true AS active FROM control JOIN movil_collections_live.scope s USING(scope_ref,owner_revision,proof_digest)
+      WHERE s.revoked_at IS NULL AND s.valid_until>clock_timestamp() FOR SHARE OF s`,owner.scopeRef,owner.ownerRevision,owner.proofDigest)
+    if(!live?.active)return null
+  }
   const [c]=await db.$queryRawUnsafe<Conversation[]>(`SELECT c.id,c.phone,c."linkedCreditId",c.version
    FROM movil_collections_live.candidate($1,$2,$3,$4::uuid) k JOIN "AttentionConversation" c ON c.id=k.conversation_id
    WHERE k.action_kind='balance' FOR UPDATE OF c`,...args)
   if(!c)return null
-  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean}[]>(`WITH verified AS (
+  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean}[]>(`WITH verified AS MATERIALIZED (
     SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) b
    ), current_request AS (SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
     WHERE h."conversationId"=m."conversationId" AND h.direction='inbound' AND h."metaPhoneNumberId"=m."metaPhoneNumberId"
       AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
     (b->'credits'->0->>'id')::int "creditId",b->>'alternateGrantRef' AS "grantRef",m."sentAt" sent FROM verified
    JOIN "AttentionMessage" m ON m.id=$4::uuid WHERE b->>'intent'='balance' AND jsonb_array_length(b->'credits')=1
-   AND (NOT (b ? 'alternateGrantRef') OR (b->'alternateCanExtend'='true'::jsonb AND jsonb_typeof(b->'alternateGrantRef')='string'))
-   AND NOT EXISTS(SELECT FROM movil_collections_live.turn WHERE inbound_id=m.id))
-   SELECT current_request.*,movil_collections_live.natural_extension_request(body) AS "isRequest" FROM current_request`,...args)
+   AND (b->>'conversationId')::uuid=$5::uuid AND m."conversationId"=$5::uuid AND (b->>'inboundId')::uuid=m.id
+   AND (b->>'version')::integer=$6::integer AND NOT (b ? 'supportTopic') AND NOT ((b->'credits'->0) ? 'historicalImport')
+   AND CASE WHEN $7::uuid IS NOT NULL THEN
+      b->>'holderYearSessionRef'=$7::uuid::text AND b->'holderYearExtension'='true'::jsonb
+      AND NOT (b ? 'alternateGrantRef' OR b ? 'alternateCanExtend')
+    ELSE NOT (b ? 'holderYearSessionRef' OR b ? 'holderYearExtension')
+      AND ((NOT (b ? 'alternateGrantRef') AND NOT (b ? 'alternateCanExtend'))
+        OR (b->'alternateCanExtend'='true'::jsonb AND jsonb_typeof(b->'alternateGrantRef')='string')) END
+   AND NOT EXISTS(SELECT FROM movil_collections_live.turn WHERE inbound_id=m.id)
+   FOR SHARE OF m)
+   SELECT current_request.*,movil_collections_live.natural_extension_request(translate(body,'ÓÍ','óí')) AS "isRequest" FROM current_request`,...args,c.id,c.version,sessionRef)
   if(!turn?.body)return null
   const body=turn.body.trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
   const confirm=/^confirmo prorroga ([12]) dias? por ([0-9]+) el (\d{4}-\d{2}-\d{2})$/.exec(body)
   const select=/^(?:prorroga )?([12])(?: dias?)?$/.exec(body)
   const buttonConfirmation=body==='confirmar prorroga'||body==='si'
   const menuAction=select!==null||buttonConfirmation
-  if(!confirm&&!turn.isRequest&&!menuAction)return null
+  // The exact year that just completed a challenge may resume an extension request, never confirm it.
+  const resumed=sessionRef!==null&&/^[0-9]{4}$/.test(body)
+  if(!confirm&&!turn.isRequest&&!menuAction&&!resumed)return null
   const [profile]=await db.$queryRawUnsafe<{id:number;nombre:string}[]>(`SELECT u.id,u.nombre FROM "Usuario" u JOIN "Rol" r ON r.id=u."rolId"
     JOIN "Sede" s ON s.id=u."sedeId" JOIN "Aliado" a ON a.id=s."aliadoId"
     WHERE u.usuario='svc_sara_prorroga' AND u.activo=false AND u."claveHash"='!NO_LOGIN!' AND r.nombre='SYSTEM_SARA_EXTENSION'
     AND s.activa AND a.activo AND upper(trim(a.codigo))='FINSERPAY' FOR SHARE OF u,r,s,a`)
   if(!profile)return null
   const actor:AttentionActor={userId:profile.id,key:'SYSTEM_SARA_EXTENSION',sellerId:null,name:profile.nombre,central:false,admin:false,supervisor:false,analyst:false,aliadoId:null,sedeId:null}
-  const credit=await extensionCredit(db,c,turn.creditId,turn.grantRef)
+  const access:SaraExtensionAccess|undefined=sessionRef?{kind:'session',owner,inbound,sessionRef}:turn.grantRef?{kind:'additional',grantRef:turn.grantRef}:undefined
+  const credit=await extensionCredit(db,c,turn.creditId,access)
   if(!credit)return null
   const prior=await db.$queryRawUnsafe<OpenExtension[]>(`SELECT id,"creditoId",type,status,version,"expiresOn" FROM "CreditMoraExceptionRequest"
    WHERE "creditoId"=$1 AND status IN ('APPROVED','PENDING') AND (status='PENDING' OR "expiresOn" IS NULL OR "expiresOn">=$2::date) FOR UPDATE`,credit.id,colombiaDateKey(now()))
   const [done]=await db.$queryRawUnsafe<{expires:string}[]>(`SELECT r."expiresOn"::text expires FROM "CreditMoraExceptionRequest" r
-    WHERE r."creditoId"=$1 AND r."createdByUserId"=$2 AND r."createIdempotencyKey"=$3::uuid AND r.status='APPROVED'`,credit.id,actor.userId,inbound)
+    WHERE r."creditoId"=$1 AND r."createdByUserId"=$2 AND r."createIdempotencyKey"=$3::uuid AND r.status='APPROVED'
+    AND EXISTS (SELECT FROM "AttentionAudit" a WHERE a."conversationId"=$4::uuid AND a.action='EXTENSION_GRANTED'
+      AND a.metadata->>'extensionId'=r.id::text AND a.metadata->>'holderSessionDigest' IS NOT DISTINCT FROM $5::text
+      AND a.metadata->>'additionalWhatsAppGrant' IS NOT DISTINCT FROM $6::text)`,credit.id,actor.userId,inbound,c.id,sessionRef?digest(sessionRef):null,turn.grantRef)
   if(done)return {text:saraExtensionApproved(done.expires)}
   const plan={...credit,abonos:await payments(db,[credit.id],true)}
   const extension={...extensionEligibility(plan,prior[0]||null,now()),compliance:await readMoraProrrogaCompliance(db,credit.id,now())}
   const fin:AttentionFinancial={version:c.version,blockedReason:null,credits:[{id:credit.id,number:credit.folio,state:financialPlan(plan,now())?.estadoPago==='MORA'?'EN_MORA':'AL_DIA',extension,lastPayment:null}]}
-  const choices=saraExtensionOptions(fin,credit.id,now()).filter(x=>Number.isSafeInteger(x.promiseAmount))
+  const choices=saraExtensionOptions(fin,credit.id,now()).filter(x=>x.promiseAmount<=999999999999.99&&Math.round(x.promiseAmount*100)/100===x.promiseAmount)
   if(!choices.length)return {text:'En este momento FINSER no habilita una prórroga de uno o dos días para esta cuota. Puedes revisar tu crédito en https://finserpay.com/clientes.'}
   const phrase=(x:typeof choices[number])=>'Confirmo prórroga '+x.days+(x.days===1?' día':' días')+' por '+x.promiseAmount+' el '+x.expiresOn
   const installment=choices[0].installmentNumber
-  const offer=saraExtensionOffer(installment,credit.folio,choices[0].installmentDueDate,choices)
+  const displayFolio=sessionRef?'••••'+(credit.folio.length>4?credit.folio.slice(-4):''):credit.folio
+  const offer=saraExtensionOffer(installment,displayFolio,choices[0].installmentDueDate,choices)
   if((!confirm&&!menuAction)||!turn.direct)return {text:offer}
   const [previous]=await db.$queryRawUnsafe<{id:string;text:string}[]>(`SELECT o.id,o.text FROM movil_collections_live.turn t JOIN "AttentionMetaOutbox" o ON o.id=t.outbox_id
    WHERE t.conversation_id=$1::uuid AND t.scope_ref=$2 AND t.owner_revision=$3 AND t.action_kind='balance' AND t.proof_digest=$6
+   AND (to_jsonb(t)->>'birth_extension_session') IS NOT DISTINCT FROM $7::text
    AND o."conversationId"=t.conversation_id AND o."actorKey"='SYSTEM_MOVIL'
    AND o.status IN ('delivered','read') AND o."acceptedAt" BETWEEN $4::timestamptz-interval '10 minutes' AND $4::timestamptz
    AND o."acceptedAt">clock_timestamp()-interval '10 minutes'
    AND NOT EXISTS(SELECT FROM "AttentionMessage" m WHERE m."conversationId"=$1::uuid AND m."sentAt">o."acceptedAt" AND m.id<>$5::uuid AND m.id<>o."messageId")
    ${turn.grantRef ? `AND EXISTS (SELECT FROM movil_collections_identity.additional_whatsapp g JOIN "AttentionMessage" origin ON origin.id=t.inbound_id
-     WHERE g.grant_id=$7::uuid AND g.revoked_at IS NULL AND g.can_extend AND origin."sentAt">=g.granted_at)` : ''}
-   ORDER BY o."acceptedAt" DESC LIMIT 1`,c.id,owner.scopeRef,owner.ownerRevision,turn.sent,inbound,owner.proofDigest,...(turn.grantRef?[turn.grantRef]:[]))
+     WHERE g.grant_id=$8::uuid AND g.revoked_at IS NULL AND g.can_extend AND origin."sentAt">=g.granted_at)` : ''}
+   ORDER BY o."acceptedAt" DESC LIMIT 1 FOR SHARE OF o`,c.id,owner.scopeRef,owner.ownerRevision,turn.sent,inbound,owner.proofDigest,sessionRef,...(turn.grantRef?[turn.grantRef]:[]))
+  if(access?.kind==='session'){
+    if(!previous)return {text:offer}
+    access.parent=previous.id
+    if(!await sessionExtensionAuthorized(db,access,credit.id))return null
+  }
   let choice:typeof choices[number]|undefined
   if(menuAction){
     const [context]=await db.$queryRawUnsafe<{parent:string|null}[]>(`SELECT movil_collections_live.extension_button_parent($1,$2,$3,$4::uuid) AS parent`,...args)
     if(!previous||previous.id!==context?.parent)return {text:offer}
     if(select){
       const selected=choices.find(option=>option.days===Number(select[1]))
-      return {text:selected&&previous.text===offer?saraExtensionCommitment(installment,credit.folio,selected):offer}
+      return {text:selected&&previous.text===offer?saraExtensionCommitment(installment,displayFolio,selected):offer}
     }
-    choice=choices.find(option=>previous.text===saraExtensionCommitment(installment,credit.folio,option))
+    choice=choices.find(option=>previous.text===saraExtensionCommitment(installment,displayFolio,option))
   }else if(confirm){
     // An offer delivered before the menu release may still be within its original ten-minute window.
     const legacyOffer='Tu cuota '+extension.installmentNumber+' del crédito '+credit.folio+' vence el '+extension.dueDate+'. Si puedes comprometerte a pagar el valor indicado, responde con una de estas frases exactas:\n'+choices.map(phrase).join('\n')+'\nLa prórroga solo queda aprobada cuando recibas la confirmación.'
-    if(previous?.text===legacyOffer||previous?.text===offer)
+    if((!sessionRef&&previous?.text===legacyOffer)||previous?.text===offer)
       choice=choices.find(option=>option.days===Number(confirm[1])&&option.expiresOn===confirm[3]&&String(option.promiseAmount)===confirm[2])
   }
   if(!choice)return {text:offer}
   if(!commit)return {text:'La solicitud está pendiente de verificación. Aún no hay una prórroga confirmada.'}
   const input=validateSaraExtension(fin,{creditId:credit.id,days:choice.days,version:c.version,requestId:inbound,
     installmentNumber:choice.installmentNumber,installmentDueDate:choice.installmentDueDate,promiseAmount:choice.promiseAmount,promiseDate:choice.expiresOn,
-    reason:'Prórroga solicitada y confirmada por WhatsApp',observation:turn.grantRef?'Compromiso expreso desde el WhatsApp adicional autorizado para prórrogas.':'Compromiso expreso, oferta entregada y titular verificado por FINSER PAY.'},now())
+    reason:'Prórroga solicitada y confirmada por WhatsApp',observation:sessionRef?'Compromiso expreso desde la sesión verificada de WhatsApp, con importe y fecha confirmados.':turn.grantRef?'Compromiso expreso desde el WhatsApp adicional autorizado para prórrogas.':'Compromiso expreso, oferta entregada y titular verificado por FINSER PAY.'},now())
   if(!input)return null
   await requireMoraSchema(db)
-  const granted=await commitExtension(db,{actor,conversation:c},input,digest({conversationId:c.id,input,actorKey:actor.key,...(turn.grantRef?{grantRef:turn.grantRef}:{})}),now,turn.grantRef)
-  return {text:'',sync:granted.extension.creditId}
+  const granted=await commitExtension(db,{actor,conversation:c},input,digest({conversationId:c.id,input,actorKey:actor.key,
+    ...(turn.grantRef?{grantRef:turn.grantRef}:{}),...(access?.kind==='session'?{sessionRef:access.sessionRef,parent:access.parent}:{})}),now,access)
+  return {text:'',sync:granted.unchanged?undefined:granted.extension.creditId}
  },options)
  if(result&&'sync' in result&&result.sync){
    try{await sync(result.sync)}catch{console.warn('Sara: conciliación de mora pendiente')}
+   onCommitted?.()
  }
  return result?.text||null
 }

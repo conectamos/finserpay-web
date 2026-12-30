@@ -45,6 +45,9 @@ function unavailable(reason:string):{status:'blocked';temporary?:true}{
 export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;birthyearEnabled?:boolean;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
   const now=input.clock??(()=>new Date())
+  // Bind the internal session identifier to this exact, freshly verified
+  // projection. Keep it out of serialized replies, prompts and CRM events.
+  const extensionSessions=new WeakMap<Context,string>()
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
   function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean,topic:BalanceSupportTopic|null):CreditProjection|null{
     const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
@@ -119,6 +122,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,ultimoAbono,ultimosAbonos,deviceLock,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
   }
   return {
+    extensionSessionFor(verified:Context){return extensionSessions.get(verified)},
     async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
       if(!input.enabled||!ref(owner.scopeRef)||!ref(owner.ownerRevision)||!/^[a-f0-9]{64}$/.test(owner.proofDigest)||!uuid.test(inboundId)||!ref(requestRef))return unavailable('context')
       try{
@@ -145,11 +149,13 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
           grantRef=bundle.alternateGrantRef
         }
         if(bundle&&typeof bundle==='object'&&'holderYearSessionRef' in bundle){
+          const extension='holderYearExtension' in bundle&&bundle.holderYearExtension===true
           if(input.birthyearEnabled!==true||grantRef!==null||typeof bundle.holderYearSessionRef!=='string'||!uuid.test(bundle.holderYearSessionRef)||!nativeDigest||
-            !supportTopic||deviceRequested||!('intent' in bundle)||bundle.intent!=='balance'||!('credits' in bundle)||!Array.isArray(bundle.credits)||bundle.credits.length!==1)return unavailable('contact-authorization')
+            extension!==(supportTopic===null)||deviceRequested||!('intent' in bundle)||bundle.intent!=='balance'||!('credits' in bundle)||!Array.isArray(bundle.credits)||bundle.credits.length!==1)return unavailable('contact-authorization')
+          if(extension)fields.push('holderYearExtension')
           fields.push('holderYearSessionRef')
           sessionRef=bundle.holderYearSessionRef
-          canExtend=false
+          canExtend=extension
         }
         if(!exact(bundle,nativeDigest?[...fields,'nativeDigest']:fields)||typeof bundle.conversationId!=='string'||!uuid.test(bundle.conversationId)||bundle.inboundId!==inboundId||
           !positiveId(bundle.version)||!ref(bundle.proofRef)||!Array.isArray(bundle.credits)||bundle.credits.length<1||bundle.credits.length>100||
@@ -170,14 +176,16 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const documentRef=opaque(owner,'verified-document-event',JSON.stringify([conversationRef,inboundRef,holderRef]))
         const proofInputs=[documentRef,bundle.proofRef,owner.proofDigest,bundle.version]
         if(grantRef)proofInputs.push(grantRef,canExtend?'extend':'read')
-        if(sessionRef)proofInputs.push(sessionRef,'read-session')
+        if(sessionRef)proofInputs.push(sessionRef,canExtend?'extension-session':'read-session')
         const proofRef=opaque(owner,'identity-proof',JSON.stringify(proofInputs))
         const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
         const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
         const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef]))
         const contactAccess:ContactAccess=sessionRef?'session':grantRef?'additional':'primary'
-        return{status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
+        const verified:Context={status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
+        if(sessionRef&&canExtend)extensionSessions.set(verified,sessionRef)
+        return verified
       }catch{return unavailable('read-error')}
     }
   }

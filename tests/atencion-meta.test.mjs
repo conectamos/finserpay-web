@@ -1026,6 +1026,25 @@ test("a scoped birth-year Flow opens only on the two verified prompts and its si
  }
 });
 
+test("Sara discloses extension access on both year entry paths, only when active",async()=>{
+ const {saraReadSessionPrompt,saraReadSessionRetry}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ for(const enabled of [false,true])for(const flow of [false,true]){
+   const config={...env,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ENABLED:String(flow),FINSER_SARA_YEAR_FLOW_ID:'12345098765',
+     FINSER_MOVIL_COLLECTIONS_LIVE_SARA_EXTENSIONS_ENABLED:String(enabled)};
+   const recipient='573000000000';
+   const mock=transportMock({custom:async url=>url.pathname.endsWith('/messages')?json({messaging_product:'whatsapp',
+     contacts:[{input:recipient,wa_id:recipient}],messages:[{id:wamid}]}):undefined});
+   const a=adapter({env:config,fetch:mock.transport});
+   const text='*Sara · FINSER PAY:*\n'+(flow?saraReadSessionPrompt:saraReadSessionRetry);
+   await a.sendSaraMenu({...input,text,recipient,replyToId:'wamid.initiator'},async()=>{});
+   const payload=JSON.parse(mock.requests.at(-1).init.body);
+   assert.equal(payload.interactive?.type??payload.type,flow?'flow':'text');
+   const shown=flow?payload.interactive.body.text:payload.text.body;
+   assert.match(shown,/60 días.*Cerrar sesión/);
+   assert.equal(shown.includes('confirmar prórrogas si tu crédito aplica'),enabled);
+ }
+});
+
 test("Sara renders only the offered days and the specific commitment as native WhatsApp replies",async()=>{
  const {saraExtensionOffer,saraExtensionCommitment}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-extension-copy.ts');
  const one={days:1,expiresOn:'2026-10-03',promiseAmount:107800};
@@ -1034,6 +1053,8 @@ test("Sara renders only the offered days and the specific commitment as native W
    [saraExtensionOffer(7,'FC-77','2026-10-02',[one,two]),['PRÓRROGA 1 DÍA','PRÓRROGA 2 DÍAS']],
    [saraExtensionOffer(7,'FC-77','2026-10-02',[two]),['PRÓRROGA 2 DÍAS']],
    [saraExtensionCommitment(7,'FC-77',one),['CONFIRMAR PRÓRROGA']],
+   [saraExtensionOffer(7,'••77','2026-10-02',[one]),['PRÓRROGA 1 DÍA']],
+   [saraExtensionCommitment(7,'••77',{...two,promiseAmount:107800.36}),['CONFIRMAR PRÓRROGA']],
  ]){
    const mock=transportMock();let claims=0;
    await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:'*Sara · FINSER PAY:*\n'+body},async()=>{claims++});
@@ -1041,6 +1062,7 @@ test("Sara renders only the offered days and the specific commitment as native W
    assert.equal(claims,1);
    assert.equal(payload.type,'interactive');
    assert.match(payload.interactive.body.text,/\$107\.800/);
+   assert.equal(payload.interactive.body.text,'*Sara · FINSER PAY:*\n'+body);
    assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.title),labels);
    assert.deepEqual(payload.interactive.action.buttons.map(x=>x.reply.id),labels.map((_,i)=>'sara.'+input.attemptId+'.'+i));
  }

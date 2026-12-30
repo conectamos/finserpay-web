@@ -103,10 +103,12 @@ const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
 type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
 type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
-async function extension(owner:OwnerContext,id:string,commit:boolean){
+async function extension(owner:OwnerContext,id:string,commit:boolean,holder:HolderSource,verified:Extract<Awaited<ReturnType<HolderSource['read']>>,{status:'ready'}>,onCommitted?:()=>void){
+ const session=holder.extensionSessionFor(verified)
+ if((verified.contactAccess==='session')!==(session!==undefined))throw unavailable()
  const {saraExtensionTurn}=await import('@/lib/atencion-financial-storage')
  const {default:prisma}=await import('@/lib/prisma')
- return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
+ return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit,undefined,undefined,session,onCommitted)
 }
 type ResidentFinancialCycle={
   extensionScanUnavailable:boolean
@@ -323,7 +325,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         // read-only topic. It never permits a receipt or an unconfirmed
         // extension action, even if the ordinary observation recovers.
         if(financialCycle?.extensionScanUnavailable&&!(credit.status==='ready'&&credit.nativeDigest&&credit.intent==='balance'&&
-          (credit.contactAccess==='session'||credit.supportTopic!==null)))continue
+          credit.supportTopic!==null))continue
         try{
           if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraCreditLookupUnverified});continue}
           if(reportExcluded&&reachedReadDelay(financialCycle,key)&&credit.intent==='balance'&&(!credit.canExtend||credit.supportTopic!==null)){
@@ -343,9 +345,10 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
             prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
           }
           if(extensions&&!financialCycle?.extensionScanUnavailable&&credit.canExtend&&credit.supportTopic===null){
-            const reply=await extension(owner,row.inbound_id,false)
+            const reply=await extension(owner,row.inbound_id,false,holder,credit)
             if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
           }
+          if(credit.contactAccess==='session'&&credit.canExtend)continue
           const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess,credit.supportTopic)
           if(!reply)continue
           prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
@@ -399,6 +402,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     async confirmedExtensions(owner:OwnerContext,cycle:ResidentFinancialCycle){
       if(!extensions||!holder)return undefined
       const rows=await observation(owner,true)
+      let committed=false
       for(const row of rows){
         if(row.action_kind!=='balance')continue
         const key=financialKey(owner,row)
@@ -410,7 +414,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(verified.status!=='ready'||!verified.nativeDigest||verified.intent!=='balance')continue
         if(verified.canExtend&&verified.supportTopic===null){
           try{
-            await extension(owner,row.inbound_id,true)
+            await extension(owner,row.inbound_id,true,holder,verified,()=>{committed=true})
             delayedReads.delete(key)
           }catch{
             cycle.extensionCommitHeld.add(row.inbound_id)
@@ -426,7 +430,9 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           if(reply)cycle.initialReadOnly.set(key,{reply,sourceDigest:verified.nativeDigest})
         }
       }
-      return rows
+      // Recording the promise increments the conversation version. Rediscover
+      // it before claiming the acknowledgment, never repeat the operation.
+      return committed?undefined:rows
     },
     async residentAdmit(scopeRef:string,refresh=false){const rows=await query('admit','SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'learning-review':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
     async serviceState(scopeRef:string){const rows=await query('service-state','SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},

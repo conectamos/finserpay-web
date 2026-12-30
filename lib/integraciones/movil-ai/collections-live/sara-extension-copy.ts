@@ -1,7 +1,7 @@
 export const saraExtensionConfirmLabel = 'CONFIRMAR PRÓRROGA';
 const offerPrefix = 'Elige el plazo de tu prórroga para la cuota ';
 const commitmentPrefix = 'Vas a solicitar una prórroga de ';
-const peso = new Intl.NumberFormat('es-CO', { maximumFractionDigits: 0 });
+const peso = new Intl.NumberFormat('es-CO', { maximumFractionDigits: 2 });
 const date = new Intl.DateTimeFormat('es-CO', { dateStyle: 'long', timeZone: 'UTC' });
 const localDate = (value: string) => date.format(new Date(value + 'T12:00:00Z'));
 
@@ -29,7 +29,7 @@ export function saraExtensionLabels(body: string) {
     return lines.filter(line => /^(1 día|2 días) · \d{1,2} de [a-z]+ de \d{4}$/.test(line))
       .map(line => line.startsWith('1 día') ? 'PRÓRROGA 1 DÍA' : 'PRÓRROGA 2 DÍAS');
   }
-  if (body.startsWith(commitmentPrefix) && /\n¿Confirmas pagar \$[\d.]+ el \d{1,2} de [a-z]+ de \d{4}\?$/.test(body))
+  if (body.startsWith(commitmentPrefix) && /\n¿Confirmas pagar \$\d{1,3}(?:\.\d{3})*(?:,\d{1,2})? el \d{1,2} de [a-z]+ de \d{4}\?$/.test(body))
     return [saraExtensionConfirmLabel];
   return [];
 }

@@ -56,11 +56,44 @@ test('birth-year session is an exact one-credit read-only projection and cannot 
    {...bundle(),validUntil:stamp(date,-1)},
  ])assert.equal((await read(malformed)).status,'blocked')
  const {supportTopic,...withoutTopic}=bundle()
+ assert.equal(supportTopic,'installment-count')
  assert.equal((await read(withoutTopic)).status,'blocked')
  assert.equal(collectionsAccountSummary(good.context.source.creditos,'session','device-lock'),null)
  assert.equal(collectionsAccountSummary(good.context.source.creditos,'session',null),null)
  assert.equal(collectionsAccountSummary([...good.context.source.creditos,...good.context.source.creditos],'session','balance'),null)
  assert.doesNotMatch(collectionsAccountSummary(good.context.source.creditos,'session','payment-history'),/te envío|recibo/i)
+})
+
+test('an authenticated extension uses only the private binding of its own active single-credit projection',async()=>{
+ const {supportTopic,...base}=bundle()
+ const request={...base,holderYearExtension:true}
+ const make=(enabled=true)=>createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:enabled,nativeReceiptFlag:true,
+   reader:{read:async()=>payload},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4),clock:()=>date})
+ let payload=request
+ const reader=make(),read=(source=reader)=>source.read(owner,id(1),'LAB-EXTENSION-REQUEST')
+ const verified=await read()
+ assert.equal(verified.status,'ready')
+ assert.equal(verified.contactAccess,'session')
+ assert.equal(verified.supportTopic,null)
+ assert.equal(verified.canExtend,true)
+ assert.equal(verified.context.existingPaymentAutomation.active,false)
+ assert.deepEqual(verified.context.source.documents,[])
+ assert.equal(reader.extensionSessionFor(verified),base.holderYearSessionRef)
+ assert.equal(make().extensionSessionFor(verified),undefined)
+ assert.equal(reader.extensionSessionFor({...verified}),undefined)
+ assert.doesNotMatch(JSON.stringify(verified),/holderYearSessionRef|00000000-0000-4000/)
+ assert.equal((await read(make(false))).status,'blocked')
+ payload=bundle()
+ const inquiry=await read()
+ assert.equal(inquiry.canExtend,false)
+ assert.equal(reader.extensionSessionFor(inquiry),undefined)
+ assert.notEqual(inquiry.context.identity.proofRef,verified.context.identity.proofRef)
+ const {holderYearSessionRef,...unbound}=request
+ for(payload of [unbound,base,{...request,supportTopic},{...request,holderYearExtension:'true'},{...request,holderYearExtension:false},
+    {...request,holderYearSessionRef:holderYearSessionRef.slice(1)},{...request,nativeDigest:null},{...request,inboundId:id(23)},
+    {...request,alternateGrantRef:id(7),alternateCanExtend:true},{...request,intent:'receipt'},{...request,intent:'paz-y-salvo'},
+    {...request,credits:[credit,{...credit,id:2,folio:'LAB-0002'}]},{...request,credits:[{...credit,estado:'GENERADO',historicalImport:true}]},
+    {...request,validUntil:stamp(date,-1)}])assert.equal((await read()).status,'blocked')
 })
 
 test('identified-menu and verified-service copies are accepted only with the identity feature and the exact public action shape',async()=>{
