@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root, "server-only": path.join(root, "node_modules/next/dist/compiled/server-only/empty.js") } });
@@ -53,8 +53,8 @@ function adapter(db, queries) {
     $transaction: (fn) => db.transaction(tx => fn(adapter(tx, queries))) };
 }
 async function fixture(t, install = true) {
-  const db = new PGlite({ parsers: { 1114: value => new Date(`${value.replace(" ", "T")}Z`) } });
-  t.after(() => db.close()); await db.exec(fixtureSql); if (install) await db.exec(migration);
+  const db = attentionTestDb(t, { parsers: { 1114: value => new Date(`${value.replace(" ", "T")}Z`) } });
+  await db.exec(fixtureSql); if (install) await db.exec(migration);
   const store = createAttentionStore(adapter(db));
   const create = (actor = central, input = {}) => store.createAttentionCase(actor, { phone: "3001234567", name: "Contacto real", requestId: randomUUID(), ...input });
   const mutation = (action, data = {}) => ({ action, requestId: randomUUID(), version: 1, ...data });

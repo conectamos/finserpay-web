@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { installAttentionPaymentReceiptSchema } from "../scripts/atencion-payment-receipt-schema.mjs";
 import { installPaymentAppliedReceiptSchema, paymentAppliedReceiptSchemaStatements } from "../scripts/payment-applied-receipt-schema.mjs";
 import { installWhatsAppMetaRateLimitSchema } from "../scripts/whatsapp-meta-rate-limit-schema.mjs";
@@ -99,7 +99,7 @@ const metaEnv={WHATSAPP_ATTENTION_ACCESS_TOKEN:"test-only-meta-token",WHATSAPP_A
 const daptaEnv={DAPTA_MCP_API_KEY:"test-only-dapta-token",DAPTA_ATTENTION_WORKSPACE_ID:"7496b9a3-2fe6-4e28-8411-7d54ee788b2c",DAPTA_ATTENTION_AGENT_ID:"6f9560ec-dcfd-4725-bf61-27cd8d528a1c"};
 function adapter(db,queries){return {$queryRawUnsafe:async(sql,...values)=>{queries?.push(sql);return (await db.query(sql,values)).rows;},$transaction:fn=>db.transaction(tx=>fn(adapter(tx,queries)))};}
 async function fixture(t,opts={}){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id integer PRIMARY KEY,nombre text);
     CREATE TABLE "Aliado"(id integer PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id integer PRIMARY KEY,nombre text,"aliadoId" integer,activa boolean);

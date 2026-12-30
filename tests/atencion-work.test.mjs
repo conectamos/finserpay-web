@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {createJiti} from "jiti";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {createAttentionWorkStore,parseWorkListQuery}=await jiti.import("../lib/atencion-work-storage.ts");
@@ -16,7 +16,7 @@ const admin={type:"attention",actor:{userId:1,sellerId:null,key:"admin:1",name:"
 const analyst={type:"attention",actor:{...admin.actor,userId:5,key:"analyst:5",name:"Analista",central:false,admin:false,analyst:true}};
 const seller={type:"seller",userId:2,userSedeId:20,sellerId:11,sedeId:20,accessSedeId:20,aliadoId:2,supervisor:false,name:"Asesor",key:"seller:2:11"};
 function adapter(db){return {$queryRawUnsafe:async(sql,...values)=>{const r=await db.query(sql,values);assert.ok(!r.fields?.some(f=>f.dataTypeID===2278),"No Prisma void result");return r.rows;},$transaction:fn=>db.transaction(tx=>fn(adapter(tx)))};}
-async function fixture(t){const db=new PGlite();t.after(()=>db.close());await db.exec(`
+async function fixture(t){const db=attentionTestDb(t);await db.exec(`
   CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text); CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,nombre text,activo bool);
   CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa bool);
   CREATE TABLE "Usuario"(id int PRIMARY KEY,nombre text,"sedeId" int,"rolId" int,activo bool);

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { installCreditReminderOptOutSchema } from "../scripts/credit-reminder-opt-out-schema.mjs";
 
 const root=path.resolve(import.meta.dirname,"..");
@@ -21,7 +21,7 @@ const now=new Date("2026-12-17T14:00:00Z"),phone="573001234567",secret="syntheti
 const wrap=(db,queries)=>({$queryRawUnsafe:async(sql,...args)=>{queries?.push({sql,args});return(await db.query(sql,args)).rows;},$transaction:run=>db.transaction(tx=>run(wrap(tx,queries)))});
 
 async function fixture(t,hook=persistAttentionReminderOptOut,additionalOptions={}){
-  const pg=new PGlite();t.after(()=>pg.close());
+  const pg=attentionTestDb(t);
   await pg.exec(`CREATE TABLE "Usuario"(id integer PRIMARY KEY);CREATE TABLE "Sede"(id integer PRIMARY KEY);
     CREATE TABLE "Vendedor"(id integer PRIMARY KEY);CREATE TABLE "Credito"(id integer PRIMARY KEY);`);
   await pg.exec(readFileSync(path.join(root,"scripts/setup-atencion.sql"),"utf8"));

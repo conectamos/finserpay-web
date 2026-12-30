@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {createJiti} from "jiti";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import ts from "typescript";
 
 const root=path.resolve(import.meta.dirname,".."),jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -20,7 +20,7 @@ const photo=(extra={})=>({requestId:randomUUID(),fileName:"foto-artificial.png",
 const keys=["expiresAt","id","lastUploadedAt","state","uploadedCount"];
 function adapter(db,calls){return {$queryRawUnsafe:async(sql,...values)=>{calls.push({sql,values});return(await db.query(sql,values)).rows;},$transaction:fn=>db.transaction(tx=>fn(adapter(tx,calls)))};}
 async function fixture(t){
-  const db=new PGlite(),calls=[];t.after(()=>db.close());await db.exec(`
+  const db=attentionTestDb(t),calls=[];await db.exec(`
     CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,nombre text,activo bool);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa bool);CREATE TABLE "Usuario"(id int PRIMARY KEY,nombre text,"sedeId" int,"rolId" int,activo bool);
     CREATE TABLE "Vendedor"(id int PRIMARY KEY,nombre text,activo bool,"debeCambiarPin" bool,"tipoPerfil" text);CREATE TABLE "SedeVendedor"("sedeId" int,"vendedorId" int,activo bool);

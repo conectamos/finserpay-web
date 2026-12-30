@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import pg from "pg";
 
 const installerUrl = new URL("../scripts/ensure-atencion-schema.mjs", import.meta.url);
@@ -12,8 +12,7 @@ const setupSql = await readFile(sqlUrl, "utf8");
 const setupPushSql = await readFile(new URL("../scripts/setup-atencion-push.sql", import.meta.url), "utf8");
 
 async function fixture(t, overrides = {}) {
-  const database = new PGlite();
-  t.after(() => database.close());
+  const database = attentionTestDb(t);
   await database.exec('CREATE TABLE public."Sede"(id integer PRIMARY KEY); CREATE TABLE public."Usuario"(id integer PRIMARY KEY); CREATE TABLE public."Vendedor"(id integer PRIMARY KEY); CREATE TABLE public."Credito"(id integer PRIMARY KEY)');
   const calls = []; const logs = []; const metadataFields = []; let ended = false;
   class Client {

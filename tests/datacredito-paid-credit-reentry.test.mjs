@@ -7,7 +7,9 @@ import { PGlite } from "@electric-sql/pglite";
 import ts from "typescript";
 import { createJiti } from "jiti";
 
-const { boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId } = await createJiti(import.meta.url).import("../lib/datacredito/draft-approval.ts");
+const jiti = createJiti(import.meta.url);
+const { boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId } = await jiti.import("../lib/datacredito/draft-approval.ts");
+const { DATACREDITO_MAX_SCORE } = await jiti.import("../lib/datacredito/policy.ts");
 
 const storage = readFileSync(new URL("../lib/datacredito/storage.ts", import.meta.url), "utf8");
 const setup = readFileSync(new URL("../scripts/setup-datacredito.sql", import.meta.url), "utf8");
@@ -29,7 +31,7 @@ function functions(database) {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   } }).outputText, { module: loaded, exports: loaded.exports, prisma: database,
     randomBytes, Date, Number, String, ensureDataCreditoSchema: async () => {},
-    boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId,
+    boundDataCreditoDraftExpirySql, dataCreditoApprovalDraftId, DATACREDITO_MAX_SCORE,
     normalizeDataCreditoDocument: value => String(value || "").replace(/\D/g, ""),
     buildDataCreditoIdentityHashes: () => ({ documentHash: "paid-client", surnameHash: "surname", documentLast4: "3090" }),
     hmacDataCreditoValue: (label, value) => `${label}:${value}`,

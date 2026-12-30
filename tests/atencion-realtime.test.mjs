@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -19,7 +19,7 @@ const second={...analyst,userId:3,key:"analyst:3"};
 const change=(overrides={})=>({conversationId:id,previousUserId:null,previousKey:null,previousSellerId:null,currentUserId:2,currentKey:"analyst:2",currentSellerId:null,...overrides});
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function fixture(t){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id integer PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id integer PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id integer PRIMARY KEY,"aliadoId" integer,activa boolean);
     CREATE TABLE "Usuario"(id integer PRIMARY KEY,"rolId" integer,"sedeId" integer,activo boolean);

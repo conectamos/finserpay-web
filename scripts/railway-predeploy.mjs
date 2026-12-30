@@ -1,3 +1,12 @@
+// Reject a simultaneous score-range and Sara rollout before either installer
+// is imported. A previous score-range pin must not shadow today's Sara release.
+const scoreRangeCommit = process.env.FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT;
+if (scoreRangeCommit && scoreRangeCommit === process.env.RAILWAY_GIT_COMMIT_SHA &&
+    Object.keys(process.env).some(key => /^FINSER_(?:MOVIL_)?SARA_.+_RELEASE_COMMIT$/.test(key) &&
+      process.env[key] === scoreRangeCommit)) {
+  throw new Error("La publicación del rango DataCredito no corresponde al commit autorizado.");
+}
+
 // Only the exact code-only pin selects the read-only checks below. They
 // reject competing pins and never replay previous Dapta or voice installers.
 const performanceCommit = process.env.FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT;
@@ -95,7 +104,6 @@ if (process.env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT) {
 
 // Score coverage is an independent release; installing this protection does not
 // publish credit policy revisions or run the previous Sara/financial installers.
-const scoreRangeCommit = process.env.FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT;
 if (scoreRangeCommit !== undefined) {
   const currentCommit = process.env.RAILWAY_GIT_COMMIT_SHA;
   const validCommit = value => /^[a-f0-9]{40}$/.test(value ?? "");

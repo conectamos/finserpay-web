@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { installCreditDueReminderSchema } from "../scripts/credit-due-reminders-schema.mjs";
 import { installCreditOverdueDataSchema } from "../scripts/credit-overdue-data-schema.mjs";
 import { installMoraExceptionRequestSchema } from "../scripts/mora-exception-requests-schema.mjs";
@@ -20,7 +20,7 @@ const actor={userId:5,sellerId:null,key:"analyst:5",name:"Untrusted display",cen
 const central={...actor,userId:1,key:"admin:1",central:true,admin:true,analyst:false};
 const phone="+573001234567";
 async function fixture(t,instant="2026-10-01T17:00:00Z"){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa boolean);CREATE TABLE "Usuario"(id int PRIMARY KEY,nombre text,activo boolean,"sedeId" int,"rolId" int);
     CREATE TABLE "Vendedor"(id int PRIMARY KEY);

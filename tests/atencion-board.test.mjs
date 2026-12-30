@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {createJiti} from "jiti";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -19,7 +19,7 @@ const scope={phoneNumberId:"1162059967000416",wabaId:"2148284059050848"};
 const instant="2026-10-30T15:00:00.000Z";
 function adapter(db){return {$queryRawUnsafe:async(sql,...values)=>(await db.query(sql,values)).rows,$transaction:fn=>db.transaction(tx=>fn(adapter(tx)))};}
 async function fixture(t){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id integer PRIMARY KEY,nombre text);
     CREATE TABLE "Aliado"(id integer PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id integer PRIMARY KEY,nombre text,"aliadoId" integer,activa boolean);

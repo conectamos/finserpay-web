@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import {createJiti} from "jiti";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root=path.resolve(import.meta.dirname,".."),jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const bulk=await jiti.import("../lib/atencion-bulk-close.ts"),http=await jiti.import("../lib/atencion-http.ts"),core=await jiti.import("../lib/atencion-core.ts");
@@ -14,7 +14,7 @@ const other={...admin,userId:2,key:"admin:2"},analyst={...admin,userId:5,key:"an
 const clock="2030-10-30T21:20:00.000Z",cutoff="2030-10-30T21:19:13.000Z",older="2030-10-30T20:00:00.000Z",later="2030-10-30T21:19:14.000Z";
 function database(db){return {$queryRawUnsafe:async(sql,...args)=>{const result=await db.query(sql,args);assert.ok(!result.fields.some(field=>field.dataTypeID===2278),"PrismaPg no puede deserializar columnas PostgreSQL void; las notificaciones deben devolver una columna escalar.");return result.rows;},$transaction:run=>db.transaction(tx=>run(database(tx)))};}
 async function fixture(t){
-  const db=new PGlite();t.after(()=>db.close());let current=new Date(clock);
+  const db=attentionTestDb(t);let current=new Date(clock);
   await db.exec(`CREATE TABLE "Rol"(id integer PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id integer PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id integer PRIMARY KEY,"aliadoId" integer,activa boolean);CREATE TABLE "Usuario"(id integer PRIMARY KEY,nombre text,activo boolean,"sedeId" integer,"rolId" integer);
     CREATE TABLE "Vendedor"(id integer PRIMARY KEY);CREATE TABLE "Credito"(id integer PRIMARY KEY);

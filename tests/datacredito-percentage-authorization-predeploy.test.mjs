@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,7 +12,12 @@ const env = { DATABASE_URL: "postgresql://runtime:isolated@db.example:5432/examp
 
 function isolatedPredeploy(t) {
   const dir = mkdtempSync(join(tmpdir(), "percentage-predeploy-"));
+  mkdirSync(join(dir, "movil-ai-mfin"));
   const files = {
+    "movil-ai-mfin/install-collections-live.mjs": `console.log('sara imported');
+      export async function upgradeSaraNaturalConversation() {
+        console.log('sara selected');
+      }`,
     "verify-fianza-registry-release.mjs": `console.log('claims imported');
       export async function verifyClaimsRelease(_env, _client, options) {
         if (process.env.FAIL_CLAIMS) throw Error('claims failed');
@@ -53,6 +58,7 @@ function isolatedPredeploy(t) {
   copyFileSync(new URL("../scripts/railway-predeploy.mjs", import.meta.url), filename);
   t.after(() => {
     for (const name of Object.keys(files)) unlinkSync(join(dir, name));
+    rmdirSync(join(dir, "movil-ai-mfin"));
     unlinkSync(filename);
     rmdirSync(dir);
   });
@@ -332,6 +338,9 @@ test("score range release supersedes prior exact installers and fails closed on 
     {},
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "" },
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "1".repeat(40) },
+    { FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT: "2".repeat(40),
+      FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT: "3".repeat(40),
+      FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT: "4".repeat(40) },
   ]) {
     const result = run({ ...configured, ...sara });
     assert.equal(result.status, 0, result.stderr);
@@ -344,6 +353,11 @@ test("score range release supersedes prior exact installers and fails closed on 
     { FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT: "" }, { RAILWAY_GIT_COMMIT_SHA: "2".repeat(40) },
     { FINSER_AUCO_CONTACT_PREDEPLOY_COMMIT: "bad" }, { FINSER_EARLY_REQUERY_PREDEPLOY_COMMIT: sha },
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: sha },
+    { FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT: sha },
+    { FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT: sha },
+    { FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT: sha },
+    { FINSER_SARA_RECOVERY_RELEASE_COMMIT: sha },
+    { FINSER_MOVIL_SARA_DAPTA_RELEASE_COMMIT: sha },
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: "bad" },
     { FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: " " },
     { FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT: "" },
@@ -362,6 +376,17 @@ test("score range release supersedes prior exact installers and fails closed on 
     assert.notEqual(failed.status, 0);
     assert.equal(failed.stdout.trim().split(/\r?\n/).at(-1), lastLine);
   }
+});
+
+test("a historical score pin leaves the exact Sara release in control without any financial imports", t => {
+  const run = isolatedPredeploy(t);
+  const result = run({
+    FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT: "d".repeat(40),
+    FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT: "e".repeat(40),
+    FINSER_SARA_NATURAL_CONVERSATION_RELEASE_COMMIT: sha,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), ["sara imported", "sara selected"]);
 });
 
 test("score range migration replaces only the existing protector and verifies its installed body", async () => {

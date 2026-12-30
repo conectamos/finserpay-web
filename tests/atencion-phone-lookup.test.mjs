@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import ts from "typescript";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -19,7 +19,7 @@ function adapter(db, calls) {
   return { $queryRawUnsafe: async (sql, ...values) => { calls.push({ sql, values }); return (await db.query(sql, values)).rows; }, $transaction: fn => db.transaction(tx => fn(adapter(tx, calls))) };
 }
 async function fixture(t, install = true) {
-  const db = new PGlite(); t.after(() => db.close());
+  const db = attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text);
     CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa boolean);

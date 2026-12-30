@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { creditReminderOptOutSchemaStatements, installCreditReminderOptOutSchema } from "../scripts/credit-reminder-opt-out-schema.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -13,7 +13,7 @@ const phone = "573000000001", other = "573000000002";
 const input = (extra = {}) => ({ source: "META", sourceMessageId: `wamid.fixture-${randomUUID()}`, phone, messageAt: "2026-12-17T14:59:00.000Z", ...extra });
 
 async function fixture(t) {
-  const pg = new PGlite(); t.after(() => pg.close());
+  const pg = attentionTestDb(t);
   const schema = { query: (sql, values = []) => pg.query(sql, values) };
   await installCreditReminderOptOutSchema(schema);
   const queries = [];
@@ -108,7 +108,7 @@ test("invalid evidence and unavailable storage fail closed without caching permi
   let calls = 0;
   await assert.rejects(isCreditReminderOptedOut(phone, undefined, { $queryRawUnsafe: async () => { calls++; throw new Error("Lock unavailable"); } }), /Lock unavailable/);
   assert.equal(calls, 1, "a failed fence cannot grant permission or even read eligibility");
-  const absent = new PGlite(); t.after(() => absent.close());
+  const absent = attentionTestDb(t);
   await assert.rejects(isCreditReminderOptedOut(phone, undefined, { $queryRawUnsafe: async (sql, ...params) => (await absent.query(sql, params)).rows }), { code: "42P01" });
   assert.equal(await f.read(), false); await f.record(input()); assert.equal(await f.read(), true);
 });

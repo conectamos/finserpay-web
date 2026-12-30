@@ -3,7 +3,7 @@ import {randomUUID} from "node:crypto";
 import {readFileSync} from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import {createJiti} from "jiti";
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -20,7 +20,7 @@ function native(data={}){const conversationId=data.externalConversationId||rando
 },scope,new Date(instant),{allowInbound:inbound});}
 function confirmed(job,data={}){return{source:{workspaceId:scope.workspaceId,agentId:scope.agentId,externalConversationId:job.externalConversationId,contactId:job.contactId},message:{id:job.messageId,direction:"outbound",contentType:"text",status:"delivered",text:"Respuesta artificial confirmada",sentAt:instant,...data}};}
 async function fixture(t){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec('CREATE TABLE "Usuario"(id integer PRIMARY KEY); CREATE TABLE "Sede"(id integer PRIMARY KEY); CREATE TABLE "Vendedor"(id integer PRIMARY KEY); CREATE TABLE "Credito"(id integer PRIMARY KEY); INSERT INTO "Usuario" VALUES(7)');
   await db.exec(migration);let clock=new Date(instant);const database=adapter(db),store=createAttentionDaptaEventStore(database,{scope,now:()=>clock});
   const chat=async({externalId=null,recipient=contact,binding=true,status="closed",mode="human_requested"}={})=>{

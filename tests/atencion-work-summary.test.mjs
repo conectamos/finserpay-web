@@ -4,7 +4,7 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import ts from "typescript";
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
@@ -17,7 +17,7 @@ const other={type:"attention",actor:{...analyst.actor,userId:6,key:"analyst:6"}}
 const seller={type:"seller",userId:2,userSedeId:20,sellerId:11,sedeId:20,accessSedeId:20,aliadoId:2,supervisor:false,name:"Asesor",key:"seller:2:11"};
 const ids=Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(101+i).padStart(12,"0")}`);
 async function fixture(t){
-  const db=new PGlite(),queries=[];t.after(()=>db.close());
+  const db=attentionTestDb(t),queries=[];
   await db.exec(`CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,nombre text,activo bool);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa bool);CREATE TABLE "Usuario"(id int PRIMARY KEY,nombre text,"sedeId" int,"rolId" int,activo bool);
     CREATE TABLE "Vendedor"(id int PRIMARY KEY,nombre text,activo bool,"debeCambiarPin" bool,"tipoPerfil" text);CREATE TABLE "SedeVendedor"("sedeId" int,"vendedorId" int,activo bool);

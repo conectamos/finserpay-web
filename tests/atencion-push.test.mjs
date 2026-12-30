@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const jiti = createJiti(import.meta.url, { alias: { "@": root, "server-only": path.join(root, "node_modules/next/dist/compiled/server-only/empty.js") } });
@@ -23,7 +23,7 @@ function subscription(suffix = randomUUID()) {
   return { endpoint: `https://fcm.googleapis.com/fcm/send/${suffix}`, keys: { p256dh: key.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url") } };
 }
 async function fixture(t) {
-  const db = new PGlite(); t.after(() => db.close());
+  const db = attentionTestDb(t);
   await db.exec(`
     CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text); CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,nombre text,activo bool);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa bool);

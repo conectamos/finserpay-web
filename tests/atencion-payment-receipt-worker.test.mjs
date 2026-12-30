@@ -3,7 +3,7 @@ import test from "node:test";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { installAttentionPaymentReceiptSchema } from "../scripts/atencion-payment-receipt-schema.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -15,7 +15,7 @@ const { AttentionMetaError } = await jiti.import("../lib/atencion-meta.ts");
 const scope = { phoneNumberId: "10000000001", wabaId: "20000000001" }, contactId = "573000000001";
 
 async function fixture(t, settings = {}) {
-  const pg = new PGlite(); t.after(() => pg.close()); const conversationId = randomUUID();
+  const pg = attentionTestDb(t); const conversationId = randomUUID();
   await pg.exec(`CREATE TABLE "AttentionConversation"(id uuid PRIMARY KEY,phone text,"linkedCreditId" int,version int DEFAULT 1,
       channel text DEFAULT 'whatsapp',"metaManaged" boolean DEFAULT TRUE,mode text DEFAULT 'ai',status text DEFAULT 'pending',
       "assigneeKey" text,"assigneeUserId" int,"assigneeSellerId" int,"lastContactAt" timestamptz,"closedAt" timestamptz,"updatedAt" timestamptz DEFAULT now());

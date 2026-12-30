@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 import { installMoraExceptionRequestSchema } from "../scripts/mora-exception-requests-schema.mjs";
 import { installAnalystMoraSchema } from "../scripts/analyst-mora-schema.mjs";
 import { loadReissueModule } from "./credit-approval-reissue-fixture.mjs";
@@ -28,7 +28,7 @@ const analyst = { ...central, userId: 5, key: "analyst:5", central: false, admin
 const other = { ...analyst, userId: 6, key: "analyst:6" };
 const wrap = db => ({ $queryRawUnsafe: async (sql, ...values) => (await db.query(sql, values)).rows, $transaction: fn => db.transaction(tx => fn(wrap(tx))) });
 async function fixture(t) {
-  const db = new PGlite(); t.after(() => db.close());
+  const db = attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id int PRIMARY KEY,nombre text);
     CREATE TABLE "Aliado"(id int PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id int PRIMARY KEY,nombre text,"aliadoId" int,activa boolean);

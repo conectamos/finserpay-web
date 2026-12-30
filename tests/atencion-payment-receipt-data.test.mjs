@@ -3,7 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 const root=path.resolve(import.meta.dirname,"..");
 const jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const {readAttentionPaymentReceiptData,ATTENTION_PAYMENT_RECEIPT_MAX_COUNT}=await jiti.import("../lib/atencion-payment-receipt-data.ts");
@@ -12,7 +12,7 @@ const plain=value=>JSON.parse(JSON.stringify(value));
 const phone="+573000000001",scope={phoneNumberId:"10000000001",wabaId:"20000000001",contactId:phone.slice(1)};
 
 async function fixture(t){
-  const pg=new PGlite();t.after(()=>pg.close());const conversationId=randomUUID(),messageId=randomUUID();
+  const pg=attentionTestDb(t);const conversationId=randomUUID(),messageId=randomUUID();
   await pg.exec(`CREATE TABLE "AttentionConversation"(id UUID PRIMARY KEY,phone TEXT,"linkedCreditId" INTEGER,version INTEGER DEFAULT 1,channel TEXT DEFAULT 'whatsapp',"metaManaged" BOOLEAN DEFAULT TRUE);
     CREATE TABLE "AttentionMetaBinding"(id UUID PRIMARY KEY,"conversationId" UUID,"phoneNumberId" TEXT,"wabaId" TEXT,"contactId" TEXT);
     CREATE TABLE "AttentionMessage"(id UUID PRIMARY KEY,"conversationId" UUID,"metaPhoneNumberId" TEXT,"metaWamid" TEXT,direction TEXT,"sentAt" TIMESTAMPTZ,text TEXT);

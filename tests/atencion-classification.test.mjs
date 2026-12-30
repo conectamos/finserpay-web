@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createJiti } from "jiti";
-import { PGlite } from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const jiti = createJiti(import.meta.url);
 const { attentionDocumentKey, attentionPhoneOrNull, attentionPhoneSql, resolveAttentionCreditIdentity } = await jiti.import("../lib/atencion-classification.ts");
@@ -66,8 +66,7 @@ test("estados financieros conocidos incluyen históricos; estados desconocidos q
 });
 
 test("normalización SQL y parser coinciden sin aceptar letras ni signos + internos", async t => {
-  const db = new PGlite();
-  t.after(() => db.close());
+  const db = attentionTestDb(t);
   for (const value of ["3001234567", "+57 (300) 123-4567", "\t+57 (300) 123-4567\n", "00573001234567", "003001234567", "+13001234567", "abc3001234567", "++573001234567", "57+3001234567", "300", "", null]) {
     const result = await db.query(`SELECT ${attentionPhoneSql("c")} AS phone FROM (SELECT $1::text AS "clienteTelefono") c`, [value]);
     assert.equal(result.rows[0].phone, attentionPhoneOrNull(value), String(value));

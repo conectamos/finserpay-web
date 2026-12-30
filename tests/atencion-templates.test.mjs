@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import {createJiti} from "jiti";
-import {PGlite} from "@electric-sql/pglite";
+import { attentionTestDb } from "./helpers/atencion-pglite.mjs";
 
 const root=path.resolve(import.meta.dirname,".."),jiti=createJiti(import.meta.url,{alias:{"@":root,"server-only":path.join(root,"node_modules/next/dist/compiled/server-only/empty.js")}});
 const templates=await jiti.import("../lib/atencion-meta-templates.ts"),core=await jiti.import("../lib/atencion-core.ts"),http=await jiti.import("../lib/atencion-http.ts");
@@ -25,7 +25,7 @@ const intent=(patch={})=>({requestId:randomUUID(),version:1,templateKey:definiti
 const json=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{"Content-Type":"application/json"}});
 function database(db){return {$queryRawUnsafe:async(sql,...args)=>(await db.query(sql,args)).rows,$transaction:run=>db.transaction(tx=>run(database(tx)))};}
 async function fixture(t,options={}){
-  const db=new PGlite();t.after(()=>db.close());
+  const db=attentionTestDb(t);
   await db.exec(`CREATE TABLE "Rol"(id integer PRIMARY KEY,nombre text);CREATE TABLE "Aliado"(id integer PRIMARY KEY,codigo text,activo boolean);
     CREATE TABLE "Sede"(id integer PRIMARY KEY,"aliadoId" integer,activa boolean);CREATE TABLE "Usuario"(id integer PRIMARY KEY,nombre text,activo boolean,"sedeId" integer,"rolId" integer);
     CREATE TABLE "Vendedor"(id integer PRIMARY KEY);CREATE TABLE "Credito"(id integer PRIMARY KEY);
