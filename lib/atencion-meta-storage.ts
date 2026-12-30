@@ -98,6 +98,7 @@ function timestamp(value: unknown) {
 // The transport signature authenticates Meta. Bind each interactive action
 // to the actual Sara prompt before importing its text as a customer command.
 // A co-bound business-scoped alias can reply, never establish a new binding.
+// An opaque-only contact can select its own menu, but cannot submit a phone-only Flow.
 async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversationId: string | undefined,
   message: MetaInboundMessage, attemptId: string, expectedCopies: readonly string[]) {
   if (!conversationId || message.type !== "text" || message.media || !message.replyToId ||
@@ -111,8 +112,15 @@ async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversation
     JOIN "AttentionMetaBinding" sender ON sender."conversationId"=c.id AND sender."phoneNumberId"=o."phoneNumberId"
       AND sender."wabaId"=o."wabaId" AND sender."contactId"=$6
     WHERE o.id=$1::uuid AND o."conversationId"=$2::uuid AND o."phoneNumberId"=$3 AND o."wabaId"=$4
-      AND o.wamid=$5 AND o."contactId" ~ '^573[0-9]{9}$' AND c.phone='+'||o."contactId"
-      AND (sender."contactId"=o."contactId" OR sender."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')
+      AND o.wamid=$5 AND (
+        (o."contactId" ~ '^573[0-9]{9}$' AND c.phone='+'||o."contactId"
+          AND (sender."contactId"=o."contactId" OR sender."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'))
+        OR (NOT $9::boolean AND c.phone IS NULL AND o."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'
+          AND sender."contactId"=o."contactId"
+          AND (SELECT count(*) FROM "AttentionMetaBinding" b WHERE b."conversationId"=c.id)=1
+          AND NOT EXISTS(SELECT FROM "AttentionMetaBinding" b WHERE b."phoneNumberId"=o."phoneNumberId"
+            AND b."contactId"=o."contactId" AND b."conversationId"<>c.id))
+      )
       AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
       AND o.status IN ('delivered','read') AND o."acceptedAt" IS NOT NULL AND o."sendStartedAt"<$7::timestamptz+interval '1 second'
       AND o.attachment IS NULL AND o.template IS NULL AND o.text=ANY($8::text[])

@@ -65,6 +65,21 @@ RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS 
    ELSE false END
 $p$`
 
+const phoneButtonRecipient=`x."contactId"=movil_collections_identity.phone(c.phone)`
+const opaqueButtonRecipient=`(${phoneButtonRecipient} OR (
+    c.phone IS NULL AND x."contactId"~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$' AND t.birth_extension_session IS NOT NULL
+    AND EXISTS(SELECT FROM movil_collections_identity.birth_inbound(s,rev,proof,inbound) bound
+      JOIN movil_collections_identity.birth_session b ON b.session_ref=t.birth_extension_session AND b.conversation_id=bound.conversation_id
+       AND b.scope_ref=s AND b.owner_revision=rev AND b.proof_digest=proof AND b.origin_key=bound.origin_key
+       AND b.expires_at>clock_timestamp() AND b.expires_at-b.created_at=interval '1440 hours' AND b.created_at<=bound.sent_at
+      WHERE bound.conversation_id=c.id AND bound.contact_key=x."contactId"
+        AND bound.phone_number_id=a.phone_number_id AND bound.waba_id=a.waba_id
+        AND (origin."sentAt">=b.created_at OR origin.id=b.verified_inbound_id)
+        AND NOT EXISTS(SELECT FROM movil_collections_identity.birth_session newer
+          WHERE newer.conversation_id=b.conversation_id AND newer.created_at>b.created_at))))`
+export const saraExtensionButtonParentBaseline=buttonSQL.split('$p$')[1]
+export const saraExtensionButtonParentOpaque=once(saraExtensionButtonParentBaseline,phoneButtonRecipient,opaqueButtonRecipient)
+
 export async function installSaraQuestionTopics(db) {
   const cases=categories.map(([topic,pattern])=>"WHEN msg ~ '(^| )"+pattern+"( |$)' THEN '"+topic+"'").join('\n')
   await db.query(`CREATE OR REPLACE FUNCTION ${topicHelper}(raw text) RETURNS text LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $topic$
@@ -87,7 +102,8 @@ export async function installSaraQuestionTopics(db) {
 }
 
 async function installButtonContext(db) {
-  await db.query(buttonSQL)
+  const {rows:current}=await db.query('SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure($1)',[buttonHelper+'(text,text,text,uuid)'])
+  if(current[0]?.prosrc!==saraExtensionButtonParentOpaque)await db.query(buttonSQL)
   await db.query(`REVOKE ALL ON FUNCTION ${buttonHelper}(text,text,text,uuid) FROM PUBLIC`)
   const access=await db.query(`SELECT bool_and(has_function_privilege(proowner,$1::regprocedure,'EXECUTE')) AS ok
     FROM pg_proc WHERE oid IN ($2::regprocedure,$3::regprocedure,'movil_collections_identity.source_digest(text,text,text,uuid,uuid)'::regprocedure)`,

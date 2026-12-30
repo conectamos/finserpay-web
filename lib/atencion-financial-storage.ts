@@ -216,7 +216,10 @@ async function extensionCredit(db: AttentionDb, conversation: Conversation, cred
     const match = await matchedCredits(db, conversation, true);
     return match.credits.find(row => row.id === creditId);
   }
-  if (!conversation.phone || conversation.linkedCreditId != null && conversation.linkedCreditId !== creditId) return;
+  if (conversation.linkedCreditId != null && conversation.linkedCreditId !== creditId) return;
+  // A registered additional phone still needs its telephone grant. A verified
+  // holder session instead authorizes the exact Meta contact, including opaque-only contacts.
+  if (access.kind === 'additional' && !conversation.phone) return;
   // The administrative setter/revoker takes this same credit lock first.
   const [credit] = await db.$queryRawUnsafe<Credit[]>(`SELECT ${creditColumns} FROM "Credito" c WHERE c.id=$1 FOR UPDATE OF c`, creditId);
   if (!credit) return;

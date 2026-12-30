@@ -40,7 +40,7 @@ async function install(f){
     for(const upgrade of [birth.upgradeSaraBirthyearBindings,birth.upgradeSaraIdentifiedMenu,upgradeSaraVerificationFollowup,
       birth.upgradeSaraReadContinuity,upgradeSaraReadLogout,verifySaraLookupIndexes,upgradeSaraIdentityLookup,upgradeSaraWrittenMenu,
       upgradeSaraReviewQuestions,upgradeSaraPaymentQuestions,birth.upgradeSaraExtensionGrantPriority,birth.upgradeSaraSessionExtensions,
-      upgradeSaraPaymentLinkContext])await upgrade(f.db)
+      upgradeSaraPaymentLinkContext,birth.upgradeSaraBirthyearOpaqueContacts])await upgrade(f.db)
     await f.q('COMMIT')
   }catch(error){await f.q('ROLLBACK');throw error}
   await f.db.exec(`
@@ -58,9 +58,13 @@ async function install(f){
   await installAnalystMoraSchema(f.db)
 }
 
-async function authenticate(f,days){
+async function authenticate(f,days,opaque){
   const chat=await f.chat(),document='90099000'+days,creditId=970+days
   const amount=days===1?100:100.25
+  if(opaque){
+    await f.q('UPDATE public."AttentionConversation" SET phone=NULL WHERE id=$1',[chat.conversation])
+    await f.q('UPDATE public."AttentionMetaBinding" SET "contactId"=$2 WHERE "conversationId"=$1',[chat.conversation,'CO.ExtensionFixture'+days])
+  }
   await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
     "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
     VALUES($1,$2,'ACTIVO',$3,$4,4,'QUINCENAL','2026-10-02 12:00','2026-10-02 12:00',$5,$6,'CC','1980-01-01',$3,0,0)`,
@@ -85,7 +89,8 @@ test('Sara requires the exact unexpired holder session and delivered commitment 
     await install(f)
     for(const days of [1,2]){
       await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
-      const {chat,creditId,sessionRef}=await authenticate(f,days)
+      const opaque=days===2
+      const {chat,creditId,sessionRef}=await authenticate(f,days,opaque)
       const syncs=[]
       let commits=0
       const rows=()=>f.q(`SELECT "promiseAmount"::text AS amount,"promiseDate"::text AS promised,"expiresOn"::text AS expires
@@ -175,6 +180,10 @@ test('Sara requires the exact unexpired holder session and delivered commitment 
       assert.match(await run(confirm,true),/aprobada hasta el/)
       assert.equal(commits,1)
       assert.deepEqual(syncs,[creditId])
+      if(opaque){
+        assert.deepEqual(await f.q('SELECT phone FROM public."AttentionConversation" WHERE id=$1',[chat.conversation]),[{phone:null}])
+        assert.deepEqual(await f.q('SELECT "clienteTelefono" AS phone FROM public."Credito" WHERE id=$1',[creditId]),[{phone:'300009900'+days}])
+      }
       const audit=await f.q(`SELECT metadata->>'holderSessionDigest' AS digest,metadata->>'additionalWhatsAppGrant' AS grant
         FROM public."AttentionAudit" WHERE "conversationId"=$1 AND action='EXTENSION_GRANTED'`,[chat.conversation])
       assert.deepEqual(audit,[{digest:createHash('sha256').update(JSON.stringify(sessionRef)).digest('hex'),grant:null}])

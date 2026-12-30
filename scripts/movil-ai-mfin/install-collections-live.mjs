@@ -530,6 +530,46 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
  }finally{await db.end()}
 }
 
+export function validateSaraOpaqueBirthyearRelease(env){
+ const pin=env.FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||env.FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT||
+    env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED!=='true'||env.FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED!=='true'||
+    env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED!=='true'||
+    Object.keys(env).some(name=>name!=='FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin))
+   throw fail('sara_birthyear_opaque_release');
+ validateSaraBirthyearRelease({...env,FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT:'',FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT:pin});
+}
+
+/** Upgrade the verified Meta identity route under the original live owner.
+ * No challenge, session, credit or caller grants are issued during deployment. */
+export async function upgradeSaraOpaqueBirthyearRelease(env=process.env){
+ validateSaraOpaqueBirthyearRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_birthyear_opaque',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");await db.query('SET LOCAL jit=off');
+    await verifyVoiceOwnerRetryBoundary(db);
+    const birthyear=await import('./sara-birthyear-auth.mjs');
+    await birthyear.upgradeSaraBirthyearOpaqueContacts(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:'active'});
+    await (await import('./sara-dapta-dialogue.mjs')).verifySaraDaptaDialogue(db,{access:'active'});
+    await verifyVoiceOwnerRetryBoundary(db);
+   });
+  });
+  console.log('sara birthyear opaque Meta binding verified');
+ }finally{await db.end()}
+}
+
 export function validateSaraPayoffContextRelease(env){
  const pin=env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT;
  if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||

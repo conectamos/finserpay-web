@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto'
+import {saraExtensionButtonParentBaseline,saraExtensionButtonParentOpaque} from './sara-question-topics.mjs'
 
 const identity='movil_collections_identity'
 const live='movil_collections_live'
@@ -9,6 +10,7 @@ const bundleSignature=identity+'.read_bundle(text,text,text,uuid,uuid)'
 const reserveSignature=live+'.reserve(text,text,text,uuid,integer,text,text,text,text,text,text)'
 const startSignature=live+'.start_send(text,text,text,uuid,uuid)'
 const advanceSignature=live+'.advance_birth_challenge(text,text,text,uuid)'
+const extensionButtonSignature=live+'.extension_button_parent(text,text,text,uuid)'
 const hash=value=>createHash('sha256').update(value).digest('hex')
 const quote=value=>"'"+value.replaceAll("'","''")+"'"
 export const birthYearCopy=Object.freeze({
@@ -360,6 +362,11 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
     if(!manifest.functions[extensionAuthorization])throw Error('Missing Sara payment turn prerequisites')
     managedHelpers.push(paymentTurn)
   }
+  if(manifest?.functions?.[extensionButtonSignature]){
+    if(!manifest.functions[extensionAuthorization]||manifest.functions[extensionButtonSignature].sha!==hash(saraExtensionButtonParentOpaque))
+      throw Error('Sara opaque extension button manifest drift')
+    managedHelpers.push(extensionButtonSignature)
+  }
   const actual=await manifestBody(db,[...managedHelpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature])
   const canonical=value=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort().map(([k,v])=>[k,canonical(v)])):value
   if(!manifest||manifest.active!==(access==='active')||JSON.stringify(canonical(manifest.functions))!==JSON.stringify(canonical(actual)))throw Error('Birth-year manifest drift')
@@ -382,9 +389,9 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
 }
 
 // The verified Meta ingestion path can store a phone and a business-scoped
-// alias on one chat. An alias must never become an authentication principal.
-// Require one canonical phone and at most one co-bound alias. Never infer a
-// phone from the alias, combine chats, or let a new key reset the attempt cap.
+// alias on one chat. Keep the canonical phone when both are present. A chat
+// without a phone can use its unique verified Meta contact as its own origin.
+// A contact is never evidence of credit holder identity on its own.
 const oldPhoneGuard=`AND (SELECT count(*) FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id AND x."phoneNumberId"=a.phone_number_id AND x."wabaId"=a.waba_id)=1
  AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE x."phoneNumberId"=a.phone_number_id AND x."contactId"=b."contactId" AND x."conversationId"<>c.id)`
 const verifiedPhoneGuard=`AND (SELECT count(*) BETWEEN 1 AND 2
@@ -397,25 +404,78 @@ const verifiedPhoneGuard=`AND (SELECT count(*) BETWEEN 1 AND 2
    JOIN public."AttentionMetaBinding" other_binding ON other_binding."phoneNumberId"=a.phone_number_id
      AND other_binding."contactId"=own_binding."contactId"
    WHERE own_binding."conversationId"=c.id AND other_binding."conversationId" IS DISTINCT FROM c.id)`
+const birthInboundSignature=identity+'.birth_inbound(text,text,text,uuid)'
+const legacyBirthInbound=statements.find(sql=>sql.startsWith('CREATE FUNCTION '+identity+'.birth_inbound(')).split('$body$')[1]
+const phoneBirthInbound=once(legacyBirthInbound,oldPhoneGuard,verifiedPhoneGuard)
+const opaqueContact=`c.phone IS NULL AND b."contactId"~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'`
+const opaqueRecipientBirthInbound=once(once(phoneBirthInbound,
+  `AND b."contactId"~'^573[0-9]{9}$'`,
+  `AND (b."contactId"~'^573[0-9]{9}$' OR (${opaqueContact}))`),
+  `${identity}.birth_enabled() AND ${identity}.phone(c.phone)=b."contactId"`,
+  `${identity}.birth_enabled() AND (${identity}.phone(c.phone)=b."contactId" OR (${opaqueContact}))`)
+const opaqueBirthInbound=once(opaqueRecipientBirthInbound,`count(*) BETWEEN 1 AND 2`,
+  `(count(*)=1 OR (c.phone IS NOT NULL AND count(*)=2))`)
+const phoneBundleContact=`\n     AND k.contact_key~'^573[0-9]{9}$' AND ${identity}.phone(c.phone)=k.contact_key`
+const opaqueBundleContact=`\n     AND ((k.contact_key~'^573[0-9]{9}$' AND ${identity}.phone(c.phone)=k.contact_key)
+     OR (c.phone IS NULL AND k.contact_key~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'
+       AND year_session.session_ref IS NOT NULL AND year_session.credit_id IS NOT NULL
+       AND EXISTS(SELECT FROM public."AttentionMetaBinding" opaque_binding
+         WHERE opaque_binding."conversationId"=k.conversation_id AND opaque_binding."phoneNumberId"=a.phone_number_id
+         AND opaque_binding."wabaId"=a.waba_id AND opaque_binding."contactId"=k.contact_key)))`
 
 // Only the release transaction can change this function. No new grants,
 // sessions, verification events or outbound messages are created here.
 export async function upgradeSaraBirthyearBindings(db){
-  const signature=identity+'.birth_inbound(text,text,text,uuid)'
   const {rows:[manifest]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton FOR UPDATE`)
   if(!manifest?.active)throw Error('Birth-year binding update requires the active manifest')
   await verifySaraBirthyearAuth(db,{access:'active'})
-  const legacy=statements.find(sql=>sql.startsWith('CREATE FUNCTION '+identity+'.birth_inbound(')).split('$body$')[1]
-  const updated=once(legacy,oldPhoneGuard,verifiedPhoneGuard)
+  const signature=birthInboundSignature
   const current=await definition(db,signature)
   if(current.authority.definer||current.authority.volatility!=='s'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Birth-year binding metadata drift')
-  if(current.body===updated)return true
-  if(current.body!==legacy)throw Error('Unknown birth-year phone binding')
-  const change=await replaceDefinition(db,signature,body=>once(body,legacy,updated))
+  if(current.body===phoneBirthInbound||current.body===opaqueBirthInbound)return true
+  if(current.body!==legacyBirthInbound)throw Error('Unknown birth-year phone binding')
+  const change=await replaceDefinition(db,signature,body=>once(body,legacyBirthInbound,phoneBirthInbound))
   const {rows}=await db.query(`UPDATE ${identity}.birth_manifest
     SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
     WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,hash(change.next.body),hash(change.prior.body)])
   if(rows.length!==1)throw Error('Birth-year binding manifest changed')
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
+// Permit the existing year challenge and its verified read bundle for a
+// unique opaque-only recipient. The ordinary phone-only lookup remains
+// unchanged for anyone without a verified year session.
+export async function upgradeSaraBirthyearOpaqueContacts(db){
+  const signature=birthInboundSignature
+  const {rows:[manifest]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton FOR UPDATE`)
+  if(!manifest?.active)throw Error('Birth-year opaque update requires the active manifest')
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  const current=await definition(db,signature)
+  if(current.authority.definer||current.authority.volatility!=='s'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Birth-year binding metadata drift')
+  const bundle=await definition(db,bundleSignature)
+  const bundleInstalled=bundle.body.split(opaqueBundleContact).length===2
+  const {rows:[details]}=await db.query(`SELECT functions FROM ${identity}.birth_manifest WHERE singleton AND active`)
+  if(!details?.functions?.[extensionAuthorization]||!details.functions[extensionParent])throw Error('Sara opaque binding requires session extensions')
+  const button=await definition(db,extensionButtonSignature)
+  if(!button.authority.definer||button.authority.volatility!=='s'||button.authority.config!=='{search_path=pg_catalog}')throw Error('Sara extension button metadata drift')
+  const buttonInstalled=button.body===saraExtensionButtonParentOpaque
+  if(current.body===opaqueBirthInbound&&bundleInstalled&&buttonInstalled&&details.functions[extensionButtonSignature])return true
+  if(current.body!==phoneBirthInbound||bundleInstalled||buttonInstalled||details.functions[extensionButtonSignature]||button.body!==saraExtensionButtonParentBaseline||bundle.body.split(phoneBundleContact).length!==2||
+     !bundle.body.includes(`LEFT JOIN LATERAL ${identity}.birth_active_context(s,rev,proof,inbound) year_session ON true`))
+     throw Error('Unknown birth-year opaque binding baseline')
+  const changes=[[signature,await replaceDefinition(db,signature,body=>once(body,phoneBirthInbound,opaqueBirthInbound))],
+    [bundleSignature,await replaceDefinition(db,bundleSignature,body=>once(body,phoneBundleContact,opaqueBundleContact))]]
+  for(const [changed,change] of changes){
+    const {rows}=await db.query(`UPDATE ${identity}.birth_manifest
+      SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+      WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[changed,hash(change.next.body),hash(change.prior.body)])
+    if(rows.length!==1)throw Error('Birth-year opaque manifest changed')
+  }
+  await replaceDefinition(db,extensionButtonSignature,body=>once(body,saraExtensionButtonParentBaseline,saraExtensionButtonParentOpaque))
+  const {rows}=await db.query(`UPDATE ${identity}.birth_manifest SET functions=functions||$1::jsonb
+    WHERE singleton AND active AND NOT (functions ? $2) RETURNING singleton`,
+    [JSON.stringify(await manifestBody(db,[extensionButtonSignature])),extensionButtonSignature])
+  if(rows.length!==1)throw Error('Sara opaque extension button manifest changed')
   return verifySaraBirthyearAuth(db,{access:'active'})
 }
 

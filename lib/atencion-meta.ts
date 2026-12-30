@@ -224,6 +224,7 @@ export function saraMenuChoice(payload:unknown,text:unknown) {
 }
 // Separate from the retired financing-data lab. The token associates a
 // response with an outbound attempt. It never authorizes a financial read.
+// Keep the approved Flow phone-scoped. Opaque contacts use the typed-year prompt.
 function saraYearFlow(env:Env,recipient:string){
   const id=env.FINSER_SARA_YEAR_FLOW_ID,secret=env.WHATSAPP_ATTENTION_APP_SECRET;
   if(env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED!=="true"||env.FINSER_SARA_YEAR_FLOW_ENABLED!=="true"||

@@ -1,3 +1,14 @@
+// Update only the existing identity boundary for a verified opaque Meta contact.
+const opaqueBirthyearCommit=process.env.FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT;
+if(opaqueBirthyearCommit&&opaqueBirthyearCommit===process.env.RAILWAY_GIT_COMMIT_SHA){
+  if(!/^[a-f0-9]{40}$/.test(opaqueBirthyearCommit)||Object.entries(process.env).some(([name,value])=>
+    name!=='FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT'&&name.startsWith('FINSER_')&&name.endsWith('_COMMIT')&&value===opaqueBirthyearCommit))
+    throw Error('FINSER_SARA_BIRTHYEAR_OPAQUE_COMPETING_RELEASE');
+  const {upgradeSaraOpaqueBirthyearRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraOpaqueBirthyearRelease(process.env);
+  process.exit(0);
+}
+
 // Dialogue adds restricted runtime functions in two phases of one exact release.
 const dialogueCommit = process.env.FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT;
 if (dialogueCommit && dialogueCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {
@@ -165,6 +176,7 @@ if (scoreRangeCommit !== undefined) {
 }
 
 // Natural-language and commercial handoff are a separate exact release.
+if(opaqueBirthyearCommit)throw Error('FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_MISMATCH');
 if (dialogueCommit) {
   throw new Error('FINSER_SARA_DAPTA_DIALOGUE_RELEASE_MISMATCH');
 }

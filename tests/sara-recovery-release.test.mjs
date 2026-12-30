@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease, validateSaraOpaqueBirthyearRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -146,4 +146,21 @@ test("Dapta dialogue has two phases on the exact revision and preserves active c
     {FINSER_MOVIL_SARA_MODEL_ENABLED:"true"},
     {WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"false"},
   ])assert.throws(()=>validateSaraDaptaDialogueRelease({...config,...change}));
+});
+
+test("opaque Meta contact release requires current active identity and dialogue with no competing pin",()=>{
+  const {FINSER_SARA_RECOVERY_RELEASE_COMMIT:_old,...base}=approved;
+  const cfg={...base,FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT:exact,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:'false',
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_MODEL_ENABLED:'false'};
+  assert.doesNotThrow(()=>validateSaraOpaqueBirthyearRelease(cfg));
+  for(const changes of [
+    {FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT:exact},
+    {FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'false'},
+    {FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'false'},
+    {FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'false'},
+    {WHATSAPP_ATTENTION_SEND_ENABLED:'false'}
+  ])assert.throws(()=>validateSaraOpaqueBirthyearRelease({...cfg,...changes}));
 });
