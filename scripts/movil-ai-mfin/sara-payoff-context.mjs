@@ -129,6 +129,46 @@ async function patch(db,signature,transform){
   if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara payoff authority changed')
   return {signature,prior,next}
 }
+// Typed menu labels lack a Meta list id. Classify the words at the same
+// boundary as other account questions, preserving the original CRM message.
+// Never treat these words as consent, payment confirmation or authentication.
+const writtenPayoff='^((hola|buenas|buenos dias|buenas tardes|buenas noches) (sara )?)?((quiero|quisiera|deseo|necesito|voy a|como puedo|como hago para|cuanto (es |necesito |debo |debo pagar |tengo que pagar |me falta )?para) )?recoger (la |mi |toda la |toda mi )?deuda( pendiente| total| completa)?( hoy)?( por favor| porfa| gracias)?$'
+const writtenLabel=column=>"translate("+column+",'ÁÉÍÓÚÜ','aeiouu')"
+const typedAliases=[
+  [support,"WHEN message IN ('liquidar deuda','extension fecha de pago')",
+    "WHEN "+writtenLabel('message')+" ~ "+quote(writtenPayoff)+" OR message IN ('cuotas pendientes','historial de pagos') THEN 'balance' "+
+    "WHEN "+writtenLabel('message')+" IN ('descargar ultimo recibo','descargar ultimo recibo de pago') THEN 'receipt' "],
+  [topic,"WHEN msg~"+quote(direct)+" THEN 'payoff'",
+    "WHEN "+writtenLabel('msg')+" ~ "+quote(writtenPayoff)+" THEN 'payoff' "+
+    "WHEN msg='cuotas pendientes' THEN 'installment-count' WHEN msg='historial de pagos' THEN 'payment-history' "],
+]
+
+// Called inside the release transaction under the owner lock. Reject a
+// partial upgrade and require both original immutable classifiers.
+export async function upgradeSaraWrittenMenu(db){
+  const states=[]
+  for(const [signature,anchor,alias] of typedAliases){
+    const {body,authority}=await definition(db,signature)
+    if(authority.definer||authority.volatility!=='i'||authority.config!=='{search_path=pg_catalog}'||
+      body.split(anchor).length!==2||!body.includes(direct))throw Error('Sara written menu baseline changed')
+    const installed=body.includes(alias+anchor)
+    if(body.split(writtenPayoff).length!==(installed?2:1))throw Error('Unexpected Sara written menu alias')
+    states.push(installed)
+  }
+  if(states[0]!==states[1])throw Error('Partial Sara written menu upgrade')
+  if(!states[0])for(const [signature,anchor,alias] of typedAliases)
+    await patch(db,signature,body=>exactly(body,anchor,alias+anchor))
+  const {rows}=await db.query(`SELECT bool_and(
+    ${live}.support_intent(label) IS NOT DISTINCT FROM intent AND
+    (kind IS NULL OR ${live}.account_question_topic(label) IS NOT DISTINCT FROM kind)
+  ) AS ok FROM (VALUES ('RECOGER DEUDA','balance','payoff'),
+     ('LIQUIDAR DEUDA','balance','payoff'),('CUOTAS PENDIENTES','balance','installment-count'),
+     ('HISTORIAL DE PAGOS','balance','payment-history'),('DESCARGAR ÚLTIMO RECIBO','receipt',NULL)
+  ) AS checks(label,intent,kind)`)
+  if(rows[0]?.ok!==true)throw Error('Sara written menu routing mismatch')
+  return true
+}
+
 export async function upgradeSaraPayoffContextBindings(db){
   const signature=context+'(text,text,text,uuid)'
   const prior=await definition(db,signature)

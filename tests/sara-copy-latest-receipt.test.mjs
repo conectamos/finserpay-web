@@ -10,6 +10,7 @@ import {upgradeSaraVerificationFollowup} from '../scripts/movil-ai-mfin/sara-ver
 import {upgradeSaraReadLogout} from '../scripts/movil-ai-mfin/sara-read-logout.mjs'
 import {ensureSaraLookupIndexes} from '../scripts/movil-ai-mfin/sara-lookup-indexes.mjs'
 import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-lookup.mjs'
+import {upgradeSaraWrittenMenu} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 
 // Share the signed resident fixture without registering the unrelated context suite.
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
@@ -31,7 +32,7 @@ const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
 const plural='Envíame los últimos 3 recibos'
 const singleCaption='Comprobante del pago registrado en FINSER PAY.'
 
-test('COPIA DE RECIBO replaces an earlier plural request, including when the document arrives afterwards',{timeout:180000},async()=>{
+test('COPIA DE RECIBO and typed DESCARGAR ÚLTIMO RECIBO replace a plural request before or after identification',{timeout:180000},async()=>{
   const title='DESCARGAR ÚLTIMO RECIBO'
   const attempt='8d52ce1f-c9b2-46d9-89f9-120847ab2499'
   const command=saraMenuChoice('sara-v2.'+attempt+'.'+SARA_MENU_CHOICES.indexOf(title),title)?.command
@@ -48,11 +49,13 @@ test('COPIA DE RECIBO replaces an earlier plural request, including when the doc
       await upgradeSaraReadContinuity(f.db)
       await upgradeSaraReadLogout(f.db)
       await upgradeSaraIdentityLookup(f.db)
+      await upgradeSaraWrittenMenu(f.db)
       await f.q('COMMIT')
     }catch(error){await f.q('ROLLBACK');throw error}
     const due=new Date(Date.now()+14*86400000).toISOString().slice(0,10)
     const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
-    for(const [index,identified] of [true,false].entries()){
+    const requests=[command,title,title+' DE PAGO'].flatMap(text=>[true,false].map(identified=>({text,identified})))
+    for(const [index,{text,identified}] of requests.entries()){
       await renew()
       const id=981+index,cc='90086100'+index,chat=await f.chat()
       await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
@@ -67,7 +70,12 @@ test('COPIA DE RECIBO replaces an earlier plural request, including when the doc
       const earlier=await f.bundle(prior)
       if(identified)assert.equal(earlier.receiptLimit,3)
       else assert.equal(earlier,null)
-      const selected=await chat.input(command,menu)
+      // Plain text has no list id or quoted prompt. It must override the
+      // earlier batch just as a verified menu command would.
+      const selected=await chat.input(text,text===command?menu:null)
+      const [original]=await f.q(`SELECT text,"replyToWamid",movil_collections_live.support_intent(text) AS intent,
+        movil_collections_live.wants_recent_receipts(text) AS batch FROM public."AttentionMessage" WHERE id=$1`,[selected])
+      assert.deepEqual(original,{text,replyToWamid:text===command?menu??null:null,intent:'receipt',batch:false})
       let current=selected
       if(!identified){
         const row=await f.candidate(selected)

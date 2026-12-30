@@ -508,6 +508,7 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
      await (await import('./sara-read-logout.mjs')).upgradeSaraReadLogout(db);
      await (await import('./sara-lookup-indexes.mjs')).verifySaraLookupIndexes(db);
      await (await import('./sara-identity-lookup.mjs')).upgradeSaraIdentityLookup(db);
+     await (await import('./sara-payoff-context.mjs')).upgradeSaraWrittenMenu(db);
      await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:'active'});
     }
     await birthyear.verifySaraBirthyearAuth(db,{access:activate?'active':'dormant'});
