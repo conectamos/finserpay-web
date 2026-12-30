@@ -14,7 +14,7 @@ const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-
 const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts')
-const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,saraMenuDocument,saraVerifiedServiceCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 
 const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-FIXTURE-0001',proofDigest:'a'.repeat(64)}
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
@@ -60,6 +60,26 @@ test('birth-year session is an exact one-credit read-only projection and cannot 
  assert.equal(collectionsAccountSummary(good.context.source.creditos,'session',null),null)
  assert.equal(collectionsAccountSummary([...good.context.source.creditos,...good.context.source.creditos],'session','balance'),null)
  assert.doesNotMatch(collectionsAccountSummary(good.context.source.creditos,'session','payment-history'),/te envío|recibo/i)
+})
+
+test('identified-menu and verified-service copies are accepted only with the identity feature and the exact public action shape',async()=>{
+  for(const [kind,copy] of [['request-document',saraMenuDocument],...saraVerifiedServiceCopies.map(copy=>['clarification',copy])]){
+    const accepted={...native(date,copy),action_kind:kind}
+    for(const [enabled,row,allowed] of [
+      [true,accepted,true],
+      [false,accepted,false],
+      [true,{...accepted,action_kind:kind==='clarification'?'request-document':'clarification'},false],
+      [true,{...accepted,source_digest:sourceDigest},false],
+      [true,{...accepted,document_digest:sourceDigest},false],
+      [true,{...accepted,reply_text:copy+' '},false]
+    ]){
+      const executor=createCollectionsLiveExecutor({enabled:true,birthyearEnabled:enabled,daptaEnabled:true,daptaContextEnabled:true,
+        source:{observe:async()=>[row]},provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>date})
+      const result=await executor.observe(owner)
+      assert.equal(result.status,allowed?'observed':'blocked',kind+' / '+copy)
+      if(allowed)assert.equal(result.turns[0].decision.message,copy)
+    }
+  }
 })
 
 test('identity SQL gate and public challenge copies are fixed, and Dapta never receives these turns',async()=>{
@@ -148,4 +168,111 @@ test('resident advances gated challenge and reobserves before reading the verifi
   }
   assert.equal(transport.mock.callCount(),0)
  }finally{transport.mock.restore()}
+})
+
+test('resident reobserves a verified birth-year service turn and accepts only its approved public service result',async t=>{
+  const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
+  const ca=new X509Certificate(pem),now=new Date(Date.parse(ca.validFrom)+10_000)
+  const workerRole='movil_collections_live_worker',identityRole='movil_collections_identity_reader'
+  const live='FINSER_MOVIL_COLLECTIONS_LIVE_',identity='FINSER_MOVIL_COLLECTIONS_IDENTITY_'
+  const password=Buffer.alloc(32,5).toString('base64url')
+  const settings={
+    [live+'ENABLED']:'true',[live+'RESIDENT_ENABLED']:'true',[live+'DISPATCHER']:'finser-resident',[live+'PUBLIC_ONLY']:'false',[live+'FINANCIAL_ENABLED']:'true',
+    [live+'SARA_EXTENSIONS_ENABLED']:'true',[live+'SCOPE_REF']:owner.scopeRef,[live+'PG_ROLE']:workerRole,
+    [live+'DATABASE_URL']:`postgresql://${workerRole}:${password}@postgres.railway.internal/railway`,[live+'PG_CA_PEM']:pem,[live+'PG_CA_SHA256']:ca.fingerprint256,
+    [live+'REQUEST_KEY_ID']:'request-fixture',[live+'REQUEST_KEY_HEX']:Buffer.alloc(32,1).toString('hex'),[live+'RESPONSE_KEY_ID']:'response-fixture',[live+'RESPONSE_KEY_HEX']:Buffer.alloc(32,2).toString('hex'),[live+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),
+    [identity+'ENABLED']:'true',[identity+'APPROVED']:'true',[identity+'PG_ROLE']:identityRole,[identity+'SCOPE_REF']:owner.scopeRef,
+    [identity+'DATABASE_URL']:`postgresql://${identityRole}:${password}@postgres.railway.internal/railway`,[identity+'PG_CA_PEM']:pem,[identity+'PG_CA_SHA256']:ca.fingerprint256,
+    WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',
+    FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'500',
+    FINSER_MOVIL_SARA_DAPTA_FLOW_URL:'https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion?x-api-key=Il1GJ-'+'A'.repeat(38)
+  }
+  const unexpected='Saldo privado no validado $999999'
+  const cases=[
+    ...saraVerifiedServiceCopies.map(copy=>({transition:'verified',copy,allowed:true})),
+    {transition:'verified',copy:saraBirthyearRetry,allowed:false},
+    {transition:'verified',copy:saraCreditLookupUnverified,allowed:false},
+    {transition:'verified',copy:unexpected,allowed:false},
+    {transition:'retry',copy:saraVerifiedServiceCopies[0],allowed:false},
+    {transition:'blocked',copy:saraVerifiedServiceCopies[1],allowed:false},
+    {transition:'ask-year',copy:saraVerifiedServiceCopies[2],allowed:false},
+  ]
+  const transport=t.mock.method(globalThis,'fetch',async()=>{assert.fail('The identity and verified service paths must never call Dapta or another provider')})
+  try{
+    for(const scenario of cases){
+      const events=[],posts=[]
+      let transitioned=false,status=null,reserved=null
+      const row=()=>native(now,transitioned?scenario.copy:saraBirthyearRetry,id(10))
+      const runtime=createCollectionsLiveRuntime(settings,()=>({
+        async verifyConnection(){events.push('provider-verify')},
+        async sendText(input,beforePost){
+          assert.equal(transitioned,true)
+          await beforePost()
+          posts.push(input.text)
+          return {providerMessageId:'wamid.birthyear-service',recipient:input.recipient}
+        }
+      }),config=>({async connect(){
+        const role=config.user??workerRole
+        return {async query(sql,params=[]){
+          if(sql.startsWith('SELECT session_user'))return {rows:[roleRow(role)]}
+          if(sql.includes('set_config'))return {rows:[]}
+          if(sql.startsWith('SELECT * FROM movil_collections_live.resident_admit'))return {rows:[{owner_revision:owner.ownerRevision,proof_digest:owner.proofDigest}]}
+          if(sql.startsWith('SELECT * FROM movil_collections_live.observe')){
+            events.push(transitioned?'observe-after':'observe-before')
+            return {rows:status?[]:[row()]}
+          }
+          if(sql.startsWith('SELECT action FROM movil_collections_live.advance_birth_challenge')){
+            assert.equal(role,workerRole)
+            assert.deepEqual(params,[...Object.values(owner),id(10)])
+            events.push('advance')
+            transitioned=true
+            return {rows:[{action:scenario.transition}]}
+          }
+          if(sql.startsWith('SELECT movil_collections_identity.read_bundle'))assert.fail('A public service result must not read a financial bundle')
+          if(sql.startsWith('SELECT * FROM movil_collections_live.reserve')){
+            assert.equal(scenario.allowed,true,'unexpected service result must not reserve')
+            assert.equal(transitioned,true)
+            assert.deepEqual(params.slice(7),['clarification',scenario.copy,null,null])
+            assert.equal(reserved,null)
+            events.push('reserve')
+            reserved={kind:params[7],text:params[8]}
+            return {rows:[{result:'reserved',outbox_id:id(5),lease_token:id(6),contact_key:'573000000000',inbound_at:row().inbound_at,inbound_wamid:'wamid.demo',reply_text:reserved.text}]}
+          }
+          if(sql.startsWith('SELECT movil_collections_live.start_send')){
+            assert.ok(reserved)
+            events.push('start')
+            return {rows:[{started:true}]}
+          }
+          if(sql.startsWith('SELECT movil_collections_live.finish_send')){
+            events.push('finish')
+            status='accepted'
+            return {rows:[{state:status}]}
+          }
+          if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:id(10),conversation_id:id(2),outbox_id:id(5),expected_version:1,received_at:row().inbound_at,action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]}
+          if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+          assert.fail('Unexpected database statement')
+        },release(){}}
+      }}),()=>now)
+      const result=await runtime.tick()
+      assert.ok(events.includes('advance'),scenario.copy)
+      assert.ok(events.indexOf('advance')<events.indexOf('observe-after'),scenario.copy)
+      if(scenario.allowed){
+        assert.deepEqual(result,{observed:1,accepted:1,held:0})
+        assert.deepEqual(posts,['*Sara · FINSER PAY:*\n'+scenario.copy])
+        assert.ok(events.indexOf('observe-after')<events.indexOf('reserve'))
+        assert.ok(events.indexOf('reserve')<events.indexOf('start'))
+        assert.ok(events.indexOf('start')<events.indexOf('finish'))
+        assert.equal(events.filter(event=>event==='advance').length,1)
+        assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
+        assert.equal(posts.length,1,'one accepted turn must not be dispatched again')
+      }else{
+        assert.equal(result.accepted,0)
+        assert.equal(result.observed,0,'an answer outside this transition must not reach the executor batch')
+        assert.deepEqual(posts,[])
+        assert.ok(!events.includes('reserve')&&!events.includes('provider-verify')&&!events.includes('start'))
+      }
+    }
+    assert.equal(transport.mock.callCount(),0)
+  }finally{transport.mock.restore()}
 })

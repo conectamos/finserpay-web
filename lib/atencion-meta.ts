@@ -2,7 +2,7 @@ import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
-import { saraNaturalGreetings, saraBirthyearOffer } from "./integraciones/movil-ai/collections-live/public-copy";
+import { saraBirthyearOffer, saraIdentifiedMenu } from "./integraciones/movil-ai/collections-live/public-copy";
 import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
 import saraEconomicCatalog from "./integraciones/movil-ai/collections-live/sara-economic-copy.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -687,14 +687,15 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         type:"reply",reply:{id:"sara-holder."+input.attemptId+".0",title:"VALIDAR IDENTIDAD"}
       }]}}},beforeSend);
     }
-    const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
-    const extensionLabels=saraExtensionLabels(menuBody);
-    if(!extensionLabels.length&&(menuBody.includes("Ya revisé tu información")||menuBody.includes("Cuéntame, ¿qué necesitas")||
-      (saraNaturalGreetings as readonly string[]).includes(menuBody))){
+    // Only the exact native reply for an identified credit opens the list.
+    // Ordinary greetings, clarification and unverified lookups remain text.
+    if(body===saraIdentifiedMenu){
       return send(input,{type:"interactive",interactive:{type:"list",body:{text},action:{
         button:"Ver opciones",sections:[{rows:SARA_MENU_CHOICES.map((title,index)=>({id:"sara."+input.attemptId+"."+index,title}))}]
       }}},beforeSend);
     }
+    const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
+    const extensionLabels=saraExtensionLabels(menuBody);
     const labels=extensionLabels.length?extensionLabels:menuBody.includes("elige Pagar cuota")?["Pagar cuota","Cambiar cédula"]:[];
     if(!labels.length)return sendText(input,beforeSend);
     // The receiver verifies the prior delivered terms, inbound context and current credit under lock.

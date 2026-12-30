@@ -31,6 +31,13 @@ export const saraGeneralExtension = 'Las prórrogas de FINSER PAY son de uno o d
 export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos días desde la fecha original de vencimiento, si tu crédito aplica. El máximo son dos días. ¿Quieres revisar esa opción?'
 
 export const saraPublicMenu = 'Ya tengo la cédula que compartiste. Puedes pagar o revisar las opciones de autogestión.'
+export const saraIdentifiedMenu = '¡Listo! ¿Qué quieres revisar de tu crédito?'
+export const saraMenuDocument = 'Para revisar tu crédito, compárteme la cédula del titular, sin puntos ni espacios.'
+export const saraVerifiedServiceCopies:readonly string[] = [
+  saraIdentifiedMenu,
+  'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',
+  'Ya puedes consultar tu crédito. Para cambiar la fecha de pago, usa el WhatsApp principal o uno autorizado para prórrogas.',
+]
 
 export const saraPublicContinue = 'Puedo orientarte con los pagos y las prórrogas. Para consultar un crédito o aplicar una prórroga necesito una autorización vigente del titular. Los recibos se envían al WhatsApp principal.'
 

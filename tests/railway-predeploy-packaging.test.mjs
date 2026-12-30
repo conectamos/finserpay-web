@@ -94,6 +94,7 @@ test("Sofía's commercial routing migration and approved copy are included in th
 test("Sara's birthyear verification migration is included in the runner", () => {
   const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-birthyear-auth.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-menu-principal-memory.mjs"), true);
 });
 
 test("Sara's payoff context release is included in the runner", () => {

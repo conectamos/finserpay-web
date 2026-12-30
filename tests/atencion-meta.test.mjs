@@ -828,10 +828,11 @@ test("tipos habituales de audio se normalizan sin aceptar archivo incompatible",
   assert.equal(validateMetaAttentionMedia({bytes:Buffer.from("OggS synthetic OpusHead"),mimeType:"application/ogg",fileName:"audio.ogg"}).mimeType,"audio/ogg");
   assert.throws(()=>validateMetaAttentionMedia({bytes:Buffer.from("not opus"),mimeType:"application/ogg",fileName:"audio.ogg"}),{code:"INVALID_MEDIA_CONTENT"});
 });
-test("Sara sends the five requested options in a single native list with stable identifiers",async()=>{
- for(const body of ["Ya revisé tu información en FINSER PAY.","¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?"]){
+test("Sara sends the five requested options only with the exact identified-credit reply",async()=>{
+ const {saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ assert.equal(saraIdentifiedMenu,'¡Listo! ¿Qué quieres revisar de tu crédito?');
  const mock=transportMock();let claims=0;
- const text="*Sara · FINSER PAY:*\n"+body;
+ const text="*Sara · FINSER PAY:*\n"+saraIdentifiedMenu;
  await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claims++});
  const payload=JSON.parse(mock.requests[2].init.body);
  assert.equal(claims,1);assert.equal(payload.type,"interactive");
@@ -844,6 +845,30 @@ test("Sara sends the five requested options in a single native list with stable 
  assert.ok(rows.every(row=>row.title.length<=24));
  assert.equal(payload.interactive.action.buttons,undefined);
  assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith("/messages")).length,1);
+});
+
+test("a greeting, clarification, partial or unsigned identified-credit text never opens the five-option list",async()=>{
+ const {saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ const signature='*Sara · FINSER PAY:*\n';
+ for(const text of [
+   signature+'?',
+   signature+'¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',
+   signature+'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?',
+   signature+'Ya revisé tu información en FINSER PAY.',
+   signature+'¿Qué quieres revisar de tu crédito?',
+   signature+saraIdentifiedMenu+' ¡Cuéntame!',
+   signature+' '+saraIdentifiedMenu,
+   signature+saraIdentifiedMenu+'\n',
+   saraIdentifiedMenu,
+   '*Sofía · MOVIL AI:*\n'+saraIdentifiedMenu,
+   '*Sara · MOVIL AI:*\n'+saraIdentifiedMenu,
+ ]){
+   const mock=transportMock();let claims=0;
+   await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claims++});
+   const payload=JSON.parse(mock.requests[2].init.body);
+   assert.equal(claims,1);assert.equal(payload.type,'text');assert.equal(payload.text.body,text);
+   assert.equal(payload.interactive,undefined);
+   assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith('/messages')).length,1);
  }
 });
 
@@ -907,8 +932,9 @@ test("Sara renders only the offered days and the specific commitment as native W
  }
 });
 
-test("each catalog alternative retains the baseline menu and the selected text on WhatsApp",async()=>{
+test("each public conversation alternative retains the selected plain text without an identified-credit menu",async()=>{
  const catalog=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-learning-catalog.json',import.meta.url),'utf8'));
+ const economic=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-economic-copy.json',import.meta.url),'utf8'));
  const payload=async(body)=>{
    const mock=transportMock();let claims=0;
    await adapter({fetch:mock.transport}).sendSaraMenu({...input,text:'*Sara · FINSER PAY:*\n'+body},async()=>{claims++});
@@ -917,23 +943,27 @@ test("each catalog alternative retains the baseline menu and the selected text o
  };
  for(const entry of catalog){
    const baseline=await payload(entry.baseline),alternative=await payload(entry.alternative);
-   assert.equal(baseline.type,alternative.type);
-   assert.deepEqual(baseline.interactive?.action,alternative.interactive?.action);
-   assert.equal(alternative.interactive?.body?.text??alternative.text?.body,'*Sara · FINSER PAY:*\n'+entry.alternative);
+   for(const [result,body] of [[baseline,entry.baseline],[alternative,entry.alternative]]){
+     assert.equal(result.type,'text');assert.equal(result.interactive,undefined);
+     assert.equal(result.text.body,'*Sara · FINSER PAY:*\n'+body);
+   }
+ }
+ for(const entry of economic)for(const body of [...entry.baselines,...entry.variants]){
+   const result=await payload(body);
+   assert.equal(result.type,'text');assert.equal(result.interactive,undefined);
+   assert.equal(result.text.body,'*Sara · FINSER PAY:*\n'+body);
  }
 });
 
-test("all new natural greetings attach the same optional five-choice list",async()=>{
+test("all natural greetings remain plain text before identification",async()=>{
  const {saraNaturalGreetings}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
  for(const body of saraNaturalGreetings){
    const mock=transportMock();let claimed=0;
    const text='*Sara · FINSER PAY:*\n'+body;
    await adapter({fetch:mock.transport}).sendSaraMenu({...input,text},async()=>{claimed++});
    const payload=JSON.parse(mock.requests[2].init.body);
-   assert.equal(payload.type,'interactive');assert.equal(payload.interactive.type,'list');
-   assert.equal(payload.interactive.body.text,text);
-   assert.equal(payload.interactive.action.button,'Ver opciones');
-   assert.deepEqual(payload.interactive.action.sections[0].rows,SARA_MENU_CHOICES.map((title,i)=>({id:"sara."+input.attemptId+"."+i,title})));
+   assert.equal(payload.type,'text');assert.equal(payload.text.body,text);
+   assert.equal(payload.interactive,undefined);
    assert.equal(claimed,1);
  }
 });

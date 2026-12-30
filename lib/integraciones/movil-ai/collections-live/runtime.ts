@@ -3,7 +3,7 @@ import {Pool,type PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
-import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked} from './public-copy'
+import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies} from './public-copy'
 import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
@@ -229,7 +229,9 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(!expected.has(row.inbound_id))return false
         if(!challengeIds.has(row.inbound_id))return true
         const action=results.get(row.inbound_id)
-        return action==='verified'?row.action_kind==='balance':!!action&&row.action_kind==='clarification'&&row.reply_text===expectedCopies[action]
+        return action==='verified'
+          ?row.action_kind==='balance'||row.action_kind==='clarification'&&saraVerifiedServiceCopies.includes(row.reply_text)
+          :!!action&&row.action_kind==='clarification'&&row.reply_text===expectedCopies[action]
       })
     }catch{
       const candidates=new Set(challenges.map(row=>row.inbound_id))

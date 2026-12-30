@@ -429,3 +429,216 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
     }finally{await f.q('ROLLBACK')}
   }finally{await f.db.close()}
 })
+
+test('remembered alternate contact can request payoff and verify birth year with one canonical Meta phone plus a legitimate BSUID',async()=>{
+  const f=await contextFixture()
+  try{
+    const {birthYearCopy,upgradeSaraBirthyearBindings,upgradeSaraIdentifiedMenu}=await import('../scripts/movil-ai-mfin/sara-birthyear-auth.mjs')
+    const {saraCreditLookupUnverified,saraPaymentHelp}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+    const refresh=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+    const insertAlias=(customer,alias,phoneLine=line,business=waba)=>f.q(
+      'INSERT INTO public."AttentionMetaBinding"("conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4)',
+      [customer.conversation,phoneLine,business,alias])
+    const identityRows=id=>f.q('SELECT conversation_id,contact_key,origin_key FROM movil_collections_identity.birth_inbound($1,$2,$3,$4::uuid)',[...args,id])
+    const model=f.model({intent:'unknown',reply:'Entiendo, cuéntame.'})
+    async function denyProjection(id){
+      // The resident may observe a balance candidate with a null holder
+      // bundle and replaces it with the official public clarification before
+      // reserving. Reproduce that exact safe outward transition.
+      const row=(await f.worker('SELECT * FROM movil_collections_live.observe($1,$2,$3)',args)).find(item=>item.inbound_id===id)
+      assert.ok(row)
+      const source={observe:async()=>[{...row,action_kind:'clarification',reply_text:saraCreditLookupUnverified}]}
+      const result=await createCollectionsLiveExecutor({enabled:true,daptaEnabled:true,daptaContextEnabled:true,birthyearEnabled:true,source,provider:{},referenceKey:Buffer.alloc(32,4)}).observe(owner)
+      assert.equal(result.status,'observed')
+      assert.equal(result.turns[0].decision.message,saraCreditLookupUnverified)
+      return row
+    }
+    async function sendDeniedDocument(id){
+      const row=await denyProjection(id)
+      const [out]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[
+        ...args,id,row.conversation_version,'BIRTH-DENIED-'+id,'e'.repeat(64),'clarification',saraCreditLookupUnverified,null,null])
+      assert.equal(out?.result,'reserved')
+      assert.equal((await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,out.outbox_id,out.lease_token]))[0].ok,true)
+      assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,'wamid.birth.denied.'+id]))[0].state,'accepted')
+      const [record]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
+      await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[record.id])
+    }
+    const due=new Date(Date.now()+14*86400000).toISOString().slice(0,10)
+    const situations=[
+      {id:970,doc:'900851111',phone:'3007777001',alias:'CO.BirthAdded',aliasBefore:false},
+      {id:971,doc:'900851112',phone:'3007777002',alias:null,aliasBefore:false},
+      {id:972,doc:'900851113',phone:'3007777003',alias:'CO.BirthExisting',aliasBefore:true}
+    ]
+    for(const item of situations)await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
+      "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
+      VALUES($1,$2,'ACTIVO',300000,100000,3,'QUINCENAL',$3,$3,$4,$5,'CC','1980-01-01',240000,45000,15000)`,
+      [item.id,'LAB-BIRTH-'+item.id,due,item.phone,item.doc])
+    const before=await f.protectedCounts()
+    const cases=[]
+    for(const item of situations){
+      await refresh()
+      const customer=await f.chat()
+      if(item.aliasBefore)await insertAlias(customer,item.alias)
+      const ask=await customer.input('Cuántas cuotas debo')
+      const requested=await f.candidate(ask)
+      assert.equal(requested.action_kind,'request-document')
+      await f.send(ask,requested.action_kind,requested.reply_text)
+      const documentId=await customer.input(item.doc)
+      assert.equal(await f.bundle(documentId),null)
+      if(item.aliasBefore){
+        assert.deepEqual(await identityRows(documentId),[])
+        assert.equal(await f.advance(documentId),'none')
+        await sendDeniedDocument(documentId)
+      }else{
+        assert.equal(await f.advance(documentId),'offer')
+        await f.send(documentId,'clarification',birthYearCopy.offer)
+      }
+      // An already-remembered document is neither a fresh verification nor
+      // a prohibition on showing the public payment guidance.
+      if(item.alias&&!item.aliasBefore)await insertAlias(customer,item.alias)
+      const pay=await customer.input('PAGAR CUOTA')
+      assert.equal(await f.bundle(pay),null)
+      await f.send(pay,'payment-help',saraPaymentHelp)
+      const payoff=await customer.input('liquidar deuda')
+      assert.equal(await f.bundle(payoff),null)
+      const baseline=await f.candidate(payoff)
+      if(item.alias){
+        assert.deepEqual(await identityRows(payoff),[],'incumbent birth_inbound rejects the lawful extra alias')
+        assert.equal(await f.advance(payoff),'none')
+        if(baseline.action_kind==='clarification')assert.equal(baseline.reply_text,saraCreditLookupUnverified)
+        else{assert.equal(baseline.action_kind,'balance');await denyProjection(payoff)}
+      }else{
+        assert.equal((await identityRows(payoff)).length,1)
+        assert.equal(baseline.action_kind,'clarification')
+        assert.equal(baseline.reply_text,birthYearCopy.offer)
+      }
+      cases.push({item,customer,payoff,documentId})
+    }
+    // Same schema, same prior received document and same outstanding requests.
+    // No re-seeding the conversation or authorizing a different contact.
+    await f.q('BEGIN')
+    try{
+      await upgradeSaraBirthyearBindings(f.db)
+      await upgradeSaraBirthyearBindings(f.db)
+      await upgradeSaraIdentifiedMenu(f.db)
+      await upgradeSaraIdentifiedMenu(f.db)
+      await (await import('../scripts/movil-ai-mfin/install-collections-live.mjs')).verifyVoiceOwnerRetryBoundary(f.db)
+      await (await import('../scripts/movil-ai-mfin/voice-owner-retry.mjs')).verifyRetrySchema(f.db)
+      await (await import('../scripts/movil-ai-mfin/sara-economic-model.mjs')).verifySaraDaptaModel(f.db,{access:'active'})
+      await f.q('COMMIT')
+    }catch(error){await f.q('ROLLBACK');throw error}
+    await verifySaraBirthyearAuth(f.db,{access:'active'})
+    await verifySaraDaptaContext(f.db,{access:'active'})
+
+    const testRoot=fileURLToPath(new URL('..',import.meta.url))
+    const metaJiti=createJiti(import.meta.url,{alias:{'@':testRoot,'server-only':testRoot+'/node_modules/next/dist/compiled/server-only/empty.js'}})
+    const {createMetaAttentionAdapter}=await metaJiti.import('../lib/atencion-meta.ts')
+    const {unrestrictedMetaRateLimitFixture}=await import('./meta-rate-limit-legacy-fixture.mjs')
+    const {createHmac}=await import('node:crypto')
+    async function deliverButton(customer,offerId,replyWamid){
+      const [{outbox_id}]=await f.q('SELECT outbox_id FROM movil_collections_live.turn WHERE inbound_id=$1',[offerId])
+      const token='synthetic-birthyear-token',secret='synthetic-birthyear-secret',payloads=[]
+      const env={WHATSAPP_ATTENTION_ACCESS_TOKEN:token,WHATSAPP_ATTENTION_APP_SECRET:secret,WHATSAPP_ATTENTION_VERIFY_TOKEN:'synthetic-verify',
+        WHATSAPP_ATTENTION_PHONE_NUMBER_ID:line,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:waba,WHATSAPP_GRAPH_API_VERSION:'v25.0',
+        WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true'}
+      const json=body=>new Response(JSON.stringify(body),{headers:{'content-type':'application/json'}})
+      const now=Date.now()
+      const adapter=createMetaAttentionAdapter({env,now:()=>now,rateLimitGuard:unrestrictedMetaRateLimitFixture,fetch:async(url,init)=>{
+        const endpoint=new URL(url)
+        assert.equal(endpoint.origin,'https://graph.facebook.com')
+        assert.equal(init.headers.Authorization,'Bearer '+token)
+        if(endpoint.pathname===`/v25.0/${line}`)return json({id:line,display_phone_number:'+573124085562'})
+        if(endpoint.pathname.endsWith('/phone_numbers'))return json({data:[{id:line,display_phone_number:'+573124085562'}]})
+        if(endpoint.pathname.endsWith('/messages')){
+          payloads.push(JSON.parse(init.body))
+          return json({messaging_product:'whatsapp',contacts:[{input:customer.contact,wa_id:customer.contact}],messages:[{id:replyWamid}]})
+        }
+        assert.fail('Unexpected external transport')
+      }})
+      let claims=0
+      await adapter.sendSaraMenu({recipient:customer.contact,attemptId:outbox_id,cutoverConfirmed:true,lastInboundAt:new Date(now-1000).toISOString(),
+        text:'*Sara · FINSER PAY:*\n'+birthYearCopy.offer},async()=>{claims++})
+      assert.equal(claims,1)
+      assert.equal(payloads.length,1)
+      assert.equal(payloads[0].to,customer.contact)
+      assert.equal(payloads[0].type,'interactive')
+      assert.deepEqual(payloads[0].interactive.action.buttons,[{type:'reply',reply:{id:'sara-holder.'+outbox_id+'.0',title:'VALIDAR IDENTIDAD'}}])
+      const button=payloads[0].interactive.action.buttons[0].reply
+      const event={object:'whatsapp_business_account',entry:[{id:waba,changes:[{field:'messages',value:{messaging_product:'whatsapp',
+        metadata:{display_phone_number:'573124085562',phone_number_id:line},contacts:[{wa_id:customer.contact,profile:{name:'LAB'}}],
+        messages:[{id:'wamid.'+randomUUID(),from:customer.contact,timestamp:String(Math.floor(now/1000)),type:'interactive',
+          context:{id:replyWamid},interactive:{type:'button_reply',button_reply:button}}]}}]}]}
+      const raw=Buffer.from(JSON.stringify(event)),signature='sha256='+createHmac('sha256',secret).update(raw).digest('hex')
+      const parsed=adapter.parseWebhook(raw,signature).messages[0]
+      assert.equal(parsed.text,'VALIDAR IDENTIDAD')
+      assert.equal(parsed.replyToId,replyWamid)
+      return parsed
+    }
+    for(const {item,customer,payoff,documentId} of cases){
+      await refresh()
+      const identity=await identityRows(payoff)
+      assert.equal(identity.length,1)
+      assert.equal(identity[0].contact_key,customer.contact,'only the canonical phone authenticates')
+      assert.match(identity[0].origin_key,/^[a-f0-9]{64}$/)
+      const remembered=(await f.q('SELECT document_inbound_id,request_inbound_id FROM movil_collections_identity.birth_document_context($1,$2,$3,$4::uuid)',[...args,payoff]))[0]
+      assert.deepEqual(remembered,{document_inbound_id:documentId,request_inbound_id:payoff})
+      assert.equal(await f.bundle(payoff),null)
+      const candidate=await f.candidate(payoff)
+      assert.equal(candidate.reply_text,birthYearCopy.offer)
+      assert.equal(await model.prepare(owner,candidate),false,'identity offer never reaches Dapta')
+      assert.equal(await f.advance(payoff),'offer')
+      const offered=await f.send(payoff,'clarification',birthYearCopy.offer)
+      const clicked=await deliverButton(customer,payoff,offered)
+      const click=await customer.input(clicked.text,clicked.replyToId)
+      assert.equal(await f.bundle(click),null)
+      assert.equal(await model.prepare(owner,await f.candidate(click)),false)
+      assert.equal(await f.advance(click),'ask-year')
+      const yearPrompt=await f.send(click,'clarification',birthYearCopy['ask-year'])
+      const year=await customer.input('1980',yearPrompt)
+      assert.equal(await f.bundle(year),null,'a year supplied but not yet checked does not disclose the credit')
+      assert.equal(await model.prepare(owner,await f.candidate(year)),false)
+      assert.equal(await f.advance(year),'verified')
+      const native=await f.bundle(year)
+      assert.ok(native?.holderYearSessionRef)
+      assert.equal(native.supportTopic,'payoff')
+      const source=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:()=>f.bundle(year)},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,8)})
+      const verified=await source.read(owner,year,'META-BIRTH-LAB-'+item.id)
+      assert.equal(verified.status,'ready')
+      assert.equal(verified.contactAccess,'session')
+      assert.equal(verified.canExtend,false)
+      assert.equal(verified.context.source.creditos.length,1)
+      assert.equal(verified.context.source.creditos[0].capitalLiquidacion,240000)
+      const reply=collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic)
+      assert.match(reply,/Puedes terminar de pagar tu crédito hoy con/)
+      assert.doesNotMatch(reply,new RegExp(item.doc+'|'+item.phone+'|LAB-BIRTH-'+item.id+'|1980'))
+      await f.send(year,'balance',reply,native.nativeDigest)
+    }
+    const after=await f.protectedCounts()
+    assert.equal(after[0].session_count,before[0].session_count+3)
+    assert.equal(after[0].grants,before[0].grants)
+    assert.equal(after[0].payments,before[0].payments)
+    assert.equal(after[0].credit_count,before[0].credit_count)
+    assert.equal(await f.spend(),0)
+    assert.equal(f.captured.length,0)
+    // Neither a conflicting canonical phone nor a foreign line/account nor a
+    // solely opaque identity can reuse a verified financial session.
+    const verifiedCase=cases.find(item=>item.item.alias==='CO.BirthAdded'),customer=verifiedCase.customer
+    for(const [extra,phoneLine,business] of [
+      ['573000099999',line,waba],['CO.ForeignBinding','1162059967000999',waba],['CO.ForeignAccount',line,'2148284059050999']
+    ]){
+      await insertAlias(customer,extra,phoneLine,business)
+      const request=await customer.input('liquidar deuda')
+      assert.deepEqual(await identityRows(request),[])
+      assert.equal(await f.bundle(request),null)
+      assert.equal(await f.advance(request),'none')
+      await f.q('DELETE FROM public."AttentionMetaBinding" WHERE "conversationId"=$1 AND "contactId"=$2',[customer.conversation,extra])
+    }
+    await f.q('UPDATE public."AttentionConversation" SET phone=NULL WHERE id=$1',[customer.conversation])
+    await f.q('DELETE FROM public."AttentionMetaBinding" WHERE "conversationId"=$1 AND "contactId"=$2',[customer.conversation,customer.contact])
+    const opaque=await customer.input('liquidar deuda')
+    assert.deepEqual(await identityRows(opaque),[])
+    assert.equal(await f.bundle(opaque),null)
+    assert.equal(await f.advance(opaque),'none')
+    assert.deepEqual(await f.protectedCounts(),after)
+  }finally{await f.db.close()}
+})

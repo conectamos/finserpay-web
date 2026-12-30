@@ -482,7 +482,12 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
     await economic.verifySaraDaptaModel(db,{access:'active'});
     await retry.verifyRetrySchema(db);
     await birthyear.installSaraBirthyearAuth(db);
-    if(activate)await birthyear.activateSaraBirthyearAuth(db);
+    if(activate){
+     await birthyear.activateSaraBirthyearAuth(db);
+     await birthyear.upgradeSaraBirthyearBindings(db);
+     await birthyear.upgradeSaraIdentifiedMenu(db);
+     await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:'active'});
+    }
     await birthyear.verifySaraBirthyearAuth(db,{access:activate?'active':'dormant'});
     await retry.verifyRetrySchema(db);
     await economic.verifySaraDaptaModel(db,{access:'active'});

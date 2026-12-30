@@ -374,11 +374,157 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
   return true
 }
 
+// The verified Meta ingestion path can store a phone and a business-scoped
+// alias on one chat. An alias must never become an authentication principal.
+// Require one canonical phone and at most one co-bound alias. Never infer a
+// phone from the alias, combine chats, or let a new key reset the attempt cap.
+const oldPhoneGuard=`AND (SELECT count(*) FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id AND x."phoneNumberId"=a.phone_number_id AND x."wabaId"=a.waba_id)=1
+ AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE x."phoneNumberId"=a.phone_number_id AND x."contactId"=b."contactId" AND x."conversationId"<>c.id)`
+const verifiedPhoneGuard=`AND (SELECT count(*) BETWEEN 1 AND 2
+       AND count(*) FILTER (WHERE x."contactId"=b."contactId")=1
+       AND bool_and(x."phoneNumberId" IS NOT DISTINCT FROM a.phone_number_id
+        AND x."wabaId" IS NOT DISTINCT FROM a.waba_id AND x."contactId" IS NOT NULL
+        AND (x."contactId"=b."contactId" OR (c.phone='+'||b."contactId" AND x."contactId"~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')))
+      FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id)
+ AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" own_binding
+   JOIN public."AttentionMetaBinding" other_binding ON other_binding."phoneNumberId"=a.phone_number_id
+     AND other_binding."contactId"=own_binding."contactId"
+   WHERE own_binding."conversationId"=c.id AND other_binding."conversationId" IS DISTINCT FROM c.id)`
+
+// Only the release transaction can change this function. No new grants,
+// sessions, verification events or outbound messages are created here.
+export async function upgradeSaraBirthyearBindings(db){
+  const signature=identity+'.birth_inbound(text,text,text,uuid)'
+  const {rows:[manifest]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton FOR UPDATE`)
+  if(!manifest?.active)throw Error('Birth-year binding update requires the active manifest')
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  const legacy=statements.find(sql=>sql.startsWith('CREATE FUNCTION '+identity+'.birth_inbound(')).split('$body$')[1]
+  const updated=once(legacy,oldPhoneGuard,verifiedPhoneGuard)
+  const current=await definition(db,signature)
+  if(current.authority.definer||current.authority.volatility!=='s'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Birth-year binding metadata drift')
+  if(current.body===updated)return true
+  if(current.body!==legacy)throw Error('Unknown birth-year phone binding')
+  const change=await replaceDefinition(db,signature,body=>once(body,legacy,updated))
+  const {rows}=await db.query(`UPDATE ${identity}.birth_manifest
+    SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+    WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,hash(change.next.body),hash(change.prior.body)])
+  if(rows.length!==1)throw Error('Birth-year binding manifest changed')
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
 export async function activateSaraBirthyearAuth(db){
   const {rows:[manifest]}=await db.query(`SELECT active FROM ${identity}.birth_manifest WHERE singleton FOR UPDATE`)
   if(manifest?.active)return verifySaraBirthyearAuth(db,{access:'active'})
   await verifySaraBirthyearAuth(db,{access:'dormant'})
   await db.query(`GRANT EXECUTE ON FUNCTION ${advanceSignature} TO ${worker}`)
   await db.query(`UPDATE ${identity}.birth_manifest SET active=true WHERE singleton AND NOT active`)
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
+export const saraMenuCopy=Object.freeze({
+  prompt:'Para revisar tu crédito, compárteme la cédula del titular, sin puntos ni espacios.',
+  menu:'¡Listo! ¿Qué quieres revisar de tu crédito?',
+  receipt:'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',
+  extension:'Ya puedes consultar tu crédito. Para cambiar la fecha de pago, usa el WhatsApp principal o uno autorizado para prórrogas.',
+})
+const menuRequest=raw=>`translate(lower(trim(${raw})),'ú','u') IN ('?','¿','??','menu','ver opciones','opciones','autogestión','autogestion')`
+const serviceTopic=raw=>`CASE WHEN ${menuRequest(raw)} THEN 'menu'
+ WHEN ${live}.support_intent(${raw})='receipt' THEN 'receipt'
+ WHEN ${live}.support_intent(${raw})='balance' AND ${live}.natural_extension_request(${raw}) THEN 'extension' END`
+
+// A menu request is not a balance inquiry. Extend only the input that can
+// start a challenge, never the topics authorized by birth_active_context.
+function menuDocumentBody(body){
+  const request=`${identity}.birth_topic(coalesce(${identity}.sara_dapta_context_request_text(s,rev,proof,p.id),coalesce(${identity}.sara_payoff_request_text(s,rev,proof,p.id),p.text))) IS NOT NULL`
+  body=once(body,request,`(${request} OR (${serviceTopic('p.text')}) IS NOT NULL AND t.action_kind='request-document'
+     AND (NOT (${menuRequest('p.text')}) OR o.text=${quote(saraMenuCopy.prompt)})
+     AND p."metaWamid"~'^wamid[.][A-Za-z0-9_+/=.-]+$' AND p."externalId"='meta:'||p."metaWamid"
+     AND (p.attachment IS NULL OR p.attachment='null'::jsonb))`)
+  body=once(body,`${identity}.birth_topic(a.text) IS NOT NULL`,
+    `(${identity}.birth_topic(a.text) IS NOT NULL OR (${serviceTopic('a.text')}) IS NOT NULL)`)
+  const old=`AND t.action_kind='clarification' AND t.source_digest IS NULL
+       AND o.status IN ('delivered','read') AND o.text IN (${quote(deniedCopy)},${quote(birthYearCopy.offer)})`
+  return once(body,old,`AND o.status IN ('delivered','read')
+       AND t.conversation_id=a.conversation_id AND o."messageId" IS NOT NULL
+       AND m."metaWamid"~'^wamid[.][A-Za-z0-9_+/=.-]+$' AND m."externalId"='meta:'||m."metaWamid"
+       AND (m.attachment IS NULL OR m.attachment='null'::jsonb)
+       AND ((t.action_kind='clarification' AND t.source_digest IS NULL
+        AND o.text IN (${quote(deniedCopy)},${quote(birthYearCopy.offer)},${quote(saraMenuCopy.menu)}))
+        OR (${menuRequest('a.text')}) AND t.action_kind IN ('balance','document') AND t.source_digest IS NOT NULL)`)
+}
+
+// Derive a public service notice from the same complete, unexpired session
+// guards without adding a topic to read_bundle, receipt issuance or extensions.
+function menuNativeBody(body){
+  const active=statements.find(sql=>sql.startsWith('CREATE FUNCTION '+identity+'.birth_active_context(')).split('$body$')[1]
+  const raw='CASE WHEN session.verified_inbound_id=inbound THEN request.text ELSE a.text END'
+  const service=once(once(active,
+    `session.session_ref,credit.id,doc.value,${raw},session.expires_at`,`(${serviceTopic(raw)}) AS topic`),
+    `${identity}.birth_topic(${raw}) IS NOT NULL`,`(${serviceTopic(raw)}) IS NOT NULL`)
+  return `SELECT original.inbound_id,original.conversation_id,original.conversation_version,original.inbound_at,
+    original.contact_key,original.inbound_wamid,
+    CASE WHEN decision.copy=${quote(saraMenuCopy.prompt)} THEN 'request-document'
+      WHEN decision.copy IS NOT NULL THEN 'clarification' ELSE original.action_kind END,
+    coalesce(decision.copy,original.reply_text)
+   FROM (${body}) original(inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text)
+   LEFT JOIN LATERAL (
+    WITH current_request AS MATERIALIZED (
+      SELECT a.* FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+      WHERE original.action_kind IN ('clarification','request-document','balance','handoff','greeting')
+       AND original.contact_key=a.contact_key AND original.conversation_id=a.conversation_id
+       AND ((${serviceTopic('a.text')}) IS NOT NULL OR trim(a.text)~'^[0-9]{4}$' OR ${identity}.sara_document_text(a.text) IS NOT NULL)
+    ), verified_service AS MATERIALIZED (${service}),
+    menu_doc AS MATERIALIZED (
+      SELECT d.document FROM current_request a
+      CROSS JOIN LATERAL ${identity}.birth_document_context(s,rev,proof,inbound) d
+      JOIN public."AttentionMessage" p ON p.id=d.request_inbound_id AND p."conversationId"=a.conversation_id
+      WHERE ${menuRequest('p.text')}
+    )
+    SELECT CASE
+      WHEN EXISTS(SELECT FROM verified_service WHERE topic='menu') THEN ${quote(saraMenuCopy.menu)}
+      WHEN EXISTS(SELECT FROM verified_service WHERE topic='receipt') THEN ${quote(saraMenuCopy.receipt)}
+      WHEN EXISTS(SELECT FROM verified_service WHERE topic='extension') THEN ${quote(saraMenuCopy.extension)}
+      WHEN original.reply_text IN (${copies}) THEN NULL
+      WHEN EXISTS(SELECT FROM menu_doc d JOIN public."Credito" x
+        ON ${identity}.phone(x."clienteTelefono")=a.contact_key AND ${identity}.document(x."clienteDocumento",x."clienteTipoDocumento")=d.document
+        AND ${identity}.birth_credit_eligible(x.estado,x."equalityService",x."contratoSnapshot")
+        WHERE (a.linked_credit_id IS NULL OR EXISTS(SELECT FROM public."Credito" linked WHERE linked.id=a.linked_credit_id
+          AND ${identity}.phone(linked."clienteTelefono")=a.contact_key AND ${identity}.document(linked."clienteDocumento",linked."clienteTipoDocumento")=d.document))
+        AND NOT EXISTS(SELECT FROM public."Credito" conflict WHERE ${identity}.phone(conflict."clienteTelefono")=a.contact_key
+          AND ${identity}.document(conflict."clienteDocumento",conflict."clienteTipoDocumento") IS DISTINCT FROM d.document))
+        THEN ${quote(saraMenuCopy.menu)}
+      WHEN ${menuRequest('a.text')} AND original.reply_text IS DISTINCT FROM ${identity}.sara_payoff_context(s,rev,proof,inbound)
+        AND original.reply_text IS DISTINCT FROM ${identity}.sara_dapta_context_payoff_followup(s,rev,proof,inbound)
+        THEN ${quote(saraMenuCopy.prompt)}
+      ELSE NULL END AS copy FROM current_request a OFFSET 0
+   ) decision ON true`
+}
+
+export async function upgradeSaraIdentifiedMenu(db){
+  const {transformSaraMenuPrincipalMemory}=await import('./sara-menu-principal-memory.mjs')
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  const input=identity+'.birth_document_context(text,text,text,uuid)'
+  const current=await definition(db,nativeSignature)
+  const doc=await definition(db,input),reader=await definition(db,bundleSignature)
+  if(current.body.includes('verified_service AS MATERIALIZED')){
+    if(!current.body.includes(quote(saraMenuCopy.menu))||!doc.body.includes(quote(saraMenuCopy.prompt))||!reader.body.includes('confirmed_menu'))throw Error('Incomplete Sara menu upgrade')
+    return true
+  }
+  if(!current.body.includes('movil_collections_model.context_choose(')||!doc.body.includes('sara_dapta_context_request_text('))throw Error('Sara menu requires current conversation context')
+  const active=await definition(db,identity+'.birth_active_context(text,text,text,uuid)')
+  const contextualRequest=`coalesce(${identity}.sara_dapta_context_request_text(s,rev,proof,request.id),coalesce(${identity}.sara_payoff_request_text(s,rev,proof,request.id),request.text))`
+  const baseline=statements.find(sql=>sql.startsWith('CREATE FUNCTION '+identity+'.birth_active_context(')).split('$body$')[1]
+  if(active.body!==baseline.replaceAll('THEN request.text ELSE a.text',`THEN ${contextualRequest} ELSE a.text`))throw Error('Unexpected Sara session definition')
+  const native=await replaceDefinition(db,nativeSignature,body=>menuNativeBody(transformSaraMenuPrincipalMemory(body,'b."contactId"')))
+  const updates=[[nativeSignature,native],[input,await replaceDefinition(db,input,menuDocumentBody)],
+    [bundleSignature,await replaceDefinition(db,bundleSignature,body=>transformSaraMenuPrincipalMemory(body,'k.contact_key'))]]
+  for(const [signature,change] of updates){
+    const r=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+      WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,hash(change.next.body),hash(change.prior.body)])
+    if(r.rows.length!==1)throw Error('Sara menu birth manifest mismatch')
+  }
+  const hashes=[hash(native.next.body),hash(native.prior.body)]
+  if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)throw Error('Sara menu voice manifest mismatch')
+  if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,nativeSignature])).rows.length!==1)throw Error('Sara menu retry manifest mismatch')
   return verifySaraBirthyearAuth(db,{access:'active'})
 }
