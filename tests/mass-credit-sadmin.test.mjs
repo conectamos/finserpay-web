@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { sample, routeFixture, catalogs, call, postgresAdapter, load } from "./mass-credit-sadmin-fixture.mjs";
+import { sample, individualSample, routeFixture, catalogs, call, postgresAdapter, load } from "./mass-credit-sadmin-fixture.mjs";
 import { service, actor, databaseAdapter, prepareServiceFixture } from "./credit-sadmin-service-fixture.mjs";
 
 const emptyDb = { ...catalogs, $queryRawUnsafe: async () => [], credito: { findMany: async () => [] } };
@@ -11,12 +11,12 @@ const commit = (requestId = randomUUID()) => ({ commit: true, sadminConfirmed: t
 test("manual preview requires Android or iPhone and normalizes the selected platform", async () => {
   const route = routeFixture(emptyDb);
   for (const plataforma of [undefined, null, "", "  ", "WINDOWS", 1, ["ANDROID"], { plataforma: "IPHONE" }]) {
-    const result = await call(route, [sample(1, { plataforma, referencia: "Apple iPhone" })], { inputMode: "single" });
+    const result = await call(route, [individualSample(1, { plataforma, marca: "Apple", referencia: "iPhone" })], { inputMode: "single" });
     assert.equal(result.data.summary.invalid, 1);
     assert.match(result.data.rows[0].errors.join(" "), /PLATAFORMA/);
   }
   for (const [plataforma, expected] of [["android", "ANDROID"], [" iPhone ", "IPHONE"]]) {
-    const result = await call(route, [sample(1, { plataforma })], { inputMode: "single" });
+    const result = await call(route, [individualSample(1, { plataforma })], { inputMode: "single" });
     assert.equal(result.data.summary.valid, 1);
     assert.equal(result.data.rows[0].normalized.plataforma, expected);
   }
@@ -139,12 +139,15 @@ test("PostgreSQL: CSV and individual creation, listing, atomic failures, replay 
     });
   });
   await t.test("individual uses the same endpoint and appears in SADMIN with its number", async () => {
-    const result = await call(route, [sample(3, { plataforma: "IPHONE" })], { ...commit(), inputMode: "single" });
+    const row = individualSample(3, { plataforma: "IPHONE", marca: "APPLE", referencia: "IPHONE 14" });
+    const result = await call(route, [row], { ...commit(), inputMode: "single" });
     assert.equal(result.data.created, 1);
     const page = await list({ q: "000-SADMIN-3", status: "created" });
     assert.equal(page.total, 1); assert.equal(page.items[0].clienteDocumento, "900003");
     const [credit] = (await pool.query('SELECT "contratoSnapshot","equipoMarca" FROM "Credito" WHERE "clienteDocumento"=$1', ["900003"])).rows;
     assert.equal(credit.contratoSnapshot.equipo.plataforma, "IPHONE");
+    assert.equal(credit.contratoSnapshot.equipo.modelo, row.referencia);
+    assert.equal(credit.contratoSnapshot.cliente.referenciasFamiliares[1].telefono, row.referenciaFamiliar2Telefono);
     assert.equal(load("lib/ally-payments-core.ts").resolveAllyPaymentPlatform(credit.contratoSnapshot, credit.equipoMarca), "IPHONE");
   });
   await t.test("existing document and existing number reject the complete batch before any insertion", async () => {

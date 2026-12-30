@@ -1,3 +1,5 @@
+import { getColombiaDepartmentLabel } from "@/lib/colombia-locations";
+import { readIndividualCredit, type IndividualFields } from "@/lib/mass-credit-individual";
 import { readImportCustomer } from "@/lib/mass-credit-customer";
 import { parseMassCreditMoney as parseMoney } from "@/lib/mass-credit-money";
 import { sendDaptaWelcome } from "@/lib/dapta-welcome";
@@ -53,7 +55,7 @@ export const dynamic = "force-dynamic";
 const MAX_IMPORT_ROWS = 250;
 const ALLOWED_FREQUENCIES = new Set(["QUINCENAL", "CATORCENAL", "MENSUAL"]);
 
-type MassCreditInputRow = {
+type MassCreditInputRow = Partial<Record<keyof IndividualFields, unknown>> & {
   aliado?: unknown;
   cedula?: unknown;
   numeroCreditoSadmin?: unknown;
@@ -114,6 +116,7 @@ type LookupSellerAssignment = {
 };
 
 type PreparedCreditRow = {
+  individual: ReturnType<typeof readIndividualCredit> | null;
   aliadoId: number;
   aliadoNombre: string;
   cedula: string;
@@ -460,7 +463,8 @@ async function validateRows(
   db: typeof prisma | Prisma.TransactionClient = prisma,
   temporaryImeiConfirmed = false,
   sadminMode: ImportSadminMode = "EXISTING",
-  requirePlatform = false
+  requirePlatform = false,
+  individualMode = false
 ) {
   const identityErrors = await validateImportIdentities(db, rows, sadminMode);
   const catalogs = await loadCatalogs(db);
@@ -535,13 +539,15 @@ async function validateRows(
     const aliadoInput = sanitizeText(getRowValue(row, "aliado"));
     const sedeInput = sanitizeText(getRowValue(row, "sede"));
     const vendedorInput = sanitizeText(getRowValue(row, "vendedor"));
-    const cliente = sanitizeText(getRowValue(row, "cliente"));
+    const individual = individualMode ? readIndividualCredit(row) : null;
+    if (individual) errors.push(...Object.values(individual.errors));
+    const cliente = individual?.nombre ?? sanitizeText(getRowValue(row, "cliente"));
     const customer = readImportCustomer(row);
     errors.push(...customer.errors);
     const cedula = importDocument(getRowValue(row, "cedula"));
     const numeroCreditoSadmin = importSadminNumber(row.numeroCreditoSadmin);
-    const telefono = normalizePhone(getRowValue(row, "telefono"));
-    const referencia = sanitizeText(getRowValue(row, "referencia"));
+    const telefono = individual?.values.clienteTelefono ?? normalizePhone(getRowValue(row, "telefono"));
+    const referencia = individual?.referencia ?? sanitizeText(getRowValue(row, "referencia"));
     const plataforma = readImportPlatform(row.plataforma);
     const platformProvided = row.plataforma != null &&
       (typeof row.plataforma !== "string" || row.plataforma.trim() !== "");
@@ -622,6 +628,7 @@ async function validateRows(
       ALLOWED_FREQUENCIES.has(frecuencia)
     ) {
       prepared.push({
+        individual,
         aliadoId: aliado.id,
         aliadoNombre: aliado.nombre,
         cedula,
@@ -745,6 +752,7 @@ function buildContractSnapshot(
 ) {
   const totalCobrable = calculateCollectibleTotal(row);
   const cargosIncorporados = calculateEmbeddedCharges(row);
+  const customer = row.individual?.values;
 
   return {
     origen: {
@@ -765,8 +773,32 @@ function buildContractSnapshot(
       correo: row.correo,
       fechaNacimiento: row.fechaNacimiento.toISOString(),
       genero: row.sexo,
+      ...(customer && row.individual ? {
+        primerNombre: customer.clientePrimerNombre,
+        primerApellido: customer.clientePrimerApellido,
+        segundoApellido: row.individual.segundoApellido,
+        tipoDocumento: customer.clienteTipoDocumento,
+        fechaExpedicion: new Date(`${customer.clienteFechaExpedicion}T12:00:00.000Z`).toISOString(),
+        departamento: getColombiaDepartmentLabel(customer.clienteDepartamento),
+        ciudad: customer.clienteCiudad,
+        estadoCivil: customer.clienteEstadoCivil,
+        estrato: customer.clienteEstrato,
+        referenciasFamiliares: [
+          {
+            nombre: customer.referenciaFamiliar1Nombre,
+            parentesco: customer.referenciaFamiliar1Parentesco,
+            telefono: customer.referenciaFamiliar1Telefono,
+          },
+          {
+            nombre: customer.referenciaFamiliar2Nombre,
+            parentesco: customer.referenciaFamiliar2Parentesco,
+            telefono: customer.referenciaFamiliar2Telefono,
+          },
+        ],
+      } : {}),
     },
     equipo: {
+      ...(row.individual ? { marca: row.individual.marca, modelo: row.individual.modelo } : {}),
       referencia: row.referencia,
       imei: row.imei,
       ...(row.plataforma ? { plataforma: row.plataforma } : {}),
@@ -885,7 +917,7 @@ export async function POST(req: Request) {
 
     await ensureSecondCreditAuthorizationSchema();
     if (!commit) {
-      const validation = await validateRows(rows, prisma, temporaryImeiConfirmed, sadminMode, requirePlatform);
+      const validation = await validateRows(rows, prisma, temporaryImeiConfirmed, sadminMode, requirePlatform, body.inputMode === "single");
       return NextResponse.json({ ok: validation.summary.invalid === 0, commit: false, rows: validation.rows, summary: validation.summary });
     }
     const requestId = requireImportConfirmation(body, sadminMode);
@@ -918,7 +950,7 @@ export async function POST(req: Request) {
       for (const document of documents) {
         await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `DOCUMENT_BLACKLIST:${document}`);
       }
-      const validation = await validateRows(rows, tx, temporaryImeiConfirmed, sadminMode, requirePlatform);
+      const validation = await validateRows(rows, tx, temporaryImeiConfirmed, sadminMode, requirePlatform, body.inputMode === "single");
       if (validation.summary.invalid > 0) {
         return { response: { ok: false, commit: false, rows: validation.rows, summary: validation.summary }, welcome: null, voiceWelcomeEnqueued: false };
       }
@@ -969,14 +1001,21 @@ export async function POST(req: Request) {
           importReceipt: validation.rows[row.rowNumber - 1],
         });
         if (temporaryImeiConfirmed) Object.assign(snapshot.equipo, { imeiTemporal: true });
+        const customer = row.individual?.values;
         const credit = await tx.credito.create({
           data: {
             folio,
             clienteNombre: row.cliente,
-            clientePrimerNombre: row.cliente.split(/\s+/)[0] || row.cliente,
-            clientePrimerApellido:
-              row.cliente.split(/\s+/).slice(1).join(" ") || null,
-            clienteTipoDocumento: "CC",
+            clientePrimerNombre: customer?.clientePrimerNombre ?? (row.cliente.split(/\s+/)[0] || row.cliente),
+            clientePrimerApellido: customer?.clientePrimerApellido ?? (row.cliente.split(/\s+/).slice(1).join(" ") || null),
+            clienteTipoDocumento: customer?.clienteTipoDocumento ?? "CC",
+            ...(customer && row.individual ? {
+              clienteFechaExpedicion: new Date(`${customer.clienteFechaExpedicion}T12:00:00.000Z`),
+              clienteDepartamento: customer.clienteDepartamento,
+              clienteCiudad: customer.clienteCiudad,
+              equipoMarca: row.individual.marca,
+              equipoModelo: row.individual.modelo,
+            } : {}),
             clienteDocumento: row.cedula,
             clienteTelefono: row.telefono,
             clienteDireccion: row.direccion,

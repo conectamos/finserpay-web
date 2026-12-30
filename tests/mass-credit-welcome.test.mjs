@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { routeFixture, catalogs, sample as historicalSample, call, load } from "./mass-credit-sadmin-fixture.mjs";
+import { routeFixture, catalogs, sample as historicalSample, individualSample, call, load } from "./mass-credit-sadmin-fixture.mjs";
 
 const sample = (index = 1, changes = {}) => historicalSample(index, { plataforma: "ANDROID", ...changes });
 const { resolveAllyPaymentPlatform } = load("lib/ally-payments-core.ts");
@@ -27,7 +27,7 @@ function fixture({ failRegistration = false, senderResult = "sent", voiceEnabled
           .map(credit => ({ documento: credit.clienteDocumento, folio: credit.folio }));
       }
       if (sql.includes("AS numero")) {
-        return storage.registrations.filter(item => params[0].includes(item.numero.toLowerCase()))
+        return storage.registrations.filter(item => item.numero && params[0].includes(item.numero.toLowerCase()))
           .map(item => ({ numero: item.numero.toLowerCase() }));
       }
       if (sql.includes('INSERT INTO "CreditSadminRegistration"')) {
@@ -114,6 +114,112 @@ function fixture({ failRegistration = false, senderResult = "sent", voiceEnabled
 
 const confirmation = changes => ({ commit: true, sadminConfirmed: true, requestId: randomUUID(), ...changes });
 
+test("single creation saves factory customer and device data but keeps family contacts out of receipts", async () => {
+  const { route, state } = fixture({ voiceEnabled: true });
+  const row = individualSample(1, {
+    cliente: "IGNORE THIS LEGACY NAME", nombres: "  MARIO   ANDRÉS ", telefono: "+57 300 123 4567",
+    referenciaFamiliar2Telefono: "0057 310 000 0002",
+  });
+  const name = "MARIO ANDRÉS PÉREZ RÍOS";
+  const preview = await call(route, [row], { inputMode: "single" });
+  assert.equal(preview.data.summary.valid, 1);
+  assert.equal(preview.data.rows[0].normalized.cliente, name);
+  assert.equal(preview.data.rows[0].normalized.referencia, "SAMSUNG GALAXY A55");
+  assert.equal(state.credits.length, 0);
+
+  const request = confirmation({ inputMode: "single", welcomeOnCreate: true });
+  const created = await call(route, [row], request);
+  assert.equal(created.data.created, 1);
+  const replay = await call(route, [row], request);
+  assert.deepEqual(replay, created);
+  const conflict = await call(route, [{ ...row, referenciaFamiliar1Telefono: "3110000009" }], request);
+  assert.equal(conflict.data.code, "IMPORT_REQUEST_CONFLICT");
+  assert.equal(state.credits.length, 1);
+  assert.equal(state.registrations.length, 1);
+  const [credit] = state.credits;
+  assert.equal(credit.clienteNombre, name);
+  assert.equal(credit.clientePrimerNombre, "MARIO ANDRÉS");
+  assert.equal(credit.clientePrimerApellido, row.primerApellido);
+  assert.equal(credit.clienteTipoDocumento, row.tipoDocumento);
+  assert.equal(credit.clienteFechaExpedicion.toISOString().slice(0, 10), row.fechaExpedicion);
+  assert.equal(credit.clienteDepartamento, row.departamento);
+  assert.equal(credit.clienteCiudad, row.ciudad);
+  assert.equal(credit.equipoMarca, row.marca);
+  assert.equal(credit.equipoModelo, row.referencia);
+  assert.equal(credit.referenciaEquipo, "SAMSUNG GALAXY A55");
+  const { cliente, equipo, origen } = credit.contratoSnapshot;
+  assert.equal(cliente.nombre, name);
+  assert.equal(cliente.primerNombre, credit.clientePrimerNombre);
+  assert.equal(cliente.primerApellido, row.primerApellido);
+  assert.equal(cliente.segundoApellido, row.segundoApellido);
+  assert.equal(cliente.tipoDocumento, row.tipoDocumento);
+  assert.equal(cliente.fechaExpedicion, credit.clienteFechaExpedicion.toISOString());
+  assert.equal(cliente.departamento, "VALLE DEL CAUCA");
+  assert.equal(cliente.ciudad, row.ciudad);
+  assert.equal(cliente.estadoCivil, row.estadoCivil);
+  assert.equal(cliente.estrato, row.estrato);
+  assert.deepEqual(JSON.parse(JSON.stringify(cliente.referenciasFamiliares)), [
+    { nombre: row.referenciaFamiliar1Nombre, parentesco: "Madre", telefono: "3100000001" },
+    { nombre: row.referenciaFamiliar2Nombre, parentesco: "Padre", telefono: "3100000002" },
+  ]);
+  assert.equal(equipo.marca, row.marca);
+  assert.equal(equipo.modelo, row.referencia);
+  assert.equal(equipo.referencia, credit.referenciaEquipo);
+  assert.deepEqual(state.sends, [{ creditId: credit.id, name, phone: "3001234567" }]);
+  assert.equal(state.voiceEvents.length, 1);
+  assert.equal(state.voiceEvents[0].phone, "3001234567");
+  for (const output of [preview, created, replay, origen.importReceipt, state.sends, state.voiceEvents]) {
+    assert.doesNotMatch(JSON.stringify(output), /referenciaFamiliar|SOFÍA EJEMPLO|JOSÉ PRUEBA|310000000[12]|0057 310/);
+  }
+});
+
+test("single pending SADMIN accepts optional second surname, upper limits and an already branded model", async () => {
+  const { route, state } = fixture();
+  const row = individualSample(1, {
+    numeroCreditoSadmin: "", nombres: "A".repeat(90), segundoApellido: undefined,
+    estrato: "6", referencia: "Samsung Galaxy A55",
+  });
+  const result = await call(route, [row], confirmation({
+    inputMode: "single", sadminMode: "PENDING", sadminConfirmed: false,
+  }));
+  assert.equal(result.data.created, 1);
+  assert.equal(result.data.rows[0].normalized.estadoSadmin, "PENDIENTE_CREACION");
+  const [credit] = state.credits;
+  assert.deepEqual(state.registrations, [{ creditoId: credit.id, numero: null }]);
+  assert.equal(credit.clienteNombre, row.nombres + " " + row.primerApellido);
+  assert.equal(credit.contratoSnapshot.cliente.segundoApellido, "");
+  assert.equal(credit.contratoSnapshot.cliente.estrato, "6");
+  assert.equal(credit.referenciaEquipo, row.referencia);
+});
+
+test("single preview and direct commit enforce factory fields, limits and three distinct contact numbers", async () => {
+  const { route, state } = fixture({ voiceEnabled: true });
+  const row = individualSample();
+  for (const changes of [
+    { nombres: "", cliente: "LEGACY NAME" }, { primerApellido: "" }, { nombres: "A".repeat(91) },
+    { primerApellido: "A".repeat(91) }, { segundoApellido: "A".repeat(91) },
+    { tipoDocumento: "OTRO" }, { cedula: "900.001" }, { cedula: "1".repeat(16) },
+    { fechaExpedicion: "1980-01-01" }, { fechaExpedicion: "2099-01-01" }, { fechaExpedicion: "" },
+    { departamento: "INVALID" }, { ciudad: "" }, { estadoCivil: "INVALID" }, { estrato: "7" },
+    { referenciaFamiliar1Nombre: "" }, { referenciaFamiliar1Parentesco: "" }, { referenciaFamiliar1Telefono: "123" },
+    { referenciaFamiliar2Nombre: "" }, { referenciaFamiliar2Parentesco: "" }, { referenciaFamiliar2Telefono: "" },
+    { referenciaFamiliar1Telefono: "+57 " + row.telefono }, { referenciaFamiliar2Telefono: row.referenciaFamiliar1Telefono },
+    { marca: "" }, { referencia: "" },
+  ]) {
+    const rows = [{ ...row, ...changes }];
+    const preview = await call(route, rows, { inputMode: "single" });
+    const result = await call(route, rows, confirmation({ inputMode: "single", welcomeOnCreate: true }));
+    assert.equal(preview.data.summary.invalid, 1, JSON.stringify(changes));
+    assert.equal(result.data.commit, false, JSON.stringify(changes));
+    assert.deepEqual(result.data.rows[0].errors, preview.data.rows[0].errors);
+    assert.doesNotMatch(JSON.stringify(result.data), /SOFÍA EJEMPLO|JOSÉ PRUEBA|310000000[12]/);
+  }
+  assert.equal(state.credits.length, 0);
+  assert.equal(state.registrations.length, 0);
+  assert.equal(state.sends.length, 0);
+  assert.equal(state.voiceEvents.length, 0);
+});
+
 test("new individual credit requests a welcome after commit with its saved phone and name", async () => {
   const { route, state } = fixture();
   const row = sample(1, { telefono: "300 000 0042", cliente: "ANA PEREZ" });
@@ -154,12 +260,17 @@ test("replayed individual confirmation returns the original receipt without a se
 });
 
 test("existing import requests do not send welcomes, including a historical CSV of one row", async () => {
-  for (const rows of [[historicalSample()], [historicalSample(), historicalSample(2)]]) {
+  for (const [rows, options] of [
+    [[historicalSample()], {}], [[historicalSample(), historicalSample(2)], {}],
+    [[historicalSample()], { inputMode: "bulk" }],
+  ]) {
     const { route, state } = fixture();
-    const result = await call(route, rows, confirmation());
+    const result = await call(route, rows, confirmation(options));
     assert.equal(result.status, 200);
     assert.equal(result.data.created, rows.length);
     assert.equal(state.sends.length, 0);
+    assert.equal(state.credits[0].clienteNombre, rows[0].cliente);
+    assert.ok(state.credits.every(credit => !("referenciasFamiliares" in credit.contratoSnapshot.cliente)));
     assert.ok(state.credits.every(credit => !("plataforma" in credit.contratoSnapshot.equipo)));
   }
 });
@@ -167,7 +278,7 @@ test("existing import requests do not send welcomes, including a historical CSV 
 test("individual product is normalized, persisted for ally liquidation and bound to the confirmed request", async () => {
   for (const [choice, expected] of [[" android ", "ANDROID"], ["iPhone", "IPHONE"]]) {
     const { route, state } = fixture();
-    const rows = [sample(1, { plataforma: choice, referencia: "EQUIPO SIN MARCA" })];
+    const rows = [individualSample(1, { plataforma: choice, marca: "MARCA", referencia: "MODELO" })];
     const request = confirmation({ inputMode: "single" });
     const preview = await call(route, rows, { inputMode: "single" });
     assert.equal(preview.data.rows[0].normalized.plataforma, expected);

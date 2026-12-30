@@ -12,7 +12,7 @@ import { load, routeFixture } from "./mass-credit-sadmin-fixture.mjs";
 const source = readFileSync(new URL("../app/dashboard/creditos-masivos/mass-credit-import-console.tsx", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 const ui = new Proxy({}, { get: (_, key) => String(key) });
-const jsx = (type, props) => ({ type, props });
+const jsx = (type, props) => type?.name === "AssignmentFields" ? type(props) : { type, props };
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === "object" ? [node, ...nodes(node.props?.children), ...nodes(node.props?.actions)] : [];
 const content = node => Array.isArray(node) ? node.map(content).join("") : typeof node === "string" || typeof node === "number" ? String(node) : content(node?.props?.children ?? "");
 function mount(fetch) {
@@ -32,8 +32,7 @@ function mount(fetch) {
     require(name) {
       if (name === "@/lib/mass-credit-spreadsheet") return { ...spreadsheet, buildMassCreditWorkbook: (headers, example) => spreadsheet.buildMassCreditWorkbook([...headers], [...example]) };
       if (name.endsWith(".module.css")) return { default: ui };
-      if (name === "@/lib/mass-credit-money") return load("lib/mass-credit-money.ts");
-      if (name === "@/lib/credit-factory") return load("lib/credit-factory.ts");
+      if (name.startsWith("@/lib/")) return load(name.slice(2) + ".ts");
       if (name === "react") return hooks;
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
       if (name === "lucide-react" || name === "@/app/_components/finser-ui") return ui;
@@ -58,6 +57,31 @@ async function upload(h, csv) {
   h.find(node => node.type === "input" && node.props.type === "file").props.onChange({ target: { files: [{ name: "prueba.csv", size: csv.length, text: async () => csv }], value: "" } });
   await h.flush();
 }
+
+const individualFields = {
+  "Fecha": "2026-09-01", "Número de crédito en SADMIN": "000INDIVIDUAL",
+  "Tipo de documento": "CEDULA_DE_CIUDADANIA", "Cédula": "900001",
+  "Fecha de expedición": "2009-02-01", "Fecha de nacimiento": "1990-01-15",
+  "Nombres": "ANA MARÍA", "Primer apellido": "DE LA ROSA", "Segundo apellido (opcional)": "ORTIZ",
+  "Teléfono": "3001234567", "Correo electrónico": "INDIVIDUAL@Example.Test",
+  "Sexo": "PREFIERO_NO_DECIR", "Estado civil": "SOLTERO", "Estrato": "3",
+  "Departamento": "ANTIOQUIA", "Ciudad": "Bello", "Dirección": "Carrera 10 #20-30",
+  "Nombre de la referencia 1": "MARÍA DÍAZ", "Parentesco 1": "Madre", "Teléfono de la referencia 1": "3011234567",
+  "Nombre de la referencia 2": "JUAN GIL", "Parentesco 2": "Padre", "Teléfono de la referencia 2": "3021234567",
+  "Producto": "ANDROID", "Marca": "Samsung", "Modelo o referencia": "Galaxy A15", "IMEI": "490154203237518",
+  "Aliado": "ALIADO", "Sede": "SEDE", "Vendedor": "VENDEDOR",
+  "Inicial": "100000", "Valor del crédito": "600000", "Cuota": "60000", "Plazo": "12",
+};
+const manualField = (h, label) => h.find(node => node.props?.label === label);
+async function changeField(h, label, value) {
+  manualField(h, label).props.onChange(value);
+  await h.flush();
+}
+async function fillIndividual(h, overrides = {}) {
+  for (const [label, value] of Object.entries({ ...individualFields, ...overrides })) {
+    if (value !== undefined) await changeField(h, label, value);
+  }
+}
 const csv = "FECHA;CEDULA;CLIENTE;TELEFONO;REFERENCIA;IMEI;ALIADO;SEDE;VENDEDOR;INICIAL;VALOR DEL CREDITO;CUOTA;PLAZO;FRECUENCIA;FECHA DE PAGO;Número de crédito en SADMIN;DIRECCION;CORREO;FECHA DE NACIMIENTO;SEXO\n2026-09-01;900001;CLIENTE;3001234567;EQUIPO;490154203237518;ALIADO;SEDE;VENDEDOR;0;600000;60000;12;CATORCENAL;2026-09-15;000ABC;\"Calle 10; local 2, piso 3\";Cliente@Example.Test;15/1/1990;FEMENINO";
 
 test("CSV template and preview preserve number; failed save offers retry with same ID and explicit confirmation", async () => {
@@ -81,6 +105,9 @@ test("CSV template and preview preserve number; failed save offers retry with sa
   assert.equal(requests[0].rows[0].correo, "Cliente@Example.Test");
   assert.equal(requests[0].rows[0].fechaNacimiento, "15/1/1990");
   assert.equal(requests[0].rows[0].sexo, "FEMENINO");
+  assert.equal(Object.keys(requests[0].rows[0]).length, 20);
+  assert.equal(requests[0].rows[0].cliente, "CLIENTE");
+  assert.equal(requests[0].rows[0].referencia, "EQUIPO");
   for (const text of [/Calle 10; local 2, piso 3/, /Cliente@Example.Test/, /15\/1\/1990/, /Femenino/]) assert.match(h.text(), text);
   button(h, "Crear créditos").props.onClick(); await h.flush();
   let dialog = h.find(node => node.type === "ConfirmDialog");
@@ -104,12 +131,7 @@ test("individual exposes field and posts it through preview and creation; server
     return Response.json(body.commit ? created(body.rows) : result);
   });
   await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
-  const field = h.find(node => node.props?.label === "Número de crédito en SADMIN");
-  field.props.onChange("000INDIVIDUAL"); await h.flush();
-  for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "INDIVIDUAL@Example.Test"],
-    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "PREFIERO_NO_DECIR"], ["Producto", "ANDROID"]]) {
-    h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
-  }
+  await fillIndividual(h);
   button(h, "Validar crédito").props.onClick(); await h.flush();
   button(h, "Crear crédito").props.onClick(); await h.flush();
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
@@ -117,9 +139,19 @@ test("individual exposes field and posts it through preview and creation; server
   assert.equal(requests[0].welcomeOnCreate, undefined);
   assert.equal(requests[1].welcomeOnCreate, true);
   assert.equal(requests[0].inputMode, "single"); assert.equal(requests[1].inputMode, "single");
-  for (const [key, value] of Object.entries({ direccion: "Carrera 10 #20-30", correo: "INDIVIDUAL@Example.Test",
-    fechaNacimiento: "1990-01-15", sexo: "PREFIERO_NO_DECIR", plataforma: "ANDROID" })) {
-    assert.equal(requests[0].rows[0][key], value); assert.equal(requests[1].rows[0][key], value);
+  assert.deepEqual(requests[1].rows, requests[0].rows);
+  for (const [key, value] of Object.entries({
+    tipoDocumento: "CEDULA_DE_CIUDADANIA", cedula: "900001", fechaExpedicion: "2009-02-01",
+    nombres: "ANA MARÍA", primerApellido: "DE LA ROSA", segundoApellido: "ORTIZ", cliente: "ANA MARÍA DE LA ROSA ORTIZ",
+    telefono: "3001234567", direccion: "Carrera 10 #20-30", correo: "INDIVIDUAL@Example.Test",
+    fechaNacimiento: "1990-01-15", sexo: "PREFIERO_NO_DECIR", estadoCivil: "SOLTERO", estrato: "3",
+    departamento: "ANTIOQUIA", ciudad: "Bello",
+    referenciaFamiliar1Nombre: "MARÍA DÍAZ", referenciaFamiliar1Parentesco: "Madre", referenciaFamiliar1Telefono: "3011234567",
+    referenciaFamiliar2Nombre: "JUAN GIL", referenciaFamiliar2Parentesco: "Padre", referenciaFamiliar2Telefono: "3021234567",
+    plataforma: "ANDROID", marca: "Samsung", referencia: "Galaxy A15", imei: "490154203237518",
+    aliado: "ALIADO", sede: "SEDE", vendedor: "VENDEDOR",
+  })) {
+    assert.equal(requests[0].rows[0][key], value, key);
   }
   assert.match(h.text(), /No se creó ningún crédito/); assert.match(h.text(), /ya tiene un crédito/);
   assert.equal(button(h, "Crear crédito").props.disabled, true);
@@ -132,6 +164,80 @@ test("individual exposes field and posts it through preview and creation; server
   assert.equal(requests.at(-1).rows[0].numeroCreditoSadmin, "000INDIVIDUAL2");
 });
 
+test("individual validates the customer and references locally and invalidates the preview on edits", async () => {
+  const requests = [], results = [];
+  const h = mountPreview(requests, results);
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
+  assert.equal(manualField(h, "Ciudad").props.disabled, true);
+  assert.equal(manualField(h, "Segundo apellido (opcional)").props.required, false);
+  await fillIndividual(h, { "Segundo apellido (opcional)": "" });
+  assert.equal(manualField(h, "Ciudad").props.disabled, false);
+  for (const [label, invalid] of [
+    ["Primer apellido", ""], ["Fecha de expedición", "1989-01-01"],
+    ["Teléfono de la referencia 1", individualFields["Teléfono"]],
+    ["Teléfono de la referencia 2", individualFields["Teléfono de la referencia 1"]],
+    ["Parentesco 2", ""], ["Marca", ""],
+  ]) {
+    await changeField(h, label, invalid);
+    button(h, "Validar crédito").props.onClick(); await h.flush();
+    assert.equal(requests.length, 0, label);
+    assert.ok(manualField(h, label).props.error, label);
+    assert.match(h.text(), /Corrige los campos señalados/);
+    assert.equal(button(h, "Crear crédito").props.disabled, true, label);
+    await changeField(h, label, individualFields[label]);
+    assert.equal(manualField(h, label).props.error, undefined, label);
+  }
+  assert.equal(button(h, "Validar crédito").props.disabled, false);
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(requests.length, 1);
+  assert.equal(results[0].ok, true, JSON.stringify(results[0].rows[0].errors));
+  assert.equal(results[0].rows[0].normalized.cliente, "ANA MARÍA DE LA ROSA");
+  assert.equal(results[0].rows[0].normalized.referencia, "Samsung Galaxy A15");
+  assert.equal(button(h, "Crear crédito").props.disabled, false);
+  await changeField(h, "Departamento", "ATLANTICO");
+  assert.equal(manualField(h, "Ciudad").props.value, "");
+  assert.equal(button(h, "Crear crédito").props.disabled, true);
+  await changeField(h, "Tipo de documento", "CEDULA_DE_EXTRANJERIA");
+  await changeField(h, "Número de documento", "900002");
+  await changeField(h, "Ciudad", "Soledad");
+  await changeField(h, "Segundo apellido (opcional)", "ORTIZ");
+  await changeField(h, "Teléfono de la referencia 2", "3031234567");
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].rows[0].tipoDocumento, "CEDULA_DE_EXTRANJERIA");
+  assert.equal(requests[1].rows[0].cedula, "900002");
+  assert.equal(requests[1].rows[0].ciudad, "Soledad");
+  assert.equal(requests[1].rows[0].referenciaFamiliar2Telefono, "3031234567");
+  assert.equal(results[1].rows[0].normalized.cliente, "ANA MARÍA DE LA ROSA ORTIZ");
+  assert.equal(button(h, "Crear crédito").props.disabled, false);
+});
+
+test("Limpiar restores individual defaults without leaking personal data or modifying the loaded CSV", async () => {
+  const requests = [];
+  const h = mount(async (_url, options) => {
+    if (!options?.body) return Response.json(catalog);
+    const body = JSON.parse(options.body); requests.push(body);
+    return Response.json(preview(body.rows));
+  });
+  await h.flush(); await upload(h, csv);
+  button(h, "Validar archivo").props.onClick(); await h.flush();
+  button(h, "Crédito individual").props.onClick(); await h.flush();
+  const initial = Object.keys(individualFields).filter(label => label !== "Fecha")
+    .map(label => [label, manualField(h, label).props.value]);
+  await fillIndividual(h);
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(button(h, "Crear crédito").props.disabled, false);
+  button(h, "Limpiar").props.onClick(); await h.flush();
+  for (const [label, value] of initial) assert.equal(manualField(h, label).props.value, value, label);
+  assert.equal(button(h, "Crear crédito").props.disabled, true);
+  button(h, "Carga de archivo").props.onClick(); await h.flush();
+  button(h, "Validar archivo").props.onClick(); await h.flush();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2].rows, requests[0].rows);
+  assert.equal(requests[2].inputMode, "bulk");
+  assert.equal(Object.hasOwn(requests[2].rows[0], "referenciaFamiliar2Telefono"), false);
+});
+
 test("individual requires an explicit product and changing it requires another validation", async () => {
   const requests = [];
   const h = mount(async (_url, options) => {
@@ -140,7 +246,7 @@ test("individual requires an explicit product and changing it requires another v
     return Response.json(body.commit ? created(body.rows) : preview(body.rows));
   });
   await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
-  h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("PRODUCTO-TEST"); await h.flush();
+  await fillIndividual(h, { "Número de crédito en SADMIN": "PRODUCTO-TEST", "Producto": undefined });
   const product = () => h.find(node => node.props?.label === "Producto");
   assert.equal(product().props.value, "");
   assert.equal(product().props.required, true);
@@ -157,6 +263,8 @@ test("individual requires an explicit product and changing it requires another v
 
   product().props.onChange("IPHONE"); await h.flush();
   assert.equal(button(h, "Crear crédito").props.disabled, true);
+  await changeField(h, "Marca", "Apple");
+  await changeField(h, "Modelo o referencia", "iPhone 13");
   button(h, "Validar crédito").props.onClick(); await h.flush();
   assert.equal(requests[1].rows[0].plataforma, "IPHONE");
   button(h, "Crear crédito").props.onClick(); await h.flush();
@@ -363,22 +471,29 @@ test("CSV aliases parse customer fields with quoted semicolon or comma addresses
 });
 
 
-test("customer errors from the real API appear by row in preview and block UI creation", async () => {
-  const requests = [];
+function mountPreview(requests, results = []) {
   const route = routeFixture({
     aliado: { findMany: async () => [{ id: 2, nombre: "ALIADO", codigo: "ALLY", activo: true }] },
     sede: { findMany: async () => [{ id: 2, aliadoId: 2, nombre: "SEDE", codigo: "SEDE", activa: true }] },
     sedeVendedor: { findMany: async () => [{ sedeId: 2, vendedor: { id: 1, nombre: "VENDEDOR", documento: "12345", activo: true } }] },
     $queryRawUnsafe: async () => [], $executeRawUnsafe: async () => 0,
-    $transaction: async () => assert.fail("UI must not submit invalid customer rows for creation"),
+    $transaction: async () => assert.fail("Preview must not submit rows for creation"),
     credito: { findMany: async () => [], create: async () => assert.fail("Preview must not write credits") },
   });
-  const h = mount(async (_url, options) => {
+  return mount(async (_url, options) => {
     if (!options?.body) return Response.json(catalog);
     const body = JSON.parse(options.body); requests.push(body);
-    return route.POST(new Request("https://finserpay.test/api/creditos/masivos", { method: "POST", body: options.body,
+    const response = await route.POST(new Request("https://finserpay.test/api/creditos/masivos", { method: "POST", body: options.body,
       headers: { "content-type": "application/json" } }));
+    const data = await response.json();
+    results.push(data);
+    return Response.json(data, { status: response.status });
   });
+}
+
+test("customer errors from the real API appear by row in preview and block UI creation", async () => {
+  const requests = [];
+  const h = mountPreview(requests);
   await h.flush();
   await upload(h, csv.replace("Cliente@Example.Test", "correo-sin-arroba").replace("15/1/1990", "31/2/1990").replace(";FEMENINO", ";"));
   button(h, "Validar archivo").props.onClick(); await h.flush();
@@ -444,10 +559,8 @@ test("individual pending form sends complete customer values and no SADMIN attes
   });
   await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
-  for (const [label, value] of [["Dirección", "Carrera 10 #20-30"], ["Correo electrónico", "PENDING@Example.Test"],
-    ["Fecha de nacimiento", "1990-01-15"], ["Sexo", "FEMENINO"], ["Producto", "IPHONE"]]) {
-    h.find(node => node.props?.label === label).props.onChange(value); await h.flush();
-  }
+  await fillIndividual(h, { "Número de crédito en SADMIN": undefined, "Correo electrónico": "PENDING@Example.Test",
+    "Sexo": "FEMENINO", "Producto": "IPHONE", "Marca": "Apple", "Modelo o referencia": "iPhone 13" });
   button(h, "Validar crédito").props.onClick(); await h.flush();
   button(h, "Crear crédito").props.onClick(); await h.flush();
   h.find(node => node.type === "ConfirmDialog").props.onConfirm(); await h.flush();
@@ -471,8 +584,7 @@ test("switching SADMIN mode invalidates previously validated CSV and individual 
   await h.flush(); await upload(h, csv);
   button(h, "Validar archivo").props.onClick(); await h.flush(); assert.equal(button(h, "Crear créditos").props.disabled, false);
   button(h, "Crédito individual").props.onClick(); await h.flush();
-  h.find(node => node.props?.label === "Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
-  h.find(node => node.props?.label === "Producto").props.onChange("ANDROID"); await h.flush();
+  await fillIndividual(h);
   button(h, "Validar crédito").props.onClick(); await h.flush(); assert.equal(button(h, "Crear crédito").props.disabled, false);
   button(h, "Crear crédito").props.onClick(); await h.flush(); assert.equal(h.find(node => node.type === "ConfirmDialog").props.open, true);
   sadminSelector(h).props.onChange("PENDING"); await h.flush();
@@ -544,8 +656,7 @@ test("individual defaults to quincenal, recalculates the first payment after act
   const field = label => h.find(node => node.props?.label === label);
   assert.equal(frequencyControl().props.value, "QUINCENAL");
   assert.match(content(frequencyControl()), /Quincenal \(días 02 y 17\)/);
-  field("Número de crédito en SADMIN").props.onChange("000INDIVIDUAL"); await h.flush();
-  field("Producto").props.onChange("ANDROID"); await h.flush();
+  await fillIndividual(h);
   field("Fecha").props.onChange("2026-09-05"); await h.flush();
   assert.equal(field("Fecha del primer pago").props.value, "2026-09-17");
   button(h, "Validar crédito").props.onClick(); await h.flush();

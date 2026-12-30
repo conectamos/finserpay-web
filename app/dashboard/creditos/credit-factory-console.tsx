@@ -1,4 +1,10 @@
 "use client";
+import {
+  DOCUMENT_TYPE_OPTIONS,
+  GENDER_OPTIONS,
+  MARITAL_STATUS_OPTIONS,
+  SOCIOECONOMIC_STRATUM_OPTIONS,
+} from "@/lib/credit-client-options";
 import AucoDraftPanel from "./auco-draft-panel";
 import CreditAuthorizationChecklist from "./credit-authorization-checklist";
 import {
@@ -1100,30 +1106,6 @@ type CreditAdminCommand =
   | "warranty-20d"
   | "remove-lock";
 
-const DOCUMENT_TYPE_OPTIONS = [
-  { value: "CEDULA_DE_CIUDADANIA", label: "Cedula de Ciudadania" },
-  { value: "CEDULA_DE_EXTRANJERIA", label: "Cedula de Extranjeria" },
-  { value: "PASAPORTE", label: "Pasaporte" },
-  { value: "PPT", label: "Permiso por Proteccion Temporal" },
-];
-
-const GENDER_OPTIONS = [
-  { value: "MASCULINO", label: "Masculino" },
-  { value: "FEMENINO", label: "Femenino" },
-  { value: "OTRO", label: "Otro" },
-  { value: "PREFIERO_NO_DECIR", label: "Prefiero no decirlo" },
-];
-
-const MARITAL_STATUS_OPTIONS = [
-  { value: "SOLTERO", label: "Soltero(a)" },
-  { value: "CASADO", label: "Casado(a)" },
-  { value: "UNION_LIBRE", label: "Union libre" },
-  { value: "SEPARADO", label: "Separado(a)" },
-  { value: "DIVORCIADO", label: "Divorciado(a)" },
-  { value: "VIUDO", label: "Viudo(a)" },
-];
-
-const SOCIOECONOMIC_STRATUM_OPTIONS = ["1", "2", "3", "4", "5", "6"];
 
 const FLEXIBLE_WIZARD_FOR_TESTING = false;
 

@@ -52,6 +52,14 @@ export const sample = (index = 1, changes = {}) => ({
   referencia: "EQUIPO PRUEBA", imei: validImeiFor(index), fecha: "2026-09-01", fechaPago: "2026-09-15",
   inicial: "100000", valorCredito: "600000", cuota: "60000", plazo: "12", frecuencia: "CATORCENAL", ...changes,
 });
+export const individualSample = (index = 1, changes = {}) => sample(index, {
+  cliente: undefined, nombres: "MARIO ANDRÉS", primerApellido: "PÉREZ", segundoApellido: "RÍOS",
+  tipoDocumento: "CEDULA_DE_CIUDADANIA", fechaExpedicion: "2010-02-11",
+  departamento: "VALLE_DEL_CAUCA", ciudad: "Cali", estadoCivil: "SOLTERO", estrato: "3",
+  referenciaFamiliar1Nombre: "SOFÍA EJEMPLO", referenciaFamiliar1Parentesco: "Madre", referenciaFamiliar1Telefono: "3100000001",
+  referenciaFamiliar2Nombre: "JOSÉ PRUEBA", referenciaFamiliar2Parentesco: "Padre", referenciaFamiliar2Telefono: "3100000002",
+  plataforma: "ANDROID", marca: "SAMSUNG", referencia: "GALAXY A55", ...changes,
+});
 export function routeFixture(db, options = {}) {
   return load("app/api/creditos/masivos/route.ts", {
     "next/server": { NextResponse: Response, after: options.after ?? (() => {}) }, "@/lib/prisma": { __esModule: true, default: db },

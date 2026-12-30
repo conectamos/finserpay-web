@@ -38,6 +38,19 @@ import {
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
 import { getQuincenalFirstPaymentDateObject } from "@/lib/credit-factory";
 import { parseMassCreditMoney } from "@/lib/mass-credit-money";
+import { COLOMBIA_DEPARTMENT_OPTIONS, getColombiaCityOptions } from "@/lib/colombia-locations";
+import {
+  DOCUMENT_TYPE_OPTIONS,
+  GENDER_OPTIONS,
+  MARITAL_STATUS_OPTIONS,
+  SOCIOECONOMIC_STRATUM_OPTIONS,
+} from "@/lib/credit-client-options";
+import {
+  INDIVIDUAL_DEFAULTS,
+  readIndividualCredit,
+  type IndividualErrors,
+  type IndividualFields,
+} from "@/lib/mass-credit-individual";
 import styles from "./mass-credit-import.module.css";
 import singleStyles from "./mass-credit-single.module.css";
 
@@ -127,6 +140,7 @@ type CatalogResponse = {
 };
 
 type CatalogSede = NonNullable<CatalogResponse["sedes"]>[number];
+type ManualRow = MassCreditInputRow & IndividualFields;
 type FieldKey = keyof MassCreditInputRow;
 type InputMode = "bulk" | "single";
 type SadminMode = "EXISTING" | "PENDING";
@@ -249,12 +263,7 @@ const HEADER_ALIASES: Record<string, FieldKey> = {
   genero: "sexo",
 };
 
-const GENDER_OPTIONS = [
-  { value: "MASCULINO", label: "Masculino" },
-  { value: "FEMENINO", label: "Femenino" },
-  { value: "OTRO", label: "Otro" },
-  { value: "PREFIERO_NO_DECIR", label: "Prefiero no decirlo" },
-];
+const STRATUM_OPTIONS = SOCIOECONOMIC_STRATUM_OPTIONS.map(value => ({ label: value, value }));
 
 const PRODUCT_OPTIONS = [
   { value: "ANDROID", label: "Android" },
@@ -339,13 +348,14 @@ function emptyRow(): MassCreditInputRow {
   };
 }
 
-function defaultManualRow(): MassCreditInputRow {
+function defaultManualRow(): ManualRow {
   const today = new Date();
   const offset = today.getTimezoneOffset();
   const localDate = new Date(today.getTime() - offset * 60 * 1000);
 
   return {
     ...emptyRow(),
+    ...INDIVIDUAL_DEFAULTS,
     fecha: localDate.toISOString().slice(0, 10),
     fechaPago: getQuincenalFirstPaymentDateObject(localDate.toISOString().slice(0, 10)).toISOString().slice(0, 10),
     frecuencia: "QUINCENAL",
@@ -439,7 +449,9 @@ export default function MassCreditImportConsole() {
     sede: "",
     vendedor: "",
   });
-  const [manualRow, setManualRow] = useState<MassCreditInputRow>(defaultManualRow());
+  const [manualRow, setManualRow] = useState<ManualRow>(defaultManualRow());
+  const [showManualErrors, setShowManualErrors] = useState(false);
+  const manualFormRef = useRef<HTMLDivElement>(null);
   const [validations, setValidations] = useState<Record<InputMode, ValidationResponse | null>>({
     bulk: null,
     single: null,
@@ -466,7 +478,10 @@ export default function MassCreditImportConsole() {
       })),
     [bulkDefaults, parsedRows]
   );
-  const activeRows = mode === "single" ? (hasManualCreditData(manualRow) ? [manualRow] : []) : bulkRows;
+  const individual = useMemo(() => readIndividualCredit(manualRow), [manualRow]);
+  const activeRows = mode === "single"
+    ? (hasManualCreditData(manualRow) || individual.nombre ? [{ ...manualRow, cliente: individual.nombre }] : [])
+    : bulkRows;
   const validation = mode === "bulk" && bulkEdited ? null : validations[mode];
   const bulkPreview = validations.bulk;
   const stalePreview = bulkEdited && Boolean(bulkPreview);
@@ -609,9 +624,11 @@ export default function MassCreditImportConsole() {
     setNotice("Vuelve a validar la información con el estado SADMIN seleccionado.");
   };
 
-  const updateManualField = (field: FieldKey, value: string) => {
+  const updateManualField = (field: keyof ManualRow, value: string) => {
+    setNotice("");
     setManualRow((current) => {
       const next = { ...current, [field]: value };
+      if (field === "departamento" && current.departamento !== value) next.ciudad = "";
       if ((field === "fecha" || field === "frecuencia") && next.frecuencia === "QUINCENAL") {
         next.fechaPago = next.fecha
           ? getQuincenalFirstPaymentDateObject(next.fecha).toISOString().slice(0, 10)
@@ -620,6 +637,18 @@ export default function MassCreditImportConsole() {
       return next;
     });
     setModeValidation("single", null);
+  };
+
+  const control = (field: keyof ManualRow, key: keyof IndividualErrors) => ({
+    value: manualRow[field] ?? "",
+    onChange: (value: string) => updateManualField(field, value),
+    error: showManualErrors ? individual.errors[key] : undefined,
+    required: field !== "segundoApellido",
+  });
+
+  const referenceControl = (index: 1 | 2, field: "Nombre" | "Parentesco" | "Telefono") => {
+    const key = `referenciaFamiliar${index}${field}` as const;
+    return control(key, key);
   };
 
   const updateAssignment = (field: keyof AssignmentDefaults, value: string) => {
@@ -722,6 +751,14 @@ export default function MassCreditImportConsole() {
 
   const validate = async () => {
     if (validationDisabledReason) return;
+    if (mode === "single" && Object.keys(individual.errors).length) {
+      setShowManualErrors(true);
+      setNotice("Corrige los campos señalados antes de validar el crédito.");
+      if (manualFormRef.current) {
+        requestAnimationFrame(() => manualFormRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
+      }
+      return;
+    }
     try {
       setLoading("validate");
       setNotice("");
@@ -840,6 +877,8 @@ export default function MassCreditImportConsole() {
       setBulkDefaults({ aliado: "", sede: "", vendedor: "" });
     } else {
       setManualRow(defaultManualRow());
+      setShowManualErrors(false);
+      delete pendingRequests.current.single;
       setModeValidation("single", null);
       setNotice("");
     }
@@ -989,36 +1028,55 @@ export default function MassCreditImportConsole() {
                 </details>
             </Card>
           ) : (
-            <div className={singleStyles.form} role="group" aria-label="Datos del crédito individual">
-              <FormSection title="Cliente" description="Dirección, correo, fecha de nacimiento y sexo son obligatorios.">
+            <div ref={manualFormRef} className={singleStyles.form} role="group" aria-label="Datos del crédito individual">
+              <FormSection title="Cliente" description="Registra los datos tal como aparecen en el documento de identidad.">
                 <ManualField label="Fecha" type="date" value={manualRow.fecha} onChange={(value) => updateManualField("fecha", value)} />
                 <ManualField label="Número de crédito en SADMIN" value={manualRow.numeroCreditoSadmin} onChange={(value) => updateManualField("numeroCreditoSadmin", value)} />
-                <ManualField label="Cédula" inputMode="numeric" value={manualRow.cedula} onChange={(value) => updateManualField("cedula", value)} />
-                <ManualField label="Nombre" value={manualRow.cliente} onChange={(value) => updateManualField("cliente", value)} />
-                <ManualField label="Teléfono" inputMode="tel" value={manualRow.telefono} onChange={(value) => updateManualField("telefono", value)} />
-                <ManualField label="Dirección" value={manualRow.direccion} onChange={(value) => updateManualField("direccion", value)} />
-                <ManualField label="Correo electrónico" type="email" value={manualRow.correo} onChange={(value) => updateManualField("correo", value)} />
-                <ManualField label="Fecha de nacimiento" type="date" value={manualRow.fechaNacimiento} onChange={(value) => updateManualField("fechaNacimiento", value)} />
-                <ManualSelect
-                  label="Sexo"
-                  placeholder="Selecciona el sexo"
-                  value={manualRow.sexo}
-                  onChange={(value) => updateManualField("sexo", value)}
-                  options={GENDER_OPTIONS}
-                />
+                <ManualSelect label="Tipo de documento" placeholder="Selecciona el documento" options={DOCUMENT_TYPE_OPTIONS} {...control("tipoDocumento", "clienteTipoDocumento")} />
+                <ManualField label={manualRow.tipoDocumento === "CEDULA_DE_CIUDADANIA" ? "Cédula" : "Número de documento"} inputMode="numeric" {...control("cedula", "clienteDocumento")} />
+                <ManualField label="Fecha de expedición" type="date" {...control("fechaExpedicion", "clienteFechaExpedicion")} />
+                <ManualField label="Fecha de nacimiento" type="date" {...control("fechaNacimiento", "clienteFechaNacimiento")} />
+                <ManualField label="Nombres" {...control("nombres", "clientePrimerNombre")} />
+                <ManualField label="Primer apellido" {...control("primerApellido", "clientePrimerApellido")} />
+                <ManualField label="Segundo apellido (opcional)" {...control("segundoApellido", "clienteSegundoApellido")} />
               </FormSection>
 
-              <FormSection title="Equipo" description="Selecciona el producto para la liquidación al aliado.">
+              <FormSection title="Contacto y residencia">
+                <ManualField label="Teléfono" inputMode="tel" placeholder="WhatsApp del cliente" {...control("telefono", "clienteTelefono")} />
+                <ManualField label="Correo electrónico" type="email" {...control("correo", "clienteCorreo")} />
+                <ManualSelect label="Sexo" placeholder="Selecciona el sexo" options={GENDER_OPTIONS} {...control("sexo", "clienteGenero")} />
+                <ManualSelect label="Estado civil" placeholder="Selecciona el estado civil" options={MARITAL_STATUS_OPTIONS} {...control("estadoCivil", "clienteEstadoCivil")} />
+                <ManualSelect label="Estrato" placeholder="Selecciona el estrato" options={STRATUM_OPTIONS} {...control("estrato", "clienteEstrato")} />
+                <ManualSelect label="Departamento" placeholder="Elige departamento" options={COLOMBIA_DEPARTMENT_OPTIONS} {...control("departamento", "clienteDepartamento")} />
+                <ManualField label="Ciudad" list="individual-cities" disabled={!manualRow.departamento} placeholder={manualRow.departamento ? "Elige o escribe" : "Elige departamento"} {...control("ciudad", "clienteCiudad")} />
+                <datalist id="individual-cities">
+                  {getColombiaCityOptions(manualRow.departamento).map(city => <option key={city} value={city} />)}
+                </datalist>
+                <ManualField label="Dirección" className={singleStyles.address} {...control("direccion", "clienteDireccion")} />
+              </FormSection>
+
+              <FormSection title="Referencias familiares" description="Usa tres teléfonos distintos de 10 dígitos, uno para el cliente y uno para cada referencia.">
+                {([1, 2] as const).map(index => (
+                  <div className={singleStyles.reference} key={index}>
+                    <ManualField label={`Nombre de la referencia ${index}`} {...referenceControl(index, "Nombre")} />
+                    <ManualField label={`Parentesco ${index}`} {...referenceControl(index, "Parentesco")} />
+                    <ManualField label={`Teléfono de la referencia ${index}`} inputMode="tel" {...referenceControl(index, "Telefono")} />
+                  </div>
+                ))}
+              </FormSection>
+
+              <FormSection title="Equipo" fieldClassName={singleStyles.equipment} description="Selecciona el producto para la liquidación al aliado.">
                 <ManualSelect
                   label="Producto"
-                  placeholder="Selecciona iPhone o Android"
+                  placeholder="iPhone o Android"
                   value={manualRow.plataforma || ""}
                   onChange={(value) => updateManualField("plataforma", value)}
                   options={PRODUCT_OPTIONS}
                   disabled={Boolean(loading)}
                   required
                 />
-                <ManualField label="Referencia" value={manualRow.referencia} onChange={(value) => updateManualField("referencia", value)} />
+                <ManualField label="Marca" {...control("marca", "marca")} />
+                <ManualField label="Modelo o referencia" {...control("referencia", "referencia")} />
                 <ManualField label="IMEI" inputMode="numeric" value={manualRow.imei} onChange={(value) => updateManualField("imei", value)} />
               </FormSection>
 
@@ -1060,7 +1118,7 @@ export default function MassCreditImportConsole() {
           )}
           </fieldset>
 
-          <Card className={styles.summary}>
+          <Card className={mode === "single" ? `${styles.summary} ${singleStyles.summary}` : styles.summary}>
           <h2>{mode === "bulk" ? "Resumen de carga" : "Resumen del crédito"}</h2>
           {mode === "bulk" && (
             <dl className={styles.summaryList}>
@@ -1074,6 +1132,11 @@ export default function MassCreditImportConsole() {
             <span>Monto total <small>COP</small></span>
             <strong>{money(totalAmount)}</strong>
           </div>
+          {mode === "single" && (
+            <dl className={styles.summaryList}>
+              <div><dt>Valor del equipo</dt><dd>{money(parseMassCreditMoney(manualRow.valorCredito) + parseMassCreditMoney(manualRow.inicial))}</dd></div>
+            </dl>
+          )}
           {mode === "single" && validation && (
             <div className={styles.singleResult} role="status">
               <Badge tone={validation.commit || validation.summary.invalid === 0 ? "positive" : "danger"}>
@@ -1367,12 +1430,24 @@ function AssignmentFields({
 }
 
 function ManualField({
+  className,
+  disabled,
+  error,
+  list,
+  placeholder,
+  required,
   inputMode,
   label,
   onChange,
   type = "text",
   value,
 }: {
+  className?: string;
+  disabled?: boolean;
+  error?: string;
+  list?: string;
+  placeholder?: string;
+  required?: boolean;
   inputMode?: "decimal" | "email" | "none" | "numeric" | "search" | "tel" | "text" | "url";
   label: string;
   onChange: (value: string) => void;
@@ -1380,9 +1455,20 @@ function ManualField({
   value: string;
 }) {
   return (
-    <label className="grid gap-1.5">
+    <label className={className || "grid gap-1.5"}>
       <span className="text-xs font-bold text-[#475467]">{label}</span>
-      <Input type={type} inputMode={inputMode} value={value} onChange={(event) => onChange(event.target.value)} />
+      <Input
+        type={type}
+        inputMode={inputMode}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        list={list}
+        disabled={disabled}
+        required={required}
+        placeholder={placeholder}
+        aria-invalid={Boolean(error)}
+      />
+      {error && <small className={singleStyles.error}>{error}</small>}
     </label>
   );
 }
@@ -1391,6 +1477,7 @@ function ManualSelect({
   className,
   describedBy,
   disabled = false,
+  error,
   label,
   onChange,
   options,
@@ -1400,10 +1487,11 @@ function ManualSelect({
 }: {
   className?: string;
   describedBy?: string;
+  error?: string;
   disabled?: boolean;
   label: string;
   onChange: (value: string) => void;
-  options: Array<{ key?: string; label: string; value: string }>;
+  options: ReadonlyArray<{ key?: string; label: string; value: string }>;
   placeholder: string;
   required?: boolean;
   value: string;
@@ -1411,12 +1499,13 @@ function ManualSelect({
   return (
     <label className={className || "grid gap-1.5"}>
       <span className="text-xs font-bold text-[#475467]">{label}</span>
-      <Select aria-describedby={describedBy} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} required={required}>
+      <Select aria-invalid={Boolean(error)} aria-describedby={describedBy} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} required={required}>
         <option value="">{placeholder}</option>
         {options.map((option) => (
           <option key={option.key || option.value} value={option.value}>{option.label}</option>
         ))}
       </Select>
+      {error && <small className={singleStyles.error}>{error}</small>}
     </label>
   );
 }
