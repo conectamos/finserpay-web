@@ -62,6 +62,9 @@ export async function answerSeller(input: {
     reply = await run();
   } catch {
     await journal.end(id,"error");
+    if (intent === "condiciones" || intent === "ubicacion") {
+      return denied("No pude leer la solicitud en este momento. Abre Solicitudes o vuelve a intentarlo en unos minutos.");
+    }
     return denied(parent ? "No pude comprobar el resultado. Revisa el expediente antes de volver a intentarlo."
       : "No pude consultar el expediente en este momento. Inténtalo en unos minutos.");
   }

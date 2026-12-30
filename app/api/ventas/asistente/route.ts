@@ -1,4 +1,5 @@
 import { cookies } from "next/headers";
+import { createHmac } from "node:crypto";
 import { assertAttentionOrigin, attentionJson, readAttentionJson } from "@/lib/atencion-http";
 import { getSessionUser } from "@/lib/auth";
 import { getSellerSessionUser } from "@/lib/seller-auth";
@@ -30,9 +31,16 @@ export async function POST(req: Request) {
     if (!user || !seller || !canUseSellerChat({user,seller}) ||
         req.headers.get("x-finser-perfil") !== sellerChatProfile({user,seller})) return denied();
     const data = await readAttentionJson(req,{maxBytes:1024}).catch(() => null);
+    const secret = process.env.SESSION_SECRET ?? process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
+    if (data?.action === "chat-memory" && Object.keys(data).length === 1) {
+      if (!secret) return failure(503,"No pude recuperar la conversación.");
+      // Dedicated to tab history, never accepted by the query or confirmation path.
+      const key = createHmac("sha256",secret).update("finser-vendedor-chat/v1/history\n")
+        .update(JSON.stringify([account,profile,sellerChatProfile({user,seller})])).digest("hex");
+      return attentionJson({key});
+    }
     const query = data && parseSellerQuery(data);
     if (!query) return failure(400,"Verifica la cédula y la opción seleccionada.");
-    const secret = process.env.SESSION_SECRET ?? process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
     if (!secret) return failure(503,"El asistente aún no está disponible.");
     const result = await answerSeller({
       actor:{user,seller}, query, secret, session:JSON.stringify([account,profile]),

@@ -11,7 +11,7 @@ import {
 import { getCreditRiskAuthorizationForDraft } from "@/lib/datacredito/risk-exception";
 import {
   buildDataCreditoIdentityHashes, dataCreditoAssessmentMatchesScope,
-  getDataCreditoAssessmentDocumentState, normalizeDataCreditoSurname,
+  getDataCreditoAssessmentDocumentState, getDataCreditoAssessmentResumeIdentity, normalizeDataCreditoSurname,
 } from "@/lib/datacredito/storage";
 import { validDocument } from "./dialogue";
 import { canUseSellerChat } from "./permission";
@@ -29,20 +29,34 @@ type StudyDraft = {
   firstSurname: string | null;
   riskId: string | null;
   manualId: string | null;
+  validUntil: Date;
+  consistent: boolean;
 };
 
-function unavailable(): SellerChatReply {
-  return { status: "blocked", text: "No pude confirmar una solicitud vigente para esta consulta. Revisa la cédula." };
-}
+const blocked = (text: string): SellerChatReply => ({ status: "blocked", text });
+const unavailable = () => blocked("No encontré una solicitud activa que pueda mostrarte. Comprueba la cédula en Solicitudes. Para ver la inicial y el cupo, el estudio debe estar vinculado a una solicitud de tu perfil.");
+const review = () => blocked("Encontré tu solicitud, pero no pude verificar una oferta vigente. Abre Solicitudes y revisa el estado del estudio antes de cotizar.");
+const expired = () => blocked("Tu solicitud venció. Abre Solicitudes y revisa el historial antes de iniciar otra gestión.");
 
-// Count before projecting a seller's scope. Never choose the first of two open
-// drafts for one document, even if only one belongs to the current seller.
+// Use the same materialization and signature boundaries as findActiveByIdentity.
+// An autosave without a study or signature must not hide the actual application.
+// Count across sellers before applying the viewer's scope.
 const activeDraft = `
-  WITH matches AS (
-    SELECT "id" FROM "CreditoBorrador"
-    WHERE regexp_replace("clienteDocumento", '[^0-9]', '', 'g') = $1::text
-      AND "estado" = 'ABIERTO' AND "creditoId" IS NULL
-      AND COALESCE("expiresAt", "createdAt" + INTERVAL '15 days') > clock_timestamp()
+  WITH requests AS MATERIALIZED (
+    SELECT d.id, d."sedeId", d."vendedorId", d."withdrawalRequestedAt", d."closedReason",
+      (d.estado='ABIERTO' AND (d."identitySigningReachedAt" IS NOT NULL OR d."withdrawalRequestedAt" IS NOT NULL
+        OR COALESCE(d."expiresAt", d."createdAt" + INTERVAL '15 days') > clock_timestamp())) AS active,
+      (NULLIF(d."payload"->>'clienteDocumento','') IS NULL OR
+        regexp_replace(d."payload"->>'clienteDocumento','[^0-9]','','g') = $1::text) AS consistent
+    FROM "CreditoBorrador" d
+    WHERE regexp_replace(COALESCE(d."clienteDocumento",''), '[^0-9]', '', 'g') = $1::text
+      AND d."creditoId" IS NULL AND (d.estado='ABIERTO' OR (d.estado='CERRADO' AND d."closedReason" IN ('EXPIRADA','EXPIRADA_15_DIAS')))
+      AND (d."identitySigningReachedAt" IS NOT NULL OR d."dataCreditoAssessmentId" IS NOT NULL
+        OR UPPER(d."payload"->>'solicitudOrigen') = 'DATACREDITO'
+        OR NULLIF(d."payload"->>'dataCreditoStatus','') IS NOT NULL
+        OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NOT NULL)
+  ), matches AS (
+    SELECT * FROM requests WHERE active
     LIMIT 2
   )`;
 const activeOwner = `
@@ -52,11 +66,9 @@ const activeOwner = `
   JOIN "Aliado" a ON a."id" = s."aliadoId" AND a."activo"
   JOIN "Vendedor" v ON v."id" = d."vendedorId" AND v."activo"
   WHERE (SELECT count(*) FROM matches) = 1
-    AND d."withdrawalRequestedAt" IS NULL AND d."closedReason" IS NULL
-    AND (NULLIF(d."payload"->>'clienteDocumento','') IS NULL OR
-      regexp_replace(d."payload"->>'clienteDocumento','[^0-9]','','g') = $1::text)`;
+    AND m."withdrawalRequestedAt" IS NULL AND m."closedReason" IS NULL AND m.consistent`;
 
-function displayName(input: string | null, documento: string) {
+function displayName(input: string | null | undefined, documento: string) {
   const value = input?.trim().replace(/\s+/gu, " ");
   const digits = value?.replace(/\D/g, "") ?? "";
   if (!value || value.length > 120 || !/\p{L}/u.test(value) ||
@@ -66,22 +78,37 @@ function displayName(input: string | null, documento: string) {
 
 // This is the only cross-seller projection. It locates the active request
 // blocking a new sale without loading its customer, contact or study details.
-async function locate(documento: string): Promise<SellerChatReply> {
-  const [row] = await prisma.$queryRawUnsafe<Array<{ aliado: string; sede: string; vendedor: string }>>(
-    `${activeDraft}
-      SELECT a."nombre" AS aliado, s."nombre" AS sede, v."nombre" AS vendedor
-      ${activeOwner}
-      AND (d."identitySigningReachedAt" IS NOT NULL OR d."dataCreditoAssessmentId" IS NOT NULL
-        OR UPPER(d."payload"->>'solicitudOrigen') = 'DATACREDITO'
-        OR NULLIF(d."payload"->>'dataCreditoStatus','') IS NOT NULL
-        OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NOT NULL)`,
-    documento,
+async function locate({ seller, user }: SellerChatActor, documento: string, fallback = false): Promise<SellerChatReply> {
+  const [row] = await prisma.$queryRawUnsafe<Array<{
+    aliado: string | null; sede: string | null; vendedor: string | null; own: boolean;
+    conflict: boolean; withdrawal: boolean; expired: boolean;
+  }>>(
+    `${activeDraft}, owned AS (
+      SELECT r.* FROM requests r
+      JOIN "Sede" s ON s.id=r."sedeId" AND s.activa
+      JOIN "Aliado" a ON a.id=s."aliadoId" AND a.activo
+      WHERE r."vendedorId"=$2 AND a.id=$3 AND r.consistent
+    ), location AS (
+      SELECT a."nombre" AS aliado, s."nombre" AS sede, v."nombre" AS vendedor, (v.id=$2 AND a.id=$3) AS own
+      ${activeOwner})
+    SELECT loc.*,
+      ((SELECT count(*) FROM matches)>1 AND EXISTS(SELECT FROM owned WHERE active)) AS conflict,
+      EXISTS(SELECT FROM owned WHERE active AND "withdrawalRequestedAt" IS NOT NULL) AS withdrawal,
+      (NOT EXISTS(SELECT FROM matches) AND EXISTS(SELECT FROM owned WHERE NOT active)) AS expired
+    FROM (SELECT 1) base LEFT JOIN location loc ON true`,
+    documento, seller.id, user.aliadoId,
   );
+  if (row?.conflict) return blocked("No puedo identificar una sola solicitud activa. Revisa tus registros en Solicitudes y pide ayuda a soporte para resolver la coincidencia.");
+  if (row?.withdrawal) return blocked("Tu solicitud tiene un desistimiento pendiente. Revisa su estado en Solicitudes antes de continuar.");
+  if (row?.expired) return expired();
+  if (fallback && row?.own) return review();
   const aliado = displayName(row?.aliado, documento);
   const sede = displayName(row?.sede, documento);
   const vendedor = displayName(row?.vendedor, documento);
   if (!aliado || !sede || !vendedor) return unavailable();
-  return { status: "ok", text: "Esta es la ubicación de la solicitud activa.", fields: [
+  return { status: fallback ? "blocked" : "ok", text: fallback
+    ? "La solicitud está asignada a otro perfil. Solo el vendedor titular puede ver la inicial y el cupo. Puedes ubicarlo aquí."
+    : "Esta es la ubicación de la solicitud activa.", fields: [
     { label: "Aliado", value: aliado },
     { label: "Sede", value: sede },
     { label: "Vendedor titular", value: vendedor },
@@ -95,6 +122,9 @@ async function ownStudy({ user, seller }: SellerChatActor, documento: string) {
         COALESCE(d."dataCreditoAssessmentId"::text, NULLIF(d."payload"->>'dataCreditoAssessmentId','')) AS "assessmentId",
         COALESCE(NULLIF(d."plataforma",''), d."payload"->>'plataformaDispositivo') AS platform,
         d."payload"->>'clientePrimerApellido' AS "firstSurname",
+        COALESCE(d."expiresAt",d."createdAt"+INTERVAL '15 days') AS "validUntil",
+        (d."dataCreditoAssessmentId" IS NULL OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NULL
+          OR d."dataCreditoAssessmentId"::text=d."payload"->>'dataCreditoAssessmentId') AS consistent,
         d."creditRiskExceptionId"::text AS "riskId", d."manualSaleAuthorizationId"::text AS "manualId"
       ${activeOwner}
       AND d."vendedorId" = $2 AND s."aliadoId" = $3`,
@@ -106,48 +136,86 @@ async function ownStudy({ user, seller }: SellerChatActor, documento: string) {
 const validAmount = (value: number) => Number.isSafeInteger(value) && value > 0 && value <= DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT;
 const validPercent = (value: number) => Number.isFinite(value) && value >= 0 && value <= 100;
 
+// Only inspect the identity hash of the exact retained study owned by this draft.
+// The provider's display surname can differ from the original query surname.
+async function studyBinding(draft: StudyDraft, documentHash: string, platform: string, environment: string) {
+  const [row] = await prisma.$queryRawUnsafe<Array<{ revision: string; surnameHash: string; busy: boolean }>>(
+    `SELECT a.xmin::text AS revision, a."surnameHash",
+      (a."claimTokenHash" IS NOT NULL AND a."claimExpiresAt">clock_timestamp()) AS busy
+    FROM "DataCreditoAssessment" a
+    WHERE a.id=$1::uuid AND a."documentHash"=$2 AND a.platform=$3 AND a."providerEnvironment"=$4
+      AND a."userId"=$5 AND a."sellerId"=$6 AND a."sedeId"=$7 AND a."aliadoId"=$8
+      AND a."retainedUntil">clock_timestamp() AND a."consumedAt" IS NULL AND a."creditId" IS NULL`,
+    draft.assessmentId, documentHash, platform, environment, draft.usuarioId, draft.vendedorId, draft.sedeId, draft.aliadoId,
+  );
+  return row;
+}
+
 async function terms(actor: SellerChatActor, documento: string): Promise<SellerChatReply> {
   const draft = await ownStudy(actor, documento);
-  if (!draft?.assessmentId || (draft.riskId && draft.manualId)) return unavailable();
-  const firstSurname = normalizeDataCreditoSurname(draft.firstSurname);
+  if (!draft) return locate(actor, documento, true);
+  if (!(draft.validUntil > new Date())) return blocked("Tu solicitud sigue en firma, pero la oferta venció. Revisa la firma en Solicitudes antes de cotizar.");
+  if (!draft.assessmentId) return blocked("Encontré tu solicitud, pero todavía no tiene un estudio vinculado. Revisa el avance en Solicitudes.");
+  if (!draft.consistent || (draft.riskId && draft.manualId) ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(draft.assessmentId)) return review();
+  let firstSurname = normalizeDataCreditoSurname(draft.firstSurname);
   const platform = normalizeDataCreditoPlatform(draft.platform);
   const providerEnvironment = getDataCreditoPublicConfig().environment;
-  if (!firstSurname || !platform || providerEnvironment === "not-configured") return unavailable();
+  if (!platform) return review();
+  if (providerEnvironment === "not-configured") throw new Error("SELLER_STUDY_UNAVAILABLE");
 
   // The same live draft may retain its original approval past the inquiry's
   // reuse window. The factory, not the chat, resolves that binding and expiry.
   const scope = { userId: draft.usuarioId, sellerId: draft.vendedorId, sedeId: draft.sedeId, aliadoId: draft.aliadoId };
+  const saved = buildDataCreditoIdentityHashes({ documentNumber: documento, firstSurname });
+  const binding = await studyBinding(draft, saved.documentHash, platform, providerEnvironment);
+  if (!binding) return review();
+  if (binding.busy) return blocked("Tu solicitud se está procesando. Espera a que termine y revisa la oferta en Solicitudes.");
+  if (!firstSurname || binding.surnameHash !== saved.surnameHash) {
+    // Same encrypted source as the official resume route. Never search by a
+    // document alone, substitute another study or disclose the recovered identity.
+    const original = await getDataCreditoAssessmentResumeIdentity(draft.assessmentId, documento);
+    if (!original || original.documentNumber !== documento) return review();
+    firstSurname = normalizeDataCreditoSurname(original.firstSurname);
+    if (!firstSurname || buildDataCreditoIdentityHashes({ documentNumber: documento, firstSurname }).surnameHash !== binding.surnameHash) return review();
+  }
   const identity = { documentNumber: documento, firstSurname };
   const authority = await getCreditRiskAuthorizationForDraft({
     ...scope, ...identity, solicitudId: draft.id, assessmentId: draft.assessmentId, platform, providerEnvironment,
   });
-  if (!authority) return unavailable();
+  if (!authority) return review();
   const { assessment, offer, source, exceptionId } = authority;
   const hashes = buildDataCreditoIdentityHashes(identity);
   if (assessment.id !== draft.assessmentId || !dataCreditoAssessmentMatchesScope(assessment, scope) ||
       assessment.documentHash !== hashes.documentHash || assessment.surnameHash !== hashes.surnameHash ||
       assessment.platform !== platform || assessment.providerEnvironment !== providerEnvironment ||
-      assessment.consumedAt || assessment.creditId != null || !(assessment.retainedUntil > new Date())) return unavailable();
+      assessment.consumedAt || assessment.creditId != null || !(assessment.retainedUntil > new Date())) return review();
   if (source === "INTERNAL_EXCEPTION") {
-    if (!exceptionId || exceptionId !== (authority.authorizationKind === "MANUAL_SALE" ? draft.manualId : draft.riskId)) return unavailable();
+    if (!exceptionId || exceptionId !== (authority.authorizationKind === "MANUAL_SALE" ? draft.manualId : draft.riskId)) return review();
   } else if (source !== "DATACREDITO" || draft.manualId || draft.riskId || assessment.status !== "APROBADO") {
-    return unavailable();
+    return review();
   }
-  if (offer.policyVersion !== authority.policyVersion || !validPercent(offer.initialPaymentPercentage) ||
-      !validPercent(offer.suretyPercentage) || !validAmount(offer.maxFinancedAmount) ||
-      !resolveDataCreditoOfferFinancingTerms(platform, offer) ||
-      !parseDataCreditoPolicyFinancialSettings(offer.financialSettings)) return unavailable();
+  try {
+    if (offer.policyVersion !== authority.policyVersion || !validPercent(offer.initialPaymentPercentage) ||
+        !validPercent(offer.suretyPercentage) || !validAmount(offer.maxFinancedAmount) ||
+        !resolveDataCreditoOfferFinancingTerms(platform, offer) ||
+        !parseDataCreditoPolicyFinancialSettings(offer.financialSettings)) return review();
+  } catch { return review(); }
   const state = await getDataCreditoAssessmentDocumentState(assessment);
-  if (state.consumedElsewhere || state.inProgress) return unavailable();
+  if (state.consumedElsewhere || state.inProgress) return review();
 
   // Match credit creation: an internal authorization already fixes its cap.
   const limit = source === "INTERNAL_EXCEPTION" ? offer.maxFinancedAmount :
     (await resolveDataCreditoManualCreditLimit({
       documento, policyMaxFinancedAmount: offer.maxFinancedAmount,
     })).maxFinancedAmount;
+  await assertDocumentNotBlacklisted(documento);
   const current = await ownStudy(actor, documento);
   if (!validAmount(limit) || current?.id !== draft.id || current.revision !== draft.revision ||
-      current.aliadoId !== draft.aliadoId || !(authority.expiresAt > new Date())) return unavailable();
+      current.aliadoId !== draft.aliadoId || current.assessmentId !== draft.assessmentId) return unavailable();
+  const checked = await studyBinding(current, hashes.documentHash, platform, providerEnvironment);
+  if (checked?.revision !== binding.revision || checked.busy || checked.surnameHash !== hashes.surnameHash ||
+      !(current.validUntil > new Date()) || !(authority.expiresAt > new Date())) return review();
   return { status: "ok", text: "Estas son las condiciones vigentes del estudio.", fields: [
     { label: "Inicial", value: offer.initialPaymentPercentage.toLocaleString("es-CO", { maximumFractionDigits: 6 }) + "%" },
     { label: "Cupo máximo", value: "$" + limit.toLocaleString("es-CO") },
@@ -163,8 +231,11 @@ export async function consultarEstudio(
       (intent !== "condiciones" && intent !== "ubicacion")) return unavailable();
   try {
     await assertDocumentNotBlacklisted(documento);
-    return await (intent === "ubicacion" ? locate(documento) : terms(actor, documento));
-  } catch {
-    return unavailable();
+    return await (intent === "ubicacion" ? locate(actor, documento) : terms(actor, documento));
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error &&
+        (error.code === "DOCUMENT_BLACKLISTED" || error.code === "INVALID_DOCUMENT")) return unavailable();
+    // The service records an operational error separately from a missed match.
+    throw new Error("SELLER_STUDY_UNAVAILABLE");
   }
 }

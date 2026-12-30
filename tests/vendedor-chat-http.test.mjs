@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,7 @@ function harness(options = {}) {
     return { status: "ok", text: "Consulta completada.", fields: [{ label: "Resultado", value: intent }] };
   };
   const api = route(env, {
+    "node:crypto": {createHmac},
     "next/headers": { cookies: async () => {
       trace("cookies");
       return { get: name => ({ value: cookies.get(name) }), has: name => cookies.has(name) };
@@ -113,6 +114,25 @@ function harness(options = {}) {
   }
   return { api, user, seller, cookies, calls, journal, operations, post };
 }
+
+test("la memoria del chat depende de ambas sesiones y del perfil vigente sin ejecutar gestiones",async()=>{
+  const f=harness(), action={action:"chat-memory"};
+  const first=await f.post(200,action);
+  assert.match(first.key,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await f.post(200,action),first);
+  for(const cookie of [session.SESSION_COOKIE_NAME,session.SELLER_SESSION_COOKIE_NAME]){
+    const previous=f.cookies.get(cookie);
+    f.cookies.set(cookie,"otra");
+    assert.notEqual((await f.post(200,action)).key,first.key);
+    f.cookies.set(cookie,previous);
+  }
+  await f.post(403,action,{"x-finser-perfil":"otro"});
+  await f.post(403,action,{origin:"https://otro.example.test"});
+  await f.post(400,{...action,...query});
+  await harness({noSeller:true}).post(403,action);
+  assert.deepEqual(f.operations,[]);
+  assert.deepEqual(f.journal,[]);
+});
 
 test("POST de ventas usa el actor de la sesión, registra una huella y responde sin caché", async () => {
   const f = harness();

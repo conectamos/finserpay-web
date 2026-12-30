@@ -4,9 +4,11 @@ La burbuja del panel de FINSER PAY permite consultar una solicitud y gestionar u
 
 ## Uso
 
-1. El vendedor abre Sofía, escribe una pregunta con la cédula o elige una de las cuatro gestiones. Puede escribir la cédula en el siguiente mensaje.
+1. El vendedor abre Sofía, escribe una pregunta con la cédula o elige una de las cuatro gestiones. Puede escribir la cédula en el siguiente mensaje. Si escribe solo el número sin una gestión pendiente, Sofía busca las condiciones del estudio existente.
 2. La conversación muestra solo parte del número. Una pregunta posterior puede referirse al mismo documento. Para cambiar de persona se usa «Nueva consulta» o una nueva cédula. Un número ambiguo descarta el caso anterior.
-3. El cierre de la ventana, ocultar la pestaña o cinco minutos de inactividad eliminan la conversación de la interfaz. La bitácora operativa se conserva.
+3. El chat flota sobre el panel. Puedes seguir trabajando, minimizarlo con el botón o con Escape y abrirlo de nuevo. Si llega una respuesta al estar minimizado, aparece un indicador. Volver a la pestaña comprueba el acceso antes de mostrar el historial.
+4. En la misma pestaña y sesión de vendedor se recuperan hasta 60 mensajes, el borrador y el estado de la ventana. La copia en el navegador se cifra y vence a las ocho horas del último guardado. La clave se obtiene mediante la acción `chat-memory` con el perfil vigente y solo se usa en memoria. Si el navegador impide guardar, el chat avisa y se puede seguir trabajando en la página actual.
+5. «Nueva consulta» borra el chat actual de la pestaña. Una sesión distinta o un cambio de perfil impiden recuperar el contenido de otro vendedor. La bitácora operativa se conserva. Las confirmaciones caducan por separado. Al recargar se vuelve a pedir la gestión para consultar condiciones actualizadas y evitar repetir operaciones.
 
 | Gestión | Alcance |
 | --- | --- |
@@ -14,6 +16,8 @@ La burbuja del panel de FINSER PAY permite consultar una solicitud y gestionar u
 | Dónde está la solicitud | Ante una solicitud activa identificable se proyectan aliado, sede y vendedor, incluso de otro aliado. No muestra teléfonos, puntajes ni condiciones ajenas. |
 | Desistir solicitud | Exige una sola solicitud abierta elegible, más de 120 horas desde su creación y evidencia de permanencia en paso 1. Se admite otro vendedor o aliado. No se cierra una operación con firma, crédito, evaluación pendiente o historial incierto. El vendedor debe seleccionar la acción, aceptar el cierre definitivo y confirmar. |
 | Prórroga de pago | Requiere un único crédito disponible asignado al perfil y sede. Se aplican el calendario, abonos, restricciones y cumplimiento de cartera. Solo se ofrecen las fechas vigentes de uno o dos días después del vencimiento. El vendedor confirma la solicitud del titular y el compromiso por la cuota indicada. |
+
+Si la solicitud corresponde a otro vendedor, la respuesta de condiciones muestra la ubicación permitida. Los borradores vacíos del autoguardado se excluyen de la búsqueda. Sofía distingue una solicitud propia vencida, una en proceso y otra que requiere revisar el estudio. Una preaprobación sin solicitud vinculada no permite mostrar condiciones solo con la cédula.
 
 El registro de prórroga usa la categoría interna existente ANALYST_REQUEST, con el vendedor real en los campos de autor y el origen VENDEDOR_CHAT en la evidencia. Crea el evento de gestión y la decisión dentro de la misma transacción. La sincronización de mora ocurre después de confirmar. La notificación depende del circuito ordinario de FINSER PAY. Si la actualización del equipo falla, conservar la gestión y reconciliarla sin repetir la aprobación.
 

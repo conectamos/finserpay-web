@@ -8,9 +8,16 @@ import { PGlite } from "@electric-sql/pglite";
 import { createJiti } from "jiti";
 import ts from "typescript";
 
-const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)) } });
+const jiti = createJiti(import.meta.url, { alias: { "@": fileURLToPath(new URL("..", import.meta.url)),
+  "server-only": fileURLToPath(new URL("../node_modules/next/dist/compiled/server-only/empty.js", import.meta.url)) } });
 const policy = await jiti.import("../lib/datacredito/policy.ts");
 const bound = await jiti.import("../lib/datacredito/draft-approval.ts");
+const { encryptDataCreditoSecureRecord, decryptDataCreditoSecureRecord } = await jiti.import("../lib/datacredito/secure-record.ts");
+const { answerSeller } = await jiti.import("../lib/vendedor-chat/service.ts");
+const labKeys = {
+  DATACREDITO_RECORD_ENCRYPTION_ACTIVE_KEY_ID: "synthetic",
+  DATACREDITO_RECORD_ENCRYPTION_KEYS_JSON: JSON.stringify({ synthetic: randomBytes(32).toString("base64") }),
+};
 const { assertDocumentAllowed } = await jiti.import("../lib/document-blacklist-store.ts");
 const source = path => readFileSync(new URL("../lib/" + path + ".ts", import.meta.url), "utf8");
 
@@ -34,7 +41,8 @@ function repositories(prisma) {
   const tree = ts.createSourceFile("storage.ts", source("datacredito/storage"), ts.ScriptTarget.Latest, true);
   const methods = ["isUuid", "normalizeDataCreditoDocument", "normalizeDataCreditoSurname", "getAuditHmacSecret",
     "hmacDataCreditoValue", "buildDataCreditoIdentityHashes", "dataCreditoAssessmentMatchesScope", "assessmentMatchParams",
-    "getDataCreditoAssessmentById", "getApprovedDataCreditoAssessmentForCredit", "getDataCreditoAssessmentDocumentState"];
+    "getDataCreditoAssessmentById", "getApprovedDataCreditoAssessmentForCredit", "getDataCreditoAssessmentDocumentState",
+    "getDataCreditoAssessmentResumeIdentity"];
   const code = methods.map(name => {
     const declaration = tree.statements.find(item => ts.isFunctionDeclaration(item) && item.name?.text === name);
     assert.ok(declaration, name);
@@ -43,6 +51,7 @@ function repositories(prisma) {
   const ensureDataCreditoSchema = async () => {};
   const storage = { ensureDataCreditoSchema, ...load(code, {}, {
     prisma, ...bound, DATACREDITO_MAX_SCORE: policy.DATACREDITO_MAX_SCORE, ensureDataCreditoSchema, createHmac,
+    decryptDataCreditoSecureRecord: input => decryptDataCreditoSecureRecord(input, labKeys),
     process: { env: { DATACREDITO_AUDIT_HMAC_SECRET: randomBytes(32).toString("hex") } },
   }) };
   const modules = {
@@ -111,7 +120,10 @@ test("seller chat reads the authorized historical offer and projects only the ow
     CREATE TABLE "DataCreditoAssessment" (id uuid, "documentHash" text, "surnameHash" text, "documentLast4" text,
       platform text, "providerEnvironment" text, "userId" int, "sellerId" int, "sedeId" int, "aliadoId" int,
       status text, score int, "policyVersion" int, offer jsonb, "expiresAt" timestamptz, "retainedUntil" timestamptz,
-      "consumedAt" timestamptz, "creditId" int, "claimTokenHash" text, "claimExpiresAt" timestamptz, "reusedFromAssessmentId" uuid);
+      "consumedAt" timestamptz, "creditId" int, "claimTokenHash" text, "claimExpiresAt" timestamptz, "reusedFromAssessmentId" uuid,
+      "correlationId" uuid);
+    CREATE TABLE "DataCreditoAssessmentSecurePayload" ("assessmentId" uuid, algorithm text, "keyId" text, "aadVersion" int,
+      "plaintextVersion" int, nonce bytea, "authTag" bytea, ciphertext bytea, "plaintextBytes" int);
     CREATE TABLE "DataCreditoManualCreditLimit" (id uuid, "documentHash" text, "documentLast4" text,
       "maxFinancedAmount" int, reason text, active boolean, version int, "createdAt" timestamptz, "updatedAt" timestamptz);
     INSERT INTO "Aliado" VALUES (1,'Aliado Alfa',true),(2,'Aliado Beta',true);
@@ -129,6 +141,22 @@ test("seller chat reads the authorized historical offer and projects only the ow
   const blocked = await read("condiciones", actor, "9001234568");
   assert.equal(blocked.status, "blocked");
   assert.deepEqual(Object.keys(blocked).sort(), ["status", "text"]);
+  assert.match(blocked.text, /No encontré.+Comprueba/);
+  function noFields(reply, expected = /Solicitudes/) {
+    assert.deepEqual(Object.keys(reply).sort(), ["status", "text"]);
+    assert.equal(reply.status, "blocked");
+    assert.match(reply.text, expected);
+    assert.doesNotMatch(reply.text, /9001234567|\bPrueba\b|score|4567|600|@|27,5%|1\.800\.000/i);
+  }
+  async function secureSource(number = document, surname = "PRUEBA") {
+    const correlationId = randomUUID();
+    const record = encryptDataCreditoSecureRecord({ assessmentId: assessment, correlationId, documentNumber: number,
+      firstSurname: surname, providerPayload: { private: "not for chat" } }, labKeys);
+    await pg.query('UPDATE "DataCreditoAssessment" SET "correlationId"=$1', [correlationId]);
+    await pg.query('INSERT INTO "DataCreditoAssessmentSecurePayload" VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [assessment, record.algorithm, record.keyId, record.aadVersion, record.plaintextVersion, record.nonce,
+        record.authTag, record.ciphertext, record.plaintextBytes]);
+  }
   async function scenario(name, run) {
     await t.test(name, async () => {
       await pg.exec("BEGIN");
@@ -156,7 +184,7 @@ test("seller chat reads the authorized historical offer and projects only the ow
     assert.equal((await read()).fields?.[1].value, "$1.350.000");
     const id = randomUUID();
     await pg.query('UPDATE "CreditoBorrador" SET "manualSaleAuthorizationId"=$1', [id]);
-    assert.deepEqual(await read(), blocked, "a stale manual reference cannot fall back to the policy");
+    noFields(await read(), /oferta vigente/);
     manual.authority = { id, assessmentId: assessment, authorizationKind: "MANUAL_SALE", policyVersion: 4,
       expiresAt: new Date(Date.now() + 60_000), offer: { ...offer, initialPaymentPercentage: 0, maxFinancedAmount: 1100000 } };
     calls.length = 0;
@@ -165,15 +193,19 @@ test("seller chat reads the authorized historical offer and projects only the ow
   });
   await scenario("a different seller or ally can only locate the request, without reading the assessment", async () => {
     await pg.exec('UPDATE "CreditoBorrador" SET "sedeId"=4,"vendedorId"=6');
-    assert.deepEqual(await read(), blocked);
+    const summary = await read();
+    assert.equal(summary.status, "blocked");
+    assert.match(summary.text, /otro perfil/);
     const location = await read("ubicacion");
+    assert.deepEqual(summary.fields, location.fields);
     assert.deepEqual(location.fields, [
       { label: "Aliado", value: "Aliado Beta" }, { label: "Sede", value: "Tienda Sur" }, { label: "Vendedor titular", value: "Asesor Beta" },
     ]);
     assert.doesNotMatch(JSON.stringify(location), /9001234567|Prueba|@|27,5%|1\.800\.000/);
-    assert.ok(!calls.some(sql => sql.includes('"DataCreditoAssessment"')));
+    assert.ok(!calls.some(sql => sql.includes('"DataCreditoAssessment"') || sql.includes('"DataCreditoAssessmentSecurePayload"')));
     await pg.exec(`UPDATE "Vendedor" SET nombre='Asesor +57 300 000 0000'`);
     assert.deepEqual(await read("ubicacion"), blocked);
+    assert.deepEqual(await read(), blocked);
   });
   await scenario("a disabled profile, wrong branch, pending PIN or malformed input never touches the database", async () => {
     for (const delta of [{ id: 0 }, { activo: false }, { sedeId: 100 }, { debeCambiarPin: true }, { tipoPerfil: "SUPERVISOR" }]) {
@@ -189,18 +221,27 @@ test("seller chat reads the authorized historical offer and projects only the ow
     assert.deepEqual(await read("ubicacion"), blocked);
     assert.deepEqual(await read(), blocked);
   });
+  await scenario("a current approval without a draft is not discoverable by document alone", async () => {
+    await pg.exec(`DELETE FROM "CreditoBorrador"; UPDATE "DataCreditoAssessment" SET "expiresAt"=now()+interval '1 day'`);
+    const result = await read();
+    assert.deepEqual(result, blocked);
+    assert.match(result.text, /estudio debe estar vinculado a una solicitud de tu perfil/);
+    assert.deepEqual(await read("ubicacion"), blocked);
+    assert.ok(!calls.some(sql => sql.includes('"DataCreditoAssessment"') || sql.includes('"DataCreditoAssessmentSecurePayload"')));
+  });
   await scenario("an ambiguous, withdrawn, expired, finalized or blocked request yields no data in either mode", async () => {
-    for (const change of [
-      'INSERT INTO "CreditoBorrador" SELECT * FROM "CreditoBorrador"',
-      'UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now()',
-      'UPDATE "CreditoBorrador" SET "expiresAt"=now()',
-      'UPDATE "CreditoBorrador" SET "creditoId"=21',
-      `UPDATE "CreditoBorrador" SET estado='CERRADO'`,
-      `INSERT INTO "ListaNegraDocumento" VALUES ('9001234567',true)`,
+    for (const [change, expected] of [
+      ['INSERT INTO "CreditoBorrador" SELECT * FROM "CreditoBorrador"', /una sola solicitud/],
+      ['UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now()', /desistimiento pendiente/],
+      ['UPDATE "CreditoBorrador" SET "expiresAt"=now()', /venció/],
+      [`UPDATE "CreditoBorrador" SET estado='CERRADO',"closedReason"='EXPIRADA_15_DIAS'`, /venció/],
+      ['UPDATE "CreditoBorrador" SET "creditoId"=21', /No encontré/],
+      [`UPDATE "CreditoBorrador" SET estado='CERRADO'`, /No encontré/],
+      [`INSERT INTO "ListaNegraDocumento" VALUES ('9001234567',true)`, /No encontré/],
     ]) {
       await pg.exec("SAVEPOINT one;" + change);
-      assert.deepEqual(await read(), blocked, change);
-      assert.deepEqual(await read("ubicacion"), blocked, change);
+      noFields(await read(), expected);
+      noFields(await read("ubicacion"), expected);
       await pg.exec("ROLLBACK TO one");
     }
   });
@@ -212,12 +253,80 @@ test("seller chat reads the authorized historical offer and projects only the ow
       `offer=offer-'financialSettings'`, `offer=offer||'{"initialPaymentPercentage":101}'`, `offer=offer||'{"maxFinancedAmount":0}'`,
     ]) {
       await pg.exec('SAVEPOINT one;UPDATE "DataCreditoAssessment" SET ' + change);
-      assert.deepEqual(await read(), blocked, change);
+      noFields(await read(), change.includes("busy") ? /procesando/ : /oferta vigente/);
       await pg.exec("ROLLBACK TO one");
     }
   });
   await scenario("a withdrawal during the lookup prevents a late disclosure", async () => {
     beforeCap = () => pg.exec('UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now()');
     assert.deepEqual(await read(), blocked);
+  });
+  await scenario("a reassignment, blacklist, conflicting assessment or changed offer during review withholds all amounts", async () => {
+    for (const change of [
+      'UPDATE "CreditoBorrador" SET "vendedorId"=6',
+      'UPDATE "Vendedor" SET activo=false WHERE id=5',
+      `INSERT INTO "ListaNegraDocumento" VALUES ('9001234567',true)`,
+      `UPDATE "CreditoBorrador" SET payload=payload||jsonb_build_object('dataCreditoAssessmentId',gen_random_uuid())`,
+      `UPDATE "DataCreditoAssessment" SET offer=offer||'{"maxFinancedAmount":1400000}'`,
+      `UPDATE "DataCreditoAssessment" SET "claimTokenHash"='busy',"claimExpiresAt"=now()+interval '5 minutes'`,
+    ]) {
+      await pg.exec("SAVEPOINT late");
+      let changed = false;
+      beforeCap = async () => { await pg.exec(change); changed = true; };
+      noFields(await read());
+      assert.equal(changed, true);
+      await pg.exec("ROLLBACK TO late");
+    }
+  });
+  await scenario("only materialized applications count, and a signature past the offer deadline is location-only", async () => {
+    await pg.query(`INSERT INTO "CreditoBorrador"(id,"usuarioId","sedeId","vendedorId","clienteDocumento",payload)
+      VALUES(20,8,4,6,$1,'{}')`, [document]);
+    assert.equal((await read()).status, "ok");
+    assert.equal((await read("ubicacion")).fields[1].value, "Tienda Norte");
+    await pg.exec(`UPDATE "CreditoBorrador" SET "identitySigningReachedAt"=now(), "expiresAt"=now() WHERE id=10`);
+    noFields(await read(), /sigue en firma/);
+    assert.equal((await read("ubicacion")).status, "ok");
+  });
+  await scenario("other sellers' expired, pending withdrawal and ambiguous drafts reveal no history", async () => {
+    await pg.exec(`UPDATE "CreditoBorrador" SET "sedeId"=4, "vendedorId"=6`);
+    for (const mutation of ['UPDATE "CreditoBorrador" SET "expiresAt"=now()',
+      'UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now()',
+      'INSERT INTO "CreditoBorrador" SELECT * FROM "CreditoBorrador"']) {
+      await pg.exec('SAVEPOINT hidden;' + mutation);
+      assert.deepEqual(await read(), blocked);
+      assert.deepEqual(await read("ubicacion"), blocked);
+      await pg.exec('ROLLBACK TO hidden');
+    }
+  });
+  await scenario("the original encrypted query fills an absent or corrected surname on the same authorized application", async () => {
+    await secureSource();
+    for (const payload of [{ clienteDocumento: document }, { clienteDocumento: document, clientePrimerApellido: "Actualizado" }]) {
+      await pg.query('UPDATE "CreditoBorrador" SET payload=$1',[payload]);
+      const response = await read();
+      assert.deepEqual(response.fields?.map(field => field.value), ["27,5%", "$1.800.000"]);
+      assert.doesNotMatch(JSON.stringify(response), /Prueba|Actualizado|private|not for chat|9001234567/i);
+    }
+    assert.equal(calls.filter(sql => sql.includes('"DataCreditoAssessmentSecurePayload"')).length, 2);
+    await pg.exec(`UPDATE "DataCreditoAssessment" SET "sellerId"=6`);
+    calls.length = 0;
+    noFields(await read());
+    assert.ok(!calls.some(sql => sql.includes('"DataCreditoAssessmentSecurePayload"')));
+  });
+  await scenario("an unrelated encrypted record or missing assessment never supplies terms", async () => {
+    await secureSource("9001234568");
+    await pg.exec(`UPDATE "CreditoBorrador" SET payload=payload-'clientePrimerApellido'`);
+    noFields(await read());
+    await pg.exec(`UPDATE "CreditoBorrador" SET "dataCreditoAssessmentId"=NULL,
+      payload=payload||'{"solicitudOrigen":"DATACREDITO","dataCreditoStatus":"PENDING"}'::jsonb`);
+    noFields(await read(), /estudio vinculado/);
+  });
+  await scenario("a database failure is journalled as an error and never misreported as a missing application", async () => {
+    beforeCap = () => { throw Error("private 9001234567 SQL"); };
+    const events = [];
+    const reply = await answerSeller({actor,session:"lab",secret:randomBytes(32).toString("hex"),query:{intent:"condiciones",documento:document},
+      operations:{condiciones:(who, number)=>consultarEstudio(who,number,"condiciones")},
+      journal:{begin:async()=>"accepted",end:async(_,status)=>events.push(status)}});
+    assert.deepEqual(events, ["error"]);
+    noFields(reply, /en este momento/);
   });
 });

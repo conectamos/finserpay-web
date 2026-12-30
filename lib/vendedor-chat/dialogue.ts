@@ -51,12 +51,20 @@ function classify(input: string): SellerIntent | null {
   const matched = new Set<SellerIntent>();
   if (/\b(cupo|inicial|condiciones|aprobaron|habilitaron|monto|porcentaje|resultado)\b/.test(text)) matched.add("condiciones");
   if (/\b(donde|quien|sede|vendedor|tienda|aliado|ubicar|ubicacion)\b/.test(text) &&
-      /\b(estudio|consulta|solicitud|consultaron|tramite|asesor)\b/.test(text)) matched.add("ubicacion");
+      /\b(estudio|consulta|solicitud|consultaron|consulto|tramite|asesor|credito)\b/.test(text) ||
+      /^(y )?(el |la )?(asesor|vendedor|sede|aliado|tienda|ubicacion)$/.test(text) ||
+      /\ben que (punto de venta|almacen|sucursal)\b/.test(text)) matched.add("ubicacion");
   if (/\b(desistir|desistimiento|desisto|desiste)\b/.test(text) ||
     /\b(cancelar|retirar|liberar|anular|cancelame|cancela) (la |esta |mi )?solicitud\b/.test(text)) matched.add("desistir");
   if (/\b(prorroga|prorrogar|extender|aplazar|aplazamiento|extension|ampliar el plazo|(un dia|dos dias) mas para pagar)\b/.test(text)) matched.add("prorroga");
   if (matched.size > 1) return null;
   if (matched.size === 1) return [...matched][0];
+  // A generic lookup is a request for the existing study. "Consulta" alone
+  // should not match the many location examples that happen to contain it.
+  if (/\b(informacion|info|datos) (de |del |sobre |para )((la |el |esta |este )?(cedula|documento|cliente|estudio|solicitud))\b/.test(text) ||
+      /\b(como le fue|que le salio|cuanto tiene|esta aprobad[oa]|que tiene aprobado|tiene (una )?solicitud activa)\b/.test(text) ||
+      /^(hola )?(sofia )?(me (puedes|puede) )?(consulta(r)?|revisa(r)?|verifica(r)?|busca(r)?|ver) (la |el |esta |este )?(cedula|cliente|documento|estudio|solicitud)( por favor)?$/.test(text) ||
+      /^(consulta(r)?|estudio|informacion|info|dame informacion)( por favor)?$/.test(text)) return "condiciones";
   const terms = features(text), length = norm(terms);
   if (terms.size < 4 || !length) return null;
   const scores = intents.map(intent => {
@@ -81,8 +89,10 @@ export function readSellerTurn(raw: string, pending?: SellerIntent) {
   const document = numbers[0]?.[0].replace(/\D/g, "");
   if (numbers.length > 1 || (document && !validDocument(document))) return {kind: "invalid"} as const;
   const words = clean(input);
-  const intent = document && (!words || /^(cc|cedula|mi cedula|la cedula|documento)$/.test(words)) ? pending : classify(input);
-  if (!intent && document && (!words || /^(cc|cedula|mi cedula|la cedula|documento)$/.test(words))) return {kind: "document", document} as const;
+  const onlyDocument = !words || /^(es |esta es )?(la |el |mi |su )?(cc|c c|cedula|documento|numero de cedula)( del cliente| del titular)?( es)?$/.test(words)
+    || !!pending && /^(es|el numero es)$/.test(words);
+  const intent = document && onlyDocument ? pending : classify(input);
+  if (!intent && document && onlyDocument) return {kind: "document", document} as const;
   // A new number with unclear wording must never leave the previous case active.
   if (!intent && document) return {kind: "invalid"} as const;
   return intent ? {kind: "request", intent, document} as const : {kind: "unknown"} as const;
