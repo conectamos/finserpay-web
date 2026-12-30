@@ -100,10 +100,11 @@ function contractSeal(credit: Credit) {
 }
 
 const normalizedReference = (value: string | null | undefined) => (value ?? "").trim().replace(/\s+/g, " ").toUpperCase();
+type LoadedWelcomeVariant = { welcomeVariant: NonNullable<NativeWelcomePermissionSource["welcomeVariant"]>; signedModel?: string };
 
 /** Route only from Credito's persisted Sede → Aliado relation. The final locked
  * read also protects that Sede and Aliado against concurrent reassignment. */
-async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean, template: WelcomePlanTemplate): Promise<NonNullable<NativeWelcomePermissionSource["welcomeVariant"]> | null> {
+async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean, template: WelcomePlanTemplate): Promise<LoadedWelcomeVariant | null> {
   const seal = contractSeal(credit)?.snapshot;
   const live = credit.referenciaEquipo, signed = seal?.referenciaEquipo;
   const liveNormalized = normalizedReference(live), signedNormalized = normalizedReference(signed);
@@ -120,17 +121,21 @@ async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean, 
       `SELECT a.id,a.codigo,a.nombre FROM public."Aliado" a WHERE a.id=$1 ${lock ? "FOR SHARE OF a" : ""}`, credit.allyId);
     if (!ally || ally.id !== credit.allyId) return null;
     if (normalizedReference(ally.codigo) === ALIADO_CONECTAMOS.codigo && normalizedReference(ally.nombre) === ALIADO_CONECTAMOS.nombre && reference)
-      return { kind: "conectamos", allyId: ally.id, reference };
+      return { welcomeVariant: { kind: "conectamos", allyId: ally.id, reference } };
   }
-  if (template !== FINSER_WELCOME_PLAN_V5_TEMPLATE)
-    return { kind: "general", allyId: credit.allyId ?? null, ...(reference ? {reference} : {}), ...(imei ? {imei} : {}) };
-  // The factory's referenciaEquipo can include a product prefix. V5 displays
-  // only the model verified against the financing seal, never a parsed prefix.
+  // The factory can prefix referenciaEquipo with the product. Prefer the
+  // separately verified model. Only V4 keeps its legacy signed reference.
+  const v5 = template === FINSER_WELCOME_PLAN_V5_TEMPLATE;
   const model = credit.equipoModelo;
-  if (model && seal?.equipoModelo && normalizedReference(model) !== normalizedReference(seal.equipoModelo)) return null;
-  const verified = validWelcomeEquipmentReference(model) && validWelcomeEquipmentReference(seal?.equipoModelo)
-    && ![credit.imei,credit.deviceUid].map(normalizedReference).includes(normalizedReference(model));
-  return { kind: "general", allyId: credit.allyId ?? null, ...(verified ? {reference:model} : {}), ...(imei ? {imei} : {}) };
+  const matches = normalizedReference(model) === normalizedReference(seal?.equipoModelo);
+  if (v5 && model && seal?.equipoModelo && !matches) return null;
+  // Keep the legacy field order in the fingerprint for existing references.
+  const general = (value?: string) => ({ kind: "general", allyId: credit.allyId ?? null,
+    ...(value ? { reference: value } : {}), ...(imei ? {imei} : {}) } as const);
+  if ((v5 || reference) && matches && validWelcomeEquipmentReference(model) && validWelcomeEquipmentReference(seal?.equipoModelo)
+      && ![credit.imei,credit.deviceUid].map(normalizedReference).includes(normalizedReference(model)))
+    return { welcomeVariant: general(model), signedModel: model };
+  return { welcomeVariant: general(v5 ? undefined : reference) };
 }
 
 /** The durable signed checklist is a new canonical contact and servicing proof.
@@ -213,10 +218,10 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
   if(summary && !welcomeContractTermsMatch(credit))return held("contract_terms_mismatch");
   const withVariant = async (source: SourceObservation | null): Promise<SourceObservation | null> => {
     if (!source || !v3) return source;
-    const welcomeVariant = await loadWelcomeVariant(db,credit,lock,template);
-    if (!welcomeVariant) return held("contract_terms_mismatch");
-    const verifiedCredit = template === FINSER_WELCOME_PLAN_V5_TEMPLATE && welcomeVariant.kind === "general" && welcomeVariant.reference
-      ? { ...source.primary.credit, signedModel:welcomeVariant.reference } : source.primary.credit;
+    const variant = await loadWelcomeVariant(db,credit,lock,template);
+    if (!variant) return held("contract_terms_mismatch");
+    const { welcomeVariant, signedModel } = variant;
+    const verifiedCredit = signedModel ? { ...source.primary.credit, signedModel } : source.primary.credit;
     return { ...source, primary: { ...source.primary, credit:verifiedCredit, welcomeVariant } };
   };
   const signedAuthorization = await readVerifiedCreditHolderAuthorization(creditId, db);

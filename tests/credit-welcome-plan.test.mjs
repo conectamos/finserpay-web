@@ -154,7 +154,8 @@ test("the general welcome takes only the signed model, keeping PDF and CONECTAMO
     const f=await fixture(t,{v3:true,allyCode:"OTRO",brand,model,reference,sealedReference:reference});
     for(const template of [v3,v5]){
       const original=await f.load("signed-origination",false,template);
-      assert.equal(original.primary.welcomeVariant.reference,template===v5?model:reference);
+      assert.equal(original.primary.welcomeVariant.reference,model);
+      assert.equal(original.primary.credit.signedModel,model);
       assert.equal(original.primary.credit.equipment,reference);
       const proof=await prepareNativeWelcomePlan({...original.primary,consent:original.consent},now,async input=>{
         assert.equal(input.equipo,reference);
@@ -163,17 +164,28 @@ test("the general welcome takes only the signed model, keeping PDF and CONECTAMO
       assert.ok(proof);
       const fresh=await f.load("signed-origination",true,template);
       assert.ok(validateNativeWelcomePlanAuthority({...fresh.primary,consent:fresh.consent},proof.authority,now));
+      f.credit.equipoModelo=null;
+      const stale=await f.load("signed-origination",true,template);
+      assert.equal(validateNativeWelcomePlanAuthority({...stale.primary,consent:stale.consent},proof.authority,now),false);
+      f.credit.equipoModelo=model;
     }
     f.ally.codigo="CONECTAMOS";
-    const routed=await f.load("signed-origination",true,v5);
-    assert.deepEqual(routed.primary.welcomeVariant,{kind:"conectamos",allyId:9,reference});
-    assert.ok(await prepareNativeWelcomePlan({...routed.primary,consent:routed.consent},now,undefined,conectamos));
+    for(const template of [v3,v5]){
+      const routed=await f.load("signed-origination",true,template);
+      assert.deepEqual(routed.primary.welcomeVariant,{kind:"conectamos",allyId:9,reference});
+      assert.equal(routed.primary.credit.signedModel,undefined);
+      assert.ok(await prepareNativeWelcomePlan({...routed.primary,consent:routed.consent},now,undefined,conectamos));
+    }
     f.ally.codigo="OTRO";
     f.credit.equipoModelo="OTRO";
     assert.equal(await f.load("signed-origination",true,v5),null);
-    f.credit.equipoModelo=null;
-    assert.equal((await f.load("signed-origination",true,v5)).primary.welcomeVariant.reference,undefined);
-    assert.equal((await f.load("signed-origination",true,v3)).primary.welcomeVariant.reference,reference);
+    for(const legacy of [null,"OTRO"]){
+      f.credit.equipoModelo=legacy;
+      const found=await f.load("signed-origination",true,v3);
+      assert.equal(found.primary.welcomeVariant.reference,reference);
+      assert.equal(found.primary.credit.signedModel,undefined);
+      assert.ok(await prepareNativeWelcomePlan({...found.primary,consent:found.consent},now,undefined,v3));
+    }
   }
 });
 

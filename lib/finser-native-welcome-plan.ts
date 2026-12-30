@@ -57,7 +57,7 @@ function validWelcomeVariant(source:NativeWelcomePermissionSource,template:Welco
   const positiveId=typeof variant.allyId==="number"&&Number.isSafeInteger(variant.allyId)&&variant.allyId>0;
   if(isGeneralWelcomeTemplate(template))return variant.kind==="general"&&(variant.allyId===null||positiveId)&&
     (variant.reference===undefined||validWelcomeEquipmentReference(variant.reference)&&
-      variant.reference===(template===FINSER_WELCOME_PLAN_V5_TEMPLATE?source.credit.signedModel:source.credit.equipment))&&
+      variant.reference===(source.credit.signedModel??(template===FINSER_WELCOME_PLAN_V5_TEMPLATE?undefined:source.credit.equipment)))&&
     (variant.imei===undefined||typeof variant.imei==="string"&&/^\d{15}$/.test(variant.imei));
   return variant.kind==="conectamos"&&positiveId&&validWelcomeEquipmentReference(variant.reference)&&variant.reference===source.credit.equipment;
 }

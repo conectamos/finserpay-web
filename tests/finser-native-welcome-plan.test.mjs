@@ -271,12 +271,12 @@ async function generalWelcome(t,version){
   };
   const send=createWhatsAppAutomationMetaSender({database:adapter(f.db),env,fetcher,now:()=>proofNow.getTime(),
     rateLimitGuard:unrestrictedMetaRateLimitFixture,withSendGuard:work=>work()});
-  const input=async template=>{
+  const input=async (template,legacy=false)=>{
     const data=source(),model='IPHONE 17 PRO MAX 256 GB';
     data.credit.equipment='IPHONE '+model;
-    if(template===v5)data.credit.signedModel=model;
+    if(!legacy)data.credit.signedModel=model;
     Object.assign(data.plan,{cuotaInicial:100000,saldoBaseFinanciado:500000});
-    data.welcomeVariant={kind:'general',allyId:9,reference:template===v5?model:data.credit.equipment,imei:'000000000000001'};
+    data.welcomeVariant={kind:'general',allyId:9,reference:legacy?data.credit.equipment:model,imei:'000000000000001'};
     const proof=await prepareNativeWelcomePlan(data,proofNow,render,template);
     assert.ok(proof);
     const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',maximumFractionDigits:2});
@@ -287,21 +287,21 @@ async function generalWelcome(t,version){
   return {f,env,send,input};
 }
 
-test('V5 sends one document and ten named fields, preserving the exact CRM preview and CTA',async t=>{
-  const {f,send,input}=await generalWelcome(t,v5);
-  const request=await input(v5);
+for(const version of [v4,v5])test(version+' sends the model alone, one document and ten named fields, preserving the exact CRM preview and CTA',async t=>{
+  const {f,send,input}=await generalWelcome(t,version);
+  const request=await input(version);
   const result=await send(request);
   assert.equal(result.status,'accepted',result.code);
   const sent=f.requests.find(item=>typeof item==='object');
-  assert.equal(sent.template.name,v5);
+  assert.equal(sent.template.name,version);
   const [header,body]=sent.template.components;
   assert.deepEqual(header.parameters,[{type:'document',document:{id:'927654321098765',filename:'plan-pagos.pdf'}}]);
-  const content=WELCOME_PLAN_CONTENT[v5];
+  const content=WELCOME_PLAN_CONTENT[version];
   assert.deepEqual(body.parameters,request.body.map((text,i)=>({type:'text',parameter_name:content.names[i],text})));
   const saved=(await f.db.query('SELECT m.text,m.attachment,o."templateName" FROM "AttentionMessage" m JOIN "WhatsAppAutomationMetaOutbox" o ON o."messageId"=m.id')).rows;
-  assert.equal(saved.length,1);assert.equal(saved[0].templateName,v5);
+  assert.equal(saved.length,1);assert.equal(saved[0].templateName,version);
   assert.equal(saved[0].attachment.fileName,'plan-pagos.pdf');
-  assert.equal(saved[0].text.split('━━━━━━━━━').length-1,4);
+  assert.deepEqual(saved[0].text.split('\n').filter(line=>line.includes('━')),Array(4).fill('━'.repeat(version===v5?9:16)));
   assert.ok(saved[0].text.includes('▪️ Referencia: *IPHONE 17 PRO MAX 256 GB*'));
   assert.ok(!saved[0].text.includes('IPHONE IPHONE'));
   assert.ok(saved[0].text.endsWith('APP FINSER PAY: https://finserpay.com/clientes'));
@@ -311,10 +311,15 @@ test('V5 sends one document and ten named fields, preserving the exact CRM previ
 
 test('upgrading V4 to V5 never rewrites an existing delivery, PDF or operation',async t=>{
   const {f,env,send,input}=await generalWelcome(t,v4);
-  const prior=await input(v4);
+  const prior=await input(v4,true);
   assert.equal((await send(prior)).status,'accepted');
   const snapshots=async()=>(await f.db.query('SELECT o.*,m.text,m.attachment FROM "WhatsAppAutomationMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"')).rows;
   const before=await snapshots();assert.equal(before.length,1);assert.equal(before[0].templateName,v4);
+  assert.ok(before[0].text.includes('IPHONE IPHONE 17 PRO MAX'));
+  const modelOnly=await input(v4);
+  assert.equal((await send(modelOnly)).code,'AUTOMATION_OPERATION_CONFLICT');
+  assert.deepEqual(await snapshots(),before);
+  assert.equal(f.messages,1);assert.equal(f.uploads,1);
   await f.db.transaction(tx=>installWelcomeV5Templates(tx));
   env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE=v5;
   const next=await input(v5);
@@ -327,11 +332,14 @@ test('upgrading V4 to V5 never rewrites an existing delivery, PDF or operation',
 test('a V4 reservation in flight remains owned by V4 and can reconcile after V5 activation without retry',async t=>{
   const {f,env,send,input}=await generalWelcome(t,v4);
   const store=createWhatsAppAutomationMetaStore(adapter(f.db),{now:()=>proofNow});
-  const reserved=await store.reserve(await input(v4));
+  const reserved=await store.reserve(await input(v4,true));
   assert.ok(reserved.claimed);
   const {id,leaseToken}=reserved.row;
   const snapshots=async()=>(await f.db.query('SELECT o.*,m.text,m.attachment,m."deliveryStatus" FROM "WhatsAppAutomationMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"')).rows;
   const queued=await snapshots();
+  assert.equal((await send(await input(v4))).code,'AUTOMATION_OPERATION_CONFLICT');
+  assert.deepEqual(await snapshots(),queued);
+  assert.equal(f.messages,0);assert.equal(f.uploads,0);
   await f.db.transaction(tx=>installWelcomeV5Templates(tx));
   env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE=v5;
   assert.deepEqual(await snapshots(),queued);
