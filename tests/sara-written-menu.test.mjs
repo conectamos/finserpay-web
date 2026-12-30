@@ -7,8 +7,9 @@ import {upgradeSaraVerificationFollowup} from '../scripts/movil-ai-mfin/sara-ver
 import {upgradeSaraReadLogout} from '../scripts/movil-ai-mfin/sara-read-logout.mjs'
 import {ensureSaraLookupIndexes,verifySaraLookupIndexes} from '../scripts/movil-ai-mfin/sara-lookup-indexes.mjs'
 import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-lookup.mjs'
-import {upgradeSaraWrittenMenu,verifySaraPayoffContext} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
+import {upgradeSaraWrittenMenu,upgradeSaraReviewQuestions,verifySaraPayoffContext} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 import {verifySaraDaptaContext} from '../scripts/movil-ai-mfin/sara-dapta-context.mjs'
+import {upgradeSaraPaymentQuestions} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
 import {verifyVoiceOwnerRetryBoundary} from '../scripts/movil-ai-mfin/install-collections-live.mjs'
 
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
@@ -27,13 +28,16 @@ hooks.deregister()
 const requests=[
   ['RECOGER DEUDA','payoff'],['Quiero recoger mi deuda','payoff'],['¿Cuánto para recoger la deuda hoy?','payoff'],
   ['CUOTAS PENDIENTES','installment-count'],['HISTORIAL DE PAGOS','payment-history'],
+  ['Revisar pago','payment-history'],['Revisar algún pago','payment-history'],
+  ['Consultar credito','balance'],['Quiero consultar mi crédito','balance'],
 ]
 const receipt='DESCARGAR ÚLTIMO RECIBO'
 const legacy=[['LIQUIDAR DEUDA','payoff'],['Cuántas cuotas debo','installment-count'],['Mis pagos','payment-history']]
 const schema='movil_collections_live'
 const definitions=async f=>f.q(`SELECT p.proname,p.xmin::text AS version,p.prosrc AS body,to_jsonb(p)-'prosrc' AS authority
   FROM pg_proc p WHERE p.oid IN ('movil_collections_live.support_intent(text)'::regprocedure,
-    'movil_collections_live.account_question_topic(text)'::regprocedure) ORDER BY p.proname`)
+    'movil_collections_live.account_question_topic(text)'::regprocedure,
+    'movil_collections_live.policy(text,jsonb)'::regprocedure) ORDER BY p.proname`)
 
 test('written menu labels keep CRM text and require the same primary or active read-only authorization as list selections',{timeout:180000},async()=>{
   const f=await contextFixture()
@@ -50,6 +54,8 @@ test('written menu labels keep CRM text and require the same primary or active r
         await verifySaraLookupIndexes(f.db)
         await upgradeSaraIdentityLookup(f.db)
         if(aliases)await upgradeSaraWrittenMenu(f.db)
+        if(aliases==='review')await upgradeSaraReviewQuestions(f.db)
+        if(aliases==='review')await upgradeSaraPaymentQuestions(f.db)
         await verifySaraPayoffContext(f.db)
         await verifySaraDaptaContext(f.db,{access:'active'})
         await verifyVoiceOwnerRetryBoundary(f.db)
@@ -63,11 +69,37 @@ test('written menu labels keep CRM text and require the same primary or active r
       p.action_kind FROM ${schema}.policy($1,NULL::jsonb) p`,[text]))[0]
     assert.equal((await route('RECOGER DEUDA')).intent,null)
     await release(true)
+    const prior=await definitions(f)
+    assert.equal((await route('Revisar pago')).intent,null)
+    assert.equal((await route('Revisar pago')).topic,null)
+    assert.equal((await route('Consultar credito')).intent,'balance')
+    assert.equal((await route('Consultar credito')).topic,null)
+    const unchanged=['Quiero pagar mi cuota','Cómo puedo pagar','Ya pagué','Recibo de pago','Revisar pago de otro cliente',
+      'No quiero pagar','Ya realicé el pago','Hice un pago','Quiero pagar el total de la deuda','Quiero pagar y pedir prórroga',
+      'No quiero revisar pago','Revisar mi pago y solicitar una prórroga','Consultar un crédito nuevo','Necesito una prórroga','Consultar crédito de mi vecino']
+    const negatives=[]
+    for(const text of unchanged)negatives.push(await route(text))
+    await release('review')
     const changed=await definitions(f)
-    assert.equal(changed.length,2)
+    assert.deepEqual(changed.map(x=>x.authority),prior.map(x=>x.authority))
+    for(const [i,text] of unchanged.entries())assert.deepEqual(await route(text),negatives[i],text)
+    assert.equal(changed.length,3)
     assert.deepEqual(changed.map(x=>x.authority),baseline.map(x=>x.authority))
-    await release(true)
-    assert.deepEqual(await definitions(f),changed,'rerun must not replace either function again')
+    await release('review')
+    assert.deepEqual(await definitions(f),changed,'rerun must not replace any function again')
+    for(const text of ['Un pago','Algún pago','Mi pago','¿Aparece mi pago?','Revisa mi pago','Revisar el pago de mi cuota',
+      'Revisar pago de cuota','¿Ya se refleja mi pago?','¿Ya llegó mi abono?','QUIERO REVISAR ALGÚN PAGO']){
+      assert.deepEqual(await route(text),{intent:'balance',topic:'payment-history',action_kind:'request-document',multiple:false},text)
+    }
+    for(const text of ['El crédito','Mi crédito','Consultar crédito','Consultar tu crédito']){
+      assert.equal((await route(text)).topic,'balance',text)
+    }
+    for(const text of ['¿Cómo hago para pagar?','Pagar una cuota','Voy a pagar cuota','¿Por dónde puedo pagar mi cuota?',
+      'Cómo pagar una cuota','Cómo pago la cuota','Cómo se paga','Cómo se paga la cuota','¿Dónde pagar una cuota?',
+      'Por dónde pago','Por dónde se paga','Cómo hacer para pagar','Cómo se hace el pago','Para pagar',
+      'Puedo pagar mi cuota','Voy a pagar','Necesito pagar','Hacer pago','Realizar pago']){
+      assert.equal((await route(text)).action_kind,'payment-help',text)
+    }
     for(const [text,topic] of [...requests,...legacy]){
       const result=await route(text)
       assert.equal(result.intent,'balance',text)
@@ -102,6 +134,44 @@ test('written menu labels keep CRM text and require the same primary or active r
       assert.deepEqual(stored,{text,replyToWamid:null})
       return id
     }
+    // Reproduce the replies to the two alternatives in Sara's own prompt.
+    // Only use synthetic credits. Never infer authorization from a question.
+    for(const [turns,topic] of [
+      [['Revisar pago'],'payment-history'],
+      [['Revisar pago','Revisar pago','Consultar credito'],'balance'],
+    ])await isolated(async()=>{
+      const chat=await f.chat()
+      for(const text of turns){
+        const id=await literal(chat,text)
+        const turn=await f.candidate(id)
+        assert.equal(turn?.action_kind,'request-document',text)
+        assert.ok(turn.reply_text.includes('cédula'))
+        await f.send(id,'request-document',turn.reply_text)
+      }
+      const cc=await literal(chat,document)
+      assert.equal(await f.bundle(cc),null)
+      assert.equal(await f.advance(cc),'offer')
+      const offer=await f.send(cc,'clarification',birthYearCopy.offer)
+      const click=await chat.input('VALIDAR IDENTIDAD',offer)
+      assert.equal(await f.advance(click),'ask-year')
+      const prompt=await f.send(click,'clarification',readSessionPrompt)
+      const year=await chat.input('1980',prompt)
+      assert.equal(await f.advance(year),'verified')
+      const data=await f.bundle(year)
+      assert.ok(data?.holderYearSessionRef)
+      assert.equal(data.supportTopic,topic)
+      assert.deepEqual(data.credits.map(x=>x.id),[981])
+    })
+    await isolated(async()=>{
+      const request=await literal(primary,'Revisar pago')
+      const {reply_text:prompt}=await f.candidate(request)
+      await f.send(request,'request-document',prompt)
+      const cc=await literal(primary,document)
+      const data=await f.bundle(cc)
+      assert.ok(data)
+      assert.equal(data.supportTopic,'payment-history')
+      assert.ok(!data.holderYearSessionRef)
+    })
     const checkRead=async(chat,text,topic,session)=>{
       const id=await literal(chat,text)
       const row=await f.candidate(id)

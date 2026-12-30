@@ -63,13 +63,37 @@ const makePayment='^((hola|buen(as|os)? (dias?|tardes?|noches?))( sara)? )?(por 
 const directRule='WHEN message ~ '+quote(makePayment)+' THEN '
 const directPhrases=replacements.map(([,marker],index)=>[marker,directRule+(index===0?"'payment-help'":quote(payment))+' '+marker])
 export async function installSaraDirectPaymentPhrases(db){
+  await applyPhrases(db,directPhrases)
+}
+
+// The original payment instructions stay authoritative. Only explicit how-to
+// questions belong here, never a report of a transfer or a payment review.
+const installment='( (una |la |mi )?cuota)?'
+const howToPay='^((hola|buenas|buenos dias|buenas tardes|buenas noches) (sara )?)?(por favor )?('+
+  '(como|donde|por donde) ((hago para |hacer para |puedo |podria |debo |se puede )?pagar|pago|se paga)'+installment+
+  '|(como|donde|por donde) se (hace|realiza) (el |un )?pago( de (la |mi |una )?cuota)?'+
+  '|(para|puedo|voy a|necesito|quiero|quisiera|deseo) pagar'+installment+
+  '|(hacer|realizar|efectuar) pago( de (la |mi |una )?cuota)?)( hoy)?( por favor| porfa| gracias)?$'
+const guidance=directPhrases.map(([,existing],i)=>[existing,"WHEN message ~ "+quote(howToPay)+" THEN "+
+  (i===0?"'payment-help'":quote(payment))+' '+existing])
+export async function upgradeSaraPaymentQuestions(db){
+  await installSaraDirectPaymentPhrases(db)
+  await applyPhrases(db,guidance)
+  const {rows}=await db.query(`SELECT count(*)=3 AND bool_and(p.action_kind IS NOT DISTINCT FROM 'payment-help'
+    AND p.reply_text IS NOT DISTINCT FROM $1::text) AS ok
+    FROM (VALUES ('Cómo hago para pagar'),('Pagar una cuota'),('Voy a pagar cuota')) AS asks(body)
+    CROSS JOIN LATERAL movil_collections_live.policy(asks.body,NULL::jsonb) p`,[payment])
+  if(!rows[0]?.ok)throw Error('Sara payment question response mismatch')
+}
+
+async function applyPhrases(db,phrases){
   const before=await definition(db)
   if(!installed(before.body))throw Error('Missing existing payment intent recovery')
-  const present=directPhrases.map(([,next])=>before.body.split(next).length===2)
+  const present=phrases.map(([,next])=>before.body.split(next).length===2)
   if(present.every(Boolean))return
   if(present.some(Boolean))throw Error('Partial payment phrases installation')
   let body=before.body
-  for(const [marker,next] of directPhrases){
+  for(const [marker,next] of phrases){
     if(body.split(marker).length!==2)throw Error('Unexpected payment phrases baseline')
     body=body.replace(marker,()=>next)
   }

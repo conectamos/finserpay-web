@@ -169,6 +169,49 @@ export async function upgradeSaraWrittenMenu(db){
   return true
 }
 
+// Sara invites the customer to "consultar tu crédito o revisar algún pago".
+// Both direct answers need a topic before the existing identity challenge can
+// bind the next message (the document) to that exact read request.
+const reviewPrefix='^((hola|buenas|buenos dias|buenas tardes|buenas noches) (sara )?)?(por favor )?'
+const readVerb='((quiero|quisiera|deseo|necesito|puedo|me puedes ayudar a|me ayudas a|como puedo) )?'
+const reviewSuffix='( por favor| porfa| gracias)?$'
+const paymentObject='((un|el|mi|algun|mi ultimo|el ultimo) )?(pago|abono)( de (mi |la )?cuota)?'
+const reviewPayment=reviewPrefix+'('+readVerb+'(revisar|consultar|verificar|ver|revisa|revisame|verifica|verificame) ('+
+  paymentObject+'|(mis |los )?(pagos|abonos))|(algun|mi|el|un) (pago|abono)|'+
+  '(ya )?(aparece|figura|se refleja|se ve|se aplico|se registro|llego) '+paymentObject+
+  '|(mi|el) (pago|abono) (ya )?(aparece|figura|se refleja|se ve|se aplico|se registro|llego))'+reviewSuffix
+const reviewCredit=reviewPrefix+'('+readVerb+'(consultar|consulta|revisar|ver) (mi |el |tu )?credito|(mi|el) credito)'+reviewSuffix
+const reviewAliases=typedAliases.map(([signature,,anchor])=>{
+  const label=writtenLabel(signature===support?'message':'msg')
+  const fragment="WHEN "+label+" ~ "+quote(reviewPayment)+" THEN "+quote(signature===support?'balance':'payment-history')+
+    " WHEN "+label+" ~ "+quote(reviewCredit)+" THEN 'balance' "
+  return [signature,anchor,fragment]
+})
+
+export async function upgradeSaraReviewQuestions(db){
+  const states=[]
+  for(const [signature,anchor,fragment] of reviewAliases){
+    const {body,authority}=await definition(db,signature)
+    if(authority.definer||authority.volatility!=='i'||authority.config!=='{search_path=pg_catalog}'||
+      body.split(anchor).length!==2)throw Error('Sara review question baseline changed')
+    const installed=body.includes(fragment+anchor)
+    if([reviewPayment,reviewCredit].some(pattern=>body.split(pattern).length!==(installed?2:1)))
+      throw Error('Unexpected Sara review alias')
+    states.push(installed)
+  }
+  if(states[0]!==states[1])throw Error('Partial Sara review upgrade')
+  if(!states[0])for(const [signature,anchor,fragment] of reviewAliases)
+    await patch(db,signature,body=>exactly(body,anchor,fragment+anchor))
+  const {rows}=await db.query(`SELECT bool_and(
+    ${live}.support_intent(label) IS NOT DISTINCT FROM 'balance' AND
+    ${live}.account_question_topic(label) IS NOT DISTINCT FROM expected AND
+    ${identity}.birth_topic(label) IS NOT DISTINCT FROM expected
+  ) AS ok FROM (VALUES ('Revisar pago','payment-history'), ('Revisar algún pago','payment-history'),
+    ('Consultar credito','balance'), ('Consultar mi crédito','balance')) AS cases(label,expected)`)
+  if(rows[0]?.ok!==true)throw Error('Sara review question routing mismatch')
+  return true
+}
+
 export async function upgradeSaraPayoffContextBindings(db){
   const signature=context+'(text,text,text,uuid)'
   const prior=await definition(db,signature)
