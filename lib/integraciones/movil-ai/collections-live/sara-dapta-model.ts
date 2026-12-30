@@ -64,7 +64,8 @@ function approvedDescriptor(row:NativeRow){
 }
 export const saraDaptaCandidate=(row:NativeRow)=>approvedDescriptor(row)!==null
 
-async function readReply(response:Response,kind:string):Promise<string|null>{
+type DaptaEnvelope={version:1;intent:string;reply:unknown}
+async function readDaptaEnvelope(response:Response):Promise<DaptaEnvelope|null>{
   const media=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
   const length=response.headers.get('content-length')
   if(!response.ok||media!=='application/json'||length!==null&&(!/^\d+$/.test(length)||Number(length)>bodyLimit))return null
@@ -81,17 +82,16 @@ async function readReply(response:Response,kind:string):Promise<string|null>{
     }
     const value:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)))
     if(!exact(value,['result'])||!exact(value.result,['version','intent','reply'])||value.result.version!==1||
-       value.result.intent!==(kind==='clarification'?'unknown':'greeting'))return null
-    const reply=value.result.reply
-    return (kind==='sales'?sofiaDaptaPrefix(reply):saraDaptaSocialReply(kind,reply))?reply as string:null
+       typeof value.result.intent!=='string')return null
+    return {version:1,intent:value.result.intent,reply:value.result.reply}
   }finally{void reader.cancel().catch(()=>{})}
 }
 
-export function createSaraDaptaModel(input:Input){
-  const {enabled,flowUrl,dailyCredits,query}=input,fetchImpl=input.fetchImpl??fetch,timeoutMs=input.timeoutMs??6000
+/** Exact provider and transport shared by both the legacy and contextual flows. */
+export function createSaraDaptaTransport(input:{enabled:boolean;flowUrl:string|undefined;fetchImpl?:typeof fetch;timeoutMs?:number}){
+  const {enabled,flowUrl}=input,fetchImpl=input.fetchImpl??fetch,timeoutMs=input.timeoutMs??6000
   if(!enabled||typeof flowUrl!=='string'||flowUrl.length>2048||flowUrl!==flowUrl.trim()||
-     !integer(dailyCredits)||dailyCredits<saraDaptaMaxCallCredits||dailyCredits>saraDaptaMaxDailyCredits||
-     !integer(timeoutMs)||timeoutMs<1||timeoutMs>8000||typeof query!=='function'||typeof fetchImpl!=='function')return null
+     !integer(timeoutMs)||timeoutMs<1||timeoutMs>8000||typeof fetchImpl!=='function')return null
   let endpoint:URL
   try{endpoint=new URL(flowUrl)}catch{return null}
   if(endpoint.origin!=='https://api.dapta.ai'||endpoint.username||endpoint.password||endpoint.hash||
@@ -101,6 +101,25 @@ export function createSaraDaptaModel(input:Input){
   // the outbound URL, where transport and reverse-proxy logging can retain it.
   const apiKey=endpoint.searchParams.get('x-api-key')!
   endpoint.search=''
+  return async (body:string):Promise<DaptaEnvelope|null>=>{
+    if(typeof body!=='string'||Buffer.byteLength(body,'utf8')>bodyLimit)return null
+    const controller=new AbortController()
+    let timer:ReturnType<typeof setTimeout>|undefined
+    try{
+      const deadline=new Promise<null>(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeoutMs)})
+      const send=(async()=>readDaptaEnvelope(await fetchImpl(endpoint.toString(),{method:'POST',redirect:'error',cache:'no-store',
+        signal:controller.signal,headers:{'content-type':'application/json',accept:'application/json','x-api-key':apiKey},body})))()
+      return await Promise.race([send,deadline])
+    }catch{return null}
+    finally{if(timer)clearTimeout(timer);controller.abort()}
+  }
+}
+
+export function createSaraDaptaModel(input:Input){
+  const {dailyCredits,query}=input
+  if(!integer(dailyCredits)||dailyCredits<saraDaptaMaxCallCredits||dailyCredits>saraDaptaMaxDailyCredits||typeof query!=='function')return null
+  const post=createSaraDaptaTransport(input)
+  if(!post)return null
   return {
     async prepare(owner:OwnerContext,row:NativeRow):Promise<boolean>{
       const approved=approvedDescriptor(row)
@@ -118,15 +137,9 @@ export function createSaraDaptaModel(input:Input){
         if(!exact(admitted,['reservation_ref'])||typeof admitted.reservation_ref!=='string'||!uuid.test(admitted.reservation_ref))return false
         reservation=admitted.reservation_ref
       }catch{return false}
-      const controller=new AbortController()
-      let timer:ReturnType<typeof setTimeout>|undefined,reply:string|null=null
-      try{
-        const deadline=new Promise<null>(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeoutMs)})
-        const send=(async()=>readReply(await fetchImpl(endpoint.toString(),{method:'POST',redirect:'error',cache:'no-store',
-          signal:controller.signal,headers:{'content-type':'application/json',accept:'application/json','x-api-key':apiKey},body}),row.action_kind))()
-        reply=await Promise.race([send,deadline])
-      }catch{/* The reservation is conservatively charged even if Dapta fails. */}
-      finally{if(timer)clearTimeout(timer);controller.abort()}
+      const answer=await post(body)
+      const reply=answer&&answer.intent===(row.action_kind==='clarification'?'unknown':'greeting')&&
+        (row.action_kind==='sales'?sofiaDaptaPrefix(answer.reply):saraDaptaSocialReply(row.action_kind,answer.reply))?answer.reply as string:null
       try{
         const result=await query('dapta-settle','SELECT movil_collections_live.sara_dapta_settle($1,$2,$3,$4::uuid,$5) AS chosen',
           [...ownerArgs,reservation,reply])

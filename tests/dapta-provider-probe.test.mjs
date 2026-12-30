@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {verifyDaptaProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
+import {verifyDaptaProvider,verifyDaptaContextProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
 
 const key='Il1GJ-'+'a'.repeat(38)
 const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
@@ -43,4 +43,31 @@ test('predeploy stops when a provider returns an unexpected or unsafe response',
       return actor==='sofia'?result:reply('¡Hola! Con gusto te ayudo.')
     }}),/synthetic verification failed/)
   }
+})
+
+test('context probe requires three expected intents from multi-turn synthetic messages and no financial answer',async()=>{
+  const intents={
+    '¿Y cuánto sería para liquidar hoy?':'payoff',
+    'Voy a pagar cuota.':'payment-methods',
+    'Dos días por favor.':'extension',
+  }
+  const seen=[]
+  const mock=async(url,options)=>{
+    assert.equal(url,endpoint)
+    assert.equal(options.headers['x-api-key'],key)
+    const request=JSON.parse(JSON.parse(options.body).payload)
+    assert.equal(request.actor,'sara');assert.equal(request.version,1)
+    assert.ok(request.messages.length>=2&&request.messages.some(m=>m.role==='assistant'))
+    const intent=intents[request.messages.at(-1).text]
+    assert.ok(intent);seen.push(intent)
+    return Response.json({result:{version:1,intent,reply:null}})
+  }
+  const result=await verifyDaptaContextProvider({env,fetchImpl:mock})
+  assert.deepEqual(seen.sort(),['extension','payment-methods','payoff'])
+  assert.deepEqual(result.intents,['payoff','payment-methods','extension'])
+  assert.equal(JSON.stringify(result).includes(key),false)
+  await assert.rejects(verifyDaptaContextProvider({env,fetchImpl:async(url,options)=>{
+    const response=await mock(url,options),value=await response.json()
+    return Response.json({result:{...value.result,reply:'Tu deuda es de 100 pesos'}})
+  }}),/synthetic verification failed/)
 })

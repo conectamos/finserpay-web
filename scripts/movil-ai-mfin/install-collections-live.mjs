@@ -536,6 +536,60 @@ export async function upgradeSaraPayoffContext(env=process.env){
  }finally{await db.end()}
 }
 
+export function validateSaraDaptaContextRelease(env){
+ const pin=env.FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||
+    !['true','false'].includes(env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED)||env.FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT)throw fail('sara_dapta_context_release');
+ validateSaraPayoffContextRelease({...env,FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT:'',FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT:pin});
+}
+
+/** Install and verify the bounded context adapter without changing financial authorization. */
+export async function upgradeSaraDaptaContext(env=process.env){
+ validateSaraDaptaContextRelease(env);
+ const activate=env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED==='true';
+ if(activate){
+  const {verifyDaptaContextProvider}=await import('./dapta-provider-probe.mjs');
+  const proof=await verifyDaptaContextProvider({env});
+  console.log('Dapta contextual synthetic provider verified',proof);
+ }
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_dapta_context',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    const retry=await import('./voice-owner-retry.mjs');
+    const economic=await import('./sara-economic-model.mjs');
+    const birthyear=await import('./sara-birthyear-auth.mjs');
+    const payoff=await import('./sara-payoff-context.mjs');
+    const context=await import('./sara-dapta-context.mjs');
+    await verifyVoiceOwnerRetryBoundary(db);
+    await retry.verifyRetrySchema(db);
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await payoff.verifySaraPayoffContext(db);
+    await context.installSaraDaptaContext(db);
+    if(activate)await context.grantSaraDaptaContextRuntime(db);
+    await context.verifySaraDaptaContext(db,{access:activate?'active':'dormant'});
+    await payoff.verifySaraPayoffContext(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await economic.verifySaraDaptaModel(db,{access:'active'});
+    await retry.verifyRetrySchema(db);
+    await verifyVoiceOwnerRetryBoundary(db);
+   });
+  });
+  console.log('sara dapta context schema verified',{active:activate});
+ }finally{await db.end()}
+}
+
 function voiceRelease(env,active){
  const sha=env.FINSER_MOVIL_COLLECTIONS_VOICE_RELEASE_COMMIT;
  const recipient=env.FINSER_MOVIL_AUDIO_TEST_RECIPIENT,expiresAt=env.FINSER_MOVIL_AUDIO_TEST_EXPIRES_AT;
@@ -558,16 +612,25 @@ export async function verifyVoiceResidentBoundary(db,audioGranted,daptaGranted=f
  const birthyear=(await db.query(`SELECT to_regprocedure($1::text) IS NOT NULL AS present,
   CASE WHEN to_regprocedure($1::text) IS NOT NULL THEN has_function_privilege($2::text,to_regprocedure($1::text),'EXECUTE') ELSE false END AS active`,[signature,rolePlans[0][1]])).rows[0];
  if(birthyear?.present)await (await import('./sara-birthyear-auth.mjs')).verifySaraBirthyearAuth(db,{access:birthyear.active?'active':'dormant'});
+ const contextSignatures=['movil_collections_live.sara_dapta_context_admit(text,text,text,uuid,int,bigint)',
+  'movil_collections_live.sara_dapta_context_settle(text,text,text,uuid,text,text)'];
+ const context=(await db.query(`SELECT count(*) FILTER(WHERE oid IS NOT NULL)::int AS present,
+  count(*) FILTER(WHERE oid IS NOT NULL AND has_function_privilege($2::text,oid,'EXECUTE'))::int AS granted
+  FROM (SELECT to_regprocedure(signature) AS oid FROM unnest($1::text[]) signature) p`,[contextSignatures,rolePlans[0][1]])).rows[0];
+ if(context?.present!==0){
+  if(context?.present!==2||![0,2].includes(context.granted))throw fail('voice_resident_context_boundary');
+  await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:context.granted===2?'active':'dormant'});
+ }
  const expected=[...rolePlans[0][2],...(daptaGranted?['sara_dapta_admit','sara_dapta_settle']:[])],audio=['discover','claim','check_claim','complete','fail'];
  const row=(await db.query(`SELECT
   (SELECT NOT(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_roles WHERE rolname=$1) AS restricted,
   NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
    AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE')
-   AND NOT ((n.nspname='movil_collections_live' AND p.proname=ANY($2::text[])) OR ($3::boolean AND n.nspname='movil_audio' AND p.proname=ANY($4::text[])) OR ($5::boolean AND p.oid=to_regprocedure($6)))) AS no_other_definers,
+   AND NOT ((n.nspname='movil_collections_live' AND p.proname=ANY($2::text[])) OR ($3::boolean AND n.nspname='movil_audio' AND p.proname=ANY($4::text[])) OR ($5::boolean AND p.oid=to_regprocedure($6)) OR ($7::boolean AND p.oid IN (to_regprocedure($8),to_regprocedure($9))))) AS no_other_definers,
   NOT EXISTS(SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=$1) AS no_memberships,
   NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f')
    AND (has_table_privilege($1,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege($1,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
-  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create`,[rolePlans[0][1],expected,audioGranted,audio,birthyear?.active===true,signature])).rows[0];
+  NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege($1,n.oid,'CREATE')) AS no_create`,[rolePlans[0][1],expected,audioGranted,audio,birthyear?.active===true,signature,context?.granted===2,...contextSignatures])).rows[0];
  if(!row||Object.values(row).some(value=>value!==true))throw fail('voice_resident_boundary');
 }
 

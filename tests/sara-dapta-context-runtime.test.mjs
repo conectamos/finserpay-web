@@ -1,0 +1,141 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {fileURLToPath} from 'node:url'
+import path from 'node:path'
+import {X509Certificate} from 'node:crypto'
+import {createJiti} from 'jiti'
+
+const root=fileURLToPath(new URL('..',import.meta.url))
+const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
+const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
+const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
+const {saraDaptaContextCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const {saraPaymentHelp,saraPayoffGuidance}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
+const ca=new X509Certificate(pem),date=new Date(Date.parse(ca.validFrom)+10_000)
+const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-0001',proofDigest:'a'.repeat(64)}
+const uuid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
+const flowKey='Il1GJ-'+'A'.repeat(38),endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
+const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
+const baseline='Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'
+const row=(n,kind='clarification',reply=baseline)=>({inbound_id:uuid(n),conversation_id:uuid(n+20),conversation_version:1,action_kind:kind,reply_text:reply,
+  inbound_at:new Date(date.getTime()-1000),observed_at:new Date(date.getTime()-500),valid_until:new Date(date.getTime()+60000),proof_ref:'LAB-PROOF'})
+const roleCheck={login:'movil_collections_live_worker',role:'movil_collections_live_worker',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}
+const config={[prefix+'ENABLED']:'true',[prefix+'RESIDENT_ENABLED']:'true',[prefix+'DISPATCHER']:'finser-resident',[prefix+'PUBLIC_ONLY']:'true',[prefix+'SCOPE_REF']:owner.scopeRef,[prefix+'PG_ROLE']:'movil_collections_live_worker',
+  [prefix+'DATABASE_URL']:`postgresql://movil_collections_live_worker:${Buffer.alloc(32,5).toString('base64url')}@postgres.railway.internal/railway`,
+  [prefix+'PG_CA_PEM']:pem,[prefix+'PG_CA_SHA256']:ca.fingerprint256,[prefix+'REQUEST_KEY_ID']:'context-request-fixture',[prefix+'REQUEST_KEY_HEX']:Buffer.alloc(32,1).toString('hex'),[prefix+'RESPONSE_KEY_ID']:'context-response-fixture',[prefix+'RESPONSE_KEY_HEX']:Buffer.alloc(32,2).toString('hex'),[prefix+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),
+  WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_FLOW_URL:`${endpoint}?x-api-key=${flowKey}`,FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'500'}
+
+const jsonReply=(intent,reply=null)=>new Response(JSON.stringify({result:{version:1,intent,reply}}),{headers:{'content-type':'application/json'}})
+async function until(condition){
+  for(let n=0;n<100;n++){if(condition()){await new Promise(resolve=>setImmediate(resolve));return}await new Promise(resolve=>setImmediate(resolve))}
+  assert.fail('Background context attempt did not reach the expected phase')
+}
+
+test('context scheduling handles two conversations concurrently, completes each generic turn, and never waits to send known native payment instructions',async t=>{
+  const rows=[row(1),row(2),row(3),row(4,'payment-help',saraPaymentHelp)]
+  const contexts={
+    [uuid(1)]:[{role:'user',text:'quiero saber cuanto debo'},{role:'assistant',text:'cuentame que necesitas revisar'},{role:'user',text:'entonces como podemos cancelar la deuda pendiente'}],
+    [uuid(2)]:[{role:'user',text:'quiero ayuda'},{role:'user',text:'necesito hablar con una persona'}],
+    [uuid(3)]:[{role:'user',text:'que hacemos ahora'}],
+  }
+  const admitted=new Map(),selected=new Map(),outbox=new Map(),accepted=new Set(),calls=[],settled=[],posts=[],sqlEvents=[]
+  let concurrent=0,maxConcurrent=0
+  const fakeFetch=t.mock.method(globalThis,'fetch',async(url,init)=>{
+    assert.equal(url,endpoint);assert.equal(init.headers['x-api-key'],flowKey)
+    const payload=JSON.parse(JSON.parse(init.body).payload)
+    assert.equal(payload.version,1);assert.equal(payload.actor,'sara')
+    const inbound=Object.keys(contexts).find(key=>JSON.stringify(contexts[key])===JSON.stringify(payload.messages))
+    assert.ok(inbound,'provider received only the projected context')
+    concurrent++;maxConcurrent=Math.max(maxConcurrent,concurrent)
+    return new Promise(resolve=>calls.push({inbound,complete:(value)=>{concurrent--;resolve(value)}}))
+  })
+  const current=(id)=>({...rows.find(item=>item.inbound_id===id),...selected.get(id)})
+  const provider={async verifyConnection(){},async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.context-test',recipient:input.recipient}}}
+  const runtime=createCollectionsLiveRuntime(config,()=>provider,()=>({async connect(){return {async query(sql,params=[]){
+    if(sql.startsWith('SELECT session_user'))return {rows:[roleCheck]}
+    if(sql.includes('set_config')){sqlEvents.push(sql);return {rows:[]}}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.resident_admit'))return {rows:[{owner_revision:owner.ownerRevision,proof_digest:owner.proofDigest}]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.observe'))return {rows:rows.filter(item=>!accepted.has(item.inbound_id)).map(item=>current(item.inbound_id))}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.sara_dapta_context_admit')){
+      const inbound=params[3],reservation=uuid(Number(inbound.slice(-2))+40)
+      assert.deepEqual(params,[...Object.values(owner),inbound,1,500]);assert.ok(contexts[inbound]);assert.ok(!admitted.has(inbound))
+      admitted.set(inbound,reservation);return {rows:[{reservation_ref:reservation,messages:contexts[inbound]}]}
+    }
+    if(sql.startsWith('SELECT movil_collections_live.sara_dapta_context_settle')){
+      const [reservation,intent,reply]=params.slice(3),inbound=[...admitted].find(([,value])=>value===reservation)?.[0]
+      assert.ok(inbound);settled.push({inbound,intent,reply})
+      if(intent==='payoff')selected.set(inbound,{action_kind:'request-document',reply_text:saraPayoffGuidance.request})
+      else if(intent==='human')selected.set(inbound,{action_kind:'clarification',reply_text:saraDaptaContextCopies.human})
+      return {rows:[{chosen:intent!==null}]}
+    }
+    if(sql.startsWith('SELECT * FROM movil_collections_live.reserve')){
+      const inbound=params[3],native=current(inbound),oid=uuid(Number(inbound.slice(-2))+60)
+      assert.equal(params[7],native.action_kind);assert.equal(params[8],native.reply_text);assert.ok(!outbox.has(oid))
+      outbox.set(oid,{native,claim:params[5],actionDigest:params[6],started:false,status:null})
+      return {rows:[{result:'reserved',outbox_id:oid,lease_token:uuid(100),contact_key:'573000000000',inbound_at:native.inbound_at,inbound_wamid:'wamid.demo',reply_text:native.reply_text}]}
+    }
+    if(sql.startsWith('SELECT movil_collections_live.start_send')){const item=outbox.get(params[3]);assert.ok(item&&!item.started);item.started=true;return {rows:[{started:true}]}}
+    if(sql.startsWith('SELECT movil_collections_live.finish_send')){const item=outbox.get(params[3]);assert.ok(item.started);item.status='accepted';accepted.add(item.native.inbound_id);return {rows:[{state:'accepted'}]}}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt')){
+      const entry=[...outbox].find(([,item])=>item.claim===params[3]&&item.actionDigest===params[4]);assert.ok(entry);const [oid,item]=entry
+      return {rows:[{inbound_id:item.native.inbound_id,conversation_id:item.native.conversation_id,outbox_id:oid,expected_version:1,received_at:item.native.inbound_at,action_kind:item.native.action_kind,status:item.status,occurred_at:date,human_queued:false}]}
+    }
+    if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    assert.fail('Unexpected SQL')
+  },release(){}}}}),()=>date)
+  try{
+    // The first tick must return even though both provider calls are unresolved.
+    assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})
+    await until(()=>calls.length===2)
+    assert.deepEqual(posts,['*Sara · FINSER PAY:*\n'+saraPaymentHelp]);assert.equal(maxConcurrent,2)
+    assert.deepEqual(calls.map(item=>item.inbound).sort(),[uuid(1),uuid(2)])
+    calls.find(item=>item.inbound===uuid(1)).complete(jsonReply('payoff'))
+    calls.find(item=>item.inbound===uuid(2)).complete(jsonReply('human'))
+    await until(()=>settled.length===2)
+    assert.deepEqual(await runtime.tick(),{observed:2,accepted:2,held:0})
+    await until(()=>calls.length===3)
+    assert.equal(calls[2].inbound,uuid(3));assert.equal(maxConcurrent,2)
+    assert.deepEqual(posts,['*Sara · FINSER PAY:*\n'+saraPaymentHelp,'*Sara · FINSER PAY:*\n'+saraPayoffGuidance.request,'*Sara · FINSER PAY:*\n'+saraDaptaContextCopies.human])
+    calls[2].complete(new Response(null,{status:503}))
+    await until(()=>settled.length===3)
+    assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})
+    assert.equal(posts.at(-1),'*Sara · FINSER PAY:*\n'+baseline)
+    assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
+    assert.equal(calls.length,3);assert.equal(settled.find(item=>item.inbound===uuid(3)).intent,null)
+    assert.ok(sqlEvents.some(sql=>sql.includes('finser.sara_context_mode')))
+  }finally{
+    for(const pending of calls)if(concurrent>0)pending.complete(new Response(null,{status:503}))
+    fakeFetch.mock.restore()
+  }
+})
+
+test('context-only clarification copies are rejected with the contextual gate off',async()=>{
+  for(const copy of Object.values(saraDaptaContextCopies))for(const enabled of [false,true]){
+    const candidate={...row(1),reply_text:copy}
+    const executor=createCollectionsLiveExecutor({enabled:true,daptaEnabled:true,daptaContextEnabled:enabled,source:{observe:async()=>[candidate]},provider:{},referenceKey:Buffer.alloc(32,3),clock:()=>date})
+    const result=await executor.observe(owner)
+    assert.equal(result.status,enabled?'observed':'blocked')
+    if(enabled)assert.equal(result.turns[0].decision.message,copy)
+  }
+})
+
+test('every SQL contextual guidance copy is accepted as its exact authoritative public action',async()=>{
+  const {saraContextGuidance}=await import('../scripts/movil-ai-mfin/sara-dapta-context.mjs')
+  const actions={
+    'credit-summary':'request-document',payoff:'request-document','payment-methods':'payment-help',
+    extension:'clarification',receipt:'clarification',human:'clarification',sales:'clarification',
+  }
+  assert.deepEqual(Object.keys(saraContextGuidance).sort(),Object.keys(actions).sort())
+  for(const [intent,action] of Object.entries(actions)){
+    const copy=saraContextGuidance[intent]
+    const executor=createCollectionsLiveExecutor({enabled:true,daptaEnabled:true,daptaContextEnabled:true,
+      source:{observe:async()=>[row(1,action,copy)]},provider:{},referenceKey:Buffer.alloc(32,3),clock:()=>date})
+    const result=await executor.observe(owner)
+    assert.equal(result.status,'observed',intent)
+    assert.equal(result.turns[0].decision.message,copy)
+    const expected=action==='request-document'?'request-document':action==='payment-help'?'show-payment-instructions':'public-clarification'
+    assert.equal(result.turns[0].decision.type,expected)
+  }
+})

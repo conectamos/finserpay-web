@@ -74,3 +74,41 @@ export async function verifyDaptaProvider({env=process.env,fetchImpl=fetch}={}){
   const times=await Promise.all(actors.map(probe))
   return {verified:true,actors,maxObservedMs:Math.max(...times)}
 }
+
+// Exercise the existing private provider contract before granting contextual routing.
+// Every message is fictitious, public and independent of customer conversations.
+export async function verifyDaptaContextProvider({env=process.env,fetchImpl=fetch}={}){
+  let endpoint
+  try{endpoint=new URL(env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL??'')}
+  catch{throw Error('Dapta context provider configuration unavailable')}
+  const timeout=Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??6000)
+  if(endpoint.origin!=='https://api.dapta.ai'||endpoint.pathname!==providerPath||endpoint.username||
+    endpoint.password||endpoint.hash||!/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(endpoint.search)||
+    !Number.isInteger(timeout)||timeout<1||timeout>8000)throw Error('Dapta context provider configuration unavailable')
+  const apiKey=endpoint.searchParams.get('x-api-key')
+  endpoint.search=''
+  const cases=[
+    {intent:'payoff',messages:[{role:'assistant',text:'Hola, con gusto te ayudo.'},{role:'user',text:'Quiero revisar mi crédito.'},{role:'assistant',text:'¿Quieres consultar las cuotas o liquidar el crédito?'},{role:'user',text:'Estoy pensando en pagar.'},{role:'assistant',text:'Puedo ayudarte a revisar el saldo o la liquidación.'},{role:'user',text:'¿Y cuánto sería para liquidar hoy?'}]},
+    {intent:'payment-methods',messages:[{role:'assistant',text:'¿Quieres pagar la cuota o liquidar la deuda?'},{role:'user',text:'Voy a pagar cuota.'}]},
+    {intent:'extension',messages:[{role:'user',text:'Quiero solicitar una prórroga.'},{role:'assistant',text:'¿Quieres solicitar una prórroga de uno o dos días?'},{role:'user',text:'Dos días por favor.'}]},
+  ]
+  async function probe({intent,messages}){
+    const started=Date.now(),controller=new AbortController()
+    let timer
+    try{
+      const deadline=new Promise(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeout)})
+      const body=JSON.stringify({payload:JSON.stringify({version:1,actor:'sara',messages})})
+      const response=(async()=>readJson(await fetchImpl(endpoint.toString(),{
+        method:'POST',redirect:'error',cache:'no-store',signal:controller.signal,
+        headers:{'content-type':'application/json',accept:'application/json','x-api-key':apiKey},body,
+      })))()
+      const value=await Promise.race([response,deadline])
+      if(!exact(value,['result'])||!exact(value.result,['version','intent','reply'])||
+        value.result.version!==1||value.result.intent!==intent||value.result.reply!==null)throw Error('Unexpected contextual intent')
+      return Date.now()-started
+    }catch{throw Error('Dapta context synthetic verification failed')}
+    finally{if(timer)clearTimeout(timer);controller.abort()}
+  }
+  const times=await Promise.all(cases.map(probe))
+  return {verified:true,intents:cases.map(item=>item.intent),maxObservedMs:Math.max(...times)}
+}

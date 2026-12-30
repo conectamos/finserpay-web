@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -106,4 +106,24 @@ test("Payoff dialogue update requires its own pin and active identity and Dapta 
     { FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT: exact },
     { FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY: "true" },
   ]) assert.throws(() => validateSaraPayoffContextRelease({ ...release, ...change }));
+});
+
+test("Contextual Dapta release has an explicit gate, exact pin and active incumbent authority", () => {
+  const { FINSER_SARA_RECOVERY_RELEASE_COMMIT: _recovery, ...base } = approved;
+  const release={...base,FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT:exact,FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:"false",
+    FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:"true",FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:"false",
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED:"true",FINSER_MOVIL_SARA_DAPTA_ENABLED:"true",FINSER_MOVIL_SARA_MODEL_ENABLED:"false"};
+  assert.doesNotThrow(()=>validateSaraDaptaContextRelease(release));
+  assert.doesNotThrow(()=>validateSaraDaptaContextRelease({...release,FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:"true"}));
+  for(const change of [
+    {FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT:"b".repeat(40)},
+    {FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:undefined},
+    {FINSER_SARA_PAYOFF_CONTEXT_RELEASE_COMMIT:exact},
+    {FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT:exact},
+    {FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:"false"},
+    {FINSER_MOVIL_SARA_DAPTA_ENABLED:"false"},
+    {FINSER_MOVIL_SARA_MODEL_ENABLED:"true"},
+    {FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT:exact},
+    {WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"false"},
+  ])assert.throws(()=>validateSaraDaptaContextRelease({...release,...change}));
 });

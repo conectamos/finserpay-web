@@ -84,6 +84,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-natural-conversation.mjs \
   /app/scripts/movil-ai-mfin/sara-birthyear-auth.mjs \
   /app/scripts/movil-ai-mfin/sara-payoff-context.mjs \
+  /app/scripts/movil-ai-mfin/sara-dapta-context.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
@@ -270,6 +271,7 @@ COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-learni
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json ./lib/integraciones/movil-ai/collections-live/sofia-commercial-copy.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-economic-copy.json ./lib/integraciones/movil-ai/collections-live/sara-economic-copy.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-social-words.json ./lib/integraciones/movil-ai/collections-live/dapta-social-words.json
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-context-words.json ./lib/integraciones/movil-ai/collections-live/dapta-context-words.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json
 COPY --from=builder /app/scripts/generated/firmaseguro-portal.mjs ./scripts/generated/firmaseguro-portal.mjs
 COPY --from=builder /app/scripts/verify-firmaseguro-portal-runtime.mjs ./scripts/verify-firmaseguro-portal-runtime.mjs

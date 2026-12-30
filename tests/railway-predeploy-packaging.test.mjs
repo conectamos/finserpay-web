@@ -101,6 +101,13 @@ test("Sara's payoff context release is included in the runner", () => {
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-payoff-context.mjs"), true);
 });
 
+test("Sara's Dapta context release and provider verification are included in the runner", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-dapta-context.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/dapta-provider-probe.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/dapta-context-words.json"), true);
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);

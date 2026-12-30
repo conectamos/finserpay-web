@@ -5,6 +5,7 @@ import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import {saraEconomicVariant} from './sara-economic-model'
 import {saraDaptaSocialReply,sofiaDaptaSalesReply} from './sara-dapta-model'
+import {saraDaptaContextCopies} from './sara-dapta-context-model'
 
 export const collectionsLiveSender='+573124085562'
 export const collectionsLiveStyleRevision='finser-cartera-es-co-2026-12-27-v1'
@@ -82,7 +83,7 @@ const voiceCopies:Partial<Record<PublicKind,readonly string[]>>={
     'Entendí tu consulta. Para revisar un crédito, recibo o prórroga de forma segura, escribe tu solicitud y continúa con la verificación del chat.',
   ],
 }
-type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean;voiceEnabled?:boolean;modelEnabled?:boolean;daptaEnabled?:boolean;birthyearEnabled?:boolean}
+type RoutingOptions={learningEnabled?:boolean;commercialEnabled?:boolean;voiceEnabled?:boolean;modelEnabled?:boolean;daptaEnabled?:boolean;daptaContextEnabled?:boolean;birthyearEnabled?:boolean}
 // The database regenerates this reply from the active catalog row when it
 // reserves a turn and immediately before the POST. This check limits its form.
 const iphoneVariant=/^(iPhone (?:[6-9]|1[0-9])(?: (?:Pro Max|Pro|Plus|mini))?)(?: de (?:32|64|128|256|512|1024) GB| de [12] TB)?(?: CPO| nuevo| de exhibición)?$/
@@ -121,6 +122,7 @@ function validRow(row:NativeRow,now:Date,options:RoutingOptions){
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
         publicReplies[row.action_kind].includes(row.reply_text)||
         options.birthyearEnabled===true&&row.action_kind==='clarification'&&saraBirthyearCopies.includes(row.reply_text)||
+        options.daptaContextEnabled===true&&row.action_kind==='clarification'&&(Object.values(saraDaptaContextCopies) as readonly string[]).includes(row.reply_text)||
         options.voiceEnabled===true&&voiceCopies[row.action_kind]?.includes(row.reply_text)===true||
         options.modelEnabled===true&&saraEconomicVariant(row.action_kind,row.reply_text)||
         options.daptaEnabled===true&&saraDaptaSocialReply(row.action_kind,row.reply_text)||
