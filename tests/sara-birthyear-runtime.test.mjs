@@ -15,6 +15,7 @@ const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/mo
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts')
 const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,saraMenuDocument,saraVerifiedServiceCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraReadSessionPrompt,saraReadSessionRetry}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 
 const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-FIXTURE-0001',proofDigest:'a'.repeat(64)}
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
@@ -126,7 +127,7 @@ test('resident advances gated challenge and reobserves before reading the verifi
   for(const enabled of [false,true]){
    const events=[],posts=[];let current=1,verified=false,status=null,reserved=null
    const row=()=>verified?{...native(now,'',id(current)),action_kind:'balance'}:native(now,
-      enabled?[saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked][current-1]:saraCreditLookupUnverified,id(current))
+      enabled?[saraBirthyearOffer,saraReadSessionPrompt,saraReadSessionRetry,saraBirthyearBlocked][current-1]:saraCreditLookupUnverified,id(current))
    const runtime=createCollectionsLiveRuntime({...settings,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:enabled?'true':'false'},()=>({
     async verifyConnection(){},async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.birthyear-fixture',recipient:input.recipient}}
    }),config=>({async connect(){const role=config.user??workerRole;return {async query(sql,params){
@@ -160,7 +161,7 @@ test('resident advances gated challenge and reobserves before reading the verifi
     assert.deepEqual(await runtime.tick(),{observed:1,accepted:1,held:0})
     assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
    }
-   const expected=enabled?[saraBirthyearOffer,saraBirthyearPrompt,'Te quedan 2 cuotas pendientes.']:[saraCreditLookupUnverified]
+   const expected=enabled?[saraBirthyearOffer,saraReadSessionPrompt,'Te quedan 2 cuotas pendientes.']:[saraCreditLookupUnverified]
    assert.deepEqual(posts,expected.map(body=>'*Sara · FINSER PAY:*\n'+body))
    assert.equal(events.some(event=>event.sql?.includes('finser.sara_birthyear_mode')),enabled)
    assert.equal(events.some(event=>event.kind==='advance'),enabled)

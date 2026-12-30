@@ -3,7 +3,7 @@ import {Pool,type PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
-import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies} from './public-copy'
+import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry} from './public-copy'
 import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
@@ -108,10 +108,15 @@ async function extension(owner:OwnerContext,id:string,commit:boolean){
  const {default:prisma}=await import('@/lib/prisma')
  return saraExtensionTurn(prisma as unknown as import('@/lib/atencion-storage').AttentionDatabase,owner,id,commit)
 }
-type FinancialHold='all'|ReadonlySet<string>
+type ResidentFinancialCycle={
+  extensionScanUnavailable:boolean
+  extensionCommitHeld:Set<string>
+  failedReads:Set<string>
+  initialReadOnly:Map<string,{reply:string;sourceDigest:string}>
+}
 type PendingObservation={pendingCount:number;oldestPendingAt:number|null}
 const oldest=(left:number|null,right:number|null)=>left===null?right:right===null?left:Math.min(left,right)
-type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'|'voice-discover'|'voice-store'|'model-admit'|'model-settle'|'dapta-admit'|'dapta-settle'|'dapta-context-admit'|'dapta-context-settle'|'birthyear-advance'
+type NativeOperation='extension-observe'|'observe'|'reserve'|'attach-document'|'start'|'finish'|'receipt'|'admit'|'service-state'|'service-counts'|'voice-discover'|'voice-store'|'model-admit'|'model-settle'|'dapta-admit'|'dapta-settle'|'dapta-context-admit'|'dapta-context-settle'|'birthyear-advance'|'identity'
 type NativeQueryStage='connect'|'role'|'role-rejected'|'transaction'|'statement'|'rollback'
 const approvedSqlStates=['57014','55P03','40P01','40001','42501','42P01','42883','25P02','25006','08001','08003','08006','53300','57P01'] as const
 type NativeSqlState=typeof approvedSqlStates[number]|'unknown'
@@ -121,6 +126,39 @@ function sanitizedSqlState(error:unknown):NativeSqlState{
 }
 function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,reportContext:(stage:SaraDaptaContextStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
   const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&holder!==null
+  // Bounded resident-only failure counts. No account fields or durable
+  // records are retained; a changed owner or native version starts a new key.
+  const delayedReads=new Map<string,{count:number;at:number;extensionUncertain?:true}>()
+  const financialKey=(owner:OwnerContext,row:NativeRow)=>JSON.stringify([owner.scopeRef,owner.ownerRevision,owner.proofDigest,row.inbound_id,row.conversation_version])
+  function newFinancialCycle():ResidentFinancialCycle{
+    const cutoff=Date.now()-10*60_000
+    for(const [key,state] of delayedReads)if(state.at<cutoff)delayedReads.delete(key)
+    return {extensionScanUnavailable:false,extensionCommitHeld:new Set(),failedReads:new Set(),initialReadOnly:new Map()}
+  }
+  function reachedReadDelay(cycle:ResidentFinancialCycle|undefined,key:string){
+    return birthyearEnabled&&!!cycle&&(delayedReads.get(key)?.count??0)>=2
+  }
+  function shouldReplyDelayed(cycle:ResidentFinancialCycle|undefined,key:string){
+    return reachedReadDelay(cycle,key)&&cycle?.failedReads.has(key)===true
+  }
+  function recordReadFailure(cycle:ResidentFinancialCycle|undefined,key:string){
+    report('financial-row-unavailable')
+    if(!cycle||cycle.failedReads.has(key))return
+    cycle.failedReads.add(key)
+    if(!birthyearEnabled||delayedReads.get(key)?.extensionUncertain)return
+    const count=Math.min(2,(delayedReads.get(key)?.count??0)+1)
+    delayedReads.delete(key)
+    delayedReads.set(key,{count,at:Date.now()})
+    while(delayedReads.size>256){const oldestKey=delayedReads.keys().next().value;if(oldestKey===undefined)break;delayedReads.delete(oldestKey)}
+  }
+  function resetReadFailure(cycle:ResidentFinancialCycle|undefined,key:string){
+    if(cycle&&!delayedReads.get(key)?.extensionUncertain)delayedReads.delete(key)
+  }
+  function markExtensionUncertain(key:string){
+    delayedReads.delete(key)
+    delayedReads.set(key,{count:0,at:Date.now(),extensionUncertain:true})
+    while(delayedReads.size>256){const oldestKey=delayedReads.keys().next().value;if(oldestKey===undefined)break;delayedReads.delete(oldestKey)}
+  }
   async function query(operation:NativeOperation,sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
     let client:Client|undefined,done=false,stage:NativeQueryStage='connect'
     try{
@@ -231,7 +269,8 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         const action=results.get(row.inbound_id)
         return action==='verified'
           ?row.action_kind==='balance'||row.action_kind==='clarification'&&saraVerifiedServiceCopies.includes(row.reply_text)
-          :!!action&&row.action_kind==='clarification'&&row.reply_text===expectedCopies[action]
+          :!!action&&row.action_kind==='clarification'&&(row.reply_text===expectedCopies[action]||
+            (action==='ask-year'&&row.reply_text===saraReadSessionPrompt)||(action==='retry'&&row.reply_text===saraReadSessionRetry))
       })
     }catch{
       const candidates=new Set(challenges.map(row=>row.inbound_id))
@@ -239,19 +278,58 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     }
   }
   const native={
-    async observe(owner:OwnerContext,financialHold?:FinancialHold,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void){
+    async observe(owner:OwnerContext,financialCycle?:ResidentFinancialCycle,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void){
       const discoveredRows=initialRows??await observation(owner)
       const rows=await advanceBirthyearTurns(owner,discoveredRows)
       const prepared:typeof rows=[]
       for(const row of rows){
         if(contextPending(owner,row))continue
-        if(row.action_kind!=='balance'){prepared.push(row);continue}
-        if(financialHold==='all'||financialHold?.has(row.inbound_id))continue
+        const key=financialKey(owner,row)
+        if(row.action_kind!=='balance'){resetReadFailure(financialCycle,key);prepared.push(row);continue}
+        if(financialCycle&&(financialCycle.extensionCommitHeld.has(row.inbound_id)||delayedReads.get(key)?.extensionUncertain))continue
+        if(financialCycle?.failedReads.has(key)){
+          // No repeated protected query for the failed exact turn in the same
+          // resident cycle, including the dispatch reobservation. A different
+          // native action/version is always evaluated afresh instead.
+          if(shouldReplyDelayed(financialCycle,key))prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})
+          continue
+        }
         if(!holder){report('financial-row-unavailable');continue}
+        const initialRead=reportExcluded&&financialCycle?.initialReadOnly.get(key)
+        if(initialRead){
+          financialCycle?.initialReadOnly.delete(key)
+          // Two earlier dispatch-only timeouts must not be erased by a
+          // successful prepass. Prepare the public fallback for a fresh
+          // read-only check; the dispatch will replace it if that check works.
+          if(reachedReadDelay(financialCycle,key))prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})
+          else prepared.push({...row,reply_text:initialRead.reply,source_digest:initialRead.sourceDigest})
+          continue
+        }
+        let credit:Awaited<ReturnType<HolderSource['read']>>
         try{
-          const credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
-          if(credit.status==='blocked'&&credit.temporary){report('financial-row-unavailable');continue}
+          credit=await holder.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
+        }catch{
+          recordReadFailure(financialCycle,key)
+          if(shouldReplyDelayed(financialCycle,key))prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})
+          continue
+        }
+        if(credit.status==='blocked'&&credit.temporary){
+          recordReadFailure(financialCycle,key)
+          if(shouldReplyDelayed(financialCycle,key))prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})
+          continue
+        }
+        if(!reportExcluded)resetReadFailure(financialCycle,key)
+        // A failed extension inventory does not forbid a newly verified
+        // read-only topic. It never permits a receipt or an unconfirmed
+        // extension action, even if the ordinary observation recovers.
+        if(financialCycle?.extensionScanUnavailable&&!(credit.status==='ready'&&credit.nativeDigest&&credit.intent==='balance'&&
+          (credit.contactAccess==='session'||credit.supportTopic!==null)))continue
+        try{
           if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraCreditLookupUnverified});continue}
+          if(reportExcluded&&reachedReadDelay(financialCycle,key)&&credit.intent==='balance'&&(!credit.canExtend||credit.supportTopic!==null)){
+            prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})
+            continue
+          }
           if(credit.intent!=='balance'){
             const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
             if(doc){prepared.push({...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest});continue}
@@ -264,7 +342,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
             }
             prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
           }
-          if(extensions&&credit.canExtend&&credit.supportTopic===null){
+          if(extensions&&!financialCycle?.extensionScanUnavailable&&credit.canExtend&&credit.supportTopic===null){
             const reply=await extension(owner,row.inbound_id,false)
             if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
           }
@@ -296,6 +374,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     async receipt(owner,claim){const rows=await query('receipt','SELECT * FROM movil_collections_live.read_receipt($1,$2,$3,$4,$5)',[...ownerArgs(owner),claim.claimRef,claim.actionDigest],false);return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['receipt']>>>:null}
   } satisfies LiveSource
   return{...native,
+    newFinancialCycle,
     modelEnabled:model!==null,
     daptaEnabled:daptaModel!==null,
     daptaContextEnabled:contextModel!==null,
@@ -317,19 +396,37 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     },
     voiceStore(owner:OwnerContext,inboundId:string){return createScopedVoiceStore({owner,inboundId,
       query:async(sql,params)=>({rows:await query('voice-store',sql,params,true,'candidate') as Record<string,unknown>[]})})},
-    async confirmedExtensions(owner:OwnerContext){
-      const held=new Set<string>()
-      if(!extensions||!holder)return{held}
+    async confirmedExtensions(owner:OwnerContext,cycle:ResidentFinancialCycle){
+      if(!extensions||!holder)return undefined
       const rows=await observation(owner,true)
       for(const row of rows){
         if(row.action_kind!=='balance')continue
+        const key=financialKey(owner,row)
+        let verified:Awaited<ReturnType<HolderSource['read']>>
         try{
-          const verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
-          if(verified.status==='blocked'&&verified.temporary){held.add(row.inbound_id);continue}
-          if(verified.status==='ready'&&verified.canExtend&&verified.nativeDigest&&verified.intent==='balance'&&verified.supportTopic===null)await extension(owner,row.inbound_id,true)
-        }catch{held.add(row.inbound_id)}
+          verified=await holder.read(owner,row.inbound_id,'EXTENSION-'+digest(Buffer.from(row.inbound_id)).slice(0,32))
+        }catch{recordReadFailure(cycle,key);continue}
+        if(verified.status==='blocked'&&verified.temporary){recordReadFailure(cycle,key);continue}
+        if(verified.status!=='ready'||!verified.nativeDigest||verified.intent!=='balance')continue
+        if(verified.canExtend&&verified.supportTopic===null){
+          try{
+            await extension(owner,row.inbound_id,true)
+            delayedReads.delete(key)
+          }catch{
+            cycle.extensionCommitHeld.add(row.inbound_id)
+            markExtensionUncertain(key)
+          }
+          continue
+        }
+        if(!delayedReads.get(key)?.extensionUncertain){
+          // Cache only an already projected read-only reply for this initial
+          // discovery. Every dispatch reobserves and rereads the protected
+          // balance with current scope, version and source digest.
+          const reply=collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic)
+          if(reply)cycle.initialReadOnly.set(key,{reply,sourceDigest:verified.nativeDigest})
+        }
       }
-      return {held,rows}
+      return rows
     },
     async residentAdmit(scopeRef:string,refresh=false){const rows=await query('admit','SELECT * FROM movil_collections_live.resident_admit($1)',[scopeRef],true,refresh?'learning-review':undefined);return rows.length===1?rows[0] as {owner_revision:string;proof_digest:string}:null},
     async serviceState(scopeRef:string){const rows=await query('service-state','SELECT * FROM movil_collections_live.service_state($1)',[scopeRef],false);return rows.length===1?rows[0] as ServiceState:null},
@@ -398,7 +495,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   const initSource=()=>{
     if(!config)config=readConfig(env,clock())
     if(!residentSource){
-      holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock):null
+      holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock,(stage,error)=>reportResidentStage(`db-identity-${stage}-${sanitizedSqlState(error)}`)):null
       documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
       residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,reportDaptaContext,env,voice!==null)
     }
@@ -470,18 +567,16 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
           await createVoiceTranscriptionRunner({enabled:true,jobReferenceKey:voice.jobReferenceKey,store:residentSource.voiceStore(context,inboundId),download,transcribe:voice.transcribe,clock}).tick()
         })().catch(()=>undefined).finally(()=>{voiceInFlight=null})
       }
-      // Extension preparation may fail independently of ordinary customer replies.
-      // Exclude affected financial turns for this cycle. Ordinary replies still
-      // use the same owner, source revalidation, reservation and transport.
-      let financialHold:FinancialHold|undefined
+      // Extension preparation is independent from confirmed read-only topics.
+      // Keep failed protected reads and uncertain mutations scoped to this
+      // resident cycle without authorizing any new operation.
+      const financialCycle=residentSource.newFinancialCycle()
       let initialRows:NativeRow[]|undefined
       if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true'){
         try{
-          const {held,rows}=await residentSource.confirmedExtensions(context)
-          initialRows=rows
-          if(held.size>0)financialHold=held
-        }catch{financialHold='all'}
-        if(financialHold)reportResidentStage('extension-scan-unavailable')
+          initialRows=await residentSource.confirmedExtensions(context,financialCycle)
+        }catch{financialCycle.extensionScanUnavailable=true}
+        if(financialCycle.extensionScanUnavailable||financialCycle.extensionCommitHeld.size||financialCycle.failedReads.size)reportResidentStage('extension-scan-unavailable')
       }
       if(residentSource.modelEnabled||residentSource.daptaEnabled){
         try{
@@ -499,7 +594,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         const rows=initialRows;initialRows=undefined
         const reportExcluded=discovering?(pending:PendingObservation)=>{cycle.excluded=pending}:undefined
         discovering=false
-        return residentSource.observe(owner,financialHold,rows,reportExcluded)
+        return residentSource.observe(owner,financialCycle,rows,reportExcluded)
       }}
       const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
         onResidentObservation:outcome=>{cycle.outcome=outcome}})

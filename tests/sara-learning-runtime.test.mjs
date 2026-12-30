@@ -65,7 +65,7 @@ function lab(enabled,review=async()=>{},commercial=false,options={}){
      if(options.holderNoMatch)return {async query(sql){
        if(sql.startsWith('SELECT session_user'))return {rows:[{login:config.user,role:config.user,encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]}
        if(sql.includes('movil_collections_identity.read_bundle'))return {rows:[{bundle:null,source_digest:null}]}
-       if(sql==='BEGIN READ ONLY'||sql==='COMMIT'||sql==='ROLLBACK')return {rows:[]}
+       if(['BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
        assert.fail('unexpected identity operation')
      },release(){}}
      throw Error('sensitive simulated holder error')
@@ -216,7 +216,7 @@ test('a temporary credit read failure stays unsent and contributes only aggregat
  assert.doesNotMatch(JSON.stringify(aged),/sensitive|wamid|5730|00000000-0000/)
 })
 
-test('an unavailable extension scan holds financial rows and still sends an ordinary greeting once',async t=>{
+test('an unavailable extension scan permits one protected read per cycle and still sends an ordinary greeting once',async t=>{
  const warns=[]
  t.mock.method(console,'warn',(...args)=>warns.push(args.join(' ')))
  const f=lab(false,undefined,false,{extensions:true,extensionFailure:true,financialRow:true})
@@ -225,9 +225,9 @@ test('an unavailable extension scan holds financial rows and still sends an ordi
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
  assert.equal(f.txs.filter(tx=>tx.extensionScan).length,2)
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
- assert.equal(f.holderReads(),0)
+ assert.equal(f.holderReads(),2)
  assert.ok(f.txs.every(tx=>tx.completed))
- assert.deepEqual(warns,['[collections-resident] held db-extension-observe-statement-57014','[collections-resident] held extension-scan-unavailable'])
+ assert.deepEqual(warns,['[collections-resident] held db-extension-observe-statement-57014','[collections-resident] held extension-scan-unavailable','[collections-resident] held db-identity-connect-unknown','[collections-resident] held financial-row-unavailable'])
 })
 
 test('a failed verified holder read holds only its financial row while Sara sends an ordinary greeting',async t=>{
@@ -238,8 +238,8 @@ test('a failed verified holder read holds only its financial row while Sara send
  assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
- assert.equal(f.holderReads(),3)
- assert.deepEqual(warns,['[collections-resident] held financial-row-unavailable'])
+ assert.equal(f.holderReads(),2)
+ assert.deepEqual(warns,['[collections-resident] held db-identity-connect-unknown','[collections-resident] held financial-row-unavailable'])
 })
 
 test('a failed holder read during extension preparation is not retried during its dispatch cycle',async t=>{
@@ -250,7 +250,7 @@ test('a failed holder read during extension preparation is not retried during it
  assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+f.reply])
  assert.equal(f.holderReads(),1)
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
- assert.deepEqual(warns,['[collections-resident] held extension-scan-unavailable'])
+ assert.deepEqual(warns,['[collections-resident] held db-identity-connect-unknown','[collections-resident] held financial-row-unavailable','[collections-resident] held extension-scan-unavailable'])
 })
 
 test('a successful extension feed is read once for discovery and each actual dispatch re-observes',async t=>{

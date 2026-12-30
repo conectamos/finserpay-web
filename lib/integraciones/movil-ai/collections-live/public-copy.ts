@@ -24,7 +24,10 @@ export const saraBirthyearOffer = 'Para ayudarte con esa consulta desde este Wha
 export const saraBirthyearPrompt = 'Escribe tu año de nacimiento con cuatro dígitos para continuar.'
 export const saraBirthyearRetry = 'No pude validar tu acceso. Revisa el año e inténtalo nuevamente.'
 export const saraBirthyearBlocked = 'No pude validar tu acceso. Puedes consultar la información en https://finserpay.com/clientes.'
-export const saraBirthyearCopies:readonly string[] = [saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked]
+export const saraReadSessionPrompt = 'Escribe tu año de nacimiento con 4 dígitos. Al validarlo, podrás consultar tu crédito desde este WhatsApp durante 60 días. Si el teléfono es prestado, escribe «Cerrar sesión» al terminar.'
+export const saraReadSessionRetry = 'Revisa tu año de nacimiento e inténtalo de nuevo. El acceso para consultas dura 60 días. Para terminarlo, escribe «Cerrar sesión».'
+export const saraReadLogoutCopy = 'Listo, cerramos la consulta en este chat. Cuando quieras volver a revisar tu crédito, escríbeme y te ayudo.'
+export const saraBirthyearCopies:readonly string[] = [saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraReadSessionPrompt,saraReadSessionRetry]
 
 export const saraGeneralExtension = 'Las prórrogas de FINSER PAY son de uno o dos días a partir del vencimiento original de la cuota, siempre que el crédito cumpla las condiciones. Si quieres solicitarla, dime que deseas una prórroga y revisamos.'
 
@@ -32,6 +35,8 @@ export const saraExtensionLimit = 'Puedo ayudarte con una prórroga de uno o dos
 
 export const saraPublicMenu = 'Ya tengo la cédula que compartiste. Puedes pagar o revisar las opciones de autogestión.'
 export const saraIdentifiedMenu = '¡Listo! ¿Qué quieres revisar de tu crédito?'
+export const saraVerificationGuide = 'Por seguridad necesito confirmar tu identidad para esta consulta. Pulsa VALIDAR IDENTIDAD en mi mensaje anterior.'
+export const saraReadDelayed = 'Disculpa la demora. No pude consultar el crédito en este momento. Vuelve a elegir la opción en unos segundos o entra a https://finserpay.com/clientes.'
 export const saraMenuDocument = 'Para revisar tu crédito, compárteme la cédula del titular, sin puntos ni espacios.'
 export const saraVerifiedServiceCopies:readonly string[] = [
   saraIdentifiedMenu,

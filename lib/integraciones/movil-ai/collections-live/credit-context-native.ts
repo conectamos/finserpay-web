@@ -29,22 +29,41 @@ async function verifyRole(client:Client){
   const check=(await client.query(roleQuery)).rows[0] as Record<string,unknown>|undefined
   if(!check||check.login!==role||check.role!==role||['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].some(k=>check[k]!==true))throw unavailable()
 }
-export function createIdentityReadPort(pool:DriverPool,scopeRef:string,birthyearEnabled=false):CheckedReader{
+type ReaderStage='connect'|'role'|'transaction'|'statement'
+type ReportReaderFailure=(stage:ReaderStage,error:unknown)=>void
+export function createIdentityReadPort(pool:DriverPool,scopeRef:string,birthyearEnabled=false,report?:ReportReaderFailure):CheckedReader{
   return {async verify(){const client=await pool.connect();let confirmed=false;try{await verifyRole(client);confirmed=true;return true}catch{return false}finally{client.release(!confirmed)}},async read(owner,inboundId){
     if(owner.scopeRef!==scopeRef)throw unavailable()
-    const client=await pool.connect();let done=false
+    let stage:ReaderStage='connect',client:Client|undefined,done=false
     try{
+      client=await pool.connect()
+      stage='role'
       await verifyRole(client)
+      stage='transaction'
       await client.query('BEGIN READ ONLY')
+      // The worker and reader use separate pools. Apply the same planning
+      // policy to both, including the nested read used by source_digest.
+      await client.query('SET LOCAL jit=off')
+      await client.query('SET LOCAL log_parameter_max_length_on_error=0')
       if(birthyearEnabled)await client.query("SELECT set_config('finser.sara_birthyear_mode',$1,true)",['v1'])
+      stage='statement'
       const {rows}=await client.query(`SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) AS bundle,
         movil_collections_identity.source_digest($1,$2,$3,$4::uuid) AS source_digest`,[owner.scopeRef,owner.ownerRevision,owner.proofDigest,inboundId])
+      stage='transaction'
       await client.query('COMMIT');done=true
       if(rows.length!==1)return null
       const row=rows[0] as {bundle?:unknown;source_digest?:unknown}
       if(!row.bundle||typeof row.bundle!=='object'||typeof row.source_digest!=='string'||!/^[a-f0-9]{64}$/.test(row.source_digest))return null
       return {...row.bundle,nativeDigest:row.source_digest}
-    }finally{if(!done)await client.query('ROLLBACK').catch(()=>undefined);client.release(!done)}
+    }catch(error){
+      report?.(stage,error)
+      throw unavailable()
+    }finally{
+      if(client){
+        if(!done)await client.query('ROLLBACK').catch(()=>undefined)
+        client.release(!done)
+      }
+    }
   }}
 }
 
@@ -63,7 +82,7 @@ export const officialCreditPlanPorts:PlanPorts={
 /** Internal-only adapter, not mounted as a public route. The caller must
  * resolve the opaque inbound reference to a native UUID inside FINSER after
  * authenticating the request and the current exact owner proof. */
-export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKey:Uint8Array,makePool:(config:PoolConfig)=>DriverPool=config=>new Pool(config) as unknown as DriverPool,clock=()=>new Date()){
+export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKey:Uint8Array,makePool:(config:PoolConfig)=>DriverPool=config=>new Pool(config) as unknown as DriverPool,clock=()=>new Date(),report?:ReportReaderFailure){
   if(env[prefix+'ENABLED']!=='true'||env[prefix+'APPROVED']!=='true')return null
   try{
     const scopeRef=env[prefix+'SCOPE_REF']??'',url=new URL(env[prefix+'DATABASE_URL']??''),pem=env[prefix+'PG_CA_PEM']??''
@@ -76,7 +95,7 @@ export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKe
       ca.fingerprint256.replaceAll(':','').toLowerCase()!==pin||at<Date.parse(ca.validFrom)||at>=Date.parse(ca.validTo))throw unavailable()
     const pool=makePool({host:url.hostname,port:Number(url.port||5432),user:role,password,database:decodeURIComponent(url.pathname.slice(1)),ssl:{rejectUnauthorized:true,ca:ca.toString()},max:2,connectionTimeoutMillis:5000,idleTimeoutMillis:30_000,statement_timeout:8000})
     const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'
-    const reader=createIdentityReadPort(pool,scopeRef,birthyearEnabled)
+    const reader=createIdentityReadPort(pool,scopeRef,birthyearEnabled,report)
     return {...createVerifiedHolderCreditSource({enabled:true,reader,canonical:officialCreditPlanPorts,referenceKey,clock,birthyearEnabled,nativeReceiptFlag:env.ATENCION_PAYMENT_RECEIPT_AUTOMATION_ENABLED==='true'}),verify:()=>reader.verify()}
   }catch{return null}
 }

@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraVerifiedServiceCopies} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import {saraEconomicVariant} from './sara-economic-model'
@@ -114,7 +114,9 @@ function validCommercialPrice(message:string){
 }
 function validRow(row:NativeRow,now:Date,options:RoutingOptions){
   if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
-  if(saraBirthyearCopies.includes(row.reply_text)&&(row.action_kind!=='clarification'||options.birthyearEnabled!==true))return false
+  const sessionNotice=row.reply_text===saraVerificationGuide||row.reply_text===saraReadDelayed||row.reply_text===saraReadLogoutCopy
+  if((saraBirthyearCopies.includes(row.reply_text)||sessionNotice)&&
+    (row.action_kind!=='clarification'||options.birthyearEnabled!==true))return false
   return uuid.test(row.inbound_id)&&uuid.test(row.conversation_id)&&Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&
     ref(row.proof_ref)&&timeWindow(row,now)&&Object.hasOwn(publicReplies,row.action_kind)&&
     (row.action_kind==='balance'?sha(row.source_digest)&&row.document_digest===undefined&&row.reply_text.length>=8&&row.reply_text.length<=2000:
@@ -122,6 +124,7 @@ function validRow(row:NativeRow,now:Date,options:RoutingOptions){
       row.document_digest===undefined&&(row.source_digest===undefined||row.action_kind==='handoff'&&sha(row.source_digest))&&(
         publicReplies[row.action_kind].includes(row.reply_text)||
         options.birthyearEnabled===true&&row.action_kind==='clarification'&&saraBirthyearCopies.includes(row.reply_text)||
+        options.birthyearEnabled===true&&row.action_kind==='clarification'&&sessionNotice||
         options.birthyearEnabled===true&&row.action_kind==='request-document'&&row.reply_text===saraMenuDocument||
         options.birthyearEnabled===true&&row.action_kind==='clarification'&&saraVerifiedServiceCopies.includes(row.reply_text)||
         options.daptaContextEnabled===true&&row.action_kind==='clarification'&&(Object.values(saraDaptaContextCopies) as readonly string[]).includes(row.reply_text)||

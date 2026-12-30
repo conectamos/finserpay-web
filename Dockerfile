@@ -84,6 +84,8 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-natural-conversation.mjs \
   /app/scripts/movil-ai-mfin/sara-birthyear-auth.mjs \
   /app/scripts/movil-ai-mfin/sara-menu-principal-memory.mjs \
+  /app/scripts/movil-ai-mfin/sara-verification-followup.mjs \
+  /app/scripts/movil-ai-mfin/sara-read-logout.mjs \
   /app/scripts/movil-ai-mfin/sara-payoff-context.mjs \
   /app/scripts/movil-ai-mfin/sara-dapta-context.mjs \
   /app/scripts/movil-ai-mfin/sara-dapta-context-health.mjs \

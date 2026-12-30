@@ -20,7 +20,7 @@ const {contextFixture}=await import(fixtureUrl)
 hooks.deregister()
 
 const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url))}})
-const {saraMenuDocument,saraIdentifiedMenu,saraVerifiedServiceCopies,saraBirthyearOffer,saraBirthyearPrompt}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraMenuDocument,saraIdentifiedMenu,saraVerifiedServiceCopies,saraBirthyearOffer,saraReadSessionPrompt,saraReadDelayed}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
 const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
@@ -39,6 +39,9 @@ test('an identified menu uses the real credit and birth-year scope, including a 
       try{
         await upgradeSaraBirthyearBindings(f.db)
         await upgradeSaraIdentifiedMenu(f.db)
+        await (await import('../scripts/movil-ai-mfin/sara-verification-followup.mjs')).upgradeSaraVerificationFollowup(f.db)
+        await (await import('../scripts/movil-ai-mfin/sara-birthyear-auth.mjs')).upgradeSaraReadContinuity(f.db)
+        await (await import('../scripts/movil-ai-mfin/sara-read-logout.mjs')).upgradeSaraReadLogout(f.db)
         await f.q('COMMIT')
       }catch(error){
         await f.q('ROLLBACK')
@@ -128,7 +131,7 @@ test('an identified menu uses the real credit and birth-year scope, including a 
       const click=await chat.input('VALIDAR IDENTIDAD',offerWamid)
       assert.equal(await f.advance(click),'ask-year')
       assert.equal(await f.bundle(click),null)
-      const promptWamid=await nativeSend(click,'clarification',saraBirthyearPrompt)
+      const promptWamid=await nativeSend(click,'clarification',saraReadSessionPrompt)
       const year=await chat.input(born,promptWamid)
       assert.equal(await f.advance(year),'verified')
       await nativeSend(year,'clarification',verifiedCopy)
@@ -160,7 +163,48 @@ test('an identified menu uses the real credit and birth-year scope, including a 
     // but the identity must be proven against this specific credit.
     await requestMenuDocument(alternate,'?')
     await challenge(alternate,alternateCc,saraIdentifiedMenu)
+    assert.match(saraReadSessionPrompt,/60 días.*Cerrar sesión/)
+    const sessionLifetime=async()=>f.q('SELECT extract(epoch FROM (expires_at-created_at))::integer AS seconds FROM movil_collections_identity.birth_session WHERE conversation_id=$1',[alternate.conversation])
+    assert.deepEqual(await sessionLifetime(),[{seconds:60*86400}])
+    await f.q(`UPDATE movil_collections_identity.birth_session SET created_at=statement_timestamp()-interval '11 minutes',
+      expires_at=statement_timestamp()+interval '1439 hours 49 minutes' WHERE conversation_id=$1`,[alternate.conversation])
     await verifiedPayoff(alternate,972,'session')
+    // The old proof must remain usable when the original messages really
+    // fall outside the 24-hour conversation history used for new challenges.
+    await f.q(`UPDATE public."AttentionMessage" SET "sentAt"="sentAt"-interval '1439 hours' WHERE "conversationId"=$1`,[alternate.conversation])
+    await f.q(`UPDATE movil_collections_identity.birth_session SET created_at=statement_timestamp()-interval '1439 hours',
+      expires_at=statement_timestamp()+interval '1 hour' WHERE conversation_id=$1`,[alternate.conversation])
+    const fixedEnd=async()=>f.q('SELECT extract(epoch FROM expires_at)::text AS expiry FROM movil_collections_identity.birth_session WHERE conversation_id=$1',[alternate.conversation])
+    const absoluteDeadline=await fixedEnd()
+    await renew()
+    await f.q("SELECT set_config('finser.sofia_commercial_mode','v1',false)")
+    const salesId=await alternate.input('Necesito el contacto del vendedor de Neiva')
+    const sales=await candidate(salesId,'sales')
+    await nativeSend(salesId,'sales',sales.reply_text)
+    await nativeSend(await alternate.input('?'),'clarification',saraIdentifiedMenu)
+    const delayed=await alternate.input('LIQUIDAR DEUDA')
+    const observed=await candidate(delayed,'balance')
+    const reserveDelayed=(copy,digest=null)=>f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+      [...args,delayed,observed.conversation_version,'CONTEXT-'+delayed,'e'.repeat(64),'clarification',copy,digest,null])
+    assert.deepEqual(await reserveDelayed(saraReadDelayed+' $100'),[])
+    assert.deepEqual(await reserveDelayed(saraReadDelayed,'0'.repeat(64)),[])
+    const [out]=await reserveDelayed(saraReadDelayed)
+    assert.equal(out?.result,'reserved')
+    assert.equal((await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,out.outbox_id,out.lease_token]))[0].ok,true)
+    assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,'wamid.lab.delayed.'+delayed]))[0].state,'accepted')
+    await verifiedPayoff(alternate,972,'session')
+    assert.deepEqual(await fixedEnd(),absoluteDeadline,'a read never renews the authorization')
+    await f.q('BEGIN')
+    try{
+      await f.q(`UPDATE public."AttentionMetaOutbox" SET status='failed' WHERE id=(SELECT outbox_id FROM movil_collections_live.turn WHERE inbound_id=$1)`,[salesId])
+      assert.equal(await f.bundle(await alternate.input('LIQUIDAR DEUDA')),null,'an unverified agent name cannot preserve the session')
+    }finally{await f.q('ROLLBACK')}
+    await f.q(`UPDATE movil_collections_identity.birth_session SET created_at=statement_timestamp()-interval '1440 hours 1 second',
+      expires_at=statement_timestamp()-interval '1 second' WHERE conversation_id=$1`,[alternate.conversation])
+    await migrate()
+    const expired=await alternate.input('LIQUIDAR DEUDA')
+    assert.equal(await f.bundle(expired),null,'an expired session must not be revived by migration or by another request')
+    assert.notEqual((await f.candidate(expired))?.action_kind,'balance')
 
     // Alternate contacts get safe explanations for the services which a
     // birth-year read session alone cannot operate.
@@ -178,6 +222,8 @@ test('an identified menu uses the real credit and birth-year scope, including a 
       const repeated=await chat.input(topic)
       assert.equal(await f.bundle(repeated),null,'birth-year read permission cannot turn the service into a protected write or document return')
       await nativeSend(repeated,'clarification',copy)
+      await chat.input('Cambiar cédula')
+      assert.equal(await f.bundle(await chat.input('LIQUIDAR DEUDA')),null,'changing the document invalidates the prior session')
     }
 
     // No account can produce no identified menu even with a plausible
@@ -194,7 +240,7 @@ test('an identified menu uses the real credit and birth-year scope, including a 
       const unknownOffer=await f.send(unknownDocument,'clarification',saraBirthyearOffer)
       const click=await unknown.input('VALIDAR IDENTIDAD',unknownOffer)
       assert.equal(await f.advance(click),'ask-year')
-      const prompt=await nativeSend(click,'clarification',saraBirthyearPrompt)
+      const prompt=await nativeSend(click,'clarification',saraReadSessionPrompt)
       const year=await unknown.input(born,prompt)
       assert.notEqual(await f.advance(year),'verified')
       assert.equal(await f.bundle(year),null)

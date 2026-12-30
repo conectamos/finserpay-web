@@ -528,3 +528,81 @@ export async function upgradeSaraIdentifiedMenu(db){
   if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,nativeSignature])).rows.length!==1)throw Error('Sara menu retry manifest mismatch')
   return verifySaraBirthyearAuth(db,{access:'active'})
 }
+
+const readDelayed='Disculpa la demora. No pude consultar el crédito en este momento. Vuelve a elegir la opción en unos segundos o entra a https://finserpay.com/clientes.'
+const issueSession=ttl=>"now_at,now_at+interval '"+ttl+"');"
+export const readSessionPrompt='Escribe tu año de nacimiento con 4 dígitos. Al validarlo, podrás consultar tu crédito desde este WhatsApp durante 60 días. Si el teléfono es prestado, escribe «Cerrar sesión» al terminar.'
+export const readSessionRetry='Revisa tu año de nacimiento e inténtalo de nuevo. El acceso para consultas dura 60 días. Para terminarlo, escribe «Cerrar sesión».'
+const disclosedCopies=Object.values({...birthYearCopy,'ask-year':readSessionPrompt,retry:readSessionRetry}).map(quote).join(',')
+const yearCases=(ask,retry)=>"WHEN 'ask-year' THEN "+quote(ask)+" WHEN 'retry' THEN "+quote(retry)
+// The same authenticated credit chat can also get a sales answer. Only a
+// native delivery to this recipient with the existing Sofía proof qualifies.
+const humanGuard="h.author IS DISTINCT FROM 'Sara · MOVIL AI' AND h.\"sentAt\" BETWEEN verified.\"sentAt\" AND a.sent_at)"
+const knownSales={before:humanGuard,count:1,after:humanGuard.slice(0,-1)+`
+   AND NOT (session.expires_at-session.created_at=interval '1440 hours'
+     AND h.author IS NOT DISTINCT FROM 'Sofía · MOVIL AI'
+     AND ${live}.sofia_confirmed_outbound(s,rev,proof,a.conversation_id,h.id)
+     AND EXISTS(SELECT FROM public."AttentionMetaOutbox" so WHERE so."messageId"=h.id AND so."contactId"=a.contact_key)))`}
+function recoveryGuard(row,kind,digest,document,reply){
+  const prefix=row+".action_kind='balance' AND "+kind+"='clarification' AND "+digest+' IS NULL AND '
+  const before=prefix+reply+'='+quote(deniedCopy)
+  const after='('+before+' OR '+prefix+document+' IS NULL AND '+identity+'.birth_enabled() AND '+reply+'='+quote(readDelayed)+')'
+  return {before,after,count:2}
+}
+
+async function sessionLimit(db){
+  const {rows}=await db.query(`SELECT conname,pg_get_expr(conbin,conrelid) AS expr FROM pg_constraint
+    WHERE conrelid='${identity}.birth_session'::regclass AND contype='c' AND convalidated
+    AND pg_get_expr(conbin,conrelid) LIKE '%expires_at%'`)
+  if(rows.length!==1||!/^birth_session_[a-z_]+$/.test(rows[0].conname))throw Error('Unexpected session lifetime constraint')
+  const expr=rows[0].expr.replace(/[\s()]/g,'')
+  for(const interval of ['00:10:00','1440:00:00']){
+    if(expr==="expires_at>created_atANDexpires_at<=created_at+'"+interval+"'::interval")return {name:rows[0].conname,interval}
+  }
+  throw Error('Unknown session lifetime expression')
+}
+
+// Runs inside the existing owner-locked release transaction. Neither existing
+// expiry timestamps nor the challenge, attempt and identity rules are changed.
+// The 60-day window is absolute, never extended by queries or clock changes.
+export async function upgradeSaraReadContinuity(db){
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  await db.query("SET LOCAL intervalstyle='postgres'")
+  const edits=[
+    [identity+'.birth_copy(text)',{before:yearCases(birthYearCopy['ask-year'],birthYearCopy.retry),after:yearCases(readSessionPrompt,readSessionRetry),count:1}],
+    [identity+'.birth_ready_to_send(text,text,text,uuid,text)',{before:'copy IN ('+copies+')',after:'copy IN ('+disclosedCopies+')',count:1}],
+    [nativeSignature,{before:'original.reply_text IN ('+copies+') THEN NULL',after:'original.reply_text IN ('+disclosedCopies+') THEN NULL',count:1}],
+    [identity+'.birth_active_context(text,text,text,uuid)',knownSales],
+    [nativeSignature,knownSales],
+    [advanceSignature,{before:issueSession('10 minutes'),after:issueSession('1440 hours'),count:1}],
+    [reserveSignature,recoveryGuard('row','expected_kind','expected_source_digest','expected_document_digest','expected_reply')],
+    [startSignature,recoveryGuard('current_row','t.action_kind','t.source_digest','t.document_digest','o.text')],
+  ]
+  const limit=await sessionLimit(db)
+  const current=limit.interval==='1440:00:00'
+  for(const [signature,{before,after,count}] of edits){
+    const {body}=await definition(db,signature)
+    if(body.split(after).length-1!==(current?count:0)||(!current&&body.split(before).length-1!==count))
+      throw Error('Unexpected Sara continuity baseline or partial upgrade')
+  }
+  if(current)return true
+  await db.query(`ALTER TABLE ${identity}.birth_session DROP CONSTRAINT "${limit.name}",
+    ADD CONSTRAINT "${limit.name}" CHECK(expires_at>created_at AND expires_at<=created_at+interval '1440 hours')`)
+  if((await sessionLimit(db)).interval!=='1440:00:00')throw Error('Sara session lifetime verification failed')
+  for(const [signature,{before,after,count}] of edits){
+    const change=await replaceDefinition(db,signature,body=>{
+      if(body.split(before).length-1!==count)throw Error('Sara continuity function changed')
+      return body.replaceAll(before,()=>after)
+    })
+    const hashes=[hash(change.next.body),hash(change.prior.body)]
+    const r=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+      WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,...hashes])
+    if(r.rows.length!==1)throw Error('Sara continuity manifest mismatch')
+    if(signature===startSignature||signature===nativeSignature){
+      const column=signature===startSignature?'guarded_sha':'native_sha'
+      if((await db.query(`UPDATE movil_audio.manifest SET ${column}=$1 WHERE ${column}=$2 RETURNING ${column}`,hashes)).rows.length!==1)throw Error('Sara continuity voice manifest mismatch')
+      if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)throw Error('Sara continuity retry manifest mismatch')
+    }
+  }
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}

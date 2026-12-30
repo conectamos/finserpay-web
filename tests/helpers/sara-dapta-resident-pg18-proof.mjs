@@ -66,7 +66,11 @@ export async function runNative(admin,createClient,{dbPassword,pem},t){
       await client.connect()
       assert.equal(client.connection.stream.authorized,true)
       clients.add(client)
-      await client.query("SET jit=off; SET statement_timeout='8000ms'")
+      // Exercise the runtime's own per-transaction guard, not an inherited
+      // lab-only shortcut that can conceal expensive reader plans.
+      if(role==='postgres')await client.query('SET jit=off')
+      else await client.query('SET jit=on')
+      await client.query("SET statement_timeout='8000ms'")
       if(role!=='postgres')workerSessions.add((await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid)
       return client
     }
@@ -92,7 +96,13 @@ export async function runNative(admin,createClient,{dbPassword,pem},t){
               return {async connect(){
                 const actual=await open(role,passwords[role])
                 return {async query(sql,params){
-                  try{const result=await actual.query(sql,params);capture?.(sql,params,result.rows,null);return result}
+                  try{
+                    if(sql.includes('movil_collections_identity.read_bundle(')){
+                      assert.equal((await actual.query('SHOW jit')).rows[0].jit,'off')
+                      assert.equal((await actual.query('SHOW transaction_read_only')).rows[0].transaction_read_only,'on')
+                    }
+                    const result=await actual.query(sql,params);capture?.(sql,params,result.rows,null);return result
+                  }
                   catch(error){capture?.(sql,params,[],error);throw error}
                 },release(){clients.delete(actual);closing.push(actual.end())}}
               }}
