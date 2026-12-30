@@ -15,7 +15,7 @@ const ui = new Proxy({}, { get: (_, key) => String(key) });
 const jsx = (type, props) => type?.name === "AssignmentFields" ? type(props) : { type, props };
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === "object" ? [node, ...nodes(node.props?.children), ...nodes(node.props?.actions)] : [];
 const content = node => Array.isArray(node) ? node.map(content).join("") : typeof node === "string" || typeof node === "number" ? String(node) : content(node?.props?.children ?? "");
-function mount(fetch) {
+function mount(fetch, lookup = () => Response.json({ cliente: null })) {
   const slots = []; let index = 0, dirty = true, effects = [], tree;
   const downloads = [];
   const hooks = {
@@ -26,7 +26,13 @@ function mount(fetch) {
     useEffect(effect) { const i = index++; if (!slots[i]) { slots[i] = {}; effects.push(effect); } },
   };
   const loaded = { exports: {} };
-  runInNewContext(compiled, { module: loaded, exports: loaded.exports, fetch, console, Blob, Intl, Date, Error, crypto: { randomUUID },
+  runInNewContext(compiled, { module: loaded, exports: loaded.exports, console, Blob, Intl, Date, Error, crypto: { randomUUID },
+    AbortController, clearTimeout,
+    setTimeout(callback, ms) {
+      if (ms > 1000) return setTimeout(callback, ms);
+      queueMicrotask(callback);
+    },
+    fetch: (url, options) => url === "/api/creditos/masivos/cliente" ? lookup(options) : fetch(url, options),
     URL: { createObjectURL(blob) { downloads.push(blob); return "blob:fixture"; }, revokeObjectURL() {} },
     document: { createElement: () => ({ click() {} }) },
     require(name) {
@@ -199,6 +205,9 @@ test("individual validates the customer and references locally and invalidates t
   assert.equal(button(h, "Crear crédito").props.disabled, true);
   await changeField(h, "Tipo de documento", "CEDULA_DE_EXTRANJERIA");
   await changeField(h, "Número de documento", "900002");
+  assert.equal(manualField(h, "Teléfono").props.value, "");
+  for (const [label, value] of Object.entries(individualFields).slice(4, 23)) await changeField(h, label, value);
+  await changeField(h, "Departamento", "ATLANTICO");
   await changeField(h, "Ciudad", "Soledad");
   await changeField(h, "Segundo apellido (opcional)", "ORTIZ");
   await changeField(h, "Teléfono de la referencia 2", "3031234567");
@@ -210,6 +219,89 @@ test("individual validates the customer and references locally and invalidates t
   assert.equal(requests[1].rows[0].referenciaFamiliar2Telefono, "3031234567");
   assert.equal(results[1].rows[0].normalized.cliente, "ANA MARÍA DE LA ROSA ORTIZ");
   assert.equal(button(h, "Crear crédito").props.disabled, false);
+});
+
+test("individual looks up the exact identity, only copies customer data and preserves edits made in flight", async () => {
+  let finish;
+  const lookups = [];
+  const posts = [];
+  const h = mount(async (_url, options) => {
+    if (!options?.body) return Response.json(catalog);
+    const body = JSON.parse(options.body);
+    posts.push(body);
+    return Response.json(preview(body.rows));
+  }, options => {
+    lookups.push(options);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
+  await changeField(h, "Cédula", "900");
+  assert.equal(lookups.length, 0);
+  await changeField(h, "Cédula", "900.001");
+  assert.equal(lookups.length, 1);
+  assert.equal(lookups[0].method, "POST");
+  assert.equal(lookups[0].cache, "no-store");
+  const identity = { cedula: "900001", tipoDocumento: "CEDULA_DE_CIUDADANIA" };
+  assert.deepEqual(JSON.parse(lookups[0].body), identity);
+  await changeField(h, "Producto", "ANDROID");
+  await changeField(h, "Correo electrónico", "editado@example.test");
+  assert.equal(button(h, "Validar crédito").props.disabled, true);
+  finish(Response.json({ cliente: {
+    ...identity, nombres: "MARÍA ANA", primerApellido: "GÓMEZ", correo: "anterior@example.test",
+    telefono: "3001234567", departamento: "ANTIOQUIA", ciudad: "Bello", referenciaFamiliar1Nombre: "Luz",
+    referenciaFamiliar1Telefono: "3001234568", referenciaFamiliar2Telefono: "3001234569",
+    numeroCreditoSadmin: "AJENO", plataforma: "IPHONE", valorCredito: "999999", imei: "490154203237518",
+  } }));
+  await h.flush();
+  assert.match(h.text(), /Cliente encontrado/);
+  assert.equal(manualField(h, "Nombres").props.value, "MARÍA ANA");
+  assert.equal(manualField(h, "Correo electrónico").props.value, "editado@example.test");
+  assert.equal(manualField(h, "Teléfono de la referencia 2").props.value, "3001234569");
+  assert.equal(manualField(h, "Ciudad").props.value, "Bello");
+  assert.equal(manualField(h, "Producto").props.value, "ANDROID");
+  for (const label of ["Número de crédito en SADMIN", "IMEI", "Valor del crédito"]) {
+    assert.equal(manualField(h, label).props.value, "");
+  }
+  await fillIndividual(h, { "Nombres": undefined, "Teléfono": "3130000000", "Correo electrónico": undefined });
+  button(h, "Validar crédito").props.onClick(); await h.flush();
+  assert.equal(posts[0].rows[0].nombres, "MARÍA ANA");
+  assert.equal(posts[0].rows[0].telefono, "3130000000");
+  assert.equal(posts[0].rows[0].correo, "editado@example.test");
+  assert.equal(lookups.length, 1);
+});
+
+test("stale and mismatched lookups cannot fill another document or restore a cleared form", async () => {
+  const requests = [];
+  const h = mount(async () => Response.json(catalog), options => new Promise(resolve => {
+    requests.push({ options, finish: cliente => resolve(Response.json({ cliente })) });
+  }));
+  await h.flush(); button(h, "Crédito individual").props.onClick(); await h.flush();
+  await changeField(h, "Cédula", "900001");
+  await changeField(h, "Cédula", "900002");
+  assert.ok(requests[0].options.signal.aborted);
+  const tipoDocumento = "CEDULA_DE_CIUDADANIA";
+  requests[1].finish({ cedula: "900002", tipoDocumento, nombres: "Actual", referenciaFamiliar1Nombre: "Luz" });
+  await h.flush();
+  requests[0].finish({ cedula: "900001", tipoDocumento, nombres: "Anterior" });
+  await h.flush();
+  assert.equal(manualField(h, "Nombres").props.value, "Actual");
+  await changeField(h, "Cédula", "900003");
+  assert.equal(manualField(h, "Nombres").props.value, "");
+  assert.equal(manualField(h, "Nombre de la referencia 1").props.value, "");
+  requests[2].finish({ cedula: "900002", tipoDocumento, nombres: "Ajeno" });
+  await h.flush();
+  assert.equal(manualField(h, "Nombres").props.value, "");
+  assert.match(h.text(), /No se pudo consultar/);
+  button(h, "Reintentar búsqueda").props.onClick(); await h.flush();
+  requests[3].finish(null);
+  await h.flush();
+  assert.match(h.text(), /Sin datos previos/);
+  await changeField(h, "Cédula", "900004");
+  button(h, "Limpiar").props.onClick(); await h.flush();
+  requests[4].finish({ cedula: "900004", tipoDocumento, nombres: "Tardío" });
+  await h.flush();
+  assert.equal(manualField(h, "Nombres").props.value, "");
+  assert.equal(manualField(h, "Cédula").props.value, "");
 });
 
 test("Limpiar restores individual defaults without leaking personal data or modifying the loaded CSV", async () => {

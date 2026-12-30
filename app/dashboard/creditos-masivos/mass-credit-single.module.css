@@ -75,6 +75,32 @@
   line-height: 1.35;
 }
 
+.lookup {
+  grid-column: 1 / -1;
+  color: var(--fp-muted);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lookup[data-status="found"] {
+  padding: 9px 12px;
+  background: var(--fp-lime-soft);
+  color: var(--fp-graphite);
+  border-radius: var(--fp-radius-md);
+}
+
+.lookup[data-status="error"] {
+  color: var(--fp-danger);
+}
+
+.lookup button {
+  color: var(--fp-graphite);
+  text-decoration: underline;
+  font-weight: 650;
+  cursor: pointer;
+}
+
 .paymentHelp {
   margin-top: 8px;
 }

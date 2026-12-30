@@ -7,6 +7,8 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type Dispatch,
+  type SetStateAction,
   type DragEvent,
   type HTMLInputTypeAttribute,
   type ReactNode,
@@ -141,6 +143,24 @@ type CatalogResponse = {
 
 type CatalogSede = NonNullable<CatalogResponse["sedes"]>[number];
 type ManualRow = MassCreditInputRow & IndividualFields;
+
+// Only customer fields may come from a previous credit. Never copy its
+// SADMIN number, device, assignments, dates of sale, or financial conditions.
+const CUSTOMER_FIELDS = [
+  "nombres", "primerApellido", "segundoApellido", "fechaExpedicion", "fechaNacimiento",
+  "telefono", "correo", "direccion", "sexo", "estadoCivil", "estrato", "departamento", "ciudad",
+  "referenciaFamiliar1Nombre", "referenciaFamiliar1Parentesco", "referenciaFamiliar1Telefono",
+  "referenciaFamiliar2Nombre", "referenciaFamiliar2Parentesco", "referenciaFamiliar2Telefono",
+] as const satisfies readonly (keyof ManualRow)[];
+
+type CustomerLookup =
+  | { status: "idle" | "searching" | "missing" | "error" }
+  | { status: "found"; fullName: string };
+
+type PendingLookup = {
+  controller: AbortController;
+  edited: Set<keyof ManualRow>;
+};
 type FieldKey = keyof MassCreditInputRow;
 type InputMode = "bulk" | "single";
 type SadminMode = "EXISTING" | "PENDING";
@@ -435,6 +455,89 @@ async function postRows(rows: MassCreditInputRow[], inputMode: InputMode, commit
   return data;
 }
 
+function useCustomerLookup(
+  manualRow: ManualRow,
+  setManualRow: Dispatch<SetStateAction<ManualRow>>,
+) {
+  const [customerLookup, setCustomerLookup] = useState<CustomerLookup>({ status: "idle" });
+  const pendingLookup = useRef<PendingLookup | null>(null);
+
+  useEffect(() => () => pendingLookup.current?.controller.abort(), []);
+
+  const cancelCustomerLookup = () => {
+    pendingLookup.current?.controller.abort();
+    pendingLookup.current = null;
+    setCustomerLookup({ status: "idle" });
+  };
+
+  const lookupCustomer = (cedula: string, tipoDocumento: string, retry = false) => {
+    cancelCustomerLookup();
+    if (!/^\d{5,15}$/.test(cedula) || !tipoDocumento) return;
+
+    const controller = new AbortController();
+    const edited = new Set<keyof ManualRow>();
+    if (retry || !manualRow.cedula) {
+      for (const field of CUSTOMER_FIELDS) {
+        if (manualRow[field]) edited.add(field);
+      }
+      if (edited.has("departamento")) edited.add("ciudad");
+    }
+    pendingLookup.current = { controller, edited };
+    setCustomerLookup({ status: "searching" });
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
+      const timeout = setTimeout(() => {
+        if (pendingLookup.current?.controller !== controller) return;
+        controller.abort();
+        pendingLookup.current = null;
+        setCustomerLookup({ status: "error" });
+      }, 10000);
+      try {
+        const response = await fetch("/api/creditos/masivos/cliente", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cedula, tipoDocumento }),
+          cache: "no-store",
+          signal,
+        });
+        if (!response.ok) throw new Error("lookup");
+        const { cliente } = await response.json();
+        if (signal.aborted) return;
+        if (cliente === null) {
+          setCustomerLookup({ status: "missing" });
+          return;
+        }
+        if (cliente?.cedula !== cedula || cliente.tipoDocumento !== tipoDocumento) throw new Error("identity");
+        setManualRow(current => {
+          if (current.cedula !== cedula || current.tipoDocumento !== tipoDocumento) return current;
+          const next = { ...current };
+          for (const field of CUSTOMER_FIELDS) {
+            if (!edited.has(field) && typeof cliente[field] === "string") next[field] = cliente[field];
+          }
+          return next;
+        });
+        setCustomerLookup({
+          status: "found",
+          fullName: !cliente.primerApellido && typeof cliente.nombreCompleto === "string" ? cliente.nombreCompleto : "",
+        });
+      } catch {
+        if (!signal.aborted) setCustomerLookup({ status: "error" });
+      } finally {
+        clearTimeout(timeout);
+        if (pendingLookup.current?.controller === controller) pendingLookup.current = null;
+      }
+    }, retry ? 0 : 450);
+    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  };
+
+  const markEdited = (field: keyof ManualRow) => {
+    pendingLookup.current?.edited.add(field);
+    if (field === "departamento") pendingLookup.current?.edited.add("ciudad");
+  };
+
+  return { customerLookup, lookupCustomer, cancelCustomerLookup, markEdited };
+}
+
 export default function MassCreditImportConsole() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const editorDetailsRef = useRef<HTMLDetailsElement>(null);
@@ -452,6 +555,8 @@ export default function MassCreditImportConsole() {
   const [manualRow, setManualRow] = useState<ManualRow>(defaultManualRow());
   const [showManualErrors, setShowManualErrors] = useState(false);
   const manualFormRef = useRef<HTMLDivElement>(null);
+  const { customerLookup, lookupCustomer, cancelCustomerLookup, markEdited } =
+    useCustomerLookup(manualRow, setManualRow);
   const [validations, setValidations] = useState<Record<InputMode, ValidationResponse | null>>({
     bulk: null,
     single: null,
@@ -537,7 +642,9 @@ export default function MassCreditImportConsole() {
   }, [availableSedes, catalog?.vendedores, selectedAliado, selectedSede]);
 
   const manualProduct = PRODUCT_OPTIONS.find((option) => option.value === manualRow.plataforma);
+  const searchingCustomer = mode === "single" && customerLookup.status === "searching";
   const canCreate =
+    !searchingCustomer &&
     Boolean(validation) &&
     validation?.summary.invalid === 0 &&
     validation?.summary.total === activeRows.length &&
@@ -565,7 +672,9 @@ export default function MassCreditImportConsole() {
   const involvedAllies = new Set(activeRows.map((row) => normalizeOption(row.aliado)).filter(Boolean)).size;
   const involvedStores = new Set(activeRows.map((row) => normalizeOption(row.sede)).filter(Boolean)).size;
 
-  const validationDisabledReason = !activeRows.length
+  const validationDisabledReason = searchingCustomer
+    ? "Espera a que termine la búsqueda del cliente."
+    : !activeRows.length
     ? mode === "bulk"
       ? "Carga un archivo CSV para continuar."
       : "Completa los datos del crédito para continuar."
@@ -624,10 +733,24 @@ export default function MassCreditImportConsole() {
     setNotice("Vuelve a validar la información con el estado SADMIN seleccionado.");
   };
 
+
   const updateManualField = (field: keyof ManualRow, value: string) => {
     setNotice("");
+    const identity = field === "cedula" || field === "tipoDocumento";
+    if (identity) {
+      if (field === "cedula") value = value.replace(/[.\s]/g, "");
+      if (manualRow[field] === value) return;
+      setShowManualErrors(false);
+      lookupCustomer(field === "cedula" ? value : manualRow.cedula,
+        field === "tipoDocumento" ? value : manualRow.tipoDocumento);
+    } else {
+      markEdited(field);
+    }
     setManualRow((current) => {
       const next = { ...current, [field]: value };
+      if (identity && current.cedula) {
+        for (const key of CUSTOMER_FIELDS) next[key] = "";
+      }
       if (field === "departamento" && current.departamento !== value) next.ciudad = "";
       if ((field === "fecha" || field === "frecuencia") && next.frecuencia === "QUINCENAL") {
         next.fechaPago = next.fecha
@@ -876,6 +999,7 @@ export default function MassCreditImportConsole() {
       removeBulkFile();
       setBulkDefaults({ aliado: "", sede: "", vendedor: "" });
     } else {
+      cancelCustomerLookup();
       setManualRow(defaultManualRow());
       setShowManualErrors(false);
       delete pendingRequests.current.single;
@@ -1039,6 +1163,30 @@ export default function MassCreditImportConsole() {
                 <ManualField label="Nombres" {...control("nombres", "clientePrimerNombre")} />
                 <ManualField label="Primer apellido" {...control("primerApellido", "clientePrimerApellido")} />
                 <ManualField label="Segundo apellido (opcional)" {...control("segundoApellido", "clienteSegundoApellido")} />
+                <div role="status" aria-live="polite" className={singleStyles.lookup} data-status={customerLookup.status}>
+                  {customerLookup.status === "idle" && "Al ingresar el documento buscamos los datos del cliente en FINSER PAY."}
+                  {customerLookup.status === "searching" && "Buscando cliente en FINSER PAY…"}
+                  {customerLookup.status === "missing" && "Sin datos previos para este documento. Completa los campos del cliente."}
+                  {customerLookup.status === "found" && (
+                    <>
+                      <strong>Cliente encontrado.</strong>{" "}
+                      {customerLookup.fullName && <>Nombre registrado <b>{customerLookup.fullName}</b>. Separa los nombres y apellidos según el documento. </>}
+                      {validation?.commit ? "Datos guardados en el nuevo crédito." : "Revisa y actualiza los datos. Los cambios se guardarán al crear este crédito."}
+                    </>
+                  )}
+                  {customerLookup.status === "error" && (
+                    <>
+                      No se pudo consultar al cliente. Puedes completar los datos manualmente.{" "}
+                      <button type="button" onClick={() => {
+                        setModeValidation("single", null);
+                        setNotice("");
+                        lookupCustomer(manualRow.cedula, manualRow.tipoDocumento, true);
+                      }}>
+                        Reintentar búsqueda
+                      </button>
+                    </>
+                  )}
+                </div>
               </FormSection>
 
               <FormSection title="Contacto y residencia">
