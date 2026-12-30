@@ -202,6 +202,9 @@ COPY --from=builder \
   /app/scripts/setup-credit-holder-authorization.sql \
   /app/scripts/ensure-credit-holder-authorization-schema.mjs \
   /app/scripts/railway-predeploy.mjs \
+  /app/scripts/install-vendedor-chat.mjs \
+  /app/scripts/setup-vendedor-chat.sql \
+  /app/scripts/setup-vendedor-chat-desistir.sql \
   /app/scripts/setup-movil-collections-shadow.sql \
   /app/scripts/setup-movil-collections-live.sql \
   /app/scripts/setup-movil-collections-identity-read.sql \

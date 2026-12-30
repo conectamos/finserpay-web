@@ -5,6 +5,8 @@ import WelcomePendingAlerts from "./_components/welcome-pending-alerts";
 import AttentionNotifications from "./_components/attention-notifications";
 import { getAttentionWorkAccess } from "@/lib/atencion-work-access";
 import { AttentionError } from "@/lib/atencion-core";
+import { canUseSellerChat, sellerChatEnabled, sellerChatProfile } from "@/lib/vendedor-chat/permission";
+import SellerChat from "./_components/seller-chat";
 
 export const metadata = { manifest: "/dashboard/manifest.webmanifest" };
 
@@ -25,8 +27,11 @@ export default async function DashboardLayout({
   const warrantyActorKey = access.admin ? `user:${access.session.id}` : access.supervisor && access.seller ? `seller:${access.seller.id}` : null;
   const warrantyProfileKey = warrantyActorKey && `${warrantyActorKey}:${access.session.aliadoAccesoId}:${access.seller?.accesoSedeId ?? access.session.sedeId}`;
 
+  const actor = access.vendedor && access.seller ? {user:access.session,seller:access.seller} : null;
+  const assistant = actor && sellerChatEnabled() && canUseSellerChat(actor) ? sellerChatProfile(actor) : null;
   return <AttentionNotifications key={`${profileKey ?? ""}|${warrantyProfileKey ?? ""}`} actorKey={actorKey} endpoint={endpoint} warrantyActorKey={warrantyActorKey}>
     {children}
+    {assistant && <SellerChat key={assistant} profile={assistant} />}
     {!access.admin && canReviewCreditApprovals(access.session)
       ? <WelcomePendingAlerts key={access.session.id} actorKey={`user-${access.session.id}`} />
       : null}

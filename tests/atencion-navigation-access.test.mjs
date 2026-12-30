@@ -102,6 +102,21 @@ test("seller can open, create and continue own work requests through their guard
   assert.equal(proxy(request("/dashboard/gestion-comercial", cookies)).kind, "next");
   for (const [path, method] of sellerWorkRoutes) assert.equal(proxy(request(path, cookies, method)).kind, "next", `${method} ${path}`);
 });
+test("solo el POST exacto del asistente de ventas llega a la validación del perfil de vendedor", () => {
+  const path = "/api/ventas/asistente";
+  const seller = { session: "regular-cookie", seller_session: "seller-cookie" };
+  assert.equal(proxy(request(path, seller, "POST")).kind, "next");
+  for (const method of ["GET", "HEAD", "PATCH", "PUT", "DELETE", "OPTIONS"]) {
+    assert.equal(proxy(request(path, seller, method)).status, 403, method);
+  }
+  for (const neighbor of ["/api/ventas", path + "/extra", path + "-admin", path + "/"]) {
+    assert.equal(proxy(request(neighbor, seller, "POST")).status, 403, neighbor);
+  }
+  for (const cookies of [{}, { seller_session: "profile-only" }, { approval_access_session: "link" }, { approval_shared_session: "shared" }]) {
+    assert.equal(proxy(request(path, cookies, "POST")).status, 401);
+  }
+  assert.equal(proxy(request(path, { ...seller, approval_analyst_session: "analyst" }, "POST")).status, 403);
+});
 test("commercial inbox exception never opens administrative sales or unsupported actions", () => {
   const cookies = { session: "regular-cookie", seller_session: "seller-cookie" };
   for (const [path, method] of [["/api/ventas", "GET"], ["/api/ventas/123", "PATCH"], ["/api/ventas/atencion-extra", "GET"],

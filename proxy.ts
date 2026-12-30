@@ -109,10 +109,10 @@ function pathMatches(pathname: string, prefixes: string[]) {
   );
 }
 
-// The commercial inbox has its own nominal seller/ownership checks in every
-// handler. Keep this exception limited to its supported routes and methods;
-// the rest of /api/ventas remains administrative.
+// The seller assistant and commercial inbox verify the seller and operation
+// in their handlers. All other sales routes remain administrative.
 function isSellerAttentionApi(pathname: string, method: string) {
+  if (pathname === "/api/ventas/asistente") return method === "POST";
   if (pathname === "/api/ventas/atencion") return method === "GET" || method === "POST";
   if (pathname === "/api/ventas/atencion/events") return method === "GET";
   if (pathname === "/api/ventas/atencion/notificaciones") return method === "GET" || method === "PATCH";

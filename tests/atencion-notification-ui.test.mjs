@@ -5,12 +5,12 @@ import test from "node:test";
 import ts from "typescript";
 
 function load(file, globals = {}, mocks = {}) {
-  const module = { exports: {} };
+  const loaded = { exports: {} };
   const source = ts.transpileModule(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const node = (type, props) => ({ type, props });
-  runInNewContext(source, { module, exports: module.exports, URL, Uint8Array, atob, setTimeout, clearTimeout,
+  runInNewContext(source, { module: loaded, exports: loaded.exports, URL, Uint8Array, atob, setTimeout, clearTimeout,
     require(name) {
       if (name in mocks) return mocks[name];
       if (name === "react/jsx-runtime") return { jsx: node, jsxs: node };
@@ -22,7 +22,7 @@ function load(file, globals = {}, mocks = {}) {
       if (name.endsWith("atencion-notification-links")) return links;
       throw new Error(`Unexpected import ${name}`);
     }, ...globals });
-  return module.exports;
+  return loaded.exports;
 }
 const links = load("lib/atencion-notification-links.ts");
 const workId = "a0000000-0000-4000-8000-000000000001";
@@ -60,27 +60,42 @@ test("warranty notification links open only a canonical credit in Clientes", () 
 test("dashboard exposes the warranty bell independently for administrators and supervisors", async () => {
   class AttentionError extends Error { status = 403; }
   let access;
+  const env = { FINSER_VENDEDOR_CHAT_ENABLED: "true" };
+  const permission = load("lib/vendedor-chat/permission.ts", { process: { env } }, {
+    "../roles": load("lib/roles.ts"),
+  });
   const layout = load("app/dashboard/layout.tsx", {}, {
     "@/lib/dashboard-access": { requireDashboardAccess: async () => access },
     "@/lib/roles": { canReviewCreditApprovals: () => false },
     "@/lib/atencion-work-access": { getAttentionWorkAccess: async () => { throw new AttentionError(); } },
     "@/lib/atencion-core": { AttentionError },
+    "@/lib/vendedor-chat/permission": permission,
+    "./_components/seller-chat": { default: "SellerChat" },
     "./_components/welcome-pending-alerts": { default: "WelcomePendingAlerts" },
     "./_components/attention-notifications": { default: "AttentionNotifications" },
   }).default;
-  const session = { id: 19, aliadoAccesoId: 20, sedeId: 21 };
-  for (const [profile, expected] of [
+  const session = { id: 19, aliadoAccesoId: 20, sedeId: 21, aliadoId: 20, sedeAccesoId: 23,
+    activo: true, rolNombre: "VENDEDOR", sedeAccesoActiva: true, aliadoAccesoActivo: true };
+  const seller = { id: 22, accesoSedeId: 23, sedeId: 21, activo: true, tipoPerfil: "VENDEDOR", debeCambiarPin: false };
+  for (const [profile, expected, chatProfile] of [
     [{ admin: true }, "user:19"],
-    [{ supervisor: true, seller: { id: 22, accesoSedeId: 23 } }, "seller:22"],
-    [{ seller: { id: 22, accesoSedeId: 23 } }, null],
+    [{ supervisor: true, seller: { ...seller, tipoPerfil: "SUPERVISOR" } }, "seller:22"],
+    [{ seller }, null],
     [{ approvalAnalyst: true }, null],
+    [{ vendedor: true, seller: { ...seller, debeCambiarPin: true } }, null],
+    [{ vendedor: true, seller }, null, "19.22.20.21.23"],
   ]) {
     access = { session, ...profile };
     const { props } = await layout({ children: "Dashboard" });
     assert.equal(props.actorKey, null);
     assert.equal(props.endpoint, null);
     assert.equal(props.warrantyActorKey, expected);
+    const chats = nodes(props.children).filter(item => item.type === "SellerChat");
+    assert.deepEqual(Array.from(chats, chat => chat.props.profile), chatProfile ? [chatProfile] : []);
   }
+  env.FINSER_VENDEDOR_CHAT_ENABLED = "false";
+  access = { session, vendedor: true, seller };
+  assert.equal(nodes(await layout({ children: "Dashboard" })).some(item => item.type === "SellerChat"), false);
 });
 
 test("direct notification links open the actual case and mobile detail for both workspaces", async () => {

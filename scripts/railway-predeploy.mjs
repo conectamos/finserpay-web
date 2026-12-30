@@ -1,3 +1,11 @@
+// Install only the seller chat migration on its exact authorized release.
+if (process.env.FINSER_VENDEDOR_CHAT_RELEASE_COMMIT) {
+  const { installSellerRelease } = await import("./install-vendedor-chat.mjs");
+  await installSellerRelease(process.env);
+  console.log("Seller chat ready: TLS, journal, withdrawal guards and step tracking verified.");
+  process.exit(0);
+}
+
 // Reject a simultaneous score-range and Sara rollout before either installer
 // is imported. A previous score-range pin must not shadow today's Sara release.
 const scoreRangeCommit = process.env.FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT;
