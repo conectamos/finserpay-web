@@ -529,6 +529,45 @@ export async function upgradeSaraIdentifiedMenu(db){
   return verifySaraBirthyearAuth(db,{access:'active'})
 }
 
+// The read-session menu sits above the existing, independently authorized
+// route. Do not replace a real extension request with the read-only notice
+// if this exact permission already existed for this holder at receipt time.
+// read_bundle calls candidate, so calling it from here would recurse. The
+// reader and the financial writer still enforce their own full checks.
+const extensionMenuTopic='('+serviceTopic('CASE WHEN session.verified_inbound_id=inbound THEN request.text ELSE a.text END')+') AS topic'
+const explicitExtensionMenuTopic=once(extensionMenuTopic,"THEN 'extension' END) AS topic",`THEN CASE
+   WHEN original.action_kind='balance' AND session.verified_inbound_id<>inbound
+    AND EXISTS(SELECT FROM ${identity}.additional_whatsapp extension_grant
+      WHERE extension_grant.credit_id=credit.id AND extension_grant.phone=a.contact_key
+       AND extension_grant.can_extend IS TRUE AND extension_grant.revoked_at IS NULL
+       AND extension_grant.granted_at<=a.sent_at
+       AND extension_grant.holder_binding=${identity}.additional_holder_binding(credit.id,credit.folio,doc.value,${identity}.phone(credit."clienteTelefono")))
+   THEN NULL ELSE 'extension' END END) AS topic`)
+
+export async function upgradeSaraExtensionGrantPriority(db){
+  await verifySaraBirthyearAuth(db,{access:'active'})
+  const current=await definition(db,nativeSignature)
+  if(!current.body.includes('verified_service AS MATERIALIZED')||!current.body.includes('olvidar este whatsapp')||
+     !current.body.includes("WHEN EXISTS(SELECT FROM verified_service WHERE topic='extension') THEN "+quote(saraMenuCopy.extension)))
+    throw Error('Sara extension priority requires the verified read menu')
+  const {rows}=await db.query(`SELECT m.native_sha,r.function_sha FROM movil_audio.manifest m
+    CROSS JOIN movil_audio.owner_retry_manifest r WHERE r.signature=$1`,[nativeSignature])
+  if(rows.length!==1||rows[0].native_sha!==hash(current.body)||rows[0].function_sha!==hash(current.body))
+    throw Error('Sara extension priority manifest drift')
+  if(current.body.split(explicitExtensionMenuTopic).length===2&&!current.body.includes(extensionMenuTopic))return true
+  if(current.body.includes('extension_grant.'))throw Error('Partial Sara extension priority upgrade')
+  const change=await replaceDefinition(db,nativeSignature,body=>once(body,extensionMenuTopic,explicitExtensionMenuTopic))
+  const hashes=[hash(change.next.body),hash(change.prior.body)]
+  const updated=await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+    WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[nativeSignature,...hashes])
+  if(updated.rows.length!==1)throw Error('Sara extension priority birth manifest mismatch')
+  if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)
+    throw Error('Sara extension priority voice manifest mismatch')
+  if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,nativeSignature])).rows.length!==1)
+    throw Error('Sara extension priority retry manifest mismatch')
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
 const readDelayed='Disculpa la demora. No pude consultar el crédito en este momento. Vuelve a elegir la opción en unos segundos o entra a https://finserpay.com/clientes.'
 const issueSession=ttl=>"now_at,now_at+interval '"+ttl+"');"
 export const readSessionPrompt='Escribe tu año de nacimiento con 4 dígitos. Al validarlo, podrás consultar tu crédito desde este WhatsApp durante 60 días. Si el teléfono es prestado, escribe «Cerrar sesión» al terminar.'
