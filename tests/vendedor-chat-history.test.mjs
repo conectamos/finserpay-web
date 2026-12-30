@@ -3,7 +3,7 @@ import test from "node:test";
 import {randomBytes} from "node:crypto";
 import {createJiti} from "jiti";
 
-const {readSellerHistory:read,saveSellerHistory:save,verifySellerHistory:verify} =
+const {readSellerHistory:read,saveSellerHistory:save,verifySellerHistory:verify,pastStudy} =
   await createJiti(import.meta.url).import("../lib/vendedor-chat/history-client.ts");
 const signal=()=>new AbortController().signal;
 const seller="1.2.3.4.5",other="1.3.3.4.5";
@@ -104,4 +104,25 @@ test("un error pasajero no elimina lo cifrado ni lo entrega sin sesión",async t
   config.status=200;
   assert.equal(await verify(seller,signal()),true);
   assert.deepEqual(await read(seller,signal()),sample);
+});
+
+test("conserva el hilo, pero una consulta anterior nunca restituye condiciones ni la antigua restricción entre aliados",async t=>{
+  const {calls}=fixture(t);
+  const oldTerms={from:"assistant",text:"Estas son las condiciones vigentes del estudio.",at:Date.now(),
+    fields:[{label:"Inicial",value:"27,5%"},{label:"Cupo máximo",value:"$1.800.000"}]};
+  const terms={...oldTerms,fields:[...oldTerms.fields,{label:"Vigencia",value:"31/12/2030, 15:15 (hora Colombia)"}]};
+  const former={...oldTerms,text:"La solicitud está asignada a otro perfil. Solo el vendedor titular puede ver la inicial y el cupo.",fields:[{label:"Sede",value:"Filtro"}]};
+  const location={...oldTerms,text:"Ubicación",fields:[{label:"Sede",value:"Centro"}]};
+  for(const line of [oldTerms,terms,former]){
+    const safe=pastStudy(line);
+    assert.equal(safe.refreshStudy,true);
+    assert.equal(safe.fields,undefined);
+    assert.deepEqual(pastStudy(safe),safe);
+    await save(seller,{...sample,messages:[location,line]});
+    const restored=await read(seller,signal());
+    assert.deepEqual(restored.messages,[location,safe]);
+    assert.equal(restored.documento,sample.documento);
+    assert.doesNotMatch(JSON.stringify(restored),/27,5%|1\.800\.000|2030|vendedor titular/);
+  }
+  assert.ok(calls.mock.calls.every(c=>JSON.parse(c.arguments[1].body).action==="chat-memory"));
 });

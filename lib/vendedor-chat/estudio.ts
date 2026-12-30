@@ -1,14 +1,13 @@
 import "server-only";
 import prisma from "@/lib/prisma";
 import { assertDocumentNotBlacklisted } from "@/lib/document-blacklist";
-import { canSellerOperateSolicitud } from "@/lib/solicitud-operation-access";
 import { getDataCreditoPublicConfig } from "@/lib/datacredito/config";
 import { resolveDataCreditoManualCreditLimit } from "@/lib/datacredito/manual-credit-limits";
 import {
   DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT, normalizeDataCreditoPlatform,
   parseDataCreditoPolicyFinancialSettings, resolveDataCreditoOfferFinancingTerms,
 } from "@/lib/datacredito/policy";
-import { getCreditRiskAuthorizationForDraft } from "@/lib/datacredito/risk-exception";
+import { getActiveCreditRiskExceptionForDraft, getCreditRiskAuthorizationForDraft } from "@/lib/datacredito/risk-exception";
 import {
   buildDataCreditoIdentityHashes, dataCreditoAssessmentMatchesScope,
   getDataCreditoAssessmentDocumentState, getDataCreditoAssessmentResumeIdentity, normalizeDataCreditoSurname,
@@ -34,13 +33,14 @@ type StudyDraft = {
 };
 
 const blocked = (text: string): SellerChatReply => ({ status: "blocked", text });
-const unavailable = () => blocked("No encontré una solicitud activa que pueda mostrarte. Comprueba la cédula en Solicitudes. Para ver la inicial y el cupo, el estudio debe estar vinculado a una solicitud de tu perfil.");
-const review = () => blocked("Encontré tu solicitud, pero no pude verificar una oferta vigente. Abre Solicitudes y revisa el estado del estudio antes de cotizar.");
+const unavailable = () => blocked("No encontré una solicitud abierta para esta cédula. Comprueba el número en Solicitudes. Si ya se convirtió en venta, sus condiciones dejan de estar disponibles.");
+const review = () => blocked("Encontré la solicitud, pero no pude verificar una oferta vigente. Revisa el estudio en Solicitudes antes de cotizar.");
 const expired = () => blocked("Tu solicitud venció. Abre Solicitudes y revisa el historial antes de iniciar otra gestión.");
 
 // Use the same materialization and signature boundaries as findActiveByIdentity.
 // An autosave without a study or signature must not hide the actual application.
-// Count across sellers before applying the viewer's scope.
+// Resolve a unique open application across all allies. The originating scope
+// still determines which study can authorize a quote for that application.
 const activeDraft = `
   WITH requests AS MATERIALIZED (
     SELECT d.id, d."sedeId", d."vendedorId", d."withdrawalRequestedAt", d."closedReason",
@@ -66,7 +66,7 @@ const activeOwner = `
   JOIN "Aliado" a ON a."id" = s."aliadoId" AND a."activo"
   JOIN "Vendedor" v ON v."id" = d."vendedorId" AND v."activo"
   WHERE (SELECT count(*) FROM matches) = 1
-    AND m."withdrawalRequestedAt" IS NULL AND m."closedReason" IS NULL AND m.consistent`;
+    AND m."withdrawalRequestedAt" IS NULL AND m."closedReason" IS NULL AND d."closedAt" IS NULL AND m.consistent`;
 
 function displayName(input: string | null | undefined, documento: string) {
   const value = input?.trim().replace(/\s+/gu, " ");
@@ -76,11 +76,10 @@ function displayName(input: string | null | undefined, documento: string) {
   return value;
 }
 
-// This is the only cross-seller projection. It locates the active request
-// blocking a new sale without loading its customer, contact or study details.
+// The separate location request never reads an assessment.
 async function locate({ seller, user }: SellerChatActor, documento: string, fallback = false): Promise<SellerChatReply> {
   const [row] = await prisma.$queryRawUnsafe<Array<{
-    aliado: string | null; sede: string | null; vendedor: string | null; own: boolean;
+    aliado: string | null; sede: string | null; vendedor: string | null;
     conflict: boolean; withdrawal: boolean; expired: boolean;
   }>>(
     `${activeDraft}, owned AS (
@@ -89,7 +88,7 @@ async function locate({ seller, user }: SellerChatActor, documento: string, fall
       JOIN "Aliado" a ON a.id=s."aliadoId" AND a.activo
       WHERE r."vendedorId"=$2 AND a.id=$3 AND r.consistent
     ), location AS (
-      SELECT a."nombre" AS aliado, s."nombre" AS sede, v."nombre" AS vendedor, (v.id=$2 AND a.id=$3) AS own
+      SELECT a."nombre" AS aliado, s."nombre" AS sede, v."nombre" AS vendedor
       ${activeOwner})
     SELECT loc.*,
       ((SELECT count(*) FROM matches)>1 AND EXISTS(SELECT FROM owned WHERE active)) AS conflict,
@@ -101,21 +100,21 @@ async function locate({ seller, user }: SellerChatActor, documento: string, fall
   if (row?.conflict) return blocked("No puedo identificar una sola solicitud activa. Revisa tus registros en Solicitudes y pide ayuda a soporte para resolver la coincidencia.");
   if (row?.withdrawal) return blocked("Tu solicitud tiene un desistimiento pendiente. Revisa su estado en Solicitudes antes de continuar.");
   if (row?.expired) return expired();
-  if (fallback && row?.own) return review();
+  if (fallback) return unavailable();
   const aliado = displayName(row?.aliado, documento);
   const sede = displayName(row?.sede, documento);
   const vendedor = displayName(row?.vendedor, documento);
   if (!aliado || !sede || !vendedor) return unavailable();
-  return { status: fallback ? "blocked" : "ok", text: fallback
-    ? "La solicitud está asignada a otro perfil. Solo el vendedor titular puede ver la inicial y el cupo. Puedes ubicarlo aquí."
-    : "Esta es la ubicación de la solicitud activa.", fields: [
+  return { status: "ok", text: "Esta es la ubicación de la solicitud activa.", fields: [
     { label: "Aliado", value: aliado },
     { label: "Sede", value: sede },
     { label: "Vendedor titular", value: vendedor },
   ] };
 }
 
-async function ownStudy({ user, seller }: SellerChatActor, documento: string) {
+// Read-only projection. Never use this lookup to authorize changes, take
+// ownership of the application or change the seller recorded in the journal.
+async function activeStudy(documento: string) {
   const [draft] = await prisma.$queryRawUnsafe<StudyDraft[]>(
     `${activeDraft}
       SELECT d."id", d.xmin::text AS revision, d."usuarioId", d."vendedorId", d."sedeId", s."aliadoId",
@@ -126,11 +125,10 @@ async function ownStudy({ user, seller }: SellerChatActor, documento: string) {
         (d."dataCreditoAssessmentId" IS NULL OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NULL
           OR d."dataCreditoAssessmentId"::text=d."payload"->>'dataCreditoAssessmentId') AS consistent,
         d."creditRiskExceptionId"::text AS "riskId", d."manualSaleAuthorizationId"::text AS "manualId"
-      ${activeOwner}
-      AND d."vendedorId" = $2 AND s."aliadoId" = $3`,
-    documento, seller.id, user.aliadoId,
+      ${activeOwner}`,
+    documento,
   );
-  return draft && canSellerOperateSolicitud(seller, user.aliadoId, draft) ? draft : null;
+  return draft;
 }
 
 const validAmount = (value: number) => Number.isSafeInteger(value) && value > 0 && value <= DATACREDITO_MAX_FINANCED_AMOUNT_LIMIT;
@@ -141,21 +139,37 @@ const validPercent = (value: number) => Number.isFinite(value) && value >= 0 && 
 async function studyBinding(draft: StudyDraft, documentHash: string, platform: string, environment: string) {
   const [row] = await prisma.$queryRawUnsafe<Array<{ revision: string; surnameHash: string; busy: boolean }>>(
     `SELECT a.xmin::text AS revision, a."surnameHash",
-      (a."claimTokenHash" IS NOT NULL AND a."claimExpiresAt">clock_timestamp()) AS busy
+      (a."claimTokenHash" IS NOT NULL AND (a."claimExpiresAt" IS NULL OR a."claimExpiresAt">clock_timestamp())) AS busy
     FROM "DataCreditoAssessment" a
+    JOIN "CreditoBorrador" d ON d.id=$9 AND d.xmin::text=$10 AND d.estado='ABIERTO'
+      AND d."creditoId" IS NULL AND d."closedAt" IS NULL AND d."closedReason" IS NULL
+      AND d."withdrawalRequestedAt" IS NULL AND COALESCE(d."expiresAt", d."createdAt"+INTERVAL '15 days')>clock_timestamp()
     WHERE a.id=$1::uuid AND a."documentHash"=$2 AND a.platform=$3 AND a."providerEnvironment"=$4
       AND a."userId"=$5 AND a."sellerId"=$6 AND a."sedeId"=$7 AND a."aliadoId"=$8
       AND a."retainedUntil">clock_timestamp() AND a."consumedAt" IS NULL AND a."creditId" IS NULL`,
     draft.assessmentId, documentHash, platform, environment, draft.usuarioId, draft.vendedorId, draft.sedeId, draft.aliadoId,
+    draft.id, draft.revision,
   );
   return row;
 }
 
+const colombiaTime = new Intl.DateTimeFormat("es-CO", {
+  timeZone: "America/Bogota", day: "2-digit", month: "2-digit", year: "numeric",
+  hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+});
+
+function validity(date: number) {
+  const { day, month, year, hour, minute } = Object.fromEntries(
+    colombiaTime.formatToParts(date).map(({ type, value }) => [type, value])
+  );
+  return `${day}/${month}/${year}, ${hour}:${minute} (hora Colombia)`;
+}
+
 async function terms(actor: SellerChatActor, documento: string): Promise<SellerChatReply> {
-  const draft = await ownStudy(actor, documento);
+  const draft = await activeStudy(documento);
   if (!draft) return locate(actor, documento, true);
-  if (!(draft.validUntil > new Date())) return blocked("Tu solicitud sigue en firma, pero la oferta venció. Revisa la firma en Solicitudes antes de cotizar.");
-  if (!draft.assessmentId) return blocked("Encontré tu solicitud, pero todavía no tiene un estudio vinculado. Revisa el avance en Solicitudes.");
+  if (!(draft.validUntil > new Date())) return blocked("La solicitud sigue en firma, pero la oferta venció. Revisa la firma en Solicitudes antes de cotizar.");
+  if (!draft.assessmentId) return blocked("La solicitud todavía no tiene un estudio vinculado. Revisa el avance en Solicitudes.");
   if (!draft.consistent || (draft.riskId && draft.manualId) ||
       !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(draft.assessmentId)) return review();
   let firstSurname = normalizeDataCreditoSurname(draft.firstSurname);
@@ -170,7 +184,7 @@ async function terms(actor: SellerChatActor, documento: string): Promise<SellerC
   const saved = buildDataCreditoIdentityHashes({ documentNumber: documento, firstSurname });
   const binding = await studyBinding(draft, saved.documentHash, platform, providerEnvironment);
   if (!binding) return review();
-  if (binding.busy) return blocked("Tu solicitud se está procesando. Espera a que termine y revisa la oferta en Solicitudes.");
+  if (binding.busy) return blocked("La solicitud se está procesando. Espera a que termine y revisa la oferta en Solicitudes.");
   if (!firstSurname || binding.surnameHash !== saved.surnameHash) {
     // Same encrypted source as the official resume route. Never search by a
     // document alone, substitute another study or disclose the recovered identity.
@@ -180,9 +194,10 @@ async function terms(actor: SellerChatActor, documento: string): Promise<SellerC
     if (!firstSurname || buildDataCreditoIdentityHashes({ documentNumber: documento, firstSurname }).surnameHash !== binding.surnameHash) return review();
   }
   const identity = { documentNumber: documento, firstSurname };
-  const authority = await getCreditRiskAuthorizationForDraft({
+  const match = {
     ...scope, ...identity, solicitudId: draft.id, assessmentId: draft.assessmentId, platform, providerEnvironment,
-  });
+  };
+  const authority = await getCreditRiskAuthorizationForDraft(match);
   if (!authority) return review();
   const { assessment, offer, source, exceptionId } = authority;
   const hashes = buildDataCreditoIdentityHashes(identity);
@@ -201,24 +216,39 @@ async function terms(actor: SellerChatActor, documento: string): Promise<SellerC
         !resolveDataCreditoOfferFinancingTerms(platform, offer) ||
         !parseDataCreditoPolicyFinancialSettings(offer.financialSettings)) return review();
   } catch { return review(); }
-  const state = await getDataCreditoAssessmentDocumentState(assessment);
-  if (state.consumedElsewhere || state.inProgress) return review();
-
   // Match credit creation: an internal authorization already fixes its cap.
   const limit = source === "INTERNAL_EXCEPTION" ? offer.maxFinancedAmount :
     (await resolveDataCreditoManualCreditLimit({
       documento, policyMaxFinancedAmount: offer.maxFinancedAmount,
     })).maxFinancedAmount;
   await assertDocumentNotBlacklisted(documento);
-  const current = await ownStudy(actor, documento);
+  const current = await activeStudy(documento);
   if (!validAmount(limit) || current?.id !== draft.id || current.revision !== draft.revision ||
-      current.aliadoId !== draft.aliadoId || current.assessmentId !== draft.assessmentId) return unavailable();
+      current.aliadoId !== draft.aliadoId || current.assessmentId !== draft.assessmentId ||
+      current.vendedorId !== draft.vendedorId || current.usuarioId !== draft.usuarioId || current.sedeId !== draft.sedeId ||
+      current.manualId !== draft.manualId || current.riskId !== draft.riskId || !current.consistent) return unavailable();
+  // A manual authorization may itself have been consumed or revoked without
+  // altering the assessment. Resolve it again before projecting any amounts.
+  if (source === "INTERNAL_EXCEPTION") {
+    const latest = await getActiveCreditRiskExceptionForDraft(match);
+    if (!latest || latest.id !== exceptionId || latest.assessmentId !== draft.assessmentId ||
+        latest.consumedAt != null || latest.creditId != null || latest.revokedAt != null ||
+        (latest.claimTokenHash != null && (!latest.claimExpiresAt || latest.claimExpiresAt > new Date())) ||
+        latest.authorizationKind !== authority.authorizationKind ||
+        latest.expiresAt.getTime() !== authority.expiresAt.getTime() ||
+        latest.offer.initialPaymentPercentage !== offer.initialPaymentPercentage ||
+        latest.offer.maxFinancedAmount !== limit) return review();
+  }
+  const state = await getDataCreditoAssessmentDocumentState(assessment);
+  if (state.consumedElsewhere || state.inProgress) return review();
   const checked = await studyBinding(current, hashes.documentHash, platform, providerEnvironment);
+  const until = Math.min(current.validUntil.getTime(), authority.expiresAt.getTime(), assessment.retainedUntil.getTime());
   if (checked?.revision !== binding.revision || checked.busy || checked.surnameHash !== hashes.surnameHash ||
-      !(current.validUntil > new Date()) || !(authority.expiresAt > new Date())) return review();
+      !(until > Date.now())) return review();
   return { status: "ok", text: "Estas son las condiciones vigentes del estudio.", fields: [
     { label: "Inicial", value: offer.initialPaymentPercentage.toLocaleString("es-CO", { maximumFractionDigits: 6 }) + "%" },
     { label: "Cupo máximo", value: "$" + limit.toLocaleString("es-CO") },
+    { label: "Vigencia", value: validity(until) },
   ] };
 }
 

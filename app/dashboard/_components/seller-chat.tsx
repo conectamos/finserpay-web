@@ -5,12 +5,12 @@ import { ArrowDown, CalendarClock, ChevronRight, CircleDollarSign, FileMinus2, L
   MapPin, MessageCircle, MessageSquarePlus, Minus, Send, ShieldCheck, Sparkles, UserRound } from "lucide-react";
 import { Button, Input } from "@/app/_components/finser-ui";
 import { readSellerTurn, sellerIntents } from "@/lib/vendedor-chat/dialogue";
-import { readSellerHistory, saveSellerHistory, verifySellerHistory, type History } from "@/lib/vendedor-chat/history-client";
+import { pastStudy, readSellerHistory, saveSellerHistory, verifySellerHistory, type History } from "@/lib/vendedor-chat/history-client";
 import type { PublicReply, SellerIntent, SellerQuery } from "@/lib/vendedor-chat/types";
 import styles from "./seller-chat.module.css";
 
 const options = [
-  ["condiciones", CircleDollarSign, "Inicial y cupo aprobados"],
+  ["condiciones", CircleDollarSign, "Inicial, cupo máximo y vigencia"],
   ["ubicacion", MapPin, "Aliado, sede y vendedor"],
   ["prorroga", CalendarClock, "Elegir una fecha disponible"],
   ["desistir", FileMinus2, "Revisar si se puede cerrar"],
@@ -197,10 +197,10 @@ export default function SellerChat({profile}:{profile:string}) {
     void saveSellerHistory(profile,null).catch(()=>setMemoryOnly(true));
     window.requestAnimationFrame(()=>input.current?.focus({preventScroll:true}));
   }
-  function reply(line:Line){
+  function reply(line:Line, retireTerms=false){
     if(!active.current)return;
     const hidden=window.document.hidden;
-    setChat(old=>({...old,messages:append(old.messages,line),unread:!old.open||hidden}));
+    setChat(old=>({...old,messages:append(retireTerms?old.messages.map(pastStudy):old.messages,line),unread:!old.open||hidden}));
   }
   async function ask(query:SellerQuery){
     if(sending.current||access!=="ready")return;
@@ -220,7 +220,10 @@ export default function SellerChat({profile}:{profile:string}) {
       const result:PublicReply=await response.json();
       if(sending.current!==controller)return;
       if(!result.text)throw Error("Sin respuesta");
-      reply(agent(result.text,result.fields));
+      // A later lookup may report that the application has closed, or the
+      // seller may have withdrawn it from this chat.
+      reply(agent(result.text,result.fields), query.intent==="desistir" ||
+        (query.intent==="ubicacion" && result.status!=="ok"));
       if(response.ok && result.status==="confirm" && result.choices?.length && !query.token &&
         (query.intent==="prorroga"||query.intent==="desistir")){
         setOffer({intent:query.intent,choices:result.choices,expires:issued+180_000});
@@ -240,7 +243,8 @@ export default function SellerChat({profile}:{profile:string}) {
     if(changesCase)void saveSellerHistory(profile,null).catch(()=>setMemoryOnly(true));
     latest();
     const label=pending===intent&&explicit?mask(explicit):sellerIntents[intent]+(target?" · "+mask(target):"");
-    const lines=append(changesCase?[]:messages,mine(label));
+    const previous=changesCase?[]:intent==="condiciones"?messages.map(pastStudy):messages;
+    const lines=append(previous,mine(label));
     setChat({...chat,messages:target?lines:append(lines,agent("¿Cuál es la cédula del cliente? Solo necesito el número.")),
       documento:target,pending:target?undefined:intent,draft:"",showMenu:false,unread:false});
     if(!target)input.current?.focus();
@@ -325,7 +329,10 @@ export default function SellerChat({profile}:{profile:string}) {
             </div>
             {messages.map((m,i)=><div key={i} className={m.from==="seller"?styles.mine:styles.theirs}>
               <span className={styles.srOnly}>{m.from==="seller"?"Tú":"Sofía"}</span>
-              <p>{m.text}</p>
+              <p>{m.refreshStudy && i!==messages.length-1?"Consulta de condiciones anterior.":m.text}</p>
+              {m.refreshStudy && documento && i===messages.length-1 && !offer &&
+                <Button type="button" variant="secondary" disabled={!!busy||!!draft.trim()}
+                  onClick={()=>start("condiciones")}>Actualizar condiciones</Button>}
               {m.fields?.length?<dl>{m.fields.map(({label,value},k)=><div key={k}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>:null}
               <time dateTime={new Date(m.at).toISOString()}>{clock.format(m.at)}</time>
             </div>)}

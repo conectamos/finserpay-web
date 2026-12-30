@@ -64,6 +64,37 @@ test("las preguntas sobre el estudio existente no se confunden con ubicar al ven
     assert.notEqual(readSellerTurn(input).kind,"request",input);
 });
 
+test("la vigencia de un estudio se consulta como condiciones, sin iniciar gestiones de pago",()=>{
+  for (const question of [
+    "¿Cuál es la vigencia del estudio?", "¿Cuándo se vence esta solicitud?", "¿En qué fecha vence la consulta?",
+    "Hasta qué día es válida la aprobación", "¿Cuántos días le quedan al estudio?", "¿Cuánto tiempo dura la oferta?",
+    "¿La evaluación sigue vigente?", "¿El cupo ya caducó?", "Fecha de expiración de la precalificación",
+    "¿Ya venció el estudio?", "¿La solicitud está vencida?", "¿Hasta cuándo sirve el estudio de crédito?",
+    "¿Cuál es la vigencia del estudio de otro aliado?", "¿Está vigente la consulta hecha en otra sede?",
+    "¿Y la vigencia?", "¿Cuándo vence?", "Vencimiento", "¿Sigue vigente?",
+  ]) {
+    assert.equal(readSellerTurn(question).intent,"condiciones",question);
+    assert.deepEqual(readSellerTurn(question+" 900.005.432"),{kind:"request",intent:"condiciones",document:documento},question);
+  }
+  assert.equal(readSellerTurn("¿Sigue vigente el estudio?", "prorroga").intent,"condiciones");
+  assert.equal(readSellerTurn("¿Cuándo vence?", "prorroga").kind,"unknown");
+  for (const question of [
+    "¿Cuándo se vence la cuota?", "Vigencia de la prórroga", "¿Hasta cuándo puedo pagar?",
+    "Quiero saber cuándo vence la prórroga", "¿En qué sede está el estudio y cuándo vence?",
+    "¿Está vigente la prórroga de pago?", "Quiero extender la vigencia del estudio",
+    "¿Puedo prorrogar la solicitud?", "¿Hasta cuándo está vigente el estudio y dónde lo hicieron?",
+    "Quiero desistir de la solicitud y saber cuándo vence", "No me digas la vigencia del estudio",
+  ]) {
+    assert.equal(readSellerTurn(question).kind,"unknown",question);
+    assert.equal(readSellerTurn(question+" 900.005.432").kind,"invalid",question);
+  }
+  assert.equal(readSellerTurn("Cuándo vence el estudio 900005432 y 900005433").kind,"invalid");
+  for (const question of ["Quiero una prórroga porque se vence mi cuota", "Extender el vencimiento del pago",
+    "Prórroga de pago", "Solicitud de prórroga", "Aplazar mi cuota", "Solicitar prórroga de 2 días"]) {
+    assert.equal(readSellerTurn(question).intent,"prorroga",question);
+  }
+});
+
 test("se excluyen perfiles sin permiso y cuerpos que intentan decidir alcance o forzar operaciones",()=>{
   assert.equal(canUseSellerChat(actor),true);
   assert.equal(canUseSellerChat({...actor,user:{...actor.user,aliadoId:4}}),false);

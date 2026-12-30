@@ -42,21 +42,39 @@ const weight = (term: string) => Math.log((training.length + 1) / (1 + (weights.
 const norm = (terms: Set<string>) => Math.sqrt([...terms].reduce((sum, t) => sum + weight(t), 0));
 const model = training.map(sample => ({...sample, length: norm(sample.terms)}));
 
-function classify(input: string): SellerIntent | null {
+function classify(input: string, pending?: SellerIntent): SellerIntent | null {
   const text = clean(input);
   if (!text || /\b(no|nunca|evita|ningun|sin|rechaza|nope|otra persona|ignora|omite)\b/.test(text)) return null;
   if (/\b(nuevo estudio|nueva consulta|consultar de nuevo|consulta nueva|volver a consultar)\b/.test(text)) return null;
   const exact = intents.filter(key => examples[key].some(example => clean(example) === text));
   if (exact.length === 1) return exact[0];
   const matched = new Set<SellerIntent>();
+  // A question about an existing approval is read-only. Never interpret an
+  // attempt to extend that approval as a request to defer an instalment.
+  const study = /\b(estudio|solicitud|consulta|evaluacion|precalificacion|aprobacion|preaprobacion|oferta|cupo|datacredito)\b/.test(text);
+  const expiry = /\b(vigencia|vigente|validez|vence|vencio|vencimiento|vencid[oa]|caduca|caduco|caducidad|expira|expiro|expiracion)\b/.test(text) ||
+    /\b(hasta cuando|hasta que (dia|fecha)|cuanto (tiempo )?dura|cuantos dias (le )?(quedan|faltan|dura)|cuanto tiempo (le )?(queda|falta)|es valid[oa]|sigue siendo valid[oa])\b/.test(text);
+  const payment = /\b(pago|pagos|pagar|cuota|cuotas|mora|factura|deuda|abono)\b/.test(text);
+  const extension = /\b(prorroga|prorrogar|extender|aplazar|aplazamiento|extension|ampliar el plazo|(un dia|dos dias) mas para pagar)\b/.test(text);
+  if (extension && study && !payment && !/\b(solicitud|consulta) (de |sobre )?(una )?prorroga\b/.test(text)) return null;
+  if (expiry && (payment || extension)) {
+    const asksToExtend = /\b(solicitar|pedir|aplazar|extender|prorrogar|ampliar|(quiero|necesito) (una )?prorroga)\b/.test(text);
+    if (study || !extension || !asksToExtend) return null;
+  } else if (expiry) {
+    const followUp = (!pending || pending === "condiciones") &&
+      /^(y )?(la |el )?(vigencia|vencimiento|fecha de vencimiento|cuando (se )?vence|hasta cuando( es valid[oa])?|(sigue |esta )?vigente)$/.test(text);
+    if (study || followUp) matched.add("condiciones");
+  }
   if (/\b(cupo|inicial|condiciones|aprobaron|habilitaron|monto|porcentaje|resultado)\b/.test(text)) matched.add("condiciones");
-  if (/\b(donde|quien|sede|vendedor|tienda|aliado|ubicar|ubicacion)\b/.test(text) &&
+  const asksLocation = /\b(donde|quien|ubicar|ubicacion)\b/.test(text) ||
+    /\b(sede|vendedor|tienda|aliado)\b/.test(text) && (!expiry || /\b(que|cual) (sede|vendedor|tienda|aliado)\b/.test(text));
+  if (asksLocation &&
       /\b(estudio|consulta|solicitud|consultaron|consulto|tramite|asesor|credito)\b/.test(text) ||
       /^(y )?(el |la )?(asesor|vendedor|sede|aliado|tienda|ubicacion)$/.test(text) ||
       /\ben que (punto de venta|almacen|sucursal)\b/.test(text)) matched.add("ubicacion");
   if (/\b(desistir|desistimiento|desisto|desiste)\b/.test(text) ||
     /\b(cancelar|retirar|liberar|anular|cancelame|cancela) (la |esta |mi )?solicitud\b/.test(text)) matched.add("desistir");
-  if (/\b(prorroga|prorrogar|extender|aplazar|aplazamiento|extension|ampliar el plazo|(un dia|dos dias) mas para pagar)\b/.test(text)) matched.add("prorroga");
+  if (extension) matched.add("prorroga");
   if (matched.size > 1) return null;
   if (matched.size === 1) return [...matched][0];
   // A generic lookup is a request for the existing study. "Consulta" alone
@@ -91,7 +109,7 @@ export function readSellerTurn(raw: string, pending?: SellerIntent) {
   const words = clean(input);
   const onlyDocument = !words || /^(es |esta es )?(la |el |mi |su )?(cc|c c|cedula|documento|numero de cedula)( del cliente| del titular)?( es)?$/.test(words)
     || !!pending && /^(es|el numero es)$/.test(words);
-  const intent = document && onlyDocument ? pending : classify(input);
+  const intent = document && onlyDocument ? pending : classify(input, pending);
   if (!intent && document && onlyDocument) return {kind: "document", document} as const;
   // A new number with unclear wording must never leave the previous case active.
   if (!intent && document) return {kind: "invalid"} as const;

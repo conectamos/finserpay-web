@@ -1,7 +1,7 @@
 import type { PublicReply, SellerIntent } from "./types";
 import {validDocument} from "./dialogue";
 
-type Line = { from:"seller"|"assistant"; text:string; fields?:PublicReply["fields"]; at:number };
+type Line = { from:"seller"|"assistant"; text:string; fields?:PublicReply["fields"]; at:number; refreshStudy?:boolean };
 export type History = {
   messages: Line[];
   documento?: string;
@@ -60,12 +60,23 @@ function forSaving(profile:string) {
   return promise;
 }
 
+// A previously open application may have become a sale. Keep the turn in the
+// conversation, but never replay the offer from storage (including v1 history).
+export function pastStudy(line:Line):Line {
+  if(line.from!=="assistant")return line;
+  const terms=line.fields?.some(field=>field.label==="Cupo máximo");
+  const oldRestriction=line.text.includes("Solo el vendedor titular puede ver la inicial y el cupo");
+  if(!terms && !oldRestriction && !line.refreshStudy)return line;
+  return {from:"assistant",text:"Vuelve a consultar para ver si el estudio sigue disponible.",at:line.at,refreshStudy:true};
+}
+
 // Explicit allowlist: never serialize a server token, selection or checkbox.
 function snapshot(h:History):History {
   const pending = h.pending && ["ubicacion","condiciones","prorroga","desistir"].includes(h.pending) ? h.pending : undefined;
   return {
-    messages:h.messages.slice(-60).map(({from,text,at,fields})=>({
+    messages:h.messages.slice(-60).map(pastStudy).map(({from,text,at,fields,refreshStudy})=>({
       from:from==="seller"?"seller":"assistant",text:text.slice(0,2048),at,
+      ...(from==="assistant" && refreshStudy ? {refreshStudy:true} : {}),
       ...(fields ? {fields:fields.slice(0,16).map(({label,value})=>({label:label.slice(0,140),value:value.slice(0,500)}))}:{}),
     })),
     ...(h.documento && validDocument(h.documento) ? {documento:h.documento}:{}),
