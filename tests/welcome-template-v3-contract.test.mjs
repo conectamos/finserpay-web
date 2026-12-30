@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
@@ -36,6 +38,49 @@ const newTemplates = [FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_
 const v5env=()=>({...env(),WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:FINSER_WELCOME_PLAN_V5_TEMPLATE,
   WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID:ids[FINSER_WELCOME_PLAN_V5_TEMPLATE]});
 const abandonedGeneralTemplate = "finser_bienvenida_plan_v3"; // Superseded draft, never enabled.
+
+test("Railway selects only the exact welcome release ahead of historical pins and refuses competing releases before imports",t=>{
+  const dir=mkdtempSync(path.join(tmpdir(),"welcome-predeploy-"));
+  const subdir=path.join(dir,"movil-ai-mfin");
+  mkdirSync(subdir);
+  const entry=path.join(dir,"railway-predeploy.mjs");
+  const live=path.join(subdir,"install-collections-live.mjs");
+  const seller=path.join(dir,"install-vendedor-chat.mjs");
+  copyFileSync(path.join(root,"scripts/railway-predeploy.mjs"),entry);
+  writeFileSync(live,`console.log("live imported");
+    export async function upgradeWelcomePlanV3Templates(env) { console.log("welcome",env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE); }
+    export async function upgradeSaraBirthyearAuth() { console.log("sara"); }`);
+  writeFileSync(seller,`console.log("seller imported");export async function installSellerRelease() { console.log("seller"); }`);
+  t.after(()=>{for(const file of [entry,live,seller])unlinkSync(file);rmdirSync(subdir);rmdirSync(dir)});
+  const sha="a".repeat(40),old="b".repeat(40);
+  const run=overrides=>spawnSync(process.execPath,[entry],{encoding:"utf8",env:{
+    RAILWAY_GIT_COMMIT_SHA:sha,FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:sha,...overrides,
+  }});
+  for(const score of [old,""])for(const selected of [FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_PLAN_V5_TEMPLATE]){
+    const result=run({FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:score,FINSER_VENDEDOR_CHAT_RELEASE_COMMIT:old,
+      FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT:old,FINSER_CREDIT_HOLDER_AUTH_RELEASE_COMMIT:old,
+      WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:selected});
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/),["live imported","welcome "+selected]);
+  }
+  for(const name of ["FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT","FINSER_VENDEDOR_CHAT_RELEASE_COMMIT",
+    "FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT","FINSER_CLAIMS_ONLY_PREDEPLOY_COMMIT","FINSER_MOVIL_COLLECTIONS_LIVE_ROUTING_COMMIT"]){
+    const result=run({[name]:sha});
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/FINSER_WELCOME_PLAN_V3_COMPETING_RELEASE/);
+    assert.equal(result.stdout,"");
+  }
+  for(const invalid of [{FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:old},
+    {FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:"invalid",RAILWAY_GIT_COMMIT_SHA:"invalid"}]){
+    const result=run(invalid);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/FINSER_WELCOME_PLAN_V3_RELEASE_MISMATCH/);
+    assert.equal(result.stdout,"");
+  }
+  const regular=run({FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:"",FINSER_VENDEDOR_CHAT_RELEASE_COMMIT:sha});
+  assert.equal(regular.status,0,regular.stderr);
+  assert.match(regular.stdout,/^seller imported\r?\nseller\r?\n/);
+});
 
 test("new welcome modes preserve the legacy selector and require both distinct provider IDs", () => {
   const config = env();

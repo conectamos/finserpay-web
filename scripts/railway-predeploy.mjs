@@ -1,3 +1,17 @@
+// A previously deployed score or seller pin may still be present. Only an
+// exact, exclusive welcome release can precede those historical selectors.
+const welcomeCommit = process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT;
+if (welcomeCommit && welcomeCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  if (!/^[a-f0-9]{40}$/.test(welcomeCommit)) throw new Error("FINSER_WELCOME_PLAN_V3_RELEASE_MISMATCH");
+  if (Object.entries(process.env).some(([name, value]) => name !== "FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT" &&
+      name.startsWith("FINSER_") && name.endsWith("_COMMIT") && value === welcomeCommit)) {
+    throw new Error("FINSER_WELCOME_PLAN_V3_COMPETING_RELEASE");
+  }
+  const { upgradeWelcomePlanV3Templates } = await import("./movil-ai-mfin/install-collections-live.mjs");
+  await upgradeWelcomePlanV3Templates(process.env);
+  process.exit(0);
+}
+
 // Install only the seller chat migration on its exact authorized release.
 if (process.env.FINSER_VENDEDOR_CHAT_RELEASE_COMMIT) {
   const { installSellerRelease } = await import("./install-vendedor-chat.mjs");
@@ -160,16 +174,14 @@ if (process.env.FINSER_SARA_RECOVERY_RELEASE_COMMIT) {
   process.exit(0);
 }
 
-// Independently pinned welcome-only upgrade. It cannot rerun historical
-// holder, resident, credit or other financial installation paths.
-if (process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT) {
+// The exact welcome release ran above. A stale pin must not fall through
+// to a financial installer.
+if (welcomeCommit) {
   if (process.env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT &&
       process.env.FINSER_AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT === process.env.RAILWAY_GIT_COMMIT_SHA) {
     throw new Error("AUCO_CAPTURE_RECOVERY_COMPETING_RELEASE");
   }
-  const {upgradeWelcomePlanV3Templates}=await import('./movil-ai-mfin/install-collections-live.mjs');
-  await upgradeWelcomePlanV3Templates(process.env);
-  process.exit(0);
+  throw new Error("FINSER_WELCOME_PLAN_V3_RELEASE_MISMATCH");
 }
 
 // An independent, exact-commit installation of the immutable holder checklist.
