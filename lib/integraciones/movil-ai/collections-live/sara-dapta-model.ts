@@ -65,7 +65,8 @@ function approvedDescriptor(row:NativeRow){
 export const saraDaptaCandidate=(row:NativeRow)=>approvedDescriptor(row)!==null
 
 type DaptaEnvelope={version:1;intent:string;reply:unknown}
-async function readDaptaEnvelope(response:Response):Promise<DaptaEnvelope|null>{
+type DaptaDialogueEnvelope={version:2;intent:string;lead:unknown;closing:unknown}
+async function readDaptaJson(response:Response):Promise<unknown>{
   const media=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
   const length=response.headers.get('content-length')
   if(!response.ok||media!=='application/json'||length!==null&&(!/^\d+$/.test(length)||Number(length)>bodyLimit))return null
@@ -80,15 +81,25 @@ async function readDaptaEnvelope(response:Response):Promise<DaptaEnvelope|null>{
       if(total>bodyLimit)return null
       chunks.push(value)
     }
-    const value:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)))
-    if(!exact(value,['result'])||!exact(value.result,['version','intent','reply'])||value.result.version!==1||
-       typeof value.result.intent!=='string')return null
-    return {version:1,intent:value.result.intent,reply:value.result.reply}
+    return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))) as unknown
   }finally{void reader.cancel().catch(()=>{})}
 }
+async function readDaptaEnvelope(response:Response):Promise<DaptaEnvelope|null>{
+  const value=await readDaptaJson(response)
+  if(!exact(value,['result'])||!exact(value.result,['version','intent','reply'])||value.result.version!==1||
+     typeof value.result.intent!=='string')return null
+  return {version:1,intent:value.result.intent,reply:value.result.reply}
+}
+async function readDaptaDialogueEnvelope(response:Response):Promise<DaptaDialogueEnvelope|null>{
+  const value=await readDaptaJson(response)
+  if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||value.result.version!==2||
+     typeof value.result.intent!=='string')return null
+  return {version:2,intent:value.result.intent,lead:value.result.lead,closing:value.result.closing}
+}
 
-/** Exact provider and transport shared by both the legacy and contextual flows. */
-export function createSaraDaptaTransport(input:{enabled:boolean;flowUrl:string|undefined;fetchImpl?:typeof fetch;timeoutMs?:number}){
+type DaptaTransportConfig={enabled:boolean;flowUrl:string|undefined;fetchImpl?:typeof fetch;timeoutMs?:number}
+/** Exact provider endpoint and transport shared by all conversational contracts. */
+function createDaptaTransport<T>(input:DaptaTransportConfig,decode:(response:Response)=>Promise<T|null>){
   const {enabled,flowUrl}=input,fetchImpl=input.fetchImpl??fetch,timeoutMs=input.timeoutMs??6000
   if(!enabled||typeof flowUrl!=='string'||flowUrl.length>2048||flowUrl!==flowUrl.trim()||
      !integer(timeoutMs)||timeoutMs<1||timeoutMs>8000||typeof fetchImpl!=='function')return null
@@ -101,18 +112,24 @@ export function createSaraDaptaTransport(input:{enabled:boolean;flowUrl:string|u
   // the outbound URL, where transport and reverse-proxy logging can retain it.
   const apiKey=endpoint.searchParams.get('x-api-key')!
   endpoint.search=''
-  return async (body:string):Promise<DaptaEnvelope|null>=>{
+  return async (body:string):Promise<T|null>=>{
     if(typeof body!=='string'||Buffer.byteLength(body,'utf8')>bodyLimit)return null
     const controller=new AbortController()
     let timer:ReturnType<typeof setTimeout>|undefined
     try{
       const deadline=new Promise<null>(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeoutMs)})
-      const send=(async()=>readDaptaEnvelope(await fetchImpl(endpoint.toString(),{method:'POST',redirect:'error',cache:'no-store',
+      const send=(async()=>decode(await fetchImpl(endpoint.toString(),{method:'POST',redirect:'error',cache:'no-store',
         signal:controller.signal,headers:{'content-type':'application/json',accept:'application/json','x-api-key':apiKey},body})))()
       return await Promise.race([send,deadline])
     }catch{return null}
     finally{if(timer)clearTimeout(timer);controller.abort()}
   }
+}
+export function createSaraDaptaTransport(input:DaptaTransportConfig){
+  return createDaptaTransport(input,readDaptaEnvelope)
+}
+export function createSaraDaptaDialogueTransport(input:DaptaTransportConfig){
+  return createDaptaTransport(input,readDaptaDialogueEnvelope)
 }
 
 export function createSaraDaptaModel(input:Input){

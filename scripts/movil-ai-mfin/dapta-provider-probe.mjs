@@ -112,3 +112,54 @@ export async function verifyDaptaContextProvider({env=process.env,fetchImpl=fetc
   const times=await Promise.all(cases.map(probe))
   return {verified:true,intents:cases.map(item=>item.intent),maxObservedMs:Math.max(...times)}
 }
+
+// Proof of the new wire protocol, including a prior pending topic and private
+// data marker. All samples are invented; no holder data or real payment is used.
+export async function verifyDaptaDialogueProvider({env=process.env,fetchImpl=fetch}={}){
+  let endpoint;
+  try{endpoint=new URL(env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL??'')}
+  catch{throw Error('Dapta dialogue provider configuration unavailable')}
+  const configuredTimeout=Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??6000);
+  const timeout=Math.min(configuredTimeout,4000);
+  if(endpoint.origin!=='https://api.dapta.ai'||endpoint.pathname!==providerPath||endpoint.username||
+    endpoint.password||endpoint.hash||!/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(endpoint.search)||
+    !Number.isInteger(configuredTimeout)||configuredTimeout<1||configuredTimeout>8000)throw Error('Dapta dialogue provider configuration unavailable');
+  const key=endpoint.searchParams.get('x-api-key');endpoint.search='';
+  const vocabulary=JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json',import.meta.url),'utf8'));
+  const neutral=new Set([...socialWords,...vocabulary.neutral]);
+  const validStyle=(value,stage,maximum,neutralOnly=false)=>{
+    if(value===null)return true;
+    if(typeof value!=='string'||value.length<2||value.length>maximum||value!==value.trim()||value!==value.normalize('NFC')||
+       !/^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ ¿?¡!,.;'-]+$/.test(value))return false;
+    const words=value.toLowerCase().match(/[a-záéíóúüñ]+/g)??[],topic=new Set(neutralOnly?[]:vocabulary.topic[stage]??[]);
+    const usesTopic=words.some(word=>!neutral.has(word)),social=['social','thanks','general'].includes(stage);
+    return words.length>0&&words.every(word=>neutral.has(word)||topic.has(word))&&
+      (!(usesTopic||!social)||!words.some(word=>vocabulary.riskyWhenTopic.includes(word)))&&(!usesTopic||!/[¿?]/.test(value));
+  };
+  const cases=[
+    {intent:'greeting',action:'greeting',stage:'social',messages:[{role:'user',text:'hola como estas'}]},
+    {intent:'payment-methods',action:'payment-help',stage:'payment-methods',messages:[{role:'user',text:'me puedes enviar el numero de cuenta'},{role:'user',text:'muchas gracias'}]},
+    {intent:'device-support',action:'request-document',stage:'device-support',messages:[{role:'user',text:'quiero saber como pagar'},{role:'assistant',text:'medios de pago'},{role:'user',text:'me puedes desbloquear el celular'}]},
+    {intent:'credit-summary',action:'balance',stage:'credit-summary',messages:[{role:'user',text:'cuantas cuotas debo'},{role:'assistant',text:'solicita cedula del titular'},{role:'user',text:'dato omitido'}]},
+  ];
+  async function probe({intent,action,stage,messages}){
+    const started=Date.now(),controller=new AbortController();let timer;
+    try{
+      const deadline=new Promise(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeout)});
+      const body=JSON.stringify({payload:JSON.stringify({version:2,actor:'sara',messages,native:{action,stage}})});
+      const value=await Promise.race([(async()=>readJson(await fetchImpl(endpoint.toString(),{method:'POST',redirect:'error',cache:'no-store',
+        signal:controller.signal,headers:{'content-type':'application/json',accept:'application/json','x-api-key':key},body})))(),deadline]);
+      if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||value.result.version!==2||value.result.intent!==intent||
+         ![value.result.lead,value.result.closing].every(part=>part===null||typeof part==='string'))throw Error('Unexpected dialogue response');
+      const styled=(value.result.lead!==null&&validStyle(value.result.lead,stage,160))||
+        (value.result.closing!==null&&validStyle(value.result.closing,stage,80,true));
+      return {ms:Date.now()-started,styled};
+    }catch{throw Error('Dapta dialogue synthetic verification failed')}
+    finally{if(timer)clearTimeout(timer);controller.abort()}
+  }
+  // Limit probe concurrency to match the live service's two request slots.
+  const results=[];
+  for(let position=0;position<cases.length;position+=2)results.push(...await Promise.all(cases.slice(position,position+2).map(probe)));
+  if(!results[0].styled||results.filter(result=>result.styled).length<3)throw Error('Dapta dialogue synthetic style verification failed');
+  return {verified:true,intents:cases.map(value=>value.intent),styled:results.map(value=>value.styled),maxObservedMs:Math.max(...results.map(value=>value.ms))};
+}

@@ -18,9 +18,9 @@ export type OwnerContext={scopeRef:string;ownerRevision:string;proofDigest:strin
 type Reserved={result:'reserved'|'duplicate';outbox_id:string;lease_token:string|null;contact_key:string|null;inbound_at:Date|string|null;inbound_wamid:string|null;reply_text:string|null}
 type NativeReceipt={inbound_id:string;conversation_id:string;outbox_id:string;expected_version:number;received_at:Date|string;action_kind:PublicKind;status:string;occurred_at:Date|string;human_queued:boolean}
 export type DocumentPlan={kind:'receipt'|'paz-y-salvo';sourceDigest:string;documentDigest:string;fileName:string;caption:string;render():Promise<Uint8Array>}
-export type LiveSource={observe(owner:OwnerContext):Promise<NativeRow[]>;reserve(owner:OwnerContext,row:NativeRow,claim:Claim):Promise<Reserved|null>;start(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<boolean>;finish(owner:OwnerContext,outboxId:string,leaseToken:string,providerId:string|null,uncertain:boolean):Promise<string>;receipt(owner:OwnerContext,claim:Claim):Promise<NativeReceipt|null>;prepareDocument?(owner:OwnerContext,row:NativeRow,exceptOutbox:string|null):Promise<DocumentPlan|null>;attachDocument?(owner:OwnerContext,outboxId:string,leaseToken:string,documentDigest:string,mediaId:string,fileName:string,size:number,bytesDigest:string):Promise<boolean>}
+export type LiveSource={observe(owner:OwnerContext):Promise<NativeRow[]>;reserve(owner:OwnerContext,row:NativeRow,claim:Claim):Promise<Reserved|null>;presentation?(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<string|null>;start(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<boolean>;finish(owner:OwnerContext,outboxId:string,leaseToken:string,providerId:string|null,uncertain:boolean):Promise<string>;receipt(owner:OwnerContext,claim:Claim):Promise<NativeReceipt|null>;prepareDocument?(owner:OwnerContext,row:NativeRow,exceptOutbox:string|null):Promise<DocumentPlan|null>;attachDocument?(owner:OwnerContext,outboxId:string,leaseToken:string,documentDigest:string,mediaId:string,fileName:string,size:number,bytesDigest:string):Promise<boolean>}
 type SendBase={recipient:string;attemptId:string;replyToId:string;lastInboundAt:Date;cutoverConfirmed:boolean}
-export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;downloadMedia?:(input:{mediaId:string;maxBytes:number})=>Promise<{bytes:Uint8Array;mimeType:string;status:number}>}
+export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string;presentationText?:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;downloadMedia?:(input:{mediaId:string;maxBytes:number})=>Promise<{bytes:Uint8Array;mimeType:string;status:number}>}
 export type ObserveResult={status:'observed';turns:{authority:Authority;decision:PublicDecision;receivedAt:string}[]}
 export type LiveResult=ObserveResult|{status:'blocked'|'duplicate'|'uncertain'|'accepted'|'delivered'|'read'|'failed';reason?:string;receipt?:{claimRef:string;receiptRef:string;inboundRef:string;actionDigest:string;occurredAt:string;delivery:string;humanQueued:boolean}}
 export type ResidentObservationOutcome={healthy:boolean;pendingCount:number;oldestPendingAt:number|null}
@@ -196,6 +196,13 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
         let started=false
         try{
           const base={recipient:contactKey,attemptId:outboxId,replyToId:inboundWamid,lastInboundAt:new Date(inboundAt),cutoverConfirmed:true}
+          // The canonical decision, action hash and button/document semantics
+          // never change. Only the database-sealed presentation of this exact
+          // lease can be displayed to a customer. A failed seal cannot be sent.
+          const presentation=row.action_kind!=='sales'&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
+          if(presentation!==null&&(!presentation.trim()||presentation.length>2000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(presentation)||
+            (row.action_kind==='document'&&presentation!==replyText)))throw Error('Presentation changed.')
+          const visible=presentation!==null&&presentation!==replyText?signedCollectionsCopy(presentation,row.action_kind):null
           const beforeSend=async()=>{
             if(started||!await input.source.start(owner,outboxId,leaseToken))throw Error('Owner or turn changed.')
             started=true
@@ -216,7 +223,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
               if(!latest||latest.documentDigest!==row.document_digest||latest.sourceDigest!==row.source_digest)throw Error('Document changed.')
               await beforeSend()
             })
-          }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText,row.action_kind)},beforeSend)
+          }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText,row.action_kind),...(visible?{presentationText:visible}:{})},beforeSend)
           if(!started||!confirmation?.providerMessageId||!wamid.test(confirmation.providerMessageId)||confirmation.recipient!==contactKey)throw Error('Provider confirmation missing.')
           await input.source.finish(owner,outboxId,leaseToken,confirmation.providerMessageId,false)
         }catch{

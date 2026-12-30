@@ -1,0 +1,351 @@
+import { readFileSync } from 'node:fs'
+import { daptaCallCredits, daptaMaxDailyCredits } from './sara-economic-model.mjs'
+import { saraDaptaContextProjectionSource } from './sara-dapta-context.mjs'
+
+// The original native outbox text remains the sole authority for operations,
+// buttons, verification and financial evidence. A conversational model can
+// provide a presentation only after the exact native turn has been reserved.
+const live='movil_collections_live', store='movil_collections_model'
+const worker='movil_collections_live_worker'
+const privateRoles=['PUBLIC',worker,'movil_collections_identity_reader','movil_collections_control_writer']
+const mode="current_setting('finser.sara_dialogue_mode',true)='v2' AND current_setting('finser.sara_context_mode',true)='v1' AND current_setting('finser.sara_model_mode',true)='v1' AND current_setting('finser.sara_model_provider',true)='dapta-v1'"
+const kinds=['greeting','thanks','clarification','request-document','payment-help','balance','document','handoff']
+const stages=['social','thanks','general','identity','payment-methods','credit-support','review','document','device-support','payoff','extension','receipt','payment-history','payment-status','credit-summary']
+const intents=['greeting','unknown','payment-methods','credit-summary','payoff','extension','receipt','sales','human','thanks','device-support','identity','payment-history','payment-status']
+const quote=value=>"'"+value.replaceAll("'","''")+"'"
+const list=values=>values.map(quote).join(',')
+const digest=value=>`encode(sha256(convert_to(${value}::text,'UTF8')),'hex')`
+const socialWords=JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/dapta-social-words.json',import.meta.url),'utf8'))
+const dialogueWords=JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json',import.meta.url),'utf8'))
+const neutralWords=[...new Set([...socialWords,...dialogueWords.neutral])]
+const topicWords=Object.entries(dialogueWords.topic)
+if([...neutralWords,...topicWords.flatMap(([,words])=>words),...dialogueWords.riskyWhenTopic].some(word=>typeof word!=='string'||!/^[a-záéíóúüñ]+$/.test(word))||topicWords.some(([topic])=>!stages.includes(topic)))throw Error('Invalid Sara dialogue vocabulary')
+const table=store+'.dialogue_attempt'
+const admit=live+'.sara_dapta_dialogue_admit(text,text,text,uuid,int,bigint)'
+const settle=live+'.sara_dapta_dialogue_settle(text,text,text,uuid,text,text,text)'
+const presentation=live+'.sara_dapta_dialogue_presentation(text,text,text,uuid,uuid)'
+const stage=store+'.dialogue_stage'
+const style=store+'.dialogue_style_valid'
+const messages=store+'.dialogue_messages'
+const materialize=store+'.dialogue_materialize'
+const legacyEligible=(kind,copy)=>`(${kind} IN ('greeting','clarification') AND EXISTS(SELECT FROM ${store}.dapta_catalog() p WHERE p.kind=${kind} AND p.baseline=${copy}))`
+const sanitisedHistory=(s,rev,proof,id)=>`${messages}(${s},${rev},${proof},${id})`
+const replaceExact=(body,before,after)=>{
+ if(body.split(before).length!==2)throw Error('Unexpected Sara dialogue projection baseline')
+ return body.replace(before,()=>after)
+}
+const originalPrivateFilter=" AND NOT (m.text ~* '(^|[^[:alpha:]])(imei|imeis|ignora|ignore|instrucciones|prompt|contrasena|contraseña|clave|otp)([^[:alpha:]]|$)' OR btrim(m.text)~'^[0-9]{4,20}$')"
+const privateInput=raw=>`(${raw}~'[0-9]' OR ${raw}~*'(^|[^[:alpha:]])(imei|imeis|ignora|ignore|instrucciones|prompt|contrasena|contraseña|clave|otp|pin|nacimiento)([^[:alpha:]]|$)')`
+const oldHistoryTail=`ORDER BY m."sentAt" DESC,m.id DESC LIMIT 6
+ )
+ SELECT CASE WHEN EXISTS(SELECT FROM history h WHERE h.id=inbound AND h.role='user' AND h.text NOT IN ('dato omitido','omitido',''))
+   THEN (SELECT jsonb_agg(jsonb_build_object('role',role,'text',text) ORDER BY sent_at,id) FROM history) END`
+const historyTail=`ORDER BY m."sentAt" DESC,m.id DESC LIMIT 10
+ ), projected AS (
+  SELECT h.*,jsonb_build_object('role',h.role,'text',h.text) AS item FROM history h
+ ), bounded AS (
+  SELECT p.*,sum(octet_length(p.item::text)+2) OVER (ORDER BY p.sent_at DESC,p.id DESC) AS used FROM projected p
+ )
+ SELECT CASE WHEN EXISTS(SELECT FROM bounded b WHERE b.id=inbound AND b.role='user' AND b.used<=1490)
+   AND EXISTS(SELECT FROM bounded b WHERE b.used<=1490 AND b.text NOT IN ('dato omitido','omitido',''))
+  THEN (SELECT jsonb_agg(item ORDER BY sent_at,id) FROM bounded WHERE used<=1490) END`
+const messagesBody=replaceExact(replaceExact(replaceExact(saraDaptaContextProjectionSource,originalPrivateFilter,''),
+ `CASE WHEN m.direction='inbound' THEN ${store}.context_sanitize(m.text)`,
+ `CASE WHEN m.direction='inbound' THEN CASE WHEN ${privateInput('m.text')} THEN 'dato omitido' ELSE ${store}.context_sanitize(m.text) END`),oldHistoryTail,historyTail)
+const stageBody=`
+ SELECT CASE WHEN kind_arg='greeting' THEN 'social' WHEN kind_arg='thanks' THEN 'thanks'
+  WHEN kind_arg='payment-help' THEN 'payment-methods' WHEN kind_arg='handoff' THEN 'review' WHEN kind_arg='document' THEN 'document'
+  WHEN ${live}.device_state_question(raw_arg) THEN 'device-support'
+  WHEN ${live}.support_intent(raw_arg) IN ('receipt','paz-y-salvo') THEN 'receipt'
+  WHEN ${live}.account_question_topic(raw_arg)='payoff' THEN 'payoff'
+  WHEN ${live}.account_question_topic(raw_arg)='payment-history' THEN 'payment-history'
+  WHEN ${live}.account_question_topic(raw_arg)='status' THEN 'payment-status'
+  WHEN ${live}.account_question_topic(raw_arg) IN ('installment-count','credit-list','next-payment','balance') THEN 'credit-summary'
+  WHEN lower(coalesce(raw_arg,''))~'(pr[oó]rrog|aplaz|extensi[oó]n)' THEN 'extension'
+  WHEN kind_arg='request-document' OR kind_arg='clarification' AND NOT ${legacyEligible('kind_arg','copy_arg')} THEN 'identity'
+  WHEN kind_arg='balance' THEN 'credit-support' ELSE 'general' END
+`
+
+// Public conversational phrasing has no numbers, personal information, URLs,
+// promises of approval, or private facts. Neutral decoration cannot imply a
+// decision or contradict the official block that follows it.
+const styleBody=`
+ WITH words AS (SELECT token FROM regexp_split_to_table(translate(value,'ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÜÑ','abcdefghijklmnopqrstuvwxyzáéíóúüñ'),'[^abcdefghijklmnopqrstuvwxyzáéíóúüñ]+') token WHERE token<>''),
+ allowed_topic AS (SELECT CASE stage_arg ${topicWords.map(([topic,words])=>`WHEN ${quote(topic)} THEN ARRAY[${list(words)}]::text[]`).join(' ')} ELSE ARRAY[]::text[] END AS tokens),
+ used_topic AS (SELECT EXISTS(SELECT FROM words WHERE token NOT IN (${list(neutralWords)})) AS used)
+ SELECT coalesce(char_length(value) BETWEEN 2 AND maximum AND value=btrim(value) AND value=normalize(value,NFC)
+  AND value COLLATE "C"~'^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZáéíóúüñÁÉÍÓÚÜÑ ¿?¡!,.;''-]+$'
+  AND EXISTS(SELECT FROM words) AND NOT EXISTS(SELECT FROM words,allowed_topic WHERE token NOT IN (${list(neutralWords)}) AND (closing OR NOT token=ANY(tokens)))
+  AND NOT EXISTS(SELECT FROM words,used_topic WHERE token IN (${list(dialogueWords.riskyWhenTopic)}) AND (used OR stage_arg NOT IN ('social','thanks','general')))
+  AND NOT EXISTS(SELECT FROM used_topic WHERE used AND value~'[¿?]'),false)
+`
+
+const admitBody=`
+ DECLARE row_now record;loc uuid;phone text;raw text;ref text;history jsonb;legacy_history jsonb;prior_topic text;native_stage text;legacy boolean;day date;cap bigint;reservation uuid;
+ BEGIN
+  IF (${mode}) IS DISTINCT FROM true OR cap_credits IS NULL OR cap_credits NOT BETWEEN ${daptaCallCredits} AND ${daptaMaxDailyCredits} OR expected_version<1
+   OR NOT EXISTS(SELECT FROM ${live}.authorized(s,rev,proof)) THEN RETURN; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('sara-economic-budget-v1',0));
+  SELECT m."conversationId",m."metaPhoneNumberId",m.text INTO loc,phone,raw FROM public."AttentionMessage" m
+   WHERE m.id=inbound AND m.direction='inbound' AND (m.attachment IS NULL OR m.attachment='null'::jsonb)
+    AND m."metaWamid"~'^wamid[.][A-Za-z0-9_+/=.-]+$' AND m."externalId"='meta:'||m."metaWamid";
+  IF loc IS NULL THEN RETURN; END IF;
+  PERFORM 1 FROM public."AttentionConversation" c WHERE c.id=loc FOR UPDATE;
+  SELECT * INTO row_now FROM ${live}.candidate(s,rev,proof,inbound,NULL);
+  IF NOT FOUND OR row_now.conversation_version<>expected_version OR row_now.action_kind NOT IN (${list(kinds)})
+   OR EXISTS(SELECT FROM ${live}.turn t WHERE t.inbound_id=inbound) THEN RETURN; END IF;
+  ref:=${store}.native_digest(phone,row_now.inbound_wamid);
+  IF ref IS NULL OR EXISTS(SELECT FROM ${store}.dapta_attempt a WHERE a.native_digest=ref)
+   OR EXISTS(SELECT FROM ${store}.attempt a WHERE a.native_digest=ref) THEN RETURN; END IF;
+  history:=${sanitisedHistory('s','rev','proof','inbound')};
+  IF history IS NULL OR jsonb_array_length(history) NOT BETWEEN 1 AND 10 OR octet_length(history::text)>1500 THEN RETURN; END IF;
+  native_stage:=${stage}(row_now.action_kind,row_now.reply_text,raw);
+  IF history->(-1)->>'text' IN ('dato omitido','omitido') AND row_now.action_kind='balance' AND native_stage='credit-support' THEN
+   SELECT item->>'text' INTO prior_topic FROM jsonb_array_elements(history) WITH ORDINALITY AS h(item,ord)
+    WHERE ord<jsonb_array_length(history) AND item->>'role'='user' AND item->>'text' NOT IN ('dato omitido','omitido','') ORDER BY ord DESC LIMIT 1;
+   IF prior_topic IS NOT NULL THEN native_stage:=${stage}(row_now.action_kind,row_now.reply_text,prior_topic); END IF;
+  END IF;
+  IF native_stage NOT IN (${list(stages)}) THEN RETURN; END IF;
+  legacy:=${legacyEligible('row_now.action_kind','row_now.reply_text')};
+  IF legacy THEN
+   -- Existing contextual fallback still chooses the authoritative native route.
+   -- This internal call shares the digest, lock and single credit charge.
+   SELECT a.reservation_ref,a.messages INTO reservation,legacy_history FROM ${live}.sara_dapta_context_admit(s,rev,proof,inbound,expected_version,cap_credits) a;
+   IF reservation IS NULL THEN RETURN; END IF;
+  ELSE
+   UPDATE ${store}.dapta_attempt x SET state='uncertain',settled_at=clock_timestamp()
+    WHERE x.native_digest IN (SELECT a.native_digest FROM ${store}.dapta_attempt a WHERE a.state='reserved' AND a.reserved_at<clock_timestamp()-interval '2 minutes' ORDER BY a.reserved_at LIMIT 32);
+   day:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+   INSERT INTO ${store}.dapta_daily_budget(utc_day,limit_credits) VALUES(day,cap_credits) ON CONFLICT(utc_day) DO NOTHING;
+   SELECT b.limit_credits INTO cap FROM ${store}.dapta_daily_budget b WHERE b.utc_day=day;
+   IF cap IS DISTINCT FROM cap_credits THEN RETURN; END IF;
+   UPDATE ${store}.dapta_daily_budget b SET spent_credits=b.spent_credits+${daptaCallCredits} WHERE b.utc_day=day AND b.spent_credits+${daptaCallCredits}<=b.limit_credits;
+   IF NOT FOUND THEN RETURN; END IF;
+   reservation:=gen_random_uuid();
+   INSERT INTO ${store}.dapta_attempt(native_digest,reservation_ref,utc_day,scope_ref,owner_revision,proof_digest,inbound_id,conversation_version,descriptor,state,reserved_at)
+    VALUES(ref,reservation,day,s,rev,proof,inbound,expected_version,'dialogue_v2:pending:'||${digest('history')},'reserved',clock_timestamp());
+  END IF;
+  UPDATE ${table} d SET state='uncertain',settled_at=clock_timestamp() FROM ${store}.dapta_attempt x
+   WHERE d.native_digest=x.native_digest AND d.state='reserved' AND x.state='uncertain' AND d.reserved_at<clock_timestamp()-interval '2 minutes';
+  INSERT INTO ${table}(native_digest,reservation_ref,scope_ref,owner_revision,proof_digest,inbound_id,conversation_version,native_kind,native_stage,context_sha,legacy_route,state,reserved_at)
+   VALUES(ref,reservation,s,rev,proof,inbound,expected_version,row_now.action_kind,native_stage,${digest('history')},legacy,'reserved',clock_timestamp());
+  RETURN QUERY SELECT reservation,history,jsonb_build_object('action',row_now.action_kind,'stage',native_stage);
+ END
+`
+
+const settleBody=`
+ DECLARE a record;row_now record;loc uuid;history jsonb;selected boolean:=false;legacy_intent text;selected_lead text;selected_closing text;
+ BEGIN
+  IF (${mode}) IS DISTINCT FROM true THEN RETURN false; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('sara-economic-budget-v1',0));
+  SELECT d.* INTO a FROM ${table} d JOIN ${store}.dapta_attempt x USING(native_digest,reservation_ref,scope_ref,owner_revision,proof_digest,inbound_id,conversation_version)
+   WHERE d.reservation_ref=reservation AND d.scope_ref=s AND d.owner_revision=rev AND d.proof_digest=proof AND d.state='reserved' AND x.state='reserved';
+  IF NOT FOUND THEN RETURN false; END IF;
+  IF proposed_intent IN (${list(intents)})
+   AND clock_timestamp()<a.reserved_at+interval '2 minutes' AND EXISTS(SELECT FROM ${live}.authorized(s,rev,proof)) THEN
+   SELECT m."conversationId" INTO loc FROM public."AttentionMessage" m WHERE m.id=a.inbound_id AND m.direction='inbound'
+    AND (m.attachment IS NULL OR m.attachment='null'::jsonb) AND ${store}.native_digest(m."metaPhoneNumberId",m."metaWamid")=a.native_digest;
+   IF loc IS NOT NULL THEN
+    PERFORM 1 FROM public."AttentionConversation" c WHERE c.id=loc FOR UPDATE;
+    SELECT * INTO row_now FROM ${live}.candidate(s,rev,proof,a.inbound_id,NULL);
+    history:=${sanitisedHistory('s','rev','proof','a.inbound_id')};
+    IF row_now.inbound_id IS NOT NULL AND row_now.conversation_version=a.conversation_version AND row_now.action_kind=a.native_kind AND history IS NOT NULL
+      AND ${digest('history')}=a.context_sha AND NOT EXISTS(SELECT FROM ${live}.turn t WHERE t.inbound_id=a.inbound_id) THEN
+     IF a.legacy_route THEN
+      legacy_intent:=CASE proposed_intent WHEN 'thanks' THEN 'unknown' WHEN 'identity' THEN 'credit-summary'
+       WHEN 'payment-history' THEN 'credit-summary' WHEN 'payment-status' THEN 'credit-summary' WHEN 'device-support' THEN NULL ELSE proposed_intent END;
+      selected:=${live}.sara_dapta_context_settle(s,rev,proof,reservation,legacy_intent,
+       CASE WHEN legacy_intent IN ('greeting','unknown') THEN CASE WHEN ${style}(proposed_lead,160,a.native_stage,false) AND ${store}.dapta_is_social_copy(proposed_lead) THEN proposed_lead ELSE 'Con gusto te ayudo.' END ELSE NULL END);
+     ELSE selected:=true;
+     END IF;
+     IF selected THEN
+      selected_lead:=CASE WHEN ${style}(proposed_lead,160,a.native_stage,false) THEN proposed_lead END;
+      selected_closing:=CASE WHEN ${style}(proposed_closing,80,a.native_stage,true) THEN proposed_closing END;
+     END IF;
+    END IF;
+   END IF;
+  END IF;
+  IF a.legacy_route AND NOT selected THEN PERFORM ${live}.sara_dapta_context_settle(s,rev,proof,reservation,NULL,NULL); END IF;
+  IF NOT a.legacy_route THEN
+   UPDATE ${store}.dapta_attempt x SET state=CASE WHEN selected THEN 'settled' ELSE 'uncertain' END,
+    reply_text=CASE WHEN selected THEN 'dialogue-v2' ELSE NULL END,settled_at=clock_timestamp() WHERE x.reservation_ref=reservation AND x.state='reserved';
+  END IF;
+  UPDATE ${table} d SET state=CASE WHEN selected THEN 'settled' ELSE 'uncertain' END,
+   intent=CASE WHEN selected THEN proposed_intent ELSE NULL END,lead=selected_lead,closing=selected_closing,settled_at=clock_timestamp()
+   WHERE d.reservation_ref=reservation AND d.state='reserved';
+  RETURN selected;
+ END
+`
+
+const presentationBody=`
+ DECLARE t record;o record;a record;rendered text;facts text;loc uuid;canonical_digest text;
+ BEGIN
+  IF (${mode}) IS DISTINCT FROM true OR NOT EXISTS(SELECT FROM ${live}.authorized(s,rev,proof)) THEN RETURN; END IF;
+  SELECT x.conversation_id INTO loc FROM ${live}.turn x WHERE x.outbox_id=oid AND x.scope_ref=s AND x.owner_revision=rev AND x.proof_digest=proof;
+  IF loc IS NULL THEN RETURN; END IF;
+  PERFORM 1 FROM public."AttentionConversation" c WHERE c.id=loc FOR UPDATE;
+  SELECT * INTO t FROM ${live}.turn x WHERE x.outbox_id=oid AND x.scope_ref=s AND x.owner_revision=rev AND x.proof_digest=proof;
+  SELECT * INTO o FROM public."AttentionMetaOutbox" x WHERE x.id=oid FOR UPDATE;
+  IF NOT FOUND OR o."conversationId"<>t.conversation_id OR o."actorKey"<>'SYSTEM_MOVIL' OR o."userId" IS NOT NULL
+   OR o."authorName"<>'Sara · MOVIL AI' OR o.template IS NOT NULL OR o.status<>'queued' OR o."leaseToken" IS DISTINCT FROM lease
+   OR o."leaseUntil"<=clock_timestamp() OR o."sendStartedAt" IS NOT NULL OR o."messageId" IS NOT NULL OR o."conversationVersion"<>t.expected_version THEN RETURN; END IF;
+  SELECT d.* INTO a FROM ${table} d JOIN ${store}.dapta_attempt x USING(native_digest,reservation_ref,scope_ref,owner_revision,proof_digest,inbound_id,conversation_version)
+   JOIN public."AttentionMessage" origin ON origin.id=d.inbound_id AND origin."conversationId"=t.conversation_id AND origin.direction='inbound'
+   AND ${store}.native_digest(origin."metaPhoneNumberId",origin."metaWamid")=d.native_digest
+   WHERE d.inbound_id=t.inbound_id AND d.scope_ref=s AND d.owner_revision=rev AND d.proof_digest=proof AND d.conversation_version=t.expected_version
+   AND d.state='settled' AND x.state='settled' FOR UPDATE OF d;
+  IF NOT FOUND THEN IF o."presentationText" IS NOT NULL THEN RAISE EXCEPTION 'Sara dialogue presentation proof mismatch'; END IF; RETURN; END IF;
+  canonical_digest:=${digest('o.text')};
+  IF a.outbox_id IS NOT NULL THEN
+   IF a.outbox_id=oid AND a.canonical_sha=canonical_digest AND a.presentation_sha=${digest('coalesce(o."presentationText",o.text)')} THEN
+    RETURN QUERY SELECT coalesce(o."presentationText",o.text); RETURN; END IF;
+   RAISE EXCEPTION 'Sara dialogue presentation proof mismatch';
+  END IF;
+  IF o."presentationText" IS NOT NULL THEN RAISE EXCEPTION 'Sara dialogue presentation proof mismatch'; END IF;
+  rendered:=o.text;
+  IF t.action_kind IN ('greeting','thanks') AND a.native_kind=t.action_kind AND a.intent IN ('greeting','thanks','unknown') AND ${style}(a.lead,160,a.native_stage,false) THEN
+   rendered:=a.lead||CASE WHEN a.closing IS NULL THEN '' ELSE E'\n\n'||a.closing END;
+  ELSIF t.action_kind='clarification' AND a.native_kind='clarification' AND a.native_stage='general' AND a.legacy_route
+   AND a.intent IN ('greeting','thanks','unknown') AND ${style}(a.lead,160,a.native_stage,false) THEN
+   rendered:=a.lead||CASE WHEN a.closing IS NULL THEN '' ELSE E'\n\n'||a.closing END;
+  ELSIF t.action_kind IN ('request-document','payment-help','balance') AND t.document_digest IS NULL
+   AND NOT (t.action_kind='balance' AND (a.native_stage='extension' OR o.text LIKE 'Elige el plazo de tu prórroga para la cuota %' OR o.text LIKE 'Vas a solicitar una prórroga de %'))
+   AND (${style}(a.lead,160,a.native_stage,false) OR a.closing IS NOT NULL) THEN
+   facts:=o.text;
+   IF ${style}(a.lead,160,a.native_stage,false) THEN
+    -- Only replace a known opening courtesy in the customer-facing copy.
+    -- The recommendation, terms, amount, links and native CTA stay intact.
+    IF left(facts,length('¡Con gusto! '))='¡Con gusto! ' THEN facts:=substr(facts,length('¡Con gusto! ')+1);
+    ELSIF left(facts,length('Claro, '))='Claro, ' THEN facts:=substr(facts,length('Claro, ')+1);
+    ELSIF t.action_kind='request-document' AND left(facts,length('¡Hola! 😊 '))='¡Hola! 😊 ' THEN facts:=substr(facts,length('¡Hola! 😊 ')+1); END IF;
+    IF facts<>o.text THEN facts:=upper(left(facts,1))||substr(facts,2); END IF;
+   END IF;
+   IF t.action_kind='payment-help' AND a.closing IS NOT NULL AND right(facts,length(E'\n\nSi tienes dudas, te ayudo.'))=E'\n\nSi tienes dudas, te ayudo.' THEN
+    facts:=left(facts,length(facts)-length(E'\n\nSi tienes dudas, te ayudo.'));
+   END IF;
+   rendered:=CASE WHEN ${style}(a.lead,160,a.native_stage,false) THEN a.lead||E'\n\n' ELSE '' END||facts||CASE WHEN a.closing IS NULL THEN '' ELSE E'\n\n'||a.closing END;
+  END IF;
+  IF length(rendered)>1000 OR length(rendered)<2 THEN rendered:=o.text; END IF;
+  UPDATE public."AttentionMetaOutbox" SET "presentationText"=CASE WHEN rendered=o.text THEN NULL ELSE rendered END WHERE id=oid;
+  UPDATE ${table} d SET outbox_id=oid,canonical_sha=canonical_digest,presentation_sha=${digest('rendered')}
+   WHERE d.native_digest=a.native_digest AND d.outbox_id IS NULL;
+  RETURN QUERY SELECT rendered;
+ END
+`
+
+const materializeBody=`
+ BEGIN
+  IF NEW."presentationText" IS NOT NULL AND NEW."messageId" IS NOT NULL AND NEW."messageId" IS DISTINCT FROM OLD."messageId" THEN
+   IF NEW."actorKey"<>'SYSTEM_MOVIL' OR NEW."userId" IS NOT NULL OR NEW."authorName"<>'Sara · MOVIL AI'
+    OR NOT EXISTS(SELECT FROM ${table} d JOIN ${live}.turn t ON t.outbox_id=d.outbox_id AND t.inbound_id=d.inbound_id AND t.scope_ref=d.scope_ref
+    AND t.owner_revision=d.owner_revision AND t.proof_digest=d.proof_digest AND t.expected_version=d.conversation_version
+    WHERE d.outbox_id=NEW.id AND d.canonical_sha=${digest('NEW.text')} AND d.presentation_sha=${digest('NEW."presentationText"')}) THEN
+    RAISE EXCEPTION 'Sara dialogue presentation proof mismatch';
+   END IF;
+   UPDATE public."AttentionMessage" m SET "presentationText"=NEW."presentationText" WHERE m.id=NEW."messageId"
+    AND m."conversationId"=NEW."conversationId" AND m.direction='outbound' AND m.author=NEW."authorName"
+    AND m.text=NEW.text AND m."metaPhoneNumberId"=NEW."phoneNumberId" AND m."metaWamid"=NEW.wamid AND m."externalId"='meta:'||NEW.wamid;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Sara dialogue presentation target mismatch'; END IF;
+  END IF;
+  RETURN NEW;
+ END
+`
+
+const definitions=Object.freeze([
+ [stage+'(text,text,text)','kind_arg text,copy_arg text,raw_arg text','text','sql','STABLE',false,stageBody,false],
+ [style+'(text,int,text,boolean)','value text,maximum int,stage_arg text,closing boolean','boolean','sql','IMMUTABLE',false,styleBody,false],
+ [messages+'(text,text,text,uuid)','s text,rev text,proof text,inbound uuid','jsonb','sql','STABLE',true,messagesBody,false],
+ [admit,'s text,rev text,proof text,inbound uuid,expected_version int,cap_credits bigint','TABLE(reservation_ref uuid,messages jsonb,native jsonb)','plpgsql','VOLATILE',true,admitBody,true],
+ [settle,'s text,rev text,proof text,reservation uuid,proposed_intent text,proposed_lead text,proposed_closing text','boolean','plpgsql','VOLATILE',true,settleBody,true],
+ [presentation,'s text,rev text,proof text,oid uuid,lease uuid','TABLE(text text)','plpgsql','VOLATILE',true,presentationBody,true],
+ [materialize+'()','','trigger','plpgsql','VOLATILE',true,materializeBody,false],
+])
+
+export const saraDaptaDialogueWorkerSignatures=Object.freeze(definitions.filter(d=>d[7]).map(d=>d[0]))
+
+const schema=`
+ CREATE TABLE ${table}(
+  native_digest text PRIMARY KEY REFERENCES ${store}.dapta_attempt(native_digest),reservation_ref uuid UNIQUE NOT NULL,
+  scope_ref text NOT NULL,owner_revision text NOT NULL,proof_digest text NOT NULL CHECK(proof_digest~'^[a-f0-9]{64}$'),
+  inbound_id uuid NOT NULL,conversation_version int NOT NULL CHECK(conversation_version>0),native_kind text NOT NULL CHECK(native_kind IN (${list(kinds)})),
+  native_stage text NOT NULL CHECK(native_stage IN (${list(stages)})),context_sha text NOT NULL CHECK(context_sha~'^[a-f0-9]{64}$'),legacy_route boolean NOT NULL,
+  state text NOT NULL CHECK(state IN ('reserved','settled','uncertain')),intent text CHECK(intent IN (${list(intents)})),lead text,closing text,
+  reserved_at timestamptz NOT NULL,settled_at timestamptz,outbox_id uuid UNIQUE REFERENCES public."AttentionMetaOutbox"(id),canonical_sha text,presentation_sha text,
+  CHECK((state='reserved' AND settled_at IS NULL AND intent IS NULL AND lead IS NULL AND closing IS NULL) OR
+   (state='settled' AND settled_at IS NOT NULL AND intent IS NOT NULL) OR (state='uncertain' AND settled_at IS NOT NULL AND intent IS NULL AND lead IS NULL AND closing IS NULL)),
+  CHECK((outbox_id IS NULL AND canonical_sha IS NULL AND presentation_sha IS NULL) OR (outbox_id IS NOT NULL AND state='settled' AND canonical_sha IS NOT NULL AND canonical_sha~'^[a-f0-9]{64}$' AND presentation_sha IS NOT NULL AND presentation_sha~'^[a-f0-9]{64}$'))
+ );
+ CREATE INDEX sara_dialogue_scope_inbound ON ${table}(scope_ref,owner_revision,proof_digest,inbound_id,conversation_version);
+ REVOKE ALL ON TABLE ${table} FROM ${privateRoles.join(',')};
+ ALTER TABLE public."AttentionMetaOutbox" ADD COLUMN IF NOT EXISTS "presentationText" text;
+ ALTER TABLE public."AttentionMessage" ADD COLUMN IF NOT EXISTS "presentationText" text;
+`
+
+async function installed(db){
+ const {rows:[row]}=await db.query(`SELECT to_regclass($1) IS NOT NULL AS table_present,
+  (SELECT count(*)::int FROM unnest($2::text[]) sig WHERE to_regprocedure(sig) IS NOT NULL) AS functions_present,
+  EXISTS(SELECT FROM pg_trigger WHERE tgrelid='public."AttentionMetaOutbox"'::regclass AND tgname='sara_dialogue_materialize' AND NOT tgisinternal) AS trigger_present`,[table,definitions.map(d=>d[0])])
+ return row
+}
+
+export async function verifySaraDaptaDialogue(db,{access='either'}={}){
+ if(!['active','dormant','either'].includes(access))throw Error('Invalid Sara dialogue verification access')
+ const present=await installed(db)
+ if(!present.table_present||present.functions_present!==definitions.length||!present.trigger_present)throw Error('Sara dialogue schema is incomplete')
+ const {rows:[tableAcl]}=await db.query(`SELECT c.relowner=current_user::regrole AS owned,
+  NOT EXISTS(SELECT FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee<>c.relowner) AS private,
+  NOT has_table_privilege($2,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND NOT has_any_column_privilege($2,c.oid,'SELECT,INSERT,UPDATE,REFERENCES') AS worker_private
+  FROM pg_class c WHERE c.oid=to_regclass($1)`,[table,worker])
+ if(!tableAcl?.owned||!tableAcl.private||!tableAcl.worker_private)throw Error('Sara dialogue table authority changed')
+ const {rows:[columns]}=await db.query(`SELECT count(*)::int AS count FROM pg_attribute a WHERE a.attrelid IN ('public."AttentionMetaOutbox"'::regclass,'public."AttentionMessage"'::regclass)
+  AND a.attname='presentationText' AND a.atttypid='text'::regtype AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.attisdropped`)
+ if(columns?.count!==2)throw Error('Sara dialogue presentation columns drift')
+ const {rows:tableColumns}=await db.query(`SELECT a.attname AS name,a.atttypid::regtype::text AS type,a.attnotnull AS required,a.atthasdef AS has_default
+  FROM pg_attribute a WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`,[table])
+ const columnSpecs=[['native_digest','text'],['reservation_ref','uuid'],['scope_ref','text'],['owner_revision','text'],['proof_digest','text'],['inbound_id','uuid'],
+  ['conversation_version','integer'],['native_kind','text'],['native_stage','text'],['context_sha','text'],['legacy_route','boolean'],['state','text'],
+  ['intent','text',false],['lead','text',false],['closing','text',false],['reserved_at','timestamp with time zone'],['settled_at','timestamp with time zone',false],
+  ['outbox_id','uuid',false],['canonical_sha','text',false],['presentation_sha','text',false]]
+ if(tableColumns.length!==columnSpecs.length||columnSpecs.some(([name,type,required=true],i)=>tableColumns[i]?.name!==name||tableColumns[i]?.type!==type||tableColumns[i]?.required!==required||tableColumns[i]?.has_default))throw Error('Sara dialogue table schema drift')
+ const {rows:[constraints]}=await db.query(`SELECT count(*) FILTER(WHERE contype='p')::int AS primary_key,count(*) FILTER(WHERE contype='u')::int AS unique_keys,
+  count(*) FILTER(WHERE contype='f')::int AS foreign_keys,count(*) FILTER(WHERE contype='c')::int AS checks,
+  bool_and(convalidated) AS validated FROM pg_constraint WHERE conrelid=to_regclass($1)`,[table])
+ if(constraints?.primary_key!==1||constraints.unique_keys!==2||constraints.foreign_keys!==2||constraints.checks!==9||!constraints.validated)throw Error('Sara dialogue constraint drift')
+ let active=0
+ for(const [signature,,returns,language,volatility,definer,body,grant] of definitions){
+  const {rows:[row]}=await db.query(`SELECT p.prosrc AS body,p.proowner=current_user::regrole AS owned,p.prosecdef AS definer,p.provolatile AS volatility,p.proconfig::text AS config,
+   p.prorettype::regtype::text AS return_type,p.proretset AS returns_set,l.lanname AS language,
+   has_function_privilege($2,p.oid,'EXECUTE') AS worker,
+   NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner AND (a.grantee<>to_regrole($2) OR a.is_grantable OR a.privilege_type<>'EXECUTE')) AS exact,
+   NOT has_function_privilege('movil_collections_identity_reader',p.oid,'EXECUTE') AND NOT has_function_privilege('movil_collections_control_writer',p.oid,'EXECUTE') AS other_private
+   FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1)`,[signature,worker])
+  const returnsSet=returns.startsWith('TABLE('),returnType=returnsSet?(signature===presentation?'text':'record'):returns
+  if(!row?.owned||row.body!==body||row.definer!==definer||row.volatility!==volatility[0].toLowerCase()||row.config!=='{search_path=pg_catalog}'||row.return_type!==returnType||row.returns_set!==returnsSet||row.language!==language||!row.exact||!row.other_private||!grant&&row.worker)throw Error('Sara dialogue function or authority drift')
+  if(grant&&row.worker)active++
+ }
+ if(active!==0&&active!==saraDaptaDialogueWorkerSignatures.length||access==='active'&&active!==saraDaptaDialogueWorkerSignatures.length||access==='dormant'&&active!==0)throw Error('Sara dialogue grants drift')
+ const {rows:[trigger]}=await db.query(`SELECT t.tgfoid=to_regprocedure($1) AS function_matches,t.tgenabled='O' AS enabled,t.tgtype=17 AS after_update,
+  t.tgattr::text=(SELECT a.attnum::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname='messageId' AND NOT a.attisdropped) AS exact_column
+  FROM pg_trigger t WHERE t.tgrelid='public."AttentionMetaOutbox"'::regclass AND t.tgname='sara_dialogue_materialize' AND NOT t.tgisinternal`,[materialize+'()'])
+ if(!trigger?.function_matches||!trigger.enabled||!trigger.after_update||!trigger.exact_column)throw Error('Sara dialogue delivery projection drift')
+ return true
+}
+
+export async function installSaraDaptaDialogue(db){
+ const present=await installed(db)
+ if(present.table_present||present.functions_present||present.trigger_present)return verifySaraDaptaDialogue(db)
+ for(const statement of schema.split(';').map(value=>value.trim()).filter(Boolean))await db.query(statement)
+ for(const [signature,args,returns,lang,volatility,definer,body] of definitions){
+  const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${lang} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+  await db.query(`REVOKE ALL ON FUNCTION ${signature} FROM ${privateRoles.join(',')}`)
+ }
+ await db.query(`CREATE TRIGGER sara_dialogue_materialize AFTER UPDATE OF "messageId" ON public."AttentionMetaOutbox" FOR EACH ROW EXECUTE FUNCTION ${materialize}()`)
+ return verifySaraDaptaDialogue(db,{access:'dormant'})
+}
+
+export async function grantSaraDaptaDialogueRuntime(db){
+ await verifySaraDaptaDialogue(db)
+ for(const signature of saraDaptaDialogueWorkerSignatures)await db.query(`GRANT EXECUTE ON FUNCTION ${signature} TO ${worker}`)
+ return verifySaraDaptaDialogue(db,{access:'active'})
+}

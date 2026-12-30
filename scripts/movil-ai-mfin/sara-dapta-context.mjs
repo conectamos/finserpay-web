@@ -316,6 +316,9 @@ const phoneContact=`${identity}.phone(c.phone)=b."contactId"`
 const publicContact=`((c.phone='+'||b."contactId" AND b."contactId"~'^[1-9][0-9]{6,14}$')
       OR (c.phone IS NULL AND b."contactId"~${bsuid}))`
 const messagesBody=exactly(exactly(previousMessagesBody,phoneContact,publicContact),oldBinding,uniqueRecipient)
+// V2 uses the same verified scope and redaction predicates with a separate,
+// bounded history projection. The V1 digest and function remain unchanged.
+export const saraDaptaContextProjectionSource=messagesBody
 // Continuity of a request for a document retains its original phone check.
 const followupBody=exactly(previousFollowupBody,oldBinding,uniqueRecipient)
 

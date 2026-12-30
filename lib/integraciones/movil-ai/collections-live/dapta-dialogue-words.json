@@ -1,0 +1,29 @@
+{
+  "neutral": [
+    "comparto", "compartir", "compartirte", "explico", "explicarte", "revisemos",
+    "mira", "opción", "opciones", "situación", "comprendo", "atender", "atenderte",
+    "duda", "dudas", "alguna", "algún", "detalle", "detalles", "paso", "pasos",
+    "orientación", "mostrar", "muestro", "explicación", "resolver", "resolverlo",
+    "contar", "comentarte", "cuéntame", "acompañarte", "aclarar", "aclararte",
+    "esa", "ese", "esas", "esos", "juntos", "juntas", "sucede", "ocurre", "pasa",
+    "acá", "preguntar", "preguntas", "todo", "toda"
+  ],
+  "topic": {
+    "payment-methods": ["medios", "medio", "pago", "pagos", "pagar", "realizar", "realices", "cuota", "cuotas", "habilitados", "habilitadas", "canal", "canales", "disponible", "disponibles", "transferencia"],
+    "credit-support": ["crédito", "créditos", "cuota", "cuotas", "saldo", "saldos", "pago", "pagos"],
+    "credit-summary": ["crédito", "créditos", "saldo", "saldos", "cuota", "cuotas"],
+    "payoff": ["liquidación", "liquidar", "saldo", "deuda", "crédito", "pago", "pagar"],
+    "extension": ["prórroga", "prórrogas", "vencimiento", "fecha", "plazo", "cuota"],
+    "receipt": ["recibo", "recibos", "comprobante", "comprobantes", "pago", "pagos"],
+    "payment-history": ["historial", "movimiento", "movimientos", "pago", "pagos"],
+    "payment-status": ["pago", "pagos", "movimiento", "movimientos"],
+    "device-support": ["equipo", "equipos", "celular", "celulares", "teléfono", "dispositivo", "dispositivos", "bloqueo", "desbloqueo"]
+  },
+  "riskyWhenTopic": [
+    "acepta", "aprobado", "aprobada", "confirmo", "confirmado", "confirmada",
+    "desbloqueado", "desbloqueada", "registrado", "registrada", "requisito", "requisitos",
+    "documentos", "debe", "debes", "debemos", "tengo", "tienes", "tiene", "tienen",
+    "tenemos", "ya", "listo", "sí", "si", "no", "nunca", "siempre", "hoy", "ahora",
+    "puedes", "puede", "podemos"
+  ]
+}

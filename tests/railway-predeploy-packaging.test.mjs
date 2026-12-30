@@ -115,6 +115,12 @@ test("Sara's Dapta context release and provider verification are included in the
   assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/dapta-context-words.json"), true);
 });
 
+test("Sara's v2 Dapta dialogue and its public vocabulary are included in the runner", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-dapta-dialogue.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json"), true);
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);

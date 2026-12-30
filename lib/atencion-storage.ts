@@ -38,14 +38,15 @@ const unassignedSql = `c."assigneeKey" IS NULL AND c."assigneeUserId" IS NULL AN
 // not aggregate an entire history for every scoped conversation.
 const unreadConversationSql = `EXISTS(SELECT 1 FROM "AttentionMessage" m WHERE m."conversationId"=c.id
   AND m.direction='inbound' AND ${attentionUnreadPredicate})`;
-type AttentionSchema = { ready: boolean; attachment: boolean; deliveryStatus: boolean };
+type AttentionSchema = { ready: boolean; attachment: boolean; deliveryStatus: boolean; presentationText?: boolean };
 function messageViewSql(columns: AttentionSchema) {
   // Older provider history has no delivery status. Read only the optional
   // columns present in this transaction, never serialize whole messages.
-  const messagePreviewSql = columns.attachment ? `CASE WHEN NULLIF(btrim(m.text),'') IS NOT NULL THEN left(m.text,160)
+  const text=columns.presentationText?'COALESCE(m."presentationText",m.text)':'m.text';
+  const messagePreviewSql = columns.attachment ? `CASE WHEN NULLIF(btrim(${text}),'') IS NOT NULL THEN left(${text},160)
     ELSE CASE m.attachment->>'kind' WHEN 'image' THEN 'Imagen' WHEN 'audio' THEN 'Audio'
-      WHEN 'video' THEN 'Video' WHEN 'document' THEN 'Documento' WHEN 'sticker' THEN 'Sticker' ELSE left(m.text,160) END END`
-    : "left(m.text,160)";
+      WHEN 'video' THEN 'Video' WHEN 'document' THEN 'Documento' WHEN 'sticker' THEN 'Sticker' ELSE left(${text},160) END END`
+    : `left(${text},160)`;
   const confirmed = columns.deliveryStatus
     ? `AND (o."deliveryStatus" IS NULL OR o."deliveryStatus" IN ('accepted','sent','delivered','read'))` : "";
   const lastReply = `COALESCE((SELECT o."sentAt" FROM "AttentionMessage" o
@@ -154,7 +155,8 @@ async function readSchema(tx: AttentionDb) {
     AND to_regclass('public."AttentionRequest"') IS NOT NULL AND to_regclass('public."AttentionReadState"') IS NOT NULL
     AND to_regclass('public."AttentionTeamReadState"') IS NOT NULL AS ready,
     EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='attachment' AND attnum>0 AND NOT attisdropped) AS attachment,
-    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='deliveryStatus' AND attnum>0 AND NOT attisdropped) AS "deliveryStatus"`);
+    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='deliveryStatus' AND attnum>0 AND NOT attisdropped) AS "deliveryStatus",
+    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public."AttentionMessage"') AND attname='presentationText' AND attnum>0 AND NOT attisdropped) AS "presentationText"`);
   return schema;
 }
 async function requireSchema(tx: AttentionDb) {
@@ -386,7 +388,8 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
     async getAttentionDetail(actor: AttentionActor, id: string): Promise<AttentionDetail> {
       assertAttentionActor(actor);
       return transaction(actor, async tx => {
-        const { operationJoin } = messageViewSql(await requireSchema(tx));
+        const columns=await requireSchema(tx);
+        const { operationJoin } = messageViewSql(columns);
         const row = await loadConversation(tx, actor, id);
         const access = scope(actor);
         const [operation] = await tx.$queryRawUnsafe<Pick<ConversationRow,"unreadCount"|"lastInboundAt"|"waitingSince">[]>(`SELECT ${operationSelect} FROM "AttentionConversation" c ${operationJoin} WHERE ${access.sql} AND c.id=$4::uuid`,...access.values,id);
@@ -400,8 +403,8 @@ export function createAttentionStore(database: AttentionDatabase, settings: { no
         if (metaReady && appliedReceipts) receiptSources.push(`(m."metaPhoneNumberId"=$2 AND EXISTS(SELECT 1 FROM "PaymentAppliedReceipt" o
           WHERE o.wamid=m."metaWamid" AND o."messageId"=m.id AND o."conversationId"=m."conversationId"))`);
         const messages = await tx.$queryRawUnsafe<Parameters<typeof attentionMetaMessage>[0][]>(`
-          SELECT m.id,m."conversationId",m.direction,m.text,m."sentAt",m.author${metaReady ? `,m.attachment,m."deliveryStatus",m."metaWamid",m."metaPhoneNumberId",m."replyToWamid",
-            (SELECT row_to_json(q) FROM (SELECT original.id,original."conversationId",original.direction,original.text,original.author,original.attachment
+          SELECT m.id,m."conversationId",m.direction,m.text,m."sentAt",m.author${columns.presentationText?',m."presentationText"':''}${metaReady ? `,m.attachment,m."deliveryStatus",m."metaWamid",m."metaPhoneNumberId",m."replyToWamid",
+            (SELECT row_to_json(q) FROM (SELECT original.id,original."conversationId",original.direction,original.text,original.author,original.attachment${columns.presentationText?',original."presentationText"':''}
               FROM "AttentionMessage" original WHERE original."conversationId"=m."conversationId" AND original."metaPhoneNumberId"=m."metaPhoneNumberId"
                 AND original."metaWamid"=m."replyToWamid" LIMIT 1) q) AS "quotedMessage",
             EXISTS(SELECT 1 FROM "AttentionMetaOutbox" forwarded WHERE forwarded."messageId"=m.id AND forwarded."messageContext"->'forward' IS NOT NULL) AS forwarded` : ''}

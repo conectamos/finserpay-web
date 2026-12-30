@@ -743,33 +743,43 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true, () => { validateSend(input, beforeSend); });
     return sendReceipt(result,to);
   }
-  async function sendSaraMenu(input: MetaSendInput & {text:string}, beforeSend: BeforeSend) {
+  async function sendSaraMenu(input: MetaSendInput & {text:string;presentationText?:string}, beforeSend: BeforeSend) {
     const text=input.text;
-    if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
+    const prefix="*Sara · FINSER PAY:*\n";
+    const visible=input.presentationText??text;
+    if(input.presentationText!==undefined&&(!text.startsWith(prefix)||!visible.startsWith(prefix)||!visible.slice(prefix.length).trim()||
+      visible.length>4096||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(visible)))
+      fail("INVALID_TEXT","La presentación del mensaje no es válida.");
+    const outgoing={...input,text:visible};
+    if(!text.startsWith(prefix) || text.length>1024 || !text.trim()) return sendText(outgoing,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
+    const interactiveBody=(value:string)=>{
+      if(value.length>1024)fail("INVALID_TEXT","La presentación del mensaje interactivo es demasiado larga.");
+      return {text:value};
+    };
     if(body===saraReadSessionPrompt||body===saraReadSessionRetry){
       // Keep the challenge text used to verify a reply in the outbox intact.
       // Explain the scope of a session before opening the Flow or typing a year.
       const disclosure=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&env.FINSER_MOVIL_COLLECTIONS_LIVE_SARA_EXTENSIONS_ENABLED==='true'
         ?'\n\nDurante esa sesión también podrás confirmar prórrogas si tu crédito aplica.':'';
-      const prompt=text+disclosure;
+      const prompt=visible+disclosure;
       const flow=saraYearFlow(env,input.recipient);
       if(flow&&UUID.test(input.attemptId)&&input.replyToId&&WAMID.test(input.replyToId)){
         const parameters={mode:"published",flow_message_version:"3",flow_id:flow.id,
           flow_token:flow.token(input.attemptId,Math.floor(now()/1000)),flow_cta:"Ingresar año",flow_action:"navigate",flow_action_payload:{screen:"SARA_YEAR"}};
-        return send(input,{type:"interactive",interactive:{type:"flow",body:{text:prompt},action:{name:"flow",parameters}}},beforeSend);
+        return send(input,{type:"interactive",interactive:{type:"flow",body:interactiveBody(prompt),action:{name:"flow",parameters}}},beforeSend);
       }
-      return sendText({...input,text:prompt},beforeSend);
+      return sendText({...outgoing,text:prompt},beforeSend);
     }
     if(body===saraBirthyearOffer&&env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'){
-      return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:[{
+      return send(input,{type:"interactive",interactive:{type:"button",body:interactiveBody(visible),action:{buttons:[{
         type:"reply",reply:{id:"sara-holder."+input.attemptId+".0",title:"VALIDAR IDENTIDAD"}
       }]}}},beforeSend);
     }
     // Only the exact native reply for an identified credit opens the list.
     // Ordinary greetings, clarification and unverified lookups remain text.
     if(body===saraIdentifiedMenu){
-      return send(input,{type:"interactive",interactive:{type:"list",body:{text},action:{
+      return send(input,{type:"interactive",interactive:{type:"list",body:interactiveBody(visible),action:{
         button:"Ver opciones",sections:[{rows:SARA_MENU_CHOICES.map((title,index)=>({
           id:SARA_MENU_VERSION+"."+input.attemptId+"."+index,title,
           ...(title==="DESCARGAR ÚLTIMO RECIBO"?{description:"De pago · PDF"}:{}),
@@ -779,9 +789,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     const menuBody=saraEconomicCatalog.find(entry=>entry.kind==='greeting'&&entry.variants.includes(body))?.baselines[0]??saraLearningCatalog.find(entry=>entry.alternative===body)?.baseline??body;
     const extensionLabels=saraExtensionLabels(menuBody);
     const labels=extensionLabels.length?extensionLabels:menuBody.includes("elige Pagar cuota")?["Pagar cuota","Cambiar cédula"]:[];
-    if(!labels.length)return sendText(input,beforeSend);
+    if(!labels.length)return sendText(outgoing,beforeSend);
     // The receiver verifies the prior delivered terms, inbound context and current credit under lock.
-    return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:labels.map((title,index)=>({
+    return send(input,{type:"interactive",interactive:{type:"button",body:interactiveBody(visible),action:{buttons:labels.map((title,index)=>({
       type:"reply",reply:{id:"sara."+input.attemptId+"."+index,title}
     }))}}},beforeSend);
   }

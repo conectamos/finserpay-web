@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -126,4 +126,24 @@ test("Contextual Dapta release has an explicit gate, exact pin and active incumb
     {FINSER_CARTERA_PERFORMANCE_RELEASE_COMMIT:exact},
     {WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"false"},
   ])assert.throws(()=>validateSaraDaptaContextRelease({...release,...change}));
+});
+
+test("Dapta dialogue has two phases on the exact revision and preserves active context", () => {
+  const { FINSER_SARA_RECOVERY_RELEASE_COMMIT: _recovery, ...base } = approved;
+  const config={...base,FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT:exact,FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:"false",
+    FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:"true",FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:"true",FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:"false",
+    FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED:"true",FINSER_MOVIL_SARA_DAPTA_ENABLED:"true",FINSER_MOVIL_SARA_MODEL_ENABLED:"false"};
+  assert.doesNotThrow(()=>validateSaraDaptaDialogueRelease(config));
+  assert.doesNotThrow(()=>validateSaraDaptaDialogueRelease({...config,FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:"true"}));
+  for(const change of [
+    {FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT:"b".repeat(40)},
+    {FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:undefined},
+    {FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:"false"},
+    {FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT:"b".repeat(40)},
+    {FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:exact},
+    {FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT:exact},
+    {FINSER_MOVIL_SARA_DAPTA_ENABLED:"false"},
+    {FINSER_MOVIL_SARA_MODEL_ENABLED:"true"},
+    {WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:"false"},
+  ])assert.throws(()=>validateSaraDaptaDialogueRelease({...config,...change}));
 });

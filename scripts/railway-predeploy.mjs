@@ -1,3 +1,16 @@
+// Dialogue adds restricted runtime functions in two phases of one exact release.
+const dialogueCommit = process.env.FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT;
+if (dialogueCommit && dialogueCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  if (!/^[a-f0-9]{40}$/.test(dialogueCommit)) throw new Error('FINSER_SARA_DAPTA_DIALOGUE_RELEASE_MISMATCH');
+  if (Object.entries(process.env).some(([name, value]) => name !== 'FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT' &&
+      name.startsWith('FINSER_') && name.endsWith('_COMMIT') && value === dialogueCommit)) {
+    throw new Error('FINSER_SARA_DAPTA_DIALOGUE_COMPETING_RELEASE');
+  }
+  const { upgradeSaraDaptaDialogue } = await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraDaptaDialogue(process.env);
+  process.exit(0);
+}
+
 // A previously deployed score or seller pin may still be present. Only an
 // exact, exclusive welcome release can precede those historical selectors.
 const welcomeCommit = process.env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT;
@@ -152,6 +165,9 @@ if (scoreRangeCommit !== undefined) {
 }
 
 // Natural-language and commercial handoff are a separate exact release.
+if (dialogueCommit) {
+  throw new Error('FINSER_SARA_DAPTA_DIALOGUE_RELEASE_MISMATCH');
+}
 if (process.env.FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT) {
   throw new Error('FINSER_SARA_DAPTA_CONTEXT_RELEASE_MISMATCH');
 }

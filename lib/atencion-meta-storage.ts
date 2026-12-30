@@ -16,7 +16,7 @@ export type MetaReplyAttachment = {
   mimeType: string; fileName: string | null; sha256: string; size: number;
 };
 type StoredAttachment = { kind: MetaReplyAttachment["kind"]; mediaId: string; mimeType: string; fileName: string | null; sha256?: string };
-type MessageSource = { id: string; conversationId: string; direction: "inbound" | "outbound"; text: string; author: string | null;
+type MessageSource = { id: string; conversationId: string; direction: "inbound" | "outbound"; text: string; presentationText?:string|null; author: string | null;
   metaWamid: string | null; metaPhoneNumberId: string | null; attachment: StoredAttachment | null; deliveryStatus: AttentionMessage["deliveryStatus"] | null };
 type MessageContext = { reply?: { messageId: string; wamid: string; quote: NonNullable<AttentionMessage["replyTo"]> };
   forward?: { conversationId: string; messageId: string; fingerprint: string } };
@@ -29,17 +29,21 @@ function nativeSource(row: Pick<MessageSource,"metaPhoneNumberId"|"metaWamid"|"d
   return row.metaPhoneNumberId === META_ATTENTION_LINE.phoneNumberId && typeof row.metaWamid === "string" && /^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/.test(row.metaWamid)
     && !["queued","sending","failed","uncertain"].includes(row.deliveryStatus || "");
 }
+function displayMessageText(row:{text:string;presentationText?:string|null;direction?:'inbound'|'outbound'}){
+  return row.direction!=='inbound'&&typeof row.presentationText==='string'&&row.presentationText.trim()?row.presentationText:row.text;
+}
 function forwardable(row: MessageSource) {
+  const text=displayMessageText(row);
   return nativeSource(row) && (row.attachment ? forwardFormats[row.attachment.mimeType] === row.attachment.kind
-    && /^\d{5,30}$/.test(row.attachment.mediaId) && row.text.length <= 1024
-    && (!["audio","sticker"].includes(row.attachment.kind) || !row.text) : Boolean(row.text.trim()) && row.text.length <= 4096);
+    && /^\d{5,30}$/.test(row.attachment.mediaId) && text.length <= 1024
+    && (!["audio","sticker"].includes(row.attachment.kind) || !text) : Boolean(text.trim()) && text.length <= 4096);
 }
 function sourceFingerprint(row: MessageSource) {
   return createHash("sha256").update(JSON.stringify({id:row.id,conversationId:row.conversationId,metaWamid:row.metaWamid,
-    phoneNumberId:row.metaPhoneNumberId,text:row.text,attachment:row.attachment})).digest("hex");
+    phoneNumberId:row.metaPhoneNumberId,text:displayMessageText(row),attachment:row.attachment})).digest("hex");
 }
 function quote(row: MessageSource): NonNullable<AttentionMessage["replyTo"]> {
-  return {id:row.id,text:row.text.slice(0,1000),author:row.author,
+  return {id:row.id,text:displayMessageText(row).slice(0,1000),author:row.author,
     ...(row.attachment?{attachment:{kind:row.attachment.kind,fileName:row.attachment.fileName}}:{})};
 }
 type MetaConversation = { id: string; name: string; phone: string | null; version: number; metaManaged: boolean; metaLastInboundAt: Date | string | null;
@@ -47,7 +51,7 @@ type MetaConversation = { id: string; name: string; phone: string | null; versio
 export type MetaReply = {
   id: string; conversationId: string; userId: number; actorKey: string; authorName: string; requestId: string;
   fingerprint: string; conversationVersion: number; phoneNumberId: string; wabaId: string; contactId: string;
-  text: string; attachment: MetaReplyAttachment | null; uploadedMediaId: string | null;
+  text: string; presentationText?:string|null; attachment: MetaReplyAttachment | null; uploadedMediaId: string | null;
   template?: MetaTemplateSnapshot | null;
   messageContext?: MessageContext | null;
   status: NonNullable<AttentionMessage["deliveryStatus"]>; messageId: string | null; wamid: string | null;
@@ -232,12 +236,12 @@ export async function attentionMetaHistoryTemplates(db: AttentionDb, conversatio
   return templates;
 }
 
-export function attentionMetaMessage(row: {id: string; conversationId: string; direction: "inbound" | "outbound"; text: string;
+export function attentionMetaMessage(row: {id: string; conversationId: string; direction: "inbound" | "outbound"; text: string; presentationText?:string|null;
   sentAt: Date | string; author: string | null; attachment?: StoredAttachment | null; deliveryStatus?: AttentionMessage["deliveryStatus"] | null;
   metaWamid?: string | null; metaPhoneNumberId?: string | null; replyToWamid?: string | null; quotedMessage?: MessageSource | null; forwarded?: boolean; system?: boolean},
   snapshot?: HistoryTemplateSnapshot): AttentionMessage {
   const template = row.direction === "outbound" && snapshot ? historyTemplate(row.text, snapshot) : null;
-  return { id: row.id, direction: row.direction, text: row.text, sentAt: date(row.sentAt), author: row.author,
+  return { id: row.id, direction: row.direction, text: displayMessageText(row), sentAt: date(row.sentAt), author: row.author,
     ...(row.direction === "outbound" && row.system === true ? { system: true as const } : {}),
     ...(template ? { template } : {}),
     canReplyTo: nativeSource({...row,metaWamid:row.metaWamid??null,metaPhoneNumberId:row.metaPhoneNumberId??null,deliveryStatus:row.deliveryStatus??null}),
@@ -250,7 +254,7 @@ export function attentionMetaMessage(row: {id: string; conversationId: string; d
 }
 export function attentionMetaReplyMessage(row: MetaReply): AttentionMessage {
   const template = row.template ? historyTemplate(row.text, { kind: "manual", metadata: row.template }) : null;
-  return { id: row.messageId || row.id, direction: "outbound", text: row.text, sentAt: date(row.acceptedAt || row.createdAt), author: row.authorName,
+  return { id: row.messageId || row.id, direction: "outbound", text: displayMessageText(row), sentAt: date(row.acceptedAt || row.createdAt), author: row.authorName,
     ...(template ? { template } : {}),
     deliveryStatus: row.status, deliveryError: row.status === "failed" ? attentionMetaFailureMessage(row.errorCode) : row.status === "uncertain" ? "El envío está pendiente de confirmación. No lo reenvíes." : null,
     ...(row.messageContext?.reply?{replyTo:row.messageContext.reply.quote}:{}),
@@ -293,7 +297,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
     const conversation=lockedConversation?.id===conversationId?lockedConversation:await scopedConversation(db,actor,conversationId);
     if(conversation.channel!=="whatsapp"||!conversation.metaManaged)throw new AttentionError("El mensaje no pertenece al canal de WhatsApp configurado.",409);
     await binding(db,conversationId);
-    const [row]=await db.$queryRawUnsafe<MessageSource[]>(`SELECT id,"conversationId",direction,text,author,"metaWamid","metaPhoneNumberId",attachment,"deliveryStatus"
+    const [row]=await db.$queryRawUnsafe<MessageSource[]>(`SELECT id,"conversationId",direction,text,author,"metaWamid","metaPhoneNumberId",attachment,"deliveryStatus",to_jsonb("AttentionMessage")->>'presentationText' AS "presentationText"
       FROM "AttentionMessage" WHERE id=$1::uuid AND "conversationId"=$2::uuid FOR SHARE`,attentionUuid(messageId),conversationId);
     if(!row||!nativeSource(row))throw new AttentionError("Este mensaje no está disponible para responder o reenviar por WhatsApp.",409);
     if(forward&&!forwardable(row))throw new AttentionError("Este tipo de mensaje no se puede reenviar desde el CRM.",409);
@@ -643,7 +647,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
     async getForwardSource(actor:AttentionActor,conversationId:string,messageId:string) {return transact(async db=>{
       const row=await source(db,actor,attentionUuid(conversationId),messageId,true);
       await userAudit(db,actor,"META_FORWARD_SOURCE_READ",conversationId,{messageId:row.id});
-      return {text:row.text,attachment:row.attachment,fingerprint:sourceFingerprint(row)};
+      return {text:displayMessageText(row),attachment:row.attachment,fingerprint:sourceFingerprint(row)};
     });},
     async queueReply(actor: AttentionActor, conversationId: string, input: ReplyInput) {
       const template=input.template??null, compiled=template?compileMetaTemplate(template):null;
@@ -677,7 +681,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           if(input.forwardFingerprint!==originalFingerprint)throw new AttentionError("El mensaje original cambió. Revísalo antes de reenviar.",409);
           if(Boolean(original.attachment)!==Boolean(attachment)||original.attachment&&(original.attachment.kind!==attachment?.kind||original.attachment.mimeType!==attachment?.mimeType
             ||original.attachment.fileName!==attachment?.fileName))throw new AttentionError("El archivo original no coincide con el reenvío.",409);
-          text=original.text;messageContext={forward:{conversationId:forwardConversationId,messageId:forwardMessageId,fingerprint:originalFingerprint}};
+          text=displayMessageText(original);messageContext={forward:{conversationId:forwardConversationId,messageId:forwardMessageId,fingerprint:originalFingerprint}};
         }
         await db.$queryRawUnsafe(`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($1,0))`, `attention:meta:request:${actor.key}:${requestId}`);
         const [reserved]=await db.$queryRawUnsafe<{fingerprint:string}[]>(`SELECT fingerprint FROM "AttentionRequest" WHERE "actorKey"=$1 AND "requestId"=$2::uuid`,actor.key,requestId);

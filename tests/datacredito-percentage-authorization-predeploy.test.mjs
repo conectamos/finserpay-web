@@ -17,6 +17,9 @@ function isolatedPredeploy(t) {
     "movil-ai-mfin/install-collections-live.mjs": `console.log('sara imported');
       export async function upgradeSaraNaturalConversation() {
         console.log('sara selected');
+      }
+      export async function upgradeSaraDaptaDialogue() {
+        console.log('dialogue selected');
       }`,
     "verify-fianza-registry-release.mjs": `console.log('claims imported');
       export async function verifyClaimsRelease(_env, _client, options) {
@@ -387,6 +390,23 @@ test("a historical score pin leaves the exact Sara release in control without an
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split(/\r?\n/), ["sara imported", "sara selected"]);
+});
+
+test("exact Sara dialogue phases precede historical selectors and reject simultaneous releases",t=>{
+  const run=isolatedPredeploy(t);
+  const configured={FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT:"d".repeat(40),FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:"e".repeat(40),
+    FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT:sha};
+  for(const phase of ["false","true"]){
+    const result=run({...configured,FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:phase});
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/),["sara imported","dialogue selected"]);
+  }
+  for(const key of ["FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT","FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT","FINSER_SARA_DAPTA_CONTEXT_RELEASE_COMMIT"]){
+    const result=run({...configured,[key]:sha});
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,/FINSER_SARA_DAPTA_DIALOGUE_COMPETING_RELEASE/);
+    assert.equal(result.stdout,"");
+  }
 });
 
 test("score range migration replaces only the existing protector and verifies its installed body", async () => {

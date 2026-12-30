@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {verifyDaptaProvider,verifyDaptaContextProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
+import {verifyDaptaProvider,verifyDaptaContextProvider,verifyDaptaDialogueProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
 
 const key='Il1GJ-'+'a'.repeat(38)
 const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
@@ -71,3 +71,26 @@ test('context probe requires three expected intents from multi-turn synthetic me
     return Response.json({result:{...value.result,reply:'Tu deuda es de 100 pesos'}})
   }}),/synthetic verification failed/)
 })
+
+test('dialogue probe verifies v2 natural prose, pending account context, device and redacted credit topics',async()=>{
+  const intents={'social':'greeting','payment-methods':'payment-methods','device-support':'device-support','credit-summary':'credit-summary'};
+  const seen=[];
+  const provider=async(url,options)=>{
+    assert.equal(url,endpoint);assert.equal(options.headers['x-api-key'],key);
+    const request=JSON.parse(JSON.parse(options.body).payload);
+    assert.equal(request.version,2);assert.equal(request.actor,'sara');
+    assert.deepEqual(Object.keys(request.native).sort(),['action','stage']);
+    assert.equal(JSON.stringify(request).match(/\d{5,}/),null);
+    const intent=intents[request.native.stage];assert.ok(intent);seen.push(intent);
+    return Response.json({result:{version:2,intent,lead:'Claro, con gusto te ayudo.',closing:null}});
+  };
+  const result=await verifyDaptaDialogueProvider({env,fetchImpl:provider});
+  assert.deepEqual(result.intents,['greeting','payment-methods','device-support','credit-summary']);
+  assert.deepEqual(result.styled,[true,true,true,true]);assert.equal(seen.length,4);
+  assert.equal(JSON.stringify(result).includes(key),false);
+  await assert.rejects(verifyDaptaDialogueProvider({env,fetchImpl:async(url,options)=>{
+    const value=await (await provider(url,options)).json();
+    return Response.json({result:{...value.result,lead:'Tu crédito quedó aprobado por 1000000 pesos.'}});
+  }}),/style verification failed/);
+  await assert.rejects(verifyDaptaDialogueProvider({env,fetchImpl:async()=>Response.json({result:{version:1,intent:'greeting',reply:'Hola'}})}),/verification failed/);
+});

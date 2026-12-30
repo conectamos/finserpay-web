@@ -34,6 +34,23 @@ const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
 test('Sara retains a verified request for payment across courtesy, punctuation and document prompts',{timeout:300000},async()=>{
   const f=await contextFixture()
   try{
+    // This fixture normally models sequential WhatsApp messages. PGlite's
+    // native clock can return the same millisecond for two rapid queries;
+    // random UUIDs are then the database's deterministic tie breaker, not
+    // their arrival sequence. Explicit equal-time batches are tested below.
+    const rawChat=f.chat
+    f.chat=async()=>{
+      const chat=await rawChat()
+      return {...chat,input:async(...input)=>{
+        for(let attempt=0;attempt<50;attempt++){
+          const [state]=await f.q(`SELECT coalesce(clock_timestamp()>max("sentAt"),true) AS ready
+            FROM public."AttentionMessage" WHERE "conversationId"=$1::uuid`,[chat.conversation])
+          if(state.ready)return chat.input(...input)
+          await new Promise(resolve=>setTimeout(resolve,2))
+        }
+        assert.fail('Sequential fixture clock did not advance')
+      }}
+    }
     async function release(upgrade=true){
       await ensureSaraLookupIndexes(f.db)
       await f.q('BEGIN')
@@ -207,6 +224,35 @@ test('Sara retains a verified request for payment across courtesy, punctuation a
     assert.equal(await f.candidate(accountFirst),undefined)
     await f.send(accountThanks,'payment-help',payment)
     assert.equal(await f.candidate(await splitPayment.input('Muchas gracias')),undefined)
+    // Meta may report two fragments in the same second. Whichever UUID wins
+    // the existing (sentAt,id) comparison, the logical response remains one
+    // identity prompt or one official payment response. Exercise both orders
+    // deliberately instead of relying on random UUIDs and wall-clock timing.
+    let tiedBatch=0
+    const sameTimeBatch=async(texts,firstWins,kind,reply)=>{
+      const chat=await rawChat(),suffix=String(++tiedBatch).padStart(12,'0')
+      const low='00000000-0000-4000-8000-'+suffix,high='ffffffff-ffff-4fff-bfff-'+suffix
+      const ids=firstWins?[high,low]:[low,high]
+      await f.q(`WITH stamp AS MATERIALIZED(SELECT clock_timestamp() AS at),
+        inserted AS (
+          INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId")
+          SELECT item.id,b."conversationId",'meta:wamid.'||item.id::text,'inbound',item.body,stamp.at,'wamid.'||item.id::text,b."phoneNumberId"
+          FROM (VALUES($2::uuid,$4::text),($3::uuid,$5::text)) item(id,body)
+          CROSS JOIN stamp JOIN public."AttentionMetaBinding" b ON b."conversationId"=$1::uuid
+          RETURNING "sentAt"
+        ) UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT max("sentAt") FROM inserted),version=version+2 WHERE id=$1::uuid`,
+        [chat.conversation,...ids,...texts])
+      const [time]=await f.q(`SELECT count(DISTINCT "sentAt")::int AS instants FROM public."AttentionMessage" WHERE "conversationId"=$1::uuid`,[chat.conversation])
+      assert.equal(time.instants,1)
+      assert.equal(await f.candidate(low),undefined,`non-current fragment for ${texts.join(' / ')}`)
+      await f.send(high,kind,reply)
+      assert.equal(await f.candidate(low),undefined)
+      assert.equal(await f.candidate(high),undefined)
+    }
+    for(const firstWins of [true,false]){
+      await sameTimeBatch(['Buenas','Tardes'],firstWins,'request-document',saraGreetingDocument)
+      await sameTimeBatch(['Me puedes enviar el número de cuenta','Gracias'],firstWins,'payment-help',payment)
+    }
     const directAccount=await f.chat()
     await f.send(await directAccount.input('Me puedes enviar el número de cuenta'),'payment-help',payment)
     const device=await f.chat()
