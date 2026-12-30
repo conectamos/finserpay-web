@@ -7,7 +7,7 @@ import test from 'node:test';
 import {createJiti} from 'jiti';
 import {PGlite} from '@electric-sql/pglite';
 import {unrestrictedMetaRateLimitFixture} from './meta-rate-limit-legacy-fixture.mjs';
-import {installWhatsAppAutomationMetaSchema} from '../scripts/whatsapp-automation-meta-schema.mjs';
+import {installWhatsAppAutomationMetaSchema,installWelcomeV3Templates,installWelcomeV5Templates} from '../scripts/whatsapp-automation-meta-schema.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 const pdfkit=createRequire(import.meta.url).resolve('pdfkit');
@@ -15,7 +15,8 @@ const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(r
 const {prepareNativeWelcomePlan,prepareNativeWelcomePermission,nativeWelcomePlanPayload,validateNativeWelcomePlanAuthority,sendNativeWelcomePlan}=await jiti.import('../lib/finser-native-welcome-plan.ts');
 const {createWhatsAppAutomationMetaSender,verifyWhatsAppAutomationTemplateReady}=await jiti.import('../lib/whatsapp-automation-meta.ts');
 const {isMetaAutomationConfigured,selectedWelcomePlanTemplate,FINSER_WELCOME_PLAN_TEMPLATE,FINSER_WELCOME_PLAN_BODY,FINSER_WELCOME_PLAN_NAMES,FINSER_WELCOME_PLAN_BUTTON,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V2_NAMES,FINSER_WELCOME_PLAN_V2_BODY,META_AUTOMATION_SCOPE}=await jiti.import('../lib/whatsapp-automation-meta-config.ts');
-const {applyWhatsAppAutomationDelivery}=await jiti.import('../lib/whatsapp-automation-meta-storage.ts');
+const {applyWhatsAppAutomationDelivery,createWhatsAppAutomationMetaStore}=await jiti.import('../lib/whatsapp-automation-meta-storage.ts');
+const {FINSER_WELCOME_PLAN_V3_TEMPLATE:v4,FINSER_WELCOME_PLAN_V5_TEMPLATE:v5,WELCOME_PLAN_CONTENT}=await jiti.import('../lib/whatsapp-automation-meta-config.ts');
 const {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PERMISSION_BODY,FINSER_WELCOME_PERMISSION_BUTTONS,FINSER_WELCOME_PERMISSION_META_ID,FINSER_WELCOME_PLAN_V2_META_ID}=await jiti.import('../lib/whatsapp-automation-meta-config.ts');
 const {sendDaptaWelcome}=await jiti.import('../lib/dapta-welcome.ts');
 const {validWelcomeWhatsAppGrant,WELCOME_WHATSAPP_OPT_IN}=await jiti.import('../lib/finser-native-welcome-authority.ts');
@@ -104,7 +105,7 @@ async function fixture(t,{enabled=true,template=newTemplate,version=FINSER_WELCO
     ? [data.credit.customerName,cop.format(100000),cop.format(500000),cop.format(143850),'4 cuotas quincenales · Fechas de pago: 02 y 17 de cada mes',cop.format(575400),firstDate]
     : [data.credit.customerName,'4','quincenales',cop.format(143850),firstDate];
   const input={operationKey:'bienvenida:credito:123',template:version,phone,body,welcomePlanProof:proof};
-  return {send,input,proof,db,requests,env,get uploads(){return uploads},get messages(){return messages},get guards(){return guards}};
+  return {send,input,proof,db,requests,env,fetcher,get uploads(){return uploads},get messages(){return messages},get guards(){return guards}};
 }
 
 test('legacy operation stays active, the document gate defaults off and no institutional ports are queried',async()=>{
@@ -251,6 +252,112 @@ for(const format of ['NAMED','POSITIONAL']){
     assert.equal(f.uploads,1);assert.equal(f.messages,1);assert.equal(f.guards,2);
   });
 }
+
+async function generalWelcome(t,version){
+  const f=await fixture(t);
+  const env={...f.env,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:version,WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:'111111111111111',
+    WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:'222222222222222',WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID:'1848082876428300'};
+  await f.db.transaction(tx=>installWelcomeV3Templates(tx));
+  if(version===v5)await f.db.transaction(tx=>installWelcomeV5Templates(tx));
+  const fetcher=async(url,init)=>{
+    if(!new URL(url).pathname.endsWith('/message_templates'))return f.fetcher(url,init);
+    const name=new URL(url).searchParams.get('name');
+    assert.equal(name,env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE);
+    const row=newTemplate();
+    row.name=name;
+    row.id=name===v5?env.WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID:env.WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID;
+    row.components[1].text=WELCOME_PLAN_CONTENT[name].body;
+    return reply({data:[row]});
+  };
+  const send=createWhatsAppAutomationMetaSender({database:adapter(f.db),env,fetcher,now:()=>proofNow.getTime(),
+    rateLimitGuard:unrestrictedMetaRateLimitFixture,withSendGuard:work=>work()});
+  const input=async template=>{
+    const data=source(),model='IPHONE 17 PRO MAX 256 GB';
+    data.credit.equipment='IPHONE '+model;
+    if(template===v5)data.credit.signedModel=model;
+    Object.assign(data.plan,{cuotaInicial:100000,saldoBaseFinanciado:500000});
+    data.welcomeVariant={kind:'general',allyId:9,reference:template===v5?model:data.credit.equipment,imei:'000000000000001'};
+    const proof=await prepareNativeWelcomePlan(data,proofNow,render,template);
+    assert.ok(proof);
+    const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',maximumFractionDigits:2});
+    const body=[data.credit.customerName,data.welcomeVariant.reference,data.welcomeVariant.imei,...[100000,500000,143850].map(n=>cop.format(n)),
+      '4 cuotas quincenales',cop.format(575400),'Días 02 y 17 de cada mes','2 de enero de 2027'];
+    return {operationKey:'bienvenida:credito:123',template,phone,body,welcomePlanProof:proof};
+  };
+  return {f,env,send,input};
+}
+
+test('V5 sends one document and ten named fields, preserving the exact CRM preview and CTA',async t=>{
+  const {f,send,input}=await generalWelcome(t,v5);
+  const request=await input(v5);
+  const result=await send(request);
+  assert.equal(result.status,'accepted',result.code);
+  const sent=f.requests.find(item=>typeof item==='object');
+  assert.equal(sent.template.name,v5);
+  const [header,body]=sent.template.components;
+  assert.deepEqual(header.parameters,[{type:'document',document:{id:'927654321098765',filename:'plan-pagos.pdf'}}]);
+  const content=WELCOME_PLAN_CONTENT[v5];
+  assert.deepEqual(body.parameters,request.body.map((text,i)=>({type:'text',parameter_name:content.names[i],text})));
+  const saved=(await f.db.query('SELECT m.text,m.attachment,o."templateName" FROM "AttentionMessage" m JOIN "WhatsAppAutomationMetaOutbox" o ON o."messageId"=m.id')).rows;
+  assert.equal(saved.length,1);assert.equal(saved[0].templateName,v5);
+  assert.equal(saved[0].attachment.fileName,'plan-pagos.pdf');
+  assert.equal(saved[0].text.split('━━━━━━━━━').length-1,4);
+  assert.ok(saved[0].text.includes('▪️ Referencia: *IPHONE 17 PRO MAX 256 GB*'));
+  assert.ok(!saved[0].text.includes('IPHONE IPHONE'));
+  assert.ok(saved[0].text.endsWith('APP FINSER PAY: https://finserpay.com/clientes'));
+  assert.equal((await send(request)).status,'accepted');
+  assert.equal(f.uploads,1);assert.equal(f.messages,1);
+});
+
+test('upgrading V4 to V5 never rewrites an existing delivery, PDF or operation',async t=>{
+  const {f,env,send,input}=await generalWelcome(t,v4);
+  const prior=await input(v4);
+  assert.equal((await send(prior)).status,'accepted');
+  const snapshots=async()=>(await f.db.query('SELECT o.*,m.text,m.attachment FROM "WhatsAppAutomationMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"')).rows;
+  const before=await snapshots();assert.equal(before.length,1);assert.equal(before[0].templateName,v4);
+  await f.db.transaction(tx=>installWelcomeV5Templates(tx));
+  env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE=v5;
+  const next=await input(v5);
+  assert.equal((await send({...next,welcomePlanProof:prior.welcomePlanProof})).code,'WELCOME_PLAN_AUTHORITY_UNAVAILABLE');
+  assert.equal((await send(next)).code,'AUTOMATION_OPERATION_CONFLICT');
+  assert.deepEqual(await snapshots(),before);
+  assert.equal(f.uploads,1);assert.equal(f.messages,1);
+});
+
+test('a V4 reservation in flight remains owned by V4 and can reconcile after V5 activation without retry',async t=>{
+  const {f,env,send,input}=await generalWelcome(t,v4);
+  const store=createWhatsAppAutomationMetaStore(adapter(f.db),{now:()=>proofNow});
+  const reserved=await store.reserve(await input(v4));
+  assert.ok(reserved.claimed);
+  const {id,leaseToken}=reserved.row;
+  const snapshots=async()=>(await f.db.query('SELECT o.*,m.text,m.attachment,m."deliveryStatus" FROM "WhatsAppAutomationMetaOutbox" o JOIN "AttentionMessage" m ON m.id=o."messageId"')).rows;
+  const queued=await snapshots();
+  await f.db.transaction(tx=>installWelcomeV5Templates(tx));
+  env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE=v5;
+  assert.deepEqual(await snapshots(),queued);
+  const next=await input(v5);
+  const untouched=async status=>{
+    const before=await snapshots();
+    assert.equal(before.length,1);assert.equal(before[0].templateName,v4);assert.equal(before[0].status,status);
+    const guard=await sendNativeWelcomePlan(123,{
+      existingReservation:async key=>(await f.db.query('SELECT 1 FROM "WhatsAppAutomationMetaOutbox" WHERE "operationKey"=$1',[key])).rows.length?'existing':'absent',
+      loadSource:async()=>assert.fail('regenerated prior plan'),withAuthoritativeGuard:async()=>assert.fail('tried to resend')
+    },{env,template:v5});
+    assert.equal(guard.code,'WELCOME_PLAN_EXISTING_RESERVATION');
+    assert.equal((await send(next)).code,'AUTOMATION_OPERATION_CONFLICT');
+    assert.deepEqual(await snapshots(),before);
+    assert.equal(f.uploads,0);assert.equal(f.messages,0);
+  };
+  await untouched('queued');
+  await store.prepare(id,leaseToken,{text:'Plan V4 ficticio',metadata:{},mediaId:'927654321098765',mimeType:'application/pdf'});
+  await store.start(id,leaseToken);
+  await untouched('sending');
+  await store.fail(id,leaseToken,true,'LOST_ACK');
+  await untouched('uncertain');
+  const event={id:'wamid.v4-reconciled',requestId:id,recipient:phone,timestamp:proofNow.toISOString(),status:'delivered'};
+  assert.equal(await f.db.transaction(tx=>applyWhatsAppAutomationDelivery(adapter(tx),META_AUTOMATION_SCOPE,event)),true);
+  await untouched('delivered');
+});
 
 test('v2 holds an uncertain PDF send, accepts a later matching delivery callback and never sends the operation again',async t=>{
   const f=await fixture(t,{version:FINSER_WELCOME_PLAN_V2_TEMPLATE,template:()=>summaryTemplate('NAMED'),loseAck:true});

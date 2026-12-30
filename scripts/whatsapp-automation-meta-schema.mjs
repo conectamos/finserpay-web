@@ -5,7 +5,8 @@ const welcomeV2="finser_bienvenida_plan_v2";
 const permissionTemplate="finser_permiso_plan_v1";
 const expectedV2Templates=[...expectedV1Templates,welcomeV2,permissionTemplate].sort();
 const expectedV3Templates=[...expectedV2Templates,"finser_bienvenida_plan_v4","finser_bienvenida_conectamos_v1"].sort();
-const newerTemplates=expectedV3Templates.filter(name=>!expectedV1Templates.includes(name));
+const expectedV5Templates=[...expectedV3Templates,"finser_bienvenida_plan_v5"].sort();
+const newerTemplates=expectedV5Templates.filter(name=>!expectedV1Templates.includes(name));
 const sameTemplates=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
 const namesFromCheck=definition=>[...definition.matchAll(/'([^']+)'/g)].map(match=>match[1]).sort();
 
@@ -29,10 +30,10 @@ async function permissionIndex(client) {
 }
 
 function validVersion(current) {
-  return current?.valid&&[expectedV1Templates,expectedV2Templates,expectedV3Templates].some(version=>sameTemplates(current.names,version));
+  return current?.valid&&[expectedV1Templates,expectedV2Templates,expectedV3Templates,expectedV5Templates].some(version=>sameTemplates(current.names,version));
 }
 function includesVersion(current,expected) {
-  return sameTemplates(current.names,expected)||sameTemplates(current.names,expectedV3Templates);
+  return expected.every(name=>current.names.includes(name));
 }
 
 /** Run inside the caller's controlled installation transaction. Do not queue
@@ -61,8 +62,11 @@ export async function installWelcomeV2Template(client) {
 export async function installWelcomeV3Templates(client) {
   await installWelcomeTemplates(client,expectedV3Templates);
 }
+export async function installWelcomeV5Templates(client) {
+  await installWelcomeTemplates(client,expectedV5Templates);
+}
 
-export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled=false,welcomeV3Enabled=false}={}) {
+export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabled=false,welcomeV3Enabled=false,welcomeV5Enabled=false}={}) {
   await client.query("SET lock_timeout = '10s'");
   await client.query("SET statement_timeout = '120s'");
   await client.query("SELECT pg_advisory_lock(hashtext('finserpay-whatsapp-automation-meta-schema'))");
@@ -75,10 +79,10 @@ export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabl
   } else {
     await client.query(await readFile(new URL("./setup-whatsapp-automation-meta.sql",import.meta.url),"utf8"));
   }
-  if(welcomeV2Enabled||welcomeV3Enabled) {
+  if(welcomeV2Enabled||welcomeV3Enabled||welcomeV5Enabled) {
     await client.query("BEGIN");
     try {
-      await (welcomeV3Enabled?installWelcomeV3Templates:installWelcomeV2Template)(client);
+      await (welcomeV5Enabled?installWelcomeV5Templates:welcomeV3Enabled?installWelcomeV3Templates:installWelcomeV2Template)(client);
       await client.query("COMMIT");
     }
     catch(error){await client.query("ROLLBACK");throw error;}
@@ -99,6 +103,7 @@ export async function installWhatsAppAutomationMetaSchema(client,{welcomeV2Enabl
     || !has("f",["conversationId"],'"AttentionConversation"') || !has("f",["messageId"],'"AttentionMessage"'))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_KEYS");
   const templateCheck=keys.find(row=>row.name==="WhatsAppAutomationMetaOutbox_templateName_check"&&row.kind==="c"&&row.valid);
   const templateNames=templateCheck?namesFromCheck(templateCheck.definition):[];
-  if(!(sameTemplates(templateNames,expectedV3Templates)||!welcomeV3Enabled&&sameTemplates(templateNames,expectedV2Templates)
-    ||!welcomeV2Enabled&&!welcomeV3Enabled&&sameTemplates(templateNames,expectedV1Templates)))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
+  const minimum=welcomeV5Enabled?expectedV5Templates:welcomeV3Enabled?expectedV3Templates:welcomeV2Enabled?expectedV2Templates:expectedV1Templates;
+  const installed={valid:templateCheck?.valid,names:templateNames};
+  if(!validVersion(installed)||!includesVersion(installed,minimum))throw new Error("WHATSAPP_AUTOMATION_SCHEMA_TEMPLATES");
 }

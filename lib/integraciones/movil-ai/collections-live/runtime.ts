@@ -13,7 +13,7 @@ import {createSaraEconomicModel} from './sara-economic-model'
 import {createSaraDaptaModel,saraDaptaCandidate,saraDaptaMaxCallCredits,saraDaptaMaxDailyCredits} from './sara-dapta-model'
 import {createSaraDaptaContextModel,saraDaptaContextCandidate,type SaraDaptaContextStage} from './sara-dapta-context-model'
 import saraEconomicCatalog from './sara-economic-copy.json'
-import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
+import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,isGeneralWelcomeTemplate,isWelcomePlanSummaryTemplate,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
 
 export const livePath='/api/mfin/collections/live'
 const prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
@@ -530,9 +530,9 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       if(template){
         const {verifyWhatsAppAutomationTemplateReady}=await import('@/lib/whatsapp-automation-meta')
         const plan=await verifyWhatsAppAutomationTemplateReady(template,{env})
-        const requiresPermission=template===FINSER_WELCOME_PLAN_V2_TEMPLATE||template===FINSER_WELCOME_PLAN_V3_TEMPLATE
+        const requiresPermission=isWelcomePlanSummaryTemplate(template)
         welcome=plan.ready&&(!requiresPermission||(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PERMISSION_TEMPLATE,{env})).ready)
-        if(welcome&&template===FINSER_WELCOME_PLAN_V3_TEMPLATE){
+        if(welcome&&isGeneralWelcomeTemplate(template)){
           welcome=(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_CONECTAMOS_TEMPLATE,{env})).ready
             &&(await verifyWhatsAppAutomationTemplateReady(FINSER_WELCOME_PLAN_V2_TEMPLATE,{env})).ready
         }

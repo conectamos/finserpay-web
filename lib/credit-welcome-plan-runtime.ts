@@ -2,7 +2,7 @@ import "server-only";
 import type { AttentionDb } from "./atencion-storage";
 import { attentionPhoneSql } from "./atencion-classification";
 import { tryNativeCreditWelcome } from "./finser-native-welcome-authority";
-import { FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V3_TEMPLATE, isMetaAutomationConfigured, selectedWelcomePlanTemplate } from "./whatsapp-automation-meta-config";
+import { isWelcomePlanSummaryTemplate, isMetaAutomationConfigured, selectedWelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 
 type WelcomeDatabase = NonNullable<Parameters<typeof tryNativeCreditWelcome>[3]>;
 type CandidateInput = { creditId?: number; afterId: number; limit: number };
@@ -23,7 +23,7 @@ export async function listSignedCreditWelcomeCandidates(db: AttentionDb, input: 
 function configured(env: NodeJS.ProcessEnv) {
   const template = selectedWelcomePlanTemplate(env);
   return env.DAPTA_BIENVENIDA_ENABLED === "true" && !!env.DAPTA_ATTENTION_AGENT_CHANNEL_ID
-    && (template === FINSER_WELCOME_PLAN_V2_TEMPLATE || template === FINSER_WELCOME_PLAN_V3_TEMPLATE)
+    && isWelcomePlanSummaryTemplate(template)
     && isMetaAutomationConfigured(env, template)
     ? template : null;
 }

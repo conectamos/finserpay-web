@@ -240,11 +240,12 @@ export async function upgradeRouting(env){
    await run('question_topics',async()=>(await import('./sara-question-topics.mjs')).installSaraQuestionTopics(db));
    if(env[prefix+'LEARNING_ENABLED']==='true')await run('learning',async()=>(await import('./sara-daily-learning.mjs')).installSaraDailyLearning(db));
    if(env[prefix+'SOFIA_COMMERCIAL_ENABLED']==='true')await run('commercial',async()=>(await import('./sara-commercial-routing.mjs')).installSaraCommercialRouting(db));
-   if(['finser_bienvenida_plan_v2','finser_bienvenida_plan_v4'].includes(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE)){
+   if(['finser_bienvenida_plan_v2','finser_bienvenida_plan_v4','finser_bienvenida_plan_v5'].includes(env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE)){
     await run('welcome_schema',async()=>{
      await db.query("SET LOCAL statement_timeout='5000ms'");
-     const {installWelcomeV2Template,installWelcomeV3Templates}=await import('../whatsapp-automation-meta-schema.mjs');
-     await (env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v4'?installWelcomeV3Templates:installWelcomeV2Template)(db);
+     const {installWelcomeV2Template,installWelcomeV3Templates,installWelcomeV5Templates}=await import('../whatsapp-automation-meta-schema.mjs');
+     const template=env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE;
+     await (template==='finser_bienvenida_plan_v5'?installWelcomeV5Templates:template==='finser_bienvenida_plan_v4'?installWelcomeV3Templates:installWelcomeV2Template)(db);
     });
     await run('welcome_permission_routing',async()=>(await import('./sara-commercial-routing.mjs')).installWelcomePermissionRouting(db));
    }
@@ -258,10 +259,13 @@ export async function upgradeRouting(env){
 export function validateWelcomePlanV3Release(env){
  const sha=env.FINSER_WELCOME_PLAN_V3_RELEASE_COMMIT;
  const generalId=env.WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID;
+ const v5=env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v5';
+ const nextId=env.WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID;
  const allyId=env.WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID;
- const validId=id=>typeof id==='string'&&/^[1-9]\d{4,29}$/.test(id)&&!['2020158952294000','2338416367053944'].includes(id);
+ const validId=id=>typeof id==='string'&&/^[1-9]\d{4,29}$/.test(id)&&!['2020158952294000','2338416367053944','1848082876428300'].includes(id);
  if(!/^[a-f0-9]{40}$/.test(sha??'')||sha!==env.RAILWAY_GIT_COMMIT_SHA||selectsCollectionsLiveRelease(env)||env[prefix+'ROUTING_COMMIT']||
-    env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE!=='finser_bienvenida_plan_v4'||!validId(generalId)||!validId(allyId)||generalId===allyId||
+    (!v5&&env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE!=='finser_bienvenida_plan_v4')||!validId(generalId)||!validId(allyId)||generalId===allyId||
+    (v5&&nextId!=='1848082876428300')||
     env.WHATSAPP_AUTOMATIONS_PROVIDER!=='meta'||env.WHATSAPP_GRAPH_API_VERSION!=='v25.0'||
     env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID!=='1162059967000416'||env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID!=='2148284059050848'||
     !env.WHATSAPP_ATTENTION_ACCESS_TOKEN?.trim()||
@@ -285,8 +289,8 @@ export async function upgradeWelcomePlanV3Templates(env=process.env){
    });
    await run('welcome_schema',async()=>{
     await db.query("SET LOCAL statement_timeout='5000ms'");
-    const {installWelcomeV3Templates}=await import('../whatsapp-automation-meta-schema.mjs');
-    await installWelcomeV3Templates(db);
+    const {installWelcomeV3Templates,installWelcomeV5Templates}=await import('../whatsapp-automation-meta-schema.mjs');
+    await (env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE==='finser_bienvenida_plan_v5'?installWelcomeV5Templates:installWelcomeV3Templates)(db);
    });
   });
   console.log('welcome-plan-v3 verified');

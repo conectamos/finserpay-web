@@ -29,7 +29,7 @@ export function selectsAucoCaptureRecoveryRelease(env = process.env) {
 export async function verifyAucoCaptureRecoveryPrerequisites(env = process.env, createClient = config => new Client(config)) {
   if (!selectsAucoCaptureRecoveryRelease(env) || !env.DATABASE_URL) throw new Error("AUCO_CAPTURE_RECOVERY_RELEASE_COMMIT");
   const template = env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE;
-  if (template !== "finser_bienvenida_plan_v4") throw new Error("CREDIT_HOLDER_AUTH_WELCOME_SCHEMA_INVALID");
+  if (!["finser_bienvenida_plan_v4","finser_bienvenida_plan_v5"].includes(template)) throw new Error("CREDIT_HOLDER_AUTH_WELCOME_SCHEMA_INVALID");
   const client = createClient({ connectionString: env.DATABASE_URL, connectionTimeoutMillis: 10_000,
     application_name: "finserpay-auco-capture-recovery-check" });
   let begun = false;
@@ -57,13 +57,14 @@ export async function verifyAucoCaptureRecoveryPrerequisites(env = process.env, 
         AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v2')>0
         AND strpos(pg_get_constraintdef(oid),'finser_permiso_plan_v1')>0
         AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v4')>0
+        AND ($1::text<>'finser_bienvenida_plan_v5' OR strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v5')>0)
         AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_conectamos_v1')>0) AS ready,
       EXISTS (SELECT 1 FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_am am ON am.oid=x.relam
         WHERE i.indexrelid=to_regclass('public."WhatsAppAutomationMetaOutbox_welcome_permission"')
           AND i.indrelid=to_regclass('public."WhatsAppAutomationMetaOutbox"') AND i.indisvalid AND i.indisready
           AND am.amname='btree' AND pg_get_expr(i.indpred,i.indrelid)='("templateName" = ''finser_permiso_plan_v1''::text)'
           AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(id,position)
-            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.position)=ARRAY['operationKey','createdAt']) AS indexed`);
+            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.id ORDER BY k.position)=ARRAY['operationKey','createdAt']) AS indexed`,[template]);
     if (welcomeRows.length !== 1 || welcomeRows[0]?.ready !== true || welcomeRows[0]?.indexed !== true) {
       throw new Error("CREDIT_HOLDER_AUTH_WELCOME_SCHEMA_INVALID");
     }

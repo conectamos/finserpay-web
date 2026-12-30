@@ -13,7 +13,7 @@ const { calculateFrenchAmortization } = await jiti.import("../lib/credit-amortiz
 const { loadNativeWelcomeSource, tryNativeCreditWelcome } = await jiti.import("../lib/finser-native-welcome-authority.ts");
 const { sendDaptaWelcome } = await jiti.import("../lib/dapta-welcome.ts");
 const { prepareNativeWelcomePlan, nativeWelcomePlanPayload, validateNativeWelcomePlanAuthority } = await jiti.import("../lib/finser-native-welcome-plan.ts");
-const { FINSER_WELCOME_PLAN_V2_TEMPLATE:v2, FINSER_WELCOME_PLAN_V3_TEMPLATE:v3, FINSER_WELCOME_CONECTAMOS_TEMPLATE:conectamos, META_AUTOMATION_SCOPE:scope } = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
+const { FINSER_WELCOME_PLAN_V2_TEMPLATE:v2, FINSER_WELCOME_PLAN_V3_TEMPLATE:v3, FINSER_WELCOME_PLAN_V5_TEMPLATE:v5, FINSER_WELCOME_CONECTAMOS_TEMPLATE:conectamos, META_AUTOMATION_SCOPE:scope } = await jiti.import("../lib/whatsapp-automation-meta-config.ts");
 const env = { DAPTA_BIENVENIDA_ENABLED:"true", DAPTA_ATTENTION_AGENT_CHANNEL_ID:"fixture-channel",
   WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:"true",WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:"true",WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v2,
   WHATSAPP_AUTOMATIONS_PROVIDER:"meta", WHATSAPP_ATTENTION_SEND_ENABLED:"true",
@@ -21,6 +21,7 @@ const env = { DAPTA_BIENVENIDA_ENABLED:"true", DAPTA_ATTENTION_AGENT_CHANNEL_ID:
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:scope.phoneNumberId, WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:scope.wabaId,
   WHATSAPP_ATTENTION_ACCESS_TOKEN:"fixture-secret" };
 const v3env = {...env,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v3,WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:"100000000001",WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:"100000000002"};
+const v5env = {...v3env,WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v5,WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID:"1848082876428300"};
 const phone="573001234567",document="123456789";
 const now=new Date("2026-12-28T00:50:00.000Z"),created=new Date("2026-12-28T00:38:00.000Z"),accepted=new Date("2026-12-28T00:25:00.000Z");
 const owner={scopeRef:"fixture-owner-scope",pausedAt:new Date("2026-12-28T00:15:00.000Z"),revision:"fixture-owner-revision",approval:"a".repeat(64)};
@@ -33,12 +34,12 @@ async function fixture(t, options={}) {
     fianzaCuotaPorcentaje:1,seguroCuotaPorcentaje:0,frecuenciaPago:"QUINCENAL",fechaPrimerPago:"2027-01-02"});
   const sealedReference = options.sealedReference ?? "T1";
   const seal=createFinancingTermsSeal({folio:"FC-TEST",documento:document,contrato:{tipoDocumento:"CC",clienteNombre:"Persona de prueba",
-    clienteTelefono:phone,clienteCorreo:"test@example.invalid",clienteDireccion:"Laboratorio",equipoMarca:"Prueba",equipoModelo:"T1",
+    clienteTelefono:phone,clienteCorreo:"test@example.invalid",clienteDireccion:"Laboratorio",equipoMarca:options.brand??"Prueba",equipoModelo:options.model??"T1",
     referenciaEquipo:sealedReference,imei:"123456789012345"},amortizacion:plan,autorizacionesTitular:checklist,
     parametros:{fianzaTotalPorcentaje:null,fianzaModalidad:"POR_CUOTA",fianzaFuente:"standard",tasaPeriodoDecimales:8,redondeoComercial:{modo:"PISO",multiplo:50}}});
   const credit={id:42,folio:"FC-TEST",visibleNumber:"FC-TEST",clienteNombre:"Persona de prueba",clienteDocumento:document,clienteTipoDocumento:"CC",
     clienteTelefono:"3001234567",estado:"ENTREGABLE",deliverableReady:true,imei:"123456789012345",deviceUid:options.v3?"123456789012345":"fixture",referenciaEquipo:options.reference===undefined?(options.v3?"T1":"Equipo"):options.reference,
-    sede:"Prueba",allyId:options.allyId===undefined?9:options.allyId,createdAt:created,contratoAceptadoAt:accepted,pagareAceptadoAt:accepted,pazYSalvoEmitidoAt:null,planCapitalVigente:null,
+    equipoModelo:options.model??"T1",sede:"Prueba",allyId:options.allyId===undefined?9:options.allyId,createdAt:created,contratoAceptadoAt:accepted,pagareAceptadoAt:accepted,pazYSalvoEmitidoAt:null,planCapitalVigente:null,
     cuotaInicial:plan.cuotaInicial,saldoBaseFinanciado:plan.valorFinanciado,montoCredito:Math.round(plan.montoTotal*100)/100,
     valorCuota:Math.round(plan.cuotaCobro*100)/100,plazoMeses:4,frecuenciaPago:"QUINCENAL",fechaPrimerPago:new Date("2027-01-02T00:00:00.000Z"),
     fechaProximoPago:new Date("2027-01-02T00:00:00.000Z")};
@@ -65,7 +66,7 @@ async function fixture(t, options={}) {
     if(sql.includes('"CreditoAbono"'))return [];
     assert.fail("Unexpected read: "+sql);
   }});
-  const load=(purpose="signed-origination",lock=false,template=options.v3?v3:v2)=>loadNativeWelcomeSource(source,42,now,options.v3?v3env:env,template,lock,undefined,purpose);
+  const load=(purpose="signed-origination",lock=false,template=options.v3?v3:v2)=>loadNativeWelcomeSource(source,42,now,template===v5?v5env:options.v3?v3env:env,template,lock,undefined,purpose);
   return {db,credit,authorization,reads,load,checklist,ally};
 }
 
@@ -147,6 +148,35 @@ test("V3 general route verifies reference and IMEI independently without using e
   assert.equal(await decline.load("after-permission",true,v2),null);
 });
 
+test("the general welcome takes only the signed model, keeping PDF and CONECTAMOS references intact",async t=>{
+  for(const [brand,model] of [["IPHONE","IPHONE 17 PRO MAX 256 GB"],["PRODUCTO","MODELO 17 PRO MAX 256 GB"]]){
+    const reference=brand+" "+model;
+    const f=await fixture(t,{v3:true,allyCode:"OTRO",brand,model,reference,sealedReference:reference});
+    for(const template of [v3,v5]){
+      const original=await f.load("signed-origination",false,template);
+      assert.equal(original.primary.welcomeVariant.reference,template===v5?model:reference);
+      assert.equal(original.primary.credit.equipment,reference);
+      const proof=await prepareNativeWelcomePlan({...original.primary,consent:original.consent},now,async input=>{
+        assert.equal(input.equipo,reference);
+        return Buffer.from("%PDF-1.7 Synthetic plan\n%%EOF");
+      },template);
+      assert.ok(proof);
+      const fresh=await f.load("signed-origination",true,template);
+      assert.ok(validateNativeWelcomePlanAuthority({...fresh.primary,consent:fresh.consent},proof.authority,now));
+    }
+    f.ally.codigo="CONECTAMOS";
+    const routed=await f.load("signed-origination",true,v5);
+    assert.deepEqual(routed.primary.welcomeVariant,{kind:"conectamos",allyId:9,reference});
+    assert.ok(await prepareNativeWelcomePlan({...routed.primary,consent:routed.consent},now,undefined,conectamos));
+    f.ally.codigo="OTRO";
+    f.credit.equipoModelo="OTRO";
+    assert.equal(await f.load("signed-origination",true,v5),null);
+    f.credit.equipoModelo=null;
+    assert.equal((await f.load("signed-origination",true,v5)).primary.welcomeVariant.reference,undefined);
+    assert.equal((await f.load("signed-origination",true,v3)).primary.welcomeVariant.reference,reference);
+  }
+});
+
 test("worker only recovers active signed WhatsApp candidates without an existing native reservation",async t=>{
   const db=new PGlite();t.after(()=>db.close());
   await db.exec(`CREATE TABLE "Credito"(id int PRIMARY KEY,"clienteTelefono" text,estado text,"deliverableReady" boolean,"pazYSalvoEmitidoAt" timestamp);
@@ -183,6 +213,9 @@ test("V3 worker requires both new template IDs and delegates choice to the autho
   const run=createCreditWelcomePlanRunner({database,env:v3env,list,dispatch:send});
   assert.deepEqual(await run(),{enabled:true,accepted:1,held:0});
   assert.deepEqual(dispatch,[{id:42,template:v3,purpose:"signed-origination"}]);
+  const v5run=createCreditWelcomePlanRunner({database,env:v5env,list,dispatch:send});
+  assert.deepEqual(await v5run(),{enabled:true,accepted:1,held:0});
+  assert.deepEqual(dispatch[1],{id:42,template:v5,purpose:"signed-origination"});
 });
 
 test("V3 refuses caller-selected ally, legacy welcome and old summary origination without touching storage or transport",async()=>{
@@ -190,6 +223,8 @@ test("V3 refuses caller-selected ally, legacy welcome and old summary originatio
   const database={$queryRawUnsafe:fail,$transaction:fail};
   assert.equal(await tryNativeCreditWelcome(42,v3env,fail,database,conectamos,"signed-origination"),"unavailable");
   assert.equal(await tryNativeCreditWelcome(42,v3env,fail,database,v2,"signed-origination"),"unavailable");
+  assert.equal(await tryNativeCreditWelcome(42,v5env,fail,database,v3,"signed-origination"),"unavailable");
+  assert.equal(await tryNativeCreditWelcome(42,v5env,fail,database,conectamos,"signed-origination"),"unavailable");
   const missing={...v3env,WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:undefined};
   assert.equal(await sendDaptaWelcome({creditId:42,phone,name:"Persona de prueba"},{env:missing,fetcher:fail,sendMeta:fail}),"disabled");
   assert.equal(await sendDaptaWelcome({creditId:42,phone,name:"Persona de prueba"},{env:{...v3env,WHATSAPP_AUTOMATIONS_PROVIDER:"dapta"},webhookUrl:"https://api.dapta.ai/example",fetcher:fail}),"disabled");

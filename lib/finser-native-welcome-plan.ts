@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { buildCreditPaymentPlan, type CreditPaymentPlanInput } from "./credit-payment-plan";
 import { addPaymentFrequency } from "./credit-factory";
 import type { CreditPaymentPlanPdfInput } from "./credit-payment-plan-pdf";
-import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V3_TEMPLATE, FINSER_WELCOME_CONECTAMOS_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, isWelcomePlanTemplate, isWelcomePlanSummaryTemplate, isWelcomePlanV3Template, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V5_TEMPLATE, FINSER_WELCOME_CONECTAMOS_TEMPLATE, META_AUTOMATION_SCOPE, isGeneralWelcomeTemplate, isMetaAutomationConfigured, isWelcomePlanTemplate, isWelcomePlanSummaryTemplate, isWelcomePlanV3Template, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 import type { MetaAutomationOptions, MetaAutomationResult } from "./whatsapp-automation-meta";
 import { welcomePermissionButtons } from "./finser-native-welcome-permission";
 
@@ -24,7 +24,7 @@ const bogotaDay=(value:Date)=>new Date(value.getTime()-5*3_600_000).toISOString(
 export type NativeWelcomeVariant = {kind:"general";allyId:number|null;reference?:string;imei?:string} | {kind:"conectamos";allyId:number;reference:string};
 export type NativeWelcomePlanSource = {
   scopeRef:string; exclusiveWelcomeAuthority:true; ownerApprovedAt:string; cutoverAt:string;
-  credit:{id:number;folio:string;displayNumber:string;customerName:string;document:string;phone:string;sede:string;equipment:string;
+  credit:{id:number;folio:string;displayNumber:string;customerName:string;document:string;phone:string;sede:string;equipment:string;signedModel?:string;
     createdAt:string;activatedAt:string;formalizationVerifiedAt:string;contractAcceptedAt:string;pagareAcceptedAt:string;
     state:"ENTREGABLE";deliverableReady:true;origin:"individual-new-origination"};
   contact:{reference:string;creditId:number;phone:string;verifiedAt:string;validUntil:string;verified:true};
@@ -55,8 +55,9 @@ function validWelcomeVariant(source:NativeWelcomePermissionSource,template:Welco
   const variant=source.welcomeVariant;
   if(!variant)return false;
   const positiveId=typeof variant.allyId==="number"&&Number.isSafeInteger(variant.allyId)&&variant.allyId>0;
-  if(template===FINSER_WELCOME_PLAN_V3_TEMPLATE)return variant.kind==="general"&&(variant.allyId===null||positiveId)&&
-    (variant.reference===undefined||validWelcomeEquipmentReference(variant.reference)&&variant.reference===source.credit.equipment)&&
+  if(isGeneralWelcomeTemplate(template))return variant.kind==="general"&&(variant.allyId===null||positiveId)&&
+    (variant.reference===undefined||validWelcomeEquipmentReference(variant.reference)&&
+      variant.reference===(template===FINSER_WELCOME_PLAN_V5_TEMPLATE?source.credit.signedModel:source.credit.equipment))&&
     (variant.imei===undefined||typeof variant.imei==="string"&&/^\d{15}$/.test(variant.imei));
   return variant.kind==="conectamos"&&positiveId&&validWelcomeEquipmentReference(variant.reference)&&variant.reference===source.credit.equipment;
 }
@@ -150,7 +151,7 @@ function summaryBody(source:NativeWelcomePermissionSource,installments:ReturnTyp
   const dates=paymentDatesLabels(plan.frecuenciaPago,installments),firstDue=colombiaDate.format(atNoon(first.fechaVencimiento));
   const initial=pesos.format(cuotaInicial),principal=pesos.format(saldoBaseFinanciado),installment=pesos.format(valorCuota),total=pesos.format(montoCredito);
   const variant=source.welcomeVariant;
-  if(template===FINSER_WELCOME_PLAN_V3_TEMPLATE)return variant?.kind==="general"?[source.credit.customerName,variant.reference??"No disponible",variant.imei??"No disponible",initial,principal,installment,plazo,total,dates.general,firstDue]:null;
+  if(isGeneralWelcomeTemplate(template))return variant?.kind==="general"?[source.credit.customerName,variant.reference??"No disponible",variant.imei??"No disponible",initial,principal,installment,plazo,total,dates.general,firstDue]:null;
   if(template===FINSER_WELCOME_CONECTAMOS_TEMPLATE)return variant?.kind==="conectamos"?[source.credit.customerName,dates.message,firstDue,variant.reference,initial,principal,installment,plazo]:null;
   return [source.credit.customerName,initial,principal,installment,dates.legacy?`${plazo} · Fechas de pago: ${dates.legacy}`:plazo,total,firstDue];
 }

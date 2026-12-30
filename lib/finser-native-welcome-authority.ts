@@ -5,7 +5,7 @@ import { getAucoEvidenceForCredit } from "./auco/evidence";
 import { readInitialAucoCreditDocument } from "./auco/credit-close";
 import { openReceipt, type Row } from "./auco/record";
 import { normalizeColombianMobile } from "./dapta-welcome";
-import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V3_TEMPLATE, FINSER_WELCOME_CONECTAMOS_TEMPLATE, META_AUTOMATION_SCOPE, isMetaAutomationConfigured, isWelcomePlanSummaryTemplate, isWelcomePlanV3Template, selectedWelcomePlanTemplate, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
+import { FINSER_WELCOME_PERMISSION_TEMPLATE, FINSER_WELCOME_PLAN_TEMPLATE, FINSER_WELCOME_PLAN_V2_TEMPLATE, FINSER_WELCOME_PLAN_V5_TEMPLATE, FINSER_WELCOME_CONECTAMOS_TEMPLATE, META_AUTOMATION_SCOPE, isGeneralWelcomeTemplate, isMetaAutomationConfigured, isWelcomePlanSummaryTemplate, isWelcomePlanV3Template, selectedWelcomePlanTemplate, type MetaAutomationEnv, type WelcomePlanTemplate } from "./whatsapp-automation-meta-config";
 import { matchesWelcomePermissionReservation, prepareNativeWelcomePermission, sendNativeWelcomePlan, validateNativeWelcomePermission, validateNativeWelcomePlanAuthority,
   validWelcomeEquipmentReference, type NativeWelcomePermissionSource, type NativeWelcomePlanAuthority, type NativeWelcomePlanSource } from "./finser-native-welcome-plan";
 import { loadVerifiedWelcomePermission } from "./finser-native-welcome-permission";
@@ -28,7 +28,7 @@ type WelcomeDatabase = Pick<typeof import("./prisma").default, "$queryRawUnsafe"
 type Control = { scopeRef: string; pausedAt: Date; revision: string; approval: string };
 type Credit = {
   id: number; folio: string; clienteNombre: string; clienteDocumento: string | null; clienteTipoDocumento: string | null; clienteTelefono: string | null;
-  imei: string; deviceUid: string; referenciaEquipo: string | null; sede: string; allyId: number | null; createdAt: Date;
+  imei: string; deviceUid: string; referenciaEquipo: string | null; equipoModelo: string | null; sede: string; allyId: number | null; createdAt: Date;
   contratoAceptadoAt: Date | null; pagareAceptadoAt: Date | null; estado: string; deliverableReady: boolean;
   contratoSnapshot: unknown; planCapitalVigente: unknown; montoCredito: number; valorCuota: number;
   cuotaInicial:number|null; saldoBaseFinanciado:number|null;
@@ -103,7 +103,7 @@ const normalizedReference = (value: string | null | undefined) => (value ?? "").
 
 /** Route only from Credito's persisted Sede → Aliado relation. The final locked
  * read also protects that Sede and Aliado against concurrent reassignment. */
-async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean): Promise<NonNullable<NativeWelcomePermissionSource["welcomeVariant"]> | null> {
+async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean, template: WelcomePlanTemplate): Promise<NonNullable<NativeWelcomePermissionSource["welcomeVariant"]> | null> {
   const seal = contractSeal(credit)?.snapshot;
   const live = credit.referenciaEquipo, signed = seal?.referenciaEquipo;
   const liveNormalized = normalizedReference(live), signedNormalized = normalizedReference(signed);
@@ -114,14 +114,23 @@ async function loadWelcomeVariant(db: WelcomeDb, credit: Credit, lock: boolean):
   const reference = validWelcomeEquipmentReference(live) && validWelcomeEquipmentReference(signed)
     && ![credit.imei, credit.deviceUid].map(normalizedReference).includes(liveNormalized) ? live : undefined;
   const imei = /^\d{15}$/.test(credit.imei) && credit.imei === credit.deviceUid && credit.imei === seal?.imei ? credit.imei : undefined;
-  const general = { kind: "general", allyId: credit.allyId ?? null, ...(reference ? {reference} : {}), ...(imei ? {imei} : {}) } as const;
-  if (credit.allyId == null) return general;
-  if (!Number.isSafeInteger(credit.allyId) || credit.allyId < 1) return null;
-  const [ally] = await db.$queryRawUnsafe<{ id: number; codigo: string | null; nombre: string }[]>(
-    `SELECT a.id,a.codigo,a.nombre FROM public."Aliado" a WHERE a.id=$1 ${lock ? "FOR SHARE OF a" : ""}`, credit.allyId);
-  if (!ally || ally.id !== credit.allyId) return null;
-  if (normalizedReference(ally.codigo) !== ALIADO_CONECTAMOS.codigo || normalizedReference(ally.nombre) !== ALIADO_CONECTAMOS.nombre || !reference) return general;
-  return { kind: "conectamos", allyId: ally.id, reference };
+  if (credit.allyId != null) {
+    if (!Number.isSafeInteger(credit.allyId) || credit.allyId < 1) return null;
+    const [ally] = await db.$queryRawUnsafe<{ id: number; codigo: string | null; nombre: string }[]>(
+      `SELECT a.id,a.codigo,a.nombre FROM public."Aliado" a WHERE a.id=$1 ${lock ? "FOR SHARE OF a" : ""}`, credit.allyId);
+    if (!ally || ally.id !== credit.allyId) return null;
+    if (normalizedReference(ally.codigo) === ALIADO_CONECTAMOS.codigo && normalizedReference(ally.nombre) === ALIADO_CONECTAMOS.nombre && reference)
+      return { kind: "conectamos", allyId: ally.id, reference };
+  }
+  if (template !== FINSER_WELCOME_PLAN_V5_TEMPLATE)
+    return { kind: "general", allyId: credit.allyId ?? null, ...(reference ? {reference} : {}), ...(imei ? {imei} : {}) };
+  // The factory's referenciaEquipo can include a product prefix. V5 displays
+  // only the model verified against the financing seal, never a parsed prefix.
+  const model = credit.equipoModelo;
+  if (model && seal?.equipoModelo && normalizedReference(model) !== normalizedReference(seal.equipoModelo)) return null;
+  const verified = validWelcomeEquipmentReference(model) && validWelcomeEquipmentReference(seal?.equipoModelo)
+    && ![credit.imei,credit.deviceUid].map(normalizedReference).includes(normalizedReference(model));
+  return { kind: "general", allyId: credit.allyId ?? null, ...(verified ? {reference:model} : {}), ...(imei ? {imei} : {}) };
 }
 
 /** The durable signed checklist is a new canonical contact and servicing proof.
@@ -195,7 +204,7 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
   const owner = await control(db, env, lock);
   if (!owner) return held("control_unavailable");
   const [credit] = await db.$queryRawUnsafe<Credit[]>(`SELECT c.id,c.folio,c."clienteNombre",c."clienteDocumento",c."clienteTipoDocumento",c."clienteTelefono",
-    c.imei,c."deviceUid",c."referenciaEquipo",s.nombre AS sede,s."aliadoId" AS "allyId",c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt",c.estado,c."deliverableReady",
+    c.imei,c."deviceUid",c."referenciaEquipo",c."equipoModelo",s.nombre AS sede,s."aliadoId" AS "allyId",c."createdAt",c."contratoAceptadoAt",c."pagareAceptadoAt",c.estado,c."deliverableReady",
     c."contratoSnapshot",c."planCapitalVigente",c."montoCredito",c."cuotaInicial",c."saldoBaseFinanciado",c."valorCuota",c."plazoMeses",c."frecuenciaPago",c."fechaPrimerPago",c."fechaProximoPago",c."pazYSalvoEmitidoAt",
     coalesce(nullif(btrim(r."numeroCredito"),''),c.folio) AS "visibleNumber" FROM public."Credito" c JOIN public."Sede" s ON s.id=c."sedeId"
     LEFT JOIN public."CreditSadminRegistration" r ON r."creditoId"=c.id AND r."numeroCreditoConfirmado"=true
@@ -204,8 +213,11 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
   if(summary && !welcomeContractTermsMatch(credit))return held("contract_terms_mismatch");
   const withVariant = async (source: SourceObservation | null): Promise<SourceObservation | null> => {
     if (!source || !v3) return source;
-    const welcomeVariant = await loadWelcomeVariant(db,credit,lock);
-    return welcomeVariant ? { ...source, primary: { ...source.primary, welcomeVariant } } : held("contract_terms_mismatch");
+    const welcomeVariant = await loadWelcomeVariant(db,credit,lock,template);
+    if (!welcomeVariant) return held("contract_terms_mismatch");
+    const verifiedCredit = template === FINSER_WELCOME_PLAN_V5_TEMPLATE && welcomeVariant.kind === "general" && welcomeVariant.reference
+      ? { ...source.primary.credit, signedModel:welcomeVariant.reference } : source.primary.credit;
+    return { ...source, primary: { ...source.primary, credit:verifiedCredit, welcomeVariant } };
   };
   const signedAuthorization = await readVerifiedCreditHolderAuthorization(creditId, db);
   if (signedAuthorization) {
@@ -286,10 +298,10 @@ export async function loadNativeWelcomeSource(db: WelcomeDb, creditId: number, n
 type WelcomeResult="unavailable"|"permission_requested"|"accepted"|"failed"|"unknown";
 
 function resolveWelcomeTemplate(source: NativeWelcomePermissionSource, requested: WelcomePlanTemplate): WelcomePlanTemplate | null {
-  if (requested !== FINSER_WELCOME_PLAN_V3_TEMPLATE) return requested;
+  if (!isGeneralWelcomeTemplate(requested)) return requested;
   const variant = source.welcomeVariant;
   return variant?.kind === "conectamos" ? FINSER_WELCOME_CONECTAMOS_TEMPLATE
-    : variant?.kind === "general" ? FINSER_WELCOME_PLAN_V3_TEMPLATE : null;
+    : variant?.kind === "general" ? requested : null;
 }
 
 async function priorPermission(db:WelcomeDb,creditId:number,phone:string){
@@ -349,9 +361,9 @@ export async function tryNativeCreditWelcome(creditId: number, env: MetaAutomati
   if(summary && (env.DAPTA_BIENVENIDA_ENABLED!=="true" || !isMetaAutomationConfigured(env,template)))return "unavailable";
   // In V3 mode only the authority may choose the ally template. Pending
   // historical buttons continue through their exact V2 proof and copy.
-  if (selected === FINSER_WELCOME_PLAN_V3_TEMPLATE
-    && (purpose === "after-permission" ? template !== FINSER_WELCOME_PLAN_V2_TEMPLATE : template !== FINSER_WELCOME_PLAN_V3_TEMPLATE)) return "unavailable";
-  if (v3 && (selected !== FINSER_WELCOME_PLAN_V3_TEMPLATE || template !== FINSER_WELCOME_PLAN_V3_TEMPLATE || purpose === "after-permission")) return "unavailable";
+  if (isGeneralWelcomeTemplate(selected)
+    && (purpose === "after-permission" ? template !== FINSER_WELCOME_PLAN_V2_TEMPLATE : template !== selected)) return "unavailable";
+  if (v3 && (!isGeneralWelcomeTemplate(selected) || template !== selected || purpose === "after-permission")) return "unavailable";
   const db = database ?? (await import("./prisma")).default;
   const get=(port:WelcomeDb,lock=false)=>loadNativeWelcomeSource(port,creditId,new Date(),env,template,lock,onHold,purpose);
   const source = await get(db).catch(() => {onHold?.("source_read_failed");return null});

@@ -11,7 +11,7 @@ const {prepareNativeWelcomePlan,sendNativeWelcomePlan,nativeWelcomePlanPayload,v
 const {welcomeContractTermsMatch}=await jiti.import('../lib/finser-native-welcome-authority.ts')
 const {calculateFrenchAmortization}=await jiti.import('../lib/credit-amortization.ts')
 const {createFinancingTermsSeal}=await jiti.import('../lib/credit-amortization-contract.ts')
-const {FINSER_WELCOME_PLAN_TEMPLATE:v1,FINSER_WELCOME_PLAN_V2_TEMPLATE:v2,FINSER_WELCOME_PLAN_V3_TEMPLATE:v3,FINSER_WELCOME_CONECTAMOS_TEMPLATE:con,
+const {FINSER_WELCOME_PLAN_TEMPLATE:v1,FINSER_WELCOME_PLAN_V2_TEMPLATE:v2,FINSER_WELCOME_PLAN_V3_TEMPLATE:v3,FINSER_WELCOME_PLAN_V5_TEMPLATE:v5,FINSER_WELCOME_CONECTAMOS_TEMPLATE:con,
   META_AUTOMATION_SCOPE,WELCOME_PLAN_CONTENT,FINSER_WELCOME_PLAN_BUTTON}=await jiti.import('../lib/whatsapp-automation-meta-config.ts')
 const at=new Date('2026-12-28T00:50:00.000Z')
 const phone='573000000000'
@@ -130,6 +130,29 @@ test('both V3 layouts use the same canonical plan and operation key with the int
   assert.equal(FINSER_WELCOME_PLAN_BUTTON.text,'APP FINSER PAY');
 });
 
+test('V5 binds the ten parameters to a verified model without a concatenated product',async()=>{
+  const s=source(),reference='IPHONE 17 PRO MAX 256 GB',imei='000000000000001';
+  s.credit.signedModel=reference;
+  s.credit.equipment='IPHONE '+reference;
+  s.welcomeVariant={kind:'general',allyId:1,reference,imei};
+  const proof=await prepareNativeWelcomePlan(s,at,render,v5);
+  assert.ok(proof);
+  const body=[s.credit.customerName,reference,imei,...[0,400000,143850].map(value=>currency.format(value)),
+    '4 cuotas quincenales',currency.format(575300),'Días 02 y 17 de cada mes','2 de enero de 2027'];
+  const input={operationKey:'bienvenida:credito:120',phone,body,template:v5};
+  assert.ok(nativeWelcomePlanPayload(proof,input,at));
+  assert.equal(nativeWelcomePlanPayload(proof,{...input,template:v3},at),null);
+  assert.equal(nativeWelcomePlanPayload(proof,{...input,body:body.map(value=>value===reference?s.credit.equipment:value)},at),null);
+  const text=renderedBody(v5,body);
+  assert.ok(text.includes('▪️ Referencia: *IPHONE 17 PRO MAX 256 GB*'));
+  assert.ok(!text.includes('IPHONE IPHONE'));
+  for(const change of [entry=>delete entry.credit.signedModel,entry=>{entry.welcomeVariant.reference=entry.credit.equipment}]){
+    const altered=structuredClone(s);change(altered);
+    assert.equal(await prepareNativeWelcomePlan(altered,at,render,v5),null);
+    assert.equal(validateNativeWelcomePlanAuthority(altered,proof.authority,at),false);
+  }
+});
+
 test('V3 displays availability honestly, rejects invalid reference and IMEI, and validates routing and consent again',async()=>{
   const base=source();base.welcomeVariant={kind:'general',allyId:2};
   const proof=await prepareNativeWelcomePlan(base,at,render,v3);assert.ok(proof);
@@ -159,7 +182,8 @@ test('historical operation keys block either new layout before source or media w
     WHATSAPP_ATTENTION_ACCESS_TOKEN:'synthetic-test-no-network',WHATSAPP_GRAPH_API_VERSION:'v25.0',WHATSAPP_FINSER_WELCOME_PLAN_ENABLED:'true',
     WHATSAPP_FINSER_WELCOME_PLAN_OWNER_CONFIRMED:'true',WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v3,WHATSAPP_FINSER_WELCOME_PLAN_V3_META_ID:'111111111111111',
     WHATSAPP_FINSER_WELCOME_CONECTAMOS_META_ID:'222222222222222'};
-  for(const template of [v3,con]){
+  for(const template of [v3,con,v5]){
+    if(template===v5)Object.assign(env,{WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE:v5,WHATSAPP_FINSER_WELCOME_PLAN_V5_META_ID:'1848082876428300'});
     let reads=0;
     const result=await sendNativeWelcomePlan(120,{existingReservation:async key=>{reads++;assert.equal(key,'bienvenida:credito:120');return 'existing'},
       loadSource:async()=>assert.fail('read despite prior send'),withAuthoritativeGuard:async()=>assert.fail('network path despite prior send')},{env,template});

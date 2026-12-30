@@ -23,15 +23,16 @@ try {
   // Native welcome templates are installed by a separately pinned release. Only verify their
   // metadata here, never alter its manifest, templates, queue or existing data.
   const welcomeTemplate=process.env.WHATSAPP_FINSER_WELCOME_PLAN_TEMPLATE;
-  if (["finser_bienvenida_plan_v2","finser_bienvenida_plan_v4"].includes(welcomeTemplate)) {
+  if (["finser_bienvenida_plan_v2","finser_bienvenida_plan_v4","finser_bienvenida_plan_v5"].includes(welcomeTemplate)) {
     const { rows: [welcome] } = await client.query(`SELECT EXISTS (
       SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public."WhatsAppAutomationMetaOutbox"')
       AND conname='WhatsAppAutomationMetaOutbox_templateName_check' AND convalidated
       AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v2')>0
       AND strpos(pg_get_constraintdef(oid),'finser_permiso_plan_v1')>0
-      AND ($1::text<>'finser_bienvenida_plan_v4' OR
+      AND ($1::text='finser_bienvenida_plan_v2' OR
         (strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v4')>0
           AND strpos(pg_get_constraintdef(oid),'finser_bienvenida_conectamos_v1')>0))
+      AND ($1::text<>'finser_bienvenida_plan_v5' OR strpos(pg_get_constraintdef(oid),'finser_bienvenida_plan_v5')>0)
     ) AS ready`,[welcomeTemplate]);
     if (!welcome?.ready) throw new Error("CREDIT_HOLDER_AUTH_WELCOME_SCHEMA_INVALID");
   }
