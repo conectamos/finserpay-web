@@ -7,7 +7,7 @@ import {createAudioLabFixture} from './voice-collections-fixture.mjs'
 import {installSaraHistoricalCreditRead} from '../scripts/movil-ai-mfin/sara-natural-conversation.mjs'
 import {installSaraBirthyearAuth,activateSaraBirthyearAuth,verifySaraBirthyearAuth} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
 import {installSaraPayoffContext,verifySaraPayoffContext} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
-import {installSaraDaptaContext,verifySaraDaptaContext,grantSaraDaptaContextRuntime} from '../scripts/movil-ai-mfin/sara-dapta-context.mjs'
+import {installSaraDaptaContext,verifySaraDaptaContext,grantSaraDaptaContextRuntime,upgradeSaraContextIntentEvidence,saraContextGuidance} from '../scripts/movil-ai-mfin/sara-dapta-context.mjs'
 
 const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url))}})
 const {createSaraDaptaContextModel}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
@@ -399,7 +399,9 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
     await verifySaraDaptaContext(f.db,{access:'active'})
     const {installSaraDirectPaymentPhrases}=await import('../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs')
     const [current]=await f.q("SELECT pg_get_functiondef('movil_collections_model.context_sanitize(text)'::regprocedure) AS ddl")
-    const priorVocabulary=current.ddl.replace(",'un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla') THEN token",") THEN token")
+    const previousVocabulary=current.ddl.replace(",'numero','numeros','consignar','consignacion','transferencia','transferencias','bancaria','bancarias','bancario','bancarios','bancolombia','efecty','bre','breb','desbloqueado','desbloquea','desbloquearme','desbloquee','adquirir','venden','interesa') THEN token",") THEN token")
+    const priorVocabulary=previousVocabulary.replace(",'un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla') THEN token",") THEN token")
+    assert.notEqual(previousVocabulary,current.ddl)
     assert.notEqual(priorVocabulary,current.ddl)
     await f.q(priorVocabulary)
     const project=async text=>(await f.q('SELECT movil_collections_model.context_sanitize($1) AS sanitized',[text]))[0].sanitized
@@ -408,6 +410,13 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
     await upgradeSaraContextVocabulary(f.db)
     assert.equal(await project('realizar un pago'),'realizar un pago')
     assert.equal(await project('Mi cédula es 900840001'),'dato omitido')
+    await f.q(previousVocabulary)
+    assert.equal(await project('número de cuenta'),'omitido de cuenta')
+    await upgradeSaraContextVocabulary(f.db)
+    assert.equal(await project('número de cuenta'),'numero de cuenta')
+    assert.equal(await project('número de cuenta 900840001'),'dato omitido')
+    await upgradeSaraContextIntentEvidence(f.db)
+    await upgradeSaraContextIntentEvidence(f.db)
     await installSaraDirectPaymentPhrases(f.db)
     await verifySaraDaptaContext(f.db,{access:'active'})
     await release.verifyVoiceOwnerRetryBoundary(f.db)
@@ -427,6 +436,52 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
       assert.equal(health.read_only,true)
       assert.equal(health.recent_context_attempts>0,true)
     }finally{await f.q('ROLLBACK')}
+  }finally{await f.db.close()}
+})
+
+test('context distinguishes a device unlock from buying a phone and repairs a generic model reply to a public account request',async()=>{
+  const f=await contextFixture()
+  try{
+    const check=async(intent,...utterances)=>{
+      const history=[]
+      for(const utterance of utterances){
+        const [{sanitized}]=await f.q('SELECT movil_collections_model.context_sanitize($1) AS sanitized',[utterance])
+        history.push({role:'user',text:sanitized})
+      }
+      return (await f.q('SELECT movil_collections_model.context_evidence($1,$2::jsonb) AS supported',[intent,JSON.stringify(history)]))[0].supported
+    }
+    for(const intent of ['sales','greeting','unknown','payment-methods','credit-summary','payoff','extension','receipt','human']){
+      assert.equal(await check(intent,'Quiero comprar un celular y pagar mi cuota','Y me puedes desbloquear el celular'),false,intent)
+    }
+    assert.equal(await check('sales','No quiero comprar un celular'),false)
+    assert.equal(await check('sales','Quiero comprar un celular'),true)
+    assert.equal(await check('sales','Me puedes decir el precio del celular'),true)
+    assert.equal(await check('greeting','Buenas','Tardes'),true)
+    assert.equal(await check('payment-methods','Me puedes enviar el número de cuenta'),true)
+    assert.equal(await check('payment-methods','¿Dónde puedo consignar?'),true)
+    assert.equal(await check('unknown','Me puedes enviar el número de cuenta'),false)
+    assert.equal(await check('sales','Quiero comprar un celular','Y numero de cuenta'),false)
+    assert.equal(await check('payment-methods','Fecha de pago'),false)
+    assert.equal(await check('credit-summary','Fecha de pago'),true)
+    assert.equal(await check('credit-summary','¿Cuál es la fecha de pago de mi cuota?'),true)
+    assert.equal(await check('credit-summary','Quiero liquidar mi deuda'),false)
+    assert.equal(await check('payoff','Quiero liquidar mi deuda'),true)
+
+    const before=await f.protectedCounts()
+    const blocked=await f.chat(),device=await blocked.input('Y me puedes desbloquear el celular')
+    const deviceRow=await f.candidate(device)
+    assert.equal(deviceRow.action_kind,'clarification')
+    assert.equal(await f.model({intent:'sales',reply:null}).prepare(owner,deviceRow),false)
+    assert.notEqual((await f.candidate(device)).reply_text,saraContextGuidance.sales)
+    const payer=await f.chat(),request=await payer.input('Me puedes enviar el número de cuenta')
+    const row=await f.candidate(request)
+    assert.equal(row.action_kind,'clarification')
+    assert.equal(await f.model({intent:'unknown',reply:'Claro, cuéntame.'}).prepare(owner,row),true)
+    assert.match(f.captured.at(-1).messages.at(-1).text,/numero de cuenta/)
+    assert.equal((await f.candidate(request)).action_kind,'payment-help')
+    await f.send(request,'payment-help',saraContextGuidance['payment-methods'])
+    assert.deepEqual(await f.protectedCounts(),before)
+    await verifySaraDaptaContext(f.db,{access:'active'})
   }finally{await f.db.close()}
 })
 

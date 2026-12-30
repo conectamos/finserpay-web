@@ -628,6 +628,10 @@ export async function upgradeSaraDaptaContext(env=process.env){
     await context.upgradeSaraContextVocabulary(db);
     await payoff.upgradeSaraPayoffContextBindings(db);
     await context.upgradeSaraContextBindings(db);
+    await context.upgradeSaraContextIntentEvidence(db);
+    if(activate){
+     await (await import('./sara-payment-link-context.mjs')).upgradeSaraNativeConversation(db);
+    }
     await verifyVoiceOwnerRetryBoundary(db);
     await retry.verifyRetrySchema(db);
     await economic.verifySaraDaptaModel(db,{access:'active'});

@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {verifySaraBirthyearAuth,saraMenuCopy} from './sara-birthyear-auth.mjs'
+import {payment} from './sara-public-info.mjs'
 
 const identity='movil_collections_identity'
 const live='movil_collections_live'
@@ -29,6 +30,11 @@ const request='^('+greeting+' )?('+courtesy+' )?'+
   '(el |un |mi )?'+linkWord+' para pagar (el |mi )?credito)( '+courtesy+')?( (muchas )?gracias)?$'
 const hello='^('+greeting+'( (como esta(s|n)?|que tal|como le va))?|que tal|hola necesito ayuda|necesito ayuda|me puedes ayudar|me ayudas|tengo una duda|una pregunta)$'
 const filler='^(muchas gracias|gracias|mil gracias|muchas gracias sara|gracias sara|'+courtesy+')$'
+const account='^('+greeting+' )?('+courtesy+' )?'+
+  '(('+sender+'('+send+')|quiero|quisiera|necesito|solicito|deseo|me gustaria|me ayuda(s|n)? con|cual es) ('+courtesy+' )?)?'+
+  '((el |un )?numero de (la )?cuenta( bancaria)?|(la |una )?cuenta bancaria)( para (pagar( la cuota| mi cuota)?|hacer (el |un )?pago|transferir))?( '+courtesy+')?( (muchas )?gracias)?$'
+const accountPayment='medios de pago'
+const splitGreeting='^(tardes|dias|noches)$'
 const normalize=raw=>`trim(regexp_replace(translate(lower(coalesce(${raw},'')),'áéíóúüÁÉÍÓÚÜ','aeiouuaeiouu'),'[[:space:]¿?¡!,.;:]+',' ','g'))`
 const polite=(raw,phrase)=>`(${phrase}~${quote(filler)} OR trim(${raw})~'^[.]{1,3}$')`
 
@@ -177,6 +183,43 @@ const edits=[
  ]],
 ]
 
+// Extend the installed payment-turn parser without changing its signed
+// conversation binding, the existing prompt budget or identity predicates.
+// An account number is a public payment-method query. A split greeting is
+// meaningful only directly after the first half in the same conversation.
+const greetingFragment='greeting_fragment boolean:=false;'
+const paymentNewBody=replaceAllExact(paymentBody,[
+  ['phrase text; route text; anchor_at timestamptz;','phrase text; route text; anchor_at timestamptz; '+greetingFragment],
+  [`IF phrase~${quote(request)} THEN route:=${quote(nextPayment)};\n   ELSIF phrase~${quote(hello)} THEN route:='?';`,
+   `IF phrase~${quote(request)} THEN route:=${quote(nextPayment)};\n   ELSIF phrase~${quote(account)} THEN route:=${quote(accountPayment)};\n   ELSIF phrase~${quote(hello)} THEN route:='?';\n   ELSIF phrase~${quote(splitGreeting)} THEN greeting_fragment:=true;`],
+  ["AND t.proof_digest=proof AND t.action_kind='request-document' AND t.source_digest IS NULL AND t.document_digest IS NULL",
+   `AND t.proof_digest=proof AND (t.action_kind='request-document' OR (t.action_kind='payment-help' AND o.text=${quote(payment)})\n             OR (greeting_fragment AND t.action_kind='clarification' AND o.text=${quote(saraMenuCopy.menu)}))\n           AND t.source_digest IS NULL AND t.document_digest IS NULL`],
+  [`     IF phrase~${quote(request)} THEN route:=${quote(nextPayment)};\n     ELSIF phrase~${quote(hello)} THEN route:='?';`,
+   `     IF greeting_fragment THEN\n       IF phrase NOT IN ('buenas','buen dia','buenos dias') THEN RETURN NULL; END IF;\n       route:='?';\n     ELSIF phrase~${quote(request)} THEN route:=${quote(nextPayment)};\n     ELSIF phrase~${quote(account)} THEN route:=${quote(accountPayment)};\n     ELSIF phrase~${quote(hello)} THEN route:='?';`],
+  [`IF route IS NULL OR NOT (CASE WHEN route='?' THEN ${quote(saraGreetingDocument)} ELSE ${quote(saraMenuCopy.prompt)} END=ALL(copies))`,
+   `IF route IS NULL OR NOT (CASE WHEN route='?' AND greeting_fragment THEN NOT EXISTS(SELECT FROM unnest(copies) item WHERE item NOT IN (${quote(saraGreetingDocument)},${quote(saraMenuCopy.menu)}))\n      ELSE (CASE WHEN route='?' THEN ${quote(saraGreetingDocument)} WHEN route=${quote(accountPayment)} THEN ${quote(payment)} ELSE ${quote(saraMenuCopy.prompt)} END=ALL(copies)) END)`],
+  ["prompt_id:=CASE WHEN cardinality(prompts)=1 AND trim(raw)~'^([.]{1,3}|[¿?]{1,2})$' THEN NULL ELSE prompts[1] END;",
+   `prompt_id:=CASE WHEN cardinality(prompts)=1 AND route<>${quote(accountPayment)} AND NOT greeting_fragment AND trim(raw)~'^([.]{1,3}|[¿?]{1,2})$' THEN NULL ELSE prompts[1] END;`],
+])
+const oldNativePolicy=edits[0][1].find(([before])=>before.startsWith('CROSS JOIN LATERAL movil_collections_live.policy'))[1]
+const newNativePolicy=replaceAllExact(oldNativePolicy,[[`WHEN payment_turn.info->>'query'='?' THEN 'hola'`,`WHEN payment_turn.info->>'query'=${quote(accountPayment)} THEN ${quote(accountPayment)}\n  WHEN payment_turn.info->>'query'='?' THEN 'hola'`]])
+
+const documentLabel='^(([0-9]{5,15})[[:blank:]]*(cc|c[eé]dula)[[:blank:]]*|(?:cc|c[eé]dula)[[:blank:]]*:?[[:blank:]]*([0-9]{5,15}))$'
+const deviceRequest='^((hola|buenos dias|buenas tardes|buenas noches) )?(y )?(por favor )?(((me |nos )?(puede(s|n)?|podria(s|n)?|puedo) )?(desbloquear(me|nos)?|ayudar(me|nos)? (a|con el) desbloqueo de)|como (puedo|hago para) desbloquear|quiero desbloquear|necesito desbloquear) (mi |el |nuestro )?(celular|telefono|equipo|dispositivo)( por favor)?$'
+const normalizeDevice="trim(regexp_replace(translate(lower(coalesce(raw,'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))"
+const supportSignature=live+'.support_intent(text)'
+const documentSignature=identity+'.sara_document_text(text)'
+const deviceSignature=live+'.device_state_question(text)'
+const policySignature=live+'.policy(text,jsonb)'
+
+function replaceAllExact(body,changes){
+  for(const [before,after,count=1] of changes){
+    if(body.split(before).length!==count+1||body.includes(after))throw Error('Unexpected Sara native conversation baseline')
+    body=body.replaceAll(before,()=>after)
+  }
+  return body
+}
+
 async function definition(db,signature){
   const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text AS owner,p.proacl::text AS acl,
     p.proconfig::text AS config,p.provolatile AS volatility,p.prosecdef AS definer,p.prorows AS estimate,p.procost AS cost,
@@ -207,10 +250,11 @@ export async function upgradeSaraPaymentLinkContext(db){
   const expected=current.functions[native]?.sha
   if(rows.length!==1||rows[0].native_sha!==expected||rows[0].function_sha!==expected)throw Error('Sara payment voice manifest mismatch')
   const plan=[]
+  const upgraded=installed&&(await definition(db,turnSignature)).body===paymentNewBody
   for(const [signature,changes] of edits){
     const prior=await definition(db,signature)
     if(installed){
-      if(!changes.every(([,after,count=1])=>prior.body.split(after).length===count+1))
+      if(!changes.every(([,after,count=1])=>prior.body.split(upgraded&&signature===native&&after===oldNativePolicy?newNativePolicy:after).length===count+1))
         throw Error('Partial Sara payment link migration: '+signature)
     }else{
       if(prior.ddl.split(prior.body).length!==2)throw Error('Unexpected Sara payment function DDL')
@@ -218,7 +262,7 @@ export async function upgradeSaraPaymentLinkContext(db){
     }
   }
   if(installed){
-    if((await definition(db,turnSignature)).body!==paymentBody)throw Error('Sara payment helper mismatch')
+    if(!upgraded&&(await definition(db,turnSignature)).body!==paymentBody)throw Error('Sara payment helper mismatch')
     return true
   }
   await db.query(`CREATE FUNCTION ${turn}(s text,rev text,proof text,inbound uuid,raw text) RETURNS jsonb
@@ -245,6 +289,66 @@ export async function upgradeSaraPaymentLinkContext(db){
         throw Error('Sara payment context audio manifest mismatch')
       if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
         throw Error('Sara payment context owner retry manifest mismatch')
+    }
+  }
+  return verifySaraBirthyearAuth(db,{access:'active'})
+}
+
+/** Versioned post-birthyear repair: use current signed context and public
+ * payment copy, never Dapta, for the native cases. No permission or data
+ * changes; every existing owner, ACL, signature and manifest is preserved. */
+export async function upgradeSaraNativeConversation(db){
+  const existing=await db.query(`SELECT to_regprocedure($1) IS NOT NULL AS present`,[turnSignature])
+  if(existing.rows[0]?.present!==true)throw Error('Missing installed Sara payment-turn prerequisite')
+  await upgradeSaraPaymentLinkContext(db)
+  const current=await definition(db,turnSignature)
+  const upgraded=current.body===paymentNewBody
+  if(!upgraded&&current.body!==paymentBody)throw Error('Unknown Sara native conversation helper')
+  const documentBefore="WHEN text~'^[0-9]{5,15}$' THEN text"
+  const documentAfter=documentBefore+`\n    WHEN text~*${quote(documentLabel)} THEN (regexp_match(text,'([0-9]{5,15})'))[1]`
+  const deviceBefore='SELECT '+normalizeDevice+' ~ '
+  const deviceAfter='SELECT '+normalizeDevice+' ~ '+quote(deviceRequest)+' OR '+normalizeDevice+' ~ '
+  const supportBefore='SELECT CASE WHEN '
+  const supportAfter=supportBefore+`message~${quote(deviceRequest)} THEN 'balance' WHEN `
+  const policyKind="WHEN movil_collections_live.support_intent(raw) IS NOT NULL THEN 'request-document'"
+  const policyText="WHEN movil_collections_live.support_intent(raw) IS NOT NULL THEN 'Claro, compárteme tu número de cédula para revisar tu crédito.'"
+  const changes=[
+    [turnSignature,[[paymentBody,paymentNewBody]]],
+    [native,[[oldNativePolicy,newNativePolicy]]],
+    [documentSignature,[[documentBefore,documentAfter]]],
+    [deviceSignature,[[deviceBefore,deviceAfter]]],
+    [supportSignature,[[supportBefore,supportAfter]]],
+    [policySignature,[[policyKind,`WHEN message~${quote(account)} THEN 'payment-help' ${policyKind}`],
+      [policyText,`WHEN message~${quote(account)} THEN ${quote(payment)} ${policyText}`]]],
+  ]
+  const plan=[]
+  for(const [signature,patches] of changes){
+    const before=signature===turnSignature?current:await definition(db,signature)
+    if(upgraded){
+      if(!patches.every(([,after])=>before.body.split(after).length===2))throw Error('Partial Sara native conversation upgrade: '+signature)
+    }else{
+      if(before.ddl.split(before.body).length!==2)throw Error('Unexpected Sara native conversation DDL')
+      plan.push({signature,before,body:replaceAllExact(before.body,patches)})
+    }
+  }
+  if(upgraded)return true
+  // The existing manifest guards attest the two changed managed functions.
+  // The other four helpers are existing owner functions with unchanged ACLs.
+  for(const {signature,before,body} of plan){
+    await db.query(before.ddl.replace(before.body,()=>body))
+    const after=await definition(db,signature)
+    if(after.body!==body||JSON.stringify(after.authority)!==JSON.stringify(before.authority))throw Error('Sara native conversation authority changed')
+    if(signature===turnSignature||signature===native){
+      const hashes=[hash(body),hash(before.body)]
+      if((await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+        WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[signature,...hashes])).rows.length!==1)
+        throw Error('Sara native conversation birth manifest mismatch')
+      if(signature===native){
+        if((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1)
+          throw Error('Sara native conversation audio manifest mismatch')
+        if((await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
+          throw Error('Sara native conversation retry manifest mismatch')
+      }
     }
   }
   return verifySaraBirthyearAuth(db,{access:'active'})

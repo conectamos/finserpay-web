@@ -91,7 +91,7 @@ const previousMessagesBody=`
 
 // A proposal must have a topic supported by the conversation, not just by the
 // provider. Recent explicit follow-ups may refer to a previous user's topic.
-const evidenceBody=`
+const legacyEvidenceBody=`
  WITH last_user AS (SELECT coalesce(history->(-1)->>'text','') AS text),
  available AS (SELECT CASE WHEN l.text~'^(si|claro|entonces|y|bueno|ok|vale)( [a-z ]{0,35})?$' OR l.text~'^(como|que) (seguimos|hacemos|podemos hacer)$'
    THEN coalesce((SELECT string_agg(m->>'text',' ') FROM jsonb_array_elements(history) m WHERE m->>'role'='user'),'') ELSE l.text END AS text,l.text AS latest FROM last_user l)
@@ -105,6 +105,36 @@ const evidenceBody=`
   WHEN wanted='sales' THEN text~'(^| )(comprar|compra|celular|equipo|telefono|modelo|precio|precios)( |$)'
   WHEN wanted='human' THEN text~'(^| )(asesor|persona|humano|humana|representante)( |$)' ELSE false END FROM available
 `
+// A bare device noun is not evidence of a sale. Confirm purchase/price
+// language and give device lock/unlock the native support path. Account
+// details requested here are only the existing public payment channels.
+const deviceEvidence='(^| )(bloque[a-z]*|desbloque[a-z]*)( |$)'
+const accountEvidence='(^| )(numero (de (la )?)?cuenta|cuenta bancaria|datos (bancarios|de (la )?cuenta))( |$)'
+const greetingEvidence='^(hola )?(hola|buenas|buenos|buenos dias|buen dia|dias|buenas tardes|tardes|buenas noches|noches|saludos|como estas|como esta|que tal)( (hola|como estas|como esta|que tal|todo bien|gracias))*$'
+const explicitPayment='(^| )(como (puedo |hago para )?pagar|donde (puedo )?pagar|medios de pago|formas de pago|cuenta para (pagar|consignar))( |$)'
+const explicitCredit='(^| )(cuanto(s|as)? (debo|me faltan|me queda[n]?|tengo pendiente)|cuantas cuotas|(consultar|saber|ver) (mi |el )?saldo|saldo (pendiente|de mi credito|de mi deuda)|fecha (de pago|de vencimiento)|valor de (mi |la )?cuota|estado (de mora|de mi credito))( |$)'
+const explicitPayoff='(^| )((liquidar|cancelar|saldar) (mi |la |el )?(deuda|credito|saldo)|(liquidacion|cancelacion) anticipada)( |$)'
+const latestText="coalesce(history->(-1)->>'text','')"
+const explicitIntent=latest=>`CASE WHEN ${latest}~${q(accountEvidence)} OR ${latest}~${q(explicitPayment)} THEN 'payment-methods'
+   WHEN ${latest}~${q(explicitPayoff)} THEN 'payoff'
+   WHEN ${latest}~${q(explicitCredit)} THEN 'credit-summary' END`
+const modelFallbackIntent=`CASE WHEN ${latestText}!~${q(deviceEvidence)} THEN ${explicitIntent(latestText)} END`
+const evidenceBody=exactly(exactly(exactly(exactly(exactly(legacyEvidenceBody,
+  "WHEN wanted IN ('greeting','unknown') THEN true",
+  `WHEN latest~${q(deviceEvidence)} THEN false
+  WHEN wanted IS DISTINCT FROM coalesce(${explicitIntent('latest')},wanted) THEN false
+  WHEN wanted='greeting' THEN latest~${q(greetingEvidence)}
+  WHEN wanted='unknown' THEN true`),
+  "WHEN wanted='payment-methods' THEN text~'(^| )(pago|pagos|pagar|medios|transferencia|banco|canales)( |$)'",
+  `WHEN wanted='payment-methods' THEN text~'(^| )(pago|pagos|pagar|medios|transferir|transferencia|transferencias|banco|canales|consignar|consignacion|bancolombia|efecty|breb|bre)( |$)' OR text~${q(accountEvidence)}`),
+  "WHEN wanted='credit-summary' THEN text~'(^| )(saldo|credito|deuda|cuota|cuotas|vencimiento|vencidas|mora|abono|abonos|pendiente|pendientes|debo|faltan|faltante)( |$)'",
+  `WHEN wanted='credit-summary' THEN text~'(^| )(saldo|credito|deuda|cuota|cuotas|vencimiento|vencidas|mora|abono|abonos|pendiente|pendientes|debo|faltan|faltante)( |$)' OR latest~${q(explicitCredit)}`),
+  "WHEN wanted='payoff' THEN text~'(^| )(liquidar|liquidacion|cancelar|cancelacion|capital|total)( |$)'",
+  "WHEN wanted='payoff' THEN text~'(^| )(liquidar|liquidacion|cancelar|cancelacion|saldar|capital|total)( |$)'"),
+  "WHEN wanted='sales' THEN text~'(^| )(comprar|compra|celular|equipo|telefono|modelo|precio|precios)( |$)'",
+  `WHEN wanted='sales' THEN latest!~${q(deviceEvidence)} AND text!~${q(deviceEvidence)} AND latest!~${q(accountEvidence)}
+    AND text~'(^| )(comprar|compra|cotizar|cotizacion|busco|buscando|adquirir|precio|precios|cuesta|vale|venden)( |$)'
+    AND text~'(^| )(celular|equipo|telefono|modelo|precio|precios)( |$)'`)
 const canonicalBody=`SELECT CASE wanted ${Object.entries(saraContextGuidance).map(([intent,copy])=>`WHEN ${q(intent)} THEN ${q(copy)}`).join(' ')} END`
 
 const intentList=intents.map(q).join(',')
@@ -138,7 +168,7 @@ const admitBody=`
   RETURN QUERY SELECT reservation,history;
  END `
 
-const settleBody=`
+const legacySettleBody=`
  DECLARE a record;row_now record;loc uuid;history jsonb;selected text;
  BEGIN
   IF (${mode}) IS DISTINCT FROM true THEN RETURN false; END IF;
@@ -184,6 +214,27 @@ const chooseBody=`
       AND t.source_digest IS NULL AND t.document_digest IS NULL AND o.text=x.reply_text AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI')))
  LIMIT 1
 `
+
+// An otherwise eligible generic turn still gets a useful, fixed public next
+// step when the model mistakes a clear request for social conversation. The
+// chosen intent is sealed and rechecked by context_choose just like any model
+// classification. This never creates a protected reply or authorizes access.
+const settleBody=exactly(exactly(exactly(legacySettleBody,
+  'loc uuid;history jsonb;selected text;', 'loc uuid;history jsonb;selected text;selected_intent text;'),
+  `IF history IS NOT NULL AND ${contextHash('history')}=split_part(a.descriptor,':',3) AND ${evidence}(proposed_intent,history) THEN
+       IF proposed_intent IN ('greeting','unknown') AND ${store}.dapta_is_social_copy(proposed_reply) THEN selected:=proposed_reply;
+       ELSIF row_now.action_kind='clarification' AND proposed_reply IS NULL AND proposed_intent NOT IN ('greeting','unknown') THEN selected:=${canonical}(proposed_intent); END IF;`,
+  `IF history IS NOT NULL AND ${contextHash('history')}=split_part(a.descriptor,':',3) THEN
+       selected_intent:=proposed_intent;
+       IF row_now.action_kind='clarification' AND proposed_intent IN ('greeting','unknown') AND ${store}.dapta_is_social_copy(proposed_reply) THEN
+        selected_intent:=coalesce(${modelFallbackIntent},proposed_intent);
+       END IF;
+       IF ${evidence}(selected_intent,history) THEN
+        IF selected_intent IN ('greeting','unknown') AND ${store}.dapta_is_social_copy(proposed_reply) THEN selected:=proposed_reply;
+        ELSIF row_now.action_kind='clarification' AND (proposed_reply IS NULL OR selected_intent<>proposed_intent) AND selected_intent NOT IN ('greeting','unknown') THEN selected:=${canonical}(selected_intent); END IF;
+       END IF;`),
+  "ELSE 'context_v1:'||proposed_intent||':'||split_part(a.descriptor,':',3) END,",
+  "ELSE 'context_v1:'||selected_intent||':'||split_part(a.descriptor,':',3) END,")
 
 // This prior identifies a public question already delivered by Sara. It
 // carries only the topic, never an authorization grant or a customer value.
@@ -351,15 +402,42 @@ export async function verifySaraDaptaContext(db,{access='either'}={}){
 
 // Advance only the exact initial filter. The prior schema is otherwise left
 // unchanged. The release verifies all function bodies and privileges again.
-export async function upgradeSaraContextVocabulary(db){
- const signature=sanitize+'(text)'
- if(!await installedCount(db))return
+async function upgradePrivateContextFunction(db,signature,priorBodies,nextBody){
+ const count=await installedCount(db)
+ if(!count)return
+ if(count!==definitions.length)throw Error('Sara contextual SQL partially installed')
  const current=await definition(db,signature)
- if(current.body===sanitizeBody)return
+ const {rows:[acl]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,
+   NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner) AS private
+   FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,[signature])
+ if(!acl?.owned||!acl.private||current.authority.definer||current.authority.volatility!=='i'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Sara contextual SQL permissions drift')
+ if(current.body===nextBody)return
+ if(!priorBodies.includes(current.body))throw Error('Unknown Sara contextual SQL baseline')
+ await patch(db,signature,body=>exactly(body,current.body,nextBody))
+}
+
+export async function upgradeSaraContextVocabulary(db){
  const additions=['un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla']
- const legacy=exactly(sanitizeBody,','+additions.map(q).join(',')+') THEN token',') THEN token')
- if(current.body!==legacy||current.authority.definer||current.authority.config!=='{search_path=pg_catalog}')throw Error('Unknown contextual vocabulary')
- await patch(db,signature,body=>exactly(body,legacy,sanitizeBody))
+ const publicSupportWords=['numero','numeros','consignar','consignacion','transferencia','transferencias','bancaria','bancarias','bancario','bancarios','bancolombia','efecty','bre','breb','desbloqueado','desbloquea','desbloquearme','desbloquee','adquirir','venden','interesa']
+ const previous=exactly(sanitizeBody,','+publicSupportWords.map(q).join(',')+') THEN token',') THEN token')
+ const initial=exactly(previous,','+additions.map(q).join(',')+') THEN token',') THEN token')
+ await upgradePrivateContextFunction(db,sanitize+'(text)',[initial,previous],sanitizeBody)
+}
+
+export async function upgradeSaraContextIntentEvidence(db){
+ await upgradePrivateContextFunction(db,evidence+'(text,jsonb)',[legacyEvidenceBody],evidenceBody)
+ const count=await installedCount(db)
+ if(!count)return
+ if(count!==definitions.length)throw Error('Sara contextual SQL partially installed')
+ const current=await definition(db,settle)
+ if(current.body===settleBody)return
+ if(current.body!==legacySettleBody||!current.authority.definer||current.authority.volatility!=='v'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Unknown Sara contextual settlement baseline')
+ const {rows:[acl]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,
+   NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner
+     AND (a.grantee<>to_regrole($2) OR a.is_grantable OR a.privilege_type<>'EXECUTE')) AS exact
+   FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,[settle,worker])
+ if(!acl?.owned||!acl.exact)throw Error('Sara contextual SQL permissions drift')
+ await patch(db,settle,body=>exactly(body,legacySettleBody,settleBody))
 }
 
 export async function upgradeSaraContextBindings(db){

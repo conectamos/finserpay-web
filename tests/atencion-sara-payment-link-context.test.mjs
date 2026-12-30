@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {saraGreetingDocument,upgradeSaraPaymentLinkContext} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
+import {saraGreetingDocument,upgradeSaraPaymentLinkContext,upgradeSaraNativeConversation} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
+import {payment} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
 import {registerHooks} from 'node:module'
 import {readFileSync} from 'node:fs'
 import * as birth from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
@@ -70,6 +71,22 @@ test('Sara retains a verified request for payment across courtesy, punctuation a
     assert.deepEqual(first.authority,before.authority)
     await release()
     assert.deepEqual(await definition(),first)
+    const nativeUpgrade=async()=>{
+      await f.q('BEGIN')
+      try{
+        await upgradeSaraNativeConversation(f.db)
+        await birth.verifySaraBirthyearAuth(f.db,{access:'active'})
+        await verifySaraPayoffContext(f.db)
+        await verifySaraDaptaContext(f.db,{access:'active'})
+        await verifyVoiceOwnerRetryBoundary(f.db)
+        await f.q('COMMIT')
+      }catch(error){await f.q('ROLLBACK');throw error}
+    }
+    await nativeUpgrade()
+    const repaired=await definition()
+    assert.deepEqual(repaired.authority,first.authority)
+    await nativeUpgrade()
+    assert.deepEqual(await definition(),repaired)
     await renew()
     await f.q('BEGIN')
     try{
@@ -176,6 +193,34 @@ test('Sara retains a verified request for payment across courtesy, punctuation a
     assert.notEqual((await f.candidate(await unrelated.input('.','wamid.incorrect')))?.reply_text,prompt)
     await unrelated.input('No enviar mensajes')
     assert.notEqual((await account('.',unrelated))?.reply_text,prompt)
+    const conversational=await f.chat()
+    const firstGreeting=await conversational.input('Buenas')
+    const secondGreeting=await conversational.input('Tardes')
+    assert.equal(await f.candidate(firstGreeting),undefined)
+    await f.send(secondGreeting,'request-document',saraGreetingDocument)
+    const splitAnswered=await f.chat()
+    await f.send(await splitAnswered.input('Buenas'),'request-document',saraGreetingDocument)
+    assert.equal(await f.candidate(await splitAnswered.input('Tardes')),undefined)
+    const splitPayment=await f.chat()
+    const accountFirst=await splitPayment.input('Me puedes enviar. El número de cuenta')
+    const accountThanks=await splitPayment.input('Gracias')
+    assert.equal(await f.candidate(accountFirst),undefined)
+    await f.send(accountThanks,'payment-help',payment)
+    assert.equal(await f.candidate(await splitPayment.input('Muchas gracias')),undefined)
+    const directAccount=await f.chat()
+    await f.send(await directAccount.input('Me puedes enviar el número de cuenta'),'payment-help',payment)
+    const device=await f.chat()
+    const deviceQuestion='Y me puedes desbloquear el celular'
+    const unlock=await device.input(deviceQuestion)
+    assert.equal((await f.candidate(unlock))?.action_kind,'request-document')
+    await f.send(unlock,'request-document',(await f.candidate(unlock)).reply_text)
+    const labeled=await device.input(document+'cc')
+    assert.equal(await f.bundle(labeled),null)
+    const [parsed]=await f.q('SELECT movil_collections_identity.sara_document_text($1) AS document',[document+'cc'])
+    assert.equal(parsed.document,document)
+    for(const body of ['cc 1','imei '+document,'no '+document+'cc',document+'cc 123456','pagar '+document+'cc']){
+      assert.equal((await f.q('SELECT movil_collections_identity.sara_document_text($1) AS document',[body]))[0].document,null,body)
+    }
     assert.equal((await f.attempts()).length,0)
   }finally{await f.db.close()}
 })
