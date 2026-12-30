@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {registerHooks} from 'node:module'
 import {readFileSync} from 'node:fs'
+import {execFileSync} from 'node:child_process'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 
@@ -11,6 +12,14 @@ const fixture=url('tests/voice-collections-fixture.mjs')
 const sourceFixture=url('tests/sara-dapta-context-integration.test.mjs')
 const suite=url('tests/sara-dapta-resident-native.test.mjs')
 const registered=[]
+// Optional lab-only reproduction against the exact prior public-context SQL.
+// Running the regular test never selects older source.
+const baselineSource=process.argv.includes('--baseline-context')?new Map([
+  'scripts/movil-ai-mfin/sara-dapta-context.mjs',
+  'scripts/movil-ai-mfin/sara-payoff-context.mjs',
+  'scripts/movil-ai-mfin/sara-dapta-context-health.mjs',
+  'scripts/movil-ai-mfin/install-collections-live.mjs'
+].map(file=>[url(file),execFileSync('git',['show','a45d72102ae9f57c9882956178502d454d9372f4:'+file],{cwd:root,encoding:'utf8'})])):new Map()
 const roles=['movil_collections_live_worker','movil_collections_identity_reader']
 const passwords=Object.fromEntries(roles.map((role,index)=>[role,Buffer.alloc(32,10+index).toString('base64url')]))
 globalThis.__residentTestRegister=(label,options,run)=>registered.push({label,options,run})
@@ -20,6 +29,7 @@ function once(value,find,replacement){
 }
 registerHooks({load(location,context,next){
   const loaded=next(location,context)
+  if(baselineSource.has(location))return {...loaded,source:baselineSource.get(location)}
   if(location===installer){
     const source=readFileSync(new URL(location),'utf8')
     const start=source.indexOf('  const identityTest='),end=source.indexOf(' }finally{await admin?.end()')

@@ -40,7 +40,7 @@ const bareInBurst=alias=>`(${bareImei(alias+'.text')} AND EXISTS(SELECT FROM pub
    AND (answer."sentAt",answer.id)>(previous."sentAt",previous.id) AND (answer."sentAt",answer.id)<(${alias}."sentAt",${alias}.id))))`
 const signed=alias=>`${alias}."metaWamid"~'^wamid\\.[A-Za-z0-9_+/=.-]+$' AND ${alias}."externalId"='meta:'||${alias}."metaWamid" AND (${alias}.attachment IS NULL OR ${alias}.attachment='null'::jsonb)`
 
-const contextBody=`
+const legacyContextBody=`
  WITH bound AS (
    SELECT m.*,a.phone_number_id,a.waba_id,b."contactId" AS contact
    FROM ${live}.authorized(s,rev,proof) a JOIN public."AttentionMessage" m ON m.id=inbound AND m.direction='inbound'
@@ -79,6 +79,19 @@ const contextBody=`
     ELSE ${quote(saraPayoffGuidance.followUp)} END
  FROM pending m WHERE NOT ${directPayoff('m.text')} AND (${explicitImei('m.text')} OR ${bareInBurst('m')} OR ${follow('m.text')})
 `
+const legacyBindingGuard=`AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" conflict WHERE (conflict."conversationId"=c.id OR (conflict."phoneNumberId"=a.phone_number_id AND conflict."contactId"=b."contactId"))
+         AND (conflict."conversationId"<>c.id OR conflict."phoneNumberId"<>a.phone_number_id OR conflict."wabaId"<>a.waba_id OR conflict."contactId"<>b."contactId"))`
+// Meta's signed importer can retain a phone and a co-accredited BSUID for
+// the same chat. Only that exact same-scope alias type is compatible with
+// the existing canonical Colombian phone; neither alias grants credit access.
+const bindingGuard=`AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" conflict WHERE conflict."conversationId"=c.id
+         AND (conflict."phoneNumberId"<>a.phone_number_id OR conflict."wabaId"<>a.waba_id
+           OR (conflict."contactId"<>b."contactId" AND conflict."contactId"!~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')))
+      AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" own_alias JOIN public."AttentionMetaBinding" other_alias
+         ON other_alias."phoneNumberId"=own_alias."phoneNumberId" AND other_alias."contactId"=own_alias."contactId"
+         WHERE own_alias."conversationId"=c.id AND own_alias."phoneNumberId"=a.phone_number_id AND own_alias."wabaId"=a.waba_id
+           AND other_alias."conversationId"<>c.id)`
+const contextBody=exactly(legacyContextBody,legacyBindingGuard,bindingGuard)
 // Only the exact delivered native document prompt can carry the topic into a
 // later document turn. This helper provides no authorization or identifiers.
 const requestBody=`
@@ -115,6 +128,15 @@ async function patch(db,signature,transform){
   const next=await definition(db,signature)
   if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara payoff authority changed')
   return {signature,prior,next}
+}
+export async function upgradeSaraPayoffContextBindings(db){
+  const signature=context+'(text,text,text,uuid)'
+  const prior=await definition(db,signature)
+  if(!prior.authority.definer||prior.authority.volatility!=='s'||prior.authority.config!=='{search_path=pg_catalog}')throw Error('Sara payoff helper metadata drift')
+  if(prior.body===contextBody)return true
+  if(prior.body!==legacyContextBody)throw Error('Unexpected Sara payoff binding baseline')
+  await patch(db,signature,body=>exactly(body,legacyBindingGuard,bindingGuard))
+  return true
 }
 async function state(db){
   return (await db.query(`SELECT to_regprocedure($1) IS NOT NULL AS voice,to_regclass('movil_audio.owner_retry_manifest') IS NOT NULL AS retry,to_regclass('movil_collections_model.dapta_attempt') IS NOT NULL AS dapta,to_regclass('${identity}.birth_manifest') IS NOT NULL AS birth,to_regprocedure($2) IS NOT NULL AS installed`,[native,context+'(text,text,text,uuid)'])).rows[0]

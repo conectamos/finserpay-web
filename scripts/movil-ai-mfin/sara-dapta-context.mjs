@@ -53,7 +53,7 @@ const sanitizeBody=`
    THEN 'dato omitido' ELSE coalesce(string_agg(word,' ' ORDER BY ord) FILTER (WHERE used<=241),'omitido') END FROM bounded
 `
 
-const messagesBody=`
+const previousMessagesBody=`
  WITH bound AS (
   SELECT m.id,m."conversationId" AS conversation_id,m."sentAt" AS inbound_at,m.text AS latest,a.phone_number_id,a.waba_id,a.paused_at,b."contactId"
   FROM ${live}.authorized(s,rev,proof) a JOIN public."AttentionMessage" m ON m.id=inbound AND m.direction='inbound' AND m."metaPhoneNumberId"=a.phone_number_id AND ${signed('m')} AND ${noAttachment('m')}
@@ -212,7 +212,7 @@ const follow=raw=>`(${normalized(raw)}~${q(followPattern)} OR trim(${raw}) IN ('
 const bareInBurst=a=>`(trim(${a}.text)~'^[0-9]{15}$' AND EXISTS(SELECT FROM public."AttentionMessage" p WHERE p.id=(SELECT z.id FROM public."AttentionMessage" z WHERE z."conversationId"=${a}."conversationId" AND z.direction='inbound' AND (z."sentAt",z.id)<(${a}."sentAt",${a}.id) ORDER BY z."sentAt" DESC,z.id DESC LIMIT 1)
   AND ${explicitImei('p.text')} AND NOT EXISTS(SELECT FROM public."AttentionMessage" answer WHERE answer."conversationId"=${a}."conversationId" AND answer.direction='outbound' AND (answer."sentAt",answer.id)>(p."sentAt",p.id) AND (answer."sentAt",answer.id)<(${a}."sentAt",${a}.id))))`
 const secondImei=raw=>`(${normalized(raw)}~'(^| )(2 imei|segundo imei|imei (2|segundo))( |$)')`
-const followupBody=`
+const previousFollowupBody=`
  WITH bound AS (
   SELECT m.*,a.phone_number_id,a.waba_id,b."contactId" AS contact FROM ${live}.authorized(s,rev,proof) a
    JOIN public."AttentionMessage" m ON m.id=inbound AND m.direction='inbound' AND m."metaPhoneNumberId"=a.phone_number_id AND ${signed('m')} AND ${noAttachment('m')}
@@ -248,6 +248,25 @@ const priorBody=`
     AND o.wamid~'^wamid\\.[A-Za-z0-9_+/=.-]+$' AND o.text IN (${payoffFollowCopies}) AND o.text=${followup}(s,rev,proof,inbound)
     AND EXISTS(SELECT FROM public."AttentionMetaBinding" b WHERE b."conversationId"=m."conversationId" AND b."contactId"=o."contactId" AND b."phoneNumberId"=a.phone_number_id AND b."wabaId"=a.waba_id) LIMIT 1))
 `
+
+// Webhook ingestion can bind a phone and a Meta business-scoped ID to
+// one chat. Only the native recipient is used for conversation history.
+// Never parse opaque IDs as phone numbers or use them as proof of identity.
+const oldBinding=`NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE (x."conversationId"=c.id OR (x."phoneNumberId"=a.phone_number_id AND x."contactId"=b."contactId"))
+      AND (x."conversationId"<>c.id OR x."phoneNumberId"<>a.phone_number_id OR x."wabaId"<>a.waba_id OR x."contactId"<>b."contactId"))`
+const bsuid="'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'"
+const uniqueRecipient=`(SELECT count(*) FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id AND x."contactId"=b."contactId")=1
+    AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id AND (
+      x."phoneNumberId" IS DISTINCT FROM a.phone_number_id OR x."wabaId" IS DISTINCT FROM a.waba_id
+      OR x."contactId" IS NULL OR (x."contactId"<>b."contactId" AND (c.phone IS NULL OR x."contactId" !~ ${bsuid}))
+      OR EXISTS(SELECT FROM public."AttentionMetaBinding" y WHERE y."phoneNumberId"=a.phone_number_id
+        AND y."contactId"=x."contactId" AND y."conversationId" IS DISTINCT FROM c.id)))`
+const phoneContact=`${identity}.phone(c.phone)=b."contactId"`
+const publicContact=`((c.phone='+'||b."contactId" AND b."contactId"~'^[1-9][0-9]{6,14}$')
+      OR (c.phone IS NULL AND b."contactId"~${bsuid}))`
+const messagesBody=exactly(exactly(previousMessagesBody,phoneContact,publicContact),oldBinding,uniqueRecipient)
+// Continuity of a request for a document retains its original phone check.
+const followupBody=exactly(previousFollowupBody,oldBinding,uniqueRecipient)
 
 const definitions=Object.freeze([
  [sanitize+'(text)','raw text','text','sql','IMMUTABLE',false,sanitizeBody,false],
@@ -341,6 +360,16 @@ export async function upgradeSaraContextVocabulary(db){
  const legacy=exactly(sanitizeBody,','+additions.map(q).join(',')+') THEN token',') THEN token')
  if(current.body!==legacy||current.authority.definer||current.authority.config!=='{search_path=pg_catalog}')throw Error('Unknown contextual vocabulary')
  await patch(db,signature,body=>exactly(body,legacy,sanitizeBody))
+}
+
+export async function upgradeSaraContextBindings(db){
+ if(!await installedCount(db))return
+ for(const [name,legacy,updated] of [[messages,previousMessagesBody,messagesBody],[followup,previousFollowupBody,followupBody]]){
+  const signature=name+signatureArgs,current=await definition(db,signature)
+  if(current.body===updated)continue
+  if(current.body!==legacy||!current.authority.definer||current.authority.config!=='{search_path=pg_catalog}')throw Error('Unknown Sara context binding')
+  await patch(db,signature,body=>exactly(body,legacy,updated))
+ }
 }
 
 export async function installSaraDaptaContext(db){

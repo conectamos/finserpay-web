@@ -23,6 +23,7 @@ const signed=copy=>'*Sara · FINSER PAY:*\n'+copy
 const paymentInputs=['para un pago','realizar un pago']
 const ambiguous='Amiga, con esa deuda que tengo estoy buscando una manera de liquidar'
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+const baselineContextOnly=process.argv.includes('--baseline-context')
 
 const nativeAvailable=process.platform==='win32'&&existsSync('C:/Program Files/PostgreSQL/18/bin/initdb.exe')&&existsSync('C:/Program Files/Git/mingw64/bin/openssl.exe')
 if(!globalThis.__nativeResidentFixture){
@@ -97,11 +98,34 @@ if(!globalThis.__nativeResidentFixture){
       return {providerMessageId:'wamid.resident.lab.'+posts.length,recipient:input.recipient}
     }}
     const runtime=createCollectionsLiveRuntime(env,()=>provider,native.factory)
-    const chat=await f.chat()
+    let aliasSequence=123
+    async function aliasedChat(){
+      const customer=await f.chat(),alias='CO.Alpha'+aliasSequence++
+      // The signed Meta ingest may persist both the canonical telephone and
+      // a portfolio-scoped opaque BSUID for the same verified conversation.
+      await f.q(`INSERT INTO public."AttentionMetaBinding"("conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4)`,[
+        customer.conversation,env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID,env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID,alias])
+      return customer
+    }
+    const chat=await aliasedChat()
+    // A competing canonical numeric binding in the same conversation is
+    // inconsistent. Even if the input is linguistically eligible, it must
+    // never be projected or charged to the model, with a fresh budget.
+    const conflict=await aliasedChat(),conflictingInput=await conflict.input(ambiguous)
+    await f.q(`INSERT INTO public."AttentionMetaBinding"("conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4)`,[
+      conflict.conversation,env.WHATSAPP_ATTENTION_PHONE_NUMBER_ID,env.WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID,'573000099999'])
+    assert.equal((await f.q(`SELECT movil_collections_model.context_messages($1,$2,$3,$4::uuid) AS projection`,[
+      scope,'OWNER-REV-0001','a'.repeat(64),conflictingInput]))[0].projection,null)
+    assert.deepEqual(await f.worker(`SELECT * FROM movil_collections_live.sara_dapta_context_admit($1,$2,$3,$4::uuid,$5,$6::bigint)`,[
+      scope,'OWNER-REV-0001','a'.repeat(64),conflictingInput,2,3000]),[])
+    assert.equal(await f.spend(),0)
+    await f.q(`UPDATE public."AttentionConversation" SET status='closed' WHERE id=$1`,[conflict.conversation])
     const evidence=[]
     async function message(customer,text,expected,{requireModel=false,forbidModel=false}={}){
       const inbound=await customer.input(text),beforeCalls=providerCalls.length,beforePosts=posts.length
       const candidate=await f.candidate(inbound)
+      if(baselineContextOnly)assert.equal((await f.q(`SELECT movil_collections_model.context_messages($1,$2,$3,$4::uuid) AS projection`,[
+        scope,'OWNER-REV-0001','a'.repeat(64),inbound]))[0].projection,null,'prior public context rejects an otherwise legitimate alias')
       const deadline=Date.now()+20000
       while(Date.now()<deadline){
         await runtime.tick()
@@ -130,8 +154,21 @@ if(!globalThis.__nativeResidentFixture){
       await f.q(`UPDATE public."AttentionMetaOutbox" o SET status='delivered',"deliveryAt"=clock_timestamp() FROM movil_collections_live.turn t WHERE t.inbound_id=$1 AND t.outbox_id=o.id AND o.status='accepted'`,[inbound])
       await f.q(`UPDATE public."AttentionMessage" m SET "deliveryStatus"='delivered' FROM public."AttentionMetaOutbox" o,movil_collections_live.turn t WHERE t.inbound_id=$1 AND t.outbox_id=o.id AND o."messageId"=m.id`,[inbound])
     }
+    if(baselineContextOnly){
+      // The same prior SQL and original generic policy with healthy budget
+      // must recreate the observed missing projections, isolating the alias.
+      for(const input of paymentInputs)await message(chat,input,baseline,{forbidModel:true})
+      await message(await aliasedChat(),ambiguous,baseline,{forbidModel:true})
+      assert.equal(await f.spend(),0)
+      assert.equal(providerCalls.length,0)
+      assert.equal(evidence.length,3)
+      assert.ok(evidence.every(turn=>turn.admissions.length===1&&turn.admissions[0].rowCount===0))
+      assert.equal(failures.length,0)
+      console.log('prior contextual SQL alias reproduction',JSON.stringify({scenarios:3,projectionMissing:3,admissionsEmpty:3,providerCalls:0,spentCredits:0,posts:posts.length,dbErrors:failures.length}))
+      return
+    }
     for(const input of paymentInputs)await message(chat,input,saraPaymentHelp)
-    await message(await f.chat(),ambiguous,saraPayoffGuidance.request,{requireModel:true})
+    await message(await aliasedChat(),ambiguous,saraPayoffGuidance.request,{requireModel:true})
     assert.ok(await f.spend()>=10&&await f.spend()<=30)
     const baselineSpend=await f.spend(),baselineProviderCalls=providerCalls.length
 
@@ -140,7 +177,7 @@ if(!globalThis.__nativeResidentFixture){
     // This is an isolated fault reproduction, not a production diagnosis.
     await f.q(`UPDATE movil_collections_model.dapta_daily_budget SET spent_credits=limit_credits`)
     assert.equal(await f.spend(),3000)
-    const exhaustedChat=await f.chat()
+    const exhaustedChat=await aliasedChat()
     for(const input of paymentInputs)await message(exhaustedChat,input,baseline,{forbidModel:true})
 
     await f.db.query('BEGIN')
@@ -166,6 +203,12 @@ if(!globalThis.__nativeResidentFixture){
     assert.equal(summary.target_generic_eligible,2)
     assert.equal(summary.target_unattempted_with_projection,2)
     assert.equal(summary.target_dapta_attempted,0)
+    assert.equal(summary.target_legacy_binding_alias_conflict,2)
+    assert.equal(summary.target_updated_binding_valid,2)
+    assert.equal(summary.target_valid_same_scope_aliases,2)
+    assert.equal(summary.target_valid_same_scope_aliases_projected,2)
+    assert.equal(summary.target_updated_bound_ready,2)
+    assert.equal(summary.target_updated_bound_ready_projection_missing,0)
     assert.equal(failures.length,0,'real role/SQL/transactions have no errors')
     assert.ok(evidence.every(turn=>turn.observed.length>=1))
     assert.ok(evidence.flatMap(turn=>turn.observed).every(row=>row.versionType==='number'))

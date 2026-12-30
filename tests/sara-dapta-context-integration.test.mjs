@@ -362,7 +362,41 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
     if(f.db.fork)assert.ok(f.db.fork,'independent real TLS sessions tested')
     // Exercise the transition from the first production vocabulary to the
     // expanded one, including idempotency and the public payment route.
-    const {upgradeSaraContextVocabulary}=await import('../scripts/movil-ai-mfin/sara-dapta-context.mjs')
+    const {upgradeSaraContextVocabulary,upgradeSaraContextBindings}=await import('../scripts/movil-ai-mfin/sara-dapta-context.mjs')
+    const chatAlias=await f.chat(),opaque='CO.MetaContact2026'
+    const aliasInput=await chatAlias.input('para un pago')
+    const insertKey=(customer,key,number=line,account=waba)=>f.q('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[customer.conversation,number,account,key])
+    const history=async id=>(await f.q('SELECT movil_collections_model.context_messages($1,$2,$3,$4) AS messages',[...args,id]))[0].messages
+    await insertKey(chatAlias,opaque)
+    const oldGuard=`NOT EXISTS(SELECT FROM public."AttentionMetaBinding" x WHERE (x."conversationId"=c.id OR (x."phoneNumberId"=a.phone_number_id AND x."contactId"=b."contactId"))
+      AND (x."conversationId"<>c.id OR x."phoneNumberId"<>a.phone_number_id OR x."wabaId"<>a.waba_id OR x."contactId"<>b."contactId"))`
+    for(const name of ['movil_collections_model.context_messages','movil_collections_identity.sara_dapta_context_payoff_followup']){
+      const [{ddl}]=await f.q("SELECT pg_get_functiondef(to_regprocedure($1)) AS ddl",[name+'(text,text,text,uuid)'])
+      const prior=ddl.replace(/\(SELECT count\(\*\) FROM public\."AttentionMetaBinding" x WHERE x\."conversationId"=c\.id AND x\."contactId"=b\."contactId"\)=1[\s\S]+?y\."conversationId" IS DISTINCT FROM c\.id\)\)\)/,oldGuard)
+        .replace(/\(\(c\.phone='\+'\|\|b\."contactId"[\s\S]+?OR \(c\.phone IS NULL AND b\."contactId"~[^\n]+?\)\)/,'movil_collections_identity.phone(c.phone)=b."contactId"')
+      assert.notEqual(ddl,prior)
+      await f.q(prior)
+    }
+    assert.equal(await history(aliasInput),null,'old release silently skipped a co-bound WhatsApp recipient')
+    await upgradeSaraContextBindings(f.db)
+    await upgradeSaraContextBindings(f.db)
+    assert.deepEqual(await history(aliasInput),[{role:'user',text:'para un pago'}])
+    const stranger=await f.chat()
+    for(const [target,key,num,account] of [[stranger,opaque],[stranger,chatAlias.contact],[chatAlias,stranger.contact],[chatAlias,'co.INVALID'],[chatAlias,'CO.Other','999'],[chatAlias,'CO.Other',line,'999']]){
+      await insertKey(target,key,num,account)
+      assert.equal(await history(aliasInput),null,'ambiguous contact or foreign line must not receive conversation context')
+      await f.q('DELETE FROM public."AttentionMetaBinding" WHERE "conversationId"=$1 AND "contactId"=$2',[target.conversation,key])
+    }
+    const anonymous=await f.chat()
+    await f.q('UPDATE public."AttentionConversation" SET phone=NULL WHERE id=$1',[anonymous.conversation])
+    await f.q('UPDATE public."AttentionMetaBinding" SET "contactId"=$2 WHERE "conversationId"=$1',[anonymous.conversation,'CO.AnonymousOne'])
+    const publicQuestion=await anonymous.input('Hola')
+    assert.deepEqual(await history(publicQuestion),[{role:'user',text:'hola'}])
+    assert.equal(await f.bundle(publicQuestion),null)
+    await insertKey(anonymous,'CO.AnonymousTwo')
+    assert.equal(await history(publicQuestion),null)
+    assert.deepEqual(await f.protectedCounts(),initial)
+    await verifySaraDaptaContext(f.db,{access:'active'})
     const {installSaraDirectPaymentPhrases}=await import('../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs')
     const [current]=await f.q("SELECT pg_get_functiondef('movil_collections_model.context_sanitize(text)'::regprocedure) AS ddl")
     const priorVocabulary=current.ddl.replace(",'un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla') THEN token",") THEN token")

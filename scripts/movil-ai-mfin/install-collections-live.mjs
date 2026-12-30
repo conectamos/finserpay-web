@@ -560,7 +560,7 @@ export async function upgradeSaraDaptaContext(env=process.env){
  try{
   try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
   catch(error){throw fail('routing_connection',state(error))}
-  if(activate){
+  const checkContext=async stage=>{
    const {readSaraDaptaContextHealth}=await import('./sara-dapta-context-health.mjs');
    try{
     await db.query('BEGIN READ ONLY');
@@ -569,11 +569,12 @@ export async function upgradeSaraDaptaContext(env=process.env){
     const installed=await db.query("SELECT to_regprocedure('movil_collections_model.context_messages(text,text,text,uuid)') IS NOT NULL AS available");
     if(installed.rows[0]?.available){
      const summary=await readSaraDaptaContextHealth(db);
-     console.log('Sara contextual counters',JSON.stringify(summary));
+     console.log('Sara contextual counters',stage,JSON.stringify(summary));
     }
     await db.query('COMMIT');
    }catch(error){await db.query('ROLLBACK');throw fail('sara_context_read',state(error))}
-  }
+  };
+  if(activate)await checkContext('before');
   await withRoutingLockRetry(db,async run=>{
    await run('owner_lock',async()=>{
     const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
@@ -588,6 +589,8 @@ export async function upgradeSaraDaptaContext(env=process.env){
     const payoff=await import('./sara-payoff-context.mjs');
     const context=await import('./sara-dapta-context.mjs');
     await context.upgradeSaraContextVocabulary(db);
+    await payoff.upgradeSaraPayoffContextBindings(db);
+    await context.upgradeSaraContextBindings(db);
     await verifyVoiceOwnerRetryBoundary(db);
     await retry.verifyRetrySchema(db);
     await economic.verifySaraDaptaModel(db,{access:'active'});
@@ -610,6 +613,7 @@ export async function upgradeSaraDaptaContext(env=process.env){
     await verifyVoiceOwnerRetryBoundary(db);
    });
   });
+  if(activate)await checkContext('after');
   console.log('sara dapta context schema verified',{active:activate});
  }finally{await db.end()}
 }

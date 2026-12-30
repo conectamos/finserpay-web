@@ -5,7 +5,7 @@ import {createAudioLabDatabase} from './voice-collections-fixture.mjs'
 import {installSaraDocumentContext} from '../scripts/movil-ai-mfin/sara-document-context.mjs'
 import {installSaraHistoricalCreditRead} from '../scripts/movil-ai-mfin/sara-natural-conversation.mjs'
 import {installSaraBirthyearAuth,activateSaraBirthyearAuth} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
-import {installSaraPayoffContext,saraPayoffGuidance} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
+import {installSaraPayoffContext,saraPayoffGuidance,upgradeSaraPayoffContextBindings} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 
 const args=['MCOL-S-'+'1'.repeat(32),'OWNER-REV-0001','a'.repeat(64)]
 const line='1162059967000416',waba='2148284059050848'
@@ -35,7 +35,7 @@ test('payoff guidance distinguishes requests and references, including a prior g
       const id=randomUUID(),wamid='wamid.'+id
       await q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,"sentAt",author,"deliveryStatus") VALUES($1,$2,'meta:'||$3,'outbound',$4,$3,'Claro, cuéntame un poco más y te ayudo.',clock_timestamp(),$5,'delivered')`,[id,conversation,wamid,line,author])
     }
-    return {input,oldReply}
+    return {conversation,contact,input,oldReply}
   }
   const deliver=async(inbound,expected)=>{
     const row=await candidate(inbound);assert.equal(row.action_kind,'request-document');assert.equal(row.reply_text,expected)
@@ -51,6 +51,55 @@ test('payoff guidance distinguishes requests and references, including a prior g
     await installSaraDocumentContext(db);await installSaraHistoricalCreditRead(db);await installSaraBirthyearAuth(db);await activateSaraBirthyearAuth(db)
     await installSaraPayoffContext(db);await installSaraPayoffContext(db)
     await q("SELECT set_config('finser.sara_birthyear_mode','v1',false)")
+    // The historical SQL treated a legitimate Meta-coaccredited BSUID as
+    // another phone. Upgrade the exact historical body and retain its ACL,
+    // ownership, signature, volatility and every other helper.
+    const helper='movil_collections_identity.sara_payoff_context(text,text,text,uuid)'
+    const definition=async()=>(await q(`SELECT prosrc AS body,pg_get_functiondef(oid) AS ddl,proowner::text owner,proacl::text acl,proconfig::text config,
+      provolatile volatility,prosecdef definer,proargtypes::text args FROM pg_proc WHERE oid=to_regprocedure($1)`,[helper]))[0]
+    const payoffContext=async inbound=>(await q('SELECT movil_collections_identity.sara_payoff_context($1,$2,$3,$4) AS copy',[...args,inbound]))[0].copy
+    const aliased=await chat(),alias='CO.TestAlias001'
+    const bind=async(conversation,contact,phoneLine=line,account=waba)=>q('INSERT INTO public."AttentionMetaBinding" VALUES($1,$2,$3,$4)',[conversation,phoneLine,account,contact])
+    const unbind=async(conversation,contact,phoneLine=line,account=waba)=>q('DELETE FROM public."AttentionMetaBinding" WHERE "conversationId"=$1 AND "phoneNumberId"=$2 AND "wabaId"=$3 AND "contactId"=$4',[conversation,phoneLine,account,contact])
+    await bind(aliased.conversation,alias)
+    const aliasedPayoff=await aliased.input(payoff)
+    assert.equal(await payoffContext(aliasedPayoff),saraPayoffGuidance.request)
+    const installedDefinition=await definition()
+    const legacyGuard=`AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" conflict WHERE (conflict."conversationId"=c.id OR (conflict."phoneNumberId"=a.phone_number_id AND conflict."contactId"=b."contactId"))
+         AND (conflict."conversationId"<>c.id OR conflict."phoneNumberId"<>a.phone_number_id OR conflict."wabaId"<>a.waba_id OR conflict."contactId"<>b."contactId"))`
+    const start=installedDefinition.body.indexOf('AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" conflict WHERE conflict."conversationId"=c.id')
+    const end=installedDefinition.body.indexOf('\n ), anchor AS (',start)
+    assert.ok(start>=0&&end>start)
+    const legacyBody=installedDefinition.body.slice(0,start)+legacyGuard+installedDefinition.body.slice(end)
+    await q(installedDefinition.ddl.replace(installedDefinition.body,()=>legacyBody))
+    assert.equal((await definition()).body,legacyBody)
+    assert.equal(await payoffContext(aliasedPayoff),null)
+    assert.equal(await upgradeSaraPayoffContextBindings(db),true)
+    assert.equal(await upgradeSaraPayoffContextBindings(db),true)
+    assert.deepEqual(await definition(),installedDefinition)
+    assert.equal(await payoffContext(aliasedPayoff),saraPayoffGuidance.request)
+    const aliasFollow=await aliased.input(imei)
+    assert.equal(await payoffContext(aliasFollow),saraPayoffGuidance.device)
+    for(const [conflict,phoneLine,account] of [['573000099998',line,waba],['CO.bad-alias',line,waba],['CO.OtherWaba',line,'999999999999'],['CO.OtherLine','999999999999',waba]]){
+      await bind(aliased.conversation,conflict,phoneLine,account)
+      assert.equal(await payoffContext(aliasFollow),null)
+      await unbind(aliased.conversation,conflict,phoneLine,account)
+    }
+    const other=await chat()
+    // The fixture intentionally has no binding uniqueness constraint, so
+    // the helper must independently reject a conflicting opaque or phone key.
+    for(const key of [alias,aliased.contact]){
+      await bind(other.conversation,key)
+      assert.equal(await payoffContext(aliasFollow),null)
+      await unbind(other.conversation,key)
+    }
+    assert.equal(await payoffContext(aliasFollow),saraPayoffGuidance.device)
+    const drifted=installedDefinition.body.replace(' WITH bound AS (',' WITH bound AS  (')
+    await q(installedDefinition.ddl.replace(installedDefinition.body,()=>drifted))
+    await assert.rejects(upgradeSaraPayoffContextBindings(db),/Unexpected Sara payoff binding baseline/)
+    assert.equal((await definition()).body,drifted)
+    await q(installedDefinition.ddl)
+    assert.deepEqual(await definition(),installedDefinition)
     for(const text of [payoff,'¿Cómo puedo cancelar mi deuda?', 'Cómo podemos pagar toda la deuda','¿Qué debo hacer para liquidar el crédito?']){
       const [row]=await q('SELECT movil_collections_live.support_intent($1) AS intent,movil_collections_live.account_question_topic($1) AS topic',[text]);assert.deepEqual(row,{intent:'balance',topic:'payoff'})
     }
