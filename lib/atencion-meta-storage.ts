@@ -4,6 +4,7 @@ import type { AttentionActor, AttentionMessage } from "./atencion-types";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import type { MetaScope, MetaWebhookEvents, MetaDeliveryStatus, MetaInboundMessage } from "./atencion-meta";
 import { META_ATTENTION_LINE } from "./atencion-meta";
+import { saraIdentifiedMenu, saraReadSessionPrompt, saraReadSessionRetry } from "./integraciones/movil-ai/collections-live/public-copy";
 import { applyWhatsAppAutomationDelivery } from "./whatsapp-automation-meta-storage";
 import { compileMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
 import { reconcileAttentionBusinessReads } from "./atencion-team-read";
@@ -89,6 +90,36 @@ const safeCode = (value: unknown) => typeof value === "string" && /^[A-Z0-9_:-]{
 function timestamp(value: unknown) {
   if (typeof value !== "string" || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) throw new AttentionError("Fecha de Meta inválida.");
   return new Date(value).toISOString();
+}
+// The transport signature authenticates Meta. Bind each interactive action
+// to the actual Sara prompt before importing its text as a customer command.
+// A co-bound business-scoped alias can reply, never establish a new binding.
+async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversationId: string | undefined,
+  message: MetaInboundMessage, attemptId: string, expectedCopies: readonly string[]) {
+  if (!conversationId || message.type !== "text" || message.media || !message.replyToId ||
+    !/^wamid\.[A-Za-z0-9_+/=.-]{1,500}$/.test(message.replyToId) ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(attemptId)) return false;
+  const rows = await db.$queryRawUnsafe<{id:string}[]>(`SELECT o.id FROM "AttentionMetaOutbox" o
+    JOIN "AttentionMessage" m ON m.id=o."messageId" AND m."conversationId"=o."conversationId"
+    JOIN "AttentionConversation" c ON c.id=o."conversationId" AND c."metaManaged" AND c.channel='whatsapp'
+    JOIN "AttentionMetaBinding" recipient ON recipient."conversationId"=c.id AND recipient."phoneNumberId"=o."phoneNumberId"
+      AND recipient."wabaId"=o."wabaId" AND recipient."contactId"=o."contactId"
+    JOIN "AttentionMetaBinding" sender ON sender."conversationId"=c.id AND sender."phoneNumberId"=o."phoneNumberId"
+      AND sender."wabaId"=o."wabaId" AND sender."contactId"=$6
+    WHERE o.id=$1::uuid AND o."conversationId"=$2::uuid AND o."phoneNumberId"=$3 AND o."wabaId"=$4
+      AND o.wamid=$5 AND o."contactId" ~ '^573[0-9]{9}$' AND c.phone='+'||o."contactId"
+      AND (sender."contactId"=o."contactId" OR sender."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')
+      AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
+      AND o.status IN ('delivered','read') AND o."acceptedAt" IS NOT NULL AND o."sendStartedAt"<$7::timestamptz+interval '1 second'
+      AND o.attachment IS NULL AND o.template IS NULL AND o.text=ANY($8::text[])
+      AND m.direction='outbound' AND m."metaPhoneNumberId"=o."phoneNumberId" AND m.author=o."authorName"
+      AND m."metaWamid"=o.wamid AND m."externalId"='meta:'||o.wamid AND m.text=o.text
+      AND (NOT $9::boolean OR (o."sendStartedAt">clock_timestamp()-interval '5 minutes'
+        AND NOT EXISTS(SELECT FROM "AttentionMessage" subsequent WHERE subsequent."conversationId"=c.id
+          AND subsequent.id<>m.id AND (subsequent."sentAt">=m."sentAt" OR subsequent."replyToWamid"=o.wamid))))
+      LIMIT 2`,
+    attemptId,conversationId,scope.phoneNumberId,scope.wabaId,message.replyToId,message.from,message.timestamp,[...expectedCopies],message.saraYearAttemptId!==undefined);
+  return rows.length===1;
 }
 export async function attentionMetaSchemaFeatures(db: AttentionDb, includeReceiptHistory = false) {
   const [row] = await db.$queryRawUnsafe<{ready: boolean; automation: boolean; requestedReceipts?: boolean; appliedReceipts?: boolean}[]>(`SELECT to_regclass('public."AttentionMetaBinding"') IS NOT NULL
@@ -493,6 +524,19 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           const conversations=[...new Set(bindings.map(value=>value.conversationId))];
           if(conversations.length>1)identityConflict();
           let conversationId = conversations[0];
+          if(message.saraYearAttemptId!==undefined){
+            if(echo||message.saraMenuSelection||message.welcomePermission||message.paymentReceiptRequested||
+               !/^(19|20)[0-9]{2}$/.test(message.text??"")||
+               !await saraPromptMatches(db,scope,conversationId,message,message.saraYearAttemptId,[saraReadSessionPrompt,saraReadSessionRetry]))continue;
+          }
+          let verifiedMenuLogout = false;
+          if (!echo && message.saraMenuSelection &&
+            (message.saraMenuSelection.title === "CERRAR SESIÓN" || message.text === "CERRAR SESIÓN")) {
+            const attempted = /^sara\.([0-9a-f-]{36})\.5$/i.exec(message.saraMenuSelection.id);
+            if (!attempted || message.saraMenuSelection.title !== "CERRAR SESIÓN" || message.text !== "CERRAR SESIÓN" ||
+              !await saraPromptMatches(db,scope,conversationId,message,attempted[1],[saraIdentifiedMenu])) continue;
+            verifiedMenuLogout = true;
+          }
           if (!conversationId && phone) {
             const candidates = await db.$queryRawUnsafe<{id: string}[]>(`SELECT c.id FROM "AttentionConversation" c WHERE c.channel='whatsapp' AND c.phone=$1
               AND NOT EXISTS(SELECT 1 FROM "AttentionMetaBinding" b WHERE b."conversationId"=c.id AND (b."phoneNumberId"<>$2 OR b."wabaId"<>$3)) ORDER BY c.id LIMIT 2 FOR UPDATE`, phone, scope.phoneNumberId, scope.wabaId);
@@ -531,7 +575,8 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             attachment = { kind: message.type as StoredAttachment["kind"], mediaId: strictId(message.media.id), mimeType: attentionText(message.media.mimeType,120),
               fileName: message.media.fileName ? attentionText(message.media.fileName,240) : null, ...(message.media.sha256 ? {sha256:attentionText(message.media.sha256,128)} : {}) };
           }
-          const text = attentionText(message.text || message.media?.caption || "",16000,false);
+          // Under LC_CTYPE=C lower('Ó') remains 'Ó'. Persist the canonical signed command.
+          const text = verifiedMenuLogout ? "Cerrar sesión" : attentionText(message.text || message.media?.caption || "",16000,false);
           if (!text && !attachment) throw new AttentionError("Mensaje vacío.");
           if (echo) {
             await db.$queryRawUnsafe(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId",attachment,"replyToWamid","deliveryStatus","deliveryAt","teamReadReply")
@@ -560,7 +605,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
           if(message.welcomePermission)await options.onWelcomePermission?.(db,{conversationId,inboundId,message,scope});
-          if(message.type==="text")reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
+          if(message.type==="text"&&message.saraYearAttemptId===undefined)reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
           if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);
           if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);

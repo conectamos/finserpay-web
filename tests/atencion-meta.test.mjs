@@ -85,7 +85,7 @@ test("botón o frase exacta firmada solicita comprobante; otros textos, listas y
   assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
 });
 test("the signed Sara list retains the exact topic and context without becoming financial authorization",()=>{
- const context={id:"wamid.sara-menu"},matches=["PAGAR CUOTA","MEDIOS DE PAGOS","LIQUIDAR DEUDA","COPIA DE RECIBO","EXTENSIÓN FECHA DE PAGO"];
+ const context={id:"wamid.sara-menu"},matches=["PAGAR CUOTA","MEDIOS DE PAGOS","LIQUIDAR DEUDA","COPIA DE RECIBO","EXTENSIÓN FECHA DE PAGO","CERRAR SESIÓN"];
  assert.deepEqual([...SARA_MENU_CHOICES],matches);
  const a=adapter();
  const selected=(id,title,replyContext=context)=>({...inbound,type:"interactive",context:replyContext,
@@ -102,9 +102,13 @@ test("the signed Sara list retains the exact topic and context without becoming 
    assert.ok(!JSON.stringify(result).includes("untrusted description"));
  }
  for(const message of [selected("RUN_COMMAND",matches[0]),selected("sara."+input.attemptId+".4",matches[0]),
-  selected("sara."+input.attemptId+".5",matches[0]),selected("sara."+input.attemptId+".0",matches[0],{})]){
+  selected("sara."+input.attemptId+".6",matches[0]),selected("sara."+input.attemptId+".0",matches[0],{})]){
    const result=a.parseWebhook(...sign(envelope([message]))).messages[0];
    assert.equal(result.text,matches[0]);assert.equal(result.saraMenuSelection,undefined);
+ }
+ for(const message of [selected("sara."+input.attemptId+".5",matches[0]),selected("sara."+input.attemptId+".0",matches[5]),
+   selected("sara."+input.attemptId+".5",matches[5],{}),selected("RUN_COMMAND","Cerrar sesión"),selected("RUN_COMMAND","OLVIDAR ESTE WHATSAPP")]){
+   assert.deepEqual(a.parseWebhook(...sign(envelope([message]))).messages,[]);
  }
  const [raw]=sign(envelope([selected("sara."+input.attemptId+".0",matches[0])]));
  assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
@@ -828,7 +832,7 @@ test("tipos habituales de audio se normalizan sin aceptar archivo incompatible",
   assert.equal(validateMetaAttentionMedia({bytes:Buffer.from("OggS synthetic OpusHead"),mimeType:"application/ogg",fileName:"audio.ogg"}).mimeType,"audio/ogg");
   assert.throws(()=>validateMetaAttentionMedia({bytes:Buffer.from("not opus"),mimeType:"application/ogg",fileName:"audio.ogg"}),{code:"INVALID_MEDIA_CONTENT"});
 });
-test("Sara sends the five requested options only with the exact identified-credit reply",async()=>{
+test("Sara sends five services and logout only with the exact identified-credit reply",async()=>{
  const {saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
  assert.equal(saraIdentifiedMenu,'¡Listo! ¿Qué quieres revisar de tu crédito?');
  const mock=transportMock();let claims=0;
@@ -909,6 +913,44 @@ test("Sara asks for identity with one explicit native button only when the birth
      assert.deepEqual(payload.interactive.action.buttons,[{type:'reply',reply:{id:'sara-holder.'+input.attemptId+'.0',title:'VALIDAR IDENTIDAD'}}]);
    }else{assert.equal(payload.type,'text');assert.equal(payload.text.body,text)}
    assert.equal(mock.requests.filter(request=>request.url.pathname.endsWith('/messages')).length,1);
+ }
+});
+
+test("a scoped birth-year Flow opens only on the two verified prompts and its signed reply cannot cross contacts, flows or time limits",async()=>{
+ const {saraReadSessionPrompt,saraReadSessionRetry,saraIdentifiedMenu}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ const settings={...env,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ID:'12345098765'};
+ const recipient='573000000000';
+ for(const [copy,config,kind] of [[saraReadSessionPrompt,settings,'flow'],[saraReadSessionRetry,settings,'flow'],
+    [saraReadSessionPrompt,{...settings,FINSER_SARA_YEAR_FLOW_ENABLED:'false'},'text'],
+    [saraReadSessionPrompt,{...settings,FINSER_SARA_YEAR_FLOW_ID:''},'text'],
+    [saraReadSessionPrompt,{...settings,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'false'},'text'],
+    [saraReadSessionPrompt+'!',settings,'text'],[saraIdentifiedMenu,settings,'list']]){
+   const mock=transportMock({custom:async url=>url.pathname.endsWith('/messages')?json({messaging_product:'whatsapp',
+     contacts:[{input:recipient,wa_id:recipient}],messages:[{id:wamid}]}):undefined});
+   const a=adapter({env:config,fetch:mock.transport}),text='*Sara · FINSER PAY:*\n'+copy;
+   let claimed=0;
+   await a.sendSaraMenu({...input,recipient,text,replyToId:'wamid.initiator'},async()=>{claimed++});
+   const payload=JSON.parse(mock.requests.at(-1).init.body);
+   assert.equal(claimed,1);assert.equal(mock.requests.filter(r=>r.url.pathname.endsWith('/messages')).length,1);
+   assert.equal(payload.interactive?.type??payload.type,kind);
+   if(kind!=='flow')continue;
+   const {name,parameters:p}=payload.interactive.action;
+   assert.equal(name,'flow');assert.equal(p.flow_action,'navigate');assert.equal(p.flow_message_version,'3');
+   assert.deepEqual(p.flow_action_payload,{screen:'SARA_YEAR'});assert.equal(p.flow_cta,'Ingresar año');
+   assert.equal(p.mode,'published');assert.equal(p.flow_id,settings.FINSER_SARA_YEAR_FLOW_ID);
+   assert.ok(!p.flow_token.includes(recipient));
+   const encode=(data,from=recipient,ctx=wamid)=>({...inbound,id:'wamid.year',from,type:'interactive',context:{id:ctx},
+     interactive:{type:'nfm_reply',nfm_reply:{name:'flow',body:'not the year',response_json:typeof data==='string'?data:JSON.stringify(data)}}});
+   const valid={birth_year:'1980',flow_token:p.flow_token};
+   const parse=(msg,adapterInstance=a)=>adapterInstance.parseWebhook(...sign(envelope([msg]))).messages;
+   const [parsed]=parse(encode(valid));
+   assert.equal(parsed.text,'1980');assert.equal(parsed.replyToId,wamid);assert.equal(parsed.saraYearAttemptId,input.attemptId);
+   assert.ok(!JSON.stringify(parsed).includes(p.flow_token));
+   for(const msg of [encode(valid,'573000000001'),encode(valid,recipient,'bad'),encode({...valid,flow_token:p.flow_token+'x'}),
+     encode({...valid,cc:'12345678'}),encode({...valid,birth_year:'1980x'}),encode({...valid,birth_year:1980}),
+     encode('{"birth_year":"1981","birth_year":"1980","flow_token":"'+p.flow_token+'"}')])assert.deepEqual(parse(msg),[]);
+   for(const modified of [{env:{...settings,FINSER_SARA_YEAR_FLOW_ID:'2345678901'}},{env:env},{env:settings,now:()=>now+300000}])
+     assert.deepEqual(parse(encode(valid),adapter(modified)),[]);
  }
 });
 

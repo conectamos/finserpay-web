@@ -467,6 +467,23 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
  try{
   try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
   catch(error){throw fail('routing_connection',state(error))}
+  if(activate){
+   try{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+    const installed=await db.query("SELECT to_regclass('movil_collections_identity.birth_manifest') IS NOT NULL AS present");
+    if(installed.rows[0].present){
+     const current=await db.query("SELECT active FROM movil_collections_identity.birth_manifest WHERE singleton");
+     if(current.rowCount!==1)throw fail('routing_birth_manifest');
+     await (await import('./sara-birthyear-auth.mjs')).verifySaraBirthyearAuth(db,{access:current.rows[0].active?'active':'dormant'});
+    }
+    await verifyVoiceOwnerRetryBoundary(db);
+    await db.query("SET statement_timeout='120000ms'");
+    const added=await (await import('./sara-lookup-indexes.mjs')).ensureSaraLookupIndexes(db);
+    await db.query("SET statement_timeout='30000ms'");
+    console.log('sara credit search indexes verified',{added});
+   }catch(error){throw fail('routing_sara_lookup_indexes',state(error))}
+  }
   await withRoutingLockRetry(db,async run=>{
    await run('owner_lock',async()=>{
     const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
@@ -489,6 +506,8 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
      await (await import('./sara-verification-followup.mjs')).upgradeSaraVerificationFollowup(db);
      await birthyear.upgradeSaraReadContinuity(db);
      await (await import('./sara-read-logout.mjs')).upgradeSaraReadLogout(db);
+     await (await import('./sara-lookup-indexes.mjs')).verifySaraLookupIndexes(db);
+     await (await import('./sara-identity-lookup.mjs')).upgradeSaraIdentityLookup(db);
      await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:'active'});
     }
     await birthyear.verifySaraBirthyearAuth(db,{access:activate?'active':'dormant'});

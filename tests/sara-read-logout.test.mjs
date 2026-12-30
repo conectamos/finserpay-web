@@ -4,9 +4,12 @@ import {registerHooks} from 'node:module'
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {createJiti} from 'jiti'
+import {createHmac,randomUUID} from 'node:crypto'
 import {upgradeSaraBirthyearBindings,upgradeSaraIdentifiedMenu,upgradeSaraReadContinuity,readSessionPrompt,verifySaraBirthyearAuth} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
 import {upgradeSaraVerificationFollowup} from '../scripts/movil-ai-mfin/sara-verification-followup.mjs'
 import {upgradeSaraReadLogout,saraReadLogoutCopy} from '../scripts/movil-ai-mfin/sara-read-logout.mjs'
+import {ensureSaraLookupIndexes,verifySaraLookupIndexes} from '../scripts/movil-ai-mfin/sara-lookup-indexes.mjs'
+import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-lookup.mjs'
 
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
 const hooks=registerHooks({load(location,options,next){
@@ -19,7 +22,9 @@ const hooks=registerHooks({load(location,options,next){
 }})
 const {contextFixture}=await import(fixtureUrl)
 hooks.deregister()
-const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url))}})
+const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url)),'server-only':fileURLToPath(new URL('../node_modules/next/dist/compiled/server-only/empty.js',import.meta.url))}})
+const {createMetaAttentionAdapter}=await jiti.import('../lib/atencion-meta.ts')
+const {createAttentionMetaStore}=await jiti.import('../lib/atencion-meta-storage.ts')
 const {saraMenuDocument,saraIdentifiedMenu,saraBirthyearOffer,saraReadLogoutCopy:publicLogout,saraReadSessionPrompt}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
@@ -34,6 +39,7 @@ test('an explicit signed logout ends the sixty-day read session and old document
   const f=await contextFixture()
   try{
     const upgrade=async()=>{
+      await ensureSaraLookupIndexes(f.db)
       await f.q('BEGIN')
       try{
         await upgradeSaraBirthyearBindings(f.db)
@@ -41,6 +47,8 @@ test('an explicit signed logout ends the sixty-day read session and old document
         await upgradeSaraVerificationFollowup(f.db)
         await upgradeSaraReadContinuity(f.db)
         await upgradeSaraReadLogout(f.db)
+        await verifySaraLookupIndexes(f.db)
+        await upgradeSaraIdentityLookup(f.db)
         await f.q('COMMIT')
       }catch(error){await f.q('ROLLBACK');throw error}
     }
@@ -82,6 +90,7 @@ test('an explicit signed logout ends the sixty-day read session and old document
       assert.equal(await f.bundle(inbound),null)
       await f.send(inbound,'request-document',saraMenuDocument)
     }
+    let flowReply
     const signIn=async()=>{
       await renew()
       await menuPrompt()
@@ -92,7 +101,7 @@ test('an explicit signed logout ends the sixty-day read session and old document
       const click=await alternate.input('VALIDAR IDENTIDAD',offer)
       assert.equal(await f.advance(click),'ask-year')
       const prompt=await f.send(click,'clarification',readSessionPrompt)
-      const birth=await alternate.input('1980',prompt)
+      const birth=flowReply?await flowReply(prompt):await alternate.input('1980',prompt)
       assert.equal(await f.advance(birth),'verified')
       await f.send(birth,'clarification',saraIdentifiedMenu)
       const session=(await sessions()).at(-1)
@@ -133,6 +142,86 @@ test('an explicit signed logout ends the sixty-day read session and old document
       assert.ok(row)
       assert.notEqual(row.reply_text,saraIdentifiedMenu)
     }
+    // Complete the small resident fixture with the CRM ingress columns only.
+    // Exercise the actual signed list parser and Prisma storage SQL on the
+    // delivered Menu from the authenticated resident fixture.
+    const closeFromMenu=async()=>{
+      await renew()
+      await f.db.exec(`
+        ALTER TABLE "AttentionConversation" ADD COLUMN name text, ADD COLUMN "closedAt" timestamptz;
+        ALTER TABLE "AttentionMetaBinding" ADD COLUMN id uuid DEFAULT gen_random_uuid();
+        ALTER TABLE "AttentionMessage" ADD COLUMN "teamReadReply" boolean DEFAULT false;
+        ALTER TABLE "AttentionMetaOutbox" ADD COLUMN "messageContext" jsonb;
+        CREATE TABLE "AttentionMetaDelivery"(id uuid PRIMARY KEY);
+        CREATE TABLE "AttentionTeamReadState"("messageId" uuid PRIMARY KEY,"conversationId" uuid,source text,"replyMessageId" uuid);`)
+      const scope={phoneNumberId:line,wabaId:waba}
+      const db={$queryRawUnsafe:(sql,...values)=>f.q(sql,values)}
+      const store=createAttentionMetaStore({async $transaction(run){
+        await f.q('BEGIN')
+        try{const result=await run(db);await f.q('COMMIT');return result}
+        catch(error){await f.q('ROLLBACK');throw error}
+      }},{scope})
+      const env={WHATSAPP_ATTENTION_ACCESS_TOKEN:'test-only',WHATSAPP_ATTENTION_APP_SECRET:'fixture-only',WHATSAPP_ATTENTION_VERIFY_TOKEN:'fixture-verify',
+        WHATSAPP_ATTENTION_SEND_ENABLED:'true',WHATSAPP_ATTENTION_AI_CUTOVER_CONFIRMED:'true',
+        FINSER_SARA_YEAR_FLOW_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ID:'1234512345',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',
+        WHATSAPP_ATTENTION_PHONE_NUMBER_ID:line,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:waba,WHATSAPP_GRAPH_API_VERSION:'v25.0'}
+      const adapter=createMetaAttentionAdapter({env,fetch:async()=>assert.fail('No external transport')})
+      flowReply=async prompt=>{
+        const [out]=await f.q('SELECT id FROM "AttentionMetaOutbox" WHERE wamid=$1',[prompt])
+        assert.ok(out)
+        await new Promise(resolve=>setTimeout(resolve,1050))
+        const issued=Math.floor(Date.now()/1000)
+        const scope=[waba,line,env.FINSER_SARA_YEAR_FLOW_ID,alternate.contact,out.id,issued]
+        const mac=createHmac('sha256',env.WHATSAPP_ATTENTION_APP_SECRET).update('finser-sara-year-flow-v1\n'+JSON.stringify(scope)).digest('base64url')
+        const flow_token='sy1.'+out.id+'.'+issued+'.'+mac
+        const signedYear=(context=prompt)=>{
+          const value={messaging_product:'whatsapp',metadata:{phone_number_id:line},contacts:[{wa_id:alternate.contact}],messages:[{
+            id:'wamid.'+randomUUID(),from:alternate.contact,timestamp:String(issued),type:'interactive',context:{id:context},
+            interactive:{type:'nfm_reply',nfm_reply:{name:'flow',response_json:JSON.stringify({flow_token,birth_year:'1980'})}}}]}
+          const raw=Buffer.from(JSON.stringify({object:'whatsapp_business_account',entry:[{id:waba,changes:[{field:'messages',value}]}]}))
+          const event=adapter.parseWebhook(raw,'sha256='+createHmac('sha256',env.WHATSAPP_ATTENTION_APP_SECRET).update(raw).digest('hex'))
+          assert.equal(event.messages[0]?.saraYearAttemptId,out.id)
+          return event
+        }
+        assert.equal((await store.ingest(signedYear('wamid.different'))).messagesImported,0)
+        const event=signedYear()
+        assert.equal((await store.ingest(event)).messagesImported,1)
+        assert.equal((await store.ingest(event)).messagesImported,0)
+        assert.equal((await store.ingest(signedYear())).messagesImported,0)
+        const [birth]=await f.q('SELECT id,text,"replyToWamid" FROM "AttentionMessage" WHERE "metaWamid"=$1',[event.messages[0].id])
+        assert.equal(birth.replyToWamid,prompt)
+        assert.equal(birth.text,'1980')
+        return birth.id
+      }
+      const [menu]=await f.q(`SELECT id,wamid FROM "AttentionMetaOutbox" WHERE "conversationId"=$1 AND text=$2 AND status='delivered'`,[alternate.conversation,saraIdentifiedMenu])
+      assert.ok(menu)
+      await new Promise(resolve=>setTimeout(resolve,1050)) // Meta supplies whole seconds.
+      const signed=({attempt=menu.id,reply=menu.wamid,contact=alternate.contact}={})=>{
+        const action={id:'sara.'+attempt+'.5',title:'CERRAR SESIÓN'}
+        const value={messaging_product:'whatsapp',metadata:{phone_number_id:line},contacts:[{wa_id:contact}],messages:[{
+          id:'wamid.'+randomUUID(),from:contact,timestamp:String(Math.floor(Date.now()/1000)),type:'interactive',context:{id:reply},
+          interactive:{type:'list_reply',list_reply:action}}]}
+        const raw=Buffer.from(JSON.stringify({object:'whatsapp_business_account',entry:[{id:waba,changes:[{field:'messages',value}]}]}))
+        const result=adapter.parseWebhook(raw,'sha256='+createHmac('sha256',env.WHATSAPP_ATTENTION_APP_SECRET).update(raw).digest('hex'))
+        assert.deepEqual(result.messages[0]?.saraMenuSelection,action)
+        return result
+      }
+      for(const event of [signed({attempt:randomUUID()}),signed({reply:'wamid.different'}),signed({contact:granted.contact})])
+        assert.equal((await store.ingest(event)).messagesImported,0)
+      await f.q('UPDATE "AttentionMetaOutbox" SET status=\'failed\' WHERE id=$1',[menu.id])
+      assert.equal((await store.ingest(signed())).messagesImported,0)
+      await f.q('UPDATE "AttentionMetaOutbox" SET status=\'delivered\' WHERE id=$1',[menu.id])
+      await queryPayoff(original,true)
+      await new Promise(resolve=>setTimeout(resolve,1050))
+      const event=signed()
+      assert.equal((await store.ingest(event)).messagesImported,1)
+      assert.equal((await store.ingest(event)).messagesImported,0)
+      const [clicked]=await f.q(`SELECT id,text,"replyToWamid" FROM "AttentionMessage" WHERE "conversationId"=$1 AND "metaWamid"=$2`,[alternate.conversation,event.messages[0].id])
+      assert.equal(clicked.text,'Cerrar sesión')
+      assert.equal(clicked.replyToWamid,menu.wamid)
+      assert.equal(await f.bundle(clicked.id),null)
+      await f.send(clicked.id,'clarification',saraReadLogoutCopy)
+    }
 
     const original=await signIn()
     await queryPayoff(original,true)
@@ -148,7 +237,7 @@ test('an explicit signed logout ends the sixty-day read session and old document
     await queryPayoff(original,true)
     assert.deepEqual(await sessions(),[original],'activity and unrelated logout never extend the absolute read expiry')
 
-    await logOut(alternate,'Cerrar sesión')
+    await closeFromMenu()
     await blockedPayoff()
     assert.deepEqual(await sessions(),[original],'logout preserves the audit record without reviving access')
     // The old document and session may not silently log the same chat back in.

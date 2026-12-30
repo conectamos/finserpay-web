@@ -2,7 +2,7 @@ import "server-only";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readAttentionSticker } from "./atencion-meta-sticker";
 import { saraExtensionLabels } from "./integraciones/movil-ai/collections-live/sara-extension-copy";
-import { saraBirthyearOffer, saraIdentifiedMenu } from "./integraciones/movil-ai/collections-live/public-copy";
+import { saraBirthyearOffer, saraIdentifiedMenu, saraReadSessionPrompt, saraReadSessionRetry } from "./integraciones/movil-ai/collections-live/public-copy";
 import saraLearningCatalog from "./integraciones/movil-ai/collections-live/sara-learning-catalog.json";
 import saraEconomicCatalog from "./integraciones/movil-ai/collections-live/sara-economic-copy.json";
 import { compileMetaTemplate, readMetaManualTemplate, type MetaManualTemplate, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -22,7 +22,7 @@ export const META_ATTENTION_LINE = Object.freeze({
 export const META_ATTENTION_MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 export const META_ATTENTION_MAX_WEBHOOK_BYTES = 1024 * 1024;
 export const SARA_MENU_CHOICES = [
-  "PAGAR CUOTA", "MEDIOS DE PAGOS", "LIQUIDAR DEUDA", "COPIA DE RECIBO", "EXTENSIÓN FECHA DE PAGO",
+  "PAGAR CUOTA", "MEDIOS DE PAGOS", "LIQUIDAR DEUDA", "COPIA DE RECIBO", "EXTENSIÓN FECHA DE PAGO", "CERRAR SESIÓN",
 ] as const;
 export type MetaScope = { phoneNumberId: string; wabaId: string };
 export type MetaMediaKind = "image" | "audio" | "video" | "document" | "sticker";
@@ -32,6 +32,7 @@ export type MetaInboundMessage = {
   type: "text" | MetaMediaKind; text?: string; replyToId?: string;
   paymentReceiptRequested?: true;
   saraMenuSelection?: {id:string;title:typeof SARA_MENU_CHOICES[number]};
+  saraYearAttemptId?: string;
   welcomePermission?: {decision:"granted"|"declined";payload:string};
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
 };
@@ -194,9 +195,39 @@ function paymentReceiptLabel(text: string | undefined) {
 function readSaraMenuSelection(payload:unknown,text:string|undefined,replyToId:string|undefined):MetaInboundMessage["saraMenuSelection"] {
   if(typeof payload!=="string"||!replyToId)return undefined;
   const parts=payload.split(".");
-  if(parts.length!==3||parts[0]!=="sara"||!UUID.test(parts[1])||!/^[0-4]$/.test(parts[2]))return undefined;
+  if(parts.length!==3||parts[0]!=="sara"||!UUID.test(parts[1])||!/^[0-5]$/.test(parts[2]))return undefined;
   const title=SARA_MENU_CHOICES[Number(parts[2])];
   return title&&text===title?{id:payload,title}:undefined;
+}
+// Separate from the retired financing-data lab. The token associates a
+// response with an outbound attempt. It never authorizes a financial read.
+function saraYearFlow(env:Env,recipient:string){
+  const id=env.FINSER_SARA_YEAR_FLOW_ID,secret=env.WHATSAPP_ATTENTION_APP_SECRET;
+  if(env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED!=="true"||env.FINSER_SARA_YEAR_FLOW_ENABLED!=="true"||
+    !id||!ID.test(id)||!validSecret(secret)||!/^573[0-9]{9}$/.test(recipient)||!getMetaAttentionScope(env))return null;
+  const token=(attempt:string,issued:number)=>{
+    const scope=[META_ATTENTION_LINE.wabaId,META_ATTENTION_LINE.phoneNumberId,id,recipient,attempt,issued];
+    const mac=createHmac("sha256",secret).update("finser-sara-year-flow-v1\n"+JSON.stringify(scope)).digest("base64url");
+    return "sy1."+attempt+"."+issued+"."+mac;
+  };
+  return {id,token};
+}
+function readSaraYearReply(message:Dict,recipient:string,env:Env,nowMs:number):Pick<MetaInboundMessage,"type"|"text"|"replyToId"|"saraYearAttemptId">|null{
+  const flow=saraYearFlow(env,recipient),context=str(dict(message.context).id);
+  const nfm=dict(dict(message.interactive).nfm_reply),raw=str(nfm.response_json);
+  if(!flow||!WAMID.test(context)||nfm.name!=="flow"||!raw||raw.length>512)return null;
+  // Strict two-key response. Reject duplicate keys, encoded field names
+  // and non-string input before reducing to the standard typed-year turn.
+  if(raw.includes("\\")||raw.split('"birth_year"').length!==2||raw.split('"flow_token"').length!==2)return null;
+  let reply:Dict;
+  try{reply=dict(JSON.parse(raw))}catch{return null}
+  const year=str(reply.birth_year),token=str(reply.flow_token);
+  if(Object.keys(reply).length!==2||!/^(19|20)\d{2}$/.test(year))return null;
+  const [tag,attempt,seconds,mac,...extra]=token.split(".");
+  if(tag!=="sy1"||!UUID.test(attempt)||!/^\d{10}$/.test(seconds)||!/^[\w-]{43}$/.test(mac)||extra.length)return null;
+  const issued=Number(seconds),age=Math.floor(nowMs/1000)-issued;
+  if(!Number.isSafeInteger(age)||age<0||age>=300||!safeEqual(flow.token(attempt,issued),token))return null;
+  return {type:"text",text:year,replyToId:context,saraYearAttemptId:attempt};
 }
 function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text" | "media" | "replyToId" | "paymentReceiptRequested" | "welcomePermission" | "saraMenuSelection"> | null {
   const context = WAMID.test(str(dict(message.context).id)) ? { replyToId: str(dict(message.context).id) } : {};
@@ -217,6 +248,9 @@ function messageContent(message: Dict): Pick<MetaInboundMessage, "type" | "text"
     // A list selection records only the requested topic. It never establishes
     // credit access, payment evidence, or consent to a financial operation.
     const saraMenuSelection=message.type==="interactive"&&kind==="list_reply"?readSaraMenuSelection(dict(interactive[kind]).id,text,context.replyToId):undefined;
+    const logoutLabel=/^(cerrar sesi[oó]n|olvidar este whatsapp)$/iu.test(text??"");
+    const logoutId=/^sara\.[^.]+\.5$/.test(str(kind==="list_reply"?dict(interactive[kind]).id:payload));
+    if((logoutLabel||logoutId)&&saraMenuSelection?.title!=="CERRAR SESIÓN")return null;
     return text ? {...context,type:"text",text,...(paymentReceiptRequested?{paymentReceiptRequested:true as const}:{}),...(welcomePermission?{welcomePermission}:{}),...(saraMenuSelection?{saraMenuSelection}:{})} : null;
   }
   if (!["image", "audio", "video", "document", "sticker"].includes(str(message.type))) return null;
@@ -424,7 +458,8 @@ export function createMetaAttentionAdapter(options: Options = {}) {
           const identity = webhookIdentity(message, "from", "from_user_id", list(value.contacts));
           if (!identity || !WAMID.test(id) || !timestamp || message.group_id !== undefined || value.group_id !== undefined
             || (message.recipient_type !== undefined && message.recipient_type !== "individual")) { events.ignored++; continue; }
-          const content = messageContent(message);
+          const content = message.type==="interactive"&&dict(message.interactive).type==="nfm_reply"
+            ? readSaraYearReply(message,identity.recipient,env,now()) : messageContent(message);
           if (content) { const { recipient: from, ...peer } = identity; events.messages.push({ id, from, ...peer, timestamp, ...content }); }
           else events.ignored++;
         }
@@ -682,6 +717,14 @@ export function createMetaAttentionAdapter(options: Options = {}) {
     const text=input.text;
     if(!text.startsWith("*Sara · FINSER PAY:*\n") || text.length>1024 || !text.trim()) return sendText(input,beforeSend);
     const body=text.slice("*Sara · FINSER PAY:*\n".length);
+    if(body===saraReadSessionPrompt||body===saraReadSessionRetry){
+      const flow=saraYearFlow(env,input.recipient);
+      if(flow&&UUID.test(input.attemptId)&&input.replyToId&&WAMID.test(input.replyToId)){
+        const parameters={mode:"published",flow_message_version:"3",flow_id:flow.id,
+          flow_token:flow.token(input.attemptId,Math.floor(now()/1000)),flow_cta:"Ingresar año",flow_action:"navigate",flow_action_payload:{screen:"SARA_YEAR"}};
+        return send(input,{type:"interactive",interactive:{type:"flow",body:{text},action:{name:"flow",parameters}}},beforeSend);
+      }
+    }
     if(body===saraBirthyearOffer&&env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'){
       return send(input,{type:"interactive",interactive:{type:"button",body:{text},action:{buttons:[{
         type:"reply",reply:{id:"sara-holder."+input.attemptId+".0",title:"VALIDAR IDENTIDAD"}
