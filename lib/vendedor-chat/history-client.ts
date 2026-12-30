@@ -66,7 +66,8 @@ export function pastStudy(line:Line):Line {
   if(line.from!=="assistant")return line;
   const terms=line.fields?.some(field=>field.label==="Cupo máximo");
   const oldRestriction=line.text.includes("Solo el vendedor titular puede ver la inicial y el cupo");
-  if(!terms && !oldRestriction && !line.refreshStudy)return line;
+  const rejected=line.text==="La solicitud se encuentra rechazada y no se puede continuar.";
+  if(!terms && !oldRestriction && !rejected && !line.refreshStudy)return line;
   return {from:"assistant",text:"Vuelve a consultar para ver si el estudio sigue disponible.",at:line.at,refreshStudy:true};
 }
 

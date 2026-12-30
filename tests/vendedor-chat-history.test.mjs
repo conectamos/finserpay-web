@@ -112,8 +112,9 @@ test("conserva el hilo, pero una consulta anterior nunca restituye condiciones n
     fields:[{label:"Inicial",value:"27,5%"},{label:"Cupo máximo",value:"$1.800.000"}]};
   const terms={...oldTerms,fields:[...oldTerms.fields,{label:"Vigencia",value:"31/12/2030, 15:15 (hora Colombia)"}]};
   const former={...oldTerms,text:"La solicitud está asignada a otro perfil. Solo el vendedor titular puede ver la inicial y el cupo.",fields:[{label:"Sede",value:"Filtro"}]};
+  const rejected={from:"assistant",text:"La solicitud se encuentra rechazada y no se puede continuar.",at:Date.now()};
   const location={...oldTerms,text:"Ubicación",fields:[{label:"Sede",value:"Centro"}]};
-  for(const line of [oldTerms,terms,former]){
+  for(const line of [oldTerms,terms,former,rejected]){
     const safe=pastStudy(line);
     assert.equal(safe.refreshStudy,true);
     assert.equal(safe.fields,undefined);

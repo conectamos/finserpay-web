@@ -316,7 +316,129 @@ test("seller chat projects only the effective terms of an unsold application to 
     assert.doesNotMatch(result.text, /de tu perfil/);
     assert.deepEqual(await read("condiciones", otherAlly), blocked);
     assert.deepEqual(await read("ubicacion"), blocked);
-    assert.ok(!calls.some(sql => sql.includes('"DataCreditoAssessment"') || sql.includes('"DataCreditoAssessmentSecurePayload"')));
+    // The fallback can check conversion by the last application's exact
+    // assessment id. Never search an unbound assessment by holder or scope.
+    assert.ok(!calls.some(sql => /DataCreditoAssessmentSecurePayload|documentHash|surnameHash/.test(sql)));
+    for (const sql of calls.filter(text => text.includes('"DataCreditoAssessment"'))) {
+      assert.match(sql, /a\.id\s*=\s*r\.assessment_id/);
+      assert.match(sql, /"closedReason"\s*=\s*'RECHAZADA'/);
+      assert.doesNotMatch(sql, /a\."?(score|offer|status)"?\b/);
+    }
+  });
+  const rejection = { status: "blocked", text: "La solicitud se encuentra rechazada y no se puede continuar." };
+  const rejectDraft = `UPDATE "CreditoBorrador" SET estado='CERRADO',"closedReason"='RECHAZADA',"closedAt"=clock_timestamp()`;
+  const rejectPercentage = `${rejectDraft}, "dataCreditoAssessmentId"=NULL,
+    payload=jsonb_build_object('clienteDocumento',"clienteDocumento",'solicitudOrigen','FINSER');
+    DELETE FROM "DataCreditoAssessment"`;
+  await scenario("only the rejection notice is public to enabled sellers, independent of the reason or assessment", async () => {
+    for (const close of [
+      rejectPercentage,
+      `${rejectDraft}, payload=payload||'{"dataCreditoStatus":"RECHAZADO","solicitudOrigen":"DATACREDITO"}';
+        UPDATE "DataCreditoAssessment" SET status='RECHAZADO'`,
+      `${rejectDraft}, payload=payload||'{"administrativeRejectionSource":"FINSER_ADMIN","administrativeRejectionReason":"private"}';
+        UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',score=NULL,offer=NULL`,
+      // The final identity decision leaves the original approved assessment intact.
+      `${rejectDraft}, "identitySigningReachedAt"=now()`,
+    ]) {
+      await pg.exec("SAVEPOINT rejected;" + close);
+      for (const viewer of [actor, otherSeller, otherAlly]) {
+        assert.deepEqual(await read("condiciones", viewer), rejection);
+        assert.deepEqual(await read("ubicacion", viewer), blocked);
+      }
+      await pg.exec("ROLLBACK TO rejected");
+    }
+    assert.equal(manual.lookups.length, 0);
+    assert.ok(!calls.some(sql => /DataCreditoAssessmentSecurePayload|DataCreditoManualCreditLimit/.test(sql)));
+  });
+  await scenario("rejection still requires a valid viewer, a matching application and an allowed document", async () => {
+    await pg.exec(rejectPercentage);
+    assert.deepEqual(await read("condiciones", { ...actor, seller: { ...actor.seller, activo: false } }), blocked);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await read("condiciones", otherAlly, "9001234568"), blocked);
+    for (const change of [
+      `UPDATE "CreditoBorrador" SET "creditoId"=21`,
+      `UPDATE "CreditoBorrador" SET payload=payload||'{"clienteDocumento":"9001234568"}'`,
+      `INSERT INTO "ListaNegraDocumento" VALUES ('9001234567',true)`,
+    ]) {
+      await pg.exec("SAVEPOINT hidden;" + change);
+      assert.deepEqual(await read("condiciones", otherAlly), blocked);
+      await pg.exec("ROLLBACK TO hidden");
+    }
+  });
+  await scenario("a rejected draft with an assessment converted into a sale is no longer reported as rejected", async () => {
+    await pg.exec(rejectDraft);
+    await pg.exec(`UPDATE "CreditoBorrador" SET payload=payload||jsonb_build_object('dataCreditoAssessmentId',gen_random_uuid())`);
+    assert.deepEqual(await read("condiciones", otherAlly), blocked);
+    await pg.exec(`UPDATE "CreditoBorrador" SET payload=payload||jsonb_build_object('dataCreditoAssessmentId',"dataCreditoAssessmentId")`);
+    assert.deepEqual(await read("condiciones", otherAlly), rejection);
+    for (const marker of ['"creditId"=21', '"consumedAt"=now()']) {
+      await pg.exec('SAVEPOINT converted;UPDATE "DataCreditoAssessment" SET ' + marker);
+      for (const viewer of [actor, otherAlly]) assert.deepEqual(await read("condiciones", viewer), blocked);
+      await pg.exec('UPDATE "CreditoBorrador" SET "dataCreditoAssessmentId"=NULL');
+      assert.deepEqual(await read("condiciones", otherAlly), blocked);
+      await pg.exec("ROLLBACK TO converted");
+    }
+  });
+  await scenario("the most recent materialized closure takes precedence over older records and blank autosaves", async () => {
+    await pg.exec(rejectPercentage);
+    await pg.exec(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","vendedorId","clienteDocumento",estado,
+      "closedReason","createdAt","closedAt",payload,"creditoId") SELECT 11,8,4,6,"clienteDocumento",'CERRADO','FINALIZADA',
+      now()-interval '2 days',now()-interval '1 day','{}',21 FROM "CreditoBorrador";
+      INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","vendedorId","clienteDocumento",payload)
+      SELECT 12,8,4,6,"clienteDocumento",'{}' FROM "CreditoBorrador" WHERE id=10`);
+    assert.deepEqual(await read("condiciones", otherAlly), rejection);
+    // With equal creation times the newer application id breaks the tie.
+    await pg.exec(`UPDATE "CreditoBorrador" SET "createdAt"=(SELECT "createdAt" FROM "CreditoBorrador" WHERE id=10),
+      "closedAt"=clock_timestamp() WHERE id=11`);
+    assert.deepEqual(await read("condiciones", otherAlly), blocked);
+  });
+  await scenario("a previous rejection never replaces a newer active application, conflict, withdrawal, expiry or sale", async () => {
+    await pg.exec(`INSERT INTO "CreditoBorrador" (id,"usuarioId","sedeId","vendedorId","clienteDocumento",estado,
+      "closedReason","createdAt","closedAt",payload) SELECT 9,8,4,6,"clienteDocumento",'CERRADO','RECHAZADA',
+      now()-interval '3 days',now()-interval '2 days','{"solicitudOrigen":"FINSER"}' FROM "CreditoBorrador"`);
+    termsOnly(await read("condiciones", otherAlly));
+    assert.equal((await read("ubicacion", otherAlly)).fields[2].value, "Asesor Alfa");
+    for (const mutation of [
+      'INSERT INTO "CreditoBorrador" SELECT * FROM "CreditoBorrador" WHERE id=10',
+      'UPDATE "CreditoBorrador" SET "withdrawalRequestedAt"=now() WHERE id=10',
+      'UPDATE "CreditoBorrador" SET "expiresAt"=now() WHERE id=10',
+      `UPDATE "CreditoBorrador" SET estado='CERRADO',"closedAt"=now(),"closedReason"='EXPIRADA_15_DIAS' WHERE id=10`,
+      `UPDATE "CreditoBorrador" SET estado='CERRADO',"closedAt"=now(),"closedReason"='DESISTIDA' WHERE id=10`,
+      `UPDATE "CreditoBorrador" SET estado='CERRADO',"closedAt"=now(),"closedReason"='FINALIZADA',"creditoId"=21 WHERE id=10`,
+    ]) {
+      await pg.exec("SAVEPOINT newer;" + mutation);
+      for (const viewer of [actor, otherAlly]) noFields(await read("condiciones", viewer));
+      await pg.exec("ROLLBACK TO newer");
+    }
+  });
+  await scenario("an open application with a valid manual override is not rejected by the original assessment", async () => {
+    const id = randomUUID();
+    await pg.exec(`UPDATE "DataCreditoAssessment" SET status='RECHAZADO',"expiresAt"=now()+interval '6 days'`);
+    await pg.query(`UPDATE "CreditoBorrador" SET "manualSaleAuthorizationId"=$1,
+      payload=payload||'{"dataCreditoStatus":"RECHAZADO","creditAuthorizationSource":"INTERNAL_EXCEPTION"}'`, [id]);
+    manual.authority = { id, assessmentId: assessment, authorizationKind: "MANUAL_SALE", policyVersion: 4,
+      expiresAt: deadline, offer };
+    termsOnly(await read("condiciones", otherAlly));
+  });
+  await scenario("an open draft needs a matching retained, unconsumed rejection, never a payload marker alone", async () => {
+    await pg.exec(`UPDATE "CreditoBorrador" SET payload=payload||'{"dataCreditoStatus":"RECHAZADO"}';
+      UPDATE "DataCreditoAssessment" SET status='NO_EVALUADO',offer=NULL,score=NULL`);
+    noFields(await read("condiciones", otherAlly));
+    await pg.exec(`UPDATE "DataCreditoAssessment" SET status='RECHAZADO',score=200`);
+    for (const viewer of [actor, otherAlly]) assert.deepEqual(await read("condiciones", viewer), rejection);
+    assert.equal((await read("ubicacion", otherAlly)).fields[2].value, "Asesor Alfa");
+    for (const change of [
+      '"sellerId"=6', '"aliadoId"=2', `"documentHash"='other'`, `"surnameHash"='other'`,
+      '"consumedAt"=now()', '"creditId"=21', '"retainedUntil"=now()',
+      `"claimTokenHash"='busy',"claimExpiresAt"=NULL`,
+      `"claimTokenHash"='busy',"claimExpiresAt"=now()+interval '1 minute'`,
+    ]) {
+      await pg.exec('SAVEPOINT unmatched;UPDATE "DataCreditoAssessment" SET ' + change);
+      noFields(await read("condiciones", otherAlly));
+      await pg.exec("ROLLBACK TO unmatched");
+    }
+    await pg.exec('DELETE FROM "CreditoBorrador"');
+    assert.deepEqual(await read("condiciones", otherAlly), blocked);
   });
   await scenario("an ambiguous, withdrawn, expired, finalized or blocked request yields no data in either mode", async () => {
     for (const [change, expected] of [
@@ -338,7 +460,7 @@ test("seller chat projects only the effective terms of an unsold application to 
   await scenario("scope, identity, financial snapshot, consumption and in-progress checks cannot be bypassed", async () => {
     for (const change of [
       '"userId"=8', '"sellerId"=6', '"sedeId"=4', '"aliadoId"=2', `"documentHash"='other'`, `"surnameHash"='other'`,
-      `"providerEnvironment"='other'`, `platform='IPHONE'`, `status='RECHAZADO'`, '"retainedUntil"=now()', '"consumedAt"=now()',
+      `"providerEnvironment"='other'`, `platform='IPHONE'`, `status='NO_EVALUADO'`, '"retainedUntil"=now()', '"consumedAt"=now()',
       `"claimTokenHash"='busy',"claimExpiresAt"=NULL`,
       `"claimTokenHash"='busy',"claimExpiresAt"=now()+interval '5 minutes'`,
       `offer=offer-'financialSettings'`, `offer=offer||'{"initialPaymentPercentage":101}'`, `offer=offer||'{"maxFinancedAmount":0}'`,
@@ -364,6 +486,26 @@ test("seller chat projects only the effective terms of an unsold application to 
         "aliadoId",status,score,"policyVersion",offer,"expiresAt","retainedUntil","consumedAt","creditId","reusedFromAssessmentId")
     SELECT gen_random_uuid(),"documentHash","surnameHash","documentLast4",platform,"providerEnvironment",8,6,4,
       2,status,score,"policyVersion",offer,"expiresAt","retainedUntil",now(),21,id FROM "DataCreditoAssessment"`;
+  await scenario("a sibling sale or reservation overrides an open rejection, as do late changes before the reply", async () => {
+    await pg.exec(`UPDATE "DataCreditoAssessment" SET status='RECHAZADO'`);
+    assert.deepEqual(await read("condiciones", otherAlly), rejection);
+    await pg.exec("SAVEPOINT sibling;" + soldReuse);
+    noFields(await read("condiciones", otherAlly));
+    await pg.exec(`UPDATE "DataCreditoAssessment" SET status='APROBADO',"consumedAt"=NULL,"creditId"=NULL,
+      "claimTokenHash"='pending',"claimExpiresAt"=now()+interval '5 minutes' WHERE "reusedFromAssessmentId" IS NOT NULL`);
+    noFields(await read("condiciones", otherAlly));
+    await pg.exec("ROLLBACK TO sibling");
+    for (const change of [sold, `UPDATE "DataCreditoAssessment" SET status='APROBADO'`,
+      `UPDATE "DataCreditoAssessment" SET "claimTokenHash"='busy',"claimExpiresAt"=now()+interval '1 minute'`,
+      `INSERT INTO "ListaNegraDocumento" VALUES ('9001234567',true)`]) {
+      await pg.exec("SAVEPOINT late");
+      let changed = false;
+      afterDocumentState = async () => { await pg.exec(change); changed = true; };
+      noFields(await read("condiciones", otherAlly));
+      assert.equal(changed, true);
+      await pg.exec("ROLLBACK TO late");
+    }
+  });
   const sales = [sold, soldReuse, 'UPDATE "CreditoBorrador" SET "creditoId"=21',
     'UPDATE "CreditoBorrador" SET "closedAt"=now()', `UPDATE "CreditoBorrador" SET "closedReason"='FINALIZADA'`,
     `UPDATE "CreditoBorrador" SET estado='CERRADO'`, 'UPDATE "DataCreditoAssessment" SET "consumedAt"=now()',

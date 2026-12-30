@@ -36,6 +36,7 @@ const blocked = (text: string): SellerChatReply => ({ status: "blocked", text })
 const unavailable = () => blocked("No encontré una solicitud abierta para esta cédula. Comprueba el número en Solicitudes. Si ya se convirtió en venta, sus condiciones dejan de estar disponibles.");
 const review = () => blocked("Encontré la solicitud, pero no pude verificar una oferta vigente. Revisa el estudio en Solicitudes antes de cotizar.");
 const expired = () => blocked("Tu solicitud venció. Abre Solicitudes y revisa el historial antes de iniciar otra gestión.");
+const rejected = () => blocked("La solicitud se encuentra rechazada y no se puede continuar.");
 
 // Use the same materialization and signature boundaries as findActiveByIdentity.
 // An autosave without a study or signature must not hide the actual application.
@@ -68,6 +69,41 @@ const activeOwner = `
   WHERE (SELECT count(*) FROM matches) = 1
     AND m."withdrawalRequestedAt" IS NULL AND m."closedReason" IS NULL AND d."closedAt" IS NULL AND m.consistent`;
 
+// A rejected application may have been closed before a risk assessment
+// existed. Read its final state directly. A later materialized request, or a
+// current open request, takes precedence over an older rejection.
+async function latestRejection(documento: string) {
+  const [row] = await prisma.$queryRawUnsafe<Array<{ rejected: boolean }>>(
+    `${activeDraft}, last_request AS (
+      SELECT d.estado, d."closedReason", d."creditoId",
+        (NULLIF(d."payload"->>'clienteDocumento','') IS NULL OR
+          regexp_replace(d."payload"->>'clienteDocumento','[^0-9]','','g') = $1::text)
+          AND (d."dataCreditoAssessmentId" IS NULL OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NULL
+            OR d."dataCreditoAssessmentId"::text=d."payload"->>'dataCreditoAssessmentId') AS consistent,
+        COALESCE(d."dataCreditoAssessmentId", CASE
+          WHEN d."payload"->>'dataCreditoAssessmentId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN (d."payload"->>'dataCreditoAssessmentId')::uuid END) AS assessment_id
+      FROM "CreditoBorrador" d
+      WHERE regexp_replace(COALESCE(d."clienteDocumento",''), '[^0-9]', '', 'g') = $1::text
+        AND (d."creditoId" IS NOT NULL OR d."closedReason" IS NOT NULL
+          OR d."identitySigningReachedAt" IS NOT NULL OR d."dataCreditoAssessmentId" IS NOT NULL
+          OR UPPER(d."payload"->>'solicitudOrigen') = 'DATACREDITO'
+          OR NULLIF(d."payload"->>'dataCreditoStatus','') IS NOT NULL
+          OR NULLIF(d."payload"->>'dataCreditoAssessmentId','') IS NOT NULL)
+      ORDER BY d."createdAt" DESC, d.id DESC LIMIT 1
+    )
+    SELECT EXISTS (
+      SELECT 1 FROM last_request r
+      WHERE r.estado='CERRADO' AND r."closedReason"='RECHAZADA'
+        AND r."creditoId" IS NULL AND r.consistent
+        AND NOT EXISTS (SELECT 1 FROM "DataCreditoAssessment" a
+          WHERE a.id = r.assessment_id AND (a."creditId" IS NOT NULL OR a."consumedAt" IS NOT NULL))
+    ) AND NOT EXISTS (SELECT 1 FROM matches) AS rejected`,
+    documento,
+  );
+  return row?.rejected === true;
+}
+
 function displayName(input: string | null | undefined, documento: string) {
   const value = input?.trim().replace(/\s+/gu, " ");
   const digits = value?.replace(/\D/g, "") ?? "";
@@ -99,6 +135,7 @@ async function locate({ seller, user }: SellerChatActor, documento: string, fall
   );
   if (row?.conflict) return blocked("No puedo identificar una sola solicitud activa. Revisa tus registros en Solicitudes y pide ayuda a soporte para resolver la coincidencia.");
   if (row?.withdrawal) return blocked("Tu solicitud tiene un desistimiento pendiente. Revisa su estado en Solicitudes antes de continuar.");
+  if (fallback && await latestRejection(documento)) return rejected();
   if (row?.expired) return expired();
   if (fallback) return unavailable();
   const aliado = displayName(row?.aliado, documento);
@@ -137,8 +174,8 @@ const validPercent = (value: number) => Number.isFinite(value) && value >= 0 && 
 // Only inspect the identity hash of the exact retained study owned by this draft.
 // The provider's display surname can differ from the original query surname.
 async function studyBinding(draft: StudyDraft, documentHash: string, platform: string, environment: string) {
-  const [row] = await prisma.$queryRawUnsafe<Array<{ revision: string; surnameHash: string; busy: boolean }>>(
-    `SELECT a.xmin::text AS revision, a."surnameHash",
+  const [row] = await prisma.$queryRawUnsafe<Array<{ revision: string; surnameHash: string; status: string; busy: boolean }>>(
+    `SELECT a.xmin::text AS revision, a."surnameHash", a.status,
       (a."claimTokenHash" IS NOT NULL AND (a."claimExpiresAt" IS NULL OR a."claimExpiresAt">clock_timestamp())) AS busy
     FROM "DataCreditoAssessment" a
     JOIN "CreditoBorrador" d ON d.id=$9 AND d.xmin::text=$10 AND d.estado='ABIERTO'
@@ -198,7 +235,21 @@ async function terms(actor: SellerChatActor, documento: string): Promise<SellerC
     ...scope, ...identity, solicitudId: draft.id, assessmentId: draft.assessmentId, platform, providerEnvironment,
   };
   const authority = await getCreditRiskAuthorizationForDraft(match);
-  if (!authority) return review();
+  if (!authority) {
+    if (binding.status !== "RECHAZADO") return review();
+    const state = await getDataCreditoAssessmentDocumentState({
+      id: draft.assessmentId, documentHash: saved.documentHash, providerEnvironment,
+    });
+    if (state.consumedElsewhere || state.inProgress) return review();
+    await assertDocumentNotBlacklisted(documento);
+    const current = await activeStudy(documento);
+    if (!current || current.id !== draft.id || current.revision !== draft.revision)
+      return unavailable();
+    if (await getCreditRiskAuthorizationForDraft(match)) return review();
+    const checked = await studyBinding(current, saved.documentHash, platform, providerEnvironment);
+    return checked?.revision === binding.revision && !checked.busy && checked.status === "RECHAZADO"
+      ? rejected() : review();
+  }
   const { assessment, offer, source, exceptionId } = authority;
   const hashes = buildDataCreditoIdentityHashes(identity);
   if (assessment.id !== draft.assessmentId || !dataCreditoAssessmentMatchesScope(assessment, scope) ||
