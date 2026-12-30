@@ -548,6 +548,8 @@ export async function upgradeSaraDaptaContext(env=process.env){
  validateSaraDaptaContextRelease(env);
  const activate=env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED==='true';
  if(activate){
+  const raw=env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL??'',cap=Number(env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS);
+  if(!raw||raw!==raw.trim()||raw.length>2048||!Number.isSafeInteger(cap)||cap<10||cap>10000)throw fail('sara_context_configuration');
   const {verifyDaptaContextProvider}=await import('./dapta-provider-probe.mjs');
   const proof=await verifyDaptaContextProvider({env});
   console.log('Dapta contextual synthetic provider verified',proof);
@@ -558,6 +560,20 @@ export async function upgradeSaraDaptaContext(env=process.env){
  try{
   try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
   catch(error){throw fail('routing_connection',state(error))}
+  if(activate){
+   const {readSaraDaptaContextHealth}=await import('./sara-dapta-context-health.mjs');
+   try{
+    await db.query('BEGIN READ ONLY');
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    const installed=await db.query("SELECT to_regprocedure('movil_collections_model.context_messages(text,text,text,uuid)') IS NOT NULL AS available");
+    if(installed.rows[0]?.available){
+     const summary=await readSaraDaptaContextHealth(db);
+     console.log('Sara contextual counters',JSON.stringify(summary));
+    }
+    await db.query('COMMIT');
+   }catch(error){await db.query('ROLLBACK');throw fail('sara_context_read',state(error))}
+  }
   await withRoutingLockRetry(db,async run=>{
    await run('owner_lock',async()=>{
     const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
@@ -571,6 +587,7 @@ export async function upgradeSaraDaptaContext(env=process.env){
     const birthyear=await import('./sara-birthyear-auth.mjs');
     const payoff=await import('./sara-payoff-context.mjs');
     const context=await import('./sara-dapta-context.mjs');
+    await context.upgradeSaraContextVocabulary(db);
     await verifyVoiceOwnerRetryBoundary(db);
     await retry.verifyRetrySchema(db);
     await economic.verifySaraDaptaModel(db,{access:'active'});
@@ -578,6 +595,13 @@ export async function upgradeSaraDaptaContext(env=process.env){
     await payoff.verifySaraPayoffContext(db);
     await context.installSaraDaptaContext(db);
     if(activate)await context.grantSaraDaptaContextRuntime(db);
+    if(activate){
+     const payment=await import('./sara-payment-intent-recovery.mjs');
+     await payment.installSaraDirectPaymentPhrases(db);
+     await payment.verifySaraPaymentIntentRecovery(db);
+     const replies=await db.query("SELECT count(*)::int AS matches FROM unnest($1::text[]) v CROSS JOIN LATERAL movil_collections_live.policy(v,NULL) r WHERE r.action_kind='payment-help' AND r.reply_text=$2",[['para un pago','realizar un pago'],context.saraContextGuidance['payment-methods']]);
+     if(replies.rows[0]?.matches!==2)throw fail('sara_payment_phrases');
+    }
     await context.verifySaraDaptaContext(db,{access:activate?'active':'dormant'});
     await payoff.verifySaraPayoffContext(db);
     await birthyear.verifySaraBirthyearAuth(db,{access:'active'});

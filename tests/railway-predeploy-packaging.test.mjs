@@ -104,6 +104,7 @@ test("Sara's payoff context release is included in the runner", () => {
 test("Sara's Dapta context release and provider verification are included in the runner", () => {
   const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-dapta-context.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-dapta-context-health.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/dapta-provider-probe.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/dapta-context-words.json"), true);
 });

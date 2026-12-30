@@ -10,7 +10,7 @@ const root=fileURLToPath(new URL('..',import.meta.url))
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
-const {saraDaptaContextCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const {createSaraDaptaContextModel,saraDaptaContextCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
 const {saraPaymentHelp,saraPayoffGuidance}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
 const ca=new X509Certificate(pem),date=new Date(Date.parse(ca.validFrom)+10_000)
@@ -34,6 +34,8 @@ async function until(condition){
 }
 
 test('context scheduling handles two conversations concurrently, completes each generic turn, and never waits to send known native payment instructions',async t=>{
+  const diagnostics=[]
+  t.mock.method(console,'info',(...args)=>diagnostics.push(args))
   const rows=[row(1),row(2),row(3),row(4,'payment-help',saraPaymentHelp)]
   const contexts={
     [uuid(1)]:[{role:'user',text:'quiero saber cuanto debo'},{role:'assistant',text:'cuentame que necesitas revisar'},{role:'user',text:'entonces como podemos cancelar la deuda pendiente'}],
@@ -105,9 +107,77 @@ test('context scheduling handles two conversations concurrently, completes each 
     assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:0})
     assert.equal(calls.length,3);assert.equal(settled.find(item=>item.inbound===uuid(3)).intent,null)
     assert.ok(sqlEvents.some(sql=>sql.includes('finser.sara_context_mode')))
+    const stages=diagnostics.map(([label,stage,...extra])=>{
+      assert.equal(label,'[collections-resident] dapta-context')
+      assert.equal(extra.length,0)
+      return stage
+    })
+    for(const stage of ['configured','candidate-queued','admitted','provider-request','settled','provider-unavailable','settlement-declined'])assert.ok(stages.includes(stage),stage)
+    assert.equal(new Set(stages).size,stages.length,'diagnostics are throttled by fixed stage')
   }finally{
     for(const pending of calls)if(concurrent>0)pending.complete(new Response(null,{status:503}))
     fakeFetch.mock.restore()
+  }
+})
+
+test('admission-empty, malformed projection and model rejection have only fixed stage diagnostics and preserve the fallback',async()=>{
+  for(const scenario of ['empty','invalid','bad-projection','provider-error','bad-proposal','declined','accepted']){
+    const stages=[],sealed=[]
+    let requests=0
+    const model=createSaraDaptaContextModel({enabled:true,flowUrl:config.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,dailyCredits:500,
+      report(stage){stages.push(stage);if(scenario==='accepted'&&stage==='provider-request')throw Error('diagnostic unavailable')},
+      async query(kind,sql,params){
+        if(kind==='dapta-context-admit'){
+          if(scenario==='empty')return []
+          if(scenario==='invalid')return [{unexpected:'fixture'}]
+          const messages=[{role:'user',text:scenario==='bad-projection'?'private fixture 12345':'omitido pago'}]
+          return [{reservation_ref:uuid(50),messages}]
+        }
+        sealed.push(params.slice(3))
+        return [{chosen:scenario==='accepted'}]
+      },
+      async fetchImpl(){
+        requests++
+        if(scenario==='provider-error')return new Response(null,{status:503})
+        if(scenario==='bad-proposal')return jsonReply('payment-methods','unexpected reply')
+        return jsonReply('payment-methods')
+      }})
+    assert.ok(model)
+    assert.equal(await model.prepare(owner,row(1)),scenario==='accepted')
+    const expected={
+      empty:['admission-empty'],
+      invalid:['admission-invalid'],
+      'bad-projection':['admitted','projection-invalid','settlement-declined'],
+      'provider-error':['admitted','provider-request','provider-unavailable','settlement-declined'],
+      'bad-proposal':['admitted','provider-request','proposal-invalid','settlement-declined'],
+      declined:['admitted','provider-request','settlement-declined'],
+      accepted:['admitted','provider-request','settled'],
+    }
+    assert.deepEqual(stages,expected[scenario])
+    assert.equal(requests,['empty','invalid','bad-projection'].includes(scenario)?0:1)
+    if(scenario==='empty'||scenario==='invalid')assert.equal(sealed.length,0)
+    else assert.deepEqual(sealed,[[uuid(50),scenario==='accepted'||scenario==='declined'?'payment-methods':null,null]])
+  }
+})
+
+test('resident distinguishes its actual enabled configuration from a valid provider-only probe',async t=>{
+  const diagnostics=[]
+  t.mock.method(console,'info',(...args)=>diagnostics.push(args))
+  t.mock.method(console,'warn',()=>{})
+  const cases=[
+    ['configured',{}],
+    ['configuration-disabled',{FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'false'}],
+    ['provider-gate-conflict',{FINSER_MOVIL_SARA_MODEL_ENABLED:'true'}],
+    ['configuration-budget-invalid',{FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:undefined}],
+    ['configuration-unavailable',{FINSER_MOVIL_SARA_DAPTA_FLOW_URL:' '+config.FINSER_MOVIL_SARA_DAPTA_FLOW_URL}],
+  ]
+  for(const [stage,override] of cases){
+    diagnostics.length=0
+    const runtime=createCollectionsLiveRuntime({...config,...override},()=>({}),()=>({async connect(){return{
+      async query(sql){return {rows:sql.startsWith('SELECT session_user')?[roleCheck]:[]}},release(){},
+    }}}),()=>date)
+    assert.deepEqual(await runtime.tick(),{observed:0,accepted:0,held:1})
+    assert.deepEqual(diagnostics,[['[collections-resident] dapta-context',stage]])
   }
 })
 

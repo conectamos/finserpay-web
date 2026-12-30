@@ -10,8 +10,8 @@ import {createCollectionsControlRuntime} from './control'
 import {createScopedVoiceStore,createVoiceTranscriptionRunner} from './voice-transcription-runner'
 import {createPrivateVoiceTranscriber} from './voice-transcription-http'
 import {createSaraEconomicModel} from './sara-economic-model'
-import {createSaraDaptaModel,saraDaptaCandidate} from './sara-dapta-model'
-import {createSaraDaptaContextModel,saraDaptaContextCandidate} from './sara-dapta-context-model'
+import {createSaraDaptaModel,saraDaptaCandidate,saraDaptaMaxCallCredits,saraDaptaMaxDailyCredits} from './sara-dapta-model'
+import {createSaraDaptaContextModel,saraDaptaContextCandidate,type SaraDaptaContextStage} from './sara-dapta-context-model'
 import saraEconomicCatalog from './sara-economic-copy.json'
 import {FINSER_WELCOME_PERMISSION_TEMPLATE,FINSER_WELCOME_PLAN_V2_TEMPLATE,FINSER_WELCOME_PLAN_V3_TEMPLATE,FINSER_WELCOME_CONECTAMOS_TEMPLATE,selectedWelcomePlanTemplate} from '@/lib/whatsapp-automation-meta-config'
 
@@ -119,7 +119,7 @@ function sanitizedSqlState(error:unknown):NativeSqlState{
   const code=error&&typeof error==='object'&&'code' in error?error.code:undefined
   return approvedSqlStates.find(state=>state===code)??'unknown'
 }
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,reportContext:(stage:SaraDaptaContextStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
   const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&holder!==null
   async function query(operation:NativeOperation,sql:string,params:unknown[],write:boolean,purpose?:'candidate'|'learning-review'){
     let client:Client|undefined,done=false,stage:NativeQueryStage='connect'
@@ -162,10 +162,18 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   const daptaModel=createSaraDaptaModel({enabled:daptaRequested&&!openAIRequested,flowUrl:env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,
     dailyCredits:Number(env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS),timeoutMs:env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS===undefined?undefined:Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS),
     query:(operation,sql,params)=>query(operation,sql,params,true,'candidate')})
-  const contextModel=createSaraDaptaContextModel({enabled:daptaRequested&&!openAIRequested&&env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED==='true',
-    flowUrl:env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,dailyCredits:Number(env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS),
+  const contextRequested=env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED==='true'
+  const contextCredits=Number(env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS)
+  const contextModel=createSaraDaptaContextModel({enabled:daptaRequested&&!openAIRequested&&contextRequested,
+    flowUrl:env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,dailyCredits:contextCredits,
     timeoutMs:env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS===undefined?undefined:Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS),
-    query:(operation,sql,params)=>query(operation,sql,params,true,'candidate')})
+    query:(operation,sql,params)=>query(operation,sql,params,true,'candidate'),report:reportContext})
+  if(contextRequested){
+    if(contextModel)reportContext('configured')
+    else if(!daptaRequested||openAIRequested)reportContext('provider-gate-conflict')
+    else if(!Number.isSafeInteger(contextCredits)||contextCredits<saraDaptaMaxCallCredits||contextCredits>saraDaptaMaxDailyCredits)reportContext('configuration-budget-invalid')
+    else reportContext('configuration-unavailable')
+  }else if(daptaRequested)reportContext('configuration-disabled')
 
   // Do not block recognized financial turns while Dapta responds to another
   // chat. At most two contextual HTTP requests are in flight. Every eligible
@@ -177,6 +185,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   const contextPending=(owner:OwnerContext,row:NativeRow)=>!!contextModel&&saraDaptaContextCandidate(row)&&!contextCompleted.has(contextKey(owner,row))
   function prepareContext(owner:OwnerContext,rows:NativeRow[]){
     if(!contextModel)return false
+    if(rows.some(row=>row.action_kind==='clarification'||row.action_kind==='greeting')&&!rows.some(saraDaptaContextCandidate))reportContext('candidate-ineligible')
     let scheduled=false
     const cutoff=Date.now()-120_000
     for(const [key,completedAt] of contextCompleted)if(completedAt<cutoff)contextCompleted.delete(key)
@@ -186,6 +195,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       const key=contextKey(owner,row)
       if(contextInFlight.has(key))continue
       contextInFlight.add(key)
+      reportContext('candidate-queued')
       scheduled=true
       void contextModel.prepare(owner,row).catch(()=>false).finally(()=>{
         contextCompleted.set(key,Date.now())
@@ -374,12 +384,21 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     // Only a fixed stage code is logged; errors may contain private data.
     console.warn('[collections-resident] held',stage)
   }
+  const nextContextDiagnostic=new Map<SaraDaptaContextStage,number>()
+  function reportDaptaContext(stage:SaraDaptaContextStage){
+    const at=Date.now()
+    if(at<(nextContextDiagnostic.get(stage)??0))return
+    nextContextDiagnostic.set(stage,at+60_000)
+    // Only fixed readiness, admission and transport stages, no identifiers,
+    // customer text, model output, credentials or provider error detail.
+    try{console.info('[collections-resident] dapta-context',stage)}catch{/* Keep diagnostics independent of dispatch. */}
+  }
   const initSource=()=>{
     if(!config)config=readConfig(env,clock())
     if(!residentSource){
       holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock):null
       documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
-      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,env,voice!==null)
+      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,reportDaptaContext,env,voice!==null)
     }
     return {config,residentSource}
   }

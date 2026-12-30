@@ -360,5 +360,38 @@ test('context and legacy Dapta share one per-turn charge and cap, revalidate sta
     assert.equal((await f.worker(contextSettle,[...args,winnerReservation,'unknown','Entiendo, cuéntame.']))[0].chosen,false,'after the bounded wait, the native fallback wins and a late model proposal cannot overwrite it')
     assert.deepEqual(await f.protectedCounts(),initial)
     if(f.db.fork)assert.ok(f.db.fork,'independent real TLS sessions tested')
+    // Exercise the transition from the first production vocabulary to the
+    // expanded one, including idempotency and the public payment route.
+    const {upgradeSaraContextVocabulary}=await import('../scripts/movil-ai-mfin/sara-dapta-context.mjs')
+    const {installSaraDirectPaymentPhrases}=await import('../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs')
+    const [current]=await f.q("SELECT pg_get_functiondef('movil_collections_model.context_sanitize(text)'::regprocedure) AS ddl")
+    const priorVocabulary=current.ddl.replace(",'un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla') THEN token",") THEN token")
+    assert.notEqual(priorVocabulary,current.ddl)
+    await f.q(priorVocabulary)
+    const project=async text=>(await f.q('SELECT movil_collections_model.context_sanitize($1) AS sanitized',[text]))[0].sanitized
+    assert.equal(await project('realizar un pago'),'omitido pago')
+    await upgradeSaraContextVocabulary(f.db)
+    await upgradeSaraContextVocabulary(f.db)
+    assert.equal(await project('realizar un pago'),'realizar un pago')
+    assert.equal(await project('Mi cédula es 900840001'),'dato omitido')
+    await installSaraDirectPaymentPhrases(f.db)
+    await verifySaraDaptaContext(f.db,{access:'active'})
+    await release.verifyVoiceOwnerRetryBoundary(f.db)
+    const {payment}=await import('../scripts/movil-ai-mfin/sara-public-info.mjs')
+    const payer=await f.chat()
+    for(const text of ['para un pago','realizar un pago']){
+      const event=await payer.input(text)
+      await f.send(event,'payment-help',payment)
+    }
+    assert.equal(await f.spend(),cap)
+    await f.q('BEGIN READ ONLY')
+    try{
+      const {readSaraDaptaContextHealth}=await import('../scripts/movil-ai-mfin/sara-dapta-context-health.mjs')
+      const health=await readSaraDaptaContextHealth(f.db)
+      assert.equal(health.budget_remaining,0)
+      assert.equal(health.target_generic_eligible,0)
+      assert.equal(health.read_only,true)
+      assert.equal(health.recent_context_attempts>0,true)
+    }finally{await f.q('ROLLBACK')}
   }finally{await f.db.close()}
 })

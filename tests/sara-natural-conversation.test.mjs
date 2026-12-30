@@ -11,7 +11,7 @@ import {installSaraNaturalConversation} from '../scripts/movil-ai-mfin/sara-natu
 import {validateSofiaCommercialCopy,installSofiaDaptaContinuity,verifySofiaDaptaContinuity} from '../scripts/movil-ai-mfin/sara-commercial-routing.mjs'
 import {recovery as oldRecovery} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
 import {installSaraEconomicModel,verifySaraEconomicModel,saraEconomicCatalog,installSaraDaptaModel} from '../scripts/movil-ai-mfin/sara-economic-model.mjs'
-import {installSaraPaymentIntentRecovery,verifySaraPaymentIntentRecovery} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
+import {installSaraPaymentIntentRecovery,verifySaraPaymentIntentRecovery,installSaraDirectPaymentPhrases} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
 import {payment as officialPayment} from '../scripts/movil-ai-mfin/sara-public-info.mjs'
 
 const owner=['MCOL-S-'+'1'.repeat(32),'OWNER-REV-0001','a'.repeat(64)]
@@ -235,6 +235,19 @@ test('singular greetings and explicit future payments recover on the native rout
     await installSaraPaymentIntentRecovery(db)
     await installSaraPaymentIntentRecovery(db)
     assert.equal(await verifySaraPaymentIntentRecovery(db),true)
+    const preserved=['Ya realicé el pago','Ya hice un pago','Verificar un pago','¿Cuánto debo pagar?',
+      'No quiero realizar un pago','Quiero realizar un pago y liquidar mi deuda','Realizar un pago, necesito una prórroga',
+      'No puedo realizar un pago','¿Se aplicó mi pago?','Envíame el recibo de un pago','No enviar mensajes']
+    const previous=await Promise.all(preserved.map(text=>policy(text)))
+    assert.equal((await policy('para un pago')).action_kind,'clarification')
+    assert.equal((await policy('realizar un pago')).action_kind,'clarification')
+    await installSaraDirectPaymentPhrases(db)
+    await installSaraDirectPaymentPhrases(db)
+    assert.equal(await verifySaraPaymentIntentRecovery(db),true)
+    assert.deepEqual(await Promise.all(preserved.map(text=>policy(text))),previous)
+    for(const text of ['para un pago','realizar un pago','Quisiera hacer un abono','Hola, para realizar el pago de mi cuota',
+      'Necesito hacer mi pago','¿Cómo hago para hacer un pago?','Buenas tardes Sara, ¿cómo realizo el pago?','Para pagar una cuota'])
+      assert.deepEqual(await policy(text),{action_kind:'payment-help',reply_text:officialPayment},text)
     const after=[]
     for(const [text,attachment] of protectedInputs)after.push(await policy(text,attachment===null?null:JSON.stringify(attachment)))
     assert.deepEqual(after,before)
@@ -248,6 +261,8 @@ test('singular greetings and explicit future payments recover on the native rout
     for(const [text,kind,body] of [
       ['Hola buenas tarde','greeting','¡Buenas tardes! 😊 ¿En qué puedo ayudarte hoy?'],
       ['Voy a pagar cuota','payment-help',officialPayment],
+      ['para un pago','payment-help',officialPayment],
+      ['realizar un pago','payment-help',officialPayment],
     ]){
       const conv=randomUUID(),message=randomUUID(),contact='573000000099',wamid='wamid.'+message
       await q(`INSERT INTO public."AttentionConversation"(id,channel,"metaManaged",phone,status,mode,version)

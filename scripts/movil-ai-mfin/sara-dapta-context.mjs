@@ -330,6 +330,19 @@ export async function verifySaraDaptaContext(db,{access='either'}={}){
  return true
 }
 
+// Advance only the exact initial filter. The prior schema is otherwise left
+// unchanged. The release verifies all function bodies and privileges again.
+export async function upgradeSaraContextVocabulary(db){
+ const signature=sanitize+'(text)'
+ if(!await installedCount(db))return
+ const current=await definition(db,signature)
+ if(current.body===sanitizeBody)return
+ const additions=['un','realizar','buscando','terminar','favor','sigo','saldar','completo','soluciona','hablando','queria','quieres','debiendo','pagarle','informar','pagarla']
+ const legacy=exactly(sanitizeBody,','+additions.map(q).join(',')+') THEN token',') THEN token')
+ if(current.body!==legacy||current.authority.definer||current.authority.config!=='{search_path=pg_catalog}')throw Error('Unknown contextual vocabulary')
+ await patch(db,signature,body=>exactly(body,legacy,sanitizeBody))
+}
+
 export async function installSaraDaptaContext(db){
  const count=await installedCount(db)
  if(count===definitions.length)return verifySaraDaptaContext(db)

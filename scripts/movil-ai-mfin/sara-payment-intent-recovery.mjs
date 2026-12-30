@@ -50,3 +50,32 @@ export async function verifySaraPaymentIntentRecovery(db){
   if(!installed(current.body))throw Error('Sara payment intent not installed')
   return true
 }
+
+// A customer asking how to make a payment can get the existing official
+// instructions without waiting for a language model. Match the entire request
+// to avoid answering a receipt, past payment, settlement or dispute this way.
+const makePayment='^((hola|buen(as|os)? (dias?|tardes?|noches?))( sara)? )?(por favor )?'+
+  '(para (un|el|mi) (pago|abono)|'+
+  '((quiero|quisiera|necesito|voy a|deseo|me gustaria|para|como (puedo|hago para)|donde (puedo|se puede)) )?'+
+  '(realizar|hacer|efectuar) (un|el|mi) (pago|abono)( de (la |mi |una )?cuota)?|'+
+  'como (realizo|hago|efectuo) (un|el|mi) pago|'+
+  '(para |quiero |necesito |voy a )?pagar (una |la |mi )?cuota)( hoy)?( por favor| porfa| gracias)?$'
+const directRule='WHEN message ~ '+quote(makePayment)+' THEN '
+const directPhrases=replacements.map(([,marker],index)=>[marker,directRule+(index===0?"'payment-help'":quote(payment))+' '+marker])
+export async function installSaraDirectPaymentPhrases(db){
+  const before=await definition(db)
+  if(!installed(before.body))throw Error('Missing existing payment intent recovery')
+  const present=directPhrases.map(([,next])=>before.body.split(next).length===2)
+  if(present.every(Boolean))return
+  if(present.some(Boolean))throw Error('Partial payment phrases installation')
+  let body=before.body
+  for(const [marker,next] of directPhrases){
+    if(body.split(marker).length!==2)throw Error('Unexpected payment phrases baseline')
+    body=body.replace(marker,()=>next)
+  }
+  if(before.ddl.split(before.body).length!==2)throw Error('Unexpected payment policy definition')
+  await db.query(before.ddl.replace(before.body,()=>body))
+  const after=await definition(db)
+  if(after.body!==body||JSON.stringify(after.authority)!==JSON.stringify(before.authority)||!installed(after.body))
+    throw Error('Payment phrase installation changed policy authority')
+}
