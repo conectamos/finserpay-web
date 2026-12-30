@@ -47,6 +47,8 @@ const SARA_MENU_COMMANDS: Record<SaraMenuTitle, string> = {
 };
 export type MetaScope = { phoneNumberId: string; wabaId: string };
 export type MetaMediaKind = "image" | "audio" | "video" | "document" | "sticker";
+export const META_DOCUMENT_EDIT_PENDING = "[Edición de mensaje pendiente de confirmación]";
+export const META_DOCUMENT_EDIT_PREFIX = "Cédula corregida: ";
 export type MetaInboundMessage = {
   id: string; from: string; phone: string | null; name: string | null; timestamp: string;
   userId?: string | null; username?: string | null;
@@ -55,6 +57,7 @@ export type MetaInboundMessage = {
   saraMenuSelection?: {id:string;title:SaraMenuTitle};
   saraYearAttemptId?: string;
   welcomePermission?: {decision:"granted"|"declined";payload:string};
+  messageEdit?: { originalMessageId?: string; correctedDocument?: string };
   media?: { id: string; mimeType: string; sha256?: string; fileName?: string; caption?: string };
 };
 /** A message sent from the business app, not a customer message or a CRM actor. */
@@ -212,6 +215,27 @@ function mediaHash(value: unknown): string | undefined {
 }
 function paymentReceiptLabel(text: string | undefined) {
   return typeof text==="string"&&text.normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase()==="YA REALICE EL PAGO";
+}
+/** An edit event never carries a payment instruction, a new identity or a
+ * completed authorization. Only accept the literal document syntax when
+ * the original message is subsequently authenticated by storage. */
+export function metaEditDocument(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 60) return undefined;
+  return /^(?:(?:cc|c[eé]dula(?: corregida)?)\s*:?\s*)?([0-9]{5,12})(?:\s*(?:cc|c[eé]dula))?$/iu.exec(value.trim())?.[1];
+}
+function readInboundMessageEdit(message: Dict): Pick<MetaInboundMessage,"type"|"text"|"messageEdit"> | null {
+  // The Meta Cloud API can announce an edit without the new content or
+  // previous WAMID. Record the barrier and request the document again.
+  if (message.type === "unsupported" && dict(message.unsupported).type === "edit" &&
+      list(message.errors).some(raw => dict(raw).code === 131051)) {
+    return {type:"text",text:META_DOCUMENT_EDIT_PENDING,messageEdit:{}};
+  }
+  if (message.type !== "edit") return null;
+  const edit = dict(message.edit), originalMessageId = str(edit.original_message_id);
+  if (!WAMID.test(originalMessageId) || originalMessageId === message.id) return null;
+  const content = dict(edit.message);
+  const correctedDocument = content.type === "text" ? metaEditDocument(dict(content.text).body) : undefined;
+  return {type:"text",text:META_DOCUMENT_EDIT_PENDING,messageEdit:{originalMessageId,...(correctedDocument?{correctedDocument}:{})}};
 }
 export function saraMenuChoice(payload:unknown,text:unknown) {
   if(typeof payload!=="string")return undefined;
@@ -489,8 +513,9 @@ export function createMetaAttentionAdapter(options: Options = {}) {
           const identity = webhookIdentity(message, "from", "from_user_id", list(value.contacts));
           if (!identity || !WAMID.test(id) || !timestamp || message.group_id !== undefined || value.group_id !== undefined
             || (message.recipient_type !== undefined && message.recipient_type !== "individual")) { events.ignored++; continue; }
-          const content = message.type==="interactive"&&dict(message.interactive).type==="nfm_reply"
-            ? readSaraYearReply(message,identity.recipient,env,now()) : messageContent(message);
+          const content = message.type==="edit"||message.type==="unsupported" ? readInboundMessageEdit(message)
+            : message.type==="interactive"&&dict(message.interactive).type==="nfm_reply"
+              ? readSaraYearReply(message,identity.recipient,env,now()) : messageContent(message);
           if (content) { const { recipient: from, ...peer } = identity; events.messages.push({ id, from, ...peer, timestamp, ...content }); }
           else events.ignored++;
         }

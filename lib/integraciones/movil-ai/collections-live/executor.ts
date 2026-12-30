@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraPaymentProofDocument,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraPaymentImagePrompt} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import {saraEconomicVariant} from './sara-economic-model'
@@ -19,7 +19,7 @@ type Reserved={result:'reserved'|'duplicate';outbox_id:string;lease_token:string
 type NativeReceipt={inbound_id:string;conversation_id:string;outbox_id:string;expected_version:number;received_at:Date|string;action_kind:PublicKind;status:string;occurred_at:Date|string;human_queued:boolean}
 export type DocumentPlan={kind:'receipt'|'paz-y-salvo';sourceDigest:string;documentDigest:string;fileName:string;caption:string;render():Promise<Uint8Array>}
 export type LiveSource={observe(owner:OwnerContext):Promise<NativeRow[]>;reserve(owner:OwnerContext,row:NativeRow,claim:Claim):Promise<Reserved|null>;presentation?(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<string|null>;start(owner:OwnerContext,outboxId:string,leaseToken:string):Promise<boolean>;finish(owner:OwnerContext,outboxId:string,leaseToken:string,providerId:string|null,uncertain:boolean):Promise<string>;receipt(owner:OwnerContext,claim:Claim):Promise<NativeReceipt|null>;prepareDocument?(owner:OwnerContext,row:NativeRow,exceptOutbox:string|null):Promise<DocumentPlan|null>;attachDocument?(owner:OwnerContext,outboxId:string,leaseToken:string,documentDigest:string,mediaId:string,fileName:string,size:number,bytesDigest:string):Promise<boolean>}
-type SendBase={recipient:string;attemptId:string;replyToId:string;lastInboundAt:Date;cutoverConfirmed:boolean}
+type SendBase={recipient:string;attemptId:string;replyToId?:string;lastInboundAt:Date;cutoverConfirmed:boolean}
 export type Provider={verifyConnection:()=>Promise<unknown>;sendText:(input:SendBase&{text:string;presentationText?:string},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;uploadMedia?:(input:{bytes:Uint8Array;mimeType:'application/pdf';fileName:string;kind:'document'})=>Promise<{mediaId:string}>;sendMedia?:(input:SendBase&{mediaId:string;caption:string;fileName:string;kind:'document'},beforeSend:()=>Promise<void>)=>Promise<{providerMessageId:string;recipient:string}>;downloadMedia?:(input:{mediaId:string;maxBytes:number})=>Promise<{bytes:Uint8Array;mimeType:string;status:number}>}
 export type ObserveResult={status:'observed';turns:{authority:Authority;decision:PublicDecision;receivedAt:string}[]}
 export type LiveResult=ObserveResult|{status:'blocked'|'duplicate'|'uncertain'|'accepted'|'delivered'|'read'|'failed';reason?:string;receipt?:{claimRef:string;receiptRef:string;inboundRef:string;actionDigest:string;occurredAt:string;delivery:string;humanQueued:boolean}}
@@ -49,8 +49,8 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   sales:Object.values(sofiaCommercialCopy),
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?',...saraNaturalGreetings],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
-  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
-  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',...Object.values(saraPayoffGuidance)],
+  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,saraDocumentAcknowledged,saraCorrectedDocumentPrompt,saraPaymentImagePrompt,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
+  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',saraCorrectedDocumentPrompt,saraPaymentProofDocument,...Object.values(saraPayoffGuidance)],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']
@@ -192,10 +192,11 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
         if(!reservation)return unavailable('reservation-blocked')
         if(reservation.result==='duplicate')return receipt(owner,claim)
         const {outbox_id:outboxId,lease_token:leaseToken,contact_key:contactKey,inbound_at:inboundAt,inbound_wamid:inboundWamid,reply_text:replyText}=reservation
-        if(!uuid.test(outboxId)||!leaseToken||!uuid.test(leaseToken)||!contactKey||!inboundAt||!inboundWamid||!wamid.test(inboundWamid)||replyText!==expected.message||iso(inboundAt)!==projected.receivedAt)return unavailable('reservation-invalid')
+        if(!uuid.test(outboxId)||!leaseToken||!uuid.test(leaseToken)||!contactKey||!inboundAt||typeof inboundWamid!=='string'||(inboundWamid!==''&&!wamid.test(inboundWamid))||replyText!==expected.message||iso(inboundAt)!==projected.receivedAt)return unavailable('reservation-invalid')
         let started=false
         try{
-          const base={recipient:contactKey,attemptId:outboxId,replyToId:inboundWamid,lastInboundAt:new Date(inboundAt),cutoverConfirmed:true}
+          // A verified edit event is not a quotable WhatsApp message. Only the native reservation can omit its context.
+          const base:SendBase={recipient:contactKey,attemptId:outboxId,...(inboundWamid!==''?{replyToId:inboundWamid}:{}),lastInboundAt:new Date(inboundAt),cutoverConfirmed:true}
           // The canonical decision, action hash and button/document semantics
           // never change. Only the database-sealed presentation of this exact
           // lease can be displayed to a customer. A failed seal cannot be sent.

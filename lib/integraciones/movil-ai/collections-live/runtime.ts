@@ -3,6 +3,7 @@ import {Pool,type PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
+import {createPaymentProofReader,paymentProofSummary,readTypedPaymentClaim,type PaymentOcr,type PaymentProofDownload} from './payment-proof'
 import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry} from './public-copy'
 import {createResidentHealth} from './resident-health'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
@@ -130,8 +131,19 @@ function sanitizedSqlState(error:unknown):NativeSqlState{
   const code=error&&typeof error==='object'&&'code' in error?error.code:undefined
   return approvedSqlStates.find(state=>state===code)??'unknown'
 }
-function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,reportContext:(stage:SaraDaptaContextStage|SaraDaptaDialogueStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean){
+function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSource|null,extensions:boolean,learning:boolean,commercial:boolean,report:(stage:ResidentFailureStage)=>void,reportContext:(stage:SaraDaptaContextStage|SaraDaptaDialogueStage)=>void,env:NodeJS.ProcessEnv,voiceEnabled:boolean,paymentDownload:PaymentProofDownload,paymentOcr?:PaymentOcr){
   const birthyearEnabled=env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'&&holder!==null
+  const paymentProofReader=createPaymentProofReader(paymentDownload,paymentOcr)
+  function verifiedReadOnlyReply(verified:Extract<Awaited<ReturnType<HolderSource['read']>>,{status:'ready'}>,key:string){
+    if(verified.supportTopic!=='payment-status')return collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic)
+    const records=verified.context.source.creditos
+    if(verified.paymentClaimText)return paymentProofSummary(records,readTypedPaymentClaim(verified.paymentClaimText),'typed')
+    if(verified.paymentProof){
+      const inspection=paymentProofReader.inspect(key,verified.paymentProof)
+      return inspection.state==='pending'?null:paymentProofSummary(records,inspection.claim,'proof')
+    }
+    return paymentProofSummary(records,null,'general')
+  }
   // Bounded resident-only failure counts. No account fields or durable
   // records are retained; a changed owner or native version starts a new key.
   const delayedReads=new Map<string,{count:number;at:number;extensionUncertain?:true}>()
@@ -388,7 +400,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
             if(reply){prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest});continue}
           }
           if(credit.contactAccess==='session'&&credit.canExtend)continue
-          const reply=collectionsAccountSummary(credit.context.source.creditos,credit.contactAccess,credit.supportTopic)
+          const reply=verifiedReadOnlyReply(credit,key)
           if(!reply)continue
           prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
         }catch{report('financial-row-unavailable')}
@@ -472,7 +484,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
           // Cache only an already projected read-only reply for this initial
           // discovery. Every dispatch reobserves and rereads the protected
           // balance with current scope, version and source digest.
-          const reply=collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic)
+          const reply=verifiedReadOnlyReply(verified,key)
           if(reply)cycle.initialReadOnly.set(key,{reply,sourceDigest:verified.nativeDigest})
         }
       }
@@ -497,7 +509,7 @@ async function readBody(request:Request){
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
 type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
-export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env)){
+export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env),paymentOcr?:PaymentOcr){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
@@ -549,7 +561,8 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
     if(!residentSource){
       holderSource=env[prefix+'PUBLIC_ONLY']==='false'?createNativeHolderCreditSource(env,config.referenceKey,poolFactory,clock,(stage,error)=>reportResidentStage(`db-identity-${stage}-${sanitizedSqlState(error)}`)):null
       documentSource=holderSource&&env[prefix+'DOCUMENTS_ENABLED']==='true'?createNativeCollectionsDocumentSource({enabled:true,referenceKey:config.referenceKey,clock}):null
-      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,reportDaptaContext,env,voice!==null)
+      residentSource=source(poolFactory(config.database),holderSource,documentSource,env[prefix+'SARA_EXTENSIONS_ENABLED']==='true',learningEnabled,commercialEnabled,reportResidentStage,reportDaptaContext,env,voice!==null,
+        async media=>residentProvider?.downloadMedia?residentProvider.downloadMedia(media):null,paymentOcr)
     }
     return {config,residentSource}
   }

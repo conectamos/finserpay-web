@@ -433,6 +433,8 @@ export async function upgradeSaraBirthyearBindings(db){
   const current=await definition(db,signature)
   if(current.authority.definer||current.authority.volatility!=='s'||current.authority.config!=='{search_path=pg_catalog}')throw Error('Birth-year binding metadata drift')
   if(current.body===phoneBirthInbound||current.body===opaqueBirthInbound)return true
+  const proof=await import('./sara-payment-proof-context.mjs')
+  if(current.body===proof.paymentProofBirthInboundBody(opaqueBirthInbound))return proof.verifySaraPaymentProofContext(db)
   if(current.body!==legacyBirthInbound)throw Error('Unknown birth-year phone binding')
   const change=await replaceDefinition(db,signature,body=>once(body,legacyBirthInbound,phoneBirthInbound))
   const {rows}=await db.query(`UPDATE ${identity}.birth_manifest
@@ -460,6 +462,9 @@ export async function upgradeSaraBirthyearOpaqueContacts(db){
   if(!button.authority.definer||button.authority.volatility!=='s'||button.authority.config!=='{search_path=pg_catalog}')throw Error('Sara extension button metadata drift')
   const buttonInstalled=button.body===saraExtensionButtonParentOpaque
   if(current.body===opaqueBirthInbound&&bundleInstalled&&buttonInstalled&&details.functions[extensionButtonSignature])return true
+  const proof=await import('./sara-payment-proof-context.mjs')
+  if(current.body===proof.paymentProofBirthInboundBody(opaqueBirthInbound)&&bundleInstalled&&buttonInstalled&&details.functions[extensionButtonSignature])
+    return proof.verifySaraPaymentProofContext(db)
   if(current.body!==phoneBirthInbound||bundleInstalled||buttonInstalled||details.functions[extensionButtonSignature]||button.body!==saraExtensionButtonParentBaseline||bundle.body.split(phoneBundleContact).length!==2||
      !bundle.body.includes(`LEFT JOIN LATERAL ${identity}.birth_active_context(s,rev,proof,inbound) year_session ON true`))
      throw Error('Unknown birth-year opaque binding baseline')

@@ -461,6 +461,10 @@ export function validateSaraBirthyearRelease(env) {
  validateSaraRecoveryRelease({...env,FINSER_SARA_RECOVERY_RELEASE_COMMIT:pin});
 }
 
+async function verifyInstalledSaraPaymentProof(db){
+ return (await import('./sara-payment-proof-context.mjs')).verifyInstalledSaraPaymentProofContext(db);
+}
+
 /** Isolated alternate-chat verification; financial-operation permissions are unchanged. */
 export async function upgradeSaraBirthyearAuth(env=process.env){
  validateSaraBirthyearRelease(env);
@@ -503,7 +507,7 @@ export async function upgradeSaraBirthyearAuth(env=process.env){
     await economic.verifySaraDaptaModel(db,{access:'active'});
     await retry.verifyRetrySchema(db);
     await birthyear.installSaraBirthyearAuth(db);
-    if(activate){
+    if(activate&&!await verifyInstalledSaraPaymentProof(db)){
      await birthyear.activateSaraBirthyearAuth(db);
      await birthyear.upgradeSaraBirthyearBindings(db);
      await birthyear.upgradeSaraIdentifiedMenu(db);
@@ -559,7 +563,7 @@ export async function upgradeSaraOpaqueBirthyearRelease(env=process.env){
     await db.query("SET LOCAL statement_timeout='5000ms'");await db.query('SET LOCAL jit=off');
     await verifyVoiceOwnerRetryBoundary(db);
     const birthyear=await import('./sara-birthyear-auth.mjs');
-    await birthyear.upgradeSaraBirthyearOpaqueContacts(db);
+    if(!await verifyInstalledSaraPaymentProof(db))await birthyear.upgradeSaraBirthyearOpaqueContacts(db);
     await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
     await (await import('./sara-dapta-context.mjs')).verifySaraDaptaContext(db,{access:'active'});
     await (await import('./sara-dapta-dialogue.mjs')).verifySaraDaptaDialogue(db,{access:'active'});
@@ -567,6 +571,48 @@ export async function upgradeSaraOpaqueBirthyearRelease(env=process.env){
    });
   });
   console.log('sara birthyear opaque Meta binding verified');
+ }finally{await db.end()}
+}
+
+export function validateSaraPaymentProofRelease(env){
+ const pin=env.FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||env.FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT||
+    Object.keys(env).some(name=>name!=='FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin))
+   throw fail('sara_payment_proof_release');
+ validateSaraOpaqueBirthyearRelease({...env,FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT:'',FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT:pin});
+}
+
+/** Apply the receipt and document-correction route using the existing live owner. */
+export async function upgradeSaraPaymentProofRelease(env=process.env){
+ validateSaraPaymentProofRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_payment_proof',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");await db.query('SET LOCAL jit=off');
+    const birthyear=await import('./sara-birthyear-auth.mjs'),context=await import('./sara-dapta-context.mjs'),dialogue=await import('./sara-dapta-dialogue.mjs');
+    const paymentProof=await import('./sara-payment-proof-context.mjs');
+    await verifyVoiceOwnerRetryBoundary(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await context.verifySaraDaptaContext(db,{access:'active'});
+    await dialogue.verifySaraDaptaDialogue(db,{access:'active'});
+    await paymentProof.upgradeSaraPaymentProofContext(db);
+    await paymentProof.verifySaraPaymentProofContext(db);
+    await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+    await context.verifySaraDaptaContext(db,{access:'active'});
+    await dialogue.verifySaraDaptaDialogue(db,{access:'active'});
+    await verifyVoiceOwnerRetryBoundary(db);
+   });
+  });
+  console.log('sara payment proof and document correction verified');
  }finally{await db.end()}
 }
 

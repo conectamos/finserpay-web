@@ -3,7 +3,7 @@ import { AttentionError, assertAttentionActor, attentionText, attentionUuid } fr
 import type { AttentionActor, AttentionMessage } from "./atencion-types";
 import type { AttentionDatabase, AttentionDb } from "./atencion-storage";
 import type { MetaScope, MetaWebhookEvents, MetaDeliveryStatus, MetaInboundMessage } from "./atencion-meta";
-import { META_ATTENTION_LINE, saraMenuChoice } from "./atencion-meta";
+import { META_ATTENTION_LINE, META_DOCUMENT_EDIT_PENDING, META_DOCUMENT_EDIT_PREFIX, metaEditDocument, saraMenuChoice } from "./atencion-meta";
 import { saraIdentifiedMenu, saraReadSessionPrompt, saraReadSessionRetry } from "./integraciones/movil-ai/collections-live/public-copy";
 import { applyWhatsAppAutomationDelivery } from "./whatsapp-automation-meta-storage";
 import { compileMetaTemplate, templateIntentFingerprint, type MetaTemplateSnapshot } from "./atencion-meta-templates";
@@ -153,6 +153,41 @@ export async function attentionMetaSchemaReady(db: AttentionDb) {
 async function systemAudit(db: AttentionDb, action: string, conversationId: string | null, metadata: object = {}) {
   await db.$queryRawUnsafe(`INSERT INTO "AttentionAudit"("conversationId","actorKind","actorKey",action,metadata)
     VALUES($1::uuid,'system','SYSTEM_META',$2,$3::jsonb) RETURNING id`, conversationId, action, JSON.stringify(metadata));
+}
+type DocumentEdit = {text:string;replyToId:string|null;corrected:boolean};
+// Store the correction as a distinct, ordered inbound event. The original
+// stays available for the CRM and for auditing previous decisions.
+async function resolveDocumentEdit(db:AttentionDb,scope:MetaScope,conversationId:string,bound:boolean,message:MetaInboundMessage,sentAt:string):Promise<DocumentEdit|null>{
+  const pending:DocumentEdit={text:META_DOCUMENT_EDIT_PENDING,replyToId:null,corrected:false};
+  const edit=message.messageEdit;
+  if(!bound||!edit?.originalMessageId)return pending;
+  const originalId=wamid(edit.originalMessageId);
+  // Compare the signed UTC event time against PostgreSQL's actual epoch. A
+  // driver's timestamp-to-Date conversion can translate the original through
+  // the server timezone and erroneously reject a fresh edit in Colombia.
+  const [original]=await db.$queryRawUnsafe<{text:string;sentAtMs:bigint|number|string}[]>(`SELECT text,(extract(epoch FROM "sentAt")*1000)::bigint AS "sentAtMs" FROM "AttentionMessage" WHERE "conversationId"=$1::uuid
+    AND "metaPhoneNumberId"=$2 AND "metaWamid"=$3 AND "externalId"='meta:'||$3 AND direction='inbound'
+    AND (attachment IS NULL OR attachment='null'::jsonb)`,conversationId,scope.phoneNumberId,originalId);
+  if(!original)return pending;
+  const originalTime=Number(original.sentAtMs), editTime=Date.parse(sentAt);
+  if(!Number.isSafeInteger(originalTime)||editTime<originalTime||editTime-originalTime>15*60_000)return pending;
+  const linked={...pending,replyToId:originalId};
+  const [prior]=await db.$queryRawUnsafe<{latest:bigint|number|string|null}[]>(`SELECT (extract(epoch FROM max("sentAt"))*1000)::bigint AS latest FROM "AttentionMessage"
+    WHERE "conversationId"=$1::uuid AND "metaPhoneNumberId"=$2 AND direction='inbound' AND "replyToWamid"=$3
+      AND (text=$4 OR left(text,length($5::text))=$5::text)`,conversationId,scope.phoneNumberId,originalId,META_DOCUMENT_EDIT_PENDING,META_DOCUMENT_EDIT_PREFIX);
+  // Replayed older revisions cannot replace a newer correction. When two
+  // different edits have the same provider timestamp, ask for confirmation.
+  const priorTime=prior?.latest==null?-Infinity:Number(prior.latest);
+  if(prior?.latest!=null&&!Number.isSafeInteger(priorTime))return linked;
+  if(editTime<priorTime)return null;
+  if(editTime===priorTime||!metaEditDocument(original.text)||!edit.correctedDocument)return linked;
+  const [intervening]=await db.$queryRawUnsafe<{present:boolean}[]>(`SELECT EXISTS(SELECT FROM "AttentionMessage" m
+    WHERE m."conversationId"=$1::uuid AND m."metaPhoneNumberId"=$2 AND m.direction='inbound' AND m."metaWamid"<>$3
+      AND m."replyToWamid" IS DISTINCT FROM $3 AND m."sentAt" BETWEEN to_timestamp($4::double precision / 1000) AND $5::timestamptz
+      AND (trim(m.text)~'^[0-9]{5,12}$' OR trim(m.text)~*'^(cc|c[eé]dula)[[:blank:]]*:?([[:blank:]]|[0-9])' OR m.text=$6)) AS present`,
+      conversationId,scope.phoneNumberId,originalId,originalTime,sentAt,META_DOCUMENT_EDIT_PENDING);
+  if(intervening?.present)return linked;
+  return {text:META_DOCUMENT_EDIT_PREFIX+edit.correctedDocument,replyToId:originalId,corrected:true};
 }
 async function userAudit(db: AttentionDb, actor: AttentionActor, action: string, conversationId: string, metadata: object = {}) {
   await db.$queryRawUnsafe(`INSERT INTO "AttentionAudit"("conversationId","userId","actorKey",action,metadata)
@@ -506,12 +541,20 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
       for (const message of events.messages) {
         if(!message)throw new AttentionError("La identidad del mensaje de WhatsApp no coincide.",403);
         contactIdentity(message.from,message.phone,message.userId);
+        if(message.messageEdit!==undefined){
+          const edit=message.messageEdit;
+          if(!edit||typeof edit!=="object"||Array.isArray(edit)||message.type!=="text"||message.text!==META_DOCUMENT_EDIT_PENDING||
+            message.media||message.replyToId||message.paymentReceiptRequested||message.saraMenuSelection||message.saraYearAttemptId||message.welcomePermission||
+            (edit.originalMessageId!==undefined&&(wamid(edit.originalMessageId)===message.id))||
+            (edit.correctedDocument!==undefined&&(!edit.originalMessageId||typeof edit.correctedDocument!=="string"||!/^[0-9]{5,12}$/.test(edit.correctedDocument))))
+              throw new AttentionError("Edición de mensaje de WhatsApp inválida.",403);
+        }
       }
       for (const echo of echoes) {
         if (!echo || scope.phoneNumberId !== META_ATTENTION_LINE.phoneNumberId || scope.wabaId !== META_ATTENTION_LINE.wabaId
           || echo.from !== META_ATTENTION_LINE.displayPhone.slice(1) || echo.to === echo.from || echo.name !== null) throw new AttentionError("La identidad del eco de WhatsApp no coincide.",403);
         contactIdentity(echo.to,echo.phone,echo.userId);
-        if (!["text","image","audio","video","document","sticker"].includes(echo.type)) throw new AttentionError("Tipo de eco inválido.");
+        if (!["text","image","audio","video","document","sticker"].includes(echo.type)||echo.messageEdit!==undefined) throw new AttentionError("Tipo de eco inválido.");
       }
       for(const event of events.statuses){
         if(!event||!isMetaRecipient(event.recipient)||(event.userId!=null&&!isMetaBusinessUserId(event.userId))
@@ -523,7 +566,9 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
         const reminderOptOuts: Array<Parameters<NonNullable<AttentionMetaStorageOptions["onReminderOptOut"]>>[1]> = [];
         const incoming = [...events.messages.map(message => ({message,echo:false,contactId:message.from})),
           ...echoes.map(message => ({message,echo:true,contactId:message.to}))];
-        for (const entry of incoming.sort((a,b) => a.contactId.localeCompare(b.contactId) || a.message.id.localeCompare(b.message.id))) {
+        for (const entry of incoming.sort((a,b) => Number(Boolean(a.message.messageEdit))-Number(Boolean(b.message.messageEdit)) ||
+          a.contactId.localeCompare(b.contactId) || (a.message.messageEdit&&b.message.messageEdit?a.message.timestamp.localeCompare(b.message.timestamp):0) ||
+          a.message.id.localeCompare(b.message.id))) {
           const {message,echo} = entry;
           const providerId = wamid(message.id), sentAt = timestamp(message.timestamp);
           const identity=contactIdentity(entry.contactId,message.phone,message.userId),phone=identity.phone;
@@ -577,6 +622,8 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
             await db.$queryRawUnsafe(`UPDATE "AttentionConversation" SET name=$2 WHERE id=$1::uuid RETURNING id`,conversationId,name);
           if(duplicate&&phone&&!conversation.phone)await db.$queryRawUnsafe(`UPDATE "AttentionConversation" SET phone=$2 WHERE id=$1::uuid AND phone IS NULL RETURNING id`,conversationId,phone);
           if(duplicate){if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);continue;}
+          const edit=message.messageEdit?await resolveDocumentEdit(db,scope,conversationId,conversations[0]===conversationId,message,sentAt):undefined;
+          if(edit===null)continue;
           if (echo) {
             const [externalDuplicate] = await db.$queryRawUnsafe<{id: string}[]>(`SELECT id FROM "AttentionMessage" WHERE "conversationId"=$1::uuid AND "externalId"=$2`,conversationId,`meta:${providerId}`);
             if (externalDuplicate) continue;
@@ -589,7 +636,7 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           }
           // Under LC_CTYPE=C lower('Ó') remains 'Ó'. Use the canonical command
           // only after authenticating the originating menu in this conversation.
-          const text = menuCommand ?? attentionText(message.text || message.media?.caption || "",16000,false);
+          const text = edit?.text ?? menuCommand ?? attentionText(message.text || message.media?.caption || "",16000,false);
           if (!text && !attachment) throw new AttentionError("Mensaje vacío.");
           if (echo) {
             await db.$queryRawUnsafe(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId",attachment,"replyToWamid","deliveryStatus","deliveryAt","teamReadReply")
@@ -610,15 +657,16 @@ export function createAttentionMetaStore(database: AttentionDatabase, options: A
           }
           const inboundId=randomUUID();
           await db.$queryRawUnsafe(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt","metaWamid","metaPhoneNumberId",attachment,"replyToWamid")
-            VALUES($1::uuid,$2::uuid,$3,'inbound',$4,$5::timestamptz,$6,$7,$8::jsonb,$9) RETURNING id`,inboundId,conversationId,`meta:${providerId}`,text,sentAt,providerId,scope.phoneNumberId,JSON.stringify(attachment),message.replyToId ? wamid(message.replyToId) : null);
+            VALUES($1::uuid,$2::uuid,$3,'inbound',$4,$5::timestamptz,$6,$7,$8::jsonb,$9) RETURNING id`,inboundId,conversationId,`meta:${providerId}`,text,sentAt,providerId,scope.phoneNumberId,JSON.stringify(attachment),edit?edit.replyToId:message.replyToId ? wamid(message.replyToId) : null);
           await db.$queryRawUnsafe(`UPDATE "AttentionConversation" SET "metaManaged"=true,phone=COALESCE(phone,$2),
             "metaLastInboundAt"=GREATEST("metaLastInboundAt",$3::timestamptz),"lastContactAt"=GREATEST("lastContactAt",$3::timestamptz),
             status=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN 'pending' ELSE status END,
             "closedAt"=CASE WHEN status='closed' AND $3::timestamptz>COALESCE("closedAt","updatedAt") THEN NULL ELSE "closedAt" END,
             version=version+1,"updatedAt"=now() WHERE id=$1::uuid RETURNING id`, conversationId,phone,sentAt);
           await systemAudit(db,"META_MESSAGE_RECEIVED",conversationId,{attachment:Boolean(attachment)}); messagesImported++;
+          if(edit)await systemAudit(db,"META_MESSAGE_EDIT_RECEIVED",conversationId,{targetLinked:Boolean(edit.replyToId),correctedDocumentAvailable:edit.corrected});
           if(message.welcomePermission)await options.onWelcomePermission?.(db,{conversationId,inboundId,message,scope});
-          if(message.type==="text"&&message.saraYearAttemptId===undefined)reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
+          if(message.type==="text"&&message.saraYearAttemptId===undefined&&!edit)reminderOptOuts.push({conversationId,message,scope,boundPhone:phone??conversation.phone});
           if(message.paymentReceiptRequested)await options.onPaymentReceiptRequested?.(db,{conversationId,message,scope});
           await reconcileAttentionBusinessReads(db,conversationId,scope.phoneNumberId);
           if(identitiesAdded)statusesApplied+=await replayContactDeliveries(db,conversationId);

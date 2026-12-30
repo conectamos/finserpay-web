@@ -23,6 +23,9 @@ function isolatedPredeploy(t) {
       }
       export async function upgradeSaraOpaqueBirthyearRelease() {
         console.log('opaque identity selected');
+      }
+      export async function upgradeSaraPaymentProofRelease() {
+        console.log('payment proof selected');
       }`,
     "verify-fianza-registry-release.mjs": `console.log('claims imported');
       export async function verifyClaimsRelease(_env, _client, options) {
@@ -421,6 +424,18 @@ test("exact opaque Meta identity release ignores historical pins and rejects sim
   for(const key of ['FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT','FINSER_SARA_BIRTHYEAR_RELEASE_COMMIT','FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT']){
     const conflict=run({...cfg,[key]:sha});assert.notEqual(conflict.status,0);
     assert.match(conflict.stderr,/FINSER_SARA_BIRTHYEAR_OPAQUE_COMPETING_RELEASE/);assert.equal(conflict.stdout,'');
+  }
+});
+
+test("exact Sara payment-proof release bypasses historical selectors and rejects simultaneous installers",t=>{
+  const run=isolatedPredeploy(t);
+  const cfg={FINSER_PERCENTAGE_AUTHORIZATION_PREDEPLOY_COMMIT:'d'.repeat(40),FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT:'e'.repeat(40),
+    FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT:sha};
+  const result=run(cfg);assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/),['sara imported','payment proof selected']);
+  for(const key of ['FINSER_DATACREDITO_SCORE_RANGE_RELEASE_COMMIT','FINSER_SARA_BIRTHYEAR_OPAQUE_RELEASE_COMMIT','FINSER_SARA_DAPTA_DIALOGUE_RELEASE_COMMIT']){
+    const conflict=run({...cfg,[key]:sha});assert.notEqual(conflict.status,0);
+    assert.match(conflict.stderr,/FINSER_SARA_PAYMENT_PROOF_COMPETING_RELEASE/);assert.equal(conflict.stdout,'');
   }
 });
 

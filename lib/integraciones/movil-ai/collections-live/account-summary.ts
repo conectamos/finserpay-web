@@ -1,4 +1,5 @@
 import type {BalanceSupportTopic,ContactAccess,CreditProjection} from './credit-context'
+import {paymentProofSummary} from './payment-proof'
 
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
 const dates=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
@@ -32,7 +33,7 @@ function deviceStatus(item:CreditProjection){
   return 'El registro de FINSER PAY no permite confirmar el estado de bloqueo.'
 }
 
-function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'>):string|null{
+function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'|'payment-status'>):string|null{
   switch(topic){
     case 'installment-count': {
       const count=remaining(item.cuotasPendientes)+'.'
@@ -70,6 +71,7 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
   const topic=supportTopic??(records.some(item=>item.deviceLock!==null)?'device-lock':'balance')
   if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
   if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null
+  if(topic==='payment-status')return paymentProofSummary(records,null,'general')
   if(topic==='payment-history'){
     // Only dates and values, including when the same holder has several credits.
     const entries:{fecha:string;valor:number}[]=[]

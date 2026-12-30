@@ -84,6 +84,90 @@ test("botón o frase exacta firmada solicita comprobante; otros textos, listas y
   const [raw]=sign(envelope([{...inbound,type:"button",button:{text:"YA REALICE EL PAGO"}}]));
   assert.throws(()=>a.parseWebhook(raw,`sha256=${"0".repeat(64)}`),{status:401});
 });
+test("an authenticated supported or unsupported edit becomes a document correction candidate, never a financial action",()=>{
+  const a=adapter(),original='wamid.document-original';
+  const edit={...inbound,id:'wamid.document-edit',type:'edit',context:{id:'wamid.untrusted'},edit:{
+    original_message_id:original,message:{type:'text',text:{body:'CC 800000002'}}}};
+  const [candidate]=a.parseWebhook(...sign(envelope([edit]))).messages;
+  assert.equal(candidate.text,'[Edición de mensaje pendiente de confirmación]');
+  assert.deepEqual(candidate.messageEdit,{originalMessageId:original,correctedDocument:'800000002'});
+  assert.equal(candidate.replyToId,undefined);
+  assert.equal(candidate.paymentReceiptRequested,undefined);
+  assert.equal(candidate.welcomePermission,undefined);
+  for(const body of ['1985','1234567890123','YA REALICE EL PAGO','pago de 800000002','CC 800000002 y 800000003']){
+    const [onlyPending]=a.parseWebhook(...sign(envelope([{...edit,edit:{...edit.edit,message:{type:'text',text:{body}}}}]))).messages;
+    assert.deepEqual(onlyPending.messageEdit,{originalMessageId:original});
+  }
+  const unsupported={...edit,type:'unsupported',unsupported:{type:'edit'},errors:[{code:131051}]};
+  const [withheld]=a.parseWebhook(...sign(envelope([unsupported]))).messages;
+  assert.deepEqual(withheld.messageEdit,{});
+  assert.equal(withheld.text,candidate.text);
+  for(const invalid of [{...edit,edit:{}},{...edit,edit:{...edit.edit,original_message_id:edit.id}},
+    {...unsupported,unsupported:{type:'unknown'}},{...unsupported,errors:[{code:99999}]},{...edit,group_id:'group'}])
+    assert.deepEqual(a.parseWebhook(...sign(envelope([invalid]))).messages,[]);
+  const [raw]=sign(envelope([edit]));
+  assert.throws(()=>a.parseWebhook(raw,`sha256=${'0'.repeat(64)}`),{status:401});
+  assert.deepEqual(a.parseWebhook(...sign(echoEnvelope([{...echo,type:'edit',edit:edit.edit}]))).messages,[]);
+});
+
+test("CRM imports a corrected cédula as a separate same-contact event and fences unavailable, foreign and ambiguous edits",async()=>{
+ const {PGlite}=await import('@electric-sql/pglite');
+ const {createAttentionMetaStore}=await jiti.import('../lib/atencion-meta-storage.ts');
+ const db=new PGlite();
+ try{
+   await db.exec('CREATE TABLE "Usuario"(id integer PRIMARY KEY); CREATE TABLE "Vendedor"(id integer PRIMARY KEY); CREATE TABLE "Sede"(id integer PRIMARY KEY); CREATE TABLE "Credito"(id integer PRIMARY KEY);');
+   await db.exec(readFileSync(new URL('../scripts/setup-atencion.sql',import.meta.url),'utf8'));
+   await db.exec("SET TIME ZONE 'America/Bogota'");
+   const database=sql=>({$queryRawUnsafe:async(query,...args)=>(await sql.query(query,args)).rows,$transaction:fn=>sql.transaction(tx=>fn(database(tx)))});
+   const a=adapter(),scope=getMetaAttentionScope(env),owner='573000000010',other='573000000011',opaque='CO.EditFixture';
+   const store=createAttentionMetaStore(database(db),{scope,
+     onPaymentReceiptRequested:()=>assert.fail('A correction cannot authorize a receipt'),
+     onReminderOptOut:(_db,event)=>assert.equal(event.message.messageEdit,undefined)});
+   const time=delta=>String(now/1000+delta);
+   const source=(from,id,text,delta=-120)=>({id,from,...(from===opaque?{from:undefined,from_user_id:opaque}:{}),timestamp:time(delta),type:'text',text:{body:text}});
+   const edit=(from,id,original,document,delta=-70)=>({...source(from,id,'',delta),type:'edit',edit:{original_message_id:original,message:{type:'text',text:{body:document}}}});
+   const parse=(from,messages)=>a.parseWebhook(...sign(userEnvelope(messages,[from===opaque?{user_id:from}:{wa_id:from}])));
+   const row=async providerId=>(await db.query('SELECT "conversationId",text,"replyToWamid" FROM "AttentionMessage" WHERE "metaWamid"=$1',[providerId])).rows[0];
+   const pending='[Edición de mensaje pendiente de confirmación]';
+   const first=source(owner,'wamid.cc-original','800000001'),correction=edit(owner,'wamid.cc-edited',first.id,'800000002');
+   // Delivery order in one signed batch may place the edit before its source.
+   assert.equal((await store.ingest(parse(owner,[correction,first]))).messagesImported,2);
+   assert.equal((await store.ingest(parse(owner,[correction]))).messagesImported,0);
+   const original=await row(first.id),corrected=await row(correction.id);
+   assert.equal(original.text,'800000001');
+   const [epoch]=(await db.query('SELECT (extract(epoch FROM "sentAt")*1000)::bigint AS ms FROM "AttentionMessage" WHERE "metaWamid"=$1',[first.id])).rows;
+   assert.equal(Number(epoch.ms),now-120000);
+   assert.deepEqual(corrected,{conversationId:original.conversationId,text:'Cédula corregida: 800000002',replyToWamid:first.id});
+   const newCorrection=edit(owner,'wamid.cc-edited-new',first.id,'800000003',-60);
+   assert.equal((await store.ingest(parse(owner,[newCorrection]))).messagesImported,1);
+   assert.equal((await row(newCorrection.id)).text,'Cédula corregida: 800000003');
+   const stale=edit(owner,'wamid.cc-edited-stale',first.id,'800000004',-65);
+   assert.equal((await store.ingest(parse(owner,[stale]))).messagesImported,0);
+   assert.equal(await row(stale.id),undefined);
+   const ambiguous=edit(owner,'wamid.cc-edited-tie',first.id,'800000005',-60);
+   assert.equal((await store.ingest(parse(owner,[ambiguous]))).messagesImported,1);
+   assert.equal((await row(ambiguous.id)).text,pending);
+   const missing=edit(owner,'wamid.cc-missing','wamid.unknown','800000007',-50);
+   const foreign=edit(other,'wamid.cc-foreign',first.id,'800000008',-45);
+   for(const [from,event] of [[owner,missing],[other,foreign]]){
+     assert.equal((await store.ingest(parse(from,[event]))).messagesImported,1);
+     const stored=await row(event.id);
+     assert.equal(stored.text,pending);assert.equal(stored.replyToWamid,null);
+   }
+   assert.notEqual((await row(foreign.id)).conversationId,original.conversationId);
+   const withheld={...source(owner,'wamid.cc-withheld','',-40),type:'unsupported',unsupported:{type:'edit'},errors:[{code:131051}]};
+   assert.equal((await store.ingest(parse(owner,[withheld]))).messagesImported,1);
+   assert.equal((await store.ingest(parse(owner,[withheld]))).messagesImported,0);
+   assert.equal((await row(withheld.id)).text,pending);
+   const opaqueSource=source(opaque,'wamid.opaque-cc','800000009'),opaqueEdit=edit(opaque,'wamid.opaque-cc-edit',opaqueSource.id,'800000010');
+   assert.equal((await store.ingest(parse(opaque,[opaqueSource,opaqueEdit]))).messagesImported,2);
+   assert.deepEqual(await row(opaqueEdit.id),{conversationId:(await row(opaqueSource.id)).conversationId,text:'Cédula corregida: 800000010',replyToWamid:opaqueSource.id});
+   assert.deepEqual((await db.query('SELECT phone FROM "AttentionConversation" WHERE id=$1',[(await row(opaqueSource.id)).conversationId])).rows,[{phone:null}]);
+   const audits=(await db.query(`SELECT metadata FROM "AttentionAudit" WHERE action='META_MESSAGE_EDIT_RECEIVED'`)).rows;
+   assert.equal(audits.length,7);assert.ok(audits.every(item=>Object.keys(item.metadata).sort().join(',')==='correctedDocumentAvailable,targetLinked'));
+   assert.equal(audits.filter(item=>item.metadata.correctedDocumentAvailable).length,3);
+ }finally{await db.close()}
+});
 test("legacy signed Sara rows retain their original meaning including logout at index five",()=>{
  const context={id:"wamid.sara-menu"},matches=["PAGAR CUOTA","MEDIOS DE PAGOS","LIQUIDAR DEUDA","COPIA DE RECIBO","EXTENSIÓN FECHA DE PAGO","CERRAR SESIÓN"];
  const a=adapter();

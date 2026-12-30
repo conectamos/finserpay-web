@@ -38,7 +38,7 @@ WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=deps /app/node_modules/playwright ./node_modules/playwright
 COPY --from=deps /app/node_modules/playwright-core ./node_modules/playwright-core
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg python3 tesseract-ocr tesseract-ocr-spa \
   && node node_modules/playwright/cli.js install --with-deps --only-shell chromium \
   && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
@@ -93,6 +93,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-dapta-dialogue.mjs \
   /app/scripts/movil-ai-mfin/sara-dapta-context-health.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
+  /app/scripts/movil-ai-mfin/sara-payment-proof-context.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
@@ -142,6 +143,13 @@ COPY --from=builder /app/.next/static ./.next/static
 COPY --from=auco-pki /opt/auco /opt/auco
 COPY --from=deps /app/node_modules/pdfjs-dist ./node_modules/pdfjs-dist
 COPY --from=deps /app/node_modules/@napi-rs ./node_modules/@napi-rs
+# Exercise the same native OCR and receipt parser against a fictional receipt
+# using the production Linux runtime before the image can be released.
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/payment-proof.ts ./lib/integraciones/movil-ai/collections-live/payment-proof.ts
+COPY --from=builder /app/tests/sara-payment-proof-ocr-smoke.mjs ./tests/sara-payment-proof-ocr-smoke.mjs
+COPY --from=builder /app/tests/fixtures/sara-payment-proof-synthetic.png ./tests/fixtures/sara-payment-proof-synthetic.png
+COPY --from=builder /app/tests/fixtures/sara-payment-proof-mobile-synthetic.png ./tests/fixtures/sara-payment-proof-mobile-synthetic.png
+RUN node --experimental-strip-types ./tests/sara-payment-proof-ocr-smoke.mjs
 COPY --from=builder /app/scripts/auco-pki.py /app/scripts/auco-visible.mjs ./scripts/
 RUN /opt/auco/bin/python -I -B -c "import runpy; runpy.run_path('/app/scripts/auco-pki.py')" \
   && node -e "require('@napi-rs/canvas').createCanvas(1, 1); import('./scripts/auco-visible.mjs')"

@@ -163,6 +163,24 @@ test('price replies use the same guarded reservation and send path; a changed pr
   }
 });
 
+test('an explicit native no-quote reservation sends without a provider context; a missing or malformed WAMID stays blocked',async()=>{
+  for(const inboundWamid of ['','wamid.original',null,'invalid']){
+    let status=null;const posts=[];
+    const source={
+      async observe(){return status?[]:[native]},
+      async reserve(){return {result:'reserved',outbox_id:rowIds(12),lease_token:rowIds(13),contact_key:'573000000000',inbound_at:native.inbound_at,inbound_wamid:inboundWamid,reply_text:native.reply_text}},
+      async start(){return true},
+      async finish(_owner,_out,_lease,wamid){status=wamid?'accepted':'failed'},
+      async receipt(){return status?{...native,outbox_id:rowIds(12),status,occurred_at:now,human_queued:false}:null},
+    };
+    const provider={async verifyConnection(){},async sendText(input,beforePost){await beforePost();posts.push(input);return {providerMessageId:'wamid.reply',recipient:input.recipient}}};
+    const executor=createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>now});
+    await executor.tick(owner);
+    assert.equal(posts.length,inboundWamid===''||inboundWamid==='wamid.original'?1:0);
+    if(posts.length)assert.equal(posts[0].replyToId,inboundWamid||undefined);
+  }
+});
+
 test('Sara accepts the public payment and extension replies without a credit source',async()=>{
   const copy=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
   const sql=await import('../scripts/movil-ai-mfin/sara-public-info.mjs');

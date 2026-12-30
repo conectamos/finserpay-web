@@ -121,6 +121,16 @@ test("Sara's v2 Dapta dialogue and its public vocabulary are included in the run
   assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json"), true);
 });
 
+test("Sara's payment proof migration and Spanish local OCR are included in the runtime image", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-payment-proof-context.mjs"), true);
+  assert.match(dockerfile, /apt-get install[^\n]+tesseract-ocr tesseract-ocr-spa/);
+  for (const file of ["tests/sara-payment-proof-ocr-smoke.mjs", "tests/fixtures/sara-payment-proof-synthetic.png", "tests/fixtures/sara-payment-proof-mobile-synthetic.png", "lib/integraciones/movil-ai/collections-live/payment-proof.ts"]){
+    assert.equal(runnerPackagesFile(dockerfile,file),true,file);
+  }
+  assert.match(dockerfile,/RUN node --experimental-strip-types \.\/tests\/sara-payment-proof-ocr-smoke\.mjs/);
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);

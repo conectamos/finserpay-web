@@ -40,6 +40,10 @@ export const saraReadDelayed = 'Disculpa la demora. No pude consultar el crédit
 export const saraMenuDocument = 'Para revisar tu crédito, compárteme la cédula del titular, sin puntos ni espacios.'
 // This greeting is an identity request, never a social prompt for the model.
 export const saraGreetingDocument = '¡Hola! 😊 ¿Me compartes la cédula del titular para ayudarte?'
+export const saraPaymentProofDocument = 'Recibí tu comprobante. Para verificar si el pago fue aplicado, compárteme la cédula del titular.'
+export const saraCorrectedDocumentPrompt = 'Vi que editaste un mensaje. Confírmame la cédula del titular, sin puntos ni espacios.'
+export const saraDocumentAcknowledged = 'Recibí tu cédula. ¿Quieres revisar un pago o algún dato de tu crédito?'
+export const saraPaymentImagePrompt = 'Recibí tu imagen. Si es un comprobante, dime «Validar el pago» para revisarlo.'
 export const saraVerifiedServiceCopies:readonly string[] = [
   saraIdentifiedMenu,
   'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',
