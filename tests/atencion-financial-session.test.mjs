@@ -14,6 +14,7 @@ import {ensureSaraLookupIndexes,verifySaraLookupIndexes} from '../scripts/movil-
 import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-lookup.mjs'
 import {upgradeSaraWrittenMenu,upgradeSaraReviewQuestions} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 import {upgradeSaraPaymentQuestions} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
+import {upgradeSaraPaymentLinkContext} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
 
 // Use the same installed SQL, restricted reader and simulated Meta lifecycle as the resident tests.
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
@@ -38,7 +39,8 @@ async function install(f){
   try{
     for(const upgrade of [birth.upgradeSaraBirthyearBindings,birth.upgradeSaraIdentifiedMenu,upgradeSaraVerificationFollowup,
       birth.upgradeSaraReadContinuity,upgradeSaraReadLogout,verifySaraLookupIndexes,upgradeSaraIdentityLookup,upgradeSaraWrittenMenu,
-      upgradeSaraReviewQuestions,upgradeSaraPaymentQuestions,birth.upgradeSaraExtensionGrantPriority,birth.upgradeSaraSessionExtensions])await upgrade(f.db)
+      upgradeSaraReviewQuestions,upgradeSaraPaymentQuestions,birth.upgradeSaraExtensionGrantPriority,birth.upgradeSaraSessionExtensions,
+      upgradeSaraPaymentLinkContext])await upgrade(f.db)
     await f.q('COMMIT')
   }catch(error){await f.q('ROLLBACK');throw error}
   await f.db.exec(`

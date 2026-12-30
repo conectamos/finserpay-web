@@ -14,8 +14,10 @@ const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-
 const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts')
-const {saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,saraMenuDocument,saraVerifiedServiceCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
-const {saraReadSessionPrompt,saraReadSessionRetry}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraDaptaContextCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const {saraBirthyearOffer,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,
+  saraGreetingDocument,saraMenuDocument,saraVerifiedServiceCopies,saraReadSessionPrompt,saraReadSessionRetry,
+}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 
 const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-FIXTURE-0001',proofDigest:'a'.repeat(64)}
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
@@ -96,12 +98,16 @@ test('an authenticated extension uses only the private binding of its own active
     {...request,validUntil:stamp(date,-1)}])assert.equal((await read()).status,'blocked')
 })
 
-test('identified-menu and verified-service copies are accepted only with the identity feature and the exact public action shape',async()=>{
-  for(const [kind,copy] of [['request-document',saraMenuDocument],...saraVerifiedServiceCopies.map(copy=>['clarification',copy])]){
+test('greeting and payment document prompts require the exact gated public action and remain outside Dapta',async()=>{
+  assert.equal(saraGreetingDocument,'¡Hola! 😊 ¿Me compartes la cédula del titular para ayudarte?')
+  for(const [kind,copy] of [['request-document',saraGreetingDocument],['request-document',saraMenuDocument],...saraVerifiedServiceCopies.map(copy=>['clarification',copy])]){
     const accepted={...native(date,copy),action_kind:kind}
+    assert.equal(saraDaptaCandidate(accepted),false)
+    assert.equal(saraDaptaContextCandidate(accepted),false)
     for(const [enabled,row,allowed] of [
       [true,accepted,true],
       [false,accepted,false],
+      [true,{...accepted,action_kind:'greeting'},false],
       [true,{...accepted,action_kind:kind==='clarification'?'request-document':'clarification'},false],
       [true,{...accepted,source_digest:sourceDigest},false],
       [true,{...accepted,document_digest:sourceDigest},false],
@@ -111,8 +117,38 @@ test('identified-menu and verified-service copies are accepted only with the ide
         source:{observe:async()=>[row]},provider:{},referenceKey:Buffer.alloc(32,4),clock:()=>date})
       const result=await executor.observe(owner)
       assert.equal(result.status,allowed?'observed':'blocked',kind+' / '+copy)
-      if(allowed)assert.equal(result.turns[0].decision.message,copy)
+      if(allowed){
+        assert.equal(result.turns[0].decision.message,copy)
+        if(kind==='request-document')assert.equal(result.turns[0].decision.type,'request-document')
+      }
     }
+  }
+})
+
+test('the verified next installment includes one official payment portal, without changing other credit answers',async()=>{
+  const reader=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,nativeReceiptFlag:true,
+    reader:{read:async()=>({...bundle(),supportTopic:'next-payment'})},canonical:officialCreditPlanPorts,
+    referenceKey:Buffer.alloc(32,4),clock:()=>date})
+  const result=await reader.read(owner,id(1),'LAB-PAYMENT-REQUEST')
+  assert.equal(result.status,'ready')
+  assert.equal(result.supportTopic,'next-payment')
+  const [item]=result.context.source.creditos
+  const footer='Puedes pagar en https://finserpay.com/clientes.'
+  const reply=(record,contact='session',topic='next-payment')=>collectionsAccountSummary([record],contact,topic)?.replaceAll('\u00a0',' ')
+  for(const contact of ['primary','additional','session']){
+    assert.equal(reply(item,contact),'Tu próxima cuota es de $ 100.000 y vence el 2 de enero de 2027.\n'+footer)
+    assert.equal(reply({...item,estado:'MORA',fechaVencimiento:'2026-12-17',valorCuotaPendiente:50000},contact),
+      'Tu cuota pendiente de $ 50.000 venció el 17 de diciembre de 2026.\n'+footer)
+    assert.equal(reply({...item,estado:'PAGADO'},contact),'Tu crédito está pagado. No tienes cuotas pendientes.')
+    assert.doesNotMatch(reply({...item,fechaVencimiento:null},contact),/https:/)
+    assert.doesNotMatch(reply(item,contact,'balance'),/https:/)
+  }
+  for(const count of [2,100]){
+    const many=Array.from({length:count},(_,n)=>({...item,folio:'LAB-'+n}))
+    const answer=collectionsAccountSummary(many,'primary','next-payment')
+    assert.ok(answer.length<=2000)
+    assert.deepEqual(answer.match(/https?:\/\/\S+/g),['https://finserpay.com/clientes.'])
+    assert.equal(collectionsAccountSummary(many,'session','next-payment'),null)
   }
 })
 

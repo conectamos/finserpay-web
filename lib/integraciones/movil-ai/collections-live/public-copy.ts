@@ -38,6 +38,8 @@ export const saraIdentifiedMenu = '¡Listo! ¿Qué quieres revisar de tu crédit
 export const saraVerificationGuide = 'Por seguridad necesito confirmar tu identidad para esta consulta. Pulsa VALIDAR IDENTIDAD en mi mensaje anterior.'
 export const saraReadDelayed = 'Disculpa la demora. No pude consultar el crédito en este momento. Vuelve a elegir la opción en unos segundos o entra a https://finserpay.com/clientes.'
 export const saraMenuDocument = 'Para revisar tu crédito, compárteme la cédula del titular, sin puntos ni espacios.'
+// This greeting is an identity request, never a social prompt for the model.
+export const saraGreetingDocument = '¡Hola! 😊 ¿Me compartes la cédula del titular para ayudarte?'
 export const saraVerifiedServiceCopies:readonly string[] = [
   saraIdentifiedMenu,
   'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',

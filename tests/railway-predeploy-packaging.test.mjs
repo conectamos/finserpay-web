@@ -99,6 +99,7 @@ test("Sara's birthyear verification migration is included in the runner", () => 
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-read-logout.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-lookup-indexes.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-identity-lookup.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-payment-link-context.mjs"), true);
 });
 
 test("Sara's payoff context release is included in the runner", () => {

@@ -355,6 +355,11 @@ export async function verifySaraBirthyearAuth(db,{access='dormant'}={}){
   const state=await installedState(db),target=state.voice?nativeSignature:candidateSignature
   const {rows:[manifest]}=await db.query(`SELECT active,functions FROM ${identity}.birth_manifest WHERE singleton`)
   const managedHelpers=manifest?.functions?.[extensionAuthorization]?[...helpers,extensionParent,extensionAuthorization]:helpers
+  const paymentTurn=identity+'.sara_payment_turn(text,text,text,uuid,text)'
+  if(manifest?.functions?.[paymentTurn]){
+    if(!manifest.functions[extensionAuthorization])throw Error('Missing Sara payment turn prerequisites')
+    managedHelpers.push(paymentTurn)
+  }
   const actual=await manifestBody(db,[...managedHelpers,advanceSignature,target,reserveSignature,startSignature,bundleSignature])
   const canonical=value=>value&&typeof value==='object'&&!Array.isArray(value)?Object.fromEntries(Object.entries(value).sort().map(([k,v])=>[k,canonical(v)])):value
   if(!manifest||manifest.active!==(access==='active')||JSON.stringify(canonical(manifest.functions))!==JSON.stringify(canonical(actual)))throw Error('Birth-year manifest drift')

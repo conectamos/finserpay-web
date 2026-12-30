@@ -92,6 +92,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-dapta-context.mjs \
   /app/scripts/movil-ai-mfin/sara-dapta-context-health.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs \
+  /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
   /app/scripts/movil-ai-mfin/sara-economic-model.mjs \
   /app/scripts/movil-ai-mfin/dapta-provider-probe.mjs \

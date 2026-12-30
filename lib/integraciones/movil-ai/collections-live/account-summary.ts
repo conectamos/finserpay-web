@@ -3,6 +3,7 @@ import type {BalanceSupportTopic,ContactAccess,CreditProjection} from './credit-
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
 const dates=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
 const portal='Portal de clientes: https://finserpay.com/clientes.'
+const payOnline='Puedes pagar en https://finserpay.com/clientes.'
 const spanishDate=(date:string)=>dates.format(new Date(date+'T00:00:00Z'))
 const remaining=(count:number)=>count===0?'No tienes cuotas pendientes':count===1?'Te queda 1 cuota pendiente':`Te quedan ${count} cuotas pendientes`
 const creditStatus=(item:CreditProjection)=>item.estado==='MORA'?'en mora':item.estado==='PAGADO'?'pagado':'al día'
@@ -83,6 +84,7 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
   const descriptions=records.map(item=>describeCollectionsAccount(item,topic))
   if(descriptions.some(item=>item===null))return null
   const footer=topic==='device-lock'?'El estado del teléfono en tiempo real puede variar.':
+    topic==='next-payment'&&records.some(item=>item.estado!=='PAGADO'&&item.fechaVencimiento&&item.valorCuotaPendiente>0)?payOnline:
     topic==='payoff'&&records.some(item=>item.estado!=='PAGADO'&&item.capitalLiquidacion!==null)?
       '💚 Puedes pagar por *Bre-B* con la llave *902052909* de FINSER PAY.\nTambién puedes elegir «Liquidar crédito» en https://finserpay.com/clientes.':''
   if(records.length===1){
@@ -96,7 +98,7 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
   const full=[heading,...lines,footer].filter(Boolean).join('\n')
   if(full.length<=2000)return full
   let text=heading,count=0
-  const tail=(left:number)=>'\n'+[ `Quedan ${left} créditos por mostrar.`,footer,portal].filter(Boolean).join('\n')
+  const tail=(left:number)=>'\n'+[ `Quedan ${left} créditos por mostrar.`,footer,footer===payOnline?'':portal].filter(Boolean).join('\n')
   for(const line of lines){
     if(text.length+1+line.length+tail(lines.length-count-1).length>2000)break
     text+='\n'+line;count++
