@@ -5,7 +5,7 @@ import {createJiti} from 'jiti'
 
 const jiti=createJiti(import.meta.url)
 const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
-const {saraBirthyearCopies}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraBirthyearCopies,saraPaymentImagePrompt,saraPaymentProofDocument,saraImageHandoff,saraMenuDocument,isRetiredSaraImageCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const catalog=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json',import.meta.url),'utf8'))
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
 const now=new Date('2026-12-31T12:00:00.000Z')
@@ -16,7 +16,7 @@ const native={inbound_id:id(1),conversation_id:id(2),conversation_version:1,inbo
 const all=Object.values(catalog)
 const copies={thanks:all.map(entry=>entry.thanks),clarification:all.map(entry=>entry.clarification)}
 
-function fixture(row,{canStart=true,birthyearEnabled=false}={}){
+function fixture(row,{canStart=true,birthyearEnabled=false,presentation,allGates=false}={}){
   const events=[],posts=[]
   let finished=false
   const source={
@@ -37,13 +37,15 @@ function fixture(row,{canStart=true,birthyearEnabled=false}={}){
       received_at:row.inbound_at,action_kind:row.action_kind,status:canStart?'accepted':'failed',occurred_at:now,human_queued:false}:null},
     async prepareDocument(){assert.fail('A public contextual reply cannot prepare a financial document.')},
     async attachDocument(){assert.fail('A public contextual reply cannot attach a financial document.')},
+    ...(presentation===undefined?{}:{async presentation(){return presentation}}),
   }
   const provider={async verifyConnection(){events.push('verify')},async sendText(payload,beforeSend){
     events.push('provider');await beforeSend();events.push('post');posts.push(payload)
     return {providerMessageId:'wamid.resume.outbound',recipient:payload.recipient}
   },async uploadMedia(){assert.fail('A public contextual reply cannot upload media.')},
   async sendMedia(){assert.fail('A public contextual reply cannot send media.')},async downloadMedia(){assert.fail('A public contextual reply cannot read media.')}}
-  const service=createCollectionsLiveExecutor({enabled:true,birthyearEnabled,source,provider,referenceKey:Buffer.alloc(32,3),clock:()=>now})
+  const service=createCollectionsLiveExecutor({enabled:true,birthyearEnabled,learningEnabled:allGates,commercialEnabled:allGates,voiceEnabled:allGates,
+    modelEnabled:allGates,daptaEnabled:allGates,daptaContextEnabled:allGates,source,provider,referenceKey:Buffer.alloc(32,3),clock:()=>now})
   return {service,events,posts}
 }
 
@@ -107,4 +109,40 @@ test('ordinary verified financial answers and gated identity challenges keep the
   const challenge={...native,action_kind:'clarification',reply_text:saraBirthyearCopies[0]}
   assert.equal((await fixture(challenge).service.observe(owner)).status,'blocked')
   assert.equal((await fixture(challenge,{birthyearEnabled:true}).service.observe(owner)).status,'observed')
+})
+
+test('retired image responses cannot be sent as any native action or reintroduced by a stored presentation',async()=>{
+  const retired=[saraPaymentImagePrompt,saraPaymentProofDocument]
+  for(const text of retired){
+    for(const reply_text of [text,'*Sara · FINSER PAY:*\n'+text,'Con gusto.\n'+text,
+      text.normalize('NFD').replace(/\p{M}/gu,'').toUpperCase().replace(/[.!«»]/g,' ').replace(/ /g,'\n')]){
+      assert.equal(isRetiredSaraImageCopy(reply_text),true)
+      for(const action_kind of ['greeting','thanks','clarification','request-document','payment-help','balance','document','handoff','sales']){
+        const row={...native,action_kind,reply_text,...(action_kind==='balance'||action_kind==='document'?{source_digest:proof}:{}),
+          ...(action_kind==='document'?{document_digest:'c'.repeat(64)}:{})}
+        const {service,events,posts}=fixture(row,{birthyearEnabled:true,allGates:true})
+        assert.equal((await service.observe(owner)).status,'blocked',action_kind)
+        assert.deepEqual(events,[])
+        assert.deepEqual(posts,[])
+      }
+    }
+    const valid={...native,action_kind:'thanks',reply_text:catalog.general.thanks}
+    const {service,events,posts}=fixture(valid,{canStart:false,allGates:true,presentation:'Con gusto.\n'+text})
+    assert.equal((await service.observe(owner)).status,'observed')
+    assert.deepEqual(await service.tick(owner),{observed:1,accepted:0,held:1})
+    assert.deepEqual(events,['verify','reserve','finish'])
+    assert.deepEqual(posts,[])
+  }
+  // Full-phrase matching must not confuse a legitimate typed payment request,
+  // an official answer, or the approved human image handoff with old wording.
+  for(const row of [
+    {...native,action_kind:'handoff',reply_text:saraImageHandoff},
+    {...native,action_kind:'request-document',reply_text:saraMenuDocument},
+    {...native,action_kind:'balance',reply_text:'En FINSER PAY encontré un pago registrado por $100.000.',source_digest:proof},
+    {...native,action_kind:'clarification',reply_text:catalog['payment-status'].clarification}
+  ]){
+    assert.equal(isRetiredSaraImageCopy(row.reply_text),false)
+    assert.equal((await fixture(row,{birthyearEnabled:true,allGates:true}).service.observe(owner)).status,'observed')
+  }
+  assert.equal(isRetiredSaraImageCopy('Validar el pago'),false)
 })

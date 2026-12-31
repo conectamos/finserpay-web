@@ -51,6 +51,27 @@ async function picture(f,chat,receipt=photo){
  return id
 }
 
+// These fixtures intentionally install only the historical SQL revisions.
+// Exercise the restricted legacy reservation lifecycle for the two retired
+// public copies without passing them through the current production executor.
+async function sendRetiredLegacyCopy(f,id,kind,copy){
+ assert.ok([saraProofCopies.image,saraProofCopies.photo].includes(copy))
+ const row=await f.candidate(id)
+ assert.equal(row?.action_kind,kind)
+ assert.equal(row.reply_text,copy)
+ const observed=(await f.worker('SELECT * FROM movil_collections_live.observe($1,$2,$3)',args)).find(item=>item.inbound_id===id)
+ assert.equal(observed?.reply_text,copy)
+ const [out]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+  [...args,id,row.conversation_version,'LEGACY-PROOF-'+id,'e'.repeat(64),kind,copy,null,null])
+ assert.equal(out?.result,'reserved')
+ assert.equal((await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,out.outbox_id,out.lease_token]))[0].ok,true)
+ const wamid='wamid.legacy-proof.'+id
+ assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,wamid]))[0].state,'accepted')
+ const [record]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
+ await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[record.id])
+ return wamid
+}
+
 test('Sara preserves signed corrected identity, verifies payment proof and fences unsupported edits',{timeout:180000},async()=>{
  const f=await contextFixture()
  try{
@@ -85,11 +106,13 @@ test('Sara preserves signed corrected identity, verifies payment proof and fence
   await f.send(marker,'request-document',saraProofCopies.edit)
   assert.equal(await f.bundle(await customer.input('Validar el pago','wamid.'+proof)),null)
   const unknown=await f.chat(),first=await picture(f,unknown)
-  await f.send(first,'clarification',saraProofCopies.image)
+  await sendRetiredLegacyCopy(f,first,'clarification',saraProofCopies.image)
   const verify=await unknown.input('Validar el pago','wamid.'+first)
   assert.equal((await f.candidate(verify)).action_kind,'request-document')
   assert.equal(await f.bundle(verify),null)
-  await f.send(verify,'request-document',(await f.candidate(verify)).reply_text)
+  const verifyCopy=(await f.candidate(verify)).reply_text
+  if(verifyCopy===saraProofCopies.photo)await sendRetiredLegacyCopy(f,verify,'request-document',verifyCopy)
+  else await f.send(verify,'request-document',verifyCopy)
   const alternateDocument='998841999'
   await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
     "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
@@ -136,7 +159,7 @@ test('Sara binds multiline receipt submissions and signed payment captions witho
   assert.deepEqual(classification,{document:holderDocument,intent:'balance',topic:'payment-status'})
   const holderPhoto={...photo,mediaId:'123456700003'}
   const holderImage=await picture(f,holder,holderPhoto)
-  await f.send(holderImage,'clarification',saraProofCopies.image)
+  await sendRetiredLegacyCopy(f,holderImage,'clarification',saraProofCopies.image)
   const identified=await holder.input(multiline)
   assert.equal((await f.candidate(identified)).action_kind,'balance')
   const bound=await f.bundle(identified)
@@ -168,7 +191,7 @@ test('Sara binds multiline receipt submissions and signed payment captions witho
 
   // The same document from an alternate chat still requires holder authorization.
   const other=await f.chat(),otherPhoto=await picture(f,other,{...photo,mediaId:'123456700006'})
-  await f.send(otherPhoto,'clarification',saraProofCopies.image)
+  await sendRetiredLegacyCopy(f,otherPhoto,'clarification',saraProofCopies.image)
   const unauthorized=await other.input(multiline)
   assert.equal(await f.bundle(unauthorized),null)
   assert.equal(await f.advance(unauthorized),'offer')

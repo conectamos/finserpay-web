@@ -12,7 +12,7 @@ const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/mov
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
 const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
-const {saraReadDelayed,saraImageHandoff}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraReadDelayed,saraImageHandoff,saraPaymentImagePrompt,saraPaymentProofDocument}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8'),ca=new X509Certificate(pem)
 const now=new Date(Date.parse(ca.validFrom)+10000)
 const worker='movil_collections_live_worker',reader='movil_collections_identity_reader'
@@ -33,11 +33,12 @@ const settings={
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true'
 }
 
-function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false}={}){
+function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false,retiredCopy=null,retiredKind='clarification'}={}){
   let cycle=0,version=3,status=null,reserved=null
   const events=[],posts=[],reservations=[]
   const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:paymentMode==='handoff'?'handoff':'balance',reply_text:paymentMode==='handoff'?saraImageHandoff:'',
     inbound_at:new Date(now.getTime()-1000),observed_at:new Date(now.getTime()-500),valid_until:new Date(now.getTime()+60000),proof_ref:'LAB-PROOF-0001'})
+  const staleRow=()=>({...row(),inbound_id:id(9),conversation_id:id(10),action_kind:retiredKind,reply_text:retiredCopy})
   const bundle=()=>({conversationId:id(2),inboundId:id(1),version,receivedAt:row().inbound_at.toISOString(),proofRef:row().proof_ref,
     ownerObservedAt:row().observed_at.toISOString(),validUntil:row().valid_until.toISOString(),intent:'balance',
     ...(unclassifiedPrimary?{}:{supportTopic:paymentMode==='stale-photo'||paymentMode==='typed'?'payment-status':'payoff',holderYearSessionRef:id(66)}),
@@ -62,12 +63,12 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
         events.push({cycle,kind:phase,version})
         if(phase==='extension-observe'&&scanFailure(cycle))throw timeout()
         if(phase==='observe'&&changeVersion(cycle,version))version++
-        return {rows:status?[]:[row()]}
+        return {rows:[...(retiredCopy?[staleRow()]:[]),...(status?[]:[row()])]}
       }
       if(sql.startsWith('SELECT movil_collections_identity.read_bundle')){
         assert.equal(role,reader)
+        events.push({cycle,kind:'holder-read',version,inboundId:params[3]})
         assert.deepEqual(params,[...Object.values(owner),id(1)])
-        events.push({cycle,kind:'holder-read',version})
         const ordinal=events.filter(event=>event.kind==='holder-read'&&event.cycle===cycle).length
         if(readFailure(cycle,version,ordinal))throw timeout()
         return {rows:[{bundle:bundle(),source_digest:sourceDigest}]}
@@ -122,6 +123,23 @@ test('a stale image descriptor is held without download, OCR or financial reply;
   assert.match(typed.posts[0],/En FINSER PAY encontré un pago registrado/)
   assert.equal(typed.reservations[0].digest,sourceDigest)
   assert.equal(typed.events.some(event=>event.kind==='image-download'||event.kind==='image-ocr'),false)
+})
+
+test('retired image replies are held while an independent typed payment query proceeds',async t=>{
+  t.mock.method(console,'warn',()=>{})
+  for(const [retiredCopy,retiredKind] of [[saraPaymentImagePrompt,'clarification'],[saraPaymentProofDocument,'balance']]){
+    const f=lab({paymentMode:'typed',retiredCopy,retiredKind})
+    assert.deepEqual(await f.tick(),sent)
+    assert.equal(f.runtime.observationHealth().pendingCount,1)
+    assert.equal(f.posts.length,1)
+    assert.match(f.posts[0],/En FINSER PAY encontré un pago registrado/)
+    assert.equal(f.reservations.length,1)
+    assert.ok(f.events.filter(event=>event.kind==='holder-read').every(event=>event.inboundId===id(1)))
+    assert.equal(f.events.some(event=>event.kind==='image-download'||event.kind==='image-ocr'),false)
+    assert.deepEqual(await f.tick(),empty)
+    assert.equal(f.runtime.observationHealth().pendingCount,1)
+    assert.equal(f.posts.length,1)
+  }
 })
 
 async function expectedPayoff(bundle){

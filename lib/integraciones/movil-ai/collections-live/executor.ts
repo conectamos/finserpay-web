@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraPaymentProofDocument,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraPaymentImagePrompt,saraImageHandoff} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraImageHandoff,isRetiredSaraImageCopy} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import resumeContextCopy from './sara-resume-context-copies.json'
@@ -54,8 +54,8 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   sales:Object.values(sofiaCommercialCopy),
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?',...saraNaturalGreetings],
   thanks:['¡Con gusto! Aquí estamos para ayudarte.',...resumeContextReplies.thanks],
-  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,saraDocumentAcknowledged,saraCorrectedDocumentPrompt,saraPaymentImagePrompt,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?',...resumeContextReplies.clarification],
-  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',saraCorrectedDocumentPrompt,saraPaymentProofDocument,...Object.values(saraPayoffGuidance)],
+  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,saraDocumentAcknowledged,saraCorrectedDocumentPrompt,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?',...resumeContextReplies.clarification],
+  'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',saraCorrectedDocumentPrompt,...Object.values(saraPayoffGuidance)],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
   handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.',saraImageHandoff]
@@ -118,6 +118,7 @@ function validCommercialPrice(message:string){
   return true
 }
 function validRow(row:NativeRow,now:Date,options:RoutingOptions){
+  if(isRetiredSaraImageCopy(row.reply_text))return false
   if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
   if(row.reply_text===saraImageHandoff&&(row.action_kind!=='handoff'||row.source_digest!==undefined||row.document_digest!==undefined))return false
   if(resumeContextReplies.thanks.includes(row.reply_text)||resumeContextReplies.clarification.includes(row.reply_text)){
@@ -215,7 +216,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
           // never change. Only the database-sealed presentation of this exact
           // lease can be displayed to a customer. A failed seal cannot be sent.
           const presentation=row.action_kind!=='sales'&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
-          if(presentation!==null&&(!presentation.trim()||presentation.length>2000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(presentation)||
+          if(presentation!==null&&(!presentation.trim()||presentation.length>2000||isRetiredSaraImageCopy(presentation)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(presentation)||
             (row.action_kind==='document'&&presentation!==replyText)))throw Error('Presentation changed.')
           const visible=presentation!==null&&presentation!==replyText?signedCollectionsCopy(presentation,row.action_kind):null
           const beforeSend=async()=>{

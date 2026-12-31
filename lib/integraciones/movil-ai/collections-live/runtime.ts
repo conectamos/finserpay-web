@@ -4,7 +4,7 @@ import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDe
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary,collectionsUnavailableCertificateReply} from './account-summary'
 import {paymentProofSummary,readTypedPaymentClaim,type PaymentOcr} from './payment-proof'
-import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry} from './public-copy'
+import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry,isRetiredSaraImageCopy} from './public-copy'
 import {createResidentHealth,type ResidentHealthSnapshot} from './resident-health'
 import {disabledResidentRecovery,type ResidentRecoverySnapshot} from './resident-recovery'
 import {createRecoverableCollectionsPool} from './resident-pool'
@@ -235,7 +235,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   const contextInFlight=new Set<string>(),contextCompleted=new Map<string,number>(),dialogueWaiting=new Map<string,number>()
   const contextKey=(owner:OwnerContext,row:NativeRow)=>JSON.stringify([owner.scopeRef,owner.ownerRevision,owner.proofDigest,row.inbound_id,row.conversation_version])
   const contextPending=(owner:OwnerContext,row:NativeRow)=>{
-    if(!conversationModel||!isContextCandidate(row))return false
+    if(!conversationModel||isRetiredSaraImageCopy(row.reply_text)||!isContextCandidate(row))return false
     const key=contextKey(owner,row)
     if(contextCompleted.has(key))return false
     // A surge of requests must not indefinitely block known financial turns
@@ -318,6 +318,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       const rows=await advanceBirthyearTurns(owner,discoveredRows)
       const prepared:typeof rows=[]
       for(const row of rows){
+        if(isRetiredSaraImageCopy(row.reply_text)){report('retired-image-copy');continue}
         if(contextPending(owner,row))continue
         const key=financialKey(owner,row)
         if(row.action_kind!=='balance'){resetReadFailure(financialCycle,key);prepared.push(row);continue}
@@ -424,8 +425,9 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     daptaContextEnabled:conversationModel!==null,
     birthyearEnabled,
     async prepareModel(owner:OwnerContext,rows:NativeRow[]){
-      const contextScheduled=prepareContext(owner,rows)
-      const row=rows.find(r=>daptaModel?(r.action_kind!=='sales'||commercial)&&(!conversationModel||r.action_kind==='sales')&&saraDaptaCandidate(r):
+      const currentRows=rows.filter(row=>!isRetiredSaraImageCopy(row.reply_text))
+      const contextScheduled=prepareContext(owner,currentRows)
+      const row=currentRows.find(r=>daptaModel?(r.action_kind!=='sales'||commercial)&&(!conversationModel||r.action_kind==='sales')&&saraDaptaCandidate(r):
         saraEconomicCatalog.some(entry=>entry.kind===r.action_kind&&entry.baselines.includes(r.reply_text)))
       const active=model??daptaModel
       const legacyPrepared=!!active&&!!row&&await active.prepare(owner,row)
@@ -445,7 +447,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       const rows=await observation(owner,true)
       let committed=false
       for(const row of rows){
-        if(row.action_kind!=='balance')continue
+        if(row.action_kind!=='balance'||isRetiredSaraImageCopy(row.reply_text))continue
         const key=financialKey(owner,row)
         let verified:Awaited<ReturnType<HolderSource['read']>>
         try{
@@ -491,7 +493,7 @@ async function readBody(request:Request){
   }finally{reader.releaseLock()}
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
-type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
+type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'retired-image-copy'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
 export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env),_paymentOcr?:PaymentOcr,readRecovery:()=>ResidentRecoverySnapshot=()=>disabledResidentRecovery,readResidentObservation?:()=>ResidentHealthSnapshot|undefined){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)

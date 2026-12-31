@@ -45,6 +45,16 @@ export const saraCorrectedDocumentPrompt = 'Vi que editaste un mensaje. Confírm
 export const saraDocumentAcknowledged = 'Recibí tu cédula. ¿Quieres revisar un pago o algún dato de tu crédito?'
 export const saraPaymentImagePrompt = 'Recibí tu imagen. Si es un comprobante, dime «Validar el pago» para revisarlo.'
 export const saraImageHandoff = 'Recibí tu imagen. Voy a pasarla a un asesor para que la revise.'
+// Historical wording must not reach customers after the human-image handoff.
+// Compare the complete phrases, allowing for signing, punctuation, accents or
+// whitespace changes in a stored presentation. Typed payment questions remain valid.
+const imageCopyWords=(value:string)=>value.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim()
+const retiredImageCopy=[saraPaymentProofDocument,saraPaymentImagePrompt].map(imageCopyWords)
+export function isRetiredSaraImageCopy(value:unknown):boolean{
+  if(typeof value!=='string')return false
+  const text=' '+imageCopyWords(value)+' '
+  return retiredImageCopy.some(copy=>text.includes(' '+copy+' '))
+}
 export const saraVerifiedServiceCopies:readonly string[] = [
   saraIdentifiedMenu,
   'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',

@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url'
 import {createJiti} from 'jiti'
 import {upgradeSaraHypotheticalPayment} from '../scripts/movil-ai-mfin/sara-hypothetical-payment.mjs'
 import {upgradeSaraResumeContext} from '../scripts/movil-ai-mfin/sara-resume-context.mjs'
-import {upgradeSaraImageHandoff} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
+import {upgradeSaraImageHandoff,verifySaraImageHandoff,upgradeSaraImageCourtesy,verifySaraImageCourtesy} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
 import {upgradeSaraImageHandoffQueue} from '../scripts/movil-ai-mfin/sara-image-handoff-queue.mjs'
 import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,verifySaraResumeDialogue,upgradeSaraResumeDialogue,upgradeSaraHumanImageDialogue,verifySaraHumanImageDialogue} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 
@@ -34,6 +34,9 @@ const photo={kind:'image',mimeType:'image/jpeg',mediaId:'123456700097',sha256:Bu
 test('fixed human image handoffs and confirmed human review bypass Dapta without blocking ordinary courtesy',{timeout:300000},async()=>{
  const f=await contextFixture()
  try{
+  // The historical shared fixture predates these production CRM columns.
+  await f.db.exec(`ALTER TABLE public."AttentionConversation" ADD COLUMN "closedAt" timestamptz;
+   ALTER TABLE public."AttentionConversation" ADD COLUMN "assigneeName" text;`)
   await install(f)
   await f.q('BEGIN')
   await upgradeSaraHypotheticalPayment(f.db);await upgradeSaraResumeContext(f.db)
@@ -45,6 +48,9 @@ test('fixed human image handoffs and confirmed human review bypass Dapta without
      AND has_function_privilege('movil_collections_live_worker',p.oid,'EXECUTE') ORDER BY 1`)
   const priorGrants=await grants()
   await upgradeSaraHumanImageDialogue(f.db);await upgradeSaraHumanImageDialogue(f.db)
+  await verifySaraImageHandoff(f.db)
+  await upgradeSaraImageCourtesy(f.db);await upgradeSaraImageCourtesy(f.db)
+  await verifySaraImageCourtesy(f.db);await verifySaraImageHandoff(f.db)
   await f.q('COMMIT')
   await verifySaraHumanImageDialogue(f.db,{access:'active'})
   await verifySaraDaptaDialogue(f.db,{access:'active'})
@@ -89,17 +95,21 @@ test('fixed human image handoffs and confirmed human review bypass Dapta without
   await fixedHandoff(await superseded.input('Sí es el comprobante de pago'))
 
   const reviewed=await f.chat(),reviewedPhoto=await picture(reviewed,'Comprobante de pago')
-  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '2 hours 31 minutes' WHERE id=$1`,[reviewedPhoto])
+  await f.send(reviewedPhoto,'handoff',saraImageHandoff)
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"="sentAt"-interval '20 minutes' WHERE "conversationId"=$1`,[reviewed.conversation])
+  await f.q(`UPDATE public."AttentionMetaOutbox" SET "sendStartedAt"="sendStartedAt"-interval '20 minutes' WHERE "conversationId"=$1`,[reviewed.conversation])
   const human=randomUUID(),wamid='wamid.'+human
   await f.q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,author,"deliveryStatus",attachment,"sentAt")
     VALUES($1,$2,'meta:'||$3,'outbound',$4,$3,'','WhatsApp Business','delivered',$5::jsonb,clock_timestamp()-interval '11 minutes')`,
    [human,reviewed.conversation,wamid,line,JSON.stringify({kind:'sticker',mimeType:'image/webp',mediaId:'123456700098'})])
-  const ack=await reviewed.input('ok')
+  const ack=await reviewed.input('Con mucho gusto')
   await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '10 minutes 1 second' WHERE id=$1`,[ack])
   await f.q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2`,[ack,reviewed.conversation])
   await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
   const [classified]=await f.q('SELECT movil_collections_identity.sara_image_handoff_route($1,$2,$3,$4) AS route',[...args,ack])
   assert.equal(classified.route,'reviewed-ack')
+  const [nativeDefinition]=await f.q("SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure('movil_audio.native_candidate(text,text,text,uuid,uuid)')")
+  assert.ok(!nativeDefinition.body.includes('image_context')&&!nativeDefinition.body.includes('Recibí tu imagen. Si es un comprobante')&&!nativeDefinition.body.includes('Recibí tu comprobante. Para verificar si el pago fue aplicado'))
   const ackRow=await f.candidate(ack)
   assert.equal(ackRow?.action_kind,'thanks');assert.equal(ackRow.reply_text,copies.general.thanks)
   await noAdmission(ack,ackRow)

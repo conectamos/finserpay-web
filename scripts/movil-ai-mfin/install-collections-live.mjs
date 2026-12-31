@@ -624,7 +624,9 @@ export async function applySaraImageHandoffSchema(db){
  await images.upgradeSaraImageHandoff(db);
  await queue.upgradeSaraImageHandoffQueue(db);
  await dialogue.upgradeSaraHumanImageDialogue(db);
+ await images.upgradeSaraImageCourtesy(db);
  await images.verifySaraImageHandoff(db);
+ await images.verifySaraImageCourtesy(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -655,6 +657,7 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
    });
   });
   console.log('sara incoming images assigned to human review verified');
+  console.log('sara legacy image validation retired and reviewed courtesy verified');
  }finally{await db.end()}
 }
 

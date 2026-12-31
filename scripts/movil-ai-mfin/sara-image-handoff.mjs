@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {verifySaraBirthyearAuth} from './sara-birthyear-auth.mjs'
+import {retireSaraPaymentImagePrompts,saraPaymentImagePromptsRetired} from './sara-payment-proof-context.mjs'
 
 const identity='movil_collections_identity',live='movil_collections_live'
 const route=identity+'.sara_image_handoff_route'
@@ -15,6 +16,10 @@ const oldImageHandoff='Recibí tu mensaje. Voy a solicitar que un asesor revise 
 const normalize=raw=>`trim(regexp_replace(translate(lower(coalesce(${raw},'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))`
 const list=values=>values.map(q).join(',')
 const acknowledgements=['ok','okay','oki','ok gracias','okay gracias','listo','lista','vale','de acuerdo','entendido','entendida','perfecto','perfecta','gracias','muchas gracias','mil gracias','bueno','esta bien','dale','si','claro','correcto','asi es','listo gracias','perfecto gracias']
+const courtesyAcknowledgements=[...acknowledgements,'con mucho gusto','con gusto','con todo gusto','un gusto','un placer',
+ 'de nada','no hay de que','por nada','a usted','a ustedes','a ti','gracias a usted','gracias a ustedes','gracias a ti',
+ 'muy amable','muchisimas gracias','le agradezco','te agradezco','a la orden','a sus ordenes','listo con gusto',
+ 'perfecto con gusto','ok con gusto','con mucho gusto gracias','con gusto gracias','gracias de nuevo']
 const nudges=['me confirma','me confirmas','me confirma por favor','me confirmas por favor','me avisa','me avisas','me responde','sigo pendiente','estoy pendiente','que sigue','y entonces','que hacemos','como seguimos','me ayudas por favor','hola','buenas','buenos dias','buenas tardes','buenas noches']
 const ack=raw=>`${normalize(raw)} IN (${list(acknowledgements)})`
 const nudge=raw=>`(trim(coalesce(${raw},''))~'^[¿?.]{1,4}$' OR ${normalize(raw)} IN (${list(nudges)}))`
@@ -152,6 +157,11 @@ const requestSource=`CASE WHEN t.holder_year_session IS NOT NULL AND EXISTS(SELE
 const oldPhotoProjection=`(SELECT jsonb_build_object('paymentProof',photo.value) FROM (SELECT ${identity}.sara_payment_proof(s,rev,proof,${requestSource}) AS value OFFSET 0) photo WHERE photo.value IS NOT NULL),`
 const bundleBody=body=>exactly(exactly(body,oldPhotoProjection,''),'ELSE NULL END FROM identity_ok t',
  `ELSE NULL END FROM identity_ok t WHERE ${route}(s,rev,proof,inbound) IS NULL`)
+const oldAckSet=`IN (${list(acknowledgements)})`
+const currentAckSet=`IN (${list(courtesyAcknowledgements)})`
+const withCourtesy=body=>body.replaceAll(oldAckSet,()=>currentAckSet)
+const courtesyHelperBody=withCourtesy(helperBody)
+const courtesyImageMode=withCourtesy(imageMode)
 function exactly(body,before,after){
  if(body.split(before).length!==2)throw Error('Unexpected Sara image handoff baseline: '+before.slice(0,100))
  return body.replace(before,()=>after)
@@ -173,10 +183,12 @@ export async function verifySaraImageHandoff(db){
  const {rows:[acl]}=await db.query(`SELECT bool_and(NOT has_function_privilege(role,$1,'EXECUTE')) AS private,
    (SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)
      FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[signature,roles])
- if(helper.body!==helperBody||helper.authority.definer||helper.authority.config!=='{search_path=pg_catalog}'||helper.authority.volatility!=='s'||!acl?.private||!acl.owner_only)
+ const courtesy=helper.body===courtesyHelperBody
+ if((helper.body!==helperBody&&!courtesy)||helper.authority.definer||helper.authority.config!=='{search_path=pg_catalog}'||helper.authority.volatility!=='s'||!acl?.private||!acl.owner_only)
    throw Error('Sara image handoff helper drift')
  const candidate=await definition(db,native),read=await definition(db,bundle)
- if(candidate.body.split(imageMode).length!==2||!candidate.body.startsWith(projection)||
+ if(candidate.body.split(courtesy?courtesyImageMode:imageMode).length!==2||!candidate.body.startsWith(projection)||
+   saraPaymentImagePromptsRetired(candidate.body)!==courtesy||
    !candidate.body.includes("WHERE image_ctx.value IS DISTINCT FROM 'pending'")||read.body.includes("jsonb_build_object('paymentProof'")||
    !read.body.includes(`FROM identity_ok t WHERE ${route}(s,rev,proof,inbound) IS NULL`)||!read.body.includes("jsonb_build_object('paymentClaimText'"))
    throw Error('Sara image handoff candidate or proof guard drift')
@@ -213,4 +225,41 @@ export async function upgradeSaraImageHandoff(db){
      throw Error('Sara image handoff voice manifest changed')
  }
  return verifySaraImageHandoff(db)
+}
+
+export async function verifySaraImageCourtesy(db){
+ await verifySaraImageHandoff(db)
+ if((await definition(db,signature)).body!==courtesyHelperBody)
+   throw Error('Sara image courtesy migration absent')
+ return true
+}
+
+/** Atomic forward repair of the deployed image-handoff v1. */
+export async function upgradeSaraImageCourtesy(db){
+ await verifySaraImageHandoff(db)
+ const previousHelper=await definition(db,signature)
+ if(previousHelper.body===courtesyHelperBody)return verifySaraImageCourtesy(db)
+ if(previousHelper.body!==helperBody||previousHelper.ddl.split(helperBody).length!==2)
+   throw Error('Unexpected Sara image courtesy helper baseline')
+ const previousNative=await definition(db,native)
+ if(previousNative.body.split(oldAckSet).length!==3||previousNative.ddl.split(previousNative.body).length!==2)
+   throw Error('Unexpected Sara image courtesy native baseline')
+ const body=withCourtesy(retireSaraPaymentImagePrompts(previousNative.body))
+ if(!saraPaymentImagePromptsRetired(body)||body.split(courtesyImageMode).length!==2)
+   throw Error('Sara image courtesy retirement not exact')
+ await db.query(previousHelper.ddl.replace(helperBody,()=>courtesyHelperBody))
+ const nextHelper=await definition(db,signature)
+ if(nextHelper.body!==courtesyHelperBody||JSON.stringify(nextHelper.authority)!==JSON.stringify(previousHelper.authority))
+   throw Error('Sara image courtesy helper authority changed')
+ await db.query(previousNative.ddl.replace(previousNative.body,()=>body))
+ const nextNative=await definition(db,native)
+ if(nextNative.body!==body||JSON.stringify(nextNative.authority)!==JSON.stringify(previousNative.authority))
+   throw Error('Sara image courtesy native authority changed')
+ const hashes=[hash(body),hash(previousNative.body)]
+ if((await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+   WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[native,...hashes])).rows.length!==1||
+   (await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1||
+   (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1)
+   throw Error('Sara image courtesy native manifest changed')
+ return verifySaraImageCourtesy(db)
 }

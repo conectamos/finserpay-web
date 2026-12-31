@@ -255,7 +255,11 @@ function patchNative(body){
    WHEN (${corrected('a.text')} OR (${identity}.sara_document_text(a.text) IS NOT NULL AND proof_base.reply_text=${denied}))
      AND proof_base.reply_text<>${q('Para ayudarte con esa consulta desde este WhatsApp, podemos validar tu identidad. Pulsa VALIDAR IDENTIDAD para continuar.')}
      THEN ${payCopies} END AS copy
- FROM ${identity}.birth_inbound(s,rev,proof,inbound) a WHERE a.conversation_id=proof_base.conversation_id AND a.contact_key=proof_base.contact_key OFFSET 0) response ON true
+ FROM ${identity}.birth_inbound(s,rev,proof,inbound) a WHERE a.conversation_id=proof_base.conversation_id AND a.contact_key=proof_base.contact_key OFFSET 0) response ON true${obsoleteImageJoin}`
+}
+
+// Exact original wrapper retained as the deployed migration baseline.
+const obsoleteImageJoin=`
  LEFT JOIN LATERAL (SELECT ${q(saraProofCopies.image)} AS copy FROM ${live}.authorized(s,rev,proof) owner
    JOIN public."AttentionMessage" current_message ON current_message.id=proof_base.inbound_id AND current_message."conversationId"=proof_base.conversation_id AND ${signed('current_message','owner')}
    WHERE (proof_base.action_kind='handoff' AND trim(coalesce(current_message.text,''))='' AND ${paymentPhoto}(current_message.attachment) IS NOT NULL)
@@ -267,6 +271,17 @@ function patchNative(body){
            AND ${signed('prior_image','owner')} AND prior_image."sentAt" BETWEEN current_message."sentAt"-interval '10 minutes' AND current_message."sentAt"
            AND prior_image.id<>current_message.id AND ${paymentPhoto}(prior_image.attachment) IS NOT NULL)) OFFSET 0
  ) image_context ON response.copy IS NULL`
+const typedProofFallback=`WHEN ${payQuery} AND saved.document IS NULL AND ${reviewPayment('m.text')} THEN ${q(saraMenuCopy.prompt)} WHEN ${payQuery} AND saved.document IS NULL THEN ${q(saraProofCopies.photo)}`
+const typedDocumentFallback=`WHEN ${payQuery} AND saved.document IS NULL THEN ${q(saraMenuCopy.prompt)}`
+export function retireSaraPaymentImagePrompts(body){
+ body=replace(body,obsoleteImageJoin,'')
+ body=replace(body,"WHEN response.copy IS NOT NULL OR image_context.copy IS NOT NULL THEN 'clarification'","WHEN response.copy IS NOT NULL THEN 'clarification'")
+ body=replace(body,'coalesce(response.copy,image_context.copy,proof_base.reply_text)','coalesce(response.copy,proof_base.reply_text)')
+ return replace(body,typedProofFallback,typedDocumentFallback)
+}
+export function saraPaymentImagePromptsRetired(body){
+ return !body.includes('image_context')&&!body.includes(saraProofCopies.image)&&!body.includes(saraProofCopies.photo)&&
+   body.split(typedDocumentFallback).length===2
 }
 const patches=[
  [support,body=>replace(body,'SELECT CASE WHEN ',supportCase+'WHEN ')],
