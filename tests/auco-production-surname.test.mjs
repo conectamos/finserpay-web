@@ -16,15 +16,17 @@ const contract = await load("credit-amortization-contract");
 const evidence = await load("auco/evidence");
 const flow = await load("auco/flow");
 const { calculateFrenchAmortization } = await load("credit-amortization");
-const source = readFileSync(new URL("../lib/auco/analyst-surname.ts", import.meta.url), "utf8");
-const compiled = ts.transpileModule(source, { compilerOptions: {
-  target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
-} }).outputText;
+function compileAuco(name) {
+  const source = readFileSync(new URL("../lib/auco/" + name + ".ts", import.meta.url), "utf8");
+  return ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+  } }).outputText;
+}
 
-function fixture() {
+function fixture(fullName = "ANA BEATRIZ VEGA PRUEBA") {
   const { row, credit } = aucoFolioFixture();
   row.payload.clienteCorreo = credit.clienteCorreo = "cliente@demo.local";
-  row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = "ANA BEATRIZ VEGA PRUEBA";
+  row.payload.clienteNombre = row.clienteNombre = credit.clienteNombre = fullName;
   row.payload.dataCreditoAssessmentId = "11456912-d05f-45b2-830c-1bce7202df39";
   const draft = { ...row, imei: row.payload.imei, currentStep: 4 };
   const financialTermsSeal = contract.createFinancingTermsSeal({
@@ -64,15 +66,19 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     CREATE TABLE "Credito" (id integer PRIMARY KEY);
     CREATE TABLE "CreditoBorrador" (id integer PRIMARY KEY, "usuarioId" integer, "vendedorId" integer,
       "sedeId" integer, "estado" text, "creditoId" integer, "currentStep" integer, "clienteDocumento" text,
-      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz, "withdrawalRequestedAt" timestamptz
+      "imei" text, "payload" jsonb, "createdAt" timestamptz DEFAULT now(), "expiresAt" timestamptz, "withdrawalRequestedAt" timestamptz,
+      "closedReason" text, "closedAt" timestamptz
       );
   `);
   for (const file of ["setup-auco-webhook.sql","setup-auco-factory.sql"]) {
     await db.exec(readFileSync(new URL("../scripts/" + file, import.meta.url), "utf8"));
   }
-  const prisma = { async $queryRawUnsafe(sql, ...values) { return (await db.query(sql, values)).rows; } };
+  const queries = connection => ({
+    async $queryRawUnsafe(sql, ...values) { return (await connection.query(sql, values)).rows; },
+  });
+  const prisma = { ...queries(db), $transaction: operation => db.transaction(tx => operation(queries(tx))) };
   const processRow = async () => (await db.query('SELECT * FROM "AucoFactoryProcess"')).rows[0];
-  const { initial, draft, credit } = fixture();
+  let { initial, draft, credit } = fixture();
   const id = draft.id;
   const actor = 72;
   const candidate = { registeredSurname: "VEGA PRUEBA", readSurname: "VEGA PRUEBO", approvedAt: initial.startedAt + 1000,
@@ -105,13 +111,15 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     assert.equal(await evidence.finalFaceNoticeAt(prisma, row), null);
   }
   const bytes = Buffer.from("%PDF-synthetic");
-  const prepared = {
+  const prepareFixture = () => ({
     fingerprint: initial.fingerprint, snapshot: initial.snapshot,
     signer: { phone: initial.phone, identification: initial.documentNumber, name: initial.fullName, email: initial.email },
     render: async () => ({ folio: credit.folio, bytes, sha256: record.digest(bytes), fileName: "test.pdf", position: [] }),
-  };
+  });
+  let prepared = prepareFixture();
   const api = {
     async createFace() { assert.fail("La validación facial no se vuelve a crear"); },
+    async inspectFinalFaceApproval() { assert.fail("Se esperaba un aviso antiguo"); },
     async inspectSurname(input, automatic, allowGivenNameOcr) {
       assert.equal(input.code, initial.face);
       assert.equal(input.phone, initial.phone);
@@ -171,7 +179,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
     "./verify": { verifyAucoPdf: async () => assert.fail("La aprobación no completa la firma") },
   };
   const service = {};
-  runInNewContext(compiled, { exports: service, require(name) {
+  runInNewContext(compileAuco("analyst-surname"), { exports: service, require(name) {
     assert.ok(name in dependencies, name); return dependencies[name];
   }, Buffer, process });
   const inspect = () => service.inspectAnalystSurname(id, actor);
@@ -373,10 +381,7 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
       } },
     };
     const server = {};
-    const js = ts.transpileModule(readFileSync(new URL("../lib/auco/server.ts",import.meta.url),"utf8"),{
-      compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},
-    }).outputText;
-    runInNewContext(js,{exports:server,require(name){assert.ok(name in modules,name);return modules[name];},
+    runInNewContext(compileAuco("server"),{exports:server,require(name){assert.ok(name in modules,name);return modules[name];},
       process:{env:{AUCO_PRODUCTION_WEBHOOK_SECRET:webhookSecret}},Buffer,Response,URL,Request,AbortSignal,Error,setTimeout,
       fetch:async(url,options)=>{
         assert.equal(url,"https://api.auco.ai/v1.5/ext/company");
@@ -559,6 +564,101 @@ test("revisión nominal de apellido con PostgreSQL efímero y AUCO simulado", as
         assert.equal(receipt.surnameReview.actorId, undefined);
         await server.reconcileAuco(docHash, "document");
         await notify();
+        assert.equal((await processRow()).state, "SIGNED");
+        assert.equal(pushes, 1);
+      }
+    });
+    await t.test("un nombre y dos apellidos con una letra mal leída exigen el original de DataCrédito y conservan un solo folio", async t => {
+      const saved = { initial, draft, credit, prepared };
+      t.after(() => { ({ initial, draft, credit, prepared } = saved); });
+      ({ initial, draft, credit } = fixture("BEATRIZ VEGA PRUEBA"));
+      prepared = prepareFixture();
+      let reading;
+      const creator = "owner@demo.local";
+      const clientModule = {};
+      const imports = { ...dependencies, "node:buffer": { Buffer }, "./face-retry": await load("auco/face-retry") };
+      const originalIdentity = {};
+      const originalDeps = { ...dependencies, "@/lib/datacredito/identity": await load("datacredito/identity"),
+        "@/lib/datacredito/config": {}, "@/lib/datacredito/draft-approval": {},
+        "@/lib/datacredito/secure-record": {}, "@/lib/datacredito/storage": {} };
+      runInNewContext(compileAuco("original-identity"), { exports: originalIdentity, require(name) {
+        assert.ok(name in originalDeps, name); return originalDeps[name];
+      } });
+      t.mock.method(modules["./original-identity"], "originalIdentityProof", async (draftId, expected) => {
+        assert.equal(locked, true);
+        assert.equal(draftId, id);
+        assert.equal(expected.assessmentId, initial.snapshot.dataCreditoAssessmentId);
+        checked++;
+        const payload = { status: "ACCEPTED", content: { respuesta: { validacion: { conInformacion: true, datosBasicos: {
+          conInformacion: true, estadoDocumento: "VIGENTE", tipoDocumento: "CC",
+          numeroDocumento: initial.documentNumber, nombreCompleto: originalName,
+        } } } } };
+        return originalIdentity.matchesOriginalIdentity(payload, expected) ? original : null;
+      });
+      const finalRecovery = {};
+      runInNewContext(compileAuco("final-face-recovery"), { exports: finalRecovery, require(name) {
+        assert.ok(name in dependencies, name); return dependencies[name];
+      } });
+      modules["./final-face-recovery"] = finalRecovery;
+      runInNewContext(compileAuco("client"), {
+        exports: clientModule, process: { env: {}, versions: { node: "test" } }, URL, Uint8Array, AbortSignal, TextDecoder,
+        require(name) { assert.ok(name in imports, name); return imports[name]; },
+        async fetch(url, options) {
+          assert.equal(options.method, "GET");
+          assert.equal(url.pathname, "/v1.5/ext/veriface");
+          assert.equal(url.searchParams.get("code"), initial.face);
+          return Response.json({
+            country: "CO", identificationType: "CC", identificationNumber: initial.documentNumber,
+            name: initial.fullName, code: initial.face, custom: { reference: (await processRow()).processUuid },
+            email: creator, platform: "whatsapp", phone: initial.phone, status: "APPROVED", finish: true,
+            hash: "synthetic-hash", ocrData: reading, attempts: [{
+              successful: true, date: new Date(initial.startedAt + 1000).toISOString(), identificationCardData: reading,
+              identificationCardFront: "https://evidence.invalid/front", identificationCardBack: "https://evidence.invalid/back",
+              photo: "https://evidence.invalid/photo",
+            }],
+          });
+        },
+      });
+      const client = clientModule.createAucoCreditClient({ creator, puk: "puk_" + "q".repeat(32), prk: "prk_" + "p".repeat(32) });
+      for (const method of ["inspectSurname", "getFace", "inspectFinalFaceApproval"]) t.mock.method(api, method, client[method]);
+      const eventKey = record.digest(JSON.stringify(["auco-v1", "veriface", faceHash, "APPROVED", true, "", false]));
+      for (const [givenNames, surname, canonical] of [
+        ["BEATRIS", "VEGA PRUEBA", false],
+        ["BEATRIS", "VEGA PRUEBA", true],
+        ["BEATRIZ", "VIGA PRUEBA", true],
+        ["BEATRIZ", "VEGA PRUEBO", true],
+      ]) {
+        reading = { givenNames, surname, name: givenNames + " " + surname,
+          fullName: surname + " " + givenNames, documentNumber: initial.documentNumber };
+        await start();
+        if (canonical) {
+          await db.query('UPDATE "AucoWebhookInbox" SET "eventKey"=$1', [eventKey]);
+          assert.ok(await evidence.finalFaceNoticeAt(prisma, await processRow()));
+        } else {
+          await notify();
+          assert.equal((await processRow()).state, "REVIEW");
+          assert.equal(checked, 0);
+          assert.equal(pushes, 0);
+          continue;
+        }
+        originalName = reading.name;
+        await notify();
+        assert.equal(checked, 1, reading.name);
+        assert.equal((await processRow()).state, "REVIEW");
+        assert.equal(pushes, 0);
+        originalName = initial.fullName;
+        assert.equal((await recheck()).state, "SIGN_PENDING", reading.name);
+        assert.equal(checked, 3);
+        const receipt = record.openReceipt(await processRow());
+        assert.equal(receipt.surnameReview.reason, "SINGLE_NAME_OCR");
+        assert.equal(receipt.surnameReview.method, "DATACREDITO");
+        assert.equal(receipt.surnameReview.originalProof, original);
+        assert.equal(receipt.surnameReview.registeredSurname, "VEGA PRUEBA");
+        assert.equal(receipt.surnameReview.readSurname, surname);
+        assert.equal(receipt.fullName, initial.fullName);
+        assert.equal(receipt.face, initial.face);
+        await notify();
+        await server.reconcileAuco(docHash, "document");
         assert.equal((await processRow()).state, "SIGNED");
         assert.equal(pushes, 1);
       }

@@ -263,8 +263,10 @@ export async function transition(input:{
     const decision = receipt.surnameReview;
     if (decision && (!whatsapp || !/^[a-f0-9]{64}$/.test(decision.digest) ||
         (decision.reason!==undefined && (decision.method!=="DATACREDITO" ||
-          !["SELFIE_RETRY","GIVEN_NAME_OCR"].includes(decision.reason) ||
-          decision.registeredSurname!==decision.readSurname)) ||
+          !["SELFIE_RETRY","GIVEN_NAME_OCR","SINGLE_NAME_OCR"].includes(decision.reason) ||
+          (decision.reason==="SINGLE_NAME_OCR"
+            ? (!Number.isSafeInteger(decision.noticeAt) || await ports.finalFaceNoticeAt?.(row)!==decision.noticeAt)
+            : decision.registeredSurname!==decision.readSurname))) ||
         (decision.method==="DATACREDITO"
           ? (!ports.originalIdentity || !/^[a-f0-9]{64}$/.test(decision.originalProof) || "actorId" in decision)
           : ((decision.method!==undefined && decision.method!=="ANALYST") ||
@@ -290,6 +292,7 @@ export async function transition(input:{
       ...(directCheck ? { directCheck } : {}),
       ...person,code:receipt.face,...(decision ? { surnameReviewDigest: decision.digest,
         ...(decision.reason==="SELFIE_RETRY"?{selfieRetry:true}:{}),
+        ...(decision.reason==="SINGLE_NAME_OCR"?{singleNameOcr:true}:{}),
         ...(decision.reason==="GIVEN_NAME_OCR"?{givenNameOcr:true}:{}) } : {}),
       ...(parts ? { partialNameParts: parts } : {}),
     }));

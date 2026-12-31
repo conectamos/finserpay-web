@@ -107,8 +107,10 @@ export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, 
         surnameReview.sourceRevision >= row.revision || !Number.isSafeInteger(surnameReview.reviewedAt) ||
         surnameReview.reviewedAt < startedAt || surnameReview.reviewedAt >= deadline ||
         (surnameReview.reason !== undefined && (surnameReview.method !== "DATACREDITO" ||
-          !["SELFIE_RETRY", "GIVEN_NAME_OCR"].includes(surnameReview.reason) ||
-          surnameReview.registeredSurname !== surnameReview.readSurname))) return invalid;
+          !["SELFIE_RETRY", "GIVEN_NAME_OCR", "SINGLE_NAME_OCR"].includes(surnameReview.reason) ||
+          (surnameReview.reason === "SINGLE_NAME_OCR"
+            ? (!Number.isSafeInteger(surnameReview.noticeAt) || await finalFaceNoticeAt(prisma, row) !== surnameReview.noticeAt)
+            : surnameReview.registeredSurname !== surnameReview.readSurname)))) return invalid;
     if (surnameReview.method === "DATACREDITO") {
       const assessmentId = receipt.snapshot.dataCreditoAssessmentId;
       if ("actorId" in surnameReview || typeof assessmentId !== "string" || draft.snapshot.dataCreditoAssessmentId !== assessmentId ||
@@ -164,6 +166,7 @@ export async function verifyAucoWhatsappSigner(row: Selected, receipt: Receipt, 
       ...(receipt.directFace ? { directCheck: { contactAt: contactAuthorizedAt, observedAt: receipt.directFace.observedAt,
         nameParts: finalFaceNameParts(receipt.snapshot, receipt.fullName) } } : {}),
       selfieRetry: surnameReview?.reason === "SELFIE_RETRY", givenNameOcr: surnameReview?.reason === "GIVEN_NAME_OCR",
+      ...(surnameReview?.reason === "SINGLE_NAME_OCR" ? { singleNameOcr: true } : {}),
       ...(parts ? { partialNameParts: parts } : {}) });
     if (identity.status !== "APPROVED" || identity.approvedAt !== identityAt) return invalid;
     if (receipt.directFace && (!("directFace" in identity) || identity.directFace?.digest !== receipt.directFace.digest ||

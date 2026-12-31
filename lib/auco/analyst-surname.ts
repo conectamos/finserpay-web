@@ -6,7 +6,7 @@ import prisma from "@/lib/prisma";
 import { type AucoCreditClient, createAucoCreditClient, type AucoSurnameReview } from "./client";
 import { productionAucoEnabled, productionKeys } from "./config";
 import { prepare } from "./draft";
-import { hasAlerts, writeReceipt } from "./evidence";
+import { finalFaceNoticeAt, hasAlerts, writeReceipt } from "./evidence";
 import { transition, type Prepared } from "./flow";
 import type { originalIdentityProof } from "./original-identity";
 import { fingerprint, openReceipt, partialNameParts, sealReceipt, type Receipt, type Row } from "./record";
@@ -41,6 +41,7 @@ async function selected(id: number) {
     WHERE p."draftId"=$1 AND p."state"='REVIEW' AND p."creditoId" IS NULL AND p."completedAt" IS NULL
       AND p."faceHash" IS NOT NULL AND p."docHash" IS NULL AND p."ticketHash" IS NULL AND p."mobileHash" IS NULL
       AND d."estado"='ABIERTO' AND d."withdrawalRequestedAt" IS NULL AND d."currentStep"=4 AND d."creditoId" IS NULL
+      AND d."closedReason" IS NULL AND d."closedAt" IS NULL
       AND COALESCE(d."expiresAt",d."createdAt"+interval '15 days')>now()
       AND EXISTS (SELECT 1 FROM public."AucoWebhookInbox" w WHERE w."kind"='veriface'
         AND w."processHash"=p."faceHash" AND w."status"='APPROVED' AND w.finished AND NOT w."needsReview")
@@ -209,6 +210,7 @@ export async function resumeAutomaticSurname(
   draft: Prepared,
   originalIdentity: typeof originalIdentityProof,
   recheckedBy?: number,
+  noticeAt?: number,
 ) {
   if (recheckedBy !== undefined && (!Number.isSafeInteger(recheckedBy) || recheckedBy <= 0)) return null;
   const result = await inspectEvidence(expected.draftId, true);
@@ -216,6 +218,23 @@ export async function resumeAutomaticSurname(
   const { row, receipt, candidate, keys } = result;
   if (row.processUuid !== expected.processUuid || row.revision !== expected.revision) return null;
   const expiresAt = receipt.startedAt + windowMs;
+  // A canonical approval can enter only this narrow original-identity comparison.
+  // Other corrections must never override a failed final proof.
+  if (candidate?.reason === "SINGLE_NAME_OCR") {
+    const [given, first, second] = canonical(receipt.fullName).split(" ");
+    const fields = [receipt.snapshot.clientePrimerNombre, receipt.snapshot.clienteSegundoNombre,
+      receipt.snapshot.clientePrimerApellido, receipt.snapshot.clienteSegundoApellido];
+    if (noticeAt === undefined || !Number.isSafeInteger(noticeAt) || !receipt.contactAuthorizedAt ||
+        noticeAt < receipt.contactAuthorizedAt || noticeAt >= expiresAt || noticeAt > Date.now() + 60_000 ||
+        candidate.approvedAt < receipt.contactAuthorizedAt || candidate.approvedAt > noticeAt + 60_000 ||
+        candidate.approvedAt >= expiresAt || receipt.manualFace || receipt.administrativeFace || receipt.portalFace ||
+        receipt.finalFace || receipt.directFace || receipt.folioRedirect || receipt.destination?.approvedReconciliation ||
+        !given || !first || !second || canonical(receipt.fullName) !== [given, first, second].join(" ") ||
+        candidate.registeredSurname !== first + " " + second ||
+        fields.some((value, i) => value != null && (typeof value !== "string" ||
+          (!!canonical(value) && canonical(value) !== [given, "", first, second][i]))) ||
+        await finalFaceNoticeAt(prisma, row) !== noticeAt) return null;
+  } else if (noticeAt !== undefined) return null;
   if (candidate === null) {
     // A named recheck can resume an ordinary approval after delayed evidence.
     // Never synthesize a surname override or accept identity here. The ordinary
@@ -247,7 +266,8 @@ export async function resumeAutomaticSurname(
   if (reviewedAt >= expiresAt || candidate.approvedAt > reviewedAt + 60000) return null;
   if (recheckedBy) receipt.recheckedBy = recheckedBy;
   receipt.surnameReview = {
-    ...candidate, method: "DATACREDITO", originalProof, reviewedAt, sourceRevision: row.revision,
+    ...candidate, ...(noticeAt !== undefined ? { noticeAt } : {}),
+    method: "DATACREDITO", originalProof, reviewedAt, sourceRevision: row.revision,
   };
   return { row: await resume(row, receipt, expiresAt), receipt };
 }

@@ -354,7 +354,8 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
         const guardTransfer=transfer?.status==="CANCELLED" && (state==="SIGN_RESERVED" || state==="SIGNED");
         const guardRestart=(restart?.invitation || restart?.additionalCapture || restart?.expiredRenewal || restart?.manualMismatch || restart?.mixedCapture) &&
           (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
-        const guardFinal=(data.finalFace || data.directFace) && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
+        const singleName=data.surnameReview?.reason==="SINGLE_NAME_OCR" ? data.surnameReview : undefined;
+        const guardFinal=(data.finalFace || data.directFace || singleName) && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardAdministrative=data.administrativeFace && (state==="FACE_APPROVED" || state==="SIGN_RESERVED" || state==="SIGNED");
         const guardEmail=!!data.signatureDelivery && state==="SIGNED";
         if (state==="SIGNED" && guardTransfer &&
@@ -368,6 +369,7 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
               (guardEmail && (!matchesEmailSignature({...target,revision:target.revision+1},data) ||
                 !data.emailSignature || !emailSignatureNoticeMatches(data.emailSignature,await emailFinishNoticeAt(tx,target)))) ||
               (data.portalFace && !await hasPortalFaceNotice(tx,target,data.portalFace)) ||
+              (singleName && await finalFaceNoticeAt(tx,target)!==singleName.noticeAt) ||
               (data.finalFace && await finalFaceNoticeAt(tx,target)!==data.finalFace.noticeAt)) throw Error("AUCO_CONFLICT");
           return writeReceipt(tx,target,state,data);
         });
@@ -463,11 +465,13 @@ async function mutate(id:number,action:Action,token?:string,system?:Wake,alterna
     if (redirect || action!=="refresh" || !keys.whatsapp || receipt?.channel!=="whatsapp" ||
         status.state!=="REVIEW" || receipt.faceRestart?.manualMismatch || receipt.faceRestart?.mixedCapture || receipt.identityAt || receipt.signature || receipt.surnameReview ||
         !(row.state==="FACE_PENDING" || (row.state==="REVIEW" && (system?.kind==="veriface" || recheckedBy)))) return status;
-    if (await finalFaceNoticeAt(prisma,row)!==null) return status;
+    const noticeAt=await finalFaceNoticeAt(prisma,row);
+    if (noticeAt!==null && (receipt.fullName.trim().split(/\s+/).length!==3 || receipt.administrativeFace ||
+        receipt.manualFace || receipt.portalFace || receipt.finalFace || receipt.directFace || receipt.identityRejection)) return status;
     const { resumeAutomaticSurname }=await import("./analyst-surname");
     const resumed=await resumeAutomaticSurname({
       draftId:id, processUuid:row.processUuid, revision:status.revision,
-    },draft,ports.originalIdentity,recheckedBy);
+    },draft,ports.originalIdentity,recheckedBy,noticeAt ?? undefined);
     if (!resumed) return status;
     return await transition({...resumed,draft,action,actorId},ports);
   } finally { await lock.release() }

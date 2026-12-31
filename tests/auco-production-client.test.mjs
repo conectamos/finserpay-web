@@ -1672,6 +1672,57 @@ test("el cruce parcial permite errores de captura previos y vincula la evidencia
   assert.equal((await client.getFace(partialQuery)).status, "REVIEW");
 });
 
+function singleNameFixture(readGiven = "MARINA", surname = "RIVAS LUNA", registered = "MARINA RIVAS LUNA") {
+  const f = givenNameOcrFixture({ readGiven, surname });
+  f.query.name = f.data.name = registered;
+  f.data.finish = true;
+  f.attempt.signals = [{ severity: "INFO", code: "NOTICE" }];
+  return f;
+}
+
+test("un nombre y dos apellidos: dos coincidencias distintas y una letra requieren prueba sellada", async () => {
+  for (const [given, surname] of [["MARINO", "RIVAS LUNA"], ["MARINA", "RIBAS LUNA"],
+    ["MARINA", "RIVAS LUN"], ["MARINNA", "RIVAS LUNA"]]) {
+    const { client, query, data, attempt } = singleNameFixture(given, surname);
+    const review = await client.inspectSurname(query, true);
+    assert.equal(review.reason, "SINGLE_NAME_OCR");
+    assert.equal(review.registeredSurname, "RIVAS LUNA");
+    assert.equal(review.readSurname, surname);
+    assert.equal((await client.getFace(query)).status, "REVIEW");
+    const decision = { ...query, singleNameOcr: true, surnameReviewDigest: review.digest };
+    assert.equal((await client.getFace({ ...query, singleNameOcr: true })).status, "REVIEW");
+    assert.equal((await client.getFace({ ...decision, givenNameOcr: true })).status, "REVIEW");
+    assert.equal((await client.getFace({ ...decision, singleNameOcr: false })).status, "REVIEW");
+    assert.equal((await client.getFace({ ...decision, surnameReviewDigest: "0".repeat(64) })).status, "REVIEW");
+    attempt.photo = "https://evidence.invalid/photo?fresh";
+    assert.equal((await client.getFace(decision)).status, "APPROVED");
+    data.hash = "another-approval";
+    assert.equal((await client.getFace(decision)).status, "REVIEW");
+  }
+});
+
+test("la comparación de tres componentes conserva los controles de identidad, captura, alertas y aprobación", async () => {
+  for (const fixture of [
+    singleNameFixture("MARTA"), singleNameFixture("MARIN", "RIVAS LUNO"), singleNameFixture("MARIN", "LUNA RIVAS"),
+    singleNameFixture("MARIN", "LUNA LUNA", "MARINA LUNA LUNA"), singleNameFixture("MARIN", "DE LUNA", "MARINA DE LUNA"),
+  ]) assert.equal(await fixture.client.inspectSurname(fixture.query, true), null);
+  const { client, query, data, attempt, reading, replies } = singleNameFixture("MARIN");
+  assert.equal(await client.inspectSurname(query), null);
+  for (const patch of [
+    { finish: false }, { status: "BLOCKED" }, { status: "INVALIDATED" }, { status: "VALIDATED" },
+    { alerts: ["alert"] }, { signals: [{ code: "X", severity: "REPORT" }] }, { hash: "" },
+    { ocrData: { ...reading, documentNumber: "55555" } }, { ocrData: { ...reading, surname: "LUNA RIVAS" } },
+    { identificationCardData: { ...reading, documentNumber: "55555" } },
+    { attempts: [attempt, attempt] }, { attempts: [{ ...attempt, identificationCardBack: null }] },
+    { attempts: [{ ...attempt, photo: attempt.identificationCardFront }] },
+    { attempts: [{ ...attempt, signals: [{ severity: "ALERT" }] }] },
+    { attempts: [{ ...attempt, ocrData: { ...reading, givenNames: "OTRO" } }] },
+  ]) {
+    replies["GET /veriface"] = { ...data, ...patch };
+    assert.equal(await client.inspectSurname(query, true), null);
+  }
+});
+
 test("una sola discrepancia de nombre exige el intento aprobado y la prueba de revisión", async () => {
   for (const settings of [
     {},

@@ -132,7 +132,8 @@ export type Receipt = {
   // Existing manual decisions have no method field. Automatic ones bind the
   // encrypted assessment to the same draft, without claiming a human approval.
   surnameReview?: {
-    reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR";
+    reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR" | "SINGLE_NAME_OCR";
+    noticeAt?: number;
     reviewedAt: number;
     sourceRevision: number;
     approvedAt: number;

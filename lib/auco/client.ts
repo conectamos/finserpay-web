@@ -22,7 +22,7 @@ export type AucoNameParts = {
   inferredFromFullName?: true;
 };
 export type AucoSurnameReview = {
-  reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR";
+  reason?: "SELFIE_RETRY" | "GIVEN_NAME_OCR" | "SINGLE_NAME_OCR";
   registeredSurname: string;
   readSurname: string;
   digest: string;
@@ -387,6 +387,54 @@ function surnameCandidate(data: Json, input: FaceQuery): AucoSurnameReview | nul
   return { registeredSurname, readSurname, digest, approvedAt: evidence.approvedAt };
 }
 
+function oneLetterEdit(expected: string, observed: string, minimumLength: number) {
+  const [short, long] = [Array.from(expected), Array.from(observed)].sort((a, b) => a.length - b.length);
+  if (short.length < minimumLength || long.length - short.length > 1 || expected === observed) return false;
+  let i = 0;
+  while (i < short.length && short[i] === long[i]) i++;
+  // Skip one substitution or one extra character. Reordering is not an edit here.
+  return short.slice(i + (short.length === long.length ? 1 : 0)).join("") === long.slice(i + 1).join("");
+}
+
+// This only proposes a comparison with the authenticated original DataCrédito
+// identity. Never infer a missing name, or use the launch form as an OCR read.
+function singleNameOcrCandidate(data: Json, input: FaceQuery): AucoSurnameReview | null {
+  const registered = canonicalName(input.name).split(" ");
+  if (registered.length !== 3 || input.channel !== "whatsapp" || data.platform !== "whatsapp" ||
+      !matchesName(data.name, input.name) || (data.code !== undefined && data.code !== input.code) ||
+      (data.finish ?? data.finished) !== true || !Array.isArray(data.attempts) || data.attempts.length !== 1) return null;
+  const evidence = faceEvidence(data, input.documentNumber);
+  if (typeof evidence === "string") return null;
+  const [root, card] = evidence.readings.map(ocr => readFinalApprovalName(ocr, input, data.name));
+  if (!root?.given || !root.surname || root.given.includes(" ") || root.surname.split(" ").length !== 2 ||
+      !card?.given || !card.surname || !finalApprovalNamesAgree(root, card)) return null;
+  const observed = [root.given, ...root.surname.split(" ")];
+  if (![...registered, ...observed].every(word => /^\p{Script=Latin}{2,50}$/u.test(word) &&
+      /^\p{L}+$/u.test(word) && !nameParticles.has(word))) return null;
+  const same = registered.filter((word, i) => word === observed[i]);
+  const changed = registered.findIndex((word, i) => word !== observed[i]);
+  if (same.length !== 2 || new Set(same).size !== 2 || !oneLetterEdit(registered[changed], observed[changed], 2)) return null;
+  const attempt = object(data.attempts[0]);
+  for (const extra of [data.identificationCardData, attempt.ocrData]) {
+    if (extra == null) continue;
+    const ocr = object(extra);
+    const parsed = readFinalApprovalName(ocr, input, data.name);
+    if (!parsed || !finalApprovalNamesAgree(root, parsed) ||
+        (ocr.documentNumber != null && !matchesOcrNumber(ocr.documentNumber, input.documentNumber))) return null;
+  }
+  const refs = [attempt.identificationCardFront, attempt.identificationCardBack, attempt.photo].map(value => {
+    const url = new URL(String(value));
+    return url.origin + url.pathname;
+  });
+  if (new Set(refs).size !== 3) return null;
+  const digest = createHash("sha256").update(JSON.stringify([
+    "finser.auco.single-name-ocr.v1", data.email, input.reference, input.code, input.phone,
+    input.documentNumber, registered, data.hash, evidence.approvedAt, observed, refs,
+  ])).digest("hex");
+  return { reason: "SINGLE_NAME_OCR", registeredSurname: registered.slice(1).join(" "),
+    readSurname: root.surname, digest, approvedAt: evidence.approvedAt };
+}
+
 function givenNameOcrCandidate(data: Json, input: FaceQuery): AucoSurnameReview | null {
   if (input.channel !== "whatsapp" || data.platform !== "whatsapp" ||
       !Array.isArray(data.attempts) || data.attempts.length !== 1 || !matchesName(data.name, input.name) ||
@@ -652,15 +700,6 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
     return new Set(words.filter(word => readWords.includes(word))).size >= 2;
   }
 
-  function oneGivenNameEdit(expected: string, observed: string) {
-    const [short, long] = [Array.from(expected), Array.from(observed)].sort((a, b) => a.length - b.length);
-    if (short.length < 4 || long.length - short.length > 1 || expected === observed) return false;
-    let i = 0;
-    while (i < short.length && short[i] === long[i]) i++;
-    // Skip one substitution or one extra character. Reordering is not an edit here.
-    return short.slice(i + (short.length === long.length ? 1 : 0)).join("") === long.slice(i + 1).join("");
-  }
-
   // A prior card corroborates spelling only. No prior capture is considered
   // accepted and no image is used to replace the final provider decision.
   function corroboratedContactName(input: FaceQuery, root: unknown, attempts: { attempt: Json }[]) {
@@ -677,7 +716,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
       if (!grouped && (!previous || card.fullName == null)) return null;
       if (grouped && (typeof card.givenNames !== "string" || !matchesName(card.surname, family))) return null;
       const name = typeof card.givenNames === "string" ? canonicalName(card.givenNames) : given;
-      if (!simple(name) || (previous ? name !== given : !oneGivenNameEdit(given, name))) return null;
+      if (!simple(name) || (previous ? name !== given : !oneLetterEdit(given, name, 4))) return null;
       const full = name + " " + family;
       if ((card.name != null && !matchesName(card.name, full)) ||
           (card.fullName != null && !matchesName(card.fullName, full) && !matchesName(card.fullName, family + " " + name))) return null;
@@ -1260,7 +1299,8 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
   async function inspectSurname(input: FaceQuery, automatic = false, allowGivenNameOcr = automatic): Promise<AucoSurnameReview | null> {
     if (input.channel !== "whatsapp") return null;
     const data = await readFace(input);
-    const surname = surnameCandidate(data, input) ??
+    const surname = (automatic && allowGivenNameOcr ? singleNameOcrCandidate(data, input) : null) ??
+      surnameCandidate(data, input) ??
       (allowGivenNameOcr ? givenNameOcrCandidate(data, input) : null);
     if (surname || !automatic) return surname;
     const retry = approvedSelfieRetry(data, input);
@@ -1891,11 +1931,12 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
       createdAt, data.hash, rootOcr, rootCard, history])).digest("hex");
   }
 
-  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean;
+  async function getFace(input: FaceQuery & { surnameReviewDigest?: string; selfieRetry?: boolean; givenNameOcr?: boolean; singleNameOcr?: boolean;
     partialNameParts?: AucoNameParts; directCheck?: { contactAt: number; observedAt?: number; nameParts?: AucoNameParts } }) {
     const { documentNumber, name, surnameReviewDigest, givenNameOcr, selfieRetry } = input;
     const data = await readFace(input);
-    if (givenNameOcr && (selfieRetry || surnameReviewDigest === undefined)) return { status: "REVIEW" } as const;
+    if ((givenNameOcr || input.singleNameOcr) && (selfieRetry || surnameReviewDigest === undefined ||
+        (givenNameOcr && input.singleNameOcr))) return { status: "REVIEW" } as const;
     if (input.directCheck && data.status === "APPROVED") {
       const { contactAt, observedAt = Date.now(), nameParts } = input.directCheck;
       // A GET must attest finalization itself. Bind the actual observation time
@@ -1912,7 +1953,7 @@ export function createAucoCreditClient({ puk, prk, creator }: Keys, options?: { 
     if (surnameReviewDigest !== undefined) {
       // Only the backend may supply the analyst decision from the sealed receipt.
       // If evidence has changed, never fall through to automatic acceptance.
-      const candidate = selfieRetry ? approvedSelfieRetry(data, input) :
+      const candidate = input.singleNameOcr ? singleNameOcrCandidate(data, input) : selfieRetry ? approvedSelfieRetry(data, input) :
         givenNameOcr ? givenNameOcrCandidate(data, input) : surnameCandidate(data, input);
       if (!candidate || candidate.digest !== surnameReviewDigest) return { status: "REVIEW" } as const;
       return { status: "APPROVED", approvedAt: candidate.approvedAt } as const;
