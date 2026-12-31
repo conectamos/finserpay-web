@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease, validateSaraOpaqueBirthyearRelease, validateSaraPaymentProofRelease, validateSaraContextualAbonoRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease, validateSaraOpaqueBirthyearRelease, validateSaraPaymentProofRelease, validateSaraContextualAbonoRelease, validateSaraResumeContextRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -197,4 +197,21 @@ test("contextual payment release preserves active identity and existing provider
     {FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'false'},
     {WHATSAPP_ATTENTION_SEND_ENABLED:'false'}
   ])assert.throws(()=>validateSaraContextualAbonoRelease({...cfg,...changes}));
+});
+
+test("resume context is pinned to the incumbent live conversation authority",()=>{
+  const {FINSER_SARA_RECOVERY_RELEASE_COMMIT:_old,...base}=approved;
+  const cfg={...base,FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:exact,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:'false',FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_MODEL_ENABLED:'false'};
+  assert.doesNotThrow(()=>validateSaraResumeContextRelease(cfg));
+  for(const changes of [
+    {FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_COLLECTIONS_RESIDENT_SUPERVISION_RELEASE_COMMIT:exact},
+    {FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'false'},
+    {FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'false'},
+    {WHATSAPP_ATTENTION_SEND_ENABLED:'false'}
+  ])assert.throws(()=>validateSaraResumeContextRelease({...cfg,...changes}));
 });

@@ -590,6 +590,62 @@ export function validateSaraContextualAbonoRelease(env){
  validateSaraPaymentProofRelease({...env,FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT:'',FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT:pin});
 }
 
+export function validateSaraResumeContextRelease(env){
+ const pin=env.FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||env.FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT||
+    Object.keys(env).some(name=>name!=='FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin))
+   throw fail('sara_resume_context_release');
+ validateSaraContextualAbonoRelease({...env,FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:'',FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT:pin});
+}
+
+/** Context-only continuation, installed under the existing owner transaction. */
+export async function applySaraResumeContextSchema(db){
+ const birthyear=await import('./sara-birthyear-auth.mjs');
+ const context=await import('./sara-dapta-context.mjs');
+ const dialogue=await import('./sara-dapta-dialogue.mjs');
+ const paymentProof=await import('./sara-payment-proof-context.mjs');
+ const hypothetical=await import('./sara-hypothetical-payment.mjs');
+ const historical=await import('./sara-historical-session-extension.mjs');
+ const resume=await import('./sara-resume-context.mjs');
+ await birthyear.verifySaraBirthyearAuth(db,{access:'active'});
+ await context.verifySaraDaptaContext(db,{access:'active'});
+ await paymentProof.verifySaraPaymentProofContinuation(db);
+ await hypothetical.verifySaraHypotheticalPayment(db);
+ await historical.verifySaraHistoricalSessionExtension(db);
+ await verifyVoiceOwnerRetryBoundary(db);
+ await resume.upgradeSaraResumeContext(db);
+ await dialogue.upgradeSaraResumeDialogue(db);
+ await resume.verifySaraResumeContext(db);
+ await dialogue.verifySaraResumeDialogue(db);
+ await paymentProof.verifySaraPaymentProofContinuation(db);
+ await hypothetical.verifySaraHypotheticalPayment(db);
+ await historical.verifySaraHistoricalSessionExtension(db);
+ await verifyVoiceOwnerRetryBoundary(db);
+}
+
+export async function upgradeSaraResumeContextRelease(env=process.env){
+ validateSaraResumeContextRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_resume_context',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    await applySaraResumeContextSchema(db);
+   });
+  });
+  console.log('sara human-resume public conversation context verified');
+ }finally{await db.end()}
+}
+
 /** Called inside the existing owner-locked transaction; also tested in the lab. */
 export async function applySaraContextualAbonoSchema(db){
  const birthyear=await import('./sara-birthyear-auth.mjs');

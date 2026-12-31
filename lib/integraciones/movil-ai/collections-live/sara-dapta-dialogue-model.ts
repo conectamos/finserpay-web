@@ -41,7 +41,7 @@ function projectedMessages(value:unknown):Message[]|null{
   for(const item of value){
     if(!exact(item,['role','text'])||(item.role!=='user'&&item.role!=='assistant')||
       typeof item.text!=='string'||item.text.length<1||item.text.length>240||!/^([a-z]+)( [a-z]+)*$/.test(item.text)||
-      !item.text.split(' ').every(word=>allowedWords.has(word)))return null
+      !(item.role==='user'&&item.text==='imagen recibida')&&!item.text.split(' ').every(word=>allowedWords.has(word)))return null
     messages.push({role:item.role,text:item.text})
   }
   return messages.at(-1)?.role==='user'&&Buffer.byteLength(JSON.stringify(messages),'utf8')<=1500?messages:null

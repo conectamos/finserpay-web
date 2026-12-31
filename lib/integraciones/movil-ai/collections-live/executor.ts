@@ -3,6 +3,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraPaymentProofDocument,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraPaymentImagePrompt} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
+import resumeContextCopy from './sara-resume-context-copies.json'
 import {saraEconomicVariant} from './sara-economic-model'
 import {saraDaptaSocialReply,sofiaDaptaSalesReply} from './sara-dapta-model'
 import {saraDaptaContextCopies} from './sara-dapta-context-model'
@@ -45,11 +46,15 @@ const decisionType:Record<PublicKind,{type:PublicDecision['type'];reason:string}
   greeting:{type:'public-greeting',reason:'social-greeting'},thanks:{type:'public-acknowledgement',reason:'social-thanks'},
   clarification:{type:'public-clarification',reason:'social-clarification'},'request-document':{type:'request-document',reason:'credit-support'},'payment-help':{type:'show-payment-instructions',reason:'official-portal'},balance:{type:'show-balance',reason:'verified-finser'},document:{type:'offer-official-document',reason:'verified-finser-document'},handoff:{type:'human-review',reason:'unknown'}
 }
+const resumeContextReplies={
+  thanks:Object.values(resumeContextCopy).map(entry=>entry.thanks),
+  clarification:Object.values(resumeContextCopy).map(entry=>entry.clarification),
+}
 const publicReplies:Record<PublicKind,readonly string[]>={
   sales:Object.values(sofiaCommercialCopy),
   greeting:['¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Hola! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenos días! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas tardes! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?','¡Buenas noches! Soy Sara, del equipo de FINSER PAY. Cuéntame, ¿qué necesitas revisar de tu crédito?',...saraNaturalGreetings],
-  thanks:['¡Con gusto! Aquí estamos para ayudarte.'],
-  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,saraDocumentAcknowledged,saraCorrectedDocumentPrompt,saraPaymentImagePrompt,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?'],
+  thanks:['¡Con gusto! Aquí estamos para ayudarte.',...resumeContextReplies.thanks],
+  clarification:['¡Aquí estoy! Cuéntame, ¿qué necesitas revisar de tu crédito?',saraPublicMenu,saraPublicContinue,saraPublicRecovery,saraCreditLookupUnverified,saraExtensionLimit,saraGeneralExtension,saraDocumentAcknowledged,saraCorrectedDocumentPrompt,saraPaymentImagePrompt,'Claro, con gusto te ayudo. ¿Quieres consultar tu crédito o revisar algún pago?',...resumeContextReplies.clarification],
   'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',saraCorrectedDocumentPrompt,saraPaymentProofDocument,...Object.values(saraPayoffGuidance)],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
@@ -114,6 +119,10 @@ function validCommercialPrice(message:string){
 }
 function validRow(row:NativeRow,now:Date,options:RoutingOptions){
   if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
+  if(resumeContextReplies.thanks.includes(row.reply_text)||resumeContextReplies.clarification.includes(row.reply_text)){
+    if((row.action_kind!=='thanks'&&row.action_kind!=='clarification')||!resumeContextReplies[row.action_kind].includes(row.reply_text)||
+      row.source_digest!==undefined||row.document_digest!==undefined)return false
+  }
   const sessionNotice=row.reply_text===saraVerificationGuide||row.reply_text===saraReadDelayed||row.reply_text===saraReadLogoutCopy
   if((saraBirthyearCopies.includes(row.reply_text)||sessionNotice)&&
     (row.action_kind!=='clarification'||options.birthyearEnabled!==true))return false

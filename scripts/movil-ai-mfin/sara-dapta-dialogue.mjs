@@ -52,6 +52,42 @@ const historyTail=`ORDER BY m."sentAt" DESC,m.id DESC LIMIT 10
 const messagesBody=replaceExact(replaceExact(replaceExact(saraDaptaContextProjectionSource,originalPrivateFilter,''),
  `CASE WHEN m.direction='inbound' THEN ${store}.context_sanitize(m.text)`,
  `CASE WHEN m.direction='inbound' THEN CASE WHEN ${privateInput('m.text')} THEN 'dato omitido' ELSE ${store}.context_sanitize(m.text) END`),oldHistoryTail,historyTail)
+
+// Native resume context supplies bounded public markers, never raw handover content.
+const resumeTopicMarkers=Object.freeze({
+ 'payment-proof':'comprobante de pago','payment-status':'revisar un pago','payment-methods':'medios de pago',
+ 'credit-summary':'informacion del credito',payoff:'liquidar deuda',extension:'prorroga',receipt:'recibo de pago',
+ peace:'paz y salvo','device-support':'bloqueo del celular',image:'imagen recibida',general:null,
+})
+const resumeCopyFile=new URL('../../lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json',import.meta.url)
+const publicResumeCopies=JSON.parse(readFileSync(resumeCopyFile,'utf8'))
+const resumeKinds=['thanks','clarification']
+if(Object.keys(publicResumeCopies).length!==Object.keys(resumeTopicMarkers).length||Object.keys(resumeTopicMarkers).some(topic=>!Object.hasOwn(publicResumeCopies,topic)))throw Error('Invalid Sara resume topic copy catalog')
+const resumeCopies=Object.entries(publicResumeCopies).flatMap(([topic,copies])=>resumeKinds.map(kind=>{
+ const copy=copies?.[kind]
+ if(typeof copy!=='string'||copy.length<2||copy.length>1000)throw Error('Invalid Sara resume public copy: '+topic)
+ return [topic,kind,copy]
+}))
+const resumeCopyList=list([...new Set(resumeCopies.map(([, ,copy])=>copy))])
+const resumePublicVocabulary=new Set([...JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/dapta-context-words.json',import.meta.url),'utf8')),'imagen'])
+for(const marker of [...Object.values(resumeTopicMarkers).filter(Boolean),'respuesta de asesor','gracias','consulta pendiente']){
+ if(!marker.split(' ').every(word=>resumePublicVocabulary.has(word)))throw Error('Invalid Sara resume dialogue marker')
+}
+const resumeInfo=`movil_collections_identity.sara_resume_context(s,rev,proof,inbound)`
+const resumeCopyMatches=resumeCopies.map(([topic,kind,copy])=>`(info->>'topic'=${quote(topic)} AND info->>'kind'=${quote(kind)} AND info->>'copy'=${quote(copy)})`).join(' OR ')
+const resumeMarkers=Object.entries(resumeTopicMarkers).filter(([,marker])=>marker!==null).map(([topic,marker])=>`WHEN ${quote(topic)} THEN ${quote(marker)}`).join(' ')
+const resumeMessagesBody=`
+ WITH context AS MATERIALIZED (SELECT ${resumeInfo} AS info), valid AS MATERIALIZED (
+  SELECT info,CASE info->>'topic' ${resumeMarkers} END AS topic
+  FROM context WHERE jsonb_typeof(info)='object' AND jsonb_typeof(info->'humanReplied')='boolean' AND (${resumeCopyMatches})
+ ), safe AS (
+  SELECT v.* FROM valid v JOIN LATERAL ${live}.candidate(s,rev,proof,inbound,NULL) row_now
+    ON row_now.action_kind=v.info->>'kind' AND row_now.reply_text=v.info->>'copy'
+ )
+ SELECT coalesce((SELECT CASE WHEN topic IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('role','user','text',topic)) END
+  || CASE WHEN info->'humanReplied'='true'::jsonb THEN jsonb_build_array(jsonb_build_object('role','assistant','text','respuesta de asesor')) ELSE '[]'::jsonb END
+  || jsonb_build_array(jsonb_build_object('role','user','text',CASE WHEN info->>'kind'='thanks' THEN 'gracias' ELSE 'consulta pendiente' END)) FROM safe),(${messagesBody}))
+`
 const stageBody=`
  SELECT CASE WHEN kind_arg='greeting' THEN 'social' WHEN kind_arg='thanks' THEN 'thanks'
   WHEN kind_arg='payment-help' THEN 'payment-methods' WHEN kind_arg='handoff' THEN 'review' WHEN kind_arg='document' THEN 'document'
@@ -132,6 +168,13 @@ const admitBody=`
   RETURN QUERY SELECT reservation,history,jsonb_build_object('action',row_now.action_kind,'stage',native_stage);
  END
 `
+
+const resumeAdmitBody=replaceExact(replaceExact(admitBody,
+ `native_stage:=${stage}(row_now.action_kind,row_now.reply_text,raw);`,
+ `native_stage:=CASE WHEN row_now.action_kind IN ('thanks','clarification') AND row_now.reply_text IN (${resumeCopyList})
+  THEN CASE WHEN row_now.action_kind='thanks' THEN 'thanks' ELSE 'general' END ELSE ${stage}(row_now.action_kind,row_now.reply_text,raw) END;`),
+ `legacy:=${legacyEligible('row_now.action_kind','row_now.reply_text')};`,
+ `legacy:=${legacyEligible('row_now.action_kind','row_now.reply_text')} AND row_now.reply_text NOT IN (${resumeCopyList});`)
 
 const settleBody=`
  DECLARE a record;row_now record;loc uuid;history jsonb;selected boolean:=false;legacy_intent text;selected_lead text;selected_closing text;
@@ -276,6 +319,23 @@ const presentationBody=replaceExact(replaceExact(
  'canonical_digest text;','canonical_digest text;lead_text text;previous_visible text;'),
  '  rendered:=o.text;','  rendered:=o.text;'+repetitionCheck)
 
+const resumeDecoration=(value,max)=>`${style}((${value}),${max},'thanks',true) AND ${value}!~'[¿?]'
+   AND NOT EXISTS(SELECT FROM regexp_split_to_table(${normalizedLead(value)},' ') token WHERE token IN (${list(dialogueWords.riskyWhenTopic)}))
+   AND position(${normalizedLead(value)} in ${normalizedLead('o.text')})=0
+   AND position(${normalizedLead(value)} in ${normalizedLead("coalesce(previous_visible,'')")})=0`
+const resumePresentationBody=replaceExact(replaceExact(presentationBody,
+ `lead_text:=a.lead;\n IF ${style}(lead_text,160,a.native_stage,false) THEN`,
+ `lead_text:=a.lead;\n IF ${style}(lead_text,160,a.native_stage,false) OR a.closing IS NOT NULL THEN`),
+ `  IF t.action_kind IN ('greeting','thanks') AND a.native_kind=t.action_kind`,
+ `  IF t.action_kind IN ('thanks','clarification') AND o.text IN (${resumeCopyList}) THEN
+   IF t.action_kind=a.native_kind AND NOT a.legacy_route THEN
+    rendered:=CASE WHEN ${resumeDecoration('lead_text',160)} THEN lead_text||E'\n\n' ELSE '' END||o.text
+      ||CASE WHEN ${resumeDecoration('a.closing',80)} AND position(${normalizedLead('a.closing')} in ${normalizedLead("coalesce(lead_text,'')")})=0
+       THEN E'\n\n'||a.closing ELSE '' END;
+   END IF;
+  ELSIF t.action_kind IN ('greeting','thanks') AND a.native_kind=t.action_kind`)
+const resumeDialogueBodies=new Map([[messages+'(text,text,text,uuid)',resumeMessagesBody],[admit,resumeAdmitBody],[presentation,resumePresentationBody]])
+
 const materializeBody=`
  BEGIN
   IF NEW."presentationText" IS NOT NULL AND NEW."messageId" IS NOT NULL AND NEW."messageId" IS DISTINCT FROM OLD."messageId" THEN
@@ -331,7 +391,7 @@ async function installed(db){
  return row
 }
 
-async function verifyDialogueSchema(db,{access='either',expectedPresentation=presentationBody}={}){
+async function verifyDialogueSchema(db,{access='either',expectedPresentation=presentationBody,expectedBodies=new Map()}={}){
  if(!['active','dormant','either'].includes(access))throw Error('Invalid Sara dialogue verification access')
  const present=await installed(db)
  if(!present.table_present||present.functions_present!==definitions.length||!present.trigger_present)throw Error('Sara dialogue schema is incomplete')
@@ -363,7 +423,7 @@ async function verifyDialogueSchema(db,{access='either',expectedPresentation=pre
    NOT has_function_privilege('movil_collections_identity_reader',p.oid,'EXECUTE') AND NOT has_function_privilege('movil_collections_control_writer',p.oid,'EXECUTE') AS other_private
    FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1)`,[signature,worker])
   const returnsSet=returns.startsWith('TABLE('),returnType=returnsSet?(signature===presentation?'text':'record'):returns
-  if(!row?.owned||row.body!==(signature===presentation?expectedPresentation:body)||row.definer!==definer||row.volatility!==volatility[0].toLowerCase()||row.config!=='{search_path=pg_catalog}'||row.return_type!==returnType||row.returns_set!==returnsSet||row.language!==language||!row.exact||!row.other_private||!grant&&row.worker)throw Error('Sara dialogue function or authority drift')
+  if(!row?.owned||row.body!==(expectedBodies.get(signature)??(signature===presentation?expectedPresentation:body))||row.definer!==definer||row.volatility!==volatility[0].toLowerCase()||row.config!=='{search_path=pg_catalog}'||row.return_type!==returnType||row.returns_set!==returnsSet||row.language!==language||!row.exact||!row.other_private||!grant&&row.worker)throw Error('Sara dialogue function or authority drift')
   if(grant&&row.worker)active++
  }
  if(active!==0&&active!==saraDaptaDialogueWorkerSignatures.length||access==='active'&&active!==saraDaptaDialogueWorkerSignatures.length||access==='dormant'&&active!==0)throw Error('Sara dialogue grants drift')
@@ -375,20 +435,50 @@ async function verifyDialogueSchema(db,{access='either',expectedPresentation=pre
 }
 
 export async function verifySaraDaptaDialogue(db,{access='either'}={}){
- return verifyDialogueSchema(db,{access})
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
+ return row?.body===resumeMessagesBody?verifySaraResumeDialogue(db,{access}):verifyDialogueSchema(db,{access})
 }
 
 /** Narrow exact-body migration. The same table, function signature, grants,
  * canonical financial text and materialization proof remain in force. */
 export async function upgradeSaraDaptaDialoguePresentation(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[presentation])
- if(row?.body===presentationBody)return verifySaraDaptaDialogue(db)
+ if(row?.body===presentationBody||row?.body===resumePresentationBody)return verifySaraDaptaDialogue(db)
  if(row?.body!==saraDaptaDialogueLegacyPresentationBody)throw Error('Sara dialogue presentation baseline drift')
  await verifyDialogueSchema(db,{expectedPresentation:saraDaptaDialogueLegacyPresentationBody})
  const [,args,returns,language,volatility,definer,body]=definitions.find(definition=>definition[0]===presentation)
  const name=presentation.slice(0,presentation.indexOf('('))
  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
  return verifySaraDaptaDialogue(db)
+}
+
+async function verifyResumeContextBoundary(db){
+ const {rows:[row]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,p.prorettype='jsonb'::regtype AS jsonb_return,
+   NOT p.proretset AS scalar,NOT p.prosecdef AS invoker,l.lanname='sql' AS sql_language,p.provolatile='s' AS stable,p.proconfig::text='{search_path=pg_catalog}' AS safe_path,
+   NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner) AS private
+   FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure('movil_collections_identity.sara_resume_context(text,text,text,uuid)')`)
+ if(!row||Object.values(row).some(value=>value!==true))throw Error('Sara resume dialogue context boundary drift')
+}
+
+export async function verifySaraResumeDialogue(db,{access='either'}={}){
+ await verifyResumeContextBoundary(db)
+ return verifyDialogueSchema(db,{access,expectedBodies:resumeDialogueBodies})
+}
+
+// Apply after the private native resume classifier is installed. The complete
+// old or new authority is verified; no partial/mixed revision is accepted.
+export async function upgradeSaraResumeDialogue(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
+ if(row?.body===resumeMessagesBody)return verifySaraResumeDialogue(db)
+ if(row?.body!==messagesBody)throw Error('Sara resume dialogue baseline drift')
+ await verifyDialogueSchema(db)
+ await verifyResumeContextBoundary(db)
+ for(const [signature,body] of resumeDialogueBodies){
+  const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
+  const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ }
+ return verifySaraResumeDialogue(db)
 }
 
 export async function installSaraDaptaDialogue(db){

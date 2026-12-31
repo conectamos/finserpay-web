@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {registerHooks} from 'node:module'
-import {applySaraContextualAbonoSchema,verifyVoiceOwnerRetryBoundary} from '../scripts/movil-ai-mfin/install-collections-live.mjs'
+import {applySaraContextualAbonoSchema,applySaraResumeContextSchema,verifyVoiceOwnerRetryBoundary} from '../scripts/movil-ai-mfin/install-collections-live.mjs'
 import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,saraDaptaDialogueLegacyPresentationBody} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 
 const fixtureUrl=new URL('./atencion-sara-payment-proof-context.test.mjs',import.meta.url).href
@@ -34,6 +34,8 @@ test('Consolidated Sara release upgrades the incumbent authority atomically and 
   try{
    await applySaraContextualAbonoSchema(f.db)
    await applySaraContextualAbonoSchema(f.db)
+   await applySaraResumeContextSchema(f.db)
+   await applySaraResumeContextSchema(f.db)
    await f.q('COMMIT')
   }catch(error){await f.q('ROLLBACK');throw error}
   await verifyVoiceOwnerRetryBoundary(f.db)

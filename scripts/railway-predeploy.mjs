@@ -1,3 +1,11 @@
+// Resume the existing conversation with bounded public context after human handling.
+const resumeContextCommit=process.env.FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT;
+if(resumeContextCommit&&resumeContextCommit===process.env.RAILWAY_GIT_COMMIT_SHA){
+  const {upgradeSaraResumeContextRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraResumeContextRelease(process.env);
+  process.exit(0);
+}
+
 // Release the consolidated verified Sara conversation and collection changes.
 const contextualAbonoCommit=process.env.FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT;
 if(contextualAbonoCommit&&contextualAbonoCommit===process.env.RAILWAY_GIT_COMMIT_SHA){

@@ -1,0 +1,46 @@
+{
+  "payment-proof": {
+    "thanks": "Con gusto. Si necesitas que revisemos ese pago, aquí estoy para ayudarte.",
+    "clarification": "Aquí estoy. ¿Necesitas que verifiquemos si ese pago ya fue aplicado?"
+  },
+  "payment-status": {
+    "thanks": "Con gusto. Quedo atenta si necesitas revisar tu pago.",
+    "clarification": "Aquí estoy. ¿Quieres que revisemos si tu pago ya fue aplicado?"
+  },
+  "payment-methods": {
+    "thanks": "Con gusto. Si tienes alguna dificultad al realizar tu pago, cuéntame.",
+    "clarification": "Aquí estoy. ¿Necesitas ayuda con la forma de realizar tu pago?"
+  },
+  "credit-summary": {
+    "thanks": "Con gusto. Quedo atenta si necesitas revisar otro dato de tu crédito.",
+    "clarification": "Aquí estoy. ¿Qué dato de tu crédito quieres que revisemos?"
+  },
+  "payoff": {
+    "thanks": "Con gusto. Si quieres retomar la liquidación de tu crédito, aquí estoy.",
+    "clarification": "Aquí estoy. ¿Quieres retomar la consulta para liquidar tu crédito?"
+  },
+  "extension": {
+    "thanks": "Con gusto. Si necesitas retomar tu solicitud de prórroga, te ayudo por aquí.",
+    "clarification": "Aquí estoy. ¿Quieres continuar con la solicitud de prórroga?"
+  },
+  "receipt": {
+    "thanks": "Con gusto. Si necesitas revisar un recibo de pago, avísame.",
+    "clarification": "Aquí estoy. ¿Quieres retomar tu solicitud de recibo de pago?"
+  },
+  "peace": {
+    "thanks": "Con gusto. Si necesitas revisar tu paz y salvo, quedo atenta.",
+    "clarification": "Aquí estoy. ¿Quieres retomar tu solicitud de paz y salvo?"
+  },
+  "device-support": {
+    "thanks": "Con gusto. Quedo atenta si necesitas revisar el estado de tu equipo.",
+    "clarification": "Aquí estoy. ¿Necesitas que revisemos el estado de tu equipo?"
+  },
+  "image": {
+    "thanks": "Con gusto. Si necesitas que revisemos la imagen que compartiste, avísame.",
+    "clarification": "Aquí estoy. ¿Necesitas que revisemos la imagen que nos enviaste?"
+  },
+  "general": {
+    "thanks": "Con gusto. Quedo atenta si necesitas algo más.",
+    "clarification": "Aquí estoy. Cuéntame en qué puedo ayudarte."
+  }
+}

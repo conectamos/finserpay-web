@@ -141,6 +141,15 @@ test("Sara's verified conversational continuation is packaged for the exact rele
   assert.match(predeploy, /contextualAbonoCommit===process\.env\.RAILWAY_GIT_COMMIT_SHA/);
 });
 
+test("Sara's resumed dialogue and shared public copies are packaged", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-resume-context.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json"), true);
+  const predeploy = readFileSync(new URL("scripts/railway-predeploy.mjs", root), "utf8");
+  assert.ok(predeploy.indexOf("FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT") < predeploy.indexOf("FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT"));
+  assert.match(predeploy, /resumeContextCommit===process\.env\.RAILWAY_GIT_COMMIT_SHA/);
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);
