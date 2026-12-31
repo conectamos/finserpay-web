@@ -1,7 +1,8 @@
 import 'server-only'
 import {createHmac,X509Certificate} from 'node:crypto'
 import {checkServerIdentity} from 'node:tls'
-import {Pool,types,type PoolConfig} from 'pg'
+import {types,type PoolConfig} from 'pg'
+import {createRecoverableCollectionsPool} from './resident-pool'
 import {buildAttentionPaymentReceiptPdfInput,attentionFinancialCreditNumbers,type AttentionReceiptCredit,type AttentionReceiptPayment} from '@/lib/atencion-financial-storage'
 import {ATTENTION_PAYMENT_RECEIPT_CAPTION} from '@/lib/atencion-payment-receipt-core'
 import {buildClientPaymentReceiptBatchPdf,buildClientPaymentReceiptPdf,type ClientPaymentReceiptPdfInput} from '@/lib/client-payment-receipt-pdf'
@@ -81,7 +82,7 @@ export function readNativeDocumentDatabaseConfig(env:NodeJS.ProcessEnv,now:Date,
   }catch{throw documentUnavailable()}
 }
 
-export function createDocumentReadOnlyDatabase(configure:()=>PoolConfig,makePool:DocumentPoolFactory=config=>new Pool(config) as unknown as DocumentPool):DocumentDatabase{
+export function createDocumentReadOnlyDatabase(configure:()=>PoolConfig,makePool:DocumentPoolFactory=config=>createRecoverableCollectionsPool(config) as unknown as DocumentPool):DocumentDatabase{
   let config:PoolConfig|undefined,pool:DocumentPool|undefined
   return {async readOnly<T>(operation:(transaction:AttentionDb)=>Promise<T>){
     let client:DocumentClient|undefined,complete=false

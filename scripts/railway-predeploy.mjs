@@ -1,3 +1,12 @@
+// Runtime-only supervision: check the live worker's existing TLS, ACL and
+// redacted ownership using precisely its current read-only credential.
+const residentSupervisionCommit=process.env.FINSER_COLLECTIONS_RESIDENT_SUPERVISION_RELEASE_COMMIT;
+if(residentSupervisionCommit&&residentSupervisionCommit===process.env.RAILWAY_GIT_COMMIT_SHA){
+  const {verifyResidentSupervisionRelease}=await import('./movil-ai-mfin/collections-resident-boundary.mjs');
+  console.log(JSON.stringify(await verifyResidentSupervisionRelease(process.env)));
+  process.exit(0);
+}
+
 // Payment-proof and corrected-document handling is an exact live Sara release.
 const paymentProofCommit=process.env.FINSER_SARA_PAYMENT_PROOF_RELEASE_COMMIT;
 if(paymentProofCommit&&paymentProofCommit===process.env.RAILWAY_GIT_COMMIT_SHA){

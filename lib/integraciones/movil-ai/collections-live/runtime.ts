@@ -1,11 +1,14 @@
 import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto'
-import {Pool,type PoolConfig} from 'pg'
+import type {PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary} from './account-summary'
 import {createPaymentProofReader,paymentProofSummary,readTypedPaymentClaim,type PaymentOcr,type PaymentProofDownload} from './payment-proof'
 import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry} from './public-copy'
-import {createResidentHealth} from './resident-health'
+import {createResidentHealth,type ResidentHealthSnapshot} from './resident-health'
+import {disabledResidentRecovery,type ResidentRecoverySnapshot} from './resident-recovery'
+import {createRecoverableCollectionsPool} from './resident-pool'
+import {residentRoleQuery as roleQuery} from '../../../../scripts/movil-ai-mfin/collections-resident-boundary.mjs'
 import {createNativeCollectionsDocumentSource,type DocumentSource} from './document-source'
 import {createCollectionsControlRuntime} from './control'
 import {createScopedVoiceStore,createVoiceTranscriptionRunner} from './voice-transcription-runner'
@@ -30,11 +33,11 @@ const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!v
 const unavailable=()=>Error('Live collections unavailable.')
 type Key={id:string;secret:Buffer}
 type Common={version:1;requestRef:string;issuedAt:string;owner:OwnerContext}
-type RequestBody=Common & ({operation:'observe'|'readiness'|'service-status'|'settlement-readiness'}|{operation:'dispatch';claim:Claim;decision:PublicDecision}|{operation:'receipt';claim:Claim})
+type RequestBody=Common & ({operation:'observe'|'readiness'|'service-status'|'settlement-readiness'|'resident-health'}|{operation:'dispatch';claim:Claim;decision:PublicDecision}|{operation:'receipt';claim:Claim})
 function parseRequest(value:unknown):RequestBody|null{
   if(!value||typeof value!=='object'||!('operation' in value))return null
   const operation=value.operation
-  if(operation!=='observe'&&operation!=='dispatch'&&operation!=='receipt'&&operation!=='readiness'&&operation!=='service-status'&&operation!=='settlement-readiness')return null
+  if(operation!=='observe'&&operation!=='dispatch'&&operation!=='receipt'&&operation!=='readiness'&&operation!=='service-status'&&operation!=='settlement-readiness'&&operation!=='resident-health')return null
   const fields=['version','requestRef','issuedAt','owner','operation']
   const required=operation==='dispatch'?[...fields,'claim','decision']:operation==='receipt'?[...fields,'claim']:fields
   const row=value as Record<string,unknown>
@@ -85,26 +88,7 @@ function signedResponse(body:Uint8Array,request:RequestBody,result:unknown,key:K
 type Client={query(sql:string,params?:unknown[]):Promise<{rows:unknown[]}>;release(destroy?:boolean):void}
 type DriverPool={connect():Promise<Client>}
 type PoolFactory=(config:PoolConfig)=>DriverPool
-const defaultPool:PoolFactory=config=>new Pool(config) as unknown as DriverPool
-const roleQuery=`SELECT session_user::text AS login,current_user::text AS role,
-  COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()),false) AS encrypted,
-  (SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit) FROM pg_catalog.pg_roles WHERE rolname=current_user) AS restricted,
-  NOT EXISTS(SELECT FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid=m.member WHERE r.rolname=current_user) AS no_memberships,
-  NOT EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-    WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f') AND
-    (has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
-  NOT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege(current_user,n.oid,'CREATE')) AS no_schema_create,
-  NOT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
-    WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema'
-      AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE')
-      AND NOT ((n.nspname='movil_collections_live' AND p.proname IN ('observe','reserve','start_send','finish_send','read_receipt','resident_admit','service_state','service_counts','attach_document','sara_model_admit','sara_model_settle','sara_dapta_admit','sara_dapta_settle'))
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.advance_birth_challenge(text,text,text,uuid)'),false)
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.sara_dapta_context_admit(text,text,text,uuid,int,bigint)'),false)
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.sara_dapta_context_settle(text,text,text,uuid,text,text)'),false)
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.sara_dapta_dialogue_admit(text,text,text,uuid,int,bigint)'),false)
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.sara_dapta_dialogue_settle(text,text,text,uuid,text,text,text)'),false)
-        OR COALESCE(p.oid=to_regprocedure('movil_collections_live.sara_dapta_dialogue_presentation(text,text,text,uuid,uuid)'),false)
-        OR (n.nspname='movil_audio' AND p.proname IN ('discover','claim','check_claim','complete','fail')))) AS no_other_definers`
+const defaultPool:PoolFactory=config=>createRecoverableCollectionsPool(config) as unknown as DriverPool
 type ServiceState={mode:string;owner_revision:string;proof_digest:string;heartbeat_at:Date|string|null;conflict:boolean}
 type ServiceCounts={observed_turns:number;accepted:number;delivered:number;read:number;failed:number;ambiguous:number;human_queued:number}
 type HolderSource=NonNullable<ReturnType<typeof createNativeHolderCreditSource>>
@@ -509,7 +493,7 @@ async function readBody(request:Request){
 }
 function blocked(status=503){return Response.json({status:'blocked',reason:'unavailable'},{status,headers:{'cache-control':'no-store'}})}
 type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
-export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env),paymentOcr?:PaymentOcr){
+export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env),paymentOcr?:PaymentOcr,readRecovery:()=>ResidentRecoverySnapshot=()=>disabledResidentRecovery,readResidentObservation?:()=>ResidentHealthSnapshot|undefined){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
@@ -686,6 +670,22 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       // The resident FINSER service is the only dispatch owner. CRM HMAC
       // credentials are observation credentials, never another send channel.
       if(decoded.operation==='dispatch')return signedResponse(body,decoded,{status:'blocked',reason:'resident-dispatch-only'},config.responseKey,clock())
+      if(decoded.operation==='resident-health'){
+        // Local aggregate observation only: unlike provider-readiness, this
+        // check must never perform a Meta probe, call a model or enqueue a turn.
+        const state=await initSource().residentSource.serviceState(decoded.owner.scopeRef)
+        if(state?.owner_revision!==decoded.owner.ownerRevision||state.proof_digest!==decoded.owner.proofDigest)
+          return signedResponse(body,decoded,{status:'blocked',reason:'authority'},config.responseKey,clock())
+        const at=clock(),heartbeat=state.heartbeat_at?new Date(state.heartbeat_at):null
+        const ownerMode=state.mode==='live'||state.mode==='shadow'||state.mode==='draining'?state.mode:state.mode==='revoked'?'off':'unknown'
+        // Next bundles the route and instrumentation separately. Read the
+        // process resident's actual observation rather than a route-local copy.
+        const observation=readResidentObservation?.()??observationHealth.snapshot(at.getTime())
+        const recovery=readRecovery()
+        return signedResponse(body,decoded,{status:'resident-health',observedAt:at.toISOString(),
+          workerHeartbeatAt:heartbeat&&Number.isFinite(heartbeat.getTime())&&heartbeat<=at?heartbeat.toISOString():null,
+          ownerMode,ownerConflict:state.conflict!==false,observation,recovery},config.responseKey,clock())
+      }
       const attached=init()
       let result:unknown
       if(decoded.operation==='settlement-readiness'){

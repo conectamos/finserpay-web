@@ -348,17 +348,33 @@ test('runtime gate off opens no connection; HMAC-authenticated observe is read-o
     [prefix+'PG_CA_PEM']:pem,[prefix+'PG_CA_SHA256']:ca.fingerprint256,
     [prefix+'REQUEST_KEY_ID']:keyId,[prefix+'REQUEST_KEY_HEX']:requestKey.toString('hex'),[prefix+'RESPONSE_KEY_ID']:'live-test-response',[prefix+'RESPONSE_KEY_HEX']:responseKey.toString('hex'),
     [prefix+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),WHATSAPP_ATTENTION_PHONE_NUMBER_ID:phoneId,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:waba};
-  const queries=[];let opened=0;
+  const queries=[];let opened=0,providerCreations=0;
   const dynamicNative={...native,inbound_at:new Date(date.getTime()-1000),observed_at:new Date(date.getTime()-500),valid_until:new Date(date.getTime()+10_000)};
-  const runtime=createCollectionsLiveRuntime(env,()=>({async verifyConnection(){throw Error('Unexpected provider verify')},async sendText(){throw Error('Unexpected provider send')}}),()=>{opened++;return{async connect(){return{async query(sql){queries.push(sql);
+  const observation={enabled:true,activeForMs:120_000,lastHealthyAgeMs:2000,lastCycleAgeMs:2000,consecutiveFailures:0,observed:3,accepted:1,held:2,pendingCount:2,oldestPendingAgeMs:1000,pendingEvidenceFresh:true};
+  const recovery={state:'retry-wait',attempts:4,lastAt:date.toISOString(),nextAt:new Date(date.getTime()+2000).toISOString(),inFlightAgeMs:null};
+  const runtime=createCollectionsLiveRuntime(env,()=>{providerCreations++;return{async verifyConnection(){throw Error('Unexpected provider verify')},async sendText(){throw Error('Unexpected provider send')}}},()=>{opened++;return{async connect(){return{async query(sql){queries.push(sql);
     if(sql.startsWith('SELECT session_user'))return{rows:[{login:'movil_collections_live_worker',role:'movil_collections_live_worker',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}]};
     if(sql.startsWith('SELECT * FROM movil_collections_live.service_state'))return{rows:[{mode:'shadow',owner_revision:revision,proof_digest:proof,heartbeat_at:null,conflict:false}]};
-    return{rows:[]}},release(){}}}}},()=>date);
+    return{rows:[]}},release(){}}}}},()=>date,undefined,undefined,()=>recovery,()=>observation);
   const body=Buffer.from(JSON.stringify({version:1,requestRef:'PUBLIC-REQUEST-01',issuedAt:date.toISOString(),owner,operation:'readiness'}));
   const nonce='d'.repeat(32),timestamp=date.toISOString(),signature=createHmac('sha256',requestKey).update(['finser-collections-live-request-v1','POST',livePath,keyId,timestamp,nonce,createHash('sha256').update(body).digest('hex')].join('\n')).digest('hex');
   const headers={'content-type':'application/json','x-mfin-collections-key-id':keyId,'x-mfin-collections-timestamp':timestamp,'x-mfin-collections-nonce':nonce,'x-mfin-collections-signature':signature};
   const denied=await runtime.POST(new Request(url,{method:'POST',body,headers:{...headers,'x-mfin-collections-signature':'0'.repeat(64)}}));
   assert.equal(denied.status,401);assert.equal(opened,0);
+  const healthRequest=async(context,nonce)=>{
+    const body=Buffer.from(JSON.stringify({version:1,requestRef:'HEALTH-REQUEST-01',issuedAt:timestamp,owner:context,operation:'resident-health'}));
+    const signature=createHmac('sha256',requestKey).update(['finser-collections-live-request-v1','POST',livePath,keyId,timestamp,nonce,hash(body)].join('\n')).digest('hex');
+    const response=await runtime.POST(new Request(url,{method:'POST',body,headers:{...headers,'x-mfin-collections-nonce':nonce,'x-mfin-collections-signature':signature}}));
+    assert.equal(response.status,200);
+    const output=Buffer.from(await response.arrayBuffer());
+    assert.equal(response.headers.get('x-mfin-collections-response-signature'),createHmac('sha256',responseKey).update(['finser-collections-live-response-v1','live-test-response',hash(output)].join('\n')).digest('hex'));
+    return JSON.parse(output).result;
+  };
+  assert.deepEqual(await healthRequest({...owner,scopeRef:'OTHER-SCOPE-01'},'c'.repeat(32)),{status:'blocked',reason:'scope'});assert.equal(opened,0);
+  assert.deepEqual(await healthRequest({...owner,proofDigest:'e'.repeat(64)},'e'.repeat(32)),{status:'blocked',reason:'authority'});
+  assert.deepEqual(await healthRequest(owner,'f'.repeat(32)),{status:'resident-health',observedAt:timestamp,workerHeartbeatAt:null,ownerMode:'shadow',ownerConflict:false,observation,recovery});
+  assert.equal(providerCreations,0);assert.equal(opened,1);
+  assert.ok(queries.filter(sql=>sql.startsWith('SELECT * FROM movil_collections_live.')).every(sql=>sql.startsWith('SELECT * FROM movil_collections_live.service_state')));
   const response=await runtime.POST(new Request(url,{method:'POST',body,headers}));
   assert.equal(response.status,200);assert.equal(opened,1);
   const output=Buffer.from(await response.arrayBuffer()),envelope=JSON.parse(output);

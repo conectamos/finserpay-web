@@ -1,5 +1,6 @@
 import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto'
-import {Pool,type PoolConfig} from 'pg'
+import type {PoolConfig} from 'pg'
+import {createRecoverableCollectionsPool} from './resident-pool'
 export const controlPath='/api/mfin/collections/control'
 const prefix='FINSER_MOVIL_COLLECTIONS_CONTROL_',role='movil_collections_control_writer'
 const sha=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)
@@ -25,7 +26,7 @@ const roleSql=`SELECT session_user::text AS login,current_user::text AS role,
   NOT EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','f') AND (has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS no_tables,
   NOT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND has_schema_privilege(current_user,n.oid,'CREATE')) AS no_schema_create,
   NOT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' ESCAPE '\\' AND n.nspname<>'information_schema' AND has_schema_privilege(current_user,n.oid,'USAGE') AND has_function_privilege(current_user,p.oid,'EXECUTE') AND NOT(n.nspname='movil_collections_live' AND p.proname='change_control')) AS no_other_definers`
-export function createCollectionsControlRuntime(env:NodeJS.ProcessEnv,poolFactory:(options:PoolConfig)=>Driver=options=>new Pool(options) as unknown as Driver,clock=()=>new Date()){
+export function createCollectionsControlRuntime(env:NodeJS.ProcessEnv,poolFactory:(options:PoolConfig)=>Driver=options=>createRecoverableCollectionsPool(options) as unknown as Driver,clock=()=>new Date()){
  let cfg:ReturnType<typeof config>|undefined,pool:Driver|undefined
  const blocked=(status=503)=>Response.json({status:'blocked'},{status,headers:{'cache-control':'no-store'}})
  return{async verify(){if(env[prefix+'ENABLED']!=='true')return false;try{cfg??=config(env,clock());pool??=poolFactory(cfg.pg);const client=await pool.connect();let verified=false;try{const state=(await client.query(roleSql)).rows[0] as Record<string,unknown>|undefined;verified=!!state&&state.login===role&&state.role===role&&['encrypted','restricted','no_memberships','no_tables','no_schema_create','no_other_definers'].every(k=>state[k]===true);return verified}finally{client.release(!verified)}}catch{return false}},async POST(req:Request){

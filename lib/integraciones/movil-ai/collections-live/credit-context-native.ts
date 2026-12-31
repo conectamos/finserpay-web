@@ -1,9 +1,10 @@
 import {X509Certificate} from 'node:crypto'
-import {Pool,type PoolConfig} from 'pg'
+import type {PoolConfig} from 'pg'
 import {buildCreditPaymentPlan} from '@/lib/credit-payment-plan'
 import {calculateCreditEarlyPayoff} from '@/lib/credit-early-payoff'
 import {parseCapitalPlanSnapshot} from '@/lib/credit-principal-payment'
 import {createVerifiedHolderCreditSource,type HolderReadPort,type PlanPorts} from './credit-context'
+import {createRecoverableCollectionsPool} from './resident-pool'
 
 const role='movil_collections_identity_reader'
 const prefix='FINSER_MOVIL_COLLECTIONS_IDENTITY_'
@@ -85,7 +86,7 @@ export const officialCreditPlanPorts:PlanPorts={
 /** Internal-only adapter, not mounted as a public route. The caller must
  * resolve the opaque inbound reference to a native UUID inside FINSER after
  * authenticating the request and the current exact owner proof. */
-export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKey:Uint8Array,makePool:(config:PoolConfig)=>DriverPool=config=>new Pool(config) as unknown as DriverPool,clock=()=>new Date(),report?:ReportReaderFailure){
+export function createNativeHolderCreditSource(env:NodeJS.ProcessEnv,referenceKey:Uint8Array,makePool:(config:PoolConfig)=>DriverPool=config=>createRecoverableCollectionsPool(config) as unknown as DriverPool,clock=()=>new Date(),report?:ReportReaderFailure){
   if(env[prefix+'ENABLED']!=='true'||env[prefix+'APPROVED']!=='true')return null
   try{
     const scopeRef=env[prefix+'SCOPE_REF']??'',url=new URL(env[prefix+'DATABASE_URL']??''),pem=env[prefix+'PG_CA_PEM']??''
