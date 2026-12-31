@@ -337,6 +337,14 @@ export async function POST(request: Request) {
     if (await (await import("@/lib/auco/evidence")).isAucoAssigned(draftId)) {
       return NextResponse.json({ ok:false, code:"AUCO_ASSIGNED", error:"Esta solicitud usa AUCO. Actualiza la página para continuar." }, {status:409});
     }
+    // A stale tab must not create the first Veriff session while another
+    // tab is resuming this draft under the same operation lock.
+    if (process.env.AUCO_PRODUCTION_ENABLED === "true" &&
+        !await (await import("@/lib/auco/legacy-resume")).hasLegacyActivity(prisma, draftId)) {
+      return NextResponse.json({ ok: false, code: "AUCO_RESUME_REQUIRED",
+        error: "Vuelve a abrir esta solicitud para continuar con AUCO. Se conserva la consulta de DataCrédito.",
+      }, { status: 409 });
+    }
     await requireDraftImeiConfirmation(draftId);
     await assertDocumentNotBlacklisted(clienteDocumento);
     if (!["ANDROID", "IPHONE"].includes(lockedPlatform)) {

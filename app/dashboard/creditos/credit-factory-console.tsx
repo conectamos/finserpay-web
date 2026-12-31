@@ -13,7 +13,7 @@ import {
   readCreditAuthorizationChoices,
   type CreditAuthorizationChoices,
 } from "@/lib/credit-authorizations";
-import { AucoReadError, readProvider, recoverAucoRead, useAucoProcess } from "./use-auco-process";
+import { AucoReadError, readProvider, recoverAucoRead, resumeLegacyProvider, useAucoProcess } from "./use-auco-process";
 import { hasStartedAucoProcess, type AucoSummary } from "@/lib/auco/summary";
 import {resolveSelectedPaymentAmount} from "@/lib/manual-payment-amount";
 import { creditReportSadmin, creditReportDocument } from "@/lib/credit-report-identifiers";
@@ -12147,7 +12147,7 @@ export default function CreditFactoryConsole({
       value("dataCreditoErrorCode").trim().toUpperCase() || null;
     const savedVeriffValidationId = Number(value("veriffValidationId") || 0);
     const restoredVeriffValidationId =
-      Number.isInteger(savedVeriffValidationId) &&
+      !assigned && Number.isInteger(savedVeriffValidationId) &&
       savedVeriffValidationId > 0
         ? savedVeriffValidationId
         : null;
@@ -12462,7 +12462,8 @@ export default function CreditFactoryConsole({
           if (!result.data?.item || result.data.item.id !== initialDraftId) {
             throw new Error("No se pudo confirmar el borrador solicitado.");
           }
-          const assigned = await readProvider(result.data.item.id, controller.signal);
+          const assigned = await readProvider(result.data.item.id, controller.signal) ??
+            await resumeLegacyProvider(result.data.item.id, controller.signal);
           return { result, assigned };
         }, {
           signal: controller.signal,

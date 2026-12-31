@@ -18,7 +18,7 @@ const fullName = "María del Mar  De la Peña Muñoz del Río";
 
 function fixture({ storedDocument = "123456789", requestedDocument = "123456789", storedName = fullName,
   providerDocumentNumber = "123.456.789", providerDocumentType = "CC", storedType = "CEDULA_DE_CIUDADANIA", providerFullName = fullName,
-  aucoAssigned = false, newSession = false, assessmentAvailable = true, assessmentStatus = "APROBADO", assessmentSedeId = 1 } = {}) {
+  aucoAssigned = false, legacyActivity, newSession = false, assessmentAvailable = true, assessmentStatus = "APROBADO", assessmentSedeId = 1 } = {}) {
   const calls = { provider: 0, reservation: 0, assessment: [], release: 0, source: 0, audit: 0, identityTransactions: 0, identities: [], sessionInputs: [], reservationInputs: [] };
   const row = { id: assessmentId, status: assessmentStatus, userId: 23, sellerId: 45, sedeId: assessmentSedeId, aliadoId: null };
   let identityTransactionActive = false;
@@ -86,7 +86,13 @@ function fixture({ storedDocument = "123456789", requestedDocument = "123456789"
   const loaded = { exports: {} };
   runInNewContext(routeSource, {
     module: loaded, exports: loaded.exports, Error,
+    process: { env: { AUCO_PRODUCTION_ENABLED: legacyActivity === undefined ? "false" : "true" } },
     require(name) {
+      if (name === "@/lib/auco/legacy-resume") return { hasLegacyActivity: async (db, id) => {
+        assert.equal(id, draft.id);
+        assert.equal(db, prisma);
+        return legacyActivity;
+      } };
       assert.equal(name, "@/lib/auco/evidence");
       return { isAucoAssigned: async id => {
         assert.equal(id, draft.id);
@@ -175,6 +181,21 @@ test("documento distinto o nombre completo alterado fallan antes de consultar o 
     assert.equal(response.status, 409);assert.equal((await response.json()).code, code);
     assert.equal(f.calls.provider, 0);assert.equal(f.calls.reservation, 0);assert.equal(f.calls.assessment.length, 0);assert.equal(f.calls.release, 1);
   }
+});
+
+test("una pestaña anterior no inicia Veriff antes de la retoma automática de AUCO", async () => {
+  const f = fixture({ legacyActivity: false, newSession: true });
+  const res = await f.route.POST(f.request());
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "AUCO_RESUME_REQUIRED");
+  assert.equal(f.calls.assessment.length, 0);
+  assert.equal(f.calls.source, 0);
+  assert.equal(f.calls.provider, 0);
+  assert.equal(f.calls.reservation, 0);
+  assert.equal(f.calls.release, 1);
+  const history = fixture({ legacyActivity: true });
+  assert.equal((await history.route.POST(history.request())).status, 200);
+  assert.equal(history.calls.provider, 0);
 });
 
 test("la consulta de configuración de Veriff no recupera identidad ni crea sesiones", async () => {

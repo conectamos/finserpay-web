@@ -25,8 +25,8 @@ type RecoverReadOptions = {
   retryDelays?: readonly number[];
 };
 
-// Retry only reads. After confirming the seller, repeat the entire read
-// operation, including the draft if this is the initial restore.
+// Recover only reads and the idempotent provider assignment on draft restore.
+// Always re-read the draft after confirming the seller. Never retry a dispatch.
 export async function recoverAucoRead<T>(read: () => Promise<T>, options: RecoverReadOptions): Promise<T> {
   const { signal, recoverSession, onSessionRequired, retryDelays = [] } = options;
   let recovered = false;
@@ -81,6 +81,30 @@ export async function readProvider(draftId:number,signal?:AbortSignal):Promise<A
 }
 
 type Status={id:number;process:AucoSummary|null;unavailable:boolean;error?:string};
+
+// Opening a saved draft is the only place that may request this assignment.
+// The server decides eligibility. Polling and the send buttons never call it.
+export async function resumeLegacyProvider(draftId: number, signal: AbortSignal): Promise<AucoSummary | null> {
+  if (!Number.isSafeInteger(draftId) || draftId <= 0) throw new Error("No se pudo confirmar el borrador solicitado.");
+  signal.throwIfAborted();
+  const response = await fetch(`/api/creditos/borradores/${draftId}/auco/retomar`, {
+    method: "POST", cache: "no-store", mode: "same-origin", credentials: "same-origin", redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  }).catch(error => {
+    if (signal.aborted) throw error;
+    throw new AucoReadError(null);
+  });
+  const result = await response.json().catch(() => null);
+  signal.throwIfAborted();
+  if (response.status !== 200) {
+    throw new AucoReadError(response.status, typeof result?.code === "string" ? result.code : undefined);
+  }
+  if (result?.provider === "LEGACY") return null;
+  if (result?.provider !== "AUCO") throw new Error("No se pudo confirmar el proveedor de la solicitud.");
+  const current = await readProvider(draftId, signal);
+  if (!current) throw new Error("No se pudo confirmar el estado de AUCO.");
+  return current;
+}
 
 export function preservesSignatureChannel(previous: AucoSummary | null | undefined, next: AucoSummary) {
   if (previous?.channel !== "whatsapp" || next.withdrawalPending === true || next.identityRejected === true ||

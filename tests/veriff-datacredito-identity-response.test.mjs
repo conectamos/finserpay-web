@@ -25,6 +25,7 @@ function fixture(identityError, aucoAssigned = false) {
   const prisma = { $queryRawUnsafe: async () => [draft] };
   const loaded = { exports: {} };
   runInNewContext(compiled, {
+    process: { env: {} },
     module: loaded, exports: loaded.exports, Error,
     require(name) {
       assert.equal(name, "@/lib/auco/evidence");
