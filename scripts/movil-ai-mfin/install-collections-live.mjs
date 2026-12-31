@@ -615,6 +615,7 @@ export async function applySaraImageHandoffSchema(db){
  const dialogue=await import('./sara-dapta-dialogue.mjs');
  const images=await import('./sara-image-handoff.mjs');
  const queue=await import('./sara-image-handoff-queue.mjs');
+ const planner=await import('./sara-credit-read-planner.mjs');
  await proof.verifySaraPaymentProofContinuation(db);
  await hypothetical.verifySaraHypotheticalPayment(db);
  await historical.verifySaraHistoricalSessionExtension(db);
@@ -625,8 +626,12 @@ export async function applySaraImageHandoffSchema(db){
  await queue.upgradeSaraImageHandoffQueue(db);
  await dialogue.upgradeSaraHumanImageDialogue(db);
  await images.upgradeSaraImageCourtesy(db);
+ await images.upgradeSaraConversationState(db);
+ await planner.upgradeSaraCreditReadPlanner(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
+ await images.verifySaraConversationState(db);
+ await planner.verifySaraCreditReadPlanner(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -658,6 +663,8 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
   });
   console.log('sara incoming images assigned to human review verified');
   console.log('sara legacy image validation retired and reviewed courtesy verified');
+  console.log('sara human closure and pending image conversation state verified');
+  console.log('sara verified credit read planner cardinality verified');
  }finally{await db.end()}
 }
 

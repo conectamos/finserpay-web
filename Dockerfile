@@ -99,6 +99,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-resume-context.mjs \
   /app/scripts/movil-ai-mfin/sara-image-handoff.mjs \
   /app/scripts/movil-ai-mfin/sara-image-handoff-queue.mjs \
+  /app/scripts/movil-ai-mfin/sara-credit-read-planner.mjs \
   /app/scripts/movil-ai-mfin/sara-historical-session-extension.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \

@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url'
 import {createJiti} from 'jiti'
 import {upgradeSaraHypotheticalPayment} from '../scripts/movil-ai-mfin/sara-hypothetical-payment.mjs'
 import {upgradeSaraResumeContext} from '../scripts/movil-ai-mfin/sara-resume-context.mjs'
-import {upgradeSaraImageHandoff,verifySaraImageHandoff,upgradeSaraImageCourtesy,verifySaraImageCourtesy} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
+import {upgradeSaraImageHandoff,verifySaraImageHandoff,upgradeSaraImageCourtesy,verifySaraImageCourtesy,upgradeSaraConversationState,verifySaraConversationState} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
 import {upgradeSaraImageHandoffQueue} from '../scripts/movil-ai-mfin/sara-image-handoff-queue.mjs'
 import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,verifySaraResumeDialogue,upgradeSaraResumeDialogue,upgradeSaraHumanImageDialogue,verifySaraHumanImageDialogue} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 
@@ -122,5 +122,120 @@ test('fixed human image handoffs and confirmed human review bypass Dapta without
   assert.equal(await model.prepare(owner,normal),true)
   assert.equal(providerCalls,1);assert.equal(await f.spend(),budget+10)
   assert.deepEqual(await f.protectedCounts(),before)
+ }finally{await f.db.close()}
+})
+
+test('human closure and pending image complements do not reopen AI, while a new credit request remains eligible',{timeout:300000},async()=>{
+ const f=await contextFixture()
+ try{
+  await f.db.exec(`ALTER TABLE public."AttentionConversation" ADD COLUMN "closedAt" timestamptz;
+   ALTER TABLE public."AttentionConversation" ADD COLUMN "assigneeName" text;`)
+  await install(f)
+  await f.q('BEGIN')
+  await upgradeSaraHypotheticalPayment(f.db);await upgradeSaraResumeContext(f.db)
+  await installSaraDaptaDialogue(f.db);await grantSaraDaptaDialogueRuntime(f.db);await upgradeSaraResumeDialogue(f.db)
+  await upgradeSaraImageHandoff(f.db);await upgradeSaraImageHandoffQueue(f.db);await upgradeSaraHumanImageDialogue(f.db)
+  await upgradeSaraImageCourtesy(f.db)
+  await f.q('COMMIT')
+  await f.q("SELECT set_config('finser.sara_dialogue_mode','v2',false)")
+  await f.q("UPDATE movil_collections_live.control SET paused_at=clock_timestamp()-interval '4 hours' WHERE scope_ref=$1",[owner.scopeRef])
+  await f.q("UPDATE movil_collections_live.scope SET paused_at=clock_timestamp()-interval '4 hours' WHERE scope_ref=$1",[owner.scopeRef])
+  const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  await renew()
+  async function oldCourtesy(){
+   const chat=await f.chat(),prior=await chat.input('Necesito ayuda con mi crédito')
+   await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '14 minutes' WHERE id=$1`,[prior])
+   const human=randomUUID()
+   await f.q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,author,"deliveryStatus","sentAt")
+    VALUES($1,$2,'meta:'||$3,'outbound',$4,$3,'Gracias','WhatsApp Business','delivered',clock_timestamp()-interval '11 minutes')`,[human,chat.conversation,'wamid.'+human,line])
+   const inbound=await chat.input('Gracias')
+   await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '10 minutes 1 second' WHERE id=$1`,[inbound])
+   await f.q('UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2',[inbound,chat.conversation])
+   const row=await f.candidate(inbound)
+   assert.equal(row?.action_kind,'thanks')
+   return row
+  }
+  const previouslyAdmitted=await oldCourtesy()
+  const [attempt]=await f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_admit($1,$2,$3,$4,$5,100)',[...args,previouslyAdmitted.inbound_id,previouslyAdmitted.conversation_version])
+  assert.ok(attempt?.reservation_ref)
+  const previouslyReserved=await oldCourtesy()
+  const [reservation]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+   [...args,previouslyReserved.inbound_id,previouslyReserved.conversation_version,'OLD-CLOSURE-'+previouslyReserved.inbound_id,'f'.repeat(64),'thanks',previouslyReserved.reply_text,null,null])
+  assert.equal(reservation?.result,'reserved')
+  await f.q('BEGIN');await upgradeSaraConversationState(f.db);await upgradeSaraConversationState(f.db);await f.q('COMMIT')
+  await verifySaraConversationState(f.db);await verifySaraImageCourtesy(f.db);await verifySaraHumanImageDialogue(f.db,{access:'active'})
+  const [settled]=await f.worker('SELECT movil_collections_live.sara_dapta_dialogue_settle($1,$2,$3,$4,$5,$6,$7) AS ok',[...args,attempt.reservation_ref,'thanks','Con gusto.',null])
+  assert.equal(settled.ok,false,'an old provider proposal cannot revive a suppressed native turn')
+  const [started]=await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,reservation.outbox_id,reservation.lease_token])
+  assert.equal(started.ok,false,'an old reserved courtesy cannot start a new external send')
+  const budget=await f.spend(),protectedBefore=await f.protectedCounts()
+  const state=async chat=>(await f.q(`SELECT mode,status,"assigneeKey","assigneeUserId","assigneeSellerId","assigneeName","closedAt"
+   FROM public."AttentionConversation" WHERE id=$1`,[chat.conversation]))[0]
+  const outboxes=async chat=>(await f.q('SELECT count(*)::int AS n FROM public."AttentionMetaOutbox" WHERE "conversationId"=$1',[chat.conversation]))[0].n
+  const version=async chat=>(await f.q('SELECT version FROM public."AttentionConversation" WHERE id=$1',[chat.conversation]))[0].version
+  async function assertSilent(chat,inbound){
+   await renew()
+   const previousState=await state(chat),previousOutboxes=await outboxes(chat),v=await version(chat)
+   assert.deepEqual(await f.q('SELECT * FROM movil_audio.native_candidate($1,$2,$3,$4,NULL)',[...args,inbound]),[])
+   assert.equal(await f.candidate(inbound),undefined)
+   assert.ok(!(await f.worker('SELECT * FROM movil_collections_live.observe($1,$2,$3)',args)).some(row=>row.inbound_id===inbound))
+   assert.deepEqual(await f.worker('SELECT * FROM movil_collections_live.sara_dapta_context_admit($1,$2,$3,$4,$5,100)',[...args,inbound,v]),[])
+   assert.deepEqual(await f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_admit($1,$2,$3,$4,$5,100)',[...args,inbound,v]),[])
+   assert.equal(await f.bundle(inbound),null)
+   assert.deepEqual(await state(chat),previousState)
+   assert.equal(await outboxes(chat),previousOutboxes)
+  }
+
+  const pending=await f.chat(),image=await pending.input('Comprobante de pago')
+  await f.q('UPDATE public."AttentionMessage" SET attachment=$1::jsonb WHERE id=$2',[JSON.stringify(photo),image])
+  await f.send(image,'handoff',saraImageHandoff)
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"="sentAt"-interval '20 minutes' WHERE "conversationId"=$1`,[pending.conversation])
+  await f.q(`UPDATE public."AttentionMetaOutbox" SET "sendStartedAt"="sendStartedAt"-interval '20 minutes' WHERE "conversationId"=$1`,[pending.conversation])
+  const complement=await pending.input('Pago 2 de enero')
+  const queueState=await state(pending)
+  assert.equal(queueState.mode,'human_requested');assert.equal(queueState.status,'pending')
+  assert.equal(await outboxes(pending),1)
+  await assertSilent(pending,complement)
+  const pendingNew=await pending.input('Mi crédito'),pendingRow=await f.candidate(pendingNew)
+  assert.equal(pendingRow?.action_kind,'request-document','unrelated new credit inquiry is not trapped by the pending image')
+  assert.deepEqual(await state(pending),queueState)
+  assert.equal(await outboxes(pending),1)
+
+  const closed=await f.chat(),prior=await closed.input('Necesito ayuda con mi crédito')
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '14 minutes' WHERE id=$1`,[prior])
+  const human=randomUUID(),wamid='wamid.'+human
+  await f.q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,author,"deliveryStatus","sentAt")
+    VALUES($1,$2,'meta:'||$3,'outbound',$4,$3,'Gracias','WhatsApp Business','delivered',clock_timestamp()-interval '11 minutes')`,[human,closed.conversation,wamid,line])
+  await f.q(`UPDATE public."AttentionConversation" SET mode='human',status='closed',"closedAt"=clock_timestamp()-interval '10 minutes 50 seconds'
+    WHERE id=$1`,[closed.conversation])
+  const acknowledgement=await closed.input('Con mucho gusto')
+  // Mirror the persisted inbound webhook's reopen rule for a manually closed thread.
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '10 minutes 1 second' WHERE id=$1`,[acknowledgement])
+  await f.q(`UPDATE public."AttentionConversation" c SET "metaLastInboundAt"=m."sentAt",
+    status=CASE WHEN c.status='closed' AND m."sentAt">COALESCE(c."closedAt",c."updatedAt") THEN 'pending' ELSE c.status END,
+    "closedAt"=CASE WHEN c.status='closed' AND m."sentAt">COALESCE(c."closedAt",c."updatedAt") THEN NULL ELSE c."closedAt" END
+    FROM public."AttentionMessage" m WHERE m.id=$1 AND c.id=$2`,[acknowledgement,closed.conversation])
+  const reopened=await state(closed)
+  assert.equal(reopened.mode,'human');assert.equal(reopened.status,'pending');assert.equal(reopened.closedAt,null)
+  await assertSilent(closed,acknowledgement)
+  assert.equal(await outboxes(closed),0)
+  assert.equal(await f.spend(),budget)
+
+  const newRequest=await closed.input('Mi crédito'),row=await f.candidate(newRequest)
+  assert.ok(row,'a new substantive request must remain eligible')
+  assert.equal(row.action_kind,'request-document')
+  assert.ok(saraDaptaDialogueCandidate(row))
+  let providerCalls=0
+  const model=createSaraDaptaDialogueModel({enabled:true,flowUrl,dailyCredits:100,query:(_operation,sql,params)=>f.worker(sql,params),fetchImpl:async(_url,init)=>{
+   providerCalls++
+   const body=JSON.parse(JSON.parse(init.body).payload)
+   assert.equal(body.messages.at(-1).text,'mi credito')
+   return new Response(JSON.stringify({result:{version:2,intent:'credit-summary',lead:null,closing:null}}),{headers:{'content-type':'application/json'}})
+  }})
+  assert.equal(await model.prepare(owner,row),true)
+  assert.equal(providerCalls,1)
+  assert.equal(await f.spend(),budget+10)
+  assert.equal((await f.candidate(newRequest)).action_kind,'request-document')
+  assert.deepEqual(await f.protectedCounts(),protectedBefore)
  }finally{await f.db.close()}
 })
