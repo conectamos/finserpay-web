@@ -8,7 +8,7 @@ const root=path.resolve(import.meta.dirname,'..')
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}})
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
-const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
+const {collectionsAccountSummary,collectionsUnavailableCertificateReply}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
 const {createCollectionsDocumentSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/document-source.ts')
 const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts')
 const {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
@@ -29,6 +29,19 @@ function balanceFixture(){
   credit.payoffTerms={saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}
   return bundle
 }
+
+test('Sara explains an unavailable certificate using the verified source',async()=>{
+  const verified=await safeReader(balanceFixture())
+  assert.equal(verified.status,'ready')
+  const [credit]=verified.context.source.creditos
+  assert.match(collectionsUnavailableCertificateReply([credit],'primary'),/saldo pendiente/)
+  const settled={...credit,saldoPendiente:0,pazYSalvoElegible:false}
+  assert.match(collectionsUnavailableCertificateReply([settled],'primary'),/Aún no aparece disponible/)
+  const eligible={...settled,pazYSalvoElegible:true}
+  assert.match(collectionsUnavailableCertificateReply([eligible],'primary'),/no pude preparar/)
+  assert.match(collectionsUnavailableCertificateReply([eligible],'session'),/finserpay\.com\/clientes/)
+  assert.match(collectionsUnavailableCertificateReply([credit,eligible],'primary'),/cuál de tus créditos/)
+})
 
 test('verified collections menu answers with the pending schedule, every credited payment and Bre-B only for a live payoff',async()=>{
   const source=balanceFixture()

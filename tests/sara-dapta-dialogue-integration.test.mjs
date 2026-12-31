@@ -4,7 +4,7 @@ import {registerHooks} from 'node:module'
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {createJiti} from 'jiti'
-import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,saraDaptaDialogueWorkerSignatures} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
+import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,saraDaptaDialogueWorkerSignatures,upgradeSaraDaptaDialoguePresentation,saraDaptaDialogueLegacyPresentationBody} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url))}})
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
@@ -48,7 +48,7 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
       const facts=canonical.replace(/^(¡Con gusto! |Claro, )/,'')
       return lead+'\n\n'+(facts===canonical?facts:facts[0].toUpperCase()+facts.slice(1))
     }
-    const deliver=async(id,row,expectedText,canonical=row.reply_text,sourceDigest=null)=>{
+    const deliver=async(id,row,expectedText,canonical=row.reply_text,sourceDigest=null,deliveryCallback=true)=>{
       const [out]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',[...args,id,row.conversation_version,'DIALOGUE-'+id,'e'.repeat(64),row.action_kind,canonical,sourceDigest,null])
       assert.equal(out?.result,'reserved')
       const render=()=>f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_presentation($1,$2,$3,$4::uuid,$5::uuid)',[...args,out.outbox_id,out.lease_token])
@@ -59,8 +59,10 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
       assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,'wamid.dialogue.'+(++sequence)]))[0].state,'accepted')
       const [sent]=await f.q('SELECT m.text,m."presentationText",o.text AS canonical FROM public."AttentionMetaOutbox" o JOIN public."AttentionMessage" m ON m.id=o."messageId" WHERE o.id=$1',[out.outbox_id])
       assert.equal(sent.text,canonical);assert.equal(sent.canonical,canonical);assert.equal(sent.presentationText,expectedText===canonical?null:expectedText)
-      const [record]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
-      await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[record.id])
+      if(deliveryCallback){
+        const [record]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
+        await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[record.id])
+      }
     }
 
     const pay=await f.chat(),payId=await pay.input('Cómo pagar?'),payRow=await f.candidate(payId)
@@ -110,6 +112,23 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
     assert.equal(routed.action_kind,'request-document')
     assert.match(routed.reply_text,/cancelar la deuda/)
     await deliver(payoffId,routed,withLead(payoffLead,routed.reply_text))
+    // Upgrade precisely the previously deployed presentation body without
+    // changing active authority or touching the accepted presentation proof.
+    const restoreLegacy=body=>f.q(`CREATE OR REPLACE FUNCTION movil_collections_live.sara_dapta_dialogue_presentation(s text,rev text,proof text,oid uuid,lease uuid)
+      RETURNS TABLE(text text) LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+    await f.q('BEGIN')
+    await restoreLegacy(saraDaptaDialogueLegacyPresentationBody.replace('rendered:=o.text;','rendered:=NULL;'))
+    await assert.rejects(upgradeSaraDaptaDialoguePresentation(f.db),/baseline drift/)
+    await f.q('ROLLBACK')
+    const grantsBeforeMigration=await workerDefiners()
+    const [proofBeforeMigration]=await f.q('SELECT presentation_sha,canonical_sha FROM movil_collections_model.dialogue_attempt WHERE inbound_id=$1',[payoffId])
+    await f.q('BEGIN');await restoreLegacy(saraDaptaDialogueLegacyPresentationBody);await f.q('COMMIT')
+    await assert.rejects(verifySaraDaptaDialogue(f.db,{access:'active'}),/function or authority drift/)
+    await f.q('BEGIN');assert.equal(await upgradeSaraDaptaDialoguePresentation(f.db),true);await f.q('COMMIT')
+    await verifySaraDaptaDialogue(f.db,{access:'active'})
+    assert.equal(await upgradeSaraDaptaDialoguePresentation(f.db),true)
+    assert.deepEqual(await workerDefiners(),grantsBeforeMigration)
+    assert.deepEqual((await f.q('SELECT presentation_sha,canonical_sha FROM movil_collections_model.dialogue_attempt WHERE inbound_id=$1',[payoffId]))[0],proofBeforeMigration)
     await f.q('SELECT pg_sleep(0.005)')
     const ccId=await customer.input(document),ccRow=await f.candidate(ccId)
     assert.equal(ccRow.action_kind,'balance')
@@ -118,7 +137,8 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
     assert.equal(ccAdmission.messages.at(-1).text,'dato omitido')
     assert.match(JSON.stringify(ccAdmission.messages),/liquidar/)
     assert.doesNotMatch(JSON.stringify(ccAdmission),/900850001|1980|240000|LAB-DIALOGUE-FOLIO/)
-    assert.equal(await settle(ccAdmission.reservation_ref,'payoff',payoffLead),true)
+    // A punctuation-only change does not turn a stock opening into a fresh reply.
+    assert.equal(await settle(ccAdmission.reservation_ref,'payoff','Claro revisemos esa información juntos'),true)
     const bundle=await f.bundle(ccId)
     assert.ok(bundle?.nativeDigest)
     const holder=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:()=>f.bundle(ccId)},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,9)})
@@ -126,7 +146,10 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
     assert.equal(actual.status,'ready')
     const official=collectionsAccountSummary(actual.context.source.creditos,actual.contactAccess,actual.supportTopic)
     assert.match(official,/Puedes terminar de pagar tu crédito hoy con/)
-    await deliver(ccId,ccRow,withLead(payoffLead,official),official,bundle.nativeDigest)
+    // The freshly proposed greeting is identical to the immediately prior
+    // signed Sara message in this conversation. Render the exact official
+    // financial block directly, preserving its full canonical amount and CTA.
+    await deliver(ccId,ccRow,official,official,bundle.nativeDigest)
     assert.deepEqual(await f.protectedCounts(),protectedBeforePayoff)
     assert.equal(await f.spend(),costBefore+50)
 
@@ -140,5 +163,19 @@ test('V2 uses one scoped contextual admission, preserves native canonical text a
     assert.equal(await settle(lastAdmission.reservation_ref,'payment-methods',lead),false)
     assert.deepEqual(await adm(lastId,lastRow),[])
     assert.equal(await f.spend(),costBefore+60)
+
+    // Repetition suppression is scoped to the immediate previous Sara output
+    // of this conversation, not her other customers or a global copy cache.
+    const another=await f.chat(),anotherId=await another.input('Cómo pagar?'),anotherRow=await f.candidate(anotherId),[anotherAdmission]=await adm(anotherId,anotherRow)
+    assert.equal(await settle(anotherAdmission.reservation_ref,'payment-methods',payoffLead),true)
+    // The CRM's accepted record is already bound to the exact Meta WAMID,
+    // even if the separate delivery callback has not arrived yet.
+    await deliver(anotherId,anotherRow,withLead(payoffLead,anotherRow.reply_text),anotherRow.reply_text,null,false)
+    assert.equal(await f.spend(),costBefore+70)
+    await f.q('SELECT pg_sleep(0.005)')
+    const rapidId=await another.input('Medios de pago'),rapidRow=await f.candidate(rapidId),[rapidAdmission]=await adm(rapidId,rapidRow)
+    assert.equal(await settle(rapidAdmission.reservation_ref,'payment-methods',payoffLead),true)
+    await deliver(rapidId,rapidRow,rapidRow.reply_text)
+    assert.equal(await f.spend(),costBefore+80)
   }finally{await f.db.close()}
 })

@@ -98,6 +98,27 @@ test('an authenticated extension uses only the private binding of its own active
     {...request,validUntil:stamp(date,-1)}])assert.equal((await read()).status,'blocked')
 })
 
+test('historical extension capability is bound to a native single-credit session, never to a primary read topic or additional grant',async()=>{
+ const {supportTopic,holderYearSessionRef,...primary}=bundle()
+ const historical={...credit,estado:'GENERADO',historicalImport:true}
+ const operation={...primary,credits:[historical],historicalExtension:true}
+ const session={...operation,holderYearSessionRef,holderYearExtension:true}
+ const read=payload=>createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:async()=>payload},
+   canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4),clock:()=>date}).read(owner,id(1),'LAB-HISTORICAL-EXTENSION')
+ const ready=await read(session)
+ assert.equal(ready.status,'ready')
+ assert.equal(ready.contactAccess,'session')
+ assert.equal(ready.canExtend,true)
+ assert.equal(ready.supportTopic,null)
+ const {historicalExtension,...missing}=operation
+ assert.equal((await read({...missing,supportTopic})).canExtend,false)
+ for(const malformed of [operation,missing,{...operation,historicalExtension:false},{...operation,supportTopic},
+   {...operation,nativeDigest:null},{...operation,credits:[credit]},
+   {...operation,credits:[historical,{...historical,id:2,folio:'LAB-0002'}]},
+   {...operation,alternateGrantRef:id(7),alternateCanExtend:true},
+   {...session,holderYearExtension:false}])assert.equal((await read(malformed)).status,'blocked')
+})
+
 test('greeting and payment document prompts require the exact gated public action and remain outside Dapta',async()=>{
   assert.equal(saraGreetingDocument,'¡Hola! 😊 ¿Me compartes la cédula del titular para ayudarte?')
   for(const [kind,copy] of [['request-document',saraGreetingDocument],['request-document',saraMenuDocument],...saraVerifiedServiceCopies.map(copy=>['clarification',copy])]){

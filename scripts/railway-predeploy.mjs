@@ -1,3 +1,11 @@
+// Release the consolidated verified Sara conversation and collection changes.
+const contextualAbonoCommit=process.env.FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT;
+if(contextualAbonoCommit&&contextualAbonoCommit===process.env.RAILWAY_GIT_COMMIT_SHA){
+  const {upgradeSaraContextualAbonoRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraContextualAbonoRelease(process.env);
+  process.exit(0);
+}
+
 // Runtime-only supervision: check the live worker's existing TLS, ACL and
 // redacted ownership using precisely its current read-only credential.
 const residentSupervisionCommit=process.env.FINSER_COLLECTIONS_RESIDENT_SUPERVISION_RELEASE_COMMIT;

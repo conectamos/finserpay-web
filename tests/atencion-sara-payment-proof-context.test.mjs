@@ -9,8 +9,8 @@ import {ensureSaraLookupIndexes,verifySaraLookupIndexes} from '../scripts/movil-
 import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-lookup.mjs'
 import {upgradeSaraWrittenMenu,upgradeSaraReviewQuestions} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 import {upgradeSaraPaymentQuestions} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
-import {upgradeSaraPaymentLinkContext,upgradeSaraNativeConversation} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
-import {upgradeSaraPaymentProofContext,verifySaraPaymentProofContext,saraProofCopies} from '../scripts/movil-ai-mfin/sara-payment-proof-context.mjs'
+import {upgradeSaraPaymentLinkContext,upgradeSaraNativeConversation,saraGreetingDocument} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
+import {upgradeSaraPaymentProofContext,verifySaraPaymentProofContext,upgradeSaraPaymentProofContinuation,verifySaraPaymentProofContinuation,saraProofCopies} from '../scripts/movil-ai-mfin/sara-payment-proof-context.mjs'
 
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
 const hooks=registerHooks({load(location,options,next){
@@ -111,5 +111,169 @@ test('Sara preserves signed corrected identity, verifies payment proof and fence
   await f.send(sessionMarker,'request-document',saraProofCopies.edit)
   assert.equal(await f.bundle(await unknown.input('Validar el pago')),null)
   assert.equal((await f.protectedCounts())[0].payments,1,'proof flow cannot create a payment')
+ }finally{await f.db.close()}
+})
+
+test('Sara binds multiline receipt submissions and signed payment captions without leaking another credit',{timeout:300000},async()=>{
+ const f=await contextFixture()
+ try{
+  await install(f)
+  await f.q('BEGIN')
+  await upgradeSaraPaymentProofContinuation(f.db)
+  await upgradeSaraPaymentProofContinuation(f.db)
+  await f.q('COMMIT')
+  assert.equal(await verifySaraPaymentProofContinuation(f.db),true)
+  const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  await renew()
+  // A photo followed by a single message with the purpose, name and document.
+  const holder=await f.chat(),holderDocument='1234567890'
+  await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
+    "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
+    VALUES(964,'LAB-MULTILINE-PROOF','ACTIVO',300000,100000,3,'QUINCENAL','2027-01-02','2027-01-02',$1,$2,'CC','1980-01-01',240000,45000,15000)`,[holder.contact.slice(2),holderDocument])
+  const multiline=`Le envío factura de pago\nNombre Ficticio\nCc ${holderDocument}`
+  const [classification]=await f.q(`SELECT movil_collections_identity.sara_document_text($1) AS document,
+    movil_collections_live.support_intent($1) AS intent, movil_collections_live.account_question_topic($1) AS topic`,[multiline])
+  assert.deepEqual(classification,{document:holderDocument,intent:'balance',topic:'payment-status'})
+  const holderPhoto={...photo,mediaId:'123456700003'}
+  const holderImage=await picture(f,holder,holderPhoto)
+  await f.send(holderImage,'clarification',saraProofCopies.image)
+  const identified=await holder.input(multiline)
+  assert.equal((await f.candidate(identified)).action_kind,'balance')
+  const bound=await f.bundle(identified)
+  assert.equal(bound?.supportTopic,'payment-status')
+  assert.deepEqual(bound?.credits.map(c=>c.id),[964])
+  assert.deepEqual(bound?.paymentProof,{mediaId:holderPhoto.mediaId,mimeType:holderPhoto.mimeType,sha256:Buffer.alloc(32,42).toString('hex')})
+  await renew()
+  await f.send(identified,'balance','No figura un pago registrado.',bound.nativeDigest)
+
+  // Several eligible photos must not yield an arbitrarily selected descriptor.
+  await picture(f,holder,{...photo,mediaId:'123456700004'})
+  await picture(f,holder,{...photo,mediaId:'123456700005'})
+  const ambiguous=await holder.input(multiline)
+  const ambiguousBundle=await f.bundle(ambiguous)
+  assert.equal(ambiguousBundle?.supportTopic,'payment-status')
+  assert.deepEqual(ambiguousBundle?.credits.map(c=>c.id),[964])
+  assert.equal(ambiguousBundle?.paymentProof,undefined)
+  await renew()
+  await f.send(ambiguous,'balance','No figura un pago registrado.',ambiguousBundle.nativeDigest)
+
+  // A request for a copy of a receipt remains distinct from verifying a photo.
+  const receiptCopy='DESCARGAR ULTIMO RECIBO DE PAGO'
+  const [copyClassification]=await f.q('SELECT movil_collections_live.support_intent($1) AS intent,movil_collections_live.account_question_topic($1) AS topic',[receiptCopy])
+  assert.equal(copyClassification.intent,'receipt')
+  assert.notEqual(copyClassification.topic,'payment-status')
+  const copyBundle=await f.bundle(await holder.input(receiptCopy))
+  assert.equal(copyBundle?.intent,'receipt')
+  assert.equal(copyBundle?.paymentProof,undefined)
+
+  // The same document from an alternate chat still requires holder authorization.
+  const other=await f.chat(),otherPhoto=await picture(f,other,{...photo,mediaId:'123456700006'})
+  await f.send(otherPhoto,'clarification',saraProofCopies.image)
+  const unauthorized=await other.input(multiline)
+  assert.equal(await f.bundle(unauthorized),null)
+  assert.equal(await f.advance(unauthorized),'offer')
+  assert.equal(await f.bundle(unauthorized),null)
+  await renew()
+  const otherOffer=await f.send(unauthorized,'clarification',birth.birthYearCopy.offer)
+  const otherClick=await other.input('VALIDAR IDENTIDAD',otherOffer)
+  assert.equal(await f.advance(otherClick),'ask-year')
+  const otherYearPrompt=await f.send(otherClick,'clarification',birth.readSessionPrompt)
+  const otherYear=await other.input('1980',otherYearPrompt)
+  assert.equal(await f.advance(otherYear),'verified')
+  const otherVerified=await f.bundle(otherYear)
+  assert.deepEqual(otherVerified?.credits.map(c=>c.id),[964])
+  await f.send(otherYear,'balance','No figura un pago registrado.',otherVerified.nativeDigest)
+
+  const captionHolder=await f.chat(),captionDocument='990000001',caption=`Pago total del celular ${captionDocument}`
+  await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
+    "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
+    VALUES(966,'LAB-PAYMENT-CAPTION','ACTIVO',300000,100000,3,'QUINCENAL','2027-01-02','2027-01-02',$1,$2,'CC','1980-01-01',240000,45000,15000)`,[captionHolder.contact.slice(2),captionDocument])
+  const captionPhoto={...photo,mediaId:'123456700007'}
+  const signedCaption=await picture(f,captionHolder,captionPhoto)
+  await f.q('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',[caption,signedCaption])
+  assert.equal((await f.candidate(signedCaption)).action_kind,'balance')
+  const captionBundle=await f.bundle(signedCaption)
+  assert.equal(captionBundle?.supportTopic,'payment-status')
+  assert.deepEqual(captionBundle?.credits.map(c=>c.id),[966])
+  assert.deepEqual(captionBundle?.paymentProof,{mediaId:captionPhoto.mediaId,mimeType:captionPhoto.mimeType,sha256:Buffer.alloc(32,42).toString('hex')})
+  const textOnly=await f.chat(),plainCaption=await textOnly.input(caption)
+  const [unlabeled]=await f.q('SELECT movil_collections_identity.sara_document_text($1) AS document',[caption])
+  assert.equal(unlabeled.document,null,'an arbitrary text-only caption is not a document')
+  assert.equal(await f.bundle(plainCaption),null)
+  const differentCaption=await picture(f,other,{...captionPhoto,mediaId:'123456700008'})
+  await f.q('UPDATE public."AttentionMessage" SET text=$1 WHERE id=$2',[caption,differentCaption])
+  assert.equal(await f.bundle(differentCaption),null,'old holder session cannot authorize another document in a signed caption')
+  assert.equal(await f.bundle(await other.input('Cuánto debo')),null,'old holder session does not resurrect after the new caption')
+  assert.equal((await f.protectedCounts())[0].payments,0,'proof flow cannot create a payment')
+ }finally{await f.db.close()}
+})
+
+test('Sara recognizes a mistyped greeting and retains payment review through the document response',{timeout:300000},async()=>{
+ const f=await contextFixture()
+ try{
+  await install(f)
+  await f.q('BEGIN');await upgradeSaraPaymentProofContinuation(f.db);await f.q('COMMIT')
+  const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  await renew()
+  const principal=await f.chat(),document='998842001'
+  await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
+    "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
+    VALUES(967,'LAB-REVIEW-PAYMENT','ACTIVO',300000,100000,3,'QUINCENAL','2027-01-02','2027-01-02',$1,$2,'CC','1980-01-01',240000,45000,15000)`,[principal.contact.slice(2),document])
+  const greetingText='Buenos diad',greeting=await principal.input(greetingText)
+  const [route]=await f.q('SELECT movil_collections_identity.sara_payment_turn($1,$2,$3,$4,$5) AS info',[...args,greeting,greetingText])
+  assert.equal(route.info.query,'?')
+  const greetingRow=await f.candidate(greeting)
+  assert.equal(greetingRow.action_kind,'request-document')
+  assert.equal(greetingRow.reply_text,saraGreetingDocument)
+  await f.send(greeting,'request-document',saraGreetingDocument)
+
+  async function review(chat,text){
+   await renew()
+   const id=await chat.input(text)
+   const [canonical]=await f.q('SELECT movil_collections_identity.sara_payment_turn($1,$2,$3,$4,$5) AS info',[...args,id,text])
+   assert.equal(canonical.info.query,'Validar el pago')
+   const row=await f.candidate(id)
+   assert.equal(row.action_kind,'request-document')
+   assert.equal(row.reply_text,birth.saraMenuCopy.prompt,'a text-only review must not acknowledge a nonexistent photo')
+   await f.send(id,'request-document',row.reply_text)
+  }
+  await review(principal,'Revisar un pago')
+  const principalDoc=await principal.input(document),primaryRow=await f.candidate(principalDoc)
+  assert.equal(primaryRow.action_kind,'balance')
+  const primary=await f.bundle(principalDoc)
+  assert.equal(primary?.supportTopic,'payment-status')
+  assert.equal(primary?.intent,'balance')
+  assert.deepEqual(primary?.credits.map(item=>item.id),[967])
+  assert.equal(primary?.paymentProof,undefined)
+  await f.send(principalDoc,'balance','Para revisar ese pago, necesito la fecha y el valor.',primary.nativeDigest)
+
+  const alternate=await f.chat()
+  await review(alternate,'Revisar pago')
+  const alternateDoc=await alternate.input(document)
+  assert.equal(await f.bundle(alternateDoc),null)
+  assert.equal(await f.advance(alternateDoc),'offer')
+  const offerRow=await f.candidate(alternateDoc)
+  assert.equal(offerRow.action_kind,'clarification')
+  assert.equal(offerRow.reply_text,birth.birthYearCopy.offer)
+  const offer=await f.send(alternateDoc,'clarification',offerRow.reply_text)
+  const button=await alternate.input('VALIDAR IDENTIDAD',offer)
+  assert.equal(await f.advance(button),'ask-year')
+  const askYear=await f.send(button,'clarification',birth.readSessionPrompt)
+  const year=await alternate.input('1980',askYear)
+  assert.equal(await f.advance(year),'verified')
+  const alternateBundle=await f.bundle(year)
+  assert.equal(alternateBundle?.supportTopic,'payment-status')
+  assert.deepEqual(alternateBundle?.credits.map(item=>item.id),[967])
+
+  const unknown=await f.chat()
+  await review(unknown,'Revisar si se aplicó el pago')
+  const unknownDoc=await unknown.input('998842999')
+  assert.equal(await f.bundle(unknownDoc),null)
+  const unknownRow=await f.candidate(unknownDoc)
+  assert.ok(['clarification','request-document'].includes(unknownRow?.action_kind))
+  assert.equal(await f.bundle(unknownDoc),null)
+  const [copy]=await f.q("SELECT movil_collections_live.support_intent('DESCARGAR ULTIMO RECIBO DE PAGO') AS intent")
+  assert.equal(copy.intent,'receipt')
+  assert.equal((await f.protectedCounts())[0].payments,0)
  }finally{await f.db.close()}
 })

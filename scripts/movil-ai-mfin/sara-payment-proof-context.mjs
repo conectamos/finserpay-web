@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {verifySaraBirthyearAuth} from './sara-birthyear-auth.mjs'
+import {verifySaraBirthyearAuth,saraMenuCopy} from './sara-birthyear-auth.mjs'
 
 const identity='movil_collections_identity',live='movil_collections_live'
 const native='movil_audio.native_candidate(text,text,text,uuid,uuid)'
@@ -135,6 +135,62 @@ const replace=(body,before,after,count=1)=>{
  if(body.split(before).length!==count+1)throw Error('Sara payment proof baseline mismatch: '+before.slice(0,100))
  return body.replaceAll(before,()=>after)
 }
+// Receipt submissions with a labeled document may follow a signed photo.
+const deliveryPattern=String.raw`^[[:blank:]]*(?:le|te)[[:blank:]]+env[ií]o[[:blank:]]+(?:(?:el|la|mi)[[:blank:]]+)?(?:factura|comprobante|recibo)[[:blank:]]+de[[:blank:]]+pago[[:blank:]]*(?:[\r\n]+(?:[[:alpha:]][[:alpha:] '-]{0,79}[\r\n]+)?[[:blank:]]*(?:cc|c\.c\.|c[eé]dula)[[:blank:]]*:?[[:blank:]]*([0-9]{5,12}))?[[:space:]]*$`
+const imageCaptionPattern=String.raw`^[[:blank:]]*pago[[:blank:]]+total[[:blank:]]+del[[:blank:]]+(?:celular|cr[eé]dito)[[:blank:]]+([0-9]{5,12})[[:blank:]]*$`
+const explicitDelivery=raw=>`(length(coalesce(${raw},''))<=160 AND ${raw}~*${q(deliveryPattern)})`
+const normalizeRequest=raw=>`trim(regexp_replace(translate(lower(coalesce(${raw},'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))`
+const reviewPattern='^(?:por favor )?revisar (?:(?:(?:un|mi|el) )?pago|si se aplico (?:(?:el|mi|un) )?(?:pago|abono))(?: por favor| gracias)?$'
+const reviewPayment=raw=>`(length(coalesce(${raw},''))<=160 AND ${normalizeRequest(raw)}~${q(reviewPattern)})`
+const greetingTypo=raw=>`(length(coalesce(${raw},''))<=40 AND ${normalizeRequest(raw)}='buenos diad')`
+const imageCaption=raw=>`(length(coalesce(${raw},''))<=160 AND ${raw}~*${q(imageCaptionPattern)})`
+const compoundDocument=raw=>`(CASE WHEN ${explicitDelivery(raw)} THEN (regexp_match(${raw},${q(deliveryPattern)},'i'))[1] END)`
+const captionDocument=raw=>`(CASE WHEN ${imageCaption(raw)} THEN (regexp_match(${raw},${q(imageCaptionPattern)},'i'))[1] END)`
+export const saraPaymentCaptionDocumentExpression=captionDocument
+const continuationRequestBody=replace(requestBody,' AND (trim(raw)',` AND (${explicitDelivery('raw')} OR ${reviewPayment('raw')} OR trim(raw)`)
+const continuationImageTurnBody=replace(imageTurnBody,`AND (${paymentRequest}(m.text) OR`, `AND (${imageCaption('m.text')} OR ${paymentRequest}(m.text) OR`)
+const continuationProofBody=replace(proofBody,`a.reply_to_wamid IS NULL AND ${paymentImageTurn}(s,rev,proof,p.id)`,
+ `a.reply_to_wamid IS NULL AND (${paymentImageTurn}(s,rev,proof,p.id) OR ((${explicitDelivery('a.text')} OR ${reviewPayment('a.text')}) AND trim(coalesce(p.text,''))=''
+       AND NOT EXISTS(SELECT FROM public."AttentionAudit" h WHERE h."conversationId"=a.conversation_id
+         AND h."createdAt" BETWEEN p."sentAt" AND a.sent_at AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST'))
+       AND NOT EXISTS(SELECT FROM public."AttentionMessage" h WHERE h."conversationId"=a.conversation_id
+         AND h.direction='outbound' AND h.author IS DISTINCT FROM 'Sara · MOVIL AI' AND h."sentAt" BETWEEN p."sentAt" AND a.sent_at)))`)
+const continuationRecentDocumentBody=`
+ SELECT CASE WHEN ${imageCaption('a.text')} AND ${paymentImageTurn}(s,rev,proof,inbound) THEN
+    CASE WHEN EXISTS(SELECT FROM public."Credito" x WHERE ${identity}.phone(x."clienteTelefono")=a.contact_key
+      AND ${identity}.document(x."clienteDocumento",x."clienteTipoDocumento")=${captionDocument('a.text')}) THEN inbound END
+   WHEN ${compoundDocument('a.text')} IS NOT NULL THEN inbound ELSE (${recentDocumentBody}) END
+ FROM ${identity}.birth_inbound(s,rev,proof,inbound) a
+`
+const continuationBodies=new Map([
+ [paymentRequest+'(text)',continuationRequestBody],
+ [paymentImageTurn+'(text,text,text,uuid)',continuationImageTurnBody],
+ [paymentProof+'(text,text,text,uuid)',continuationProofBody],
+ [recentDocument+'(text,text,text,uuid)',continuationRecentDocumentBody],
+])
+const captionFence=(alias,previous)=>`(${signed(alias,'a')} AND ${paymentPhoto}(${alias}.attachment) IS NOT NULL AND ${captionDocument(alias+'.text')} IS NOT NULL AND ${captionDocument(alias+'.text')} IS DISTINCT FROM ${previous})`
+const continuationPatches=[
+ [doc,body=>replace(body,"WHEN text~'^[0-9]{5,15}$' THEN text",`WHEN ${compoundDocument('text')} IS NOT NULL THEN ${compoundDocument('text')}\n    WHEN text~'^[0-9]{5,15}$' THEN text`)],
+ [turn,body=>replace(body,"\n   phrase:=trim(regexp_replace",`\n   IF (${explicitDelivery('raw')} OR ${reviewPayment('raw')} OR ${greetingTypo('raw')}) AND EXISTS(SELECT FROM ${identity}.birth_inbound(s,rev,proof,inbound) b WHERE b.text IS NOT DISTINCT FROM raw) THEN\n     RETURN jsonb_build_object('query',CASE WHEN ${greetingTypo('raw')} THEN '?' ELSE 'Validar el pago' END,'at',(SELECT b.sent_at FROM ${identity}.birth_inbound(s,rev,proof,inbound) b));\n   END IF;\n   phrase:=trim(regexp_replace`)],
+ [docContext,body=>{
+  body=replace(body,docFence('m','d.document_inbound_id'),`${docFence('m','d.document_inbound_id')} OR ${captionFence('m','d.document')}`)
+  return replace(body,`SELECT ${identity}.sara_document_text(p.text),p.id,inbound FROM public."AttentionMessage" p WHERE p.id=${recentDocument}(s,rev,proof,inbound)`,
+   `SELECT coalesce(${identity}.sara_document_text(p.text),CASE WHEN p.id=inbound AND ${paymentImageTurn}(s,rev,proof,p.id) THEN ${captionDocument('p.text')} END),p.id,inbound FROM public."AttentionMessage" p WHERE p.id=${recentDocument}(s,rev,proof,inbound)`)
+ }],
+ [activeContext,body=>replace(body,docFence('other','source.id'),`${docFence('other','source.id')} OR ${captionFence('other','doc.value')}`)],
+ [challenge,body=>replace(body,fence('edit.text'),`(${fence('edit.text')} OR ${captionFence('edit',`${identity}.sara_document_text(original.text)`)})`)],
+ [native,body=>{
+   body=replace(body,`WHEN ${payQuery} AND saved.document IS NULL THEN ${q(saraProofCopies.photo)}`,`WHEN ${payQuery} AND saved.document IS NULL AND ${reviewPayment('m.text')} THEN ${q(saraMenuCopy.prompt)} WHEN ${payQuery} AND saved.document IS NULL THEN ${q(saraProofCopies.photo)}`)
+   body=replace(body,docFence('n','d.id'),`${docFence('n','d.id')} OR ${captionFence('n',`${identity}.sara_document_text(d.text)`)}`,2)
+   body=replace(body,docFence('other','d.id'),`${docFence('other','d.id')} OR ${captionFence('other',`${identity}.sara_document_text(d.text)`)}`)
+   return replace(body,docFence('other','source.id'),`${docFence('other','source.id')} OR ${captionFence('other','doc.value')}`)
+ }],
+ [bundle,body=>{
+   body=replace(body,docFence('other','d.id'),`${docFence('other','d.id')} OR ${captionFence('other',`${identity}.sara_document_text(d.text)`)}`)
+   return replace(body,`SELECT ${identity}.sara_document_text(p.text) FROM public."AttentionMessage" p WHERE p.id=${recentDocument}(s,rev,proof,inbound)`,
+    `SELECT coalesce(${identity}.sara_document_text(p.text),CASE WHEN p.id=inbound AND ${paymentImageTurn}(s,rev,proof,p.id) THEN ${captionDocument('p.text')} END) FROM public."AttentionMessage" p WHERE p.id=${recentDocument}(s,rev,proof,inbound)`)
+ }],
+]
 const payQuery=`payment_turn.info->>'query'=${q(canonical)}`
 const payCopies=q(saraProofCopies.document)
 const denied=q('Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.')
@@ -288,17 +344,64 @@ export async function verifyInstalledSaraPaymentProofContext(db){
 }
 export async function verifySaraPaymentProofContext(db){
  if(await presence(db)!==definitions.length)throw Error('Sara payment proof functions incomplete')
+ let current=0
  for(const [signature,,,volatility,body] of definitions){
   const next=await definition(db,signature)
+  const upgraded=continuationBodies.get(signature)
+  if(upgraded&&next.body===upgraded)current++
   const {rows}=await db.query(`SELECT bool_and(NOT has_function_privilege(role,$1,'EXECUTE')) AS private,
    (SELECT p.proowner=current_user::regrole AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl WHERE acl.grantee<>p.proowner) FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[signature,roles])
-  if(next.body!==body||next.authority.definer||next.authority.config!=='{search_path=pg_catalog}'||next.authority.volatility!==volatility[0].toLowerCase()||rows[0]?.private!==true||rows[0]?.owner_only!==true)throw Error('Sara payment proof helper drift: '+signature)
+  if((next.body!==body&&next.body!==upgraded)||next.authority.definer||next.authority.config!=='{search_path=pg_catalog}'||next.authority.volatility!==volatility[0].toLowerCase()||rows[0]?.private!==true||rows[0]?.owner_only!==true)throw Error('Sara payment proof helper drift: '+signature)
  }
+ if(current!==0&&current!==continuationBodies.size)throw Error('Partial Sara payment proof continuation')
  await verifySaraBirthyearAuth(db,{access:'active'})
  const {rows:[checks]}=await db.query(`SELECT ${live}.account_question_topic('Validar el pago')='payment-status' AS topic,${live}.support_intent('Validar el pago')='balance' AS intent,${identity}.birth_topic('Validar el pago')='payment-status' AS birth,
  ${identity}.sara_document_text('Cédula corregida: 990000001')='990000001' AS corrected`)
  if(!checks||Object.values(checks).some(value=>value!==true))throw Error('Sara payment proof classification mismatch')
+ if(current)await verifyContinuationClassification(db)
  return true
+}
+
+async function verifyContinuationClassification(db){
+ const synthetic='Le envío factura de pago\nNombre Ficticio\nCc 1234567890'
+ const plainCaption='Pago total del celular 1234567890'
+ const {rows:[checks]}=await db.query(`SELECT ${identity}.sara_document_text($1)='1234567890' AS document,
+   ${live}.account_question_topic($1)='payment-status' AS topic,${live}.support_intent($1)='balance' AS intent,
+   ${identity}.sara_document_text($2) IS NULL AS text_caption_not_document,
+   (SELECT bool_and(${live}.account_question_topic(raw)='payment-status' AND ${live}.support_intent(raw)='balance' AND ${identity}.birth_topic(raw)='payment-status')
+    FROM unnest(ARRAY['Revisar un pago','Revisar pago','Revisar mi pago','Revisar si se aplicó el pago']) raw) AS review,
+   NOT ${paymentRequest}('DESCARGAR ULTIMO RECIBO DE PAGO') AS receipt_copy_distinct`,[synthetic,plainCaption])
+ if(!checks||Object.values(checks).some(value=>value!==true))throw Error('Sara payment proof continuation classification mismatch')
+ const currentTurn=await definition(db,turn),currentBundle=await definition(db,bundle)
+ if(!currentTurn.body.includes(explicitDelivery('raw'))||!currentTurn.body.includes(reviewPayment('raw'))||!currentTurn.body.includes(greetingTypo('raw'))||!currentBundle.body.includes(captionDocument('p.text')))throw Error('Sara payment proof continuation route drift')
+}
+
+export async function verifySaraPaymentProofContinuation(db){
+ await verifySaraPaymentProofContext(db)
+ for(const [signature,body] of continuationBodies)if((await definition(db,signature)).body!==body)throw Error('Sara payment proof continuation missing')
+ return true
+}
+
+export async function upgradeSaraPaymentProofContinuation(db){
+ await verifySaraPaymentProofContext(db)
+ const installed=await definition(db,paymentRequest+'(text)')
+ if(installed.body===continuationRequestBody)return verifySaraPaymentProofContinuation(db)
+ for(const [signature,body] of continuationBodies){
+  const prior=await definition(db,signature),legacy=definitions.find(item=>item[0]===signature)[4]
+  if(prior.body!==legacy||prior.ddl.split(prior.body).length!==2)throw Error('Sara payment proof continuation baseline drift: '+signature)
+  await db.query(replace(prior.ddl,prior.body,body))
+  const next=await definition(db,signature)
+  if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara payment proof continuation authority drift: '+signature)
+ }
+ for(const [signature,transform] of continuationPatches){
+  const prior=await definition(db,signature),body=transform(prior.body)
+  if(prior.body===body||prior.ddl.split(prior.body).length!==2||prior.authority.config!=='{search_path=pg_catalog}')throw Error('Sara payment proof continuation baseline drift: '+signature)
+  await db.query(replace(prior.ddl,prior.body,body))
+  const next=await definition(db,signature)
+  if(next.body!==body||JSON.stringify(next.authority)!==JSON.stringify(prior.authority))throw Error('Sara payment proof continuation authority drift: '+signature)
+  await updateManifest(db,signature,prior.body,body)
+ }
+ return verifySaraPaymentProofContinuation(db)
 }
 
 /** Run inside the existing owner-locked release transaction. Every modified

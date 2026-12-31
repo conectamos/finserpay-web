@@ -2,7 +2,7 @@ import {createHash,createHmac,timingSafeEqual,X509Certificate} from 'node:crypto
 import type {PoolConfig} from 'pg'
 import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDecision,type Provider,type LiveSource,type NativeRow,type ResidentObservationOutcome} from './executor'
 import {createNativeHolderCreditSource} from './credit-context-native'
-import {collectionsAccountSummary} from './account-summary'
+import {collectionsAccountSummary,collectionsUnavailableCertificateReply} from './account-summary'
 import {createPaymentProofReader,paymentProofSummary,readTypedPaymentClaim,type PaymentOcr,type PaymentProofDownload} from './payment-proof'
 import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry} from './public-copy'
 import {createResidentHealth,type ResidentHealthSnapshot} from './resident-health'
@@ -377,7 +377,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
               prepared.push({...row,reply_text:reply,source_digest:credit.nativeDigest})
               continue
             }
-            prepared.push({...row,action_kind:'handoff',reply_text:'Voy a solicitar que un asesor revise tu documento y te ayude.',source_digest:credit.nativeDigest});continue
+            prepared.push({...row,reply_text:collectionsUnavailableCertificateReply(credit.context.source.creditos,credit.contactAccess),source_digest:credit.nativeDigest});continue
           }
           if(extensions&&!financialCycle?.extensionScanUnavailable&&credit.canExtend&&credit.supportTopic===null){
             const reply=await extension(owner,row.inbound_id,false,holder,credit)

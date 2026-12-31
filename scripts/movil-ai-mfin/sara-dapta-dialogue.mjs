@@ -177,7 +177,10 @@ const settleBody=`
  END
 `
 
-const presentationBody=`
+// Frozen source of the installed V2 presentation function before the
+// same-conversation repetition correction. The migration must verify this
+// exact body and the existing authority before replacing it.
+export const saraDaptaDialogueLegacyPresentationBody=`
  DECLARE t record;o record;a record;rendered text;facts text;loc uuid;canonical_digest text;
  BEGIN
   IF (${mode}) IS DISTINCT FROM true OR NOT EXISTS(SELECT FROM ${live}.authorized(s,rev,proof)) THEN RETURN; END IF;
@@ -232,6 +235,46 @@ const presentationBody=`
   RETURN QUERY SELECT rendered;
  END
 `
+
+const normalizedLead=value=>`translate(btrim(regexp_replace(${value},'[^abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZáéíóúüñÁÉÍÓÚÜÑ]+',' ','g')),'ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚÜÑ','abcdefghijklmnopqrstuvwxyzáéíóúüñ')`
+const previousLead=normalizedLead("split_part(previous_visible,E'\n\n',1)")
+const repetitionCheck=`
+ lead_text:=a.lead;
+ IF ${style}(lead_text,160,a.native_stage,false) THEN
+  -- Only the immediately preceding outbound in this very conversation may
+  -- suppress a lead. It must be an accepted, signed Sara message written by
+  -- the same technical actor, recipient and institutional channel.
+  SELECT coalesce(prior."presentationText",prior.text) INTO previous_visible
+  FROM public."AttentionMessage" origin
+  JOIN LATERAL (SELECT m.* FROM public."AttentionMessage" m
+   WHERE m."conversationId"=origin."conversationId" AND m.direction='outbound'
+    AND (m."sentAt",m.id)<(origin."sentAt",origin.id)
+   ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1) prior ON true
+  JOIN public."AttentionMetaOutbox" sent ON sent."messageId"=prior.id
+   AND sent."conversationId"=t.conversation_id AND sent."actorKey"='SYSTEM_MOVIL' AND sent."userId" IS NULL
+   AND sent."authorName"='Sara · MOVIL AI' AND sent."contactId"=o."contactId"
+   AND sent."phoneNumberId"=o."phoneNumberId" AND sent."wabaId"=o."wabaId"
+   AND sent.status IN ('accepted','sent','delivered','read') AND sent.text=prior.text
+   AND sent."presentationText" IS NOT DISTINCT FROM prior."presentationText" AND sent.wamid=prior."metaWamid"
+  WHERE origin.id=t.inbound_id AND origin."conversationId"=t.conversation_id AND origin.direction='inbound'
+   AND prior.author='Sara · MOVIL AI' AND prior."metaPhoneNumberId"=o."phoneNumberId"
+   AND prior."metaWamid"~'^wamid\\.[A-Za-z0-9_+/=.-]+$' AND prior."externalId"='meta:'||prior."metaWamid";
+  IF previous_visible IS NOT NULL AND ${previousLead}=${normalizedLead('lead_text')} THEN
+   -- Financial and identity answers keep their verified native content.
+   -- The social-only path may instead use a bounded approved courtesy.
+   lead_text:=CASE WHEN t.action_kind=a.native_kind AND t.action_kind='greeting' THEN '¡Hola! ¿Cómo puedo ayudarte?'
+    WHEN t.action_kind=a.native_kind AND t.action_kind='thanks' THEN 'Con gusto. Estoy aquí para ayudarte.'
+    WHEN t.action_kind='clarification' AND a.native_kind='clarification' AND a.native_stage='general' AND a.legacy_route
+      THEN 'Cuéntame, ¿qué necesitas revisar?' ELSE NULL END;
+   IF lead_text IS NOT NULL AND ${previousLead}=${normalizedLead('lead_text')}
+    THEN lead_text:='Con gusto te ayudo.'; END IF;
+  END IF;
+ END IF;
+`
+const presentationBody=replaceExact(replaceExact(
+ saraDaptaDialogueLegacyPresentationBody.replaceAll('a.lead','lead_text'),
+ 'canonical_digest text;','canonical_digest text;lead_text text;previous_visible text;'),
+ '  rendered:=o.text;','  rendered:=o.text;'+repetitionCheck)
 
 const materializeBody=`
  BEGIN
@@ -288,7 +331,7 @@ async function installed(db){
  return row
 }
 
-export async function verifySaraDaptaDialogue(db,{access='either'}={}){
+async function verifyDialogueSchema(db,{access='either',expectedPresentation=presentationBody}={}){
  if(!['active','dormant','either'].includes(access))throw Error('Invalid Sara dialogue verification access')
  const present=await installed(db)
  if(!present.table_present||present.functions_present!==definitions.length||!present.trigger_present)throw Error('Sara dialogue schema is incomplete')
@@ -320,7 +363,7 @@ export async function verifySaraDaptaDialogue(db,{access='either'}={}){
    NOT has_function_privilege('movil_collections_identity_reader',p.oid,'EXECUTE') AND NOT has_function_privilege('movil_collections_control_writer',p.oid,'EXECUTE') AS other_private
    FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1)`,[signature,worker])
   const returnsSet=returns.startsWith('TABLE('),returnType=returnsSet?(signature===presentation?'text':'record'):returns
-  if(!row?.owned||row.body!==body||row.definer!==definer||row.volatility!==volatility[0].toLowerCase()||row.config!=='{search_path=pg_catalog}'||row.return_type!==returnType||row.returns_set!==returnsSet||row.language!==language||!row.exact||!row.other_private||!grant&&row.worker)throw Error('Sara dialogue function or authority drift')
+  if(!row?.owned||row.body!==(signature===presentation?expectedPresentation:body)||row.definer!==definer||row.volatility!==volatility[0].toLowerCase()||row.config!=='{search_path=pg_catalog}'||row.return_type!==returnType||row.returns_set!==returnsSet||row.language!==language||!row.exact||!row.other_private||!grant&&row.worker)throw Error('Sara dialogue function or authority drift')
   if(grant&&row.worker)active++
  }
  if(active!==0&&active!==saraDaptaDialogueWorkerSignatures.length||access==='active'&&active!==saraDaptaDialogueWorkerSignatures.length||access==='dormant'&&active!==0)throw Error('Sara dialogue grants drift')
@@ -329,6 +372,23 @@ export async function verifySaraDaptaDialogue(db,{access='either'}={}){
   FROM pg_trigger t WHERE t.tgrelid='public."AttentionMetaOutbox"'::regclass AND t.tgname='sara_dialogue_materialize' AND NOT t.tgisinternal`,[materialize+'()'])
  if(!trigger?.function_matches||!trigger.enabled||!trigger.after_update||!trigger.exact_column)throw Error('Sara dialogue delivery projection drift')
  return true
+}
+
+export async function verifySaraDaptaDialogue(db,{access='either'}={}){
+ return verifyDialogueSchema(db,{access})
+}
+
+/** Narrow exact-body migration. The same table, function signature, grants,
+ * canonical financial text and materialization proof remain in force. */
+export async function upgradeSaraDaptaDialoguePresentation(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[presentation])
+ if(row?.body===presentationBody)return verifySaraDaptaDialogue(db)
+ if(row?.body!==saraDaptaDialogueLegacyPresentationBody)throw Error('Sara dialogue presentation baseline drift')
+ await verifyDialogueSchema(db,{expectedPresentation:saraDaptaDialogueLegacyPresentationBody})
+ const [,args,returns,language,volatility,definer,body]=definitions.find(definition=>definition[0]===presentation)
+ const name=presentation.slice(0,presentation.indexOf('('))
+ await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ return verifySaraDaptaDialogue(db)
 }
 
 export async function installSaraDaptaDialogue(db){

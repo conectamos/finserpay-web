@@ -9,6 +9,15 @@ const spanishDate=(date:string)=>dates.format(new Date(date+'T00:00:00Z'))
 const remaining=(count:number)=>count===0?'No tienes cuotas pendientes':count===1?'Te queda 1 cuota pendiente':`Te quedan ${count} cuotas pendientes`
 const creditStatus=(item:CreditProjection)=>item.estado==='MORA'?'en mora':item.estado==='PAGADO'?'pagado':'al día'
 
+export function collectionsUnavailableCertificateReply(credits:CreditProjection[],access:ContactAccess){
+  if(credits.length!==1)return '¿De cuál de tus créditos necesitas el paz y salvo?'
+  const credit=credits[0]
+  if(credit.saldoPendiente>0)return 'Tu crédito todavía tiene saldo pendiente. El paz y salvo estará disponible cuando el pago total quede aplicado. Si ya pagaste, puedo ayudarte a verificarlo.'
+  if(!credit.pazYSalvoElegible)return 'Aún no aparece disponible el paz y salvo. Si ya pagaste la totalidad, puedo revisar si el pago fue aplicado.'
+  if(access!=='primary')return 'Tu crédito figura pagado. Puedes consultar tu paz y salvo en https://finserpay.com/clientes.'
+  return 'Tu crédito figura pagado. En este momento no pude preparar el paz y salvo. Vuelve a pedírmelo en unos minutos.'
+}
+
 function datedAmounts(entries:{fecha:string;valor:number}[],heading=''){
   const rows=entries.map(({fecha,valor})=>fecha.split('-').reverse().join('/')+' · '+cop.format(valor))
   const all=[heading,...rows].filter(Boolean).join('\n')
@@ -33,7 +42,27 @@ function deviceStatus(item:CreditProjection){
   return 'El registro de FINSER PAY no permite confirmar el estado de bloqueo.'
 }
 
-function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'|'payment-status'>):string|null{
+function describeHypotheticalPayment(item:CreditProjection){
+  const quote=item.hypotheticalPayment
+  if(!quote)return 'Claro, ¿cuánto deseas abonar?'
+  const amount=cop.format(quote.amount)
+  switch(quote.outcome){
+    case 'already-paid':return 'Tu crédito ya está pagado.'
+    case 'exceeds-balance':return `Ese abono supera tu saldo pendiente de ${cop.format(item.saldoPendiente)}.`
+    case 'equals-capital':return `Ese importe coincide con el valor para liquidar hoy. Puedes elegir «Liquidar crédito» en https://finserpay.com/clientes.`
+    case 'exceeds-capital':return 'Ese abono supera el capital pendiente disponible para liquidar. Es mejor confirmar el valor antes de pagarlo.'
+    case 'unavailable':return quote.kind==='capital'?'Por ahora no pude calcular ese abono a capital. Puedo estimar cuánto te quedaría pagando las cuotas.':'Por ahora no pude calcular ese abono. Puedes consultar tu crédito en https://finserpay.com/clientes.'
+    case 'capital-estimate':return `Si los ${amount} se aplicaran íntegramente a capital, quedarían ${cop.format(quote.remainingCapital)} de capital. Es una estimación. El saldo final se confirma al aplicar el pago.`
+    case 'ordinary-estimate': {
+      const estimate=`Si abonas ${amount} a tus cuotas, te quedarían ${cop.format(quote.remainingBalance)} en cuotas.`
+      const payoff=quote.estimatedPayoff===null?'':` La liquidación estimada después del abono sería de ${cop.format(quote.estimatedPayoff)}.`
+      const clarify=quote.kind==='unspecified'?' ¿Te refieres a pagar cuotas o a abonar directamente a capital?':''
+      return estimate+payoff+clarify
+    }
+  }
+}
+
+function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'|'payment-status'|'hypothetical-payment'>):string|null{
   switch(topic){
     case 'installment-count': {
       const count=remaining(item.cuotasPendientes)+'.'
@@ -72,6 +101,10 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
   if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
   if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null
   if(topic==='payment-status')return paymentProofSummary(records,null,'general')
+  if(topic==='hypothetical-payment'){
+    if(records.length!==1)return 'Tienes varios créditos. ¿En cuál quieres simular el abono?'
+    return describeHypotheticalPayment(records[0])
+  }
   if(topic==='payment-history'){
     // Only dates and values, including when the same holder has several credits.
     const entries:{fecha:string;valor:number}[]=[]

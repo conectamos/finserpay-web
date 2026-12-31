@@ -131,6 +131,16 @@ test("Sara's payment proof migration and Spanish local OCR are included in the r
   assert.match(dockerfile,/RUN node --experimental-strip-types \.\/tests\/sara-payment-proof-ocr-smoke\.mjs/);
 });
 
+test("Sara's verified conversational continuation is packaged for the exact release", () => {
+  const dockerfile = readFileSync(new URL("Dockerfile", root), "utf8");
+  for(const file of ["sara-hypothetical-payment.mjs","sara-historical-session-extension.mjs"]){
+    assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/"+file), true);
+  }
+  const predeploy = readFileSync(new URL("scripts/railway-predeploy.mjs", root), "utf8");
+  assert.ok(predeploy.indexOf("FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT") < predeploy.indexOf("FINSER_COLLECTIONS_RESIDENT_SUPERVISION_RELEASE_COMMIT"));
+  assert.match(predeploy, /contextualAbonoCommit===process\.env\.RAILWAY_GIT_COMMIT_SHA/);
+});
+
 test("packaging checks resolve multi-source COPY destinations without accepting the wrong folder", () => {
   const docker = "FROM node AS runner\nCOPY --from=builder \\\n  /app/scripts/first.mjs \\\n  /app/scripts/second.sql \\\n  ./scripts/\n";
   assert.equal(runnerBuilderCopies(docker).length, 2);

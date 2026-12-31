@@ -1,6 +1,7 @@
 import {createHmac} from 'node:crypto'
 import type {OwnerContext} from './executor'
 import type {PaymentProofDescriptor} from './payment-proof'
+import {parseHypotheticalPayment,projectHypotheticalPayment,type HypotheticalPayment,type HypotheticalPaymentProjection} from './hypothetical-payment'
 
 type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;abonos:Array<{valor:number;fechaAbono:string}>;today:Date;settled:boolean}
 type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean;fechaVencimiento?:string}>}
@@ -9,8 +10,8 @@ export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:u
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
 type AppliedPayment={fecha:string;valor:number}
 type DeviceLock={mora:boolean|null;robo:boolean|null}
-export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'
-const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','payment-status','balance','status','credit-list','device-lock']
+export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'|'hypothetical-payment'
+const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','payment-status','balance','status','credit-list','device-lock','hypothetical-payment']
 function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
   return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
 }
@@ -18,6 +19,7 @@ export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valo
   planPendiente?:AppliedPayment[]
   historialAbonos?:AppliedPayment[]
   pagosVerificables?:AppliedPayment[]
+  hypotheticalPayment?:HypotheticalPaymentProjection
 }
 export type ContactAccess='primary'|'additional'|'session'
 type Context={status:'ready';contactAccess:ContactAccess;canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;paymentProof?:PaymentProofDescriptor;paymentClaimText?:string;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
@@ -59,7 +61,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   // projection. Keep it out of serialized replies, prompts and CRM events.
   const extensionSessions=new WeakMap<Context,string>()
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
-  function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean,topic:BalanceSupportTopic|null):CreditProjection|null{
+  function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean,topic:BalanceSupportTopic|null,hypotheticalPayment:HypotheticalPayment|null):CreditProjection|null{
     const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
     const historicalImport=!!value&&typeof value==='object'&&'historicalImport' in value
     if(historicalImport){
@@ -113,11 +115,13 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       plan.saldoPendiente>0&&(!proxima||!money(proxima.saldoPendiente)||!dateOnly(proxima.fechaVencimiento)))return null
     const valorAPagar=plan.estadoPago==='MORA'?saldoVencido:proxima?.saldoPendiente??0
     let capitalLiquidacion:number|null=null
+    let payoffTerms:PayoffTerms|null=null
     if(fields.includes('payoffTerms')){
       const terms=value.payoffTerms
       if(!exact(terms,['saldoBaseFinanciado','valorInteres','valorFianza'])||
         !money(terms.saldoBaseFinanciado)||!money(terms.valorInteres)||!money(terms.valorFianza))return null
-      const quote=input.canonical.payoff({...planInput,saldoBaseFinanciado:terms.saldoBaseFinanciado,valorInteres:terms.valorInteres,valorFianza:terms.valorFianza})
+      payoffTerms={saldoBaseFinanciado:terms.saldoBaseFinanciado,valorInteres:terms.valorInteres,valorFianza:terms.valorFianza}
+      const quote=input.canonical.payoff({...planInput,...payoffTerms})
       if(quote.eligible){
         if(!money(quote.capitalPendiente)||quote.capitalPendiente<=0||quote.saldoObligacion!==plan.saldoPendiente||quote.capitalPendiente>quote.saldoObligacion)return null
         capitalLiquidacion=quote.capitalPendiente
@@ -126,7 +130,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
     // Project date and amount only for the requested, authorized answer.
     // Never recalculate a date from the customer’s usual collection cycle.
     const pendientes=plan.installments.filter(i=>i.saldoPendiente>0)
-    const details:Pick<CreditProjection,'planPendiente'|'historialAbonos'|'pagosVerificables'>={}
+    const details:Pick<CreditProjection,'planPendiente'|'historialAbonos'|'pagosVerificables'|'hypotheticalPayment'>={}
     if(topic==='payment-history'){
       details.historialAbonos=abonos.map(p=>({fecha:dateOnly(p.fechaAbono)!,valor:p.valor})).reverse()
     }
@@ -134,6 +138,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
       details.planPendiente=pendientes.map(i=>({fecha:dateOnly(i.fechaVencimiento)!,valor:i.saldoPendiente}))
     }
     if(topic==='payment-status')details.pagosVerificables=pagosVerificables
+    if(hypotheticalPayment)details.hypotheticalPayment=projectHypotheticalPayment(hypotheticalPayment,planInput,plan,payoffTerms,capitalLiquidacion,input.canonical)
     return{...details,cuotasPendientes:pendientes.length,creditRef:opaque(owner,'credit',String(value.id)),folio:value.folio,estado:plan.estadoPago,saldoPendiente:plan.saldoPendiente,saldoVencido,
       cuotasVencidas:plan.installments.filter(i=>i.estaEnMora&&i.saldoPendiente>0).length,valorCuotaPendiente:proxima?.saldoPendiente??0,
       valorAPagar,fechaVencimiento:proxima?.fechaVencimiento??null,capitalLiquidacion,pagos,ultimoAbono,ultimosAbonos,deviceLock,pazYSalvoElegible:settledAt!==null&&plan.saldoPendiente===0}
@@ -149,14 +154,26 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
         let grantRef:string|null=null
         let sessionRef:string|null=null
+        let historicalExtension=false
         let canExtend=true
         let supportTopic:BalanceSupportTopic|null=null
+        let hypotheticalPayment:HypotheticalPayment|null=null
         let paymentProof:PaymentProofDescriptor|undefined
         let paymentClaimText:string|undefined
         if(bundle&&typeof bundle==='object'&&'supportTopic' in bundle){
           if(!isBalanceSupportTopic(bundle.supportTopic)||!nativeDigest||!('intent' in bundle)||bundle.intent!=='balance')return unavailable('support-topic')
           supportTopic=bundle.supportTopic
           fields.push('supportTopic')
+        }
+        if(bundle&&typeof bundle==='object'&&'hypotheticalPayment' in bundle){
+          hypotheticalPayment=parseHypotheticalPayment(bundle.hypotheticalPayment)
+          if(supportTopic!=='hypothetical-payment'||!nativeDigest||!hypotheticalPayment)return unavailable('hypothetical-payment')
+          fields.push('hypotheticalPayment')
+        }
+        if(bundle&&typeof bundle==='object'&&'historicalExtension' in bundle){
+          if(bundle.historicalExtension!==true||!nativeDigest||supportTopic!==null)return unavailable('historical-extension')
+          historicalExtension=true
+          fields.push('historicalExtension')
         }
         if(bundle&&typeof bundle==='object'&&'paymentProof' in bundle){
           const proof=bundle.paymentProof
@@ -198,11 +215,13 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const creditos:CreditProjection[]=[]
         if(deviceRequested&&(grantRef!==null||bundle.intent!=='balance'))return unavailable('contact-authorization')
         const historicalRead=bundle.credits.some(value=>!!value&&typeof value==='object'&&'historicalImport' in value)
+        if(historicalExtension&&(!historicalRead||bundle.credits.length!==1||bundle.intent!=='balance'||!canExtend||grantRef!==null||sessionRef===null))
+          return unavailable('historical-extension')
         if(historicalRead){
-          if(!supportTopic||deviceRequested||bundle.intent!=='balance')return unavailable('support-topic')
-          canExtend=false
+          if((!supportTopic&&!historicalExtension)||deviceRequested||bundle.intent!=='balance')return unavailable('support-topic')
+          canExtend=historicalExtension
         }
-        for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance',deviceRequested,supportTopic);if(!item)return unavailable('payment-plan');creditos.push(item)}
+        for(const native of bundle.credits){const item=credit(owner,native,at,bundle.intent==='balance',deviceRequested,supportTopic,bundle.credits.length===1?hypotheticalPayment:null);if(!item)return unavailable('payment-plan');creditos.push(item)}
         if(new Set(creditos.map(item=>item.creditRef)).size!==creditos.length||new Set(creditos.map(item=>item.folio)).size!==creditos.length)return unavailable('ambiguous-plan')
         const conversationRef=opaque(owner,'conversation',bundle.conversationId),inboundRef=opaque(owner,'inbound',inboundId)
         const holderRef=opaque(owner,'verified-holder',creditos.map(item=>item.creditRef).sort().join(':'))

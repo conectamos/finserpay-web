@@ -347,15 +347,18 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
    FROM movil_collections_live.candidate($1,$2,$3,$4::uuid) k JOIN "AttentionConversation" c ON c.id=k.conversation_id
    WHERE k.action_kind='balance' FOR UPDATE OF c`,...args)
   if(!c)return null
-  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean}[]>(`WITH verified AS MATERIALIZED (
+  const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean;historicalExtension:boolean}[]>(`WITH verified AS MATERIALIZED (
     SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) b
    ), current_request AS (SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
     WHERE h."conversationId"=m."conversationId" AND h.direction='inbound' AND h."metaPhoneNumberId"=m."metaPhoneNumberId"
       AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
-    (b->'credits'->0->>'id')::int "creditId",b->>'alternateGrantRef' AS "grantRef",m."sentAt" sent FROM verified
+    (b->'credits'->0->>'id')::int "creditId",b->>'alternateGrantRef' AS "grantRef",m."sentAt" sent,
+    coalesce(b->'historicalExtension'='true'::jsonb,false) AS "historicalExtension" FROM verified
    JOIN "AttentionMessage" m ON m.id=$4::uuid WHERE b->>'intent'='balance' AND jsonb_array_length(b->'credits')=1
    AND (b->>'conversationId')::uuid=$5::uuid AND m."conversationId"=$5::uuid AND (b->>'inboundId')::uuid=m.id
-   AND (b->>'version')::integer=$6::integer AND NOT (b ? 'supportTopic') AND NOT ((b->'credits'->0) ? 'historicalImport')
+   AND (b->>'version')::integer=$6::integer AND NOT (b ? 'supportTopic')
+   AND CASE WHEN (b->'credits'->0) ? 'historicalImport' THEN b->'credits'->0->'historicalImport'='true'::jsonb
+     AND b->'historicalExtension'='true'::jsonb AND $7::uuid IS NOT NULL AND NOT (b ? 'alternateGrantRef') ELSE NOT (b ? 'historicalExtension') END
    AND CASE WHEN $7::uuid IS NOT NULL THEN
       b->>'holderYearSessionRef'=$7::uuid::text AND b->'holderYearExtension'='true'::jsonb
       AND NOT (b ? 'alternateGrantRef' OR b ? 'alternateCanExtend')
@@ -383,6 +386,15 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
   const access:SaraExtensionAccess|undefined=sessionRef?{kind:'session',owner,inbound,sessionRef}:turn.grantRef?{kind:'additional',grantRef:turn.grantRef}:undefined
   const credit=await extensionCredit(db,c,turn.creditId,access)
   if(!credit)return null
+  if(credit.estado.trim().toUpperCase()==='GENERADO'){
+    if(turn.historicalExtension!==true||access?.kind!=='session')return null
+    // The credit row is already locked. Reconfirm both authoritative import
+    // markers, even if they changed between the initial identity read and lock.
+    const [provenance]=await db.$queryRawUnsafe<{verified:boolean}[]>(`SELECT coalesce("equalityService",'')='IMPORTACION_MASIVA'
+      AND coalesce("contratoSnapshot" #>> '{origen,tipo}','')='IMPORTACION_MASIVA' AS verified
+      FROM "Credito" WHERE id=$1 AND upper(trim(estado))='GENERADO' FOR SHARE`,credit.id)
+    if(provenance?.verified!==true)return null
+  }else if(turn.historicalExtension)return null
   const prior=await db.$queryRawUnsafe<OpenExtension[]>(`SELECT id,"creditoId",type,status,version,"expiresOn" FROM "CreditMoraExceptionRequest"
    WHERE "creditoId"=$1 AND status IN ('APPROVED','PENDING') AND (status='PENDING' OR "expiresOn" IS NULL OR "expiresOn">=$2::date) FOR UPDATE`,credit.id,colombiaDateKey(now()))
   const [done]=await db.$queryRawUnsafe<{expires:string}[]>(`SELECT r."expiresOn"::text expires FROM "CreditMoraExceptionRequest" r

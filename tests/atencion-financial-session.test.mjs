@@ -15,6 +15,7 @@ import {upgradeSaraIdentityLookup} from '../scripts/movil-ai-mfin/sara-identity-
 import {upgradeSaraWrittenMenu,upgradeSaraReviewQuestions} from '../scripts/movil-ai-mfin/sara-payoff-context.mjs'
 import {upgradeSaraPaymentQuestions} from '../scripts/movil-ai-mfin/sara-payment-intent-recovery.mjs'
 import {upgradeSaraPaymentLinkContext} from '../scripts/movil-ai-mfin/sara-payment-link-context.mjs'
+import {upgradeSaraHistoricalSessionExtension,verifySaraHistoricalSessionExtension} from '../scripts/movil-ai-mfin/sara-historical-session-extension.mjs'
 
 // Use the same installed SQL, restricted reader and simulated Meta lifecycle as the resident tests.
 const fixtureUrl=new URL('./sara-dapta-context-integration.test.mjs',import.meta.url).href
@@ -40,7 +41,8 @@ async function install(f){
     for(const upgrade of [birth.upgradeSaraBirthyearBindings,birth.upgradeSaraIdentifiedMenu,upgradeSaraVerificationFollowup,
       birth.upgradeSaraReadContinuity,upgradeSaraReadLogout,verifySaraLookupIndexes,upgradeSaraIdentityLookup,upgradeSaraWrittenMenu,
       upgradeSaraReviewQuestions,upgradeSaraPaymentQuestions,birth.upgradeSaraExtensionGrantPriority,birth.upgradeSaraSessionExtensions,
-      upgradeSaraPaymentLinkContext,birth.upgradeSaraBirthyearOpaqueContacts])await upgrade(f.db)
+      upgradeSaraPaymentLinkContext,birth.upgradeSaraBirthyearOpaqueContacts,upgradeSaraHistoricalSessionExtension,
+      upgradeSaraHistoricalSessionExtension,verifySaraHistoricalSessionExtension])await upgrade(f.db)
     await f.q('COMMIT')
   }catch(error){await f.q('ROLLBACK');throw error}
   await f.db.exec(`
@@ -58,8 +60,8 @@ async function install(f){
   await installAnalystMoraSchema(f.db)
 }
 
-async function authenticate(f,days,opaque){
-  const chat=await f.chat(),document='90099000'+days,creditId=970+days
+async function authenticate(f,days,opaque,historical,primary=false){
+  const chat=await f.chat(),document='90099000'+(primary?9:days),creditId=primary?979:970+days
   const amount=days===1?100:100.25
   if(opaque){
     await f.q('UPDATE public."AttentionConversation" SET phone=NULL WHERE id=$1',[chat.conversation])
@@ -68,9 +70,16 @@ async function authenticate(f,days,opaque){
   await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
     "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
     VALUES($1,$2,'ACTIVO',$3,$4,4,'QUINCENAL','2026-10-02 12:00','2026-10-02 12:00',$5,$6,'CC','1980-01-01',$3,0,0)`,
-    [creditId,days===1?'0971':'LAB-0972',amount*4,amount,'300009900'+days,document])
+    [creditId,primary?'LAB-0979':days===1?'0971':'LAB-0972',amount*4,amount,primary?chat.contact.slice(2):'300009900'+days,document])
+  if(historical)await f.q(`UPDATE public."Credito" SET estado='GENERADO',"equalityService"='IMPORTACION_MASIVA',
+    "contratoSnapshot"='{"origen":{"tipo":"IMPORTACION_MASIVA"}}' WHERE id=$1`,[creditId])
   await f.send(await chat.input('menú'),'request-document',birth.saraMenuCopy.prompt)
   const doc=await chat.input(document)
+  if(primary){
+    assert.equal(await f.advance(doc),'none')
+    await f.send(doc,'clarification',birth.saraMenuCopy.menu)
+    return {chat,creditId,sessionRef:undefined}
+  }
   assert.equal(await f.advance(doc),'offer')
   const offer=await f.send(doc,'clarification',birth.birthYearCopy.offer)
   const click=await chat.input('VALIDAR IDENTIDAD',offer)
@@ -83,14 +92,14 @@ async function authenticate(f,days,opaque){
   return {chat,creditId,sessionRef:session.session_ref}
 }
 
-test('Sara requires the exact unexpired holder session and delivered commitment for one extension per confirmed installment',{timeout:300000},async()=>{
+for(const historical of [false,true])test(historical?'Sara accepts only eligible dual-marker historical credits through the exact verified 60-day extension session':'Sara requires the exact unexpired holder session and delivered commitment for one extension per confirmed installment',{timeout:300000},async()=>{
   const f=await contextFixture()
   try{
     await install(f)
     for(const days of [1,2]){
       await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
       const opaque=days===2
-      const {chat,creditId,sessionRef}=await authenticate(f,days,opaque)
+      const {chat,creditId,sessionRef}=await authenticate(f,days,opaque,historical)
       const syncs=[]
       let commits=0
       const rows=()=>f.q(`SELECT "promiseAmount"::text AS amount,"promiseDate"::text AS promised,"expiresOn"::text AS expires
@@ -124,12 +133,14 @@ test('Sara requires the exact unexpired holder session and delivered commitment 
         const bundle=await f.bundle(id)
         assert.equal(bundle?.holderYearSessionRef,sessionRef)
         assert.equal(bundle.holderYearExtension,true)
+        assert.equal(bundle.historicalExtension,historical?true:undefined)
         assert.equal(bundle.supportTopic,undefined)
         assert.equal(bundle.alternateGrantRef,undefined)
         return f.send(id,'balance',reply,bundle.nativeDigest)
       }
       const balance=await chat.input('Fecha de pago?')
       assert.equal((await f.bundle(balance)).supportTopic,'next-payment')
+      assert.equal((await f.bundle(balance)).historicalExtension,undefined)
       assert.equal(await run(balance,true),null)
       const request=await chat.input(days===1?'EXTENSIÓN FECHA DE PAGO':'Me puede dar una prórroga ?')
       assert.equal(await run(request,true,null),null)
@@ -166,6 +177,11 @@ test('Sara requires the exact unexpired holder session and delivered commitment 
         await negative(`UPDATE public."Credito" SET "clienteDocumento"='900000001' WHERE id=$1`,[creditId])
         await negative(`UPDATE public."Credito" SET "valorCuota"=100.24 WHERE id=$1`,[creditId])
         await negative(`UPDATE public."Credito" SET "fechaPrimerPago"='2026-10-17' WHERE id=$1`,[creditId])
+        if(historical){
+          await negative(`UPDATE public."Credito" SET "equalityService"=NULL WHERE id=$1`,[creditId])
+          await negative(`UPDATE public."Credito" SET "contratoSnapshot"=NULL WHERE id=$1`,[creditId])
+          await negative(`UPDATE public."Credito" SET "fechaPrimerPago"=NULL WHERE id=$1`,[creditId])
+        }
         await negative(`UPDATE movil_collections_live.turn SET birth_extension_session=NULL WHERE inbound_id=$1`,[selection])
         await negative(`UPDATE movil_collections_identity.birth_session SET created_at=created_at-interval '61 days',
           expires_at=expires_at-interval '61 days' WHERE session_ref=$1`,[sessionRef])
@@ -188,6 +204,17 @@ test('Sara requires the exact unexpired holder session and delivered commitment 
         FROM public."AttentionAudit" WHERE "conversationId"=$1 AND action='EXTENSION_GRANTED'`,[chat.conversation])
       assert.deepEqual(audit,[{digest:createHash('sha256').update(JSON.stringify(sessionRef)).digest('hex'),grant:null}])
       assert.equal((await f.q('SELECT count(*)::int n FROM public."CreditMoraManagementEvent" WHERE "creditoId"=$1',[creditId]))[0].n,1)
+    }
+    if(historical){
+      await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+      const {chat,creditId}=await authenticate(f,1,false,true,true)
+      const balance=await chat.input('Fecha de pago?'),verified=await f.bundle(balance)
+      assert.equal(verified?.credits[0]?.historicalImport,true)
+      assert.equal(verified.historicalExtension,undefined)
+      await f.send(balance,'balance','Tu próxima cuota es de $100 y vence el 2 de octubre de 2026.',verified.nativeDigest)
+      const request=await chat.input('EXTENSIÓN FECHA DE PAGO')
+      assert.equal((await f.bundle(request))?.historicalExtension,undefined)
+      assert.deepEqual(await f.q('SELECT id FROM public."CreditMoraExceptionRequest" WHERE "creditoId"=$1',[creditId]),[])
     }
   }finally{await f.db.close()}
 })
