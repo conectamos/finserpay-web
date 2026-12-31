@@ -1,6 +1,7 @@
 import vocabulary from './dapta-context-words.json'
 import socialVocabulary from './dapta-social-words.json'
 import dialogueVocabulary from './dapta-dialogue-words.json'
+import {saraImageHandoff} from './public-copy'
 import {createSaraDaptaDialogueTransport,saraDaptaMaxCallCredits,saraDaptaMaxDailyCredits} from './sara-dapta-model'
 import type {NativeRow,OwnerContext} from './executor'
 import type {SaraDaptaContextStage} from './sara-dapta-context-model'
@@ -33,7 +34,8 @@ const enumValue=<T extends string>(values:readonly T[],value:unknown):value is T
 /** Cover every eligible Sara action before protected data is expanded in the
  * worker. Native candidate discovery remains the sole authority for a turn. */
 export const saraDaptaDialogueCandidate=(row:NativeRow)=>uuid.test(row.inbound_id)&&
-  Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&enumValue(actions,row.action_kind)
+  Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&enumValue(actions,row.action_kind)&&
+  !(row.action_kind==='handoff'&&row.reply_text===saraImageHandoff)
 
 function projectedMessages(value:unknown):Message[]|null{
   if(!Array.isArray(value)||value.length<1||value.length>10)return null

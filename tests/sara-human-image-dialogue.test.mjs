@@ -1,0 +1,116 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {readFileSync} from 'node:fs'
+import {registerHooks} from 'node:module'
+import {fileURLToPath} from 'node:url'
+import {createJiti} from 'jiti'
+import {upgradeSaraHypotheticalPayment} from '../scripts/movil-ai-mfin/sara-hypothetical-payment.mjs'
+import {upgradeSaraResumeContext} from '../scripts/movil-ai-mfin/sara-resume-context.mjs'
+import {upgradeSaraImageHandoff} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
+import {upgradeSaraImageHandoffQueue} from '../scripts/movil-ai-mfin/sara-image-handoff-queue.mjs'
+import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,verifySaraResumeDialogue,upgradeSaraResumeDialogue,upgradeSaraHumanImageDialogue,verifySaraHumanImageDialogue} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
+
+const sourcePath=new URL('./atencion-sara-hypothetical-payment.test.mjs',import.meta.url).href
+const hooks=registerHooks({load(location,options,next){
+ const loaded=next(location,options)
+ if(location!==sourcePath)return loaded
+ const source=readFileSync(new URL(location),'utf8'),registration="import test from 'node:test'"
+ assert.ok(source.startsWith(registration+'\n')||source.startsWith(registration+'\r\n'))
+ return {...loaded,source:source.replace(registration,'const test=()=>undefined')+'\nexport {contextFixture,install,owner}\n'}
+}})
+const {contextFixture,install,owner}=await import(sourcePath)
+hooks.deregister()
+const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',import.meta.url))}})
+const {createSaraDaptaDialogueModel,saraDaptaDialogueCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-dialogue-model.ts')
+const {saraImageHandoff}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraDaptaContextCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const copies=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json',import.meta.url),'utf8'))
+const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
+const line='1162059967000416',endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
+const flowUrl=endpoint+'?x-api-key=Il1GJ-'+'R'.repeat(38)
+const photo={kind:'image',mimeType:'image/jpeg',mediaId:'123456700097',sha256:Buffer.alloc(32,42).toString('base64')}
+
+test('fixed human image handoffs and confirmed human review bypass Dapta without blocking ordinary courtesy',{timeout:300000},async()=>{
+ const f=await contextFixture()
+ try{
+  await install(f)
+  await f.q('BEGIN')
+  await upgradeSaraHypotheticalPayment(f.db);await upgradeSaraResumeContext(f.db)
+  await installSaraDaptaDialogue(f.db);await grantSaraDaptaDialogueRuntime(f.db);await upgradeSaraResumeDialogue(f.db)
+  await upgradeSaraImageHandoff(f.db);await upgradeSaraImageHandoffQueue(f.db)
+  await verifySaraResumeDialogue(f.db,{access:'active'})
+  const grants=()=>f.q(`SELECT p.oid::regprocedure::text AS signature FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname LIKE 'movil_%' AND has_schema_privilege('movil_collections_live_worker',n.oid,'USAGE')
+     AND has_function_privilege('movil_collections_live_worker',p.oid,'EXECUTE') ORDER BY 1`)
+  const priorGrants=await grants()
+  await upgradeSaraHumanImageDialogue(f.db);await upgradeSaraHumanImageDialogue(f.db)
+  await f.q('COMMIT')
+  await verifySaraHumanImageDialogue(f.db,{access:'active'})
+  await verifySaraDaptaDialogue(f.db,{access:'active'})
+  await verifySaraResumeDialogue(f.db,{access:'active'})
+  assert.deepEqual(await grants(),priorGrants)
+  await f.q("SELECT set_config('finser.sara_dialogue_mode','v2',false)")
+  await f.q("UPDATE movil_collections_live.control SET paused_at=clock_timestamp()-interval '4 hours' WHERE scope_ref=$1",[owner.scopeRef])
+  await f.q("UPDATE movil_collections_live.scope SET paused_at=clock_timestamp()-interval '4 hours' WHERE scope_ref=$1",[owner.scopeRef])
+  await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  const before=await f.protectedCounts(),budget=await f.spend()
+  let providerCalls=0,modelQueries=0
+  const model=createSaraDaptaDialogueModel({enabled:true,flowUrl,dailyCredits:100,
+   query:(_operation,sql,params)=>{modelQueries++;return f.worker(sql,params)},fetchImpl:async(_url,init)=>{
+    providerCalls++
+    const body=JSON.parse(JSON.parse(init.body).payload)
+    assert.deepEqual(body.messages,[{role:'user',text:'gracias'}])
+    return new Response(JSON.stringify({result:{version:2,intent:'thanks',lead:null,closing:null}}),{headers:{'content-type':'application/json'}})
+   }})
+  async function picture(chat,caption){
+   const id=await chat.input(caption)
+   await f.q('UPDATE public."AttentionMessage" SET attachment=$1::jsonb WHERE id=$2',[JSON.stringify(photo),id])
+   return id
+  }
+  async function noAdmission(id,row){
+   assert.deepEqual(await f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_admit($1,$2,$3,$4,$5,100)',[...args,id,row.conversation_version]),[])
+   assert.equal(await model.prepare(owner,row),false)
+  }
+  async function fixedHandoff(id){
+   const row=await f.candidate(id)
+   assert.equal(row?.action_kind,'handoff');assert.equal(row.reply_text,saraImageHandoff)
+   assert.equal(saraDaptaDialogueCandidate(row),false,'fixed image copy bypasses the Dapta scheduler')
+   assert.equal(saraDaptaContextCandidate(row),false)
+   assert.equal(await f.bundle(id),null)
+   const previousQueries=modelQueries
+   await noAdmission(id,row)
+   assert.equal(modelQueries,previousQueries,'the model does not even query admission for fixed handoffs')
+  }
+  const fresh=await f.chat()
+  await fixedHandoff(await picture(fresh,'Pago total del celular 1234567890'))
+  const superseded=await f.chat()
+  await picture(superseded,'Comprobante de pago')
+  await fixedHandoff(await superseded.input('Sí es el comprobante de pago'))
+
+  const reviewed=await f.chat(),reviewedPhoto=await picture(reviewed,'Comprobante de pago')
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '2 hours 31 minutes' WHERE id=$1`,[reviewedPhoto])
+  const human=randomUUID(),wamid='wamid.'+human
+  await f.q(`INSERT INTO public."AttentionMessage"(id,"conversationId","externalId",direction,"metaPhoneNumberId","metaWamid",text,author,"deliveryStatus",attachment,"sentAt")
+    VALUES($1,$2,'meta:'||$3,'outbound',$4,$3,'','WhatsApp Business','delivered',$5::jsonb,clock_timestamp()-interval '11 minutes')`,
+   [human,reviewed.conversation,wamid,line,JSON.stringify({kind:'sticker',mimeType:'image/webp',mediaId:'123456700098'})])
+  const ack=await reviewed.input('ok')
+  await f.q(`UPDATE public."AttentionMessage" SET "sentAt"=clock_timestamp()-interval '10 minutes 1 second' WHERE id=$1`,[ack])
+  await f.q(`UPDATE public."AttentionConversation" SET "metaLastInboundAt"=(SELECT "sentAt" FROM public."AttentionMessage" WHERE id=$1) WHERE id=$2`,[ack,reviewed.conversation])
+  await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  const [classified]=await f.q('SELECT movil_collections_identity.sara_image_handoff_route($1,$2,$3,$4) AS route',[...args,ack])
+  assert.equal(classified.route,'reviewed-ack')
+  const ackRow=await f.candidate(ack)
+  assert.equal(ackRow?.action_kind,'thanks');assert.equal(ackRow.reply_text,copies.general.thanks)
+  await noAdmission(ack,ackRow)
+  assert.equal(providerCalls,0);assert.equal(await f.spend(),budget)
+
+  const courtesy=await f.chat(),thanks=await courtesy.input('Gracias'),normal=await f.candidate(thanks)
+  assert.equal(normal?.action_kind,'thanks')
+  assert.equal(normal.reply_text,copies.general.thanks)
+  assert.equal(saraDaptaDialogueCandidate(normal),true,'ordinary courtesy with the same copy is still eligible')
+  assert.equal(await model.prepare(owner,normal),true)
+  assert.equal(providerCalls,1);assert.equal(await f.spend(),budget+10)
+  assert.deepEqual(await f.protectedCounts(),before)
+ }finally{await f.db.close()}
+})

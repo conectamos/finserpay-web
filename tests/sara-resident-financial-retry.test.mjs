@@ -12,7 +12,7 @@ const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/mov
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
 const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
-const {saraReadDelayed}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraReadDelayed,saraImageHandoff}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8'),ca=new X509Certificate(pem)
 const now=new Date(Date.parse(ca.validFrom)+10000)
 const worker='movil_collections_live_worker',reader='movil_collections_identity_reader'
@@ -33,20 +33,24 @@ const settings={
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true'
 }
 
-function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true}={}){
+function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false}={}){
   let cycle=0,version=3,status=null,reserved=null
   const events=[],posts=[],reservations=[]
-  const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:'balance',reply_text:'',
+  const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:paymentMode==='handoff'?'handoff':'balance',reply_text:paymentMode==='handoff'?saraImageHandoff:'',
     inbound_at:new Date(now.getTime()-1000),observed_at:new Date(now.getTime()-500),valid_until:new Date(now.getTime()+60000),proof_ref:'LAB-PROOF-0001'})
   const bundle=()=>({conversationId:id(2),inboundId:id(1),version,receivedAt:row().inbound_at.toISOString(),proofRef:row().proof_ref,
     ownerObservedAt:row().observed_at.toISOString(),validUntil:row().valid_until.toISOString(),intent:'balance',
-    ...(unclassifiedPrimary?{}:{supportTopic:'payoff',holderYearSessionRef:id(66)}),
+    ...(unclassifiedPrimary?{}:{supportTopic:paymentMode==='stale-photo'||paymentMode==='typed'?'payment-status':'payoff',holderYearSessionRef:id(66)}),
+    ...(paymentMode==='stale-photo'?{paymentProof:{mediaId:'12345678900',mimeType:'image/jpeg',sha256:null}}:{}),
+    ...(paymentMode==='typed'?{paymentClaimText:'Validar el pago del 08/01/2025 por $100.000'}:{}),
     credits:[{id:1,folio:'LAB-HISTORICAL',estado:unclassifiedPrimary?'ACTIVO':'GENERADO',...(!unclassifiedPrimary?{historicalImport:true}:{}),
       montoCredito:300000,valorCuota:100000,plazoMeses:3,frecuenciaPago:'QUINCENAL',fechaPrimerPago:due,fechaProximoPago:due,
-      pazYSalvoEmitidoAt:null,planCapitalVigente:null,abonos:[],payoffTerms:{saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}}]})
+      pazYSalvoEmitidoAt:null,planCapitalVigente:null,abonos:paymentMode==='typed'?[{id:1,valor:100000,fechaAbono:'2025-01-08',fechaEfectivaPagoVerificada:true}]:[],
+      payoffTerms:{saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}}]})
   const runtime=createCollectionsLiveRuntime({...settings,[live+'SARA_EXTENSIONS_ENABLED']:extensions?'true':'false',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:birthyear?'true':'false'},()=>({
-    async verifyConnection(){events.push({cycle,kind:'provider-verify'})},
-    async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.lab.financial',recipient:input.recipient}}
+    async verifyConnection(){events.push({cycle,kind:'provider-verify'});if(providerOffline)throw Error('Synthetic unavailable Meta connection')},
+    async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.lab.financial',recipient:input.recipient}},
+    async downloadMedia(){events.push({cycle,kind:'image-download'});assert.fail('Sara must not download an inbound image.')}
   }),cfg=>({async connect(){
     const role=cfg.user??worker
     return {async query(sql,params=[]){
@@ -76,18 +80,50 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
         return {rows:[{result:'reserved',outbox_id:id(5),lease_token:id(6),contact_key:'573000000001',inbound_at:row().inbound_at,inbound_wamid:'wamid.lab.inbound',reply_text:reserved.reply}]}
       }
       if(sql.startsWith('SELECT movil_collections_live.start_send'))return {rows:[{started:true}]}
-      if(sql.startsWith('SELECT movil_collections_live.finish_send')){status='accepted';return {rows:[{state:status}]}}
+      if(sql.startsWith('SELECT movil_collections_live.finish_send')){status=params[5]?'accepted':'failed';return {rows:[{state:status}]}}
       if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:reserved&&status?[{inbound_id:id(1),conversation_id:id(2),outbox_id:id(5),expected_version:version,received_at:row().inbound_at,
-        action_kind:reserved.kind,status,occurred_at:now,human_queued:false}]:[]}
+        action_kind:reserved.kind,status,occurred_at:now,human_queued:reserved.kind==='handoff'}]:[]}
       if(['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
       assert.fail('Unexpected native operation')
     },release(){}}
-  }}),()=>now)
+  }}),()=>now,undefined,async()=>{events.push({cycle,kind:'image-ocr'});assert.fail('Sara must not OCR an inbound image.')})
   return {runtime,events,posts,reservations,bundle,async tick(){cycle++;return runtime.tick()}}
 }
 
 const signed=copy=>'*Sara · FINSER PAY:*\n'+copy
 const empty={observed:0,accepted:0,held:0},sent={observed:1,accepted:1,held:0}
+
+test('image handoff reserves the human review before transport and never queries or analyzes the image',async()=>{
+  const f=lab({paymentMode:'handoff'})
+  assert.deepEqual(await f.tick(),sent)
+  assert.deepEqual(f.posts,[signed(saraImageHandoff)])
+  assert.deepEqual(f.reservations,[{kind:'handoff',reply:saraImageHandoff,digest:null,documentDigest:null}])
+  assert.equal(f.events.some(event=>event.kind==='holder-read'||event.kind==='image-download'||event.kind==='image-ocr'),false)
+  assert.ok(f.events.findIndex(event=>event.kind==='reserve')<f.events.findIndex(event=>event.kind==='provider-verify'))
+  assert.deepEqual(await f.tick(),empty)
+  const offline=lab({paymentMode:'handoff',providerOffline:true})
+  assert.deepEqual(await offline.tick(),{observed:1,accepted:0,held:1})
+  assert.deepEqual(offline.posts,[])
+  assert.deepEqual(offline.reservations,[{kind:'handoff',reply:saraImageHandoff,digest:null,documentDigest:null}])
+  assert.ok(offline.events.findIndex(event=>event.kind==='reserve')<offline.events.findIndex(event=>event.kind==='provider-verify'))
+  assert.deepEqual(await offline.tick(),empty)
+})
+
+test('a stale image descriptor is held without download, OCR or financial reply; typed payment queries still use the confirmed ledger',async t=>{
+  t.mock.method(console,'warn',()=>{})
+  const stale=lab({paymentMode:'stale-photo'})
+  assert.deepEqual(await stale.tick(),empty)
+  assert.equal(stale.runtime.observationHealth().pendingCount,1)
+  assert.deepEqual(stale.reservations,[])
+  assert.deepEqual(stale.posts,[])
+  assert.equal(stale.events.some(event=>event.kind==='image-download'||event.kind==='image-ocr'||event.kind==='provider-verify'),false)
+  const typed=lab({paymentMode:'typed'})
+  assert.deepEqual(await typed.tick(),sent)
+  assert.match(typed.posts[0],/En FINSER PAY encontré un pago registrado/)
+  assert.equal(typed.reservations[0].digest,sourceDigest)
+  assert.equal(typed.events.some(event=>event.kind==='image-download'||event.kind==='image-ocr'),false)
+})
+
 async function expectedPayoff(bundle){
   const source=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:async()=>({...bundle,nativeDigest:sourceDigest})},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,4),clock:()=>now})
   const result=await source.read(owner,id(1),'LAB-HISTORICAL-01')

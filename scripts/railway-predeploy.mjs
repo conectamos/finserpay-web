@@ -16,6 +16,14 @@ if(resumeContextCommit&&resumeContextCommit===process.env.RAILWAY_GIT_COMMIT_SHA
   process.exit(0);
 }
 
+// Hand over incoming WhatsApp images through the existing human review queue.
+const imageHandoffCommit=process.env.FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT;
+if(imageHandoffCommit&&imageHandoffCommit===process.env.RAILWAY_GIT_COMMIT_SHA){
+  const {upgradeSaraImageHandoffRelease}=await import('./movil-ai-mfin/install-collections-live.mjs');
+  await upgradeSaraImageHandoffRelease(process.env);
+  process.exit(0);
+}
+
 // Release the consolidated verified Sara conversation and collection changes.
 const contextualAbonoCommit=process.env.FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT;
 if(contextualAbonoCommit&&contextualAbonoCommit===process.env.RAILWAY_GIT_COMMIT_SHA){

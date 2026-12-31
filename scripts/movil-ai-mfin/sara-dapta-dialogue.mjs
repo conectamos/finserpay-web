@@ -335,6 +335,13 @@ const resumePresentationBody=replaceExact(replaceExact(presentationBody,
    END IF;
   ELSIF t.action_kind IN ('greeting','thanks') AND a.native_kind=t.action_kind`)
 const resumeDialogueBodies=new Map([[messages+'(text,text,text,uuid)',resumeMessagesBody],[admit,resumeAdmitBody],[presentation,resumePresentationBody]])
+const imageHandoffCopy='Recibí tu imagen. Voy a pasarla a un asesor para que la revise.'
+const imageReviewedRoute='movil_collections_identity.sara_image_handoff_route(s,rev,proof,inbound)'
+const humanImageAdmitBody=replaceExact(resumeAdmitBody,
+ `OR row_now.action_kind NOT IN (${list(kinds)})`,
+ `OR row_now.action_kind NOT IN (${list(kinds)}) OR (row_now.action_kind='handoff' AND row_now.reply_text=${quote(imageHandoffCopy)})
+   OR (row_now.action_kind='thanks' AND row_now.reply_text=${quote(publicResumeCopies.general.thanks)} AND ${imageReviewedRoute}='reviewed-ack')`)
+const humanImageDialogueBodies=new Map([...resumeDialogueBodies,[admit,humanImageAdmitBody]])
 
 const materializeBody=`
  BEGIN
@@ -462,7 +469,8 @@ async function verifyResumeContextBoundary(db){
 
 export async function verifySaraResumeDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db)
- return verifyDialogueSchema(db,{access,expectedBodies:resumeDialogueBodies})
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ return row?.body===humanImageAdmitBody?verifySaraHumanImageDialogue(db,{access}):verifyDialogueSchema(db,{access,expectedBodies:resumeDialogueBodies})
 }
 
 // Apply after the private native resume classifier is installed. The complete
@@ -479,6 +487,34 @@ export async function upgradeSaraResumeDialogue(db){
   await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
  }
  return verifySaraResumeDialogue(db)
+}
+
+async function verifyHumanImageRouteBoundary(db){
+ const {rows:[row]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,p.prorettype='text'::regtype AS text_return,
+   NOT p.proretset AS scalar,NOT p.prosecdef AS invoker,l.lanname='sql' AS sql_language,p.provolatile='s' AS stable,
+   p.proconfig::text='{search_path=pg_catalog}' AS safe_path,
+   NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner) AS private
+   FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure('movil_collections_identity.sara_image_handoff_route(text,text,text,uuid)')`)
+ if(!row||Object.values(row).some(value=>value!==true))throw Error('Sara human image dialogue route boundary drift')
+}
+
+export async function verifySaraHumanImageDialogue(db,{access='either'}={}){
+ await verifyResumeContextBoundary(db)
+ await verifyHumanImageRouteBoundary(db)
+ return verifyDialogueSchema(db,{access,expectedBodies:humanImageDialogueBodies})
+}
+
+export async function upgradeSaraHumanImageDialogue(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(row?.body===humanImageAdmitBody)return verifySaraHumanImageDialogue(db)
+ if(row?.body!==resumeAdmitBody)throw Error('Sara human image dialogue baseline drift')
+ await verifyResumeContextBoundary(db)
+ await verifyDialogueSchema(db,{expectedBodies:resumeDialogueBodies})
+ await verifyHumanImageRouteBoundary(db)
+ const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===admit)
+ const name=admit.slice(0,admit.indexOf('('))
+ await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${humanImageAdmitBody}$dialogue$`)
+ return verifySaraHumanImageDialogue(db)
 }
 
 export async function installSaraDaptaDialogue(db){

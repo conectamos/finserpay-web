@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraPaymentProofDocument,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraPaymentImagePrompt} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraPaymentProofDocument,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraPaymentImagePrompt,saraImageHandoff} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import resumeContextCopy from './sara-resume-context-copies.json'
@@ -58,7 +58,7 @@ const publicReplies:Record<PublicKind,readonly string[]>={
   'request-document':['Escríbeme la cédula correcta, sin puntos ni espacios.','Claro, compárteme tu número de cédula para revisar tu crédito.',saraCorrectedDocumentPrompt,saraPaymentProofDocument,...Object.values(saraPayoffGuidance)],
   'payment-help':[saraPaymentHelp],
   balance:[],document:['Comprobante del pago registrado en FINSER PAY.','Tus últimos recibos de pago registrados en FINSER PAY.','Tu certificado de paz y salvo emitido por FINSER PAY.'],
-  handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.']
+  handoff:['Quiero ayudarte con esto. Voy a solicitar que un asesor revise tu mensaje.','Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.','No logré confirmar tu crédito. Voy a solicitar que un asesor te ayude a revisarlo.','Voy a solicitar que un asesor revise tu documento y te ayude.',saraImageHandoff]
 }
 // Use the actual outward identity recorded by the outbox. Martín verifies internally.
 export function signedCollectionsCopy(body:string,kind?:PublicKind){
@@ -119,6 +119,7 @@ function validCommercialPrice(message:string){
 }
 function validRow(row:NativeRow,now:Date,options:RoutingOptions){
   if(row.action_kind==='sales'&&options.commercialEnabled!==true)return false
+  if(row.reply_text===saraImageHandoff&&(row.action_kind!=='handoff'||row.source_digest!==undefined||row.document_digest!==undefined))return false
   if(resumeContextReplies.thanks.includes(row.reply_text)||resumeContextReplies.clarification.includes(row.reply_text)){
     if((row.action_kind!=='thanks'&&row.action_kind!=='clarification')||!resumeContextReplies[row.action_kind].includes(row.reply_text)||
       row.source_digest!==undefined||row.document_digest!==undefined)return false
@@ -196,7 +197,10 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
         const projected=project(owner,row,at),expected=projected.decision,authority=projected.authority
         if(claim.proofRef!==authority.proofRef||claim.eventDigest!==authority.eventDigest||claim.conversationRef!==authority.conversationRef||
           claim.actionKind!==(row.action_kind==='handoff'?'handoff':row.action_kind==='document'?'document':'reply')||hash(JSON.stringify(expected))!==claim.actionDigest||!isDeepStrictEqual(decision,expected))return unavailable('decision-mismatch')
-        await input.provider.verifyConnection()
+        const imageHandoff=row.action_kind==='handoff'&&row.reply_text===saraImageHandoff
+        // The native image reservation queues the review independently of
+        // WhatsApp connectivity. No other action changes its transport order.
+        if(!imageHandoff)await input.provider.verifyConnection()
         const reservation=await input.source.reserve(owner,row,claim)
         if(!reservation)return unavailable('reservation-blocked')
         if(reservation.result==='duplicate')return receipt(owner,claim)
@@ -204,6 +208,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
         if(!uuid.test(outboxId)||!leaseToken||!uuid.test(leaseToken)||!contactKey||!inboundAt||typeof inboundWamid!=='string'||(inboundWamid!==''&&!wamid.test(inboundWamid))||replyText!==expected.message||iso(inboundAt)!==projected.receivedAt)return unavailable('reservation-invalid')
         let started=false
         try{
+          if(imageHandoff)await input.provider.verifyConnection()
           // A verified edit event is not a quotable WhatsApp message. Only the native reservation can omit its context.
           const base:SendBase={recipient:contactKey,attemptId:outboxId,...(inboundWamid!==''?{replyToId:inboundWamid}:{}),lastInboundAt:new Date(inboundAt),cutoverConfirmed:true}
           // The canonical decision, action hash and button/document semantics

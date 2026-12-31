@@ -1,0 +1,216 @@
+import {createHash} from 'node:crypto'
+import {verifySaraBirthyearAuth} from './sara-birthyear-auth.mjs'
+
+const identity='movil_collections_identity',live='movil_collections_live'
+const route=identity+'.sara_image_handoff_route'
+const signature=route+'(text,text,text,uuid)'
+const native='movil_audio.native_candidate(text,text,text,uuid,uuid)'
+const bundle=identity+'.read_bundle(text,text,text,uuid,uuid)'
+const roles=['movil_collections_live_worker','movil_collections_identity_reader','movil_collections_control_writer']
+const q=value=>"'"+value.replaceAll("'","''")+"'"
+const hash=value=>createHash('sha256').update(value).digest('hex')
+export const saraImageHandoffCopy='Recibí tu imagen. Voy a pasarla a un asesor para que la revise.'
+export const saraImageReviewedCopy='Con gusto. Quedo atenta si necesitas algo más.'
+const oldImageHandoff='Recibí tu mensaje. Voy a solicitar que un asesor revise tu caso.'
+const normalize=raw=>`trim(regexp_replace(translate(lower(coalesce(${raw},'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))`
+const list=values=>values.map(q).join(',')
+const acknowledgements=['ok','okay','oki','ok gracias','okay gracias','listo','lista','vale','de acuerdo','entendido','entendida','perfecto','perfecta','gracias','muchas gracias','mil gracias','bueno','esta bien','dale','si','claro','correcto','asi es','listo gracias','perfecto gracias']
+const nudges=['me confirma','me confirmas','me confirma por favor','me confirmas por favor','me avisa','me avisas','me responde','sigo pendiente','estoy pendiente','que sigue','y entonces','que hacemos','como seguimos','me ayudas por favor','hola','buenas','buenos dias','buenas tardes','buenas noches']
+const ack=raw=>`${normalize(raw)} IN (${list(acknowledgements)})`
+const nudge=raw=>`(trim(coalesce(${raw},''))~'^[¿?.]{1,4}$' OR ${normalize(raw)} IN (${list(nudges)}))`
+const demonstration=raw=>`(${normalize(raw)}~'^(?:(?:si|claro|correcto|asi es) )?(?:(?:ese|esa|este|esta|eso) )?es (?:el |la |mi |un |una )?(?:comprobante|recibo|soporte|factura|imagen|foto|captura)(?: de pago)?(?: gracias)?$'
+ OR ${normalize(raw)}~'^(?:si|claro) (?:el |la |mi )?(?:comprobante|recibo|soporte|factura|imagen|foto|captura)(?: de pago)?(?: gracias)?$')`
+const imageReference=raw=>`(${normalize(raw)}~'(^| )(imagen|foto|captura)( |$)'
+ OR (${normalize(raw)}~'(^| )(comprobante|soporte|factura)( de pago)?( |$)'
+  AND ${normalize(raw)}~'(^| )(valid[a-z]*|confirm[a-z]*|revis[a-z]*|verific[a-z]*|envio|envie|adjunto|mande|mire|mira)( |$)'))`
+const weak=raw=>`(${ack(raw)} OR ${nudge(raw)} OR ${demonstration(raw)})`
+const typedStatus=raw=>`(${live}.account_question_topic(${raw})='payment-status' OR ${live}.sara_payment_status_request(${raw}))`
+const related=raw=>`(${weak(raw)} OR ${imageReference(raw)} OR ${typedStatus(raw)} OR ${identity}.sara_document_text(${raw}) IS NOT NULL
+   OR trim(coalesce(${raw},''))~'^[0-9]{4}$' OR ${normalize(raw)}='validar identidad')`
+const image=m=>`(${m}.attachment->>'kind'='image')`
+const textOnly=m=>`(${m}.attachment IS NULL OR ${m}.attachment='null'::jsonb)`
+const maybeRelated=m=>`(${image(m)} OR (${textOnly(m)} AND
+     (${weak(m+'.text')} OR ${m}.text~*'(pago|abono|comprobante|recibo|factura|soporte|foto|imagen|captura|identidad|c[eé]dula|(^|[[:space:]])cc([[:space:]]|$)|[0-9]{4,15})')))`
+const signed=(m,a)=>`${m}."metaPhoneNumberId"=${a}.phone_number_id AND ${m}."metaWamid"~'^wamid[.][A-Za-z0-9_+/=.-]+$'
+  AND length(${m}."metaWamid")<=506 AND ${m}."externalId"='meta:'||${m}."metaWamid"`
+
+// Same verified phone or unique Meta opaque contact as the native authority.
+const bindingGuard=`AND (SELECT (count(*)=1 OR (c.phone IS NOT NULL AND count(*)=2))
+   AND count(*) FILTER (WHERE x."contactId"=b."contactId")=1
+   AND bool_and(x."phoneNumberId" IS NOT DISTINCT FROM a.phone_number_id
+     AND x."wabaId" IS NOT DISTINCT FROM a.waba_id AND x."contactId" IS NOT NULL
+     AND (x."contactId"=b."contactId" OR (c.phone='+'||b."contactId" AND x."contactId"~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$')))
+   FROM public."AttentionMetaBinding" x WHERE x."conversationId"=c.id)
+ AND NOT EXISTS(SELECT FROM public."AttentionMetaBinding" own_binding
+   JOIN public."AttentionMetaBinding" other_binding ON other_binding."phoneNumberId"=a.phone_number_id
+     AND other_binding."contactId"=own_binding."contactId"
+   WHERE own_binding."conversationId"=c.id AND other_binding."conversationId" IS DISTINCT FROM c.id)`
+
+const humanResolved=`EXISTS(SELECT FROM public."AttentionMessage" h
+ WHERE h."conversationId"=a."conversationId" AND h.direction='outbound' AND ${signed('h','a')}
+   AND (h."sentAt",h.id)>(p."sentAt",p.id) AND (h."sentAt",h.id)<(a."sentAt",a.id)
+   AND h.author IS NOT NULL AND h.author NOT LIKE '% · MOVIL AI'
+   AND coalesce(h."deliveryStatus",'accepted') IN ('accepted','sent','delivered','read')
+   AND NOT EXISTS(SELECT FROM public."AttentionMetaOutbox" o WHERE o."conversationId"=a."conversationId"
+     AND o."phoneNumberId"=a.phone_number_id AND o.wamid=h."metaWamid" AND o."actorKey"='SYSTEM_MOVIL')
+   AND NOT EXISTS(SELECT FROM public."WhatsAppAutomationMetaOutbox" o WHERE o."conversationId"=a."conversationId"
+     AND o."phoneNumberId"=a.phone_number_id AND o.wamid=h."metaWamid"))`
+
+const manualResolved=`(a.assignee_key='analyst:51' AND a.assignee_user=51 AND a.assignee_seller IS NULL
+ AND EXISTS(SELECT FROM (
+   SELECT h.* FROM public."AttentionAudit" h WHERE h."conversationId"=a."conversationId"
+     AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST')
+     AND h."createdAt" BETWEEN p."sentAt" AND a."sentAt"
+   ORDER BY h."createdAt" DESC,h.id DESC LIMIT 1
+ ) last_handling WHERE last_handling.action='CONVERSATION_TRANSFER'
+   AND last_handling.metadata->>'assigneeKey'='analyst:51' AND last_handling."actorKind"='user' AND last_handling."sellerId" IS NULL
+   AND EXISTS(SELECT FROM public."Usuario" u JOIN public."Rol" r ON r.id=u."rolId"
+     JOIN public."Sede" se ON se.id=u."sedeId" JOIN public."Aliado" al ON al.id=se."aliadoId"
+     WHERE u.id=51 AND lower(trim(u.nombre))='agente ia' AND upper(trim(r.nombre))='ANALISTA_APROBACION'
+       AND u.activo AND se.activa AND al.activo AND upper(trim(al.codigo))='FINSERPAY')
+   AND EXISTS(SELECT FROM public."Usuario" u JOIN public."Rol" r ON r.id=u."rolId"
+     JOIN public."Sede" se ON se.id=u."sedeId" JOIN public."Aliado" al ON al.id=se."aliadoId"
+     WHERE u.id=last_handling."userId" AND upper(trim(r.nombre))='ADMIN'
+       AND u.activo AND se.activa AND al.activo AND upper(trim(al.codigo))='FINSERPAY')))`
+
+const pendingHandoff=`EXISTS(SELECT FROM ${live}.turn t JOIN public."AttentionMessage" h ON h.id=t.inbound_id
+ JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id
+ WHERE t.conversation_id=a."conversationId" AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+   AND t.action_kind='handoff' AND t.source_digest IS NULL AND t.document_digest IS NULL
+   AND h."conversationId"=a."conversationId" AND h.direction='inbound' AND ${signed('h','a')}
+   AND (h."sentAt",h.id)>=(p."sentAt",p.id) AND (h."sentAt",h.id)<(a."sentAt",a.id)
+   AND o."conversationId"=a."conversationId" AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id
+   AND o."contactId"=a.contact_key AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
+   AND ((o.text=${q(saraImageHandoffCopy)} AND o.status IN ('queued','sending','uncertain','failed','accepted','sent','delivered','read'))
+     OR (o.text=${q(oldImageHandoff)} AND (o.status IN ('accepted','sent','delivered','read') OR (a.mode='human_requested' AND a.status='pending')))))`
+
+// Every signed image is a human review, independent of MIME or content.
+const helperBody=`
+ WITH raw_current AS MATERIALIZED (
+   SELECT m.* FROM public."AttentionMessage" m WHERE m.id=inbound AND m.direction='inbound' AND ${maybeRelated('m')}
+ ), active AS MATERIALIZED (
+   SELECT m.*,a.phone_number_id,a.waba_id,a.paused_at,b."contactId" AS contact_key,c.mode,c.status,
+     c."assigneeKey" AS assignee_key,c."assigneeUserId" AS assignee_user,c."assigneeSellerId" AS assignee_seller
+   FROM raw_current m JOIN ${live}.authorized(s,rev,proof) a ON ${signed('m','a')}
+   JOIN public."AttentionConversation" c ON c.id=m."conversationId" AND c.channel='whatsapp' AND c."metaManaged" AND c.status<>'closed'
+   JOIN public."AttentionMetaBinding" b ON b."conversationId"=c.id AND b."phoneNumberId"=a.phone_number_id AND b."wabaId"=a.waba_id
+     AND ((b."contactId"~'^573[0-9]{9}$' AND ${identity}.phone(c.phone)=b."contactId")
+       OR (c.phone IS NULL AND b."contactId"~'^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'))
+   WHERE m."sentAt" BETWEEN a.paused_at AND clock_timestamp() AND m."sentAt">clock_timestamp()-interval '23 hours'
+     ${bindingGuard}
+ ), prior AS MATERIALIZED (
+   SELECT p.id,p."sentAt" FROM active a CROSS JOIN LATERAL (
+     SELECT h.id,h."sentAt" FROM public."AttentionMessage" h
+       WHERE h."conversationId"=a."conversationId" AND h.direction='inbound' AND ${signed('h','a')} AND ${image('h')}
+         AND (h."sentAt",h.id)<(a."sentAt",a.id) AND h."sentAt">=greatest(a.paused_at,a."sentAt"-interval '23 hours')
+       ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1
+   ) p
+   WHERE ${textOnly('a')} AND ${related('a.text')}
+     AND NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=a."conversationId" AND n.direction='inbound'
+       AND (n."sentAt",n.id)>(p."sentAt",p.id) AND (n."sentAt",n.id)<(a."sentAt",a.id)
+       AND NOT coalesce((${signed('n','a')} AND ${textOnly('n')} AND ${related('n.text')}),false))
+ ), resolution AS (
+   SELECT p.id AS prior_id,coalesce((${humanResolved} OR ${manualResolved}),false) AS resolved,
+     ${pendingHandoff} AS pending
+   FROM prior p CROSS JOIN active a
+ )
+ SELECT CASE WHEN ${image('a')} THEN 'image'
+   WHEN r.prior_id IS NULL THEN NULL
+   WHEN r.resolved THEN CASE WHEN (${ack('a.text')} OR ${demonstration('a.text')}) THEN 'reviewed-ack'
+     WHEN ${imageReference('a.text')} OR (${nudge('a.text')} AND ${normalize('a.text')} NOT IN ('hola','buenas','buenos dias','buenas tardes','buenas noches')) THEN 'followup' END
+   WHEN r.pending THEN 'pending' ELSE 'followup' END
+ FROM active a LEFT JOIN resolution r ON true
+`
+
+const eligibleRoute=(m,id='inbound')=>`CASE WHEN ${maybeRelated(m)} THEN ${route}(s,rev,proof,${id}) END`
+const institutional=`(c."assigneeKey"='analyst:51' AND c."assigneeUserId"=51 AND c."assigneeSellerId" IS NULL
+ AND EXISTS(SELECT FROM public."Usuario" u JOIN public."Rol" rr ON rr.id=u."rolId"
+   JOIN public."Sede" se ON se.id=u."sedeId" JOIN public."Aliado" al ON al.id=se."aliadoId"
+   WHERE u.id=51 AND lower(trim(u.nombre))='agente ia' AND upper(trim(rr.nombre))='ANALISTA_APROBACION'
+     AND u.activo AND se.activa AND al.activo AND upper(trim(al.codigo))='FINSERPAY'))`
+const unassigned=`c."assigneeKey" IS NULL AND c."assigneeUserId" IS NULL AND c."assigneeSellerId" IS NULL`
+const reserved=`(except_outbox IS NOT NULL AND EXISTS(SELECT FROM ${live}.turn t JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id
+   WHERE t.inbound_id=m.id AND t.conversation_id=c.id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+     AND t.action_kind='handoff' AND t.source_digest IS NULL AND t.document_digest IS NULL AND t.outbox_id=except_outbox
+     AND t.expected_version=c.version AND o."conversationId"=c.id AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id
+     AND o."contactId"=b."contactId" AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o.text=${q(saraImageHandoffCopy)}
+     AND o.status='queued' AND o."sendStartedAt" IS NULL))`
+const imageMode=`((${eligibleRoute('m')}) IN ('image','followup') AND
+ ((c.mode IN ('unknown','ai','human_requested') AND ${unassigned}) OR ${institutional} OR ${reserved}))`
+const modeAnchor=`AND c."metaLastInboundAt"=m."sentAt" AND c.status<>'closed' AND (`
+const projection=`SELECT base.inbound_id,base.conversation_id,base.conversation_version,base.inbound_at,base.contact_key,base.inbound_wamid,
+ CASE WHEN image_ctx.value IN ('image','followup') THEN 'handoff' WHEN image_ctx.value='reviewed-ack' THEN 'thanks' ELSE base.action_kind END,
+ CASE WHEN image_ctx.value IN ('image','followup') THEN ${q(saraImageHandoffCopy)}
+   WHEN image_ctx.value='reviewed-ack' THEN ${q(saraImageReviewedCopy)} ELSE base.reply_text END`
+const nativeBody=body=>`${projection}
+ FROM (${exactly(body,modeAnchor,modeAnchor+'\n '+imageMode+' OR ')}) base(inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text)
+ JOIN public."AttentionMessage" current_message ON current_message.id=base.inbound_id
+ LEFT JOIN LATERAL (SELECT ${eligibleRoute('current_message','base.inbound_id')} AS value OFFSET 0) image_ctx ON true
+ WHERE image_ctx.value IS DISTINCT FROM 'pending'`
+const requestSource=`CASE WHEN t.holder_year_session IS NOT NULL AND EXISTS(SELECT FROM ${identity}.birth_session sy WHERE sy.session_ref=t.holder_year_session AND sy.verified_inbound_id=inbound)
+   THEN (SELECT sy.request_inbound_id FROM ${identity}.birth_session sy WHERE sy.session_ref=t.holder_year_session) ELSE inbound END`
+const oldPhotoProjection=`(SELECT jsonb_build_object('paymentProof',photo.value) FROM (SELECT ${identity}.sara_payment_proof(s,rev,proof,${requestSource}) AS value OFFSET 0) photo WHERE photo.value IS NOT NULL),`
+const bundleBody=body=>exactly(exactly(body,oldPhotoProjection,''),'ELSE NULL END FROM identity_ok t',
+ `ELSE NULL END FROM identity_ok t WHERE ${route}(s,rev,proof,inbound) IS NULL`)
+function exactly(body,before,after){
+ if(body.split(before).length!==2)throw Error('Unexpected Sara image handoff baseline: '+before.slice(0,100))
+ return body.replace(before,()=>after)
+}
+
+async function definition(db,name){
+ const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text AS owner,p.proacl::text AS acl,
+  p.proconfig::text AS config,p.provolatile AS volatility,p.prosecdef AS definer,p.prorows AS estimate,p.procost AS cost,
+  p.proretset AS retset,p.prorettype::text AS rettype,p.proargtypes::text AS args,p.proargnames::text AS argnames
+  FROM pg_proc p WHERE p.oid=to_regprocedure($1) AND p.proowner=current_user::regrole`,[name])
+ if(rows.length!==1)throw Error('Missing Sara image handoff definition: '+name)
+ const {body,ddl,...authority}=rows[0];return {body,ddl,authority}
+}
+const exists=async db=>(await db.query('SELECT to_regprocedure($1) IS NOT NULL AS present',[signature])).rows[0]?.present===true
+export async function verifySaraImageHandoff(db){
+ if(!await exists(db))throw Error('Sara image handoff absent')
+ await verifySaraBirthyearAuth(db,{access:'active'})
+ const helper=await definition(db,signature)
+ const {rows:[acl]}=await db.query(`SELECT bool_and(NOT has_function_privilege(role,$1,'EXECUTE')) AS private,
+   (SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)
+     FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[signature,roles])
+ if(helper.body!==helperBody||helper.authority.definer||helper.authority.config!=='{search_path=pg_catalog}'||helper.authority.volatility!=='s'||!acl?.private||!acl.owner_only)
+   throw Error('Sara image handoff helper drift')
+ const candidate=await definition(db,native),read=await definition(db,bundle)
+ if(candidate.body.split(imageMode).length!==2||!candidate.body.startsWith(projection)||
+   !candidate.body.includes("WHERE image_ctx.value IS DISTINCT FROM 'pending'")||read.body.includes("jsonb_build_object('paymentProof'")||
+   !read.body.includes(`FROM identity_ok t WHERE ${route}(s,rev,proof,inbound) IS NULL`)||!read.body.includes("jsonb_build_object('paymentClaimText'"))
+   throw Error('Sara image handoff candidate or proof guard drift')
+ const {rows:[m]}=await db.query(`SELECT m.native_sha=$1 AND r.function_sha=$1 AND b.functions#>>ARRAY[$2,'sha']=$1
+   AND b.functions#>>ARRAY[$3,'sha']=$4 AS exact FROM movil_audio.manifest m CROSS JOIN movil_audio.owner_retry_manifest r
+   CROSS JOIN ${identity}.birth_manifest b WHERE r.signature=$2 AND b.singleton AND b.active`,[hash(candidate.body),native,bundle,hash(read.body)])
+ if(m?.exact!==true)throw Error('Sara image handoff manifest drift')
+ return true
+}
+export async function upgradeSaraImageHandoff(db){
+ await verifySaraBirthyearAuth(db,{access:'active'})
+ if(await exists(db))return verifySaraImageHandoff(db)
+ const plan=[]
+ for(const [name,transform] of [[native,nativeBody],[bundle,bundleBody]]){
+   const prior=await definition(db,name),body=transform(prior.body)
+   if(prior.ddl.split(prior.body).length!==2||prior.body===body||prior.authority.config!=='{search_path=pg_catalog}')
+     throw Error('Unexpected Sara image handoff authority baseline')
+   plan.push({name,prior,body})
+ }
+ await db.query(`CREATE FUNCTION ${route}(s text,rev text,proof text,inbound uuid) RETURNS text
+   LANGUAGE sql STABLE SET search_path=pg_catalog AS $image$${helperBody}$image$`)
+ await db.query(`REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC,${roles.join(',')}`)
+ for(const {name,prior,body} of plan){
+   await db.query(prior.ddl.replace(prior.body,()=>body))
+   const current=await definition(db,name)
+   if(current.body!==body||JSON.stringify(current.authority)!==JSON.stringify(prior.authority))
+     throw Error('Sara image handoff authority changed')
+   const hashes=[hash(body),hash(prior.body)]
+   if((await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false)
+     WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[name,...hashes])).rows.length!==1)
+     throw Error('Sara image handoff birth manifest changed')
+   if(name===native&&((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1||
+     (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1))
+     throw Error('Sara image handoff voice manifest changed')
+ }
+ return verifySaraImageHandoff(db)
+}

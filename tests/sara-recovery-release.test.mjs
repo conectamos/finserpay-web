@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease, validateSaraOpaqueBirthyearRelease, validateSaraPaymentProofRelease, validateSaraContextualAbonoRelease, validateSaraResumeContextRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
+import { validateSaraRecoveryRelease, validateSaraNaturalConversationRelease, validateSaraBirthyearRelease, validateSaraPayoffContextRelease, validateSaraDaptaContextRelease, validateSaraDaptaDialogueRelease, validateSaraOpaqueBirthyearRelease, validateSaraPaymentProofRelease, validateSaraContextualAbonoRelease, validateSaraResumeContextRelease, validateSaraImageHandoffRelease } from "../scripts/movil-ai-mfin/install-collections-live.mjs";
 
 const exact = "a".repeat(40);
 const approved = {
@@ -214,4 +214,20 @@ test("resume context is pinned to the incumbent live conversation authority",()=
     {FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'false'},
     {WHATSAPP_ATTENTION_SEND_ENABLED:'false'}
   ])assert.throws(()=>validateSaraResumeContextRelease({...cfg,...changes}));
+});
+
+test("image handoff is an exact release under the existing conversation authority",()=>{
+  const {FINSER_SARA_RECOVERY_RELEASE_COMMIT:_old,...base}=approved;
+  const cfg={...base,FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT:exact,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:'false',FINSER_MOVIL_COLLECTIONS_LIVE_SOFIA_COMMERCIAL_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_MODEL_ENABLED:'false'};
+  assert.doesNotThrow(()=>validateSaraImageHandoffRelease(cfg));
+  for(const changes of [
+    {FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:'b'.repeat(40)},
+    {FINSER_DOCUMENT_CREDIT_LIMIT_RELEASE_COMMIT:exact},
+    {FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'false'},
+    {WHATSAPP_ATTENTION_SEND_ENABLED:'false'}
+  ])assert.throws(()=>validateSaraImageHandoffRelease({...cfg,...changes}));
 });

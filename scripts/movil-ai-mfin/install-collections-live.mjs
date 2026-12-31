@@ -598,6 +598,66 @@ export function validateSaraResumeContextRelease(env){
  validateSaraContextualAbonoRelease({...env,FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:'',FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT:pin});
 }
 
+export function validateSaraImageHandoffRelease(env){
+ const pin=env.FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT;
+ if(!/^[a-f0-9]{40}$/.test(pin??'')||pin!==env.RAILWAY_GIT_COMMIT_SHA||env.FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT||
+    Object.keys(env).some(name=>name!=='FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT'&&name.endsWith('_COMMIT')&&env[name]===pin))
+   throw fail('sara_image_handoff_release');
+ validateSaraResumeContextRelease({...env,FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT:'',FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT:pin});
+}
+
+/** Images use the existing human review queue under the owner transaction. */
+export async function applySaraImageHandoffSchema(db){
+ const proof=await import('./sara-payment-proof-context.mjs');
+ const hypothetical=await import('./sara-hypothetical-payment.mjs');
+ const historical=await import('./sara-historical-session-extension.mjs');
+ const resume=await import('./sara-resume-context.mjs');
+ const dialogue=await import('./sara-dapta-dialogue.mjs');
+ const images=await import('./sara-image-handoff.mjs');
+ const queue=await import('./sara-image-handoff-queue.mjs');
+ await proof.verifySaraPaymentProofContinuation(db);
+ await hypothetical.verifySaraHypotheticalPayment(db);
+ await historical.verifySaraHistoricalSessionExtension(db);
+ await resume.verifySaraResumeContext(db);
+ await dialogue.verifySaraResumeDialogue(db);
+ await verifyVoiceOwnerRetryBoundary(db);
+ await images.upgradeSaraImageHandoff(db);
+ await queue.upgradeSaraImageHandoffQueue(db);
+ await dialogue.upgradeSaraHumanImageDialogue(db);
+ await images.verifySaraImageHandoff(db);
+ await queue.verifySaraImageHandoffQueue(db);
+ await dialogue.verifySaraHumanImageDialogue(db);
+ await proof.verifySaraPaymentProofContinuation(db);
+ await hypothetical.verifySaraHypotheticalPayment(db);
+ await historical.verifySaraHistoricalSessionExtension(db);
+ await resume.verifySaraResumeContext(db);
+ await dialogue.verifySaraResumeDialogue(db);
+ await verifyVoiceOwnerRetryBoundary(db);
+}
+
+export async function upgradeSaraImageHandoffRelease(env=process.env){
+ validateSaraImageHandoffRelease(env);
+ const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
+ if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
+ const db=new pg.Client(connection(owner,cfg.ca));
+ try{
+  try{await db.connect();await roleVerified(db,decodeURIComponent(owner.username))}
+  catch(error){throw fail('routing_connection',state(error))}
+  await withRoutingLockRetry(db,async run=>{
+   await run('owner_lock',async()=>{
+    const check=await db.query("SELECT 1 FROM movil_collections_live.control WHERE scope_ref=$1 AND mode='live' AND conflict_at IS NULL FOR UPDATE NOWAIT",[env[prefix+'SCOPE_REF']]);
+    if(check.rowCount!==1)throw fail('routing_owner');
+   });
+   await run('sara_image_handoff',async()=>{
+    await db.query("SET LOCAL statement_timeout='5000ms'");
+    await db.query('SET LOCAL jit=off');
+    await applySaraImageHandoffSchema(db);
+   });
+  });
+  console.log('sara incoming images assigned to human review verified');
+ }finally{await db.end()}
+}
+
 /** Context-only continuation, installed under the existing owner transaction. */
 export async function applySaraResumeContextSchema(db){
  const birthyear=await import('./sara-birthyear-auth.mjs');
