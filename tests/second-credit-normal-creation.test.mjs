@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import * as operationAccess from "../lib/solicitud-operation-access.ts";
+import { store, database, credit, permission } from "./second-credit-authorization-fixture.mjs";
 
 const source = readFileSync(new URL("../app/api/creditos/route.ts", import.meta.url), "utf8");
 const parsed = ts.createSourceFile("route.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -38,7 +39,7 @@ class EligibilityError extends Error {
 }
 
 const authorization = {
-  id: "auth-second-credit", documento: "1065845982", version: 1,
+  id: "auth-second-credit", documento: "1065845982", version: 1, maxActiveCredits: 2,
   reason: "Autorizado por administración", authorizedByName: "Administrador central",
   authorizedAt: "2026-09-27T12:00:00.000Z", activeCreditIds: [91], activeFolios: ["FC-91"],
 };
@@ -69,7 +70,7 @@ function fixture({ state = { activeCredits: 1, authorized: true }, veriff = null
     solicitudReservation: { id: 7 }, creditOwner: { usuarioId: 3, vendedorId: 4, sedeId: 5 },
     creditCreateArgs: clone(originalArgs), contratoSnapshot: clone(snapshot),
     veriffValidation: veriff, firmaSeguroProcess: null, aucoContract: null, dataCreditoAssessment: null,
-    creditRiskExceptionClaim: null,
+    creditRiskExceptionClaim: null, holderAuthorizationEvidence: null,
     amortizationPersistencePlan: { cuotaComercial: 99_800 }, amortizationParametersSnapshot: { financialTermsChecksum: "signed-financing-checksum" },
     assertDocumentNotBlacklisted: async (document, tx) => {
       assert.equal(document, "1065845982"); assert.equal(tx, transaction);
@@ -79,9 +80,16 @@ function fixture({ state = { activeCredits: 1, authorized: true }, veriff = null
     },
     assertSecondCreditEligibility: async (tx, document) => {
       assert.equal(tx, transaction); assert.equal(document, "1065845982"); activity.push("eligibility");
-      if (state.activeCredits >= 2) throw new EligibilityError("SECOND_CREDIT_LIMIT_REACHED");
-      if (state.activeCredits === 1 && !state.authorized) throw new EligibilityError("ACTIVE_CREDIT_EXISTS");
-      return state.activeCredits === 1 ? clone(authorization) : null;
+      const { db } = database({
+        credits: Array.from({ length: state.activeCredits }, (_, i) =>
+          credit(91 - i, { documento: document, folio: `FC-${91 - i}` })),
+        authorizations: state.authorized ? [permission({
+          id: authorization.id, documento: document, reason: authorization.reason,
+          updatedByName: authorization.authorizedByName, updatedAt: authorization.authorizedAt,
+          maxActiveCredits: state.maxActiveCredits ?? 2,
+        })] : [],
+      });
+      return store.assertSecondCreditEligibility(db, document);
     },
     lockCreditDeviceReplacementImeiForCreditCreation: async tx => { assert.equal(tx, transaction); activity.push("device-lock"); },
     lockVeriffDraftAttempts: async tx => { assert.equal(tx, transaction); activity.push("identity-lock"); },
@@ -184,6 +192,18 @@ test("sin autorización vigente, el cierre revalida bajo el lock antes de bloque
 test("una autorización del segundo crédito nunca permite un tercer crédito", async () => {
   const { create, activity } = fixture({ state: { activeCredits: 2, authorized: true } });
   await assert.rejects(create(), error => error.code === "SECOND_CREDIT_LIMIT_REACHED");
+  assert.deepEqual(activity, ["blacklist-document-lock", "eligibility"]);
+});
+
+test("el cierre de fábrica registra la autorización del quinto y bloquea el sexto", async () => {
+  const state = { activeCredits: 4, authorized: true, maxActiveCredits: 5 };
+  const result = await fixture({ state }).create();
+  const audit = result.credit.contratoSnapshot.segundoCreditoAutorizacion;
+  assert.equal(audit.maxActiveCredits, 5);
+  assert.deepEqual(audit.activeCreditIds, [91, 90, 89, 88]);
+  assert.equal(state.activeCredits, 5);
+  const { create, activity } = fixture({ state });
+  await assert.rejects(create(), { code: "SECOND_CREDIT_LIMIT_REACHED" });
   assert.deepEqual(activity, ["blacklist-document-lock", "eligibility"]);
 });
 

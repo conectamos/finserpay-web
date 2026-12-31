@@ -32,7 +32,7 @@ test("renovación por cédula usa el saldo global vigente, incluidos pagos antic
 
   try {
     await pg.exec(`CREATE TABLE "SecondCreditAuthorization" (
-      "id" UUID, "documento" TEXT, "active" BOOLEAN, "version" INTEGER, "reason" TEXT,
+      "id" UUID, "documento" TEXT, "active" BOOLEAN, "version" INTEGER, "reason" TEXT, "maxActiveCredits" INTEGER DEFAULT 2,
       "createdAt" TIMESTAMPTZ, "updatedAt" TIMESTAMPTZ, "createdByName" TEXT, "updatedByName" TEXT
     );
     CREATE TABLE "Credito" (
@@ -54,6 +54,22 @@ test("renovación por cédula usa el saldo global vigente, incluidos pagos antic
         assert.equal(result.canCreate, true);
         assert.equal(await store.assertSecondCreditEligibility(db, documento), null);
       }
+    });
+
+    await t.test("un pago total libera un cupo entre los cinco autorizados para la cédula en distintos aliados", async () => {
+      const documento = nextDocument();
+      await db.$executeRawUnsafe(`INSERT INTO "SecondCreditAuthorization"
+        ("id","documento","active","version","updatedAt","maxActiveCredits")
+        VALUES (gen_random_uuid(),$1,true,1,CURRENT_TIMESTAMP,5)`, documento);
+      const first = await insertCredit(documento);
+      for (let aliadoId = 2; aliadoId <= 5; aliadoId++) await insertCredit(documento, { aliadoId });
+      await pay(first, 999);
+      await assert.rejects(store.assertSecondCreditEligibility(db, documento), { code: "SECOND_CREDIT_LIMIT_REACHED" });
+      await pay(first, 1);
+      const audit = await store.assertSecondCreditEligibility(db, documento);
+      assert.equal(audit.maxActiveCredits, 5);
+      assert.equal(audit.activeCreditIds.length, 4);
+      assert.ok(!audit.activeCreditIds.includes(first));
     });
 
     await t.test("estado pagado y cuota inicial no sustituyen recaudos; pagos anulados no liberan", async () => {

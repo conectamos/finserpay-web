@@ -10,7 +10,7 @@ export const credit = (id = 1, changes = {}) => ({
   totalAbonado: 0, abonosCount: 0, ...changes,
 });
 export const permission = (changes = {}) => ({
-  id: "94a72510-e929-4c3f-ac56-fd6be690e96f", documento: document, active: true, version: 1,
+  id: "94a72510-e929-4c3f-ac56-fd6be690e96f", documento: document, active: true, version: 1, maxActiveCredits: 2,
   reason: "Segundo crédito autorizado tras revisión central", createdAt: "2026-09-27T12:00:00.000Z",
   updatedAt: "2026-09-27T12:00:00.000Z", createdByName: actor.nombre, updatedByName: actor.nombre,
   ...changes,
@@ -46,17 +46,17 @@ export function database(options = {}) {
       }
       if (sql.includes('FROM public."Credito"')) return state.credits.filter((item) => params[0].includes(item.documento));
       if (sql.startsWith('INSERT INTO public."SecondCreditAuthorization"')) {
-        const [id, documento, active, reason, actorId, actorName] = params;
+        const [id, documento, active, reason, actorId, actorName, maxActiveCredits] = params;
         assert.equal(actorId, actor.id);
-        const item = permission({ id, documento, active, reason, createdByName: actorName, updatedByName: actorName });
+        const item = permission({ id, documento, active, reason, createdByName: actorName, updatedByName: actorName, maxActiveCredits });
         state.authorizations.push(item);
         return [item];
       }
       if (sql.startsWith('UPDATE public."SecondCreditAuthorization"')) {
-        const [id, active, reason, actorId, actorName] = params;
+        const [id, active, reason, actorId, actorName, maxActiveCredits] = params;
         assert.equal(actorId, actor.id);
         const previous = state.authorizations.find((item) => item.id === id);
-        const item = { ...previous, active, reason, version: previous.version + 1, updatedByName: actorName };
+        const item = { ...previous, active, reason, version: previous.version + 1, updatedByName: actorName, maxActiveCredits };
         state.authorizations = state.authorizations.map((existing) => existing.id === id ? item : existing);
         return [item];
       }

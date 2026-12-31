@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { CreditApprovalError } from "@/lib/credit-approval-errors";
 import { getSecondCreditEligibility } from "@/lib/second-credit-authorization";
+import { creditLimitReachedMessage } from "@/lib/second-credit-authorization-core";
 
 type Database = Pick<Prisma.TransactionClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 export type ImportIdentity = { cedula?: unknown; numeroCreditoSadmin?: unknown };
@@ -75,7 +76,9 @@ export async function validateImportIdentities(db: Database, rows: ImportIdentit
       if (!eligibility?.authorization?.active) {
         errors.push("Esta cédula ya tiene un crédito en FINSER PAY. Se requiere autorización del administrador para crear otro");
       } else if (!eligibility.canCreate) {
-        errors.push("Esta cédula ya tiene dos créditos vigentes. La autorización de segundo crédito no permite crear un tercero");
+        errors.push(eligibility.maxActiveCredits === 2 && eligibility.activeCredits === 2
+          ? "Esta cédula ya tiene dos créditos vigentes. La autorización de segundo crédito no permite crear un tercero"
+          : creditLimitReachedMessage(eligibility.maxActiveCredits));
       }
     }
     return errors;

@@ -13,6 +13,8 @@ export const secondCreditAuthorizationSchemaStatements = [
     "createdAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
+  `ALTER TABLE public."SecondCreditAuthorization"
+    ADD COLUMN IF NOT EXISTS "maxActiveCredits" INTEGER NOT NULL DEFAULT 2 CHECK ("maxActiveCredits" BETWEEN 2 AND 5)`,
   `CREATE TABLE IF NOT EXISTS public."SecondCreditAuthorizationEvent" (
     "id" UUID PRIMARY KEY,
     "authorizationId" UUID NOT NULL REFERENCES public."SecondCreditAuthorization"("id") ON DELETE RESTRICT,
@@ -35,7 +37,7 @@ export const secondCreditAuthorizationSchemaStatements = [
   `DROP TRIGGER IF EXISTS "SecondCreditAuthorizationEvent_immutable" ON public."SecondCreditAuthorizationEvent"`,
   `CREATE TRIGGER "SecondCreditAuthorizationEvent_immutable" BEFORE UPDATE OR DELETE ON public."SecondCreditAuthorizationEvent"
     FOR EACH ROW EXECUTE FUNCTION public."prevent_second_credit_authorization_event_mutation"()`,
-  `SELECT "id", "documento", "active", "reason", "version", "createdByUserId", "createdByName",
+  `SELECT "id", "documento", "active", "maxActiveCredits", "reason", "version", "createdByUserId", "createdByName",
     "updatedByUserId", "updatedByName", "createdAt", "updatedAt" FROM public."SecondCreditAuthorization" LIMIT 0`,
   `SELECT "id", "authorizationId", "mutationId", "requestHash", "action", "reason", "actorUserId", "actorName", "before", "after", "createdAt"
     FROM public."SecondCreditAuthorizationEvent" LIMIT 0`,

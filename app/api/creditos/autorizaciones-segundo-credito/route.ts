@@ -23,8 +23,8 @@ export async function POST(request: Request) {
     const input = parseSecondCreditMutation(body);
     await ensureSecondCreditAuthorizationSchema();
     const result = await prisma.$transaction((tx) => mutateSecondCreditAuthorization(tx, input, access.user), { maxWait: 10_000, timeout: 30_000 });
-    const { documento, activeCredits, activeFolios, canCreate, authorization, idempotent } = result;
-    return NextResponse.json({ ok: true, documento, activeCredits, activeFolios, canCreate, authorization, idempotent }, { headers });
+    const { documento, activeCredits, maxActiveCredits, activeFolios, canCreate, authorization, idempotent } = result;
+    return NextResponse.json({ ok: true, documento, activeCredits, maxActiveCredits, activeFolios, canCreate, authorization, idempotent }, { headers });
   } catch (error) {
     if (error instanceof SecondCreditAuthorizationError) {
       return NextResponse.json({ ok: false, code: error.code, error: error.message }, { status: error.status, headers });

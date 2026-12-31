@@ -54,7 +54,21 @@ test("una autorización activa permite segundo y devuelve la revisión exacta pa
   assert.deepEqual(Array.from(audit.activeCreditIds), [1]);
 });
 
-test("la autorización nunca permite un tercer crédito ni saldos parcialmente pagados", async () => {
+test("el límite se evalúa por documento y queda en el respaldo de cada crédito adicional", async () => {
+  for (const maxActiveCredits of [3, 4, 5]) {
+    const other = "900900900";
+    const credits = Array.from({ length: maxActiveCredits - 1 }, (_, index) => credit(index + 1));
+    const { db, state } = database({ credits: [...credits, credit(9, { documento: other })], authorizations: [permission({ maxActiveCredits })] });
+    const snapshot = await store.assertSecondCreditEligibility(db, document);
+    assert.equal(snapshot.maxActiveCredits, maxActiveCredits);
+    assert.equal(snapshot.activeCreditIds.length, maxActiveCredits - 1);
+    await assert.rejects(store.assertSecondCreditEligibility(db, other), { code: "ACTIVE_CREDIT_EXISTS" });
+    state.credits.push(credit(maxActiveCredits));
+    await assert.rejects(store.assertSecondCreditEligibility(db, document), { code: "SECOND_CREDIT_LIMIT_REACHED", message: new RegExp(String(maxActiveCredits)) });
+  }
+});
+
+test("el permiso original de dos no permite un tercero aunque haya abonos parciales", async () => {
   for (const authorizations of [[], [permission()], [permission({ active: false })]]) {
     const { db } = database({ credits: [credit(1), credit(2, { totalAbonado: 999 })], authorizations });
     const row = (await store.getSecondCreditEligibility(db, [document])).get(document);

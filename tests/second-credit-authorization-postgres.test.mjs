@@ -41,6 +41,8 @@ test("PostgreSQL aislado: permisos, saldo, auditoría inmutable y carreras de se
   ))[0].id;
   const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
   const read = database(pool);
+  const legacyDocument = document();
+  const legacyId = randomUUID();
   try {
     await transaction(async (db) => {
       await db.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext('second-credit-test-schema-setup'))");
@@ -54,7 +56,124 @@ test("PostgreSQL aislado: permisos, saldo, auditoría inmutable y carreras de se
         "id" SERIAL PRIMARY KEY, "creditoId" INTEGER NOT NULL REFERENCES public."Credito"("id"),
         "valor" FLOAT8 NOT NULL, "estado" TEXT NOT NULL
       )`);
+      // Seed the old schema on a fresh test database. Repeated runs also check
+      // the default for writers that do not provide a limit.
+      await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS public."SecondCreditAuthorization" (
+        "id" UUID PRIMARY KEY, "documento" VARCHAR(13) NOT NULL UNIQUE CHECK ("documento" ~ '^[1-9][0-9]{2,12}$'),
+        "active" BOOLEAN NOT NULL DEFAULT false, "reason" TEXT NOT NULL CHECK (char_length(btrim("reason")) BETWEEN 5 AND 500),
+        "version" INTEGER NOT NULL DEFAULT 1 CHECK ("version">0),
+        "createdByUserId" INTEGER NOT NULL REFERENCES public."Usuario"("id") ON DELETE RESTRICT, "createdByName" TEXT NOT NULL,
+        "updatedByUserId" INTEGER NOT NULL REFERENCES public."Usuario"("id") ON DELETE RESTRICT, "updatedByName" TEXT NOT NULL,
+        "createdAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      await db.$executeRawUnsafe(`INSERT INTO public."SecondCreditAuthorization"
+        ("id","documento","active","reason","version","createdByUserId","createdByName","updatedByUserId","updatedByName")
+        VALUES ($1,$2,true,'Permiso anterior',3,$3,$4,$3,$4)`, legacyId, legacyDocument, actor.id, actor.nombre);
       for (let run = 0; run < 2; run++) for (const statement of secondCreditAuthorizationSchemaStatements) await db.$executeRawUnsafe(statement);
+    });
+
+    await t.test("la migración conserva la autorización de dos sin aumentar su cupo ni cambiar su versión", async () => {
+      const item = (await store.getSecondCreditEligibility(read, [legacyDocument])).get(legacyDocument);
+      assert.equal(item.maxActiveCredits, 2);
+      assert.equal(item.authorization.id, legacyId);
+      assert.equal(item.authorization.version, 3);
+      assert.equal(item.authorization.maxActiveCredits, 2);
+      assert.equal(item.authorization.reason, "Permiso anterior");
+      for (const limit of [1, 6]) {
+        await assert.rejects(pool.query(
+          'UPDATE public."SecondCreditAuthorization" SET "maxActiveCredits"=$1 WHERE "id"=$2', [limit, legacyId],
+        ), { code: "23514" });
+      }
+    });
+
+    await t.test("el máximo de cinco es por cédula y dos ventas simultáneas solo crean un quinto crédito", async () => {
+      const doc = document();
+      const grant = input => transaction(db => store.mutateSecondCreditAuthorization(db, input, actor));
+      const eligibility = async () => (await store.getSecondCreditEligibility(read, [doc])).get(doc);
+      const createInTransaction = async db => {
+        const audit = await store.assertSecondCreditEligibility(db, doc, { lock: true });
+        const id = await insertCredit(db, doc);
+        return { id, audit };
+      };
+      const create = () => transaction(createInTransaction);
+      const ids = [await transaction(db => insertCredit(db, doc))];
+      const original = await grant(mutation(doc));
+      assert.equal(original.maxActiveCredits, 2);
+      ids.push((await create()).id);
+      await assert.rejects(create(), { code: "SECOND_CREDIT_LIMIT_REACHED" });
+
+      const increase = mutation(doc, { maxActiveCredits: 5, expectedVersion: 1 });
+      const expanded = await grant(increase);
+      assert.equal(expanded.authorization.id, original.authorization.id);
+      assert.equal(expanded.maxActiveCredits, 5);
+      assert.equal(expanded.canCreate, true);
+      assert.equal((await grant(increase)).idempotent, true);
+      await assert.rejects(grant({ ...increase, maxActiveCredits: 4 }), { code: "MUTATION_CONFLICT" });
+      const unrelated = (await store.getSecondCreditEligibility(read, [legacyDocument])).get(legacyDocument);
+      assert.equal(unrelated.maxActiveCredits, 2);
+      for (const ordinal of [3, 4]) {
+        const { audit, id } = await create();
+        assert.equal(audit.maxActiveCredits, 5);
+        assert.equal(audit.version, 2);
+        assert.equal(audit.activeCreditIds.length, ordinal - 1);
+        assert.deepEqual([...audit.activeCreditIds], ids);
+        ids.push(id);
+      }
+      // Both transactions must be open before either attempts the last slot.
+      const ready = deferred();
+      let entered = 0;
+      const compete = () => transaction(async db => {
+        if (++entered === 2) ready.resolve();
+        await ready.promise;
+        return createInTransaction(db);
+      }).finally(ready.resolve);
+      const competing = await Promise.allSettled([compete(), compete()]);
+      const fulfilled = competing.filter(result => result.status === "fulfilled");
+      assert.equal(fulfilled.length, 1);
+      assert.equal(competing.find(result => result.status === "rejected").reason.code, "SECOND_CREDIT_LIMIT_REACHED");
+      assert.deepEqual([...fulfilled[0].value.audit.activeCreditIds], ids);
+      ids.push(fulfilled[0].value.id);
+      await assert.rejects(create(), { code: "SECOND_CREDIT_LIMIT_REACHED" });
+      const full = await eligibility();
+      assert.equal(full.activeCredits, 5);
+      assert.equal(full.canCreate, false);
+
+      const reduced = await grant(mutation(doc, { maxActiveCredits: 3, expectedVersion: 2 }));
+      assert.equal(reduced.maxActiveCredits, 3);
+      assert.equal(reduced.canCreate, false);
+      await assert.rejects(create(), { code: "SECOND_CREDIT_LIMIT_REACHED" });
+      const revoked = await grant(mutation(doc, { action: "REVOKE", expectedVersion: 3 }));
+      assert.equal(revoked.maxActiveCredits, 1);
+      assert.equal(revoked.canCreate, false);
+      assert.equal(revoked.authorization.active, false);
+      assert.equal((await grant(increase)).maxActiveCredits, 1);
+      assert.deepEqual([...(await eligibility()).activeCreditIds], ids);
+      const events = await pool.query(`SELECT "action", "before", "after" FROM public."SecondCreditAuthorizationEvent"
+        WHERE "authorizationId"=$1 ORDER BY ("after"->>'version')::int`, [original.authorization.id]);
+      assert.deepEqual(events.rows.map(event => event.action), ["AUTHORIZE", "AUTHORIZE", "AUTHORIZE", "REVOKE"]);
+      assert.deepEqual(events.rows.map(event => event.after.version), [1, 2, 3, 4]);
+      assert.deepEqual(events.rows.slice(1).map(event => event.before.maxActiveCredits), [2, 5, 3]);
+      assert.deepEqual(events.rows.slice(0, 3).map(event => event.after.maxActiveCredits), [2, 5, 3]);
+      assert.equal(events.rows[3].after.active, false);
+    });
+
+    await t.test("los créditos existentes cuentan para el nuevo límite y solo los vigentes consumen cupo", async () => {
+      const doc = document();
+      const ids = [];
+      for (let i = 0; i < 3; i++) ids.push(await transaction(db => insertCredit(db, doc)));
+      const setLimit = (maxActiveCredits, expectedVersion) => transaction(db =>
+        store.mutateSecondCreditAuthorization(db, mutation(doc, { maxActiveCredits, expectedVersion }), actor));
+      const expanded = await setLimit(5, 0);
+      assert.equal(expanded.activeCredits, 3);
+      assert.equal(expanded.maxActiveCredits, 5);
+      assert.equal(expanded.canCreate, true);
+      assert.equal((await setLimit(2, 1)).canCreate, false);
+      await pool.query('UPDATE public."Credito" SET "estado"=\'ANULADO\' WHERE "id"=$1', [ids[0]]);
+      await assert.rejects(store.assertSecondCreditEligibility(read, doc), { code: "SECOND_CREDIT_LIMIT_REACHED" });
+      await pool.query('INSERT INTO public."CreditoAbono" ("creditoId","valor","estado") VALUES ($1,1000,\'ACTIVO\')', [ids[1]]);
+      const audit = await store.assertSecondCreditEligibility(read, doc);
+      assert.equal(audit.maxActiveCredits, 2);
+      assert.deepEqual([...audit.activeCreditIds], [ids[2]]);
     });
 
     await t.test("esquema no crea autorizaciones y documento normalizado identifica crédito histórico", async () => {
@@ -62,6 +181,7 @@ test("PostgreSQL aislado: permisos, saldo, auditoría inmutable y carreras de se
       await transaction((db) => insertCredit(db, `CC-${doc}`));
       const item = (await store.getSecondCreditEligibility(read, [doc])).get(doc);
       assert.equal(item.authorization, null);
+      assert.equal(item.maxActiveCredits, 1);
       assert.equal(item.activeCredits, 1);
       assert.equal(item.canCreate, false);
       await assert.rejects(transaction((db) => store.assertSecondCreditEligibility(db, doc, { lock: true })), { code: "ACTIVE_CREDIT_EXISTS" });

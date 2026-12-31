@@ -26,8 +26,8 @@ export async function POST(request: Request) {
     const documento = normalizeSecondCreditDocument(documentNumber);
     await ensureSecondCreditAuthorizationSchema();
     const item = (await getSecondCreditEligibility(prisma, [documento])).get(documento)!;
-    const { activeCredits, activeFolios, canCreate, authorization } = item;
-    return NextResponse.json({ ok: true, documento, activeCredits, activeFolios, canCreate, authorization }, { headers });
+    const { activeCredits, maxActiveCredits, activeFolios, canCreate, authorization } = item;
+    return NextResponse.json({ ok: true, documento, activeCredits, maxActiveCredits, activeFolios, canCreate, authorization }, { headers });
   } catch (error) {
     if (error instanceof SecondCreditAuthorizationError) {
       return NextResponse.json({ ok: false, code: error.code, error: error.message }, { status: error.status, headers });

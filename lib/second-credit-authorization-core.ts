@@ -30,7 +30,18 @@ export type SecondCreditMutation = {
   reason: string;
   mutationId: string;
   expectedVersion: number;
+  maxActiveCredits?: number;
 };
+
+export function isValidCreditLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 2 && value <= 5;
+}
+
+export function creditLimitReachedMessage(limit: number) {
+  if (limit === 2) return "La cédula ya tiene dos créditos vigentes. La autorización no permite un tercer crédito.";
+  if (limit === 1) return "La cédula ya tiene créditos vigentes y no cuenta con autorización para otro crédito.";
+  return `La cédula alcanzó el máximo autorizado de ${limit} créditos vigentes.`;
+}
 
 export function parseSecondCreditMutation(input: unknown): SecondCreditMutation {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -51,5 +62,12 @@ export function parseSecondCreditMutation(input: unknown): SecondCreditMutation 
   if (typeof body.expectedVersion !== "number" || !Number.isSafeInteger(body.expectedVersion) || body.expectedVersion < 0) {
     throw new SecondCreditAuthorizationError("INVALID_VERSION", "Consulta la cédula antes de modificar su autorización.");
   }
-  return { documento, action: body.action, reason, mutationId: body.mutationId.toLowerCase(), expectedVersion: body.expectedVersion };
+  const limit = body.maxActiveCredits;
+  if (limit !== undefined && (body.action !== "AUTHORIZE" || !isValidCreditLimit(limit))) {
+    throw new SecondCreditAuthorizationError("INVALID_CREDIT_LIMIT", "Elige un máximo de 2 a 5 créditos vigentes.");
+  }
+  return {
+    documento, action: body.action, reason, mutationId: body.mutationId.toLowerCase(), expectedVersion: body.expectedVersion,
+    ...(limit !== undefined ? { maxActiveCredits: limit } : {}),
+  };
 }

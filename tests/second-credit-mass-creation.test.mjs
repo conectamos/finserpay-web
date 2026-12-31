@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { routeFixture, catalogs, sample, call } from "./mass-credit-sadmin-fixture.mjs";
+import { routeFixture, catalogs, sample, individualSample, call } from "./mass-credit-sadmin-fixture.mjs";
+import { core } from "./second-credit-authorization-fixture.mjs";
 
 const doc = "900001";
-const permission = () => ({ id: randomUUID(), documento: doc, active: true, version: 1,
+const permission = () => ({ id: randomUUID(), documento: doc, active: true, version: 1, maxActiveCredits: 2,
   reason: "Autorización administrativa del segundo crédito", createdAt: "2026-09-27T12:00:00Z",
   updatedAt: "2026-09-27T12:00:00Z", createdByName: "Admin central", updatedByName: "Admin central" });
 const credit = (id, changes = {}) => ({ id, folio: `FC-${id}`, clienteDocumento: doc,
@@ -79,6 +80,52 @@ test("CSV and individual create an authorized second credit, preserve amounts an
     state.authorization = { ...state.authorization, active: false, version: 2 };
     assert.deepEqual((await call(route, rows, mutation)).data, response.data); assert.equal(state.credits.length, rows.length + 1);
   }
+});
+
+test("individual and CSV enforce the same authorized total and record each additional credit", async () => {
+  const { route, state } = fixture({ existing: [credit(1), credit(2)] });
+  state.authorization.maxActiveCredits = 5;
+  for (const n of [3, 4, 5]) {
+    const inputMode = n === 4 ? "bulk" : "single";
+    const rows = [inputMode === "single" ? individualSample(n, { cedula: doc }) : sample(n, { cedula: doc })];
+    assert.equal((await call(route, rows, { inputMode })).data.summary.valid, 1);
+    assert.equal((await call(route, rows, { inputMode, ...request() })).data.created, 1);
+    const audit = state.credits.at(-1).contratoSnapshot.origen.segundoCreditoAutorizacion;
+    assert.equal(audit.id, state.authorization.id);
+    assert.equal(audit.maxActiveCredits, 5);
+    assert.equal(audit.activeCreditIds.length, n - 1);
+  }
+  const sixth = [individualSample(6, { cedula: doc, maxActiveCredits: 6 })];
+  for (const options of [{}, request()]) {
+    const result = await call(route, sixth, { inputMode: "single", maxActiveCredits: 6, ...options });
+    assert.equal(result.data.summary.invalid, 1);
+    assert.ok(result.data.rows[0].errors.includes(core.creditLimitReachedMessage(5)));
+    assert.equal(state.credits.length, 5);
+  }
+});
+
+test("the individual commit checks a lowered limit even after a successful preview", async () => {
+  const { route, state } = fixture({ existing: [credit(1), credit(2), credit(3)] });
+  const rows = [individualSample(4, { cedula: doc })];
+  state.authorization.maxActiveCredits = 5;
+  assert.equal((await call(route, rows, { inputMode: "single" })).data.summary.valid, 1);
+  state.authorization = { ...state.authorization, version: 2, maxActiveCredits: 3 };
+  const result = await call(route, rows, { inputMode: "single", ...request() });
+  assert.equal(result.data.commit, false);
+  assert.ok(result.data.rows[0].errors.includes(core.creditLimitReachedMessage(3)));
+  assert.equal(state.credits.length, 3);
+});
+
+test("competing requests cannot consume the same last authorized slot", async () => {
+  const { route, state } = fixture({ existing: [credit(1), credit(2), credit(3), credit(4)] });
+  state.authorization.maxActiveCredits = 5;
+  const results = await Promise.all([
+    call(route, [individualSample(5, { cedula: doc })], { inputMode: "single", ...request() }),
+    call(route, [sample(6, { cedula: doc })], request()),
+  ]);
+  assert.equal(results.filter(item => item.data.commit).length, 1);
+  assert.equal(state.credits.length, 5);
+  assert.ok(results.find(item => !item.data.commit).data.rows[0].errors.includes(core.creditLimitReachedMessage(5)));
 });
 
 test("a revoked authorization or a second existing debt invalidates an earlier valid preview before commit", async () => {

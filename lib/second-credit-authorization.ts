@@ -4,6 +4,8 @@ import prisma from "@/lib/prisma";
 import { resolveCreditPaymentSummary } from "@/lib/credit-factory";
 import { secondCreditAuthorizationSchemaStatements } from "../scripts/second-credit-authorization-schema.mjs";
 import {
+  creditLimitReachedMessage,
+  isValidCreditLimit,
   normalizeSecondCreditDocument,
   secondCreditAuthorizationUnavailable,
   SecondCreditAuthorizationError,
@@ -20,6 +22,7 @@ export type SecondCreditAuthorization = {
   documento: string;
   active: boolean;
   version: number;
+  maxActiveCredits: number;
   reason: string;
   createdAt: Date | string;
   updatedAt: Date | string;
@@ -29,6 +32,7 @@ export type SecondCreditAuthorization = {
 export type SecondCreditEligibility = {
   documento: string;
   activeCredits: number;
+  maxActiveCredits: number;
   activeCreditIds: number[];
   activeFolios: string[];
   authorization: SecondCreditAuthorization | null;
@@ -38,13 +42,14 @@ export type SecondCreditCreationAuthorization = {
   id: string;
   documento: string;
   version: number;
+  maxActiveCredits: number;
   reason: string;
   authorizedByName: string;
   authorizedAt: string;
   activeCreditIds: number[];
   activeFolios: string[];
 };
-const columns = `"id", "documento", "active", "version", "reason", "createdAt", "updatedAt", "createdByName", "updatedByName"`;
+const columns = `"id", "documento", "active", "version", "reason", "createdAt", "updatedAt", "createdByName", "updatedByName", "maxActiveCredits"`;
 let schemaReady: Promise<void> | null = null;
 
 /** Run outside credit-creation transactions; schema locks must precede document/identity locks. */
@@ -68,11 +73,17 @@ export async function lockSecondCreditDocument(db: SecondCreditDatabase, documen
   await db.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `DOCUMENT_BLACKLIST:${documento}`);
 }
 
+function creditLimit(authorization: SecondCreditAuthorization | null) {
+  if (!authorization?.active) return 1;
+  if (!isValidCreditLimit(authorization.maxActiveCredits)) throw secondCreditAuthorizationUnavailable();
+  return authorization.maxActiveCredits;
+}
+
 /** Never consult legacy exception rows; an explicit new central authorization is required. */
 export async function getSecondCreditEligibility(db: SecondCreditDatabase, documents: unknown[]): Promise<Map<string, SecondCreditEligibility>> {
   const normalized = [...new Set(documents.map(normalizeSecondCreditDocument))].sort();
   const result = new Map<string, SecondCreditEligibility>(normalized.map((documento) => [documento, {
-    documento, activeCredits: 0, activeCreditIds: [], activeFolios: [], authorization: null, canCreate: true,
+    documento, activeCredits: 0, maxActiveCredits: 1, activeCreditIds: [], activeFolios: [], authorization: null, canCreate: true,
   }]));
   if (!normalized.length) return result;
   try {
@@ -116,7 +127,8 @@ export async function getSecondCreditEligibility(db: SecondCreditDatabase, docum
       }
     }
     for (const item of result.values()) {
-      item.canCreate = item.activeCredits === 0 || (item.activeCredits === 1 && item.authorization?.active === true);
+      item.maxActiveCredits = creditLimit(item.authorization);
+      item.canCreate = item.activeCredits < item.maxActiveCredits;
     }
     return result;
   } catch (error) {
@@ -127,11 +139,12 @@ export async function getSecondCreditEligibility(db: SecondCreditDatabase, docum
 
 export function secondCreditCreationAuthorization(item: SecondCreditEligibility): SecondCreditCreationAuthorization | null {
   const authorization = item.authorization;
-  if (item.activeCredits !== 1 || !item.canCreate || !authorization?.active) return null;
+  if (item.activeCredits < 1 || !item.canCreate || !authorization?.active) return null;
   const authorizedAt = new Date(authorization.updatedAt);
   if (!Number.isFinite(authorizedAt.getTime())) throw secondCreditAuthorizationUnavailable();
   return {
     id: authorization.id, documento: item.documento, version: authorization.version, reason: authorization.reason,
+    maxActiveCredits: item.maxActiveCredits,
     authorizedByName: authorization.updatedByName, authorizedAt: authorizedAt.toISOString(),
     activeCreditIds: [...item.activeCreditIds], activeFolios: [...item.activeFolios],
   };
@@ -142,8 +155,8 @@ export async function assertSecondCreditEligibility(db: SecondCreditDatabase, do
   try {
     if (options.lock) await lockSecondCreditDocument(db, documento);
     const item = (await getSecondCreditEligibility(db, [documento])).get(documento)!;
-    if (item.activeCredits >= 2) {
-      throw new SecondCreditAuthorizationError("SECOND_CREDIT_LIMIT_REACHED", "La cédula ya tiene dos créditos vigentes. La autorización no permite un tercer crédito.", 409);
+    if (!item.canCreate && item.activeCredits >= 2) {
+      throw new SecondCreditAuthorizationError("SECOND_CREDIT_LIMIT_REACHED", creditLimitReachedMessage(item.maxActiveCredits), 409);
     }
     if (!item.canCreate) {
       throw new SecondCreditAuthorizationError("ACTIVE_CREDIT_EXISTS", `La cédula ya tiene saldo vigente en el crédito ${item.activeFolios[0]}. Requiere autorización del administrador central para un segundo crédito.`, 409);
@@ -178,21 +191,26 @@ export async function mutateSecondCreditAuthorization(db: SecondCreditDatabase, 
   }
   const active = input.action === "AUTHORIZE";
   if (!before && !active) throw new SecondCreditAuthorizationError("NOT_FOUND", "Esta cédula no tiene una autorización para revocar.", 404);
-  if (before?.active === active) throw new SecondCreditAuthorizationError("STATE_CONFLICT", "La autorización ya tiene ese estado. Consulta de nuevo la cédula.", 409);
+  const limit = active ? input.maxActiveCredits ?? 2 : before?.maxActiveCredits ?? 2;
+  if (!isValidCreditLimit(limit)) throw new SecondCreditAuthorizationError("INVALID_CREDIT_LIMIT", "Elige un máximo de 2 a 5 créditos vigentes.");
+  if (before?.active === active && (!active || input.maxActiveCredits === undefined || before.maxActiveCredits === limit)) {
+    throw new SecondCreditAuthorizationError("STATE_CONFLICT", "La autorización ya tiene ese estado. Consulta de nuevo la cédula.", 409);
+  }
   const current = (await getSecondCreditEligibility(db, [input.documento])).get(input.documento)!;
-  if (active && current.activeCredits >= 2) {
-    throw new SecondCreditAuthorizationError("SECOND_CREDIT_LIMIT_REACHED", "La cédula ya tiene dos créditos vigentes. No es posible autorizar un tercero.", 409);
+  // A reduction only restricts subsequent originations. Existing credits are never modified.
+  if (active && limit >= current.maxActiveCredits && current.activeCredits >= limit) {
+    throw new SecondCreditAuthorizationError("SECOND_CREDIT_LIMIT_REACHED", creditLimitReachedMessage(limit), 409);
   }
   const id = before?.id ?? randomUUID();
   const saved = before
     ? await db.$queryRawUnsafe<SecondCreditAuthorization[]>(
       `UPDATE public."SecondCreditAuthorization" SET "active"=$2,"reason"=$3,"version"="version"+1,
-        "updatedByUserId"=$4,"updatedByName"=$5,"updatedAt"=CURRENT_TIMESTAMP
-       WHERE "id"=$1::uuid RETURNING ${columns}`, id, active, input.reason, actor.id, actor.nombre,
+        "updatedByUserId"=$4,"updatedByName"=$5,"updatedAt"=CURRENT_TIMESTAMP,"maxActiveCredits"=$6
+       WHERE "id"=$1::uuid RETURNING ${columns}`, id, active, input.reason, actor.id, actor.nombre, limit,
     )
     : await db.$queryRawUnsafe<SecondCreditAuthorization[]>(
-      `INSERT INTO public."SecondCreditAuthorization" ("id","documento","active","reason","createdByUserId","createdByName","updatedByUserId","updatedByName")
-       VALUES ($1::uuid,$2,$3,$4,$5,$6,$5,$6) RETURNING ${columns}`, id, input.documento, active, input.reason, actor.id, actor.nombre,
+      `INSERT INTO public."SecondCreditAuthorization" ("id","documento","active","reason","createdByUserId","createdByName","updatedByUserId","updatedByName","maxActiveCredits")
+       VALUES ($1::uuid,$2,$3,$4,$5,$6,$5,$6,$7) RETURNING ${columns}`, id, input.documento, active, input.reason, actor.id, actor.nombre, limit,
     );
   const authorization = saved[0];
   if (!authorization) throw secondCreditAuthorizationUnavailable();
@@ -203,5 +221,6 @@ export async function mutateSecondCreditAuthorization(db: SecondCreditDatabase, 
     before ? JSON.stringify(before) : null, JSON.stringify(authorization),
   );
   if (insertedEvents !== 1) throw secondCreditAuthorizationUnavailable();
-  return { ...current, authorization, canCreate: current.activeCredits === 0 || (current.activeCredits === 1 && active), idempotent: false };
+  const maxActiveCredits = creditLimit(authorization);
+  return { ...current, authorization, maxActiveCredits, canCreate: current.activeCredits < maxActiveCredits, idempotent: false };
 }

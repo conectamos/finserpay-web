@@ -1,3 +1,13 @@
+// Only prepare the authorization schema for this exact web release.
+const creditLimitCommit = process.env.FINSER_DOCUMENT_CREDIT_LIMIT_RELEASE_COMMIT;
+if (creditLimitCommit && creditLimitCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  const conflict = Object.entries(process.env).some(([name, value]) =>
+    name !== "FINSER_DOCUMENT_CREDIT_LIMIT_RELEASE_COMMIT" && /^FINSER_.*_COMMIT$/.test(name) && value === creditLimitCommit);
+  if (!/^[0-9a-f]{40}$/.test(creditLimitCommit) || conflict) throw new Error("Revisión de despliegue inválida o en conflicto.");
+  await import("./ensure-second-credit-authorization-schema.mjs");
+  process.exit(0);
+}
+
 // Resume the existing conversation with bounded public context after human handling.
 const resumeContextCommit=process.env.FINSER_SARA_RESUME_CONTEXT_RELEASE_COMMIT;
 if(resumeContextCommit&&resumeContextCommit===process.env.RAILWAY_GIT_COMMIT_SHA){

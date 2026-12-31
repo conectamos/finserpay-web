@@ -3,7 +3,7 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import ConfirmDialog from "@/app/_components/finser-confirm-dialog";
-import { Button, EmptyState, Input, LoadingState, StatusPill } from "@/app/_components/finser-ui";
+import { Button, EmptyState, Input, LoadingState, Select, StatusPill } from "@/app/_components/finser-ui";
 import { ParameterDisclosure, ParameterHelp, ParameterSection } from "./credit-parameters-ui";
 import styles from "./credit-parameters.module.css";
 
@@ -11,6 +11,7 @@ type Authorization = {
   id: string;
   documento: string;
   active: boolean;
+  maxActiveCredits?: number;
   version: number;
   reason: string;
   createdAt: string;
@@ -22,6 +23,7 @@ type Authorization = {
 type Lookup = {
   documento: string;
   activeCredits: number;
+  maxActiveCredits: number;
   activeFolios: string[];
   canCreate: boolean;
   authorization: Authorization | null;
@@ -30,12 +32,14 @@ type Lookup = {
 type Mutation = {
   documentNumber: string;
   action: "AUTHORIZE" | "REVOKE";
+  maxActiveCredits?: number;
   reason: string;
   mutationId: string;
   expectedVersion: number;
 };
 
 const ENDPOINT = "/api/creditos/autorizaciones-segundo-credito";
+const CREDIT_LIMITS = [2, 3, 4, 5];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -56,9 +60,15 @@ function parseLookup(payload: unknown, documentNumber: string): Lookup {
       typeof authorization.createdAt !== "string" || typeof authorization.updatedAt !== "string")) {
     throw new Error("No se pudo confirmar la autorización. Consulta de nuevo.");
   }
+  const maxActiveCredits = authorization?.active ? (authorization.maxActiveCredits ?? 2) : 1;
+  if (typeof maxActiveCredits !== "number" || (authorization?.active && !CREDIT_LIMITS.includes(maxActiveCredits)) ||
+      (payload.maxActiveCredits !== undefined && payload.maxActiveCredits !== maxActiveCredits)) {
+    throw new Error("No se pudo confirmar el límite de créditos. Consulta de nuevo.");
+  }
   return {
     documento: documentNumber,
     activeCredits: Number(payload.activeCredits),
+    maxActiveCredits,
     activeFolios: payload.activeFolios as string[],
     canCreate: payload.canCreate,
     authorization: authorization as Authorization | null,
@@ -83,6 +93,7 @@ function formatDate(value: string) {
 export default function SecondCreditAuthorizationConsole() {
   const [documentNumber, setDocumentNumber] = useState("");
   const [lookup, setLookup] = useState<Lookup | null>(null);
+  const [selectedLimit, setSelectedLimit] = useState(2);
   const [reason, setReason] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -93,6 +104,15 @@ export default function SecondCreditAuthorizationConsole() {
   const searchAbort = useRef<AbortController | null>(null);
   const savingRef = useRef(false);
   const busy = loading || saving;
+  const authorization = lookup?.authorization;
+  const canAuthorize = lookup && CREDIT_LIMITS.includes(selectedLimit) && selectedLimit !== lookup.maxActiveCredits &&
+    (selectedLimit < lookup.maxActiveCredits || selectedLimit > lookup.activeCredits);
+  const proposedSlots = lookup ? selectedLimit - lookup.activeCredits : 0;
+
+  function showLookup(result: Lookup) {
+    setLookup(result);
+    setSelectedLimit(result.authorization?.active ? result.maxActiveCredits : 2);
+  }
 
   useEffect(() => () => searchAbort.current?.abort(), []);
 
@@ -129,7 +149,7 @@ export default function SecondCreditAuthorizationConsole() {
       });
       const payload: unknown = await response.json().catch(() => null);
       if (!response.ok) throw new Error(responseError(payload, "No se pudo consultar la cédula. Reintenta."));
-      if (!controller.signal.aborted) setLookup(parseLookup(payload, normalizedDocumentNumber));
+      if (!controller.signal.aborted) showLookup(parseLookup(payload, normalizedDocumentNumber));
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "No se pudo consultar la cédula. Reintenta.");
     } finally {
@@ -138,7 +158,7 @@ export default function SecondCreditAuthorizationConsole() {
   }
 
   function prepareMutation(action: Mutation["action"]) {
-    if (!lookup || busy || (action === "AUTHORIZE" && lookup.activeCredits >= 2)) return;
+    if (!lookup || busy || pendingMutation || (action === "AUTHORIZE" ? !canAuthorize : !authorization?.active)) return;
     const cleanReason = reason.trim();
     if (cleanReason.length < 5 || cleanReason.length > 500) {
       setError("Escribe un motivo de 5 a 500 caracteres para registrar la decisión.");
@@ -148,6 +168,7 @@ export default function SecondCreditAuthorizationConsole() {
     setNotice(null);
     setPendingMutation({
       documentNumber: lookup.documento, action, reason: cleanReason,
+      ...(action === "AUTHORIZE" ? { maxActiveCredits: selectedLimit } : {}),
       mutationId: crypto.randomUUID(), expectedVersion: lookup.authorization?.version ?? 0,
     });
     setConfirmOpen(true);
@@ -173,14 +194,17 @@ export default function SecondCreditAuthorizationConsole() {
         throw new Error(responseError(payload, "No se pudo guardar la decisión. Reintenta."));
       }
       const next = parseLookup(payload, pendingMutation.documentNumber);
-      if (next.authorization?.active !== (pendingMutation.action === "AUTHORIZE")) {
+      if (next.authorization?.active !== (pendingMutation.action === "AUTHORIZE") ||
+          (pendingMutation.action === "AUTHORIZE" && next.maxActiveCredits !== pendingMutation.maxActiveCredits)) {
+        setLookup(null);
+        setPendingMutation(null);
         throw new Error("El servidor no confirmó el cambio de autorización. Consulta de nuevo antes de continuar.");
       }
-      setLookup(next);
+      showLookup(next);
       setReason("");
       setNotice(pendingMutation.action === "AUTHORIZE"
-        ? "Autorización registrada. Esta cédula puede tener hasta dos créditos vigentes; se mantienen las evaluaciones y aprobaciones."
-        : "Autorización revocada. Se aplica nuevamente el bloqueo cuando hay un crédito vigente.");
+        ? (authorization?.active ? "Límite actualizado." : "Autorización registrada.") + ` Máximo de ${next.maxActiveCredits} créditos vigentes en total.`
+        : "Autorización revocada. El límite vuelve a ser de un crédito vigente. Los créditos existentes se conservan.");
       setPendingMutation(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "No se pudo guardar la decisión. Reintenta.");
@@ -191,7 +215,6 @@ export default function SecondCreditAuthorizationConsole() {
     }
   }
 
-  const authorization = lookup?.authorization;
   const authorizing = pendingMutation?.action === "AUTHORIZE";
   const reasonValid = reason.trim().length >= 5 && reason.trim().length <= 500;
   const feedback = error ? (
@@ -206,12 +229,12 @@ export default function SecondCreditAuthorizationConsole() {
   ) : null;
 
   return (
-    <section className={styles.tabContent} aria-label="Autorizaciones para segundo crédito">
-      <ParameterSection title="Segundo crédito" action={
+    <section className={styles.tabContent} aria-label="Autorizaciones de créditos por cédula">
+      <ParameterSection title="Segundo crédito y adicionales" action={
         <ParameterHelp title="Condiciones de autorización">
-          Con saldo pendiente no puede sacar otro crédito. Una autorización activa permite hasta dos
-          créditos vigentes. Se mantienen las evaluaciones y aprobaciones existentes. Solo el
-          administrador central puede registrar o revocar esta autorización.
+          El límite habitual es de un crédito vigente por cédula. Solo el administrador central puede
+          autorizar de 2 a 5 en total, cambiar el límite o revocar la autorización. Cada solicitud
+          conserva sus evaluaciones y aprobaciones.
         </ParameterHelp>
       }>
         <div className={styles.controlStack}>
@@ -233,21 +256,21 @@ export default function SecondCreditAuthorizationConsole() {
       {loading ? <LoadingState label="Consultando créditos vigentes y autorización..." /> : lookup ? (
         <ParameterSection title={`Cédula terminada en ${lookup.documento.slice(-4)}`} action={
             <StatusPill tone={authorization?.active ? "positive" : "neutral"}>
-              {authorization?.active ? "Autorización activa · máximo 2" : "Sin autorización activa"}
+              {authorization?.active ? `Autorización activa · máximo ${lookup.maxActiveCredits}` : "Sin autorización activa"}
             </StatusPill>
         }>
           <div className={styles.controlLayout}>
             <div className={styles.controlStack}>
               <dl className={styles.controlMetrics}>
                 <div><dt>Créditos vigentes</dt><dd>{lookup.activeCredits}</dd></div>
-                <div><dt>Límite con autorización</dt><dd>2 créditos vigentes</dd></div>
-                <div><dt>Nueva solicitud</dt><dd>{lookup.canCreate ? "Permitida" : "Bloqueada"}</dd></div>
+                <div><dt>Límite actual</dt><dd>{lookup.maxActiveCredits}</dd></div>
+                <div><dt>Cupos disponibles</dt><dd>{Math.max(0, lookup.maxActiveCredits - lookup.activeCredits)}</dd></div>
               </dl>
               {lookup.activeFolios.length ? <p className={styles.muted}>Créditos vigentes {lookup.activeFolios.join(", ")}</p> : null}
-              <p className={lookup.activeCredits >= 2 || !lookup.canCreate ? styles.warning : styles.muted}>
-                {lookup.activeCredits >= 2 ? "Ya tiene dos o más créditos vigentes. No puede crear otro aunque la autorización esté activa."
-                  : lookup.canCreate ? "Puede solicitar un nuevo crédito, sujeto a las evaluaciones y aprobaciones vigentes."
-                    : "El crédito vigente bloquea una nueva solicitud. El administrador puede autorizar el segundo crédito."}
+              <p className={lookup.canCreate ? styles.muted : styles.warning}>
+                {lookup.canCreate ? "Puede solicitar un nuevo crédito, sujeto a las evaluaciones y aprobaciones vigentes."
+                  : lookup.activeCredits >= 5 ? "Ya tiene 5 o más créditos vigentes. No hay cupos disponibles."
+                    : "Nueva solicitud bloqueada. Para habilitar otro crédito, autoriza un límite superior al número de créditos vigentes."}
               </p>
               {authorization ? <ParameterDisclosure title="Última decisión" badge={`Versión ${authorization.version}`}>
                 <dl className={styles.controlMetrics}>
@@ -260,34 +283,59 @@ export default function SecondCreditAuthorizationConsole() {
             <div className={styles.controlEditor}>
               <h4 className={styles.controlHeading}>Gestionar autorización</h4>
               <div className={styles.field}>
+                <label htmlFor="second-credit-limit">Máximo de créditos vigentes</label>
+                <Select id="second-credit-limit" value={selectedLimit} disabled={busy}
+                  aria-describedby="second-credit-limit-help"
+                  onChange={(event) => {
+                    setSelectedLimit(Number(event.target.value));
+                    setPendingMutation(null);
+                    setError(null);
+                    setNotice(null);
+                  }}>
+                  {CREDIT_LIMITS.map(limit => <option key={limit} value={limit}>{limit} créditos en total</option>)}
+                </Select>
+                <p id="second-credit-limit-help" className={styles.muted} aria-live="polite">
+                  {proposedSlots > 0
+                    ? `El límite incluye los créditos vigentes. Con este límite ${proposedSlots === 1 ? "queda 1 cupo" : `quedan ${proposedSlots} cupos`}.`
+                    : selectedLimit <= lookup.maxActiveCredits
+                      ? "Los créditos existentes se conservan. No habrá cupo hasta que los créditos vigentes sean menos que el límite."
+                      : "Para autorizar, el límite debe superar el número de créditos vigentes."}
+                </p>
+              </div>
+              <div className={styles.field}>
                 <label htmlFor="second-credit-reason">Motivo de la decisión</label>
                 <textarea id="second-credit-reason" className="fp-ui-input resize-y" rows={3} maxLength={500}
                   value={reason} disabled={busy} aria-describedby="second-credit-reason-help"
                   onChange={(event) => { setReason(event.target.value); setPendingMutation(null); setError(null); setNotice(null); }}
-                  placeholder="Describe por qué autorizas o revocas el segundo crédito" />
+                  placeholder="Explica el motivo de la autorización, el cambio o la revocación" />
                 <p id="second-credit-reason-help" className={styles.muted}>
                   De 5 a 500 caracteres. Se registra motivo, responsable y fecha.
                 </p>
               </div>
               <div className={styles.actions}>
-                <Button variant={authorization?.active ? "danger" : "primary"}
-                  disabled={busy || !reasonValid || Boolean(pendingMutation) || (!authorization?.active && lookup.activeCredits >= 2)}
-                  onClick={() => prepareMutation(authorization?.active ? "REVOKE" : "AUTHORIZE")}>
-                  {saving ? "Guardando..." : authorization?.active ? "Revocar autorización" : "Autorizar segundo crédito"}
+                <Button disabled={busy || !reasonValid || Boolean(pendingMutation) || !canAuthorize}
+                  onClick={() => prepareMutation("AUTHORIZE")}>
+                  {saving && authorizing ? "Guardando..." : authorization?.active ? "Guardar límite"
+                    : selectedLimit === 2 ? "Autorizar segundo crédito" : `Autorizar hasta ${selectedLimit} créditos`}
                 </Button>
+                {authorization?.active ? <Button variant="danger"
+                  disabled={busy || !reasonValid || Boolean(pendingMutation)}
+                  onClick={() => prepareMutation("REVOKE")}>
+                  {saving && !authorizing ? "Revocando..." : "Revocar autorización"}
+                </Button> : null}
               </div>
               {feedback}
               {notice ? <div role="status" aria-live="polite" className={styles.notice}>{notice}</div> : null}
             </div>
           </div>
         </ParameterSection>
-      ) : !error ? <EmptyState title="Consulta una cédula para autorizar un segundo crédito"
-        description="Solo el administrador central puede gestionar la autorización." className={styles.empty} /> : null}
+      ) : !error ? <EmptyState title="Consulta una cédula para gestionar su límite de créditos"
+        description="Puedes autorizar de 2 a 5 créditos vigentes en total para esa cédula." className={styles.empty} /> : null}
 
       <ConfirmDialog open={confirmOpen && Boolean(pendingMutation)}
-        title={authorizing ? "Autorizar segundo crédito" : "Revocar autorización"}
+        title={authorizing ? (authorization?.active ? "Cambiar límite de créditos" : "Autorizar créditos adicionales") : "Revocar autorización"}
         description={authorizing
-          ? `La cédula terminada en ${pendingMutation?.documentNumber.slice(-4)} podrá tener hasta dos créditos vigentes mientras esta autorización esté activa. Se mantienen las evaluaciones y aprobaciones. Motivo: ${pendingMutation?.reason}`
+          ? `Se autorizarán hasta ${pendingMutation?.maxActiveCredits} créditos vigentes en total para la cédula terminada en ${pendingMutation?.documentNumber.slice(-4)}. Los créditos existentes se conservan y cuentan para el límite. Se mantienen las evaluaciones y aprobaciones. Motivo: ${pendingMutation?.reason}`
           : `Se revocará la autorización de la cédula terminada en ${pendingMutation?.documentNumber.slice(-4)}. Los créditos existentes se conservan y una nueva solicitud queda bloqueada si hay saldo pendiente. Motivo: ${pendingMutation?.reason}`}
         confirmLabel={authorizing ? "Confirmar autorización" : "Confirmar revocación"}
         danger={!authorizing} busy={saving}

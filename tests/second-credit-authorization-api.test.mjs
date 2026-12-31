@@ -77,6 +77,7 @@ test("autorizar atribuye actor a la sesión y guarda permiso y auditoría en una
   const result = await body(await route.POST(request({ ...grantBody, actorUserId: 88, actorName: "Actor falso", active: false })));
   assert.equal(result.authorization.active, true);
   assert.equal(result.authorization.version, 1);
+  assert.equal(result.maxActiveCredits, 2);
   assert.equal(result.canCreate, true);
   assert.equal(result.idempotent, false);
   assert.equal(state.events.length, 1);
@@ -84,6 +85,37 @@ test("autorizar atribuye actor a la sesión y guarda permiso y auditoría en una
   assert.equal(state.events[0].actorName, actor.nombre);
   assert.equal(state.events[0].action, "AUTHORIZE");
   assert.equal(state.credits[0].montoCredito, 1000);
+});
+
+test("se puede ampliar el total de dos a cinco sin duplicar la autorización", async () => {
+  const { route, state } = apiHarness("write", { credits: [credit(1), credit(2)], authorizations: [permission()] });
+  const data = { ...grantBody, expectedVersion: 1, maxActiveCredits: 5 };
+  const result = await body(await route.POST(request(data)));
+  assert.equal(result.authorization.version, 2);
+  assert.equal(result.maxActiveCredits, 5);
+  assert.equal(result.activeCredits, 2);
+  assert.equal(result.canCreate, true);
+  assert.equal(JSON.parse(state.events[0].before).maxActiveCredits, 2);
+  assert.equal(JSON.parse(state.events[0].after).maxActiveCredits, 5);
+  assert.equal((await body(await route.POST(request(data)))).idempotent, true);
+  assert.equal((await body(await route.POST(request({ ...data, maxActiveCredits: 4 })), 409)).code, "MUTATION_CONFLICT");
+  assert.equal(state.events.length, 1);
+  assert.equal(state.authorizations.length, 1);
+  const query = apiHarness("search", { credits: state.credits, authorizations: state.authorizations });
+  const fresh = await body(await query.route.POST(request({ documentNumber: document }, "search")));
+  assert.equal(fresh.maxActiveCredits, 5);
+  assert.equal(fresh.authorization.maxActiveCredits, 5);
+});
+
+test("el máximo solo admite enteros de 2 a 5 y no se acepta al revocar", async () => {
+  const { route, state } = apiHarness("write");
+  for (const maxActiveCredits of [null, 1, 6, 3.1, "5", true, [2], {}]) {
+    const result = await body(await route.POST(request({ ...grantBody, maxActiveCredits })), 400);
+    assert.equal(result.code, "INVALID_CREDIT_LIMIT");
+  }
+  const result = await body(await route.POST(request({ ...grantBody, action: "REVOKE", maxActiveCredits: 5 })), 400);
+  assert.equal(result.code, "INVALID_CREDIT_LIMIT");
+  assert.equal(state.events.length, 0);
 });
 
 test("revocar exige motivo y versión actual; la revocación no cancela los dos créditos existentes", async () => {

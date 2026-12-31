@@ -40,6 +40,7 @@ async function fixture(t) {
       "creditoId" integer, "usuarioId" integer, "vendedorId" integer, "sedeId" integer,
       "currentStep" integer NOT NULL DEFAULT 1, "clienteDocumento" text, imei text, plataforma text,
       "dataCreditoStatus" text, "dataCreditoAssessmentId" uuid, payload jsonb NOT NULL DEFAULT '{}',
+      "withdrawalRequestedAt" timestamptz, "identitySigningReachedAt" timestamptz, "percentageContext" jsonb,
       "createdAt" timestamptz DEFAULT CURRENT_TIMESTAMP, "expiresAt" timestamptz DEFAULT '2300-01-01',
       "updatedAt" timestamptz DEFAULT CURRENT_TIMESTAMP, "closedReason" text
     );
@@ -76,6 +77,7 @@ async function fixture(t) {
       await db.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `${kind}:${value}`);
     },
     expireStaleWith: async () => {},
+    assignNewDraft: async () => {},
     assertImeiNotReservedByActiveDeviceReplacement: async () => {},
     normalizeDigits: value => String(value || "").replace(/\D/g, "").slice(0, 40),
     normalizePlatform: value => ["ANDROID", "IPHONE"].includes(value) ? value : null,
@@ -123,6 +125,19 @@ test("la reserva respeta la autorización central de segundo crédito sin altera
   assert.deepEqual((await f.pg.query('SELECT * FROM "SecondCreditAuthorization"')).rows, beforePermission);
   assert.deepEqual((await f.pg.query('SELECT * FROM "SecondCreditAuthorizationEvent"')).rows, beforeAudit);
   assert.equal((await f.secondCredit.getSecondCreditEligibility(f.prisma, [document])).get(document).activeCreditIds[0], id);
+});
+
+test("la fábrica reserva el quinto crédito autorizado y bloquea el sexto para la misma cédula", async t => {
+  const f = await fixture(t);
+  const document = "900000501";
+  for (let i = 0; i < 4; i++) await f.credit(document);
+  await f.authorize(document, { maxActiveCredits: 5 });
+  const draft = await f.reserve(document);
+  assert.equal(draft.reused, false);
+  const fifth = await f.credit(document);
+  await f.pg.query(`UPDATE "CreditoBorrador" SET estado='CERRADO', "creditoId"=$1 WHERE id=$2`, [fifth, draft.id]);
+  await assert.rejects(f.reserve(document), /crédito con saldo pendiente/);
+  assert.equal(await f.countDrafts(document), 1);
 });
 
 test("sin autorización, revocada o con dos créditos activos no se puede reservar una venta adicional", async t => {
