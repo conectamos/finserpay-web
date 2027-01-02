@@ -178,7 +178,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       if((model||daptaModel)&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_model_mode',$1,true)",['v1'])
       if(daptaModel&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_model_provider',$1,true)",['dapta-v1'])
       if((contextModel||dialogueModel)&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_context_mode',$1,true)",['v1'])
-      if(dialogueModel&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_dialogue_mode',$1,true)",['v2'])
+      if(dialogueModel&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_dialogue_mode',$1,true)",[dialogueFirstRequested?'v3':'v2'])
       if(birthyearEnabled&&purpose==='candidate')await client.query("SELECT set_config('finser.sara_birthyear_mode',$1,true)",['v1'])
       stage='statement'
       const rows=(await client.query(sql,params)).rows
@@ -203,19 +203,20 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     query:(operation,sql,params)=>query(operation,sql,params,true,'candidate')})
   const contextRequested=env.FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED==='true'
   const dialogueRequested=env.FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED==='true'
+  const dialogueFirstRequested=env.FINSER_MOVIL_COLLECTIONS_DAPTA_DIALOGUE_FIRST_ENABLED==='true'
   const contextCredits=Number(env.FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS)
   const configuredDialogueTimeout=Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??4000)
   const dialogueTimeout=Number.isInteger(configuredDialogueTimeout)&&configuredDialogueTimeout>=1&&configuredDialogueTimeout<=8000?Math.min(4000,configuredDialogueTimeout):NaN
   const dialogueModel=createSaraDaptaDialogueModel({enabled:daptaRequested&&!openAIRequested&&contextRequested&&dialogueRequested,
     flowUrl:env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,dailyCredits:contextCredits,
-    timeoutMs:dialogueTimeout,
+    timeoutMs:dialogueTimeout,protocolVersion:dialogueFirstRequested?3:2,
     query:(operation,sql,params)=>query(operation,sql,params,true,'candidate'),report:reportContext})
   const contextModel=createSaraDaptaContextModel({enabled:daptaRequested&&!openAIRequested&&contextRequested&&!dialogueModel,
     flowUrl:env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL,dailyCredits:contextCredits,
     timeoutMs:env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS===undefined?undefined:Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS),
     query:(operation,sql,params)=>query(operation,sql,params,true,'candidate'),report:reportContext})
   if(dialogueRequested){
-    if(dialogueModel)reportContext('dialogue-configured')
+    if(dialogueModel)reportContext(dialogueFirstRequested?'dialogue-first-configured':'dialogue-configured')
     else reportContext('dialogue-configuration-unavailable')
   }
   if(contextRequested&&!dialogueModel){
@@ -231,7 +232,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
   // decision (including the deterministic fallback). The durable ledger still
   // prevents repeated provider calls across process restarts.
   const conversationModel=dialogueModel??contextModel
-  const isContextCandidate=dialogueModel?saraDaptaDialogueCandidate:saraDaptaContextCandidate
+  const isContextCandidate=dialogueModel?(row:NativeRow)=>saraDaptaDialogueCandidate(row,dialogueFirstRequested?3:2):saraDaptaContextCandidate
   const contextInFlight=new Set<string>(),contextCompleted=new Map<string,number>(),dialogueWaiting=new Map<string,number>()
   const contextKey=(owner:OwnerContext,row:NativeRow)=>JSON.stringify([owner.scopeRef,owner.ownerRevision,owner.proofDigest,row.inbound_id,row.conversation_version])
   const contextPending=(owner:OwnerContext,row:NativeRow)=>{
@@ -426,11 +427,12 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     modelEnabled:model!==null,
     daptaEnabled:daptaModel!==null,
     daptaContextEnabled:conversationModel!==null,
+    dialogueFirstEnabled:dialogueFirstRequested&&dialogueModel!==null,
     birthyearEnabled,
     async prepareModel(owner:OwnerContext,rows:NativeRow[]){
       const currentRows=rows.filter(row=>!isRetiredSaraImageCopy(row.reply_text))
       const contextScheduled=prepareContext(owner,currentRows)
-      const row=currentRows.find(r=>daptaModel?(r.action_kind!=='sales'||commercial)&&(!conversationModel||r.action_kind==='sales')&&saraDaptaCandidate(r):
+      const row=currentRows.find(r=>daptaModel?(r.action_kind!=='sales'||commercial)&&(!conversationModel||r.action_kind==='sales'&&!(dialogueModel&&dialogueFirstRequested))&&saraDaptaCandidate(r):
         saraEconomicCatalog.some(entry=>entry.kind===r.action_kind&&entry.baselines.includes(r.reply_text)))
       const active=model??daptaModel
       const legacyPrepared=!!active&&!!row&&await active.prepare(owner,row)
@@ -445,12 +447,17 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     },
     voiceStore(owner:OwnerContext,inboundId:string){return createScopedVoiceStore({owner,inboundId,
       query:async(sql,params)=>({rows:await query('voice-store',sql,params,true,'candidate') as Record<string,unknown>[]})})},
-    async confirmedExtensions(owner:OwnerContext,cycle:ResidentFinancialCycle){
+    async confirmedExtensions(owner:OwnerContext,cycle:ResidentFinancialCycle,deferForDialogue=false){
       if(!extensions||!holder)return undefined
       const rows=await observation(owner,true)
       let committed=false
       for(const row of rows){
         if(row.action_kind!=='balance'||isRetiredSaraImageCopy(row.reply_text))continue
+        // V3 must seal the customer's interpretation before preparing any
+        // protected read or operation. Exact controls are declined by model
+        // admission and proceed in the next resident cycle; provider failures
+        // clear the pending gate and retain the existing deterministic path.
+        if(deferForDialogue&&contextPending(owner,row))continue
         const key=financialKey(owner,row)
         let verified:Awaited<ReturnType<HolderSource['read']>>
         try{
@@ -625,13 +632,21 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       // resident cycle without authorizing any new operation.
       const financialCycle=residentSource.newFinancialCycle()
       let initialRows:NativeRow[]|undefined
+      let dialoguePreparedFirst=false
+      if(residentSource.dialogueFirstEnabled&&clock().getTime()>=providerPause.retryAt){
+        try{
+          const modelRows=await residentSource.modelRows(context)
+          dialoguePreparedFirst=true
+          initialRows=await residentSource.prepareModel(context,modelRows)?undefined:modelRows
+        }catch{/* Existing deterministic responses continue. */}
+      }
       if(env[prefix+'SARA_EXTENSIONS_ENABLED']==='true'){
         try{
-          initialRows=await residentSource.confirmedExtensions(context,financialCycle)
+          initialRows=await residentSource.confirmedExtensions(context,financialCycle,dialoguePreparedFirst)
         }catch{financialCycle.extensionScanUnavailable=true}
         if(financialCycle.extensionScanUnavailable||financialCycle.extensionCommitHeld.size||financialCycle.failedReads.size)reportResidentStage('extension-scan-unavailable')
       }
-      if(clock().getTime()>=providerPause.retryAt&&(residentSource.modelEnabled||residentSource.daptaEnabled)){
+      if(!dialoguePreparedFirst&&clock().getTime()>=providerPause.retryAt&&(residentSource.modelEnabled||residentSource.daptaEnabled)){
         try{
           const modelRows=initialRows??await residentSource.modelRows(context)
           if(await residentSource.prepareModel(context,modelRows))initialRows=undefined

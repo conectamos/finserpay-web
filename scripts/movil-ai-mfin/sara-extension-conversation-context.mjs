@@ -102,6 +102,7 @@ const pendingHelper=identity+'.sara_pending_extension_document'
 const pendingSignature=pendingHelper+'(text,text,text,uuid)'
 const impersonalPayment=`^(?:(?:si|claro|sera que) )?se (?:puede|podria) (?:pagar|abonar) ${date}(?: por favor)?$`
 const pendingFragment=raw=>`(${fragment(raw)} OR (length(coalesce(${raw},'')) BETWEEN 3 AND 160 AND ${normalize(raw)}~${quote(impersonalPayment)}) OR trim(${raw}) IN ('?','¿','??','???'))`
+export const saraExtensionPendingFragment=pendingFragment
 const pendingContinue=raw=>`(${pendingFragment(raw)} OR ${continueText(raw)})`
 const pendingBody=`
  WITH current_text AS MATERIALIZED (
@@ -147,6 +148,20 @@ const pendingBody=`
    AND e."createdAt" BETWEEN a.request_at AND a.sent_at AND e.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST'))
  LIMIT 1
 `
+const acceptedDaptaPrior=identity+'.sara_dapta_first_prior_request'
+const pendingOrigin=live+'.natural_extension_request(origin.text)'
+export const saraPendingDaptaBody=pendingBody.replace(pendingOrigin,
+ '('+pendingOrigin+' OR '+live+'.natural_extension_request('+acceptedDaptaPrior+'(s,rev,proof,origin.id)))')
+// An authoritative document sent immediately after an actual native prompt
+// can be overtaken by a later customer message before its own reply. Reuse
+// it for a sealed current financial request only with the same strict
+// origin, recipient, chronology and absence of human/other activity.
+const daptaEffective=identity+'.sara_dapta_effective_request'
+export const saraPendingAnyDaptaBody=pendingBody
+ .replace(pendingFragment('m.text'),live+".support_intent("+daptaEffective+"(s,rev,proof,inbound)) IN ('balance','receipt')")
+ .replace(pendingOrigin,live+".support_intent(coalesce("+acceptedDaptaPrior+"(s,rev,proof,origin.id),origin.text)) IN ('balance','receipt','paz-y-salvo')")
+ .replace("   AND NOT (n.direction='inbound' AND "+signed('n','a')+' AND (n."sentAt",n.id)>(a.document_at,a.document_id) AND '+pendingContinue('n.text')+")",'')
+ .replace('a.document_id,a.request_id FROM prompted','a.document_id,inbound FROM prompted')
 const pendingContextBody=`SELECT coalesce((SELECT ${quote(canonical)} FROM ${pendingHelper}(s,rev,proof,inbound)), (${body}))`
 const pendingValue=(raw,id)=>`CASE WHEN ${pendingFragment(raw)} THEN ${helper}(s,rev,proof,${id}) END`
 const pendingUnion=`UNION ALL SELECT recovered.* FROM active a CROSS JOIN LATERAL ${pendingHelper}(s,rev,proof,inbound) recovered
@@ -223,7 +238,10 @@ export async function verifySaraExtensionConversationContext(db){
  await verifySaraBirthyearAuth(db,{access:'active'})
  const pending=await pendingExists(db)
  await verifyPrivateDefinition(db,signature,pending?pendingContextBody:body)
- if(pending)await verifyPrivateDefinition(db,pendingSignature,pendingBody)
+ if(pending){
+   const first=(await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[acceptedDaptaPrior+'(text,text,text,uuid)'])).rows[0]?.ok===true
+   await verifyPrivateDefinition(db,pendingSignature,first?saraPendingDaptaBody:pendingBody)
+ }
  for(const [name] of plans)if(!(await definition(db,name)).body.includes(helper+'(s,rev,proof,'))throw Error('Sara extension-context route missing: '+name)
  return true
 }

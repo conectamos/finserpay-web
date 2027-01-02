@@ -627,6 +627,7 @@ export async function applySaraImageHandoffSchema(db){
  const persistedCredit=await import('./sara-persisted-credit-recognition.mjs');
  const daptaContext=await import('./sara-dapta-context.mjs');
  const payInstallment=await import('./sara-pay-installment.mjs');
+ const daptaFirst=await import('./sara-dapta-first-bridge.mjs');
  await proof.verifySaraPaymentProofContinuation(db);
  await hypothetical.verifySaraHypotheticalPayment(db);
  await historical.verifySaraHistoricalSessionExtension(db);
@@ -655,6 +656,8 @@ export async function applySaraImageHandoffSchema(db){
  await dialogue.upgradeSaraPersistedCreditDialogue(db);
  await payInstallment.upgradeSaraPayInstallment(db);
  await extensionConversation.upgradeSaraExtensionPendingDocument(db);
+ await dialogue.upgradeSaraDaptaFirstDialogue(db);
+ await daptaFirst.upgradeSaraDaptaFirstBridge(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
  await images.verifySaraConversationState(db);
@@ -674,6 +677,8 @@ export async function applySaraImageHandoffSchema(db){
  await daptaContext.verifySaraDaptaContext(db,{requirePaymentReadTopics:true,requireExtensionReadRoute:true});
  await payInstallment.verifySaraPayInstallment(db);
  await extensionConversation.verifySaraExtensionPendingDocument(db);
+ await dialogue.verifySaraDaptaFirstDialogue(db,{access:'active'});
+ await daptaFirst.verifySaraDaptaFirstBridge(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -686,6 +691,12 @@ export async function applySaraImageHandoffSchema(db){
 
 export async function upgradeSaraImageHandoffRelease(env=process.env){
  validateSaraImageHandoffRelease(env);
+ if(env.FINSER_MOVIL_COLLECTIONS_DAPTA_DIALOGUE_FIRST_ENABLED==='true'){
+  const {verifyDaptaProvider,verifyDaptaDialogueProvider,verifyDaptaFirstProvider}=await import('./dapta-provider-probe.mjs');
+  console.log('Dapta existing greeting contract verified',await verifyDaptaProvider({env}));
+  console.log('Dapta v2 incumbent dialogue contract verified',await verifyDaptaDialogueProvider({env}));
+  console.log('Dapta v3 independent intent synthetic provider verified',await verifyDaptaFirstProvider({env}));
+ }
  const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
  if(cfg.pin!==officialCaPin||!owner.hostname.endsWith('.railway.internal'))throw fail('routing_ca');
  const db=new pg.Client(connection(owner,cfg.ca));
@@ -712,6 +723,7 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
   console.log('sara persisted credit recognition verified');
   console.log('sara personalized installment payment verified');
   console.log('sara pending extension document continuity verified');
+  console.log('Dapta first dialogue and native query bridge verified');
   console.log('sara verified credit read planner cardinality verified');
   console.log('sara identity, natural extension and financing conversation verified');
  }finally{await db.end()}

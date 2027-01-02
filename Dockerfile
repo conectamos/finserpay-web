@@ -110,6 +110,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-enrolled-credit-eligibility.mjs \
   /app/scripts/movil-ai-mfin/sara-persisted-credit-recognition.mjs \
   /app/scripts/movil-ai-mfin/sara-pay-installment.mjs \
+  /app/scripts/movil-ai-mfin/sara-dapta-first-bridge.mjs \
   /app/scripts/movil-ai-mfin/sara-historical-session-extension.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \

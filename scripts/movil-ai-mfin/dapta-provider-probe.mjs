@@ -163,3 +163,63 @@ export async function verifyDaptaDialogueProvider({env=process.env,fetchImpl=fet
   if(!results[0].styled||results.filter(result=>result.styled).length<3)throw Error('Dapta dialogue synthetic style verification failed');
   return {verified:true,intents:cases.map(value=>value.intent),styled:results.map(value=>value.styled),maxObservedMs:Math.max(...results.map(value=>value.ms))};
 }
+
+// The V3 contract lets Dapta choose the business intent independently from
+// a native hint. Verify the live provider with public fictional text before
+// activating the new worker; never use a customer conversation for a probe.
+export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}={}){
+  let endpoint;
+  try{endpoint=new URL(env.FINSER_MOVIL_SARA_DAPTA_FLOW_URL??'')}
+  catch{throw Error('Dapta v3 provider configuration unavailable')}
+  const configuredTimeout=Number(env.FINSER_MOVIL_SARA_DAPTA_TIMEOUT_MS??6000),timeout=Math.min(configuredTimeout,4000);
+  if(endpoint.origin!=='https://api.dapta.ai'||endpoint.pathname!==providerPath||endpoint.username||
+    endpoint.password||endpoint.hash||!/^\?x-api-key=Il1GJ-[A-Za-z0-9-]{38}$/.test(endpoint.search)||
+    !Number.isInteger(configuredTimeout)||configuredTimeout<1||configuredTimeout>8000)throw Error('Dapta v3 provider configuration unavailable');
+  const key=endpoint.searchParams.get('x-api-key');endpoint.search='';
+  const fixtures=[
+    ['greeting','hola buenas tardes'],
+    ['thanks','muchas gracias por la ayuda hasta luego'],
+    ['unknown','ayuda por favor'],
+    ['identity','como puedo validar mi identidad'],
+    ['payment-methods','me pueden dar el numero de cuenta para consignar'],
+    ['pay-installment','voy a pagar mi cuota'],
+    ['next-payment','cuando vence mi proxima cuota'],
+    ['installment-count','cuantas cuotas me faltan'],
+    ['credit-summary','quiero saber mi saldo total pendiente'],
+    ['credit-list','quiero consultar los creditos asociados'],
+    ['credit-status','quiero saber si estoy en mora'],
+    ['financing-cost','no entiendo por que tanto interes'],
+    ['hypothetical-payment','si abono dato omitido cuanto quedaria debiendo'],
+    ['payoff','quiero liquidar toda mi deuda'],
+    ['receipt','quiero una copia del recibo de pago'],
+    ['paz-y-salvo','me dan el paz y salvo'],
+    ['payment-history','quiero consultar mi historial de pagos'],
+    ['payment-status','me pueden confirmar si recibieron el pago'],
+    ['device-support','me bloquearon el celular despues de pagar'],
+    ['sales','quiero comprar un celular cuanto cuesta'],
+    ['human','quiero hablar con un asesor humano'],
+  ].map(([intent,text])=>({intent,messages:[{role:'user',text}],native:{action:'clarification',stage:'general'}}));
+  fixtures.push({intent:'extension',messages:[{role:'user',text:'me pueden esperar al lunes para hacer el pago'},{role:'assistant',text:'solicita cedula del titular'},{role:'user',text:'dato omitido'},{role:'user',text:'si se puede pagar ese dia'}],native:{action:'payment-help',stage:'payment-methods'}});
+  const validStyle=(value,max)=>value===null||typeof value==='string'&&value.length>=2&&value.length<=max&&
+    value===value.trim()&&value===value.normalize('NFC')&&/^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ ¿?¡!,.;'-]+$/.test(value);
+  async function probe({intent,messages,native}){
+    const start=Date.now(),controller=new AbortController();let timer;
+    try{
+      const deadline=new Promise(resolve=>{timer=setTimeout(()=>{controller.abort();resolve(null)},timeout)});
+      const body=JSON.stringify({payload:JSON.stringify({version:3,actor:'sara',messages,native})});
+      const value=await Promise.race([(async()=>readJson(await fetchImpl(endpoint.toString(),{
+        method:'POST',redirect:'error',cache:'no-store',signal:controller.signal,
+        headers:{'content-type':'application/json',accept:'application/json','x-api-key':key},body,
+      })))(),deadline]);
+      if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||
+        value.result.version!==3||value.result.intent!==intent||!validStyle(value.result.lead,160)||!validStyle(value.result.closing,80))
+        throw Error('Unexpected model intent or response contract');
+      return Date.now()-start;
+    }catch{throw Error('Dapta v3 synthetic verification failed for '+intent)}
+    finally{if(timer)clearTimeout(timer);controller.abort()}
+  }
+  // Normal resident concurrency is two. Keep the predeploy test equally bounded.
+  const elapsed=[];
+  for(let offset=0;offset<fixtures.length;offset+=2)elapsed.push(...await Promise.all(fixtures.slice(offset,offset+2).map(probe)));
+  return {verified:true,intents:fixtures.map(fixture=>fixture.intent),maxObservedMs:Math.max(...elapsed)};
+}

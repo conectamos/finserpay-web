@@ -65,7 +65,7 @@ function approvedDescriptor(row:NativeRow){
 export const saraDaptaCandidate=(row:NativeRow)=>approvedDescriptor(row)!==null
 
 type DaptaEnvelope={version:1;intent:string;reply:unknown}
-type DaptaDialogueEnvelope={version:2;intent:string;lead:unknown;closing:unknown}
+type DaptaDialogueEnvelope={version:2|3;intent:string;lead:unknown;closing:unknown}
 async function readDaptaJson(response:Response):Promise<unknown>{
   const media=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
   const length=response.headers.get('content-length')
@@ -92,9 +92,9 @@ async function readDaptaEnvelope(response:Response):Promise<DaptaEnvelope|null>{
 }
 async function readDaptaDialogueEnvelope(response:Response):Promise<DaptaDialogueEnvelope|null>{
   const value=await readDaptaJson(response)
-  if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||value.result.version!==2||
+  if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||(value.result.version!==2&&value.result.version!==3)||
      typeof value.result.intent!=='string')return null
-  return {version:2,intent:value.result.intent,lead:value.result.lead,closing:value.result.closing}
+  return {version:value.result.version,intent:value.result.intent,lead:value.result.lead,closing:value.result.closing}
 }
 
 type DaptaTransportConfig={enabled:boolean;flowUrl:string|undefined;fetchImpl?:typeof fetch;timeoutMs?:number}

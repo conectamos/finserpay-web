@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {verifyDaptaProvider,verifyDaptaContextProvider,verifyDaptaDialogueProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
+import {verifyDaptaProvider,verifyDaptaContextProvider,verifyDaptaDialogueProvider,verifyDaptaFirstProvider} from '../scripts/movil-ai-mfin/dapta-provider-probe.mjs'
 
 const key='Il1GJ-'+'a'.repeat(38)
 const endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
@@ -93,4 +93,45 @@ test('dialogue probe verifies v2 natural prose, pending account context, device 
     return Response.json({result:{...value.result,lead:'Tu crédito quedó aprobado por 1000000 pesos.'}});
   }}),/style verification failed/);
   await assert.rejects(verifyDaptaDialogueProvider({env,fetchImpl:async()=>Response.json({result:{version:1,intent:'greeting',reply:'Hola'}})}),/verification failed/);
+});
+
+test('v3 predeploy proves Dapta can direct distinct official operations despite a generic or conflicting native hint',async()=>{
+  const expected=new Map([
+    ['hola buenas tardes','greeting'],['muchas gracias por la ayuda hasta luego','thanks'],
+    ['ayuda por favor','unknown'],['como puedo validar mi identidad','identity'],
+    ['me pueden dar el numero de cuenta para consignar','payment-methods'],['voy a pagar mi cuota','pay-installment'],
+    ['cuando vence mi proxima cuota','next-payment'],['cuantas cuotas me faltan','installment-count'],
+    ['quiero saber mi saldo total pendiente','credit-summary'],['quiero consultar los creditos asociados','credit-list'],
+    ['quiero saber si estoy en mora','credit-status'],['no entiendo por que tanto interes','financing-cost'],
+    ['si abono dato omitido cuanto quedaria debiendo','hypothetical-payment'],['quiero liquidar toda mi deuda','payoff'],
+    ['quiero una copia del recibo de pago','receipt'],['me dan el paz y salvo','paz-y-salvo'],
+    ['quiero consultar mi historial de pagos','payment-history'],['me pueden confirmar si recibieron el pago','payment-status'],
+    ['me bloquearon el celular despues de pagar','device-support'],['quiero comprar un celular cuanto cuesta','sales'],
+    ['quiero hablar con un asesor humano','human'],['si se puede pagar ese dia','extension'],
+  ]);
+  const seen=[];let concurrent=0,maximum=0;
+  const mock=async(url,options)=>{
+    assert.equal(url,endpoint);assert.equal(options.headers['x-api-key'],key);
+    const request=JSON.parse(JSON.parse(options.body).payload);
+    assert.equal(request.version,3);assert.equal(request.actor,'sara');
+    assert.deepEqual(Object.keys(request.native).sort(),['action','stage']);
+    assert.equal(JSON.stringify(request).match(/\d{5,}/),null);
+    const intent=expected.get(request.messages.at(-1).text);
+    assert.ok(intent);seen.push(intent);
+    if(intent==='extension'){
+      assert.equal(request.native.action,'payment-help');
+      assert.equal(request.messages.at(-2).text,'dato omitido');
+    }
+    concurrent++;maximum=Math.max(concurrent,maximum);
+    await new Promise(resolve=>setTimeout(resolve,1));concurrent--;
+    return Response.json({result:{version:3,intent,lead:'Con gusto te ayudo.',closing:null}});
+  };
+  const result=await verifyDaptaFirstProvider({env,fetchImpl:mock});
+  assert.deepEqual(result.intents,[...expected.values()]);assert.equal(seen.length,expected.size);
+  assert.ok(maximum<=2);assert.equal(result.verified,true);assert.equal(JSON.stringify(result).includes(key),false);
+  await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async()=>Response.json({result:{version:2,intent:'greeting',lead:null,closing:null}})}),/v3 synthetic verification failed/);
+  await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
+    const value=await (await mock(url,options)).json();
+    return Response.json({result:{...value.result,lead:'Saldo confirmado 1000000'}});
+  }}),/v3 synthetic verification failed/);
 });

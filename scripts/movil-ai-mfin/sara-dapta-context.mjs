@@ -397,6 +397,13 @@ const extensionReadBodies=new Map([...paymentReadBodies,
  [prior+signatureArgs,acceptedRequestProof(priorBody)],
 ])
 
+// The first-intent bridge supplies a later, exact proof of a V3 document
+// request. Preserve every previous V1/V2 lookup as the fallback.
+export const saraDaptaFirstPriorBody=`
+ SELECT coalesce(${identity}.sara_dapta_first_prior_request(s,rev,proof,inbound),(
+ ${extensionReadBodies.get(prior+signatureArgs)}))
+`
+
 async function definition(db,signature){
  const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text owner,p.proacl::text acl,p.proconfig::text config,
    p.provolatile volatility,p.prosecdef definer,p.prorows estimate,p.procost cost,p.proretset retset,p.prorettype::text rettype,p.proargtypes::text args,p.proargnames::text argnames
@@ -445,12 +452,14 @@ export async function verifySaraDaptaContext(db,{access='either',requirePaymentR
  const currentCanonical=await definition(db,canonical+'(text)')
  const hasExtensionReadRoute=currentCanonical.body===extensionReadCanonicalBody
  const hasPaymentReadTopics=hasExtensionReadRoute||currentCanonical.body===paymentReadCanonicalBody
+ const {rows:[firstRoute]}=await db.query('SELECT to_regprocedure($1) IS NOT NULL AS present',[identity+'.sara_dapta_first_prior_request(text,text,text,uuid)'])
  if(requirePaymentReadTopics&&!hasPaymentReadTopics)throw Error('Sara contextual payment topics missing')
  if(requireExtensionReadRoute&&!hasExtensionReadRoute)throw Error('Sara contextual extension route missing')
  let active=0
  for(const [signature,,, ,volatility,definer,body,grant] of definitions){
   const d=await definition(db,signature)
-  const expected=hasExtensionReadRoute?extensionReadBodies.get(signature)??body:hasPaymentReadTopics?paymentReadBodies.get(signature)??body:body
+  const expected=signature===prior+signatureArgs&&firstRoute?.present?saraDaptaFirstPriorBody:
+    hasExtensionReadRoute?extensionReadBodies.get(signature)??body:hasPaymentReadTopics?paymentReadBodies.get(signature)??body:body
   if(d.body!==expected||d.authority.definer!==definer||d.authority.volatility!==volatility[0].toLowerCase()||d.authority.config!=='{search_path=pg_catalog}')throw Error('Sara contextual SQL metadata drift')
   const {rows:[acl]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,has_function_privilege($2,$1,'EXECUTE') AS worker,
    NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.grantee<>p.proowner AND (a.grantee<>to_regrole($2) OR a.is_grantable OR a.privilege_type<>'EXECUTE')) AS exact,
