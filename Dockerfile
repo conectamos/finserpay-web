@@ -108,6 +108,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-birthyear-same-second.mjs \
   /app/scripts/movil-ai-mfin/sara-extension-conversation-context.mjs \
   /app/scripts/movil-ai-mfin/sara-enrolled-credit-eligibility.mjs \
+  /app/scripts/movil-ai-mfin/sara-persisted-credit-recognition.mjs \
   /app/scripts/movil-ai-mfin/sara-historical-session-extension.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \
@@ -308,6 +309,7 @@ COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-socia
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-context-words.json ./lib/integraciones/movil-ai/collections-live/dapta-context-words.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json ./lib/integraciones/movil-ai/collections-live/dapta-dialogue-words.json
 COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json ./lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json
+COPY --from=builder /app/lib/integraciones/movil-ai/collections-live/persisted-credit-status-copies.json ./lib/integraciones/movil-ai/collections-live/persisted-credit-status-copies.json
 COPY --from=builder /app/lib/firmaseguro-draft-administration-schema.json ./lib/firmaseguro-draft-administration-schema.json
 COPY --from=builder /app/scripts/generated/firmaseguro-portal.mjs ./scripts/generated/firmaseguro-portal.mjs
 COPY --from=builder /app/scripts/verify-firmaseguro-portal-runtime.mjs ./scripts/verify-firmaseguro-portal-runtime.mjs

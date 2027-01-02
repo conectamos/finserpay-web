@@ -406,8 +406,30 @@ const extensionContextAdmitBody=replaceExact(saraDaptaExtensionContextV1AdmitBod
  `AND ${extensionContextInfo}='quiero una prorroga' THEN 'extension'`,
  `AND (${extensionContextInfo}='quiero una prorroga' OR ${directExtensionRequest}) THEN 'extension'`)
 const extensionContextDialogueBodies=new Map([...extensionDialogueBodies,[messages+'(text,text,text,uuid)',extensionContextMessagesBody],[admit,extensionContextAdmitBody]])
+// These exact, verified lifecycle replies are authoritative statements of the
+// native record. They must never be decorated from an older model proposal.
+const persistedCreditStatusCopies=Object.values(JSON.parse(readFileSync(new URL('../../lib/integraciones/movil-ai/collections-live/persisted-credit-status-copies.json',import.meta.url),'utf8')))
+const persistedCreditStatusList=list(persistedCreditStatusCopies)
+const persistedCreditAdmitBody=replaceExact(extensionContextAdmitBody,
+ `OR row_now.action_kind NOT IN (${list(kinds)})`,
+ `OR row_now.action_kind NOT IN (${list(kinds)}) OR (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList}))`)
+const persistedCreditPresentationBody=replaceExact(extensionPresentationBody,
+ `  SELECT d.* INTO a FROM ${table} d JOIN`,
+ `  IF t.action_kind='clarification' AND o.text IN (${persistedCreditStatusList}) THEN
+   IF o."presentationText" IS NOT NULL THEN RAISE EXCEPTION 'Sara dialogue presentation proof mismatch'; END IF;
+   RETURN QUERY SELECT o.text; RETURN;
+  END IF;
+  SELECT d.* INTO a FROM ${table} d JOIN`)
+const persistedCreditSettleBody=replaceExact(replaceExact(settleBody,
+ `WHEN 'payment-history' THEN 'credit-summary' WHEN 'payment-status' THEN 'credit-summary'`,
+ `WHEN 'payment-history' THEN 'payment-history' WHEN 'payment-status' THEN 'payment-status'`),
+ `row_now.action_kind=a.native_kind AND history IS NOT NULL`,
+ `row_now.action_kind=a.native_kind AND NOT (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList})) AND history IS NOT NULL`)
+const persistedCreditDialogueBodies=new Map([...extensionContextDialogueBodies,[admit,persistedCreditAdmitBody],[presentation,persistedCreditPresentationBody],[settle,persistedCreditSettleBody]])
+export const saraDaptaExtensionContextPresentationBody=extensionPresentationBody
+export const saraDaptaExtensionContextSettleBody=settleBody
 const isExtensionContextMessages=body=>body===extensionContextMessagesBody||body===saraDaptaExtensionContextV1MessagesBody
-const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody
+const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody||body===persistedCreditAdmitBody
 
 const materializeBody=`
  BEGIN
@@ -517,7 +539,7 @@ export async function verifySaraDaptaDialogue(db,{access='either'}={}){
  * canonical financial text and materialization proof remain in force. */
 export async function upgradeSaraDaptaDialoguePresentation(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[presentation])
- if(row?.body===presentationBody||row?.body===resumePresentationBody||row?.body===extensionPresentationBody)return verifySaraDaptaDialogue(db)
+ if(row?.body===presentationBody||row?.body===resumePresentationBody||row?.body===extensionPresentationBody||row?.body===persistedCreditPresentationBody)return verifySaraDaptaDialogue(db)
  if(row?.body!==saraDaptaDialogueLegacyPresentationBody)throw Error('Sara dialogue presentation baseline drift')
  await verifyDialogueSchema(db,{expectedPresentation:saraDaptaDialogueLegacyPresentationBody})
  const [,args,returns,language,volatility,definer,body]=definitions.find(definition=>definition[0]===presentation)
@@ -626,6 +648,8 @@ export async function verifySaraDaptaExtensionContext(db,{access='either'}={}){
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
  if(!isExtensionContextMessages(row?.body))throw Error('Sara extension context dialogue missing')
+ const {rows:[admission]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(admission?.body===persistedCreditAdmitBody)return verifyDialogueSchema(db,{access,expectedBodies:persistedCreditDialogueBodies})
  return verifyDialogueSchema(db,{access,expectedBodies:row.body===saraDaptaExtensionContextV1MessagesBody?extensionContextDialogueV1Bodies:extensionContextDialogueBodies})
 }
 
@@ -641,6 +665,24 @@ export async function upgradeSaraDaptaExtensionContext(db){
   await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
  }
  return verifySaraDaptaExtensionContext(db)
+}
+
+export async function verifySaraPersistedCreditDialogue(db,{access='either'}={}){
+ await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
+ return verifyDialogueSchema(db,{access,expectedBodies:persistedCreditDialogueBodies})
+}
+
+export async function upgradeSaraPersistedCreditDialogue(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(row?.body===persistedCreditAdmitBody)return verifySaraPersistedCreditDialogue(db)
+ if(row?.body!==extensionContextAdmitBody)throw Error('Sara persisted credit dialogue baseline drift')
+ await verifySaraDaptaExtensionContext(db)
+ for(const [signature,body] of [[admit,persistedCreditAdmitBody],[presentation,persistedCreditPresentationBody],[settle,persistedCreditSettleBody]]){
+  const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
+  const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ }
+ return verifySaraPersistedCreditDialogue(db)
 }
 
 

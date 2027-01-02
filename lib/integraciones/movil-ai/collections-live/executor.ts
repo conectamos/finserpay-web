@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraTerminalCreditDenial,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraImageHandoff,isRetiredSaraImageCopy} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraTerminalCreditDenial,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraImageHandoff,isRetiredSaraImageCopy,isSaraPersistedCreditStatusCopy} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import resumeContextCopy from './sara-resume-context-copies.json'
@@ -153,12 +153,23 @@ function reportHeld(stage:string){
   nextDiagnostic=Date.now()+60000
   console.warn('[collections-resident] held',stage)
 }
-export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date;onResidentObservation?:(outcome:ResidentObservationOutcome)=>void}){
+export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:boolean;source:LiveSource;provider:Provider;referenceKey:Uint8Array;clock?:()=>Date;providerPause?:{retryAt:number};onResidentObservation?:(outcome:ResidentObservationOutcome)=>void}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(v=>v===0))throw Error('Invalid live reference key.')
   function reportObservation(outcome:ResidentObservationOutcome){
     try{input.onResidentObservation?.(outcome)}catch{/* Supervision cannot interrupt dispatch. */}
   }
   const now=input.clock??(()=>new Date())
+  // This is only a local work throttle based on the provider's authoritative
+  // durable rate-limit error. Any actual provider request still uses its
+  // fresh shared WABA guard, including after this deadline.
+  const providerPause=input.providerPause??{retryAt:0}
+  const providerPaused=()=>now().getTime()<providerPause.retryAt
+  function rememberProviderPause(error:unknown){
+    if(!error||typeof error!=='object'||!('code' in error)||error.code!=='META_RATE_LIMITED'||
+      !('retryAt' in error)||typeof error.retryAt!=='number'||!Number.isSafeInteger(error.retryAt)||error.retryAt<=now().getTime())return false
+    providerPause.retryAt=Math.max(providerPause.retryAt,error.retryAt)
+    return true
+  }
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
   function project(owner:OwnerContext,row:NativeRow,at:Date){
     const authority:Authority={scopeRef:owner.scopeRef,owner:'movil-exclusive-confirmed',mode:'live',sender:collectionsLiveSender,dianaPaused:true,nativeReplyReserved:false,
@@ -202,6 +213,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
         const imageHandoff=row.action_kind==='handoff'&&row.reply_text===saraImageHandoff
         // The native image reservation queues the review independently of
         // WhatsApp connectivity. No other action changes its transport order.
+        if(!imageHandoff&&providerPaused())return unavailable('provider-rate-limited')
         if(!imageHandoff)await input.provider.verifyConnection()
         const reservation=await input.source.reserve(owner,row,claim)
         if(!reservation)return unavailable('reservation-blocked')
@@ -216,7 +228,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
           // The canonical decision, action hash and button/document semantics
           // never change. Only the database-sealed presentation of this exact
           // lease can be displayed to a customer. A failed seal cannot be sent.
-          const presentation=row.action_kind!=='sales'&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
+          const presentation=row.action_kind!=='sales'&&!isSaraPersistedCreditStatusCopy(replyText)&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
           if(presentation!==null&&(!presentation.trim()||presentation.length>2000||isRetiredSaraImageCopy(presentation)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(presentation)||
             (row.action_kind==='document'&&presentation!==replyText)))throw Error('Presentation changed.')
           const visible=presentation!==null&&presentation!==replyText?signedCollectionsCopy(presentation,row.action_kind):null
@@ -243,12 +255,18 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
           }else confirmation=await input.provider.sendText({...base,text:signedCollectionsCopy(replyText,row.action_kind),...(visible?{presentationText:visible}:{})},beforeSend)
           if(!started||!confirmation?.providerMessageId||!wamid.test(confirmation.providerMessageId)||confirmation.recipient!==contactKey)throw Error('Provider confirmation missing.')
           await input.source.finish(owner,outboxId,leaseToken,confirmation.providerMessageId,false)
-        }catch{
+        }catch(error){
+          rememberProviderPause(error)
           // Never reattempt an ambiguous POST. Native webhook can reconcile it.
           await input.source.finish(owner,outboxId,leaseToken,null,started).catch(()=>undefined)
         }
         return receipt(owner,claim)
-      }catch(e){const code=(e as {code?:unknown})?.code;if(typeof code==='string'&&/^[0-9A-Z]{5}$/.test(code))reportHeld('db-'+code);return unavailable('dispatch-unavailable')}
+      }catch(e){
+        if(rememberProviderPause(e))return unavailable('provider-rate-limited')
+        const code=(e as {code?:unknown})?.code
+        if(typeof code==='string'&&/^[0-9A-Z]{5}$/.test(code))reportHeld('db-'+code)
+        return unavailable('dispatch-unavailable')
+      }
     },
     /** The resident FINSER worker reserves only a decision freshly projected
      * by this same executor. HTTP callers cannot forge this internal claim. */
@@ -263,7 +281,11 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
       for(const {authority,decision,receivedAt} of observation.turns){
         const claim:Claim={scopeRef:owner.scopeRef,ownerRevision:owner.ownerRevision,proofDigest:owner.proofDigest,proofRef:authority.proofRef,conversationRef:authority.conversationRef,inboundRef:authority.inboundRef,
           eventDigest:authority.eventDigest,actionKind:decision.type==='human-review'?'handoff':decision.type==='offer-official-document'?'document':'reply',actionDigest:hash(JSON.stringify(decision)),claimedAt:now().toISOString(),claimRef:opaque(owner,'claim',authority.inboundRef)}
-        const result=await this.dispatch(owner,claim,decision)
+        // Keep reporting pending work and admitting image reviews, but avoid
+        // another database dispatch projection for every ordinary turn while
+        // the provider has already declared a pause.
+        const result=providerPaused()&&!(decision.type==='human-review'&&decision.message===saraImageHandoff)
+          ?unavailable('provider-rate-limited'):await this.dispatch(owner,claim,decision)
         if(result.status==='accepted'||result.status==='delivered'||result.status==='read')accepted++
         else {
           held++

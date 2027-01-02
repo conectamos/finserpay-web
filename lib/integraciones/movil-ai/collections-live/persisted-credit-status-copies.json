@@ -1,0 +1,6 @@
+{
+  "pending": "Encontré tu registro de crédito en FINSER PAY. Está pendiente de activación o revisión. Aún no puedo mostrarte condiciones de pago ni realizar operaciones desde este chat.",
+  "cancelled": "Encontré tu registro de crédito en FINSER PAY. Figura anulado o cancelado. No hay gestiones de pago habilitadas desde este chat.",
+  "rejected": "Encontré tu registro de crédito en FINSER PAY. Figura rechazado. No hay gestiones de pago habilitadas desde este chat.",
+  "unknown": "Encontré tu registro de crédito en FINSER PAY. Su estado requiere una revisión antes de habilitar consultas de pago. Si quieres, solicita un asesor."
+}

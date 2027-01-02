@@ -17,7 +17,7 @@ const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/coll
 const {saraDaptaContextCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
 const {saraDaptaDialogueCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-dialogue-model.ts')
 const {saraBirthyearOffer,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,
-  saraGreetingDocument,saraMenuDocument,saraVerifiedServiceCopies,saraReadSessionPrompt,saraReadSessionRetry,
+  saraGreetingDocument,saraMenuDocument,saraVerifiedServiceCopies,saraPersistedCreditStatusCopies,saraReadSessionPrompt,saraReadSessionRetry,
 }=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 
 const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-FIXTURE-0001',proofDigest:'a'.repeat(64)}
@@ -126,6 +126,7 @@ test('greeting and payment document prompts require the exact gated public actio
     const accepted={...native(date,copy),action_kind:kind}
     assert.equal(saraDaptaCandidate(accepted),false)
     assert.equal(saraDaptaContextCandidate(accepted),false)
+    if(Object.values(saraPersistedCreditStatusCopies).includes(copy))assert.equal(saraDaptaDialogueCandidate(accepted),false)
     for(const [enabled,row,allowed] of [
       [true,accepted,true],
       [false,accepted,false],
@@ -144,6 +145,28 @@ test('greeting and payment document prompts require the exact gated public actio
         if(kind==='request-document')assert.equal(result.turns[0].decision.type,'request-document')
       }
     }
+  }
+})
+
+test('a recognized persisted credit status is dispatched unchanged even if a presentation provider exists',async()=>{
+  for(const copy of Object.values(saraPersistedCreditStatusCopies)){
+    const row=native(date,copy)
+    let posts=0,accepted=false
+    const source={
+      async observe(){return accepted?[]:[row]},
+      async reserve(_owner,current){assert.equal(current.reply_text,copy);return {result:'reserved',outbox_id:id(5),lease_token:id(6),contact_key:'573000000000',
+        inbound_at:row.inbound_at,inbound_wamid:'wamid.demo',reply_text:copy}},
+      async presentation(){assert.fail('Lifecycle notices must bypass conversational presentation')},
+      async start(){return true},
+      async finish(_owner,_outbox,_lease,providerId,uncertain){assert.equal(providerId,'wamid.status');assert.equal(uncertain,false);accepted=true;return 'accepted'},
+      async receipt(){return {inbound_id:row.inbound_id,conversation_id:row.conversation_id,outbox_id:id(5),expected_version:1,received_at:row.inbound_at,
+        action_kind:'clarification',status:accepted?'accepted':'queued',occurred_at:date,human_queued:false}},
+    }
+    const provider={async verifyConnection(){},async sendText(payload,start){assert.equal(payload.text,'*Sara · FINSER PAY:*\n'+copy);assert.equal(payload.presentationText,undefined);await start();posts++;return {providerMessageId:'wamid.status',recipient:payload.recipient}}}
+    const executor=createCollectionsLiveExecutor({enabled:true,birthyearEnabled:true,daptaEnabled:true,daptaContextEnabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>date})
+    assert.deepEqual(await executor.tick(owner),{observed:1,accepted:1,held:0})
+    assert.deepEqual(await executor.tick(owner),{observed:0,accepted:0,held:0})
+    assert.equal(posts,1)
   }
 })
 

@@ -1,7 +1,7 @@
 import vocabulary from './dapta-context-words.json'
 import socialVocabulary from './dapta-social-words.json'
 import dialogueVocabulary from './dapta-dialogue-words.json'
-import {saraBirthyearCopies,saraImageHandoff} from './public-copy'
+import {saraBirthyearCopies,saraImageHandoff,isSaraPersistedCreditStatusCopy} from './public-copy'
 import {createSaraDaptaDialogueTransport,saraDaptaMaxCallCredits,saraDaptaMaxDailyCredits} from './sara-dapta-model'
 import type {NativeRow,OwnerContext} from './executor'
 import type {SaraDaptaContextStage} from './sara-dapta-context-model'
@@ -36,7 +36,7 @@ const enumValue=<T extends string>(values:readonly T[],value:unknown):value is T
 export const saraDaptaDialogueCandidate=(row:NativeRow)=>uuid.test(row.inbound_id)&&
   Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&enumValue(actions,row.action_kind)&&
   !(row.action_kind==='handoff'&&row.reply_text===saraImageHandoff)&&
-  !(row.action_kind==='clarification'&&saraBirthyearCopies.includes(row.reply_text))
+  !(row.action_kind==='clarification'&&(saraBirthyearCopies.includes(row.reply_text)||isSaraPersistedCreditStatusCopy(row.reply_text)))
 
 function projectedMessages(value:unknown):Message[]|null{
   if(!Array.isArray(value)||value.length<1||value.length>10)return null

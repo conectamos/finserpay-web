@@ -499,6 +499,7 @@ function blocked(status=503){return Response.json({status:'blocked',reason:'unav
 type ResidentFailureStage='runtime-init-unavailable'|'owner-admission-unavailable'|'owner-admission-denied'|'extension-scan-unavailable'|'financial-row-unavailable'|'retired-image-copy'|'dispatch-cycle-unavailable'|`db-${NativeOperation}-${NativeQueryStage}-${NativeSqlState}`
 export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>Provider,poolFactory:PoolFactory=defaultPool,clock=()=>new Date(),settlementReadiness=async(env:NodeJS.ProcessEnv)=>(await import('@/lib/ally-settlement-delivery-readiness')).readSettlementReadiness(env),_paymentOcr?:PaymentOcr,readRecovery:()=>ResidentRecoverySnapshot=()=>disabledResidentRecovery,readResidentObservation?:()=>ResidentHealthSnapshot|undefined){
   let config:ReturnType<typeof readConfig>|null=null,executor:ReturnType<typeof createCollectionsLiveExecutor>|null=null,residentSource:ReturnType<typeof source>|null=null,residentProvider:Provider|null=null,holderSource:HolderSource|null=null,documentSource:ReturnType<typeof createNativeCollectionsDocumentSource>|null=null
+  const providerPause={retryAt:0}
   const controlProbe=createCollectionsControlRuntime(env)
   const internallyOwned=()=>env[prefix+'DISPATCHER']==='finser-resident'&&env[prefix+'RESIDENT_ENABLED']==='true'
   const residentEnabled=()=>env[prefix+'ENABLED']==='true'&&internallyOwned()
@@ -556,7 +557,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
   const init=()=>{
     const {config,residentSource}=initSource()
     if(!residentProvider)residentProvider=provider()
-    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock})
+    if(!executor)executor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:residentSource,provider:residentProvider,referenceKey:config.referenceKey,clock,providerPause})
     return {config,executor,residentSource,residentProvider}
   }
   const summary=async(owner:OwnerContext)=>{
@@ -610,7 +611,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         return unavailableCycle()
       }
       const context={scopeRef:config.scopeRef,ownerRevision:owner.owner_revision,proofDigest:owner.proof_digest}
-      if(voice&&!voiceInFlight&&residentProvider.downloadMedia&&clock().getTime()<Date.parse(voice.expires)){
+      if(voice&&!voiceInFlight&&residentProvider.downloadMedia&&clock().getTime()>=providerPause.retryAt&&clock().getTime()<Date.parse(voice.expires)){
         // A single bounded test audio never stalls ordinary text dispatch.
         const download=residentProvider.downloadMedia.bind(residentProvider)
         voiceInFlight=(async()=>{
@@ -630,7 +631,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         }catch{financialCycle.extensionScanUnavailable=true}
         if(financialCycle.extensionScanUnavailable||financialCycle.extensionCommitHeld.size||financialCycle.failedReads.size)reportResidentStage('extension-scan-unavailable')
       }
-      if(residentSource.modelEnabled||residentSource.daptaEnabled){
+      if(clock().getTime()>=providerPause.retryAt&&(residentSource.modelEnabled||residentSource.daptaEnabled)){
         try{
           const modelRows=initialRows??await residentSource.modelRows(context)
           if(await residentSource.prepareModel(context,modelRows))initialRows=undefined
@@ -648,7 +649,7 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
         return residentSource.observe(owner,financialCycle,rows,reportExcluded)
       },observeDispatch:(owner:OwnerContext,matches:(row:NativeRow)=>boolean)=>
         residentSource.observe(owner,financialCycle,undefined,undefined,matches)}
-      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
+      const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,providerPause,
         onResidentObservation:outcome=>{cycle.outcome=outcome}})
       const counts=await guardedExecutor.tick(context)
       const outcome=cycle.outcome

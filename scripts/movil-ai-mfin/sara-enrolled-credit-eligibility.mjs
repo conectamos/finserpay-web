@@ -39,7 +39,8 @@ async function plan(db){
  for(const item of changes){
   const prior=await definition(db,item.signature),{before,after}=item
   const original=count(prior.body,before)===1&&count(prior.body,after)===0
-  const current=count(prior.body,before)===0&&count(prior.body,after)===1
+  const approvedAfter=item.signature===native?after:after.replace("'PAZ_Y_SALVO')","'PAZ_Y_SALVO','APROBADO')")
+  const current=count(prior.body,before)===0&&(count(prior.body,after)===1||approvedAfter!==after&&count(prior.body,approvedAfter)===1)
   if(original===current||prior.ddl.split(prior.body).length!==2)throw Error('Unexpected enrolled-credit eligibility baseline: '+item.signature)
   entries.push({...item,prior,before,after,original})
  }

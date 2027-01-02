@@ -33,7 +33,7 @@ const settings={
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true'
 }
 
-function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false,retiredCopy=null,retiredKind='clarification'}={}){
+function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false,providerRateLimited=false,retiredCopy=null,retiredKind='clarification'}={}){
   let cycle=0,version=3,status=null,reserved=null
   const events=[],posts=[],reservations=[]
   const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:paymentMode==='handoff'?'handoff':'balance',reply_text:paymentMode==='handoff'?saraImageHandoff:'',
@@ -49,7 +49,7 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
       pazYSalvoEmitidoAt:null,planCapitalVigente:null,abonos:paymentMode==='typed'?[{id:1,valor:100000,fechaAbono:'2025-01-08',fechaEfectivaPagoVerificada:true}]:[],
       payoffTerms:{saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}}]})
   const runtime=createCollectionsLiveRuntime({...settings,[live+'SARA_EXTENSIONS_ENABLED']:extensions?'true':'false',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:birthyear?'true':'false'},()=>({
-    async verifyConnection(){events.push({cycle,kind:'provider-verify'});if(providerOffline)throw Error('Synthetic unavailable Meta connection')},
+    async verifyConnection(){events.push({cycle,kind:'provider-verify'});if(providerRateLimited)throw Object.assign(Error('Synthetic Meta pause'),{code:'META_RATE_LIMITED',retryAt:now.getTime()+60_000});if(providerOffline)throw Error('Synthetic unavailable Meta connection')},
     async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.lab.financial',recipient:input.recipient}},
     async downloadMedia(){events.push({cycle,kind:'image-download'});assert.fail('Sara must not download an inbound image.')}
   }),cfg=>({async connect(){
@@ -93,6 +93,16 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
 
 const signed=copy=>'*Sara · FINSER PAY:*\n'+copy
 const empty={observed:0,accepted:0,held:0},sent={observed:1,accepted:1,held:0}
+
+test('the resident shares a provider pause across its independently created dispatch cycles',async()=>{
+  const f=lab({providerRateLimited:true});
+  for(let cycle=1;cycle<=3;cycle++){
+    assert.deepEqual(await f.tick(),{observed:1,accepted:0,held:1});
+    assert.equal(f.runtime.observationHealth().pendingCount,1);
+  }
+  assert.equal(f.events.filter(event=>event.kind==='provider-verify').length,1);
+  assert.deepEqual(f.reservations,[]);assert.deepEqual(f.posts,[]);
+});
 
 test('image handoff reserves the human review before transport and never queries or analyzes the image',async()=>{
   const f=lab({paymentMode:'handoff'})

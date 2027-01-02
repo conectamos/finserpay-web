@@ -86,6 +86,16 @@ test("positive cache is bounded, returns copies and rejects clock rollback or un
  instant-=1;await cache.verify("one",()=>instant,read);assert.equal(reads,6,"clock rollback requires fresh evidence");
 });
 
+test("a durable pause check that outlasts the cache allowance requires fresh identity reads",async()=>{
+ let instant=clockStart,reads=0,checks=0;
+ const cache=createAttentionMetaVerificationCache(),read=async()=>{reads++;return {...META_ATTENTION_LINE}};
+ const pauseCheck=async()=>{checks++;instant+=5_000;};
+ await cache.verify("one",()=>instant,read,pauseCheck);
+ assert.equal(checks,0,"cold provider reads already carry the durable guard");
+ await cache.verify("one",()=>instant,read,pauseCheck);
+ assert.equal(checks,1);assert.equal(reads,2);
+});
+
 test("injected transports remain isolated by default instead of populating shared production verification",async()=>{
  const read=network();for(let i=0;i<2;i++)await createMetaAttentionAdapter({rateLimitGuard:unrestrictedMetaRateLimitFixture,env:env(),fetch:read.fetch,now:()=>clockStart}).verifyConnection();
  assert.equal(read.calls.length,4);

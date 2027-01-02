@@ -1,3 +1,5 @@
+import persistedCreditStatusCopies from './persisted-credit-status-copies.json'
+
 export const saraPaymentHelp = [
   '¡Con gusto! Te recomiendo pagar por Bre-B.',
   '',
@@ -56,12 +58,16 @@ export function isRetiredSaraImageCopy(value:unknown):boolean{
   const text=' '+imageCopyWords(value)+' '
   return retiredImageCopy.some(copy=>text.includes(' '+copy+' '))
 }
+// Only the native credit lookup can select these after holder verification.
+export const saraPersistedCreditStatusCopies = persistedCreditStatusCopies
+export const isSaraPersistedCreditStatusCopy=(value:string)=>Object.values(saraPersistedCreditStatusCopies).includes(value)
 export const saraVerifiedServiceCopies:readonly string[] = [
   saraIdentifiedMenu,
   'Por privacidad, los recibos se envían únicamente al WhatsApp principal de tu crédito. Puedes pedirlos desde ese número.',
   'Ya puedes consultar tu crédito. Para cambiar la fecha de pago, usa el WhatsApp principal o uno autorizado para prórrogas.',
   'Por ahora, este crédito solo permite consultas por WhatsApp. No se registró ninguna prórroga.',
   'Ese botón ya no está vigente. No hice ningún cambio. Si quieres revisar los plazos disponibles, escribe «prórroga».',
+  ...Object.values(saraPersistedCreditStatusCopies),
 ]
 
 export const saraPublicContinue = 'Puedo orientarte con los pagos y las prórrogas. Para consultar un crédito o aplicar una prórroga necesito una autorización vigente del titular. Los recibos se envían al WhatsApp principal.'

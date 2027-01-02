@@ -1,3 +1,4 @@
+import {saraPersistedStatusCandidateProjection} from './sara-persisted-credit-recognition.mjs'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {verifySaraBirthyearAuth} from './sara-birthyear-auth.mjs'
@@ -169,7 +170,7 @@ export async function verifySaraResumeContext(db){
  await validatePrivate(db)
  await verifySaraBirthyearAuth(db,{access:'active'})
  const {body}=await definition(db,native)
- if(body.split(marker).length!==2||!body.includes("coalesce(resume_ctx.value->>'kind',base.action_kind),coalesce(resume_ctx.value->>'copy',base.reply_text)")||
+ if(body.split(marker).length!==2||(!body.includes("coalesce(resume_ctx.value->>'kind',base.action_kind),coalesce(resume_ctx.value->>'copy',base.reply_text)")&&!body.includes(saraPersistedStatusCandidateProjection))||
    !body.includes("clock_timestamp()>=greatest(m.\"sentAt\",activity.last_at)+interval '10 minutes'"))
    throw Error('Sara resume context native route drift')
  const {rows:[manifests]}=await db.query(`SELECT m.native_sha=$1 AND r.function_sha=$1 AND b.functions#>>ARRAY[$2,'sha']=$1 AS exact

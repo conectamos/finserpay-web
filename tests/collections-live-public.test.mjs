@@ -9,7 +9,7 @@ import {createJiti} from 'jiti';
 const root=fileURLToPath(new URL('..',import.meta.url));
 const jiti=createJiti(import.meta.url,{alias:{'@':root,'server-only':path.join(root,'node_modules/next/dist/compiled/server-only/empty.js')}});
 const {createCollectionsLiveExecutor,signedCollectionsCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/executor.ts');
-const {saraNaturalGreetings,saraPayoffGuidance}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+const {saraNaturalGreetings,saraPayoffGuidance,saraImageHandoff}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
 const {createSaraDaptaModel,saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts');
 const {createCollectionsLiveRuntime,livePath}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts');
 const scope='MCOL-S-'+'1'.repeat(32),revision='OWNER-REV-0001',proof='a'.repeat(64);
@@ -285,6 +285,54 @@ test('resident-only observation telemetry reports healthy empty and oldest uncon
   assert.deepEqual(await service.tick(owner),{observed:0,accepted:0,held:1});
   assert.deepEqual(outcomes.pop(),{healthy:false,pendingCount:0,oldestPendingAt:null});
   assert.deepEqual(outcomes,[]);
+});
+
+test('resident rate cooldown holds ordinary turns without repeated dispatch and still queues incoming images',async()=>{
+  let clock=now.getTime(),dispatchReads=0,verificationCalls=0,starts=0,posts=0;
+  const retryAt=clock+60_000,done=new Map(),reserved=new Map(),claims=new Map();
+  const ordinary=[native,{...native,inbound_id:rowIds(32),conversation_id:rowIds(42)}];
+  const image={...native,inbound_id:rowIds(33),conversation_id:rowIds(43),action_kind:'handoff',reply_text:saraImageHandoff};
+  let entries=ordinary;
+  const currentRows=()=>entries.filter(row=>!done.has(row.inbound_id)).map(row=>({...row,observed_at:new Date(clock-500).toISOString(),valid_until:new Date(clock+60_000).toISOString()}));
+  const source={
+    async observe(){return currentRows()},
+    async observeDispatch(_owner,matches){dispatchReads++;return currentRows().filter(matches)},
+    async reserve(_owner,row,claim){
+      const outbox_id=row.inbound_id===image.inbound_id?rowIds(53):row.inbound_id===native.inbound_id?rowIds(54):rowIds(55);
+      reserved.set(outbox_id,row);
+      claims.set(claim.claimRef,row.inbound_id);
+      return {result:'reserved',outbox_id,lease_token:rowIds(99),contact_key:'573000000000',inbound_at:row.inbound_at,inbound_wamid:'wamid.demo',reply_text:row.reply_text};
+    },
+    async start(){starts++;return true},
+    async finish(_owner,outboxId,_lease,providerId,uncertain){
+      const row=reserved.get(outboxId);assert.ok(row);assert.equal(uncertain,false);
+      const status=providerId?'accepted':'failed';done.set(row.inbound_id,{outboxId,row,status});return status;
+    },
+    async receipt(_owner,claim){
+      const record=done.get(claims.get(claim.claimRef));if(!record)return null;
+      const {row,outboxId,status}=record;
+      return {inbound_id:row.inbound_id,conversation_id:row.conversation_id,outbox_id:outboxId,expected_version:row.conversation_version,
+        received_at:row.inbound_at,action_kind:row.action_kind,status,occurred_at:new Date(clock).toISOString(),human_queued:row.action_kind==='handoff'};
+    },
+  };
+  const provider={async verifyConnection(){verificationCalls++;if(clock<retryAt)throw Object.assign(Error('Meta paused'),{code:'META_RATE_LIMITED',retryAt})},
+    async sendText(payload,beforeSend){await beforeSend();posts++;return {providerMessageId:'wamid.rate.lab.'+posts,recipient:payload.recipient}}};
+  const providerPause={retryAt:0};
+  const tick=()=>createCollectionsLiveExecutor({enabled:true,source,provider,referenceKey:Buffer.alloc(32,4),clock:()=>new Date(clock),providerPause}).tick(owner);
+  assert.deepEqual(await tick(),{observed:2,accepted:0,held:2});
+  assert.equal(dispatchReads,1);assert.equal(verificationCalls,1);assert.equal(reserved.size,0);
+  clock+=2_000;entries=[...ordinary,image];
+  assert.deepEqual(await tick(),{observed:3,accepted:0,held:3});
+  assert.equal(dispatchReads,2);assert.equal(verificationCalls,2);assert.equal(reserved.size,1);
+  assert.equal(done.get(image.inbound_id)?.status,'failed');assert.equal(starts,0);assert.equal(posts,0);
+  clock=retryAt-1;
+  assert.deepEqual(await tick(),{observed:2,accepted:0,held:2});
+  assert.equal(dispatchReads,2);assert.equal(verificationCalls,2);
+  clock=retryAt;
+  assert.deepEqual(await tick(),{observed:2,accepted:2,held:0});
+  assert.equal(dispatchReads,4);assert.equal(verificationCalls,4);assert.equal(reserved.size,3);assert.equal(posts,2);assert.equal(starts,2);
+  assert.deepEqual(await tick(),{observed:0,accepted:0,held:0});
+  assert.equal(posts,2);
 });
 
 test('Sara sends one signed WhatsApp document with the three latest official receipts; replay and stale payment cannot send again', async () => {

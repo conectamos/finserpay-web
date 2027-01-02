@@ -1,4 +1,5 @@
 import {createHmac} from 'node:crypto'
+import {attentionCreditIsRegistered} from '../../../atencion-classification'
 import type {OwnerContext} from './executor'
 import type {PaymentProofDescriptor} from './payment-proof'
 import {parseHypotheticalPayment,projectHypotheticalPayment,type HypotheticalPayment,type HypotheticalPaymentProjection} from './hypothetical-payment'
@@ -34,7 +35,11 @@ const dateOnly=(value:unknown)=>{
 }
 const money=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&Number.isSafeInteger(Math.round(value*100))&&value>=0&&Math.abs(Math.round(value*100)-value*100)<0.000001
 const positiveId=(value:unknown):value is number=>Number.isSafeInteger(value)&&Number(value)>0
-const states=['INSCRITO','ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
+// GENERADO has a separate historical-import contract and cannot be admitted
+// as an ordinary financial record solely because it is registered.
+export function regularCollectionsCreditState(value:unknown):value is string{
+  return typeof value==='string'&&value.trim().toUpperCase()!=='GENERADO'&&attentionCreditIsRegistered({estado:value})
+}
 const round=(value:number)=>Math.round(value*100)/100
 function paymentProofHash(value:unknown):string|null|undefined{
   if(value===null)return null
@@ -72,7 +77,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
     if(deviceRequested)fields.push('deviceLock')
     if(!exact(value,fields)||
       !positiveId(value.id)||typeof value.folio!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(value.folio)||
-      typeof value.estado!=='string'||(historicalImport?value.estado.trim().toUpperCase()!=='GENERADO':!states.includes(value.estado.trim().toUpperCase()))||!money(value.montoCredito)||!money(value.valorCuota)||
+      typeof value.estado!=='string'||(historicalImport?value.estado.trim().toUpperCase()!=='GENERADO':!regularCollectionsCreditState(value.estado))||!money(value.montoCredito)||!money(value.valorCuota)||
       typeof value.frecuenciaPago!=='string'||!['QUINCENAL','MENSUAL','SEMANAL','CATORCENAL'].includes(value.frecuenciaPago)||!Array.isArray(value.abonos))return null
     const nextDue=dateOnly(value.fechaProximoPago),firstDue=value.fechaPrimerPago===null?nextDue:dateOnly(value.fechaPrimerPago)
     if(value.fechaProximoPago!==null&&!nextDue)return null

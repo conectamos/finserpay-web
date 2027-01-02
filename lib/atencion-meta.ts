@@ -553,12 +553,13 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       : url.pathname.endsWith("/phone_numbers") ? "waba_phones" : url.pathname.endsWith(`/${META_ATTENTION_LINE.phoneNumberId}`) ? "phone"
       : method === "GET" && /^\/v\d{2}\.0\/\d{5,30}$/.test(url.pathname) ? "metadata" : "graph";
   }
+  async function assertGraphAllowed() {
+    const selectedScope = scope();
+    try { await (await rateGuard()).assertAllowed(selectedScope); }
+    catch (error) { throw rateError(error); }
+  }
   async function requestOnce(url: URL, init: RequestInit, max: number, sending: boolean, budgetMs: number, beforePost?: () => void, withSendGuard?: SendGuard): Promise<{ response: Response; bytes: Uint8Array }> {
-    if (url.origin === GRAPH) {
-      const selectedScope = scope();
-      try { await (await rateGuard()).assertAllowed(selectedScope); }
-      catch (error) { throw rateError(error); }
-    }
+    if (url.origin === GRAPH) await assertGraphAllowed();
     const controller = new AbortController();
     let attempted = false, callbackEntered = false;
     const stage: { guardFailure?: { error: unknown } } = {};
@@ -686,7 +687,7 @@ export function createMetaAttentionAdapter(options: Options = {}) {
         result = await graph(`${cfg.wabaId}/phone_numbers`, { fields: "id,display_phone_number", limit: "100", after: next });
       }
       fail("META_SCOPE_MISMATCH", "Meta no confirmó que la línea pertenezca a la cuenta autorizada.", 503);
-    });
+    }, assertGraphAllowed); // On reuse only: no Graph GET would otherwise check the shared WABA pause.
     // Each waiter checks its own current configuration, even when another
     // request supplied the shared successful verification.
     if (!sameConfig(cfg, config())) fail("META_SCOPE_CONFIG", "La configuración del canal cambió. Vuelve a verificar la conexión.", 503);
@@ -762,11 +763,21 @@ export function createMetaAttentionAdapter(options: Options = {}) {
   }
   async function send(input: MetaSendInput, body: Dict, beforeSend: BeforeSend): Promise<MetaSendReceipt> {
     if (input.replyToId !== undefined && !WAMID.test(input.replyToId)) fail("INVALID_REPLY_CONTEXT", "El mensaje de respuesta no es válido.");
+    const cfg = config();
     const to = validateSend(input, beforeSend); await verifyConnection();
-    // Last check and persisted outbox claim are immediately before the only POST.
-    validateSend(input, beforeSend); await beforeSend(); validateSend(input, beforeSend);
+    const validateVerified = () => {
+      if (!sameConfig(cfg, config())) fail("META_SCOPE_CONFIG", "La configuración del canal cambió. Vuelve a verificar la conexión.", 503);
+      validateSend(input, beforeSend);
+    };
+    validateVerified();
+    // The request checks the durable rate limit before advancing the outbox.
+    // Then claim and validate immediately before its single network call.
+    const claim: SendGuard = async network => {
+      validateVerified(); await beforeSend(); validateVerified();
+      return network();
+    };
     const result = await graph(`${scope().phoneNumberId}/messages`, {}, { messaging_product: "whatsapp", recipient_type: "individual", ...recipientPayload(to),
-      biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true, () => { validateSend(input, beforeSend); });
+      biz_opaque_callback_data: input.attemptId, ...(input.replyToId ? { context: { message_id: input.replyToId } } : {}), ...body }, true, validateVerified, claim);
     return sendReceipt(result,to);
   }
   async function sendSaraMenu(input: MetaSendInput & {text:string;presentationText?:string}, beforeSend: BeforeSend) {

@@ -121,8 +121,21 @@ test("HTTP429 no JSON bloquea durablemente incluso sin código Graph y no reinte
 test("guarda bloquea uploads y lecturas metadata aunque la conexión esté verificada en cache",async t=>{
   const f=await fixture(t),native=f.native();
   await native.verifyConnection();await f.guard().observe(scope,{status:400,code:80008});const count=f.calls.length;
+  await assert.rejects(native.verifyConnection(),{code:"META_RATE_LIMITED"});
+  await assert.rejects(native.sendText(f.manual(),async()=>assert.fail("no outbox claim while paused")),{code:"META_RATE_LIMITED"});
   await assert.rejects(native.uploadMedia({bytes:Buffer.from("%PDF-1.7\nexample\n%%EOF\n"),mimeType:"application/pdf",fileName:"recibo.pdf",kind:"document"}),{code:"META_RATE_LIMITED"});
   await assert.rejects(native.downloadMedia({mediaId:"12345678901"}),{code:"META_RATE_LIMITED"});assert.equal(f.calls.length,count);
+});
+
+test("una pausa de Meta que empieza tras la verificación cacheada impide avanzar el outbox",async t=>{
+  const f=await fixture(t),real=f.guard();let armed=false,checks=0,claimed=0;
+  const native=f.native(undefined,{rateLimitGuard:{...real,assertAllowed:async selected=>{
+    if(armed&&++checks===2)await real.observe(selected,{status:400,code:80008});
+    await real.assertAllowed(selected);
+  }}});
+  await native.verifyConnection();armed=true;const before=f.calls.length;
+  await assert.rejects(native.sendText(f.manual(),async()=>{claimed++;}),{code:"META_RATE_LIMITED",uncertain:false});
+  assert.equal(checks,2);assert.equal(claimed,0);assert.equal(f.calls.length,before);
 });
 
 test("cada Graph lleva consulta fresca; descargar la imagen pública no consulta el cooldown",async t=>{

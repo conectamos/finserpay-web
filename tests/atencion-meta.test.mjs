@@ -639,6 +639,11 @@ test("verified sender and WABA precede persisted claim and single send", async (
   const payload = JSON.parse(mock.requests[2].init.body);
   assert.equal(payload.biz_opaque_callback_data, input.attemptId); assert.equal(payload.text.body, input.text);
 });
+test("configuration changed during the persisted claim cannot send with the earlier verified token", async () => {
+  const cfg={...env},mock=transportMock(),client=adapter({env:cfg,fetch:mock.transport});
+  await assert.rejects(client.sendText(input,async()=>{cfg.WHATSAPP_ATTENTION_ACCESS_TOKEN="test-only-rotated-during-claim"}),{code:"META_SCOPE_CONFIG",uncertain:false});
+  assert.equal(mock.requests.filter(request=>request.init.method==="POST").length,0);
+});
 test("BSUID text and media use only recipient, verify scope and accept the exact user_id ACK", async () => {
   for (const media of [false, true]) {
     let claimed = false;

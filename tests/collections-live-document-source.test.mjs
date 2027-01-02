@@ -64,26 +64,31 @@ test('free-form receipt uses the official latest verified payment and produces a
   assert.equal(data.state.reads.filter(item=>item.sql.includes('read_bundle')).at(-1).values[4],outbox)
 })
 
-test('registered INSCRITO credits retain balance and verified receipt access while other state boundaries remain enforced',async()=>{
+test('registered INSCRITO and APROBADO credits retain balance and verified receipt access while other state boundaries remain enforced',async()=>{
   const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
   const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
   const read=value=>createVerifiedHolderCreditSource({enabled:true,reader:{read:async()=>value},referenceKey,
     canonical:officialCreditPlanPorts,birthyearEnabled:true,clock:()=>now}).read(owner,inbound,'LAB-REGISTERED-CREDIT')
-  const data=fixture()
-  data.state.credit.estado='INSCRITO'
-  data.state.bundle.credits[0].estado='INSCRITO'
-  const balance={...data.state.bundle,intent:'balance',nativeDigest:sourceDigest,supportTopic:'installment-count'}
-  const verified=await read(balance)
-  assert.equal(verified.status,'ready')
-  assert.equal(verified.contactAccess,'primary')
-  assert.equal(verified.context.source.creditos[0].cuotasPendientes,2)
-  assert.equal(verified.context.source.creditos[0].saldoPendiente,200000)
-  const alternate={...balance,holderYearSessionRef:outbox}
-  assert.equal((await read(alternate)).status,'ready')
-  const receipt=await create(data).read(owner,inbound,null,sourceDigest)
-  assert.equal(receipt.kind,'receipt')
-  assert.match(Buffer.from(await receipt.render()).toString('latin1'),/^%PDF-/)
-  for(const state of ['GENERADO','ANULADO','PENDIENTE','RECHAZADO']){
+  for(const state of ['INSCRITO','APROBADO']){
+    const data=fixture()
+    data.state.credit.estado=state
+    data.state.bundle.credits[0].estado=state
+    const balance={...data.state.bundle,intent:'balance',nativeDigest:sourceDigest,supportTopic:'installment-count'}
+    const verified=await read(balance)
+    assert.equal(verified.status,'ready',state)
+    assert.equal(verified.contactAccess,'primary')
+    assert.equal(verified.context.source.creditos[0].cuotasPendientes,2)
+    assert.equal(verified.context.source.creditos[0].saldoPendiente,200000)
+    const alternate={...balance,holderYearSessionRef:outbox}
+    const signedIn=await read(alternate)
+    assert.equal(signedIn.status,'ready',state)
+    assert.equal(signedIn.contactAccess,'session')
+    assert.equal(signedIn.canExtend,false)
+    const receipt=await create(data).read(owner,inbound,null,sourceDigest)
+    assert.equal(receipt.kind,'receipt')
+    assert.match(Buffer.from(await receipt.render()).toString('latin1'),/^%PDF-/)
+  }
+  for(const state of ['GENERADO','ANULADO','CANCELADO','PENDIENTE','RECHAZADO','BORRADOR','ESTADO_NO_PUBLICADO']){
     const rejected=fixture()
     rejected.state.credit.estado=state
     rejected.state.bundle.credits[0].estado=state
