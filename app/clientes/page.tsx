@@ -186,10 +186,6 @@ function normalizePhone(value: string) {
   return digits.startsWith("57") && digits.length === 12 ? digits.slice(2) : digits;
 }
 
-function formatNequiPhone(value: string) {
-  return normalizePhone(value).slice(0, 10);
-}
-
 function getPayableInstallments(credit: ClientCredit) {
   return credit.cuotas.filter((item) => !item.eliminada && item.saldoPendiente > 0);
 }
@@ -498,11 +494,8 @@ export default function ClienteConsultaPage() {
       }));
     }
 
-    const suggestedPhone = formatNequiPhone(credit.clienteTelefono || nequiPhone);
-
-    if (suggestedPhone) {
-      setNequiPhone(suggestedPhone);
-    }
+    const suggestedPhone = normalizePhone(credit.clienteTelefono || nequiPhone);
+    setNequiPhone(suggestedPhone.length === 10 ? suggestedPhone : "");
 
     setAcceptWompiTerms(false);
     setNotice(null);
@@ -585,7 +578,7 @@ export default function ClienteConsultaPage() {
     }
     const cuotaNumeros = cuotasSeleccionadas(credit).map((item) => item.numero);
     const paymentMode = confirmPaymentMode;
-    const cleanNequiPhone = formatNequiPhone(nequiPhone);
+    const cleanNequiPhone = normalizePhone(nequiPhone);
 
     if (paymentMode === "INSTALLMENTS" && !cuotaNumeros.length) {
       setNotice({ text: "Selecciona una cuota para pagar.", tone: "red" });
@@ -1127,7 +1120,7 @@ export default function ClienteConsultaPage() {
             submitting={payingCreditId === confirmCredit.id}
             notice={notice}
             onPhoneChange={(value) => {
-              setNequiPhone(formatNequiPhone(value));
+              setNequiPhone(normalizePhone(value));
               if (notice?.tone === "red") setNotice(null);
             }}
             onTermsChange={(value) => {

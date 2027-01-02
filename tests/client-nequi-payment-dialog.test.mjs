@@ -153,6 +153,26 @@ test("los controles devuelven sus valores al padre y cancelar no solicita un pag
   assert.equal(close.calls.submit, 0);
 });
 
+test("Cambiar número vacía el teléfono y mantiene la confirmación pendiente de un número válido", () => {
+  const flow = dialogHarness({ acceptedTerms: true });
+  const change = flow.find((node) => node.type === "button" && textContent(node) === "Cambiar número");
+  assert.equal(change.props.type, "button");
+  assert.equal(change.props.disabled, false);
+  change.props.onClick();
+  assert.deepEqual(flow.calls.phones, [""]);
+  assert.equal(flow.calls.submit, 0);
+  flow.render({ phone: "" });
+  assert.equal(flow.find(sendButton).props.disabled, true);
+  flow.find(phoneInput).props.onChange({ target: { value: "3109876543" } });
+  flow.render({ phone: "3109876543" });
+  assert.equal(flow.find(sendButton).props.disabled, false);
+  flow.submit();
+  assert.equal(flow.calls.submit, 1);
+  flow.render({ phone: "31098765431", submitting: true });
+  assert.equal(flow.find((node) => node.type === "button" && textContent(node) === "Cambiar número").props.disabled, true);
+  assert.equal(flow.find(phoneInput).props["aria-invalid"], true);
+});
+
 test("durante el envío se conserva el diálogo, se informa el progreso y no permite cerrar ni enviar nuevamente", () => {
   const flow = dialogHarness({ acceptedTerms: true, submitting: true });
   assert.ok(flow.find((node) => node.props?.role === "dialog"));

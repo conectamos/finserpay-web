@@ -359,6 +359,36 @@ for (const scenario of [
   });
 }
 
+test("la solicitud Nequi utiliza el número editado y bloquea diez dígitos más un número adicional", async () => {
+  const credit = fixture({});
+  const flow = harness(credit);
+  flow.dashboard().onPayInstallment();
+  flow.render();
+  const input = () => findNode(flow.dialog(), (node) => node.type === "input" && node.props.type === "tel");
+  const terms = findNode(flow.dialog(), (node) => node.type === "input" && node.props.type === "checkbox");
+  terms.props.onChange({ target: { checked: true } });
+  input().props.onChange({ target: { value: "30012345678" } });
+  flow.render();
+  assert.equal(input().props.value, "30012345678");
+  const invalidDialog = flow.dialog();
+  assert.equal(findNode(invalidDialog, (node) => node.type === "button" && node.props.type === "submit").props.disabled, true);
+  findNode(invalidDialog, (node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(flow.requests.length, 0);
+  const change = findNode(flow.dialog(), (node) => node.type === "button" && textContent(node) === "Cambiar número");
+  change.props.onClick();
+  flow.render();
+  assert.equal(input().props.value, "");
+  input().props.onChange({ target: { value: "+57 310 987 6543" } });
+  flow.render();
+  assert.equal(input().props.value, "3109876543");
+  submitDialog(flow.dialog());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(flow.requests.length, 1);
+  assert.equal(flow.requests[0].body.nequiPhone, "3109876543");
+  assert.equal(flow.requests[0].body.creditoId, credit.id);
+});
+
 test("el calendario inconsistente abre revisión del plan y no confirma un cobro mayor", () => {
   const credit = fixture({ fechaProximoPago: "2026-09-28" });
   const flow = harness(credit);

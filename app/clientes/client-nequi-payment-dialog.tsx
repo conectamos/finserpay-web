@@ -50,6 +50,7 @@ export default function ClientNequiPaymentDialog({
   const id = useId();
   const backdropRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
+  const phoneRef = useRef<HTMLInputElement>(null);
   const busyRef = useRef(submitting);
   const cancelRef = useRef(onCancel);
   const canSubmit = /^\d{10}$/.test(phone) && acceptedTerms && !submitting;
@@ -205,10 +206,25 @@ export default function ClientNequiPaymentDialog({
             </dl>
 
             <div className={styles.phoneField}>
-              <label htmlFor={`${id}-phone`}>Número Nequi</label>
+              <div className={styles.phoneHeading}>
+                <label htmlFor={`${id}-phone`}>Número Nequi</label>
+                <button
+                  type="button"
+                  className={styles.changePhone}
+                  disabled={submitting}
+                  onClick={() => {
+                    if (busyRef.current) return;
+                    onPhoneChange("");
+                    phoneRef.current?.focus();
+                  }}
+                >
+                  Cambiar número
+                </button>
+              </div>
               <div className={styles.phoneControl}>
                 <Smartphone aria-hidden="true" />
                 <Input
+                  ref={phoneRef}
                   id={`${id}-phone`}
                   className={styles.phoneInput}
                   type="tel"
@@ -218,12 +234,18 @@ export default function ClientNequiPaymentDialog({
                   value={phone}
                   disabled={submitting}
                   aria-describedby={`${id}-instructions`}
+                  aria-invalid={phone.length > 10 || undefined}
                   onChange={(event) => onPhoneChange(event.target.value)}
                 />
               </div>
               <p id={`${id}-instructions`} className={styles.instructions}>
                 Recibirás una solicitud en la app Nequi para aprobar el pago
               </p>
+              {phone.length > 10 ? (
+                <p className={styles.phoneError} role="alert">
+                  Ingresa un número Nequi de 10 dígitos.
+                </p>
+              ) : null}
             </div>
 
             <label className={styles.terms}>

@@ -1,3 +1,13 @@
+// This exact release changes the Nequi form only and requires no schema changes.
+const nequiPhoneUiCommit = process.env.FINSER_NEQUI_PHONE_UI_RELEASE_COMMIT;
+if (nequiPhoneUiCommit && nequiPhoneUiCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {
+  const conflictingRelease = Object.entries(process.env).some(([name, value]) =>
+    name !== "FINSER_NEQUI_PHONE_UI_RELEASE_COMMIT" && /^FINSER_.*_COMMIT$/.test(name) && value === nequiPhoneUiCommit);
+  if (!/^[0-9a-f]{40}$/.test(nequiPhoneUiCommit) || conflictingRelease) throw new Error("Revisión de despliegue inválida o en conflicto.");
+  console.log("Formulario Nequi actualizado; no requiere migraciones.");
+  process.exit(0);
+}
+
 // Only prepare the authorization schema for this exact web release.
 const creditLimitCommit = process.env.FINSER_DOCUMENT_CREDIT_LIMIT_RELEASE_COMMIT;
 if (creditLimitCommit && creditLimitCommit === process.env.RAILWAY_GIT_COMMIT_SHA) {

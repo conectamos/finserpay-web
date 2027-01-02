@@ -71,11 +71,16 @@
 .details dt { color: var(--fp-client-muted); font-size: 14px; }
 .details dd { min-width: 0; margin: 0; font-size: 14px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
 .phoneField { margin-top: 20px; }
-.phoneField > label { display: block; margin-bottom: 8px; font-size: 14px; font-weight: 650; }
+.phoneHeading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.phoneHeading > label { font-size: 14px; font-weight: 650; }
+.changePhone { min-height: 44px; padding: 0 2px; color: var(--fp-client-green); background: transparent; border: 0; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.changePhone:disabled { color: var(--fp-client-muted); cursor: not-allowed; }
 .phoneControl { position: relative; }
 .phoneControl > svg { position: absolute; top: 50%; left: 14px; z-index: 1; width: 20px; height: 22px; color: var(--fp-client-muted); transform: translateY(-50%); pointer-events: none; }
 .dialog .phoneInput { min-height: 52px; border-radius: var(--fp-radius-lg); padding: 12px 14px 12px 44px; font: inherit; font-size: 17px; letter-spacing: .025em; }
 .dialog .phoneInput:disabled { background: var(--fp-client-bg); opacity: .7; }
+.dialog .phoneInput[aria-invalid="true"] { border-color: var(--fp-danger); }
+.phoneError { margin: 6px 0 0; color: var(--fp-danger); font-size: 13px; line-height: 1.45; }
 .instructions { margin: 10px 0 0; color: var(--fp-client-muted); font-size: 13px; line-height: 1.55; }
 .terms { display: grid; min-height: 44px; grid-template-columns: 20px minmax(0, 1fr); align-items: start; gap: 10px; margin-top: 20px; color: var(--fp-client-muted); font-size: 13px; line-height: 1.6; cursor: pointer; }
 .terms > input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--fp-client-green); }
