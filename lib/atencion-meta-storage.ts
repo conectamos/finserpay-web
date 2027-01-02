@@ -122,7 +122,9 @@ async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversation
             AND b."contactId"=o."contactId" AND b."conversationId"<>c.id))
       )
       AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
-      AND o.status IN ('delivered','read') AND o."acceptedAt" IS NOT NULL AND o."sendStartedAt"<$7::timestamptz+interval '1 second'
+      AND (o.status IN ('delivered','read') OR ($9::boolean AND o.status IN ('accepted','sent')))
+      AND o."acceptedAt" BETWEEN o."sendStartedAt" AND $7::timestamptz+interval '1 second'
+      AND o."sendStartedAt"<$7::timestamptz+interval '1 second'
       AND o.attachment IS NULL AND o.template IS NULL AND o.text=ANY($8::text[])
       AND m.direction='outbound' AND m."metaPhoneNumberId"=o."phoneNumberId" AND m.author=o."authorName"
       AND m."metaWamid"=o.wamid AND m."externalId"='meta:'||o.wamid AND m.text=o.text

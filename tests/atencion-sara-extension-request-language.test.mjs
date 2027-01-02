@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs'
 import {registerHooks} from 'node:module'
 import {createJiti} from 'jiti'
 import {fileURLToPath} from 'node:url'
-import {upgradeSaraExtensionRequestLanguage,verifySaraExtensionRequestLanguage} from '../scripts/movil-ai-mfin/sara-extension-request-language.mjs'
+import {saraExtensionRequestLanguageV1Body,upgradeSaraExtensionRequestLanguage,verifySaraExtensionRequestLanguage} from '../scripts/movil-ai-mfin/sara-extension-request-language.mjs'
 import {birthYearCopy,readSessionPrompt} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
 
 const fixtureUrl=new URL('./atencion-sara-payment-proof-context.test.mjs',import.meta.url).href
@@ -24,12 +24,17 @@ const {saraExtensionOptions,validateSaraExtension}=await jiti.import('../lib/int
 const {saraExtensionOffer,saraExtensionCommitment,saraExtensionLabels}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-extension-copy.ts')
 
 const dateRequest='Sara es que necesitaba hasta el 5 para poder pagar la cuota del teléfono ya que me toca mañana y me pagan el 5'
+const nominalRequest='Una prórroga ósea una espera de mi pago hasta el 5'
 const longRequest='Hola, hoy vence mi cuota si porfavor me dan una porroga hoy festivo y mañana domingo no tengo donde pagar adicional a eso mis pagos se corrieron en mi trabajo como lo he manifestado Porfavor lo agradezco de corazón para que no me suspendan ya que desde acá trabajo\n9900000021\nPERSONA FICTICIA'
-const positives=[dateRequest,longRequest,'Buenos días, ¿me pueden esperar hasta el viernes para pagar la cuota?',
+const positives=[dateRequest,longRequest,nominalRequest,'Una prórroga hasta el 5','Prórroga hasta el viernes por favor',
+  'Una prórroga para pagar mi cuota hasta el 5','Una prórroga, o sea, una espera para el pago hasta el día cinco',
+  'Una espera de mi pago hasta el 5','Buenos días, ¿me pueden esperar hasta el viernes para pagar la cuota?',
   '¿Puedo pagar mi cuota el siete?','No puedo pagar mañana, me pagan el viernes','Necesito dos días más para pagar la cuota',
   'Necesitaría hasta pasado mañana para pagar','Me pueden correr la fecha de pago para el lunes?',
   'Me pueden regalar una proroga por 5 días por favor, me pagan después','Necesito hasta el 5 de enero para poder abonar']
 const negatives=['Pagué la cuota el 5','Voy a pagar la cuota el viernes','Me pagan el 5 y voy a pagar la cuota',
+  'Ya me dieron una prórroga hasta el 5','Una prórroga que ya me dieron hasta el 5','Gracias por la prórroga hasta el 5',
+  'No quiero una prórroga hasta el 5','Una prórroga hasta el 5 que ya me dieron','1980',
   'Ya me dieron una prórroga','Gracias por la prórroga','No quiero una prórroga','No necesito cambiar la fecha de pago para el 5',
   'Necesito saber cuándo vence mi cuota el 5','Quiero pagar el 5','Algún pago','Sí','CONFIRMAR PRÓRROGA','5',
   'No puedo pagar el viernes','Necesito un recibo de pago para el viernes','EXTENSIÓN FECHA DE PAGO 9 DÍAS']
@@ -43,12 +48,17 @@ test('Sara routes date and hardship requests to the existing extension workflow 
       (SELECT action_kind FROM movil_collections_live.policy($1,NULL)) AS action`,[text]))[0]
     assert.equal((await classify(dateRequest)).extension,false)
     assert.equal((await classify(longRequest)).extension,false)
+    assert.equal((await classify(nominalRequest)).extension,false)
     const authority=async()=>(await f.q(`SELECT to_jsonb(p)-'prosrc' AS authority FROM pg_proc p
       WHERE p.oid=to_regprocedure('movil_collections_live.natural_extension_request(text)')`))[0].authority
     const prior=await authority(),counts=await f.protectedCounts()
     await f.q('BEGIN')
     try{
       await upgradeSaraExtensionRequestLanguage(f.db)
+      await upgradeSaraExtensionRequestLanguage(f.db)
+      const [{body,ddl}]=await f.q(`SELECT prosrc AS body,pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE oid=to_regprocedure('movil_collections_live.natural_extension_request(text)')`)
+      await f.q(ddl.replace(body,()=>saraExtensionRequestLanguageV1Body))
+      assert.equal((await classify(nominalRequest)).extension,false)
       await upgradeSaraExtensionRequestLanguage(f.db)
       await f.q('COMMIT')
     }catch(error){await f.q('ROLLBACK');throw error}
@@ -71,22 +81,22 @@ test('Sara routes date and hardship requests to the existing extension workflow 
       VALUES(993,'LAB-NATURAL-EXTENSION','ACTIVO',300000,100000,3,'QUINCENAL',$1,$1,$2,$3,'CC','1980-01-01',240000,45000,15000)`,
       [due,primary.contact.slice(2),doc])
     const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
-    const request=async chat=>{
-      const id=await chat.input(dateRequest),candidate=await f.candidate(id)
+    const request=async(chat,text)=>{
+      const id=await chat.input(text),candidate=await f.candidate(id)
       assert.equal(candidate.action_kind,'request-document')
       assert.equal(await f.bundle(id),null)
       await f.send(id,'request-document',candidate.reply_text)
       return chat.input(doc)
     }
     await renew()
-    const id=await request(primary),row=await f.candidate(id),bundle=await f.bundle(id)
+    const id=await request(primary,dateRequest),row=await f.candidate(id),bundle=await f.bundle(id)
     assert.equal(row.action_kind,'balance')
     assert.equal(bundle.intent,'balance')
     assert.equal(bundle.supportTopic,undefined)
     assert.deepEqual(bundle.credits.map(c=>c.id),[993])
     assert.match(bundle.nativeDigest,/^[a-f0-9]{64}$/)
 
-    const alternateId=await request(alternate)
+    const alternateId=await request(alternate,nominalRequest)
     assert.equal(await f.bundle(alternateId),null)
     assert.equal(await f.advance(alternateId),'offer')
     const offer=await f.send(alternateId,'clarification',birthYearCopy.offer)

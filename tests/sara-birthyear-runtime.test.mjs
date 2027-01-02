@@ -15,6 +15,7 @@ const {createCollectionsLiveExecutor}=await jiti.import('../lib/integraciones/mo
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {saraDaptaCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-model.ts')
 const {saraDaptaContextCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const {saraDaptaDialogueCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-dialogue-model.ts')
 const {saraBirthyearOffer,saraBirthyearRetry,saraBirthyearBlocked,saraCreditLookupUnverified,saraBirthyearCopies,
   saraGreetingDocument,saraMenuDocument,saraVerifiedServiceCopies,saraReadSessionPrompt,saraReadSessionRetry,
 }=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
@@ -191,6 +192,7 @@ test('identity SQL gate and public challenge copies are fixed, and Dapta never r
     if(enabled){assert.equal(result.status,'observed');assert.equal(result.turns[0].decision.message,body);assert.equal(result.turns[0].decision.agent,'Sara')}
     else assert.deepEqual(result,{status:'blocked',reason:'source-invalid'})
     assert.equal(saraDaptaCandidate(row),false)
+    assert.equal(saraDaptaDialogueCandidate(row),false)
   }
  }
 })

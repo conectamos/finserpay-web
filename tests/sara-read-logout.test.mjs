@@ -167,8 +167,12 @@ test('an explicit signed logout ends the sixty-day read session and old document
         WHATSAPP_ATTENTION_PHONE_NUMBER_ID:line,WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:waba,WHATSAPP_GRAPH_API_VERSION:'v25.0'}
       const adapter=createMetaAttentionAdapter({env,fetch:async()=>assert.fail('No external transport')})
       flowReply=async prompt=>{
-        const [out]=await f.q('SELECT id FROM "AttentionMetaOutbox" WHERE wamid=$1',[prompt])
+        const [out]=await f.q('SELECT id,status FROM "AttentionMetaOutbox" WHERE wamid=$1',[prompt])
         assert.ok(out)
+        // The customer's signed Flow can arrive before Meta emits the
+        // separate delivery status. The persisted accepted attempt remains
+        // bound to this exact sender, Flow token and native prompt.
+        await f.q(`UPDATE "AttentionMetaOutbox" SET status='accepted' WHERE id=$1`,[out.id])
         await new Promise(resolve=>setTimeout(resolve,1050))
         const issued=Math.floor(Date.now()/1000)
         const scope=[waba,line,env.FINSER_SARA_YEAR_FLOW_ID,alternate.contact,out.id,issued]
@@ -188,6 +192,7 @@ test('an explicit signed logout ends the sixty-day read session and old document
         assert.equal((await store.ingest(event)).messagesImported,1)
         assert.equal((await store.ingest(event)).messagesImported,0)
         assert.equal((await store.ingest(signedYear())).messagesImported,0)
+        await f.q('UPDATE "AttentionMetaOutbox" SET status=$2 WHERE id=$1',[out.id,out.status])
         const [birth]=await f.q('SELECT id,text,"replyToWamid" FROM "AttentionMessage" WHERE "metaWamid"=$1',[event.messages[0].id])
         assert.equal(birth.replyToWamid,prompt)
         assert.equal(birth.text,'1980')

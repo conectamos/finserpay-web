@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {verifySaraBirthyearAuth} from './sara-birthyear-auth.mjs'
+import {birthPromptTimeEnd} from './sara-birthyear-turn-continuity.mjs'
 
 const identity='movil_collections_identity', live='movil_collections_live'
 const documentContext=identity+'.birth_document_context(text,text,text,uuid)'
@@ -141,7 +142,8 @@ export async function verifySaraIdentityContinuity(db){
     // The later financing migration canonically normalizes contextual intent
     // from the same signed chat. Verify either exact form of our guard.
     const financingMarker=marker.replaceAll(`${live}.support_intent(m.text)`,`${live}.support_intent(coalesce(NULLIF(financing_request.value,'silent'),m.text))`)
-    if(!current.includes(marker)&&!current.includes(financingMarker))throw Error('Sara identity continuity route drift: '+signature)
+    const birthPromptMarker=signature===promptMatches?marker.replaceAll('a.sent_at',birthPromptTimeEnd):marker
+    if(!current.includes(marker)&&!current.includes(financingMarker)&&!current.includes(birthPromptMarker))throw Error('Sara identity continuity route drift: '+signature)
     if(signature===documentContext&&!current.includes(`${legacyDenied},${currentDenied}`))throw Error('Sara identity continuity remembered route drift')
   }
   return true
