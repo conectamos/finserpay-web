@@ -121,7 +121,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     // A stale SQL deployment must not turn an image descriptor into an OCR
     // request or an automated financial answer. The native image route queues its review.
     if(verified.paymentProof)return null
-    if(verified.supportTopic!=='payment-status')return collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic)
+    if(verified.supportTopic!=='payment-status')return collectionsAccountSummary(verified.context.source.creditos,verified.contactAccess,verified.supportTopic,holder?.paymentNameFor(verified)??null)
     const records=verified.context.source.creditos
     if(verified.paymentClaimText)return paymentProofSummary(records,readTypedPaymentClaim(verified.paymentClaimText),'typed')
     return paymentProofSummary(records,null,'general')

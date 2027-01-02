@@ -1,15 +1,55 @@
 import persistedCreditStatusCopies from './persisted-credit-status-copies.json'
 
-export const saraPaymentHelp = [
-  '¡Con gusto! Te recomiendo pagar por Bre-B.',
-  '',
+const saraPaymentChannels = [
   '💚 *Bre-B:* llave 902052909 · FINSER PAY',
   '🏦 *Bancolombia (ahorros):* 06800016173',
   '🏪 *Efecty:* convenio 113950 · referencia: cédula del titular',
   '🌐 *Portal:* https://finserpay.com/clientes',
+]
+
+const saraPaymentClosing = 'Si tienes dudas, te ayudo.'
+
+export const saraPaymentHelp = [
+  '¡Con gusto! Te recomiendo pagar por Bre-B.',
   '',
-  'Si tienes dudas, te ayudo.',
+  ...saraPaymentChannels,
+  '',
+  saraPaymentClosing,
 ].join('\n')
+
+export const saraPayInstallmentPaid = 'Tu crédito está pagado. No tienes cuotas por pagar.'
+export const saraPayInstallmentMultiple = 'Tienes varios créditos con cuotas pendientes. ¿Cuál deseas pagar? Puedes consultar cada crédito en https://finserpay.com/clientes.'
+export const saraPayInstallmentNativeMarker = 'Consultar valor de cuota para pagar.'
+const saraPayInstallmentSuffix = [
+  'Te comparto las opciones para realizar tu pago.',
+  '',
+  'Te recomiendo pagar por *Bre-B*.',
+  '',
+  ...saraPaymentChannels,
+  '',
+  saraPaymentClosing,
+].join('\n')
+
+// A verified name is one official first-name token, never a chat nickname or
+// interpolated prose. No markup, whitespace, numbers or control characters.
+export const isSafeHolderFirstName = (value:unknown):value is string => typeof value==='string'&&
+  value.length<=40&&value===value.normalize('NFC')&&/^\p{L}[\p{L}\p{M}]*(?:[-'’]\p{L}[\p{L}\p{M}]*)*$/u.test(value)
+
+export function saraPayInstallmentCopy(firstName:string|null,amount:string){
+  const greeting=isSafeHolderFirstName(firstName)?`Claro, *${firstName}* 😊`:'Claro 😊'
+  return `${greeting}\n\n💳 *VALOR CUOTA: ${amount}*\n\n${saraPayInstallmentSuffix}`
+}
+
+// The official amount and optional holder name may not be decorated by a
+// dialogue-model presentation. Match the complete reviewed message layout.
+export function isSaraPayInstallmentCopy(value:string){
+  if(value===saraPayInstallmentPaid||value===saraPayInstallmentMultiple)return true
+  const boundary='\n\n'+saraPayInstallmentSuffix
+  if(!value.endsWith(boundary))return false
+  const [greeting,amount,...extra]=value.slice(0,-boundary.length).split('\n\n')
+  const named=/^Claro, \*(.+)\* 😊$/.exec(greeting)
+  return extra.length===0&&(greeting==='Claro 😊'||isSafeHolderFirstName(named?.[1]))&&/^💳 \*VALOR CUOTA: \$ [\d.]+(?:,\d{1,2})?\*$/.test(amount??'')
+}
 
 export const saraPublicRecovery = 'No pude verificar la titularidad desde este WhatsApp. Puedo orientarte con los pagos y las prórrogas. Para consultar los datos de un crédito o aplicar una prórroga necesito una autorización vigente del titular.\n\n' + saraPaymentHelp
 

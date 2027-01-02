@@ -93,6 +93,68 @@ const body=`
      AND e."createdAt" BETWEEN p."sentAt" AND a.sent_at AND e.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST')))
  SELECT ${quote(canonical)} FROM request
 `
+
+// Keep the document supplied in response to an accepted extension prompt even
+// when a newer, related inbound arrives before the first financial read can
+// finish. This identifies a pending request only; the ordinary holder reader
+// still checks the document, recipient, credit and current authorization.
+const pendingHelper=identity+'.sara_pending_extension_document'
+const pendingSignature=pendingHelper+'(text,text,text,uuid)'
+const impersonalPayment=`^(?:(?:si|claro|sera que) )?se (?:puede|podria) (?:pagar|abonar) ${date}(?: por favor)?$`
+const pendingFragment=raw=>`(${fragment(raw)} OR (length(coalesce(${raw},'')) BETWEEN 3 AND 160 AND ${normalize(raw)}~${quote(impersonalPayment)}) OR trim(${raw}) IN ('?','¿','??','???'))`
+const pendingContinue=raw=>`(${pendingFragment(raw)} OR ${continueText(raw)})`
+const pendingBody=`
+ WITH current_text AS MATERIALIZED (
+  SELECT m.id FROM public."AttentionMessage" m WHERE m.id=inbound AND m.direction='inbound' AND ${pendingFragment('m.text')}
+ ), active AS MATERIALIZED (
+  SELECT a.*,m.id AS current_id FROM current_text m CROSS JOIN LATERAL ${identity}.birth_inbound(s,rev,proof,inbound) a
+ ), supplied AS MATERIALIZED (
+  SELECT a.*,d.id AS document_id,d.text AS document_text,d."sentAt" AS document_at,d."replyToWamid" AS document_reply
+  FROM active a CROSS JOIN LATERAL (
+   SELECT m.id,m.text,m."sentAt",m."replyToWamid" FROM public."AttentionMessage" m
+   WHERE m."conversationId"=a.conversation_id AND ${signed('m','a')}
+    AND (m."sentAt",m.id)<(a.sent_at,a.current_id) AND m."sentAt">=a.sent_at-interval '10 minutes'
+    AND trim(m.text)~'^[0-9]{5,15}$' AND ${identity}.sara_document_text(m.text) IS NOT NULL
+   ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1) d
+ ), prompted AS MATERIALIZED (
+  SELECT a.*,request.id AS request_id,request."sentAt" AS request_at,confirmed.id AS confirmed_id,confirmed."sentAt" AS confirmed_at
+  FROM supplied a CROSS JOIN LATERAL (
+   SELECT m.id,m."sentAt" FROM public."AttentionMessage" m
+   WHERE m."conversationId"=a.conversation_id AND ${signed('m','a')}
+    AND (m."sentAt",m.id)<(a.document_at,a.document_id) AND m."sentAt">=a.sent_at-interval '10 minutes'
+   ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1) request
+  JOIN ${live}.turn t ON t.inbound_id=request.id AND t.conversation_id=a.conversation_id AND t.scope_ref=s AND t.owner_revision=rev AND t.proof_digest=proof
+   AND t.action_kind='request-document' AND t.source_digest IS NULL AND t.document_digest IS NULL
+  JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=a.conversation_id
+   AND o."contactId"=a.contact_key AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id
+   AND o."actorKey"='SYSTEM_MOVIL' AND o."userId" IS NULL AND o."authorName"='Sara · MOVIL AI'
+   AND o.status IN ('accepted','sent','delivered','read') AND o.wamid~'^wamid[.][A-Za-z0-9_+/=.-]+$'
+   AND o."sendStartedAt" BETWEEN request."sentAt" AND a.document_at
+   AND (o."acceptedAt" BETWEEN o."sendStartedAt" AND a.document_at OR (o.status IN ('sent','delivered','read') AND o."deliveryAt" BETWEEN o."sendStartedAt" AND a.document_at))
+  JOIN public."AttentionMessage" confirmed ON confirmed.id=o."messageId" AND confirmed."conversationId"=a.conversation_id
+   AND confirmed.direction='outbound' AND confirmed.author='Sara · MOVIL AI' AND confirmed.text=o.text
+   AND confirmed."metaPhoneNumberId"=a.phone_number_id AND confirmed."metaWamid"=o.wamid AND confirmed."externalId"='meta:'||o.wamid
+   AND confirmed."sentAt" BETWEEN o."sendStartedAt" AND a.document_at
+  JOIN public."AttentionMessage" origin ON origin.id=request.id AND ${live}.natural_extension_request(origin.text)
+  WHERE (a.document_reply IS NULL OR a.document_reply=o.wamid)
+ )
+ SELECT ${identity}.sara_document_text(a.document_text),a.document_id,a.request_id FROM prompted a
+ WHERE NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=a.conversation_id
+   AND n.id NOT IN (a.request_id,a.confirmed_id,a.document_id,a.current_id)
+   AND (n."sentAt",n.id)>(a.request_at,a.request_id) AND (n."sentAt",n.id)<(a.sent_at,a.current_id)
+   AND NOT (n.direction='inbound' AND ${signed('n','a')} AND (n."sentAt",n.id)>(a.document_at,a.document_id) AND ${pendingContinue('n.text')}))
+ AND NOT EXISTS(SELECT FROM public."AttentionAudit" e WHERE e."conversationId"=a.conversation_id
+   AND e."createdAt" BETWEEN a.request_at AND a.sent_at AND e.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST'))
+ LIMIT 1
+`
+const pendingContextBody=`SELECT coalesce((SELECT ${quote(canonical)} FROM ${pendingHelper}(s,rev,proof,inbound)), (${body}))`
+const pendingValue=(raw,id)=>`CASE WHEN ${pendingFragment(raw)} THEN ${helper}(s,rev,proof,${id}) END`
+const pendingUnion=`UNION ALL SELECT recovered.* FROM active a CROSS JOIN LATERAL ${pendingHelper}(s,rev,proof,inbound) recovered
+ WHERE ${pendingFragment('a.text')} AND NOT EXISTS(SELECT FROM direct) AND NOT EXISTS(SELECT FROM remembered)
+   AND NOT EXISTS(SELECT FROM current_document) AND NOT EXISTS(SELECT FROM unanswered)`
+const menuWhen="WHEN EXISTS(SELECT FROM verified_service WHERE topic='menu')"
+const pendingMenuGuard=`WHEN CASE WHEN ${pendingFragment('a.text')} THEN EXISTS(SELECT FROM ${pendingHelper}(s,rev,proof,inbound)) ELSE false END THEN NULL
+      ${menuWhen}`
 const currentValue='extension_request.value'
 const priorValue=value('p.text','p.id')
 const recentValue=value('earlier.text','earlier.id')
@@ -134,6 +196,13 @@ function editActive(sql){
  return sql
 }
 const plans=[[native,editNative],[reader,editReader],[document,editDocument],[active,editActive]]
+const pendingFinalBranch='UNION ALL SELECT * FROM unanswered WHERE NOT EXISTS(SELECT FROM direct) AND NOT EXISTS(SELECT FROM current_document)'
+const pendingPlans=[
+ [native,[['m.text','inbound',1]]],
+ [reader,[['m.text','inbound',1],['earlier.text','earlier.id',2]]],
+ [document,[['p.text','p.id',2],['a.text','inbound',1]]],
+ [active,[['b.text','inbound',1],['r.text','r.id',1]]],
+]
 async function definition(db,name){
  const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,to_jsonb(p)-'prosrc' AS authority FROM pg_proc p
    WHERE p.oid=to_regprocedure($1) AND p.proowner=current_user::regrole`,[name])
@@ -141,14 +210,20 @@ async function definition(db,name){
  return rows[0]
 }
 async function exists(db){return (await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[signature])).rows[0]?.ok===true}
-export async function verifySaraExtensionConversationContext(db){
- await verifySaraBirthyearAuth(db,{access:'active'})
- const actual=await definition(db,signature)
+async function pendingExists(db){return (await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[pendingSignature])).rows[0]?.ok===true}
+async function verifyPrivateDefinition(db,name,expected){
+ const actual=await definition(db,name)
  const [acl]=(await db.query(`SELECT bool_and(NOT has_function_privilege(role,$1,'EXECUTE')) AS private,
    (SELECT NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)
-    FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[signature,roles])).rows
- if(actual.body!==body||actual.authority.prosecdef||actual.authority.provolatile!=='s'||JSON.stringify(actual.authority.proconfig)!=='["search_path=pg_catalog"]'||!acl?.private||!acl.owner_only)
+    FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[name,roles])).rows
+ if(actual.body!==expected||actual.authority.prosecdef||actual.authority.provolatile!=='s'||JSON.stringify(actual.authority.proconfig)!=='["search_path=pg_catalog"]'||!acl?.private||!acl.owner_only)
    throw Error('Sara extension-context helper authority drift')
+}
+export async function verifySaraExtensionConversationContext(db){
+ await verifySaraBirthyearAuth(db,{access:'active'})
+ const pending=await pendingExists(db)
+ await verifyPrivateDefinition(db,signature,pending?pendingContextBody:body)
+ if(pending)await verifyPrivateDefinition(db,pendingSignature,pendingBody)
  for(const [name] of plans)if(!(await definition(db,name)).body.includes(helper+'(s,rev,proof,'))throw Error('Sara extension-context route missing: '+name)
  return true
 }
@@ -173,4 +248,49 @@ export async function upgradeSaraExtensionConversationContext(db){
      (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1))throw Error('Sara extension-context native manifest changed')
  }
  return verifySaraExtensionConversationContext(db)
+}
+
+export async function verifySaraExtensionPendingDocument(db){
+ await verifySaraExtensionConversationContext(db)
+ if(!await pendingExists(db))throw Error('Sara pending extension document missing')
+ for(const [name,values] of pendingPlans){
+  const actual=await definition(db,name)
+  if(values.some(([raw,id,count])=>actual.body.split(pendingValue(raw,id)).length!==count+1)||
+    (name===document&&actual.body.split(pendingUnion).length!==2)||
+    (name===native&&actual.body.split(pendingMenuGuard).length!==2))throw Error('Sara pending extension document route drift: '+name)
+ }
+ return true
+}
+
+export async function upgradeSaraExtensionPendingDocument(db){
+ await verifySaraExtensionConversationContext(db)
+ if(await pendingExists(db))return verifySaraExtensionPendingDocument(db)
+ // Advance only the approved context route. Keep the surrounding holder,
+ // native reservation and credit-read authority intact.
+ const upgrades=[]
+ for(const [name,values] of pendingPlans){
+  const prior=await definition(db,name)
+  let next=prior.body
+  for(const [raw,id,count] of values)next=once(next,value(raw,id),pendingValue(raw,id),count)
+  if(name===document)next=once(next,pendingFinalBranch,pendingFinalBranch+'\n '+pendingUnion)
+  if(name===native)next=once(next,menuWhen,pendingMenuGuard)
+  if(prior.ddl.split(prior.body).length!==2||next===prior.body)throw Error('Sara pending extension context baseline drift')
+  upgrades.push({name,prior,next})
+ }
+ const old=await definition(db,signature)
+ await db.query(`CREATE FUNCTION ${pendingHelper}(s text,rev text,proof text,inbound uuid) RETURNS TABLE(document text,document_inbound_id uuid,request_inbound_id uuid)
+   LANGUAGE sql STABLE SET search_path=pg_catalog AS $pending_document$${pendingBody}$pending_document$`)
+ await db.query(`REVOKE ALL ON FUNCTION ${pendingSignature} FROM PUBLIC,${roles.join(',')}`)
+ await db.query(once(old.ddl,old.body,pendingContextBody))
+ if(JSON.stringify((await definition(db,signature)).authority)!==JSON.stringify(old.authority))throw Error('Sara pending extension helper authority changed')
+ for(const {name,prior,next} of upgrades){
+  await db.query(once(prior.ddl,prior.body,next))
+  const updated=await definition(db,name)
+  if(updated.body!==next||JSON.stringify(updated.authority)!==JSON.stringify(prior.authority))throw Error('Sara pending extension route authority changed')
+  const hashes=[hash(next),hash(prior.body)]
+  if((await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false) WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[name,...hashes])).rows.length!==1)throw Error('Sara pending extension birth manifest changed: '+name)
+  if(name===native&&((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1||
+    (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1))throw Error('Sara pending extension voice manifest changed')
+ }
+ return verifySaraExtensionPendingDocument(db)
 }

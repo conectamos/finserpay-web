@@ -426,10 +426,32 @@ const persistedCreditSettleBody=replaceExact(replaceExact(settleBody,
  `row_now.action_kind=a.native_kind AND history IS NOT NULL`,
  `row_now.action_kind=a.native_kind AND NOT (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList})) AND history IS NOT NULL`)
 const persistedCreditDialogueBodies=new Map([...extensionContextDialogueBodies,[admit,persistedCreditAdmitBody],[presentation,persistedCreditPresentationBody],[settle,persistedCreditSettleBody]])
+// PAGAR CUOTA is rendered from the authenticated official credit projection.
+// A natural-language proposal must not replace its salutation, verified
+// installment or fixed channels, nor receive the private answer as context.
+const payInstallmentMarker=quote('Consultar valor de cuota para pagar.')
+const paymentCandidate=`(row_now.action_kind='balance' AND row_now.reply_text=${payInstallmentMarker})`
+const payInstallmentAdmitBody=replaceExact(persistedCreditAdmitBody,
+ `OR (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList}))`,
+ `OR ${paymentCandidate} OR (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList}))`)
+const payInstallmentSettleBody=replaceExact(persistedCreditSettleBody,
+ `AND NOT (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList}))`,
+ `AND NOT ${paymentCandidate} AND NOT (row_now.action_kind='clarification' AND row_now.reply_text IN (${persistedCreditStatusList}))`)
+const payInstallmentFallbacks=list(['Tu crédito está pagado. No tienes cuotas por pagar.','Tienes varios créditos con cuotas pendientes. ¿Cuál deseas pagar? Puedes consultar cada crédito en https://finserpay.com/clientes.'])
+const payInstallmentPresentationBody=replaceExact(persistedCreditPresentationBody,
+ `  SELECT d.* INTO a FROM ${table} d JOIN`,
+ `  IF t.action_kind='balance' AND t.source_digest IS NOT NULL AND (o.text IN (${payInstallmentFallbacks}) OR
+   (left(o.text,5)='Claro' AND strpos(o.text,${quote('\n\n💳 *VALOR CUOTA: $ ')})>0
+     AND strpos(o.text,${quote('\n\nTe comparto las opciones para realizar tu pago.')})>0)) THEN
+   IF o."presentationText" IS NOT NULL THEN RAISE EXCEPTION 'Sara dialogue presentation proof mismatch'; END IF;
+   RETURN QUERY SELECT o.text; RETURN;
+  END IF;
+  SELECT d.* INTO a FROM ${table} d JOIN`)
+const payInstallmentDialogueBodies=new Map([...persistedCreditDialogueBodies,[admit,payInstallmentAdmitBody],[presentation,payInstallmentPresentationBody],[settle,payInstallmentSettleBody]])
 export const saraDaptaExtensionContextPresentationBody=extensionPresentationBody
 export const saraDaptaExtensionContextSettleBody=settleBody
 const isExtensionContextMessages=body=>body===extensionContextMessagesBody||body===saraDaptaExtensionContextV1MessagesBody
-const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody||body===persistedCreditAdmitBody
+const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody||body===persistedCreditAdmitBody||body===payInstallmentAdmitBody
 
 const materializeBody=`
  BEGIN
@@ -539,7 +561,7 @@ export async function verifySaraDaptaDialogue(db,{access='either'}={}){
  * canonical financial text and materialization proof remain in force. */
 export async function upgradeSaraDaptaDialoguePresentation(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[presentation])
- if(row?.body===presentationBody||row?.body===resumePresentationBody||row?.body===extensionPresentationBody||row?.body===persistedCreditPresentationBody)return verifySaraDaptaDialogue(db)
+ if(row?.body===presentationBody||row?.body===resumePresentationBody||row?.body===extensionPresentationBody||row?.body===persistedCreditPresentationBody||row?.body===payInstallmentPresentationBody)return verifySaraDaptaDialogue(db)
  if(row?.body!==saraDaptaDialogueLegacyPresentationBody)throw Error('Sara dialogue presentation baseline drift')
  await verifyDialogueSchema(db,{expectedPresentation:saraDaptaDialogueLegacyPresentationBody})
  const [,args,returns,language,volatility,definer,body]=definitions.find(definition=>definition[0]===presentation)
@@ -649,6 +671,7 @@ export async function verifySaraDaptaExtensionContext(db,{access='either'}={}){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
  if(!isExtensionContextMessages(row?.body))throw Error('Sara extension context dialogue missing')
  const {rows:[admission]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(admission?.body===payInstallmentAdmitBody)return verifyDialogueSchema(db,{access,expectedBodies:payInstallmentDialogueBodies})
  if(admission?.body===persistedCreditAdmitBody)return verifyDialogueSchema(db,{access,expectedBodies:persistedCreditDialogueBodies})
  return verifyDialogueSchema(db,{access,expectedBodies:row.body===saraDaptaExtensionContextV1MessagesBody?extensionContextDialogueV1Bodies:extensionContextDialogueBodies})
 }
@@ -669,12 +692,14 @@ export async function upgradeSaraDaptaExtensionContext(db){
 
 export async function verifySaraPersistedCreditDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(row?.body===payInstallmentAdmitBody)return verifyDialogueSchema(db,{access,expectedBodies:payInstallmentDialogueBodies})
  return verifyDialogueSchema(db,{access,expectedBodies:persistedCreditDialogueBodies})
 }
 
 export async function upgradeSaraPersistedCreditDialogue(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
- if(row?.body===persistedCreditAdmitBody)return verifySaraPersistedCreditDialogue(db)
+ if(row?.body===persistedCreditAdmitBody||row?.body===payInstallmentAdmitBody)return verifySaraPersistedCreditDialogue(db)
  if(row?.body!==extensionContextAdmitBody)throw Error('Sara persisted credit dialogue baseline drift')
  await verifySaraDaptaExtensionContext(db)
  for(const [signature,body] of [[admit,persistedCreditAdmitBody],[presentation,persistedCreditPresentationBody],[settle,persistedCreditSettleBody]]){
@@ -683,6 +708,24 @@ export async function upgradeSaraPersistedCreditDialogue(db){
   await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
  }
  return verifySaraPersistedCreditDialogue(db)
+}
+
+export async function verifySaraPayInstallmentDialogue(db,{access='either'}={}){
+ await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
+ return verifyDialogueSchema(db,{access,expectedBodies:payInstallmentDialogueBodies})
+}
+
+export async function upgradeSaraPayInstallmentDialogue(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
+ if(row?.body===payInstallmentAdmitBody)return verifySaraPayInstallmentDialogue(db)
+ if(row?.body!==persistedCreditAdmitBody)throw Error('Sara pay-installment dialogue baseline drift')
+ await verifySaraPersistedCreditDialogue(db)
+ for(const [signature,body] of [[admit,payInstallmentAdmitBody],[presentation,payInstallmentPresentationBody],[settle,payInstallmentSettleBody]]){
+  const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
+  const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ }
+ return verifySaraPayInstallmentDialogue(db)
 }
 
 

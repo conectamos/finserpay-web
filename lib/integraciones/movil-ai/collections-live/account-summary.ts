@@ -1,5 +1,6 @@
 import type {BalanceSupportTopic,ContactAccess,CreditProjection} from './credit-context'
 import {paymentProofSummary} from './payment-proof'
+import {isSafeHolderFirstName,saraPayInstallmentCopy,saraPayInstallmentPaid,saraPayInstallmentMultiple} from './public-copy'
 
 const cop=new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',minimumFractionDigits:0,maximumFractionDigits:2})
 const dates=new Intl.DateTimeFormat('es-CO',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'})
@@ -62,7 +63,7 @@ function describeHypotheticalPayment(item:CreditProjection){
   }
 }
 
-function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'payment-history'|'payment-status'|'hypothetical-payment'>):string|null{
+function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceSupportTopic,'pay-installment'|'payment-history'|'payment-status'|'hypothetical-payment'>):string|null{
   switch(topic){
     case 'installment-count': {
       const count=remaining(item.cuotasPendientes)+'.'
@@ -101,12 +102,24 @@ function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceS
 
 /** The topic is obtained from the current authorized FINSER turn. A legacy
  * balance enquiry without a topic still receives a concise balance response. */
-export function collectionsAccountSummary(records:CreditProjection[],contact:ContactAccess,supportTopic:BalanceSupportTopic|null=null){
+export function collectionsAccountSummary(records:CreditProjection[],contact:ContactAccess,supportTopic:BalanceSupportTopic|null=null,holderFirstName:string|null=null){
   if(!records.length)return null
   if(contact==='session'&&(records.length!==1||supportTopic===null||supportTopic==='device-lock'))return null
   const topic=supportTopic??(records.some(item=>item.deviceLock!==null)?'device-lock':'balance')
   if(topic==='device-lock'&&(contact!=='primary'||records.some(item=>!item.deviceLock)))return null
   if(topic!=='device-lock'&&records.some(item=>item.deviceLock!==null))return null
+  if(topic==='pay-installment'){
+    const pending=records.filter(item=>item.estado!=='PAGADO'&&item.saldoPendiente>0)
+    if(pending.length===0)return saraPayInstallmentPaid
+    if(pending.length>1)return saraPayInstallmentMultiple
+    // This is the balance of the first pending installment on the canonical
+    // payment plan, including any partial payment. It is neither the original
+    // monthly amount nor the total past-due balance.
+    const next=pending[0]
+    if(!next.fechaVencimiento||!Number.isFinite(next.valorCuotaPendiente)||next.valorCuotaPendiente<=0)return null
+    const firstName=isSafeHolderFirstName(holderFirstName)?holderFirstName.toLocaleLowerCase('es-CO').replace(/(^|[-'’])(\p{L})/gu,(_,prefix:string,letter:string)=>prefix+letter.toLocaleUpperCase('es-CO')):null
+    return saraPayInstallmentCopy(firstName,cop.format(next.valorCuotaPendiente).replace(/\u00a0/g,' '))
+  }
   if(topic==='payment-status')return paymentProofSummary(records,null,'general')
   if(topic==='hypothetical-payment'){
     if(records.length!==1)return 'Tienes varios créditos. ¿En cuál quieres simular el abono?'

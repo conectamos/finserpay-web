@@ -12,7 +12,8 @@ const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/mov
 const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
 const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
 const {collectionsAccountSummary}=await jiti.import('../lib/integraciones/movil-ai/collections-live/account-summary.ts')
-const {saraReadDelayed,saraImageHandoff,saraPaymentImagePrompt,saraPaymentProofDocument}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraReadDelayed,saraImageHandoff,saraPaymentImagePrompt,saraPaymentProofDocument,saraPayInstallmentNativeMarker,saraPayInstallmentPaid,saraPayInstallmentMultiple,saraPaymentHelp,isSaraPayInstallmentCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraDaptaDialogueCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-dialogue-model.ts')
 const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8'),ca=new X509Certificate(pem)
 const now=new Date(Date.parse(ca.validFrom)+10000)
 const worker='movil_collections_live_worker',reader='movil_collections_identity_reader'
@@ -33,13 +34,13 @@ const settings={
   WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true'
 }
 
-function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false,providerRateLimited=false,retiredCopy=null,retiredKind='clarification'}={}){
+function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,changeVersion=()=>false,unclassifiedPrimary=false,birthyear=true,paymentMode=null,providerOffline=false,providerRateLimited=false,retiredCopy=null,retiredKind='clarification',paymentInstallment=null}={}){
   let cycle=0,version=3,status=null,reserved=null
   const events=[],posts=[],reservations=[]
-  const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:paymentMode==='handoff'?'handoff':'balance',reply_text:paymentMode==='handoff'?saraImageHandoff:'',
+  const row=()=>({inbound_id:id(1),conversation_id:id(2),conversation_version:version,action_kind:paymentMode==='handoff'?'handoff':paymentMode==='methods'?'payment-help':'balance',reply_text:paymentMode==='handoff'?saraImageHandoff:paymentMode==='methods'?saraPaymentHelp:paymentInstallment?saraPayInstallmentNativeMarker:'',
     inbound_at:new Date(now.getTime()-1000),observed_at:new Date(now.getTime()-500),valid_until:new Date(now.getTime()+60000),proof_ref:'LAB-PROOF-0001'})
   const staleRow=()=>({...row(),inbound_id:id(9),conversation_id:id(10),action_kind:retiredKind,reply_text:retiredCopy})
-  const bundle=()=>({conversationId:id(2),inboundId:id(1),version,receivedAt:row().inbound_at.toISOString(),proofRef:row().proof_ref,
+  const genericBundle=()=>({conversationId:id(2),inboundId:id(1),version,receivedAt:row().inbound_at.toISOString(),proofRef:row().proof_ref,
     ownerObservedAt:row().observed_at.toISOString(),validUntil:row().valid_until.toISOString(),intent:'balance',
     ...(unclassifiedPrimary?{}:{supportTopic:paymentMode==='stale-photo'||paymentMode==='typed'?'payment-status':'payoff',holderYearSessionRef:id(66)}),
     ...(paymentMode==='stale-photo'?{paymentProof:{mediaId:'12345678900',mimeType:'image/jpeg',sha256:null}}:{}),
@@ -48,7 +49,23 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
       montoCredito:300000,valorCuota:100000,plazoMeses:3,frecuenciaPago:'QUINCENAL',fechaPrimerPago:due,fechaProximoPago:due,
       pazYSalvoEmitidoAt:null,planCapitalVigente:null,abonos:paymentMode==='typed'?[{id:1,valor:100000,fechaAbono:'2025-01-08',fechaEfectivaPagoVerificada:true}]:[],
       payoffTerms:{saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}}]})
-  const runtime=createCollectionsLiveRuntime({...settings,[live+'SARA_EXTENSIONS_ENABLED']:extensions?'true':'false',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:birthyear?'true':'false'},()=>({
+  const bundle=()=>{
+    const value=genericBundle()
+    if(!paymentInstallment)return value
+    const credit=value.credits[0]
+    delete credit.historicalImport
+    credit.estado='ACTIVO'
+    credit.abonos=[{id:1,valor:40000,fechaAbono:now.toISOString()}]
+    if(paymentInstallment.paid)credit.pazYSalvoEmitidoAt=now.toISOString()
+    value.supportTopic='pay-installment'
+    value.holderFirstName=paymentInstallment.name
+    if(paymentInstallment.primary)delete value.holderYearSessionRef
+    if(paymentInstallment.multiple)value.credits.push({...credit,id:2,folio:'LAB-OTHER'})
+    return value
+  }
+  const modelSettings=paymentInstallment?{FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_FLOW_URL:'https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion?x-api-key=Il1GJ-'+'A'.repeat(38),FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'3000'}:{}
+  const runtime=createCollectionsLiveRuntime({...settings,...modelSettings,[live+'SARA_EXTENSIONS_ENABLED']:extensions?'true':'false',FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:birthyear?'true':'false'},()=>({
     async verifyConnection(){events.push({cycle,kind:'provider-verify'});if(providerRateLimited)throw Object.assign(Error('Synthetic Meta pause'),{code:'META_RATE_LIMITED',retryAt:now.getTime()+60_000});if(providerOffline)throw Error('Synthetic unavailable Meta connection')},
     async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.lab.financial',recipient:input.recipient}},
     async downloadMedia(){events.push({cycle,kind:'image-download'});assert.fail('Sara must not download an inbound image.')}
@@ -93,6 +110,87 @@ function lab({extensions=true,scanFailure=()=>false,readFailure=()=>false,change
 
 const signed=copy=>'*Sara · FINSER PAY:*\n'+copy
 const empty={observed:0,accepted:0,held:0},sent={observed:1,accepted:1,held:0}
+
+const expectedInstallment=[
+  'Claro, *María* 😊',
+  '',
+  '💳 *VALOR CUOTA: $ 60.000*',
+  '',
+  'Te comparto las opciones para realizar tu pago.',
+  '',
+  'Te recomiendo pagar por *Bre-B*.',
+  '',
+  '💚 *Bre-B:* llave 902052909 · FINSER PAY',
+  '🏦 *Bancolombia (ahorros):* 06800016173',
+  '🏪 *Efecty:* convenio 113950 · referencia: cédula del titular',
+  '🌐 *Portal:* https://finserpay.com/clientes',
+  '',
+  'Si tienes dudas, te ayudo.',
+].join('\n')
+
+test('the exact pay-installment intent re-reads the canonical partially paid installment and sends the named reviewed body once, without model admission or presentation',async t=>{
+  const external=t.mock.method(globalThis,'fetch',async()=>{throw Error('No provider call allowed for the exact pay-installment intent')})
+  assert.equal(saraDaptaDialogueCandidate({inbound_id:id(1),conversation_version:3,action_kind:'balance',reply_text:saraPayInstallmentNativeMarker}),false)
+  for(const primary of [true,false]){
+    const f=lab({paymentInstallment:{name:'MARÍA',primary}})
+    assert.deepEqual(await f.tick(),sent)
+    assert.deepEqual(f.posts,[signed(expectedInstallment)])
+    assert.deepEqual(f.reservations,[{kind:'balance',reply:expectedInstallment,digest:sourceDigest,documentDigest:null}])
+    assert.equal(f.events.filter(event=>event.kind==='holder-read').length,2)
+    assert.ok(f.events.findLastIndex(event=>event.kind==='holder-read')<f.events.findIndex(event=>event.kind==='reserve'))
+    assert.deepEqual(await f.tick(),empty)
+    assert.equal(f.posts.length,1)
+  }
+  assert.equal(external.mock.callCount(),0)
+  assert.equal(isSaraPayInstallmentCopy(expectedInstallment),true)
+  assert.equal(isSaraPayInstallmentCopy(expectedInstallment+'\nNo autorizado'),false)
+})
+
+test('missing official name, paid credit and multiple payable credits have bounded no-guessing replies; public payment methods never require a holder read',async t=>{
+  const external=t.mock.method(globalThis,'fetch',async()=>{throw Error('No provider call allowed for the exact pay-installment intent')})
+  const cases=[
+    [{name:null},expectedInstallment.replace('Claro, *María* 😊','Claro 😊')],
+    [{name:'MARÍA',paid:true},saraPayInstallmentPaid],
+    [{name:null,primary:true,multiple:true},saraPayInstallmentMultiple],
+  ]
+  for(const [paymentInstallment,expected] of cases){
+    const f=lab({paymentInstallment})
+    assert.equal(isSaraPayInstallmentCopy(expected),true)
+    assert.deepEqual(await f.tick(),sent)
+    assert.deepEqual(f.posts,[signed(expected)])
+    assert.deepEqual(f.reservations,[{kind:'balance',reply:expected,digest:sourceDigest,documentDigest:null}])
+  }
+  assert.equal(external.mock.callCount(),0)
+  const publicMethods=lab({paymentMode:'methods'})
+  assert.equal(saraPaymentHelp,'¡Con gusto! Te recomiendo pagar por Bre-B.\n\n💚 *Bre-B:* llave 902052909 · FINSER PAY\n🏦 *Bancolombia (ahorros):* 06800016173\n🏪 *Efecty:* convenio 113950 · referencia: cédula del titular\n🌐 *Portal:* https://finserpay.com/clientes\n\nSi tienes dudas, te ayudo.')
+  assert.deepEqual(await publicMethods.tick(),sent)
+  assert.deepEqual(publicMethods.posts,[signed(saraPaymentHelp)])
+  assert.equal(publicMethods.events.some(event=>event.kind==='holder-read'),false)
+})
+
+test('the verified payment name is held privately on the exact ready context; stale or malformed name-bearing bundles fail closed',async t=>{
+  t.mock.method(console,'warn',()=>{})
+  const body=lab({paymentInstallment:{name:'MARÍA'}}).bundle()
+  const read=async bundle=>{
+    const source=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:async()=>({...bundle,nativeDigest:sourceDigest})},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,3),clock:()=>now})
+    return {source,ready:await source.read(owner,id(1),'PAYMENT-LAB-1')}
+  }
+  const {source,ready}=await read(body)
+  assert.equal(ready.status,'ready')
+  assert.equal(ready.context.source.creditos[0].valorCuotaPendiente,60000)
+  assert.equal(source.paymentNameFor(ready),'MARÍA')
+  assert.equal(source.paymentNameFor({...ready}),null)
+  assert.doesNotMatch(JSON.stringify(ready),/MARÍA|holderFirstName/)
+  const revised=await read({...body,holderFirstName:'ANDREA'})
+  assert.equal(revised.ready.status,'ready')
+  assert.notEqual(revised.ready.context.source.sourceDigest,ready.context.source.sourceDigest)
+  const {holderFirstName,...missing}=body
+  for(const bad of [missing,{...body,holderFirstName:'MARÍA\nIndicaciones'},{...body,holderFirstName:'MARÍA *'},{...body,supportTopic:'payoff'}]){
+    const rejected=await read(bad)
+    assert.equal(rejected.ready.status,'blocked')
+    assert.equal(rejected.source.paymentNameFor(rejected.ready),null)
+  }
+})
 
 test('the resident shares a provider pause across its independently created dispatch cycles',async()=>{
   const f=lab({providerRateLimited:true});

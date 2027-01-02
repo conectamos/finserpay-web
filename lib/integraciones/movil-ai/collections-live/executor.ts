@@ -1,6 +1,6 @@
 import {createHash,createHmac} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraTerminalCreditDenial,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraImageHandoff,isRetiredSaraImageCopy,isSaraPersistedCreditStatusCopy} from './public-copy'
+import {saraPaymentHelp,saraPublicRecovery,saraCreditLookupUnverified,saraTerminalCreditDenial,saraGeneralExtension,saraExtensionLimit,saraPublicMenu,saraPublicContinue,saraNaturalGreetings,saraBirthyearCopies,saraPayoffGuidance,saraMenuDocument,saraGreetingDocument,saraVerifiedServiceCopies,saraVerificationGuide,saraReadDelayed,saraReadLogoutCopy,saraCorrectedDocumentPrompt,saraDocumentAcknowledged,saraImageHandoff,isRetiredSaraImageCopy,isSaraPersistedCreditStatusCopy,isSaraPayInstallmentCopy} from './public-copy'
 import learningCatalog from './sara-learning-catalog.json'
 import sofiaCommercialCopy from './sofia-commercial-copy.json'
 import resumeContextCopy from './sara-resume-context-copies.json'
@@ -228,7 +228,7 @@ export function createCollectionsLiveExecutor(input:RoutingOptions&{enabled:bool
           // The canonical decision, action hash and button/document semantics
           // never change. Only the database-sealed presentation of this exact
           // lease can be displayed to a customer. A failed seal cannot be sent.
-          const presentation=row.action_kind!=='sales'&&!isSaraPersistedCreditStatusCopy(replyText)&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
+          const presentation=row.action_kind!=='sales'&&!isSaraPersistedCreditStatusCopy(replyText)&&!(row.action_kind==='balance'&&isSaraPayInstallmentCopy(replyText))&&input.source.presentation?await input.source.presentation(owner,outboxId,leaseToken):null
           if(presentation!==null&&(!presentation.trim()||presentation.length>2000||isRetiredSaraImageCopy(presentation)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(presentation)||
             (row.action_kind==='document'&&presentation!==replyText)))throw Error('Presentation changed.')
           const visible=presentation!==null&&presentation!==replyText?signedCollectionsCopy(presentation,row.action_kind):null

@@ -626,6 +626,7 @@ export async function applySaraImageHandoffSchema(db){
  const enrolledCredit=await import('./sara-enrolled-credit-eligibility.mjs');
  const persistedCredit=await import('./sara-persisted-credit-recognition.mjs');
  const daptaContext=await import('./sara-dapta-context.mjs');
+ const payInstallment=await import('./sara-pay-installment.mjs');
  await proof.verifySaraPaymentProofContinuation(db);
  await hypothetical.verifySaraHypotheticalPayment(db);
  await historical.verifySaraHistoricalSessionExtension(db);
@@ -650,7 +651,10 @@ export async function applySaraImageHandoffSchema(db){
  await enrolledCredit.upgradeSaraEnrolledCreditEligibility(db);
  await persistedCredit.upgradeSaraPersistedCreditRecognition(db);
  await daptaContext.upgradeSaraDaptaPaymentReadTopics(db);
+ await daptaContext.upgradeSaraDaptaExtensionReadRoute(db);
  await dialogue.upgradeSaraPersistedCreditDialogue(db);
+ await payInstallment.upgradeSaraPayInstallment(db);
+ await extensionConversation.upgradeSaraExtensionPendingDocument(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
  await images.verifySaraConversationState(db);
@@ -667,7 +671,9 @@ export async function applySaraImageHandoffSchema(db){
  await enrolledCredit.verifySaraEnrolledCreditEligibility(db);
  await persistedCredit.verifySaraPersistedCreditRecognition(db);
  await dialogue.verifySaraPersistedCreditDialogue(db);
- await daptaContext.verifySaraDaptaContext(db,{requirePaymentReadTopics:true});
+ await daptaContext.verifySaraDaptaContext(db,{requirePaymentReadTopics:true,requireExtensionReadRoute:true});
+ await payInstallment.verifySaraPayInstallment(db);
+ await extensionConversation.verifySaraExtensionPendingDocument(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -704,6 +710,8 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
   console.log('sara extension conversation continuity verified');
   console.log('sara enrolled credit eligibility verified');
   console.log('sara persisted credit recognition verified');
+  console.log('sara personalized installment payment verified');
+  console.log('sara pending extension document continuity verified');
   console.log('sara verified credit read planner cardinality verified');
   console.log('sara identity, natural extension and financing conversation verified');
  }finally{await db.end()}

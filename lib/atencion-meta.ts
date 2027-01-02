@@ -248,11 +248,12 @@ export function saraMenuChoice(payload:unknown,text:unknown) {
 }
 // Separate from the retired financing-data lab. The token associates a
 // response with an outbound attempt. It never authorizes a financial read.
-// Keep the approved Flow phone-scoped. Opaque contacts use the typed-year prompt.
+// Bind the approved interactive Flow to the exact Meta recipient, including
+// ordinary business-scoped IDs. The stored prompt still authorizes the reply.
 function saraYearFlow(env:Env,recipient:string){
   const id=env.FINSER_SARA_YEAR_FLOW_ID,secret=env.WHATSAPP_ATTENTION_APP_SECRET;
   if(env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED!=="true"||env.FINSER_SARA_YEAR_FLOW_ENABLED!=="true"||
-    !id||!ID.test(id)||!validSecret(secret)||!/^573[0-9]{9}$/.test(recipient)||!getMetaAttentionScope(env))return null;
+    !id||!ID.test(id)||!validSecret(secret)||!(/^573[0-9]{9}$/.test(recipient)||isMetaBusinessUserId(recipient))||!getMetaAttentionScope(env))return null;
   const token=(attempt:string,issued:number)=>{
     const scope=[META_ATTENTION_LINE.wabaId,META_ATTENTION_LINE.phoneNumberId,id,recipient,attempt,issued];
     const mac=createHmac("sha256",secret).update("finser-sara-year-flow-v1\n"+JSON.stringify(scope)).digest("base64url");
@@ -804,8 +805,11 @@ export function createMetaAttentionAdapter(options: Options = {}) {
       if(flow&&UUID.test(input.attemptId)&&input.replyToId&&WAMID.test(input.replyToId)){
         const parameters={mode:"published",flow_message_version:"3",flow_id:flow.id,
           flow_token:flow.token(input.attemptId,Math.floor(now()/1000)),flow_cta:"Ingresar año",flow_action:"navigate",flow_action_payload:{screen:"SARA_YEAR"}};
-        return send(input,{type:"interactive",interactive:{type:"flow",body:interactiveBody(prompt),action:{name:"flow",parameters}}},beforeSend);
+        const receipt=await send(input,{type:"interactive",interactive:{type:"flow",body:interactiveBody(prompt),action:{name:"flow",parameters}}},beforeSend);
+        console.info("[attention-meta] sara-year-flow-accepted");
+        return receipt;
       }
+      console.info("[attention-meta] sara-year-text-entry",flow?"missing-reply-context":"flow-unavailable");
       return sendText({...outgoing,text:prompt},beforeSend);
     }
     if(body===saraBirthyearOffer&&env.FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED==='true'){

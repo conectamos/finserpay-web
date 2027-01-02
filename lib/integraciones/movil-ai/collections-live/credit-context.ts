@@ -3,6 +3,7 @@ import {attentionCreditIsRegistered} from '../../../atencion-classification'
 import type {OwnerContext} from './executor'
 import type {PaymentProofDescriptor} from './payment-proof'
 import {parseHypotheticalPayment,projectHypotheticalPayment,type HypotheticalPayment,type HypotheticalPaymentProjection} from './hypothetical-payment'
+import {isSafeHolderFirstName} from './public-copy'
 
 type PlanInput={planCapitalVigente:unknown;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;abonos:Array<{valor:number;fechaAbono:string}>;today:Date;settled:boolean}
 type Plan={estadoPago:'AL_DIA'|'MORA'|'PAGADO';saldoPendiente:number;nextInstallment:{saldoPendiente:number;fechaVencimiento:string}|null;installments:Array<{saldoPendiente:number;estaEnMora:boolean;fechaVencimiento?:string}>}
@@ -11,8 +12,8 @@ export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:u
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
 type AppliedPayment={fecha:string;valor:number}
 type DeviceLock={mora:boolean|null;robo:boolean|null}
-export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'|'hypothetical-payment'|'financing-cost'
-const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','payment-status','balance','status','credit-list','device-lock','hypothetical-payment','financing-cost']
+export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'pay-installment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'|'hypothetical-payment'|'financing-cost'
+const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','pay-installment','payment-history','payment-status','balance','status','credit-list','device-lock','hypothetical-payment','financing-cost']
 function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
   return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
 }
@@ -56,15 +57,19 @@ function unavailable(reason:string):{status:'blocked';temporary?:true}{
 
 /** A short-lived, server-derived context for one current Meta inbound from
  * a registered phone or an additional contact authorized for one credit.
- * The restricted SQL port returns only plan/payment fields; names, contacts,
+ * The restricted SQL port returns only plan/payment fields and, for the
+ * specific payment instruction, one verified first-name token. Contacts,
  * raw document numbers and original text are never released. This does not
- * issue receipts, paz y salvo, discounts, extensions or payment instructions. */
+ * issue receipts, paz y salvo, discounts or extensions. */
 export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:HolderReadPort;canonical:PlanPorts;referenceKey:Uint8Array;nativeReceiptFlag?:boolean;birthyearEnabled?:boolean;clock?:()=>Date}){
   if(input.referenceKey.byteLength!==32||input.referenceKey.every(value=>value===0))throw Error('Invalid holder context key.')
   const now=input.clock??(()=>new Date())
   // Bind the internal session identifier to this exact, freshly verified
   // projection. Keep it out of serialized replies, prompts and CRM events.
   const extensionSessions=new WeakMap<Context,string>()
+  // A name is needed exclusively to render the authorized payment message.
+  // Keep it out of the transferable holder context and all model input.
+  const paymentNames=new WeakMap<Context,string>()
   const opaque=(owner:OwnerContext,purpose:string,value:string)=>createHmac('sha256',input.referenceKey).update(JSON.stringify(['finser-movil-live-v1',owner.scopeRef,owner.ownerRevision,purpose,value])).digest('hex')
   function credit(owner:OwnerContext,value:unknown,at:Date,balance:boolean,deviceRequested:boolean,topic:BalanceSupportTopic|null,hypotheticalPayment:HypotheticalPayment|null):CreditProjection|null{
     const fields=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
@@ -150,6 +155,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
   }
   return {
     extensionSessionFor(verified:Context){return extensionSessions.get(verified)},
+    paymentNameFor(verified:Context){return paymentNames.get(verified)??null},
     async read(owner:OwnerContext,inboundId:string,requestRef:string):Promise<Context|ReturnType<typeof unavailable>>{
       if(!input.enabled||!ref(owner.scopeRef)||!ref(owner.ownerRevision)||!/^[a-f0-9]{64}$/.test(owner.proofDigest)||!uuid.test(inboundId)||!ref(requestRef))return unavailable('context')
       try{
@@ -162,6 +168,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         let historicalExtension=false
         let canExtend=true
         let supportTopic:BalanceSupportTopic|null=null
+        let holderFirstName:string|null=null
         let hypotheticalPayment:HypotheticalPayment|null=null
         let paymentProof:PaymentProofDescriptor|undefined
         let paymentClaimText:string|undefined
@@ -169,6 +176,12 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
           if(!isBalanceSupportTopic(bundle.supportTopic)||!nativeDigest||!('intent' in bundle)||bundle.intent!=='balance')return unavailable('support-topic')
           supportTopic=bundle.supportTopic
           fields.push('supportTopic')
+        }
+        if(supportTopic==='pay-installment'){
+          if(!bundle||typeof bundle!=='object'||!('holderFirstName' in bundle)||
+            (bundle.holderFirstName!==null&&!isSafeHolderFirstName(bundle.holderFirstName)))return unavailable('payment-name')
+          holderFirstName=bundle.holderFirstName
+          fields.push('holderFirstName')
         }
         if(bundle&&typeof bundle==='object'&&'hypotheticalPayment' in bundle){
           hypotheticalPayment=parseHypotheticalPayment(bundle.hypotheticalPayment)
@@ -238,10 +251,11 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const observedAt=at.toISOString(),validUntil=new Date(Math.min(Date.parse(ownerUntil),at.getTime()+120_000)).toISOString()
         const identity={conversationRef,holderRef,documentRef,proofRef,purpose:'credit-support' as const,verifiedAt:observedAt,validUntil,verified:true as const,revoked:false as const}
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
-        const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef]))
+        const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef,...(supportTopic==='pay-installment'?[holderFirstName]:[])]))
         const contactAccess:ContactAccess=sessionRef?'session':grantRef?'additional':'primary'
         const verified:Context={status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,...(paymentProof?{paymentProof}:{}),...(paymentClaimText?{paymentClaimText}:{}),context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
         if(sessionRef&&canExtend)extensionSessions.set(verified,sessionRef)
+        if(holderFirstName!==null)paymentNames.set(verified,holderFirstName)
         return verified
       }catch{return unavailable('read-error')}
     }

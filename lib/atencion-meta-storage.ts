@@ -98,7 +98,7 @@ function timestamp(value: unknown) {
 // The transport signature authenticates Meta. Bind each interactive action
 // to the actual Sara prompt before importing its text as a customer command.
 // A co-bound business-scoped alias can reply, never establish a new binding.
-// An opaque-only contact can select its own menu, but cannot submit a phone-only Flow.
+// An opaque-only contact can select its own menu or reply to its own signed Flow.
 async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversationId: string | undefined,
   message: MetaInboundMessage, attemptId: string, expectedCopies: readonly string[]) {
   if (!conversationId || message.type !== "text" || message.media || !message.replyToId ||
@@ -115,7 +115,7 @@ async function saraPromptMatches(db: AttentionDb, scope: MetaScope, conversation
       AND o.wamid=$5 AND (
         (o."contactId" ~ '^573[0-9]{9}$' AND c.phone='+'||o."contactId"
           AND (sender."contactId"=o."contactId" OR sender."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'))
-        OR (NOT $9::boolean AND c.phone IS NULL AND o."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'
+        OR (c.phone IS NULL AND o."contactId" ~ '^[A-Z]{2}[.][A-Za-z0-9]{1,128}$'
           AND sender."contactId"=o."contactId"
           AND (SELECT count(*) FROM "AttentionMetaBinding" b WHERE b."conversationId"=c.id)=1
           AND NOT EXISTS(SELECT FROM "AttentionMetaBinding" b WHERE b."phoneNumberId"=o."phoneNumberId"

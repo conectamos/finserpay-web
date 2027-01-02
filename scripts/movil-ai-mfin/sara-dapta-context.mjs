@@ -359,6 +359,44 @@ const paymentReadBodies=new Map([
  [choose+'(text,text,text,uuid,int,text,text,uuid)',paymentReadChooseBody],[directPrior+signatureArgs,paymentReadPriorBody],
 ])
 
+// An otherwise generic Dapta extension request can initiate the same native
+// document workflow as a recognized extension. The model provides neither an
+// extension date nor authority to grant one. Information questions and
+// unrelated/negated messages never start this pending request.
+const extensionRequestEvidence=`WHEN wanted='extension' THEN latest!~'(^| )(que es|como funciona|como funcionan|que significa|cuantos dias|cuanto dura)( |$)'
+  AND ((text~'(^| )(prorroga|prorrogas|plazo|extension|extender|aplazar)( |$)' AND text~'(^| )(quiero|quisiera|necesito|solicito|solicitar|pido|pedir|dar|dame|me|puede)( |$)')
+    OR (text~'(^| )(esperar|aplazar|extender)( |$)' AND text~'(^| )(pago|pagos|pagar|cuota|cuotas)( |$)'))`
+const extensionReadEvidenceBody=exactly(paymentReadEvidenceBody,
+ `WHEN wanted='extension' THEN text~'(^| )(prorroga|plazo|aplazar|aplazamiento|extension|extender)( |$)'`,extensionRequestEvidence)
+const extensionReadCanonicalBody=exactly(paymentReadCanonicalBody,q(saraContextGuidance.extension),q(saraContextGuidance['credit-summary']))
+const extensionReadChooseBody=exactly(paymentReadChooseBody,`x.intent IN ('credit-summary','payoff','payment-history','payment-status')`,
+ `x.intent IN ('credit-summary','payoff','payment-history','payment-status','extension')`)
+
+// Accepted/sent may precede Meta's delivery webhook. Keep the existing exact
+// scope, claim, actor, canonical body and recipient proof, and require the
+// native outbound materialization with matching WAMID and acceptance times.
+function acceptedRequestProof(body){
+ body=exactly(body,`JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=m."conversationId" AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id`,
+ `JOIN public."AttentionMetaOutbox" o ON o.id=t.outbox_id AND o."conversationId"=m."conversationId" AND o."phoneNumberId"=a.phone_number_id AND o."wabaId"=a.waba_id
+  JOIN public."AttentionMessage" confirmed ON confirmed.id=o."messageId" AND confirmed."conversationId"=o."conversationId"
+   AND confirmed.direction='outbound' AND confirmed.author='Sara · MOVIL AI' AND confirmed."metaPhoneNumberId"=o."phoneNumberId"
+   AND confirmed."metaWamid"=o.wamid AND confirmed."externalId"='meta:'||o.wamid AND confirmed.text=o.text`)
+ body=exactly(body,`o.status IN ('delivered','read')`,`o.status IN ('accepted','sent','delivered','read')`)
+ return exactly(body,`o."sendStartedAt" IS NOT NULL`,
+ `o."sendStartedAt">=m."sentAt" AND o."acceptedAt" BETWEEN o."sendStartedAt" AND clock_timestamp()
+  AND confirmed."sentAt" BETWEEN o."sendStartedAt" AND clock_timestamp()`)
+}
+const extensionReadPriorBody=acceptedRequestProof(exactly(exactly(paymentReadPriorBody,
+ `WHEN 'payment-status' THEN 'Validar el pago' ELSE`,
+ `WHEN 'payment-status' THEN 'Validar el pago' WHEN 'extension' THEN 'Quiero una prórroga' ELSE`),
+ `context_v1:(credit-summary|payoff|payment-history|payment-status):`,
+ `context_v1:(credit-summary|payoff|payment-history|payment-status|extension):`))
+const extensionReadBodies=new Map([...paymentReadBodies,
+ [evidence+'(text,jsonb)',extensionReadEvidenceBody],[canonical+'(text)',extensionReadCanonicalBody],
+ [choose+'(text,text,text,uuid,int,text,text,uuid)',extensionReadChooseBody],[directPrior+signatureArgs,extensionReadPriorBody],
+ [prior+signatureArgs,acceptedRequestProof(priorBody)],
+])
+
 async function definition(db,signature){
  const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,p.proowner::text owner,p.proacl::text acl,p.proconfig::text config,
    p.provolatile volatility,p.prosecdef definer,p.prorows estimate,p.procost cost,p.proretset retset,p.prorettype::text rettype,p.proargtypes::text args,p.proargnames::text argnames
@@ -402,15 +440,17 @@ async function installedCount(db){
  return Number((await db.query('SELECT count(*)::int AS n FROM unnest($1::text[]) AS x(signature) WHERE to_regprocedure(signature) IS NOT NULL',[definitions.map(d=>d[0])])).rows[0].n)
 }
 
-export async function verifySaraDaptaContext(db,{access='either',requirePaymentReadTopics=false}={}){
+export async function verifySaraDaptaContext(db,{access='either',requirePaymentReadTopics=false,requireExtensionReadRoute=false}={}){
  if(!['active','dormant','either'].includes(access)||await installedCount(db)!==definitions.length)throw Error('Sara contextual schema is incomplete')
  const currentCanonical=await definition(db,canonical+'(text)')
- const hasPaymentReadTopics=currentCanonical.body===paymentReadCanonicalBody
+ const hasExtensionReadRoute=currentCanonical.body===extensionReadCanonicalBody
+ const hasPaymentReadTopics=hasExtensionReadRoute||currentCanonical.body===paymentReadCanonicalBody
  if(requirePaymentReadTopics&&!hasPaymentReadTopics)throw Error('Sara contextual payment topics missing')
+ if(requireExtensionReadRoute&&!hasExtensionReadRoute)throw Error('Sara contextual extension route missing')
  let active=0
  for(const [signature,,, ,volatility,definer,body,grant] of definitions){
   const d=await definition(db,signature)
-  const expected=hasPaymentReadTopics?paymentReadBodies.get(signature)??body:body
+  const expected=hasExtensionReadRoute?extensionReadBodies.get(signature)??body:hasPaymentReadTopics?paymentReadBodies.get(signature)??body:body
   if(d.body!==expected||d.authority.definer!==definer||d.authority.volatility!==volatility[0].toLowerCase()||d.authority.config!=='{search_path=pg_catalog}')throw Error('Sara contextual SQL metadata drift')
   const {rows:[acl]}=await db.query(`SELECT p.proowner=current_user::regrole AS owned,has_function_privilege($2,$1,'EXECUTE') AS worker,
    NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 OR a.grantee<>p.proowner AND (a.grantee<>to_regrole($2) OR a.is_grantable OR a.privilege_type<>'EXECUTE')) AS exact,
@@ -457,7 +497,7 @@ export async function upgradeSaraContextVocabulary(db){
 
 export async function upgradeSaraContextIntentEvidence(db){
  const count=await installedCount(db)
- if(count&&count===definitions.length&&(await definition(db,canonical+'(text)')).body===paymentReadCanonicalBody)return verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
+ if(count&&count===definitions.length&&[paymentReadCanonicalBody,extensionReadCanonicalBody].includes((await definition(db,canonical+'(text)')).body))return verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
  await upgradePrivateContextFunction(db,evidence+'(text,jsonb)',[legacyEvidenceBody],evidenceBody)
  if(!count)return
  if(count!==definitions.length)throw Error('Sara contextual SQL partially installed')
@@ -474,7 +514,7 @@ export async function upgradeSaraContextIntentEvidence(db){
 
 export async function upgradeSaraDaptaPaymentReadTopics(db){
  const current=await definition(db,canonical+'(text)')
- if(current.body===paymentReadCanonicalBody)return verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
+ if([paymentReadCanonicalBody,extensionReadCanonicalBody].includes(current.body))return verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
  if(current.body!==canonicalBody)throw Error('Sara contextual payment topic baseline drift')
  await verifySaraDaptaContext(db)
  for(const [signature,body] of paymentReadBodies){
@@ -482,6 +522,18 @@ export async function upgradeSaraDaptaPaymentReadTopics(db){
   await patch(db,signature,currentBody=>exactly(currentBody,baseline,body))
  }
  return verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
+}
+
+export async function upgradeSaraDaptaExtensionReadRoute(db){
+ const current=await definition(db,canonical+'(text)')
+ if(current.body===extensionReadCanonicalBody)return verifySaraDaptaContext(db,{requireExtensionReadRoute:true})
+ if(current.body!==paymentReadCanonicalBody)throw Error('Sara contextual extension route baseline drift')
+ await verifySaraDaptaContext(db,{requirePaymentReadTopics:true})
+ for(const [signature,body] of extensionReadBodies){
+  const baseline=paymentReadBodies.get(signature)??definitions.find(item=>item[0]===signature)?.[6]
+  if(body!==baseline)await patch(db,signature,currentBody=>exactly(currentBody,baseline,body))
+ }
+ return verifySaraDaptaContext(db,{requireExtensionReadRoute:true})
 }
 
 export async function upgradeSaraContextBindings(db){

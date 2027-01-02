@@ -1168,13 +1168,13 @@ test("a scoped birth-year Flow opens only on the two verified prompts and its si
  }
 });
 
-test("opaque-only contacts receive the identity button and typed-year fallback instead of the telephone Flow",async()=>{
+test("opaque-only contacts receive the identity button and a recipient-bound year Flow",async()=>{
  const {saraBirthyearOffer,saraReadSessionPrompt,saraReadSessionRetry}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
  const settings={...env,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ID:'12345098765'};
  const mock=transportMock({custom:async url=>url.pathname.endsWith('/messages')?json({messaging_product:'whatsapp',
    contacts:[{input:bsuid,user_id:bsuid}],messages:[{id:wamid}]}):undefined});
  const a=adapter({env:settings,fetch:mock.transport});
- for(const [copy,kind] of [[saraBirthyearOffer,'button'],[saraReadSessionPrompt,'text'],[saraReadSessionRetry,'text']]){
+ for(const [copy,kind] of [[saraBirthyearOffer,'button'],[saraReadSessionPrompt,'flow'],[saraReadSessionRetry,'flow']]){
    const text='*Sara · FINSER PAY:*\n'+copy;
    await a.sendSaraMenu({...input,recipient:bsuid,text,replyToId:'wamid.initiator'},async()=>{});
    const payload=JSON.parse(mock.requests.at(-1).init.body);
@@ -1182,14 +1182,68 @@ test("opaque-only contacts receive the identity button and typed-year fallback i
    assert.equal(payload.interactive?.type??payload.type,kind);
    if(kind==='button')assert.equal(payload.interactive.action.buttons[0].reply.title,'VALIDAR IDENTIDAD');
    else {
-     assert.equal(payload.text.body,text);
-     assert.match(payload.text.body,/año de nacimiento/);
+     assert.equal(payload.interactive.body.text,text);
+     assert.equal(payload.interactive.action.parameters.flow_cta,'Ingresar año');
+     const token=payload.interactive.action.parameters.flow_token;
+     assert.ok(!token.includes(bsuid));
+     const reply=(recipient=bsuid,flowToken=token)=>({...inbound,id:'wamid.year-opaque',from:undefined,from_user_id:recipient,
+       type:'interactive',context:{id:wamid},interactive:{type:'nfm_reply',nfm_reply:{name:'flow',response_json:JSON.stringify({birth_year:'1980',flow_token:flowToken})}}});
+     const [result]=a.parseWebhook(...sign(userEnvelope([reply()]))).messages;
+     assert.equal(result.from,bsuid);assert.equal(result.phone,null);assert.equal(result.text,'1980');
+     assert.equal(result.saraYearAttemptId,input.attemptId);
+     assert.deepEqual(a.parseWebhook(...sign(userEnvelope([reply('CO.OtherUser')],[{user_id:'CO.OtherUser'}]))).messages,[]);
+     assert.deepEqual(a.parseWebhook(...sign(userEnvelope([reply(bsuid,token+'x')]))).messages,[]);
    }
  }
+ const disabled=adapter({env:{...settings,FINSER_SARA_YEAR_FLOW_ENABLED:'false'},fetch:mock.transport});
+ await disabled.sendSaraMenu({...input,recipient:bsuid,text:'*Sara · FINSER PAY:*\n'+saraReadSessionPrompt,replyToId:'wamid.initiator'},async()=>{});
+ assert.equal(JSON.parse(mock.requests.at(-1).init.body).type,'text');
  const body=userEnvelope([{...inbound,from:undefined,from_user_id:bsuid,text:{body:'1980'}}]);
  const [message]=a.parseWebhook(...sign(body)).messages;
  assert.equal(message.from,bsuid);assert.equal(message.phone,null);assert.equal(message.text,'1980');
  assert.equal(message.saraYearAttemptId,undefined);
+});
+
+test("the opaque year Flow is imported only from its unique accepted native prompt, once",async()=>{
+ const {PGlite}=await import('@electric-sql/pglite');
+ const {createAttentionMetaStore}=await jiti.import('../lib/atencion-meta-storage.ts');
+ const {saraReadSessionPrompt}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts');
+ const db=new PGlite(),currentAt=Date.now();
+ try{
+   await db.exec('CREATE TABLE "Usuario"(id integer PRIMARY KEY); CREATE TABLE "Vendedor"(id integer PRIMARY KEY); CREATE TABLE "Sede"(id integer PRIMARY KEY); CREATE TABLE "Credito"(id integer PRIMARY KEY);');
+   await db.exec(readFileSync(new URL('../scripts/setup-atencion.sql',import.meta.url),'utf8'));
+   await db.exec('ALTER TABLE "AttentionMetaOutbox" ALTER COLUMN "userId" DROP NOT NULL');
+   const database=sql=>({$queryRawUnsafe:async(query,...args)=>(await sql.query(query,args)).rows,$transaction:fn=>sql.transaction(tx=>fn(database(tx)))});
+   const settings={...env,FINSER_MOVIL_SARA_BIRTHYEAR_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ENABLED:'true',FINSER_SARA_YEAR_FLOW_ID:'12345098765'};
+   const mock=transportMock({custom:async url=>url.pathname.endsWith('/messages')?json({messaging_product:'whatsapp',contacts:[{input:bsuid,user_id:bsuid}],messages:[{id:wamid}]}):undefined});
+   const a=adapter({env:settings,now:()=>currentAt,fetch:mock.transport}),scope=getMetaAttentionScope(settings),store=createAttentionMetaStore(database(db),{scope});
+   const parse=(message,contact=bsuid)=>a.parseWebhook(...sign(userEnvelope([message],[{user_id:contact}])));
+   const prior={...inbound,id:'wamid.before-year',from:undefined,from_user_id:bsuid,timestamp:String(Math.floor((currentAt-120000)/1000)),type:'text',text:{body:'VALIDAR IDENTIDAD'}};
+   assert.equal((await store.ingest(parse(prior))).messagesImported,1);
+   const [{conversationId:chat}]=(await db.query('SELECT "conversationId" FROM "AttentionMetaBinding" WHERE "contactId"=$1',[bsuid])).rows;
+   const attempt=randomUUID(),messageId=randomUUID(),sentAt=new Date(currentAt-10000).toISOString();
+   await a.sendSaraMenu({...input,attemptId:attempt,recipient:bsuid,lastInboundAt:new Date(currentAt-120000).toISOString(),text:'*Sara · FINSER PAY:*\n'+saraReadSessionPrompt,replyToId:prior.id},async()=>{});
+   const token=JSON.parse(mock.requests.at(-1).init.body).interactive.action.parameters.flow_token;
+   await db.query(`INSERT INTO "AttentionMessage"(id,"conversationId","externalId",direction,text,"sentAt",author,"metaWamid","metaPhoneNumberId","deliveryStatus")
+     VALUES($1,$2,$3,'outbound',$4,$5,'Sara · MOVIL AI',$6,$7,'accepted')`,[messageId,chat,'meta:'+wamid,saraReadSessionPrompt,sentAt,wamid,scope.phoneNumberId]);
+   await db.query(`INSERT INTO "AttentionMetaOutbox"(id,"conversationId","actorKey","authorName","requestId",fingerprint,"conversationVersion","phoneNumberId","wabaId","contactId",text,status,"sendStartedAt","acceptedAt",wamid,"messageId")
+     VALUES($1,$2,'SYSTEM_MOVIL','Sara · MOVIL AI',$3,'test',1,$4,$5,$6,$7,'accepted',$8,$8,$9,$10)`,
+     [attempt,chat,randomUUID(),scope.phoneNumberId,scope.wabaId,bsuid,saraReadSessionPrompt,sentAt,wamid,messageId]);
+   const reply=(id='wamid.year-submission',recipient=bsuid,context=wamid)=>({...inbound,id,from:undefined,from_user_id:recipient,
+     timestamp:String(Math.floor(currentAt/1000)),type:'interactive',context:{id:context},interactive:{type:'nfm_reply',nfm_reply:{name:'flow',response_json:JSON.stringify({birth_year:'1980',flow_token:token})}}});
+   assert.equal(parse(reply('wamid.wrong-sender','CO.OtherUser'),'CO.OtherUser').messages.length,0);
+   assert.equal((await store.ingest(parse(reply('wamid.wrong-context',bsuid,'wamid.wrong')))).messagesImported,0);
+   const alias=randomUUID();
+   await db.query('INSERT INTO "AttentionMetaBinding"(id,"conversationId","phoneNumberId","wabaId","contactId") VALUES($1,$2,$3,$4,$5)',[alias,chat,scope.phoneNumberId,scope.wabaId,'CO.ExtraAlias']);
+   assert.equal((await store.ingest(parse(reply('wamid.ambiguous')))).messagesImported,0);
+   await db.query('DELETE FROM "AttentionMetaBinding" WHERE id=$1',[alias]);
+   const event=parse(reply());
+   assert.equal((await store.ingest(event)).messagesImported,1);
+   assert.equal((await store.ingest(event)).messagesImported,0);
+   assert.equal((await store.ingest(parse(reply('wamid.replayed-new-id')))).messagesImported,0);
+   assert.deepEqual((await db.query('SELECT text,"replyToWamid" FROM "AttentionMessage" WHERE "conversationId"=$1 AND "metaWamid"=$2',[chat,event.messages[0].id])).rows,[{text:'1980',replyToWamid:wamid}]);
+   assert.deepEqual((await db.query('SELECT phone FROM "AttentionConversation" WHERE id=$1',[chat])).rows,[{phone:null}]);
+ }finally{await db.close()}
 });
 
 test("Sara discloses extension access on both year entry paths, only when active",async()=>{
