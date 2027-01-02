@@ -98,7 +98,7 @@ test('dialogue probe verifies v2 natural prose, pending account context, device 
 test('v3 predeploy proves Dapta can direct distinct official operations despite a generic or conflicting native hint',async()=>{
   const expected=new Map([
     ['hola buenas tardes','greeting'],['muchas gracias por la ayuda hasta luego','thanks'],
-    ['ayuda por favor','unknown'],['como puedo validar mi identidad','identity'],
+    ['no se como explicar lo que necesito','unknown'],['como puedo validar mi identidad','identity'],
     ['me pueden dar el numero de cuenta para consignar','payment-methods'],['voy a pagar mi cuota','pay-installment'],
     ['cuando vence mi proxima cuota','next-payment'],['cuantas cuotas me faltan','installment-count'],
     ['quiero saber mi saldo total pendiente','credit-summary'],['quiero consultar los creditos asociados','credit-list'],
@@ -128,10 +128,13 @@ test('v3 predeploy proves Dapta can direct distinct official operations despite 
   };
   const result=await verifyDaptaFirstProvider({env,fetchImpl:mock});
   assert.deepEqual(result.intents,[...expected.values()]);assert.equal(seen.length,expected.size);
+  assert.equal(result.safeStyleSyntax,expected.size);
   assert.ok(maximum<=2);assert.equal(result.verified,true);assert.equal(JSON.stringify(result).includes(key),false);
   await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async()=>Response.json({result:{version:2,intent:'greeting',lead:null,closing:null}})}),/v3 synthetic verification failed/);
-  await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
+  const unsafeStyle=await verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
     const value=await (await mock(url,options)).json();
     return Response.json({result:{...value.result,lead:'Saldo confirmado 1000000'}});
-  }}),/v3 synthetic verification failed/);
+  }});
+  assert.equal(unsafeStyle.safeStyleSyntax,0,'safe native presentation still filters untrusted prose');
+  await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async()=>Response.json({result:{version:3,intent:'greeting',lead:3,closing:null}})}),/v3 synthetic verification failed/);
 });

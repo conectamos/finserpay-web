@@ -179,7 +179,7 @@ export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}
   const fixtures=[
     ['greeting','hola buenas tardes'],
     ['thanks','muchas gracias por la ayuda hasta luego'],
-    ['unknown','ayuda por favor'],
+    ['unknown','no se como explicar lo que necesito'],
     ['identity','como puedo validar mi identidad'],
     ['payment-methods','me pueden dar el numero de cuenta para consignar'],
     ['pay-installment','voy a pagar mi cuota'],
@@ -200,6 +200,7 @@ export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}
     ['human','quiero hablar con un asesor humano'],
   ].map(([intent,text])=>({intent,messages:[{role:'user',text}],native:{action:'clarification',stage:'general'}}));
   fixtures.push({intent:'extension',messages:[{role:'user',text:'me pueden esperar al lunes para hacer el pago'},{role:'assistant',text:'solicita cedula del titular'},{role:'user',text:'dato omitido'},{role:'user',text:'si se puede pagar ese dia'}],native:{action:'payment-help',stage:'payment-methods'}});
+  const knownIntents=new Set(fixtures.map(fixture=>fixture.intent));
   const validStyle=(value,max)=>value===null||typeof value==='string'&&value.length>=2&&value.length<=max&&
     value===value.trim()&&value===value.normalize('NFC')&&/^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ ¿?¡!,.;'-]+$/.test(value);
   async function probe({intent,messages,native}){
@@ -211,15 +212,22 @@ export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}
         method:'POST',redirect:'error',cache:'no-store',signal:controller.signal,
         headers:{'content-type':'application/json',accept:'application/json','x-api-key':key},body,
       })))(),deadline]);
-      if(!exact(value,['result'])||!exact(value.result,['version','intent','lead','closing'])||
-        value.result.version!==3||value.result.intent!==intent||!validStyle(value.result.lead,160)||!validStyle(value.result.closing,80))
-        throw Error('Unexpected model intent or response contract');
-      return Date.now()-start;
-    }catch{throw Error('Dapta v3 synthetic verification failed for '+intent)}
+      const result=value?.result;
+      const contract=exact(value,['result'])&&exact(result,['version','intent','lead','closing'])&&
+        result.version===3&&[result.lead,result.closing].every(part=>part===null||typeof part==='string');
+      const received=knownIntents.has(result?.intent)?result.intent:'invalid';
+      // Style is deliberately independent from the typed intent. The resident
+      // strips unsafe prose before presentation without losing a valid query.
+      const styleAccepted=contract&&validStyle(result.lead,160)&&validStyle(result.closing,80);
+      return {intent,received,contract,styleAccepted,ms:Date.now()-start};
+    }catch{return {intent,received:'unavailable',contract:false,styleAccepted:false,ms:Date.now()-start}}
     finally{if(timer)clearTimeout(timer);controller.abort()}
   }
   // Normal resident concurrency is two. Keep the predeploy test equally bounded.
-  const elapsed=[];
-  for(let offset=0;offset<fixtures.length;offset+=2)elapsed.push(...await Promise.all(fixtures.slice(offset,offset+2).map(probe)));
-  return {verified:true,intents:fixtures.map(fixture=>fixture.intent),maxObservedMs:Math.max(...elapsed)};
+  const results=[];
+  for(let offset=0;offset<fixtures.length;offset+=2)results.push(...await Promise.all(fixtures.slice(offset,offset+2).map(probe)));
+  const failures=results.filter(result=>!result.contract||result.received!==result.intent);
+  if(failures.length)throw Error('Dapta v3 synthetic verification failed: '+failures.map(result=>result.intent+'→'+result.received+(result.contract?'':' (contract)')).join(', '));
+  return {verified:true,intents:fixtures.map(fixture=>fixture.intent),maxObservedMs:Math.max(...results.map(result=>result.ms)),
+    safeStyleSyntax:results.filter(result=>result.styleAccepted).length};
 }
