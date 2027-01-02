@@ -107,6 +107,7 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-birthyear-turn-continuity.mjs \
   /app/scripts/movil-ai-mfin/sara-birthyear-same-second.mjs \
   /app/scripts/movil-ai-mfin/sara-extension-conversation-context.mjs \
+  /app/scripts/movil-ai-mfin/sara-enrolled-credit-eligibility.mjs \
   /app/scripts/movil-ai-mfin/sara-historical-session-extension.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \

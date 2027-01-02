@@ -623,6 +623,7 @@ export async function applySaraImageHandoffSchema(db){
  const birthyearContinuity=await import('./sara-birthyear-turn-continuity.mjs');
  const birthyearSameSecond=await import('./sara-birthyear-same-second.mjs');
  const extensionConversation=await import('./sara-extension-conversation-context.mjs');
+ const enrolledCredit=await import('./sara-enrolled-credit-eligibility.mjs');
  await proof.verifySaraPaymentProofContinuation(db);
  await hypothetical.verifySaraHypotheticalPayment(db);
  await historical.verifySaraHistoricalSessionExtension(db);
@@ -644,6 +645,7 @@ export async function applySaraImageHandoffSchema(db){
  await birthyearSameSecond.upgradeSaraBirthyearSameSecond(db);
  await extensionConversation.upgradeSaraExtensionConversationContext(db);
  await dialogue.upgradeSaraDaptaExtensionContext(db);
+ await enrolledCredit.upgradeSaraEnrolledCreditEligibility(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
  await images.verifySaraConversationState(db);
@@ -657,6 +659,7 @@ export async function applySaraImageHandoffSchema(db){
  await birthyearSameSecond.verifySaraBirthyearSameSecond(db);
  await extensionConversation.verifySaraExtensionConversationContext(db);
  await dialogue.verifySaraDaptaExtensionContext(db);
+ await enrolledCredit.verifySaraEnrolledCreditEligibility(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -691,6 +694,7 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
   console.log('sara human closure and pending image conversation state verified');
   console.log('sara birthyear turn continuity verified');
   console.log('sara extension conversation continuity verified');
+  console.log('sara enrolled credit eligibility verified');
   console.log('sara verified credit read planner cardinality verified');
   console.log('sara identity, natural extension and financing conversation verified');
  }finally{await db.end()}

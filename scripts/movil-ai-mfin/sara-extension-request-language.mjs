@@ -63,7 +63,22 @@ const dateRequest=`CASE WHEN length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied
 const previousBody=saraNaturalExtensionLegacyBody.replace('SELECT phrase ~ ',"SELECT phrase='extension fecha de pago' OR phrase ~ ")
 export const saraExtensionRequestLanguageV1Body=previousBody.replace('\n    FROM (SELECT',`\n      OR (${dateRequest})\n    FROM (SELECT`)
 export const saraExtensionRequestLanguageV2Body=saraExtensionRequestLanguageV1Body.replace('\n    FROM (SELECT',()=>`\n      OR (${nominalDateRequest})\n    FROM (SELECT`)
-const currentBody=saraExtensionRequestLanguageV2Body.replace('\n    FROM (SELECT',()=>`\n      OR (${directPurposeRequest})\n    FROM (SELECT`)
+export const saraExtensionRequestLanguageV3Body=saraExtensionRequestLanguageV2Body.replace('\n    FROM (SELECT',()=>`\n      OR (${directPurposeRequest})\n    FROM (SELECT`)
+
+// Normalize only complete, known spelling variants of the extension noun.
+// The existing request, past-payment and refusal guards then share the same
+// vocabulary. This is a classifier for a request, never a commitment or day.
+const extensionSpelling='(^| )(?:proroga|porroga|poroga|prologa|prorogga)(?= |$)'
+const subjunctiveVerb='(?:me|nos) (?:den|de|concedan|conceda|regalen|regale|otorguen|otorgue|brinden|brinde|amplien|amplie)'
+const subjunctiveLead='(?:es que|quiero que|necesito que|quisiera que|deseo que|solicito que|pido que|les pido que|me gustaria que|ojala que)'
+const subjunctiveRequest=`(${words(`${subjunctiveLead} ${subjunctiveVerb}`)} OR phrase~${quote(`^(?:(?:que|por favor) )?${subjunctiveVerb}( |$)`)})`
+const subjunctivePlazo=words(`${subjunctiveVerb} (?:una? |el |la |otra )?(?:prorroga|plazo(?: adicional)?|extension(?: de (?:la )?fecha de pago)?) (?:para (?:pagar(?:la|lo|las|los)?|abonar|el pago(?: de)?|realizar (?:el |mi )?pago)|de pago)`)
+const negativeSubjunctive=words(`no (?:(?:quiero|quisiera|necesito|deseo|solicito|pido|es) que|${subjunctiveVerb})`)
+const subjunctivePaymentRequest=`length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied}) AND NOT (${negativeSubjunctive}) AND ${subjunctiveRequest} AND (${subjunctivePlazo})`
+const requestInformation=`^${courtesy}(?:(?:quiero|quisiera|necesito|me gustaria) (?:saber|conocer) )?(?:como (?:solicito|pido|tramito|realizo|obtengo|hago|consigo|gestiono|(?:(?:puedo|debo|hago para|se hace para|se debe|se puede|se) )?(?:solicitar|pedir|tramitar|realizar|obtener|gestionar|consigo|solicita|pide|tramita))|que (?:debo|tengo que|necesito) hacer para (?:solicitar|pedir|tramitar)|que necesito para (?:solicitar|pedir|tramitar)) (?:una? |la )?prorroga(?: |$)`
+const currentBody=saraExtensionRequestLanguageV3Body.replace('SELECT phrase=',()=> 'SELECT (phrase=')
+  .replace('\n    FROM (SELECT',()=>`\n      OR (${subjunctivePaymentRequest})) AND phrase !~ ${quote(requestInformation)}\n    FROM (SELECT regexp_replace(`)
+  .replace(' AS phrase) request',()=>`,${quote(extensionSpelling)},${quote('\\1prorroga')},'g') AS phrase) request`)
 
 async function definition(db,name=signature){
   const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,to_jsonb(p)-'prosrc' AS authority,
@@ -82,7 +97,7 @@ export async function upgradeSaraExtensionRequestLanguage(db){
   await verifySaraBirthyearAuth(db,{access:'active'})
   const before=await definition(db)
   if(before.body===currentBody)return verifySaraExtensionRequestLanguage(db)
-  if(before.body===saraExtensionRequestLanguageV1Body||before.body===saraExtensionRequestLanguageV2Body){
+  if([saraExtensionRequestLanguageV1Body,saraExtensionRequestLanguageV2Body,saraExtensionRequestLanguageV3Body].includes(before.body)){
     if(before.ddl.split(before.body).length!==2)throw Error('Unexpected Sara extension language baseline')
     const topic=await definition(db,topicSignature)
     if(topic.body.split(saraExtensionTopicGuard).length!==2)throw Error('Sara extension topic precedence missing')
@@ -120,14 +135,19 @@ export async function verifySaraExtensionRequestLanguage(db){
     ${live}.natural_extension_request($3) AND ${live}.support_intent($3)='balance' AND ${live}.account_question_topic($3) IS NULL AS nominal,
     ${live}.natural_extension_request($4) AND ${live}.support_intent($4)='balance' AND ${live}.account_question_topic($4) IS NULL
       AND (SELECT action_kind FROM ${live}.policy($4,NULL))='request-document' AS purpose,
+    ${live}.natural_extension_request($5) AND ${live}.support_intent($5)='balance' AND ${live}.account_question_topic($5) IS NULL
+      AND (SELECT action_kind FROM ${live}.policy($5,NULL))='request-document' AS spelling,
+    ${live}.natural_extension_request($6) AND ${live}.support_intent($6)='balance' AND ${live}.account_question_topic($6) IS NULL
+      AND (SELECT action_kind FROM ${live}.policy($6,NULL))='request-document' AS subjunctive,
     NOT ${live}.natural_extension_request('¿Cuáles son las condiciones para realizar una prórroga?') AS faq,
     NOT ${live}.natural_extension_request('Pagué la cuota el 5') AS past_payment,
     NOT ${live}.natural_extension_request('CONFIRMAR PRÓRROGA') AS confirmation`,[
       'Sara es que necesitaba hasta el 5 para poder pagar la cuota del teléfono ya que me toca mañana y me pagan el 5',
       'Hola, hoy vence mi cuota si porfavor me dan una porroga, mis pagos se corrieron en mi trabajo',
       'Una prórroga ósea una espera de mi pago hasta el 5',
-      'Para realizar una prórroga'])
-  if(result?.extension!==true||result.intent!=='balance'||result.topic!==null||!result.explicit||!result.nominal||!result.purpose||!result.faq||!result.past_payment||!result.confirmation)
+      'Para realizar una prórroga','Quiero una prologa para el pago de cuota del mes de enero',
+      'Yo eso lo sé es que me den un plazo para pagar la cuota # 12'])
+  if(result?.extension!==true||result.intent!=='balance'||result.topic!==null||!result.explicit||!result.nominal||!result.purpose||!result.spelling||!result.subjunctive||!result.faq||!result.past_payment||!result.confirmation)
     throw Error('Sara extension language routing mismatch')
   return true
 }

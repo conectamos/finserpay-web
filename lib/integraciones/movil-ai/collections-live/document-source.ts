@@ -39,7 +39,7 @@ function instant(value:unknown){
   // PostgreSQL's JSON projection omits the zone for these stored UTC values.
   return Date.parse(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)?value+'Z':value)
 }
-const validState=(value:unknown)=>typeof value==='string'&&['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO'].includes(value.trim().toUpperCase())
+const validState=(value:unknown)=>typeof value==='string'&&['INSCRITO','ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO'].includes(value.trim().toUpperCase())
 const creditKeys=['id','folio','estado','montoCredito','valorCuota','plazoMeses','frecuenciaPago','fechaPrimerPago','fechaProximoPago','pazYSalvoEmitidoAt','planCapitalVigente','abonos']
 const bundleKeys=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','intent','credits']
 const validOwner=(owner:OwnerContext)=>exact(owner,['scopeRef','ownerRevision','proofDigest'])&&ref(owner.scopeRef)&&ref(owner.ownerRevision)&&sha(owner.proofDigest)

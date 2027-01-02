@@ -34,7 +34,7 @@ const dateOnly=(value:unknown)=>{
 }
 const money=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)&&Number.isSafeInteger(Math.round(value*100))&&value>=0&&Math.abs(Math.round(value*100)-value*100)<0.000001
 const positiveId=(value:unknown):value is number=>Number.isSafeInteger(value)&&Number(value)>0
-const states=['ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
+const states=['INSCRITO','ENTREGABLE','ENTREGADO','FINALIZADO','ACTIVO','AL_DIA','MORA','MORA_BLOQUEADO','ROBO_BLOQUEADO','PAGADO','PAZ_Y_SALVO']
 const round=(value:number)=>Math.round(value*100)/100
 function paymentProofHash(value:unknown):string|null|undefined{
   if(value===null)return null

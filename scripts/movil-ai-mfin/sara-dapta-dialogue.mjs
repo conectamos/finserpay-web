@@ -373,7 +373,7 @@ const extensionContextInfo=`movil_collections_identity.sara_extension_conversati
 const extensionContextMeaning='quiero una prorroga necesito esperar para pagar'
 if(!extensionContextMeaning.split(' ').every(word=>resumePublicVocabulary.has(word)))throw Error('Invalid Sara extension dialogue marker')
 const extensionContextMessage=`jsonb_build_object('role','user','text',${quote(extensionContextMeaning)})`
-const extensionContextMessagesBody=`
+export const saraDaptaExtensionContextV1MessagesBody=`
  WITH hint AS MATERIALIZED (SELECT ${extensionContextInfo} AS value),
  valid AS MATERIALIZED (SELECT FROM hint WHERE value='quiero una prorroga' AND EXISTS(
    SELECT FROM ${live}.candidate(s,rev,proof,inbound,NULL) row_now WHERE row_now.action_kind IN ('request-document','balance'))),
@@ -386,11 +386,28 @@ const extensionContextMessagesBody=`
  SELECT coalesce((SELECT CASE WHEN octet_length(items::text)<=1500 THEN items ELSE jsonb_build_array(${extensionContextMessage}) END FROM contextual),
    (SELECT items FROM ordinary))
 `
-const extensionContextAdmitBody=replaceExact(humanImageAdmitBody,
+export const saraDaptaExtensionContextV1AdmitBody=replaceExact(humanImageAdmitBody,
  `native_stage:=CASE WHEN row_now.action_kind IN ('thanks','clarification')`,
  `native_stage:=CASE WHEN row_now.action_kind IN ('request-document','balance') AND ${extensionContextInfo}='quiero una prorroga' THEN 'extension'
   WHEN row_now.action_kind IN ('thanks','clarification')`)
+const extensionContextDialogueV1Bodies=new Map([...extensionDialogueBodies,[messages+'(text,text,text,uuid)',saraDaptaExtensionContextV1MessagesBody],[admit,saraDaptaExtensionContextV1AdmitBody]])
+
+// A direct native extension request needs the same privacy-safe semantic
+// projection as an established follow-up. Never release the original date,
+// installment, document or amount even when the request includes a numeral.
+const directExtensionRequest=`EXISTS(SELECT FROM movil_collections_identity.birth_inbound(s,rev,proof,inbound) request_now
+   WHERE ${live}.natural_extension_request(translate(request_now.text,'ÓÍ','óí')))`
+const extensionContextMessagesBody=replaceExact(replaceExact(saraDaptaExtensionContextV1MessagesBody,
+ `SELECT ${extensionContextInfo} AS value),`,
+ `SELECT ${extensionContextInfo} AS value,${directExtensionRequest} AS direct_request),`),
+ `WHERE value='quiero una prorroga' AND EXISTS(`,
+ `WHERE (value='quiero una prorroga' OR direct_request) AND EXISTS(`)
+const extensionContextAdmitBody=replaceExact(saraDaptaExtensionContextV1AdmitBody,
+ `AND ${extensionContextInfo}='quiero una prorroga' THEN 'extension'`,
+ `AND (${extensionContextInfo}='quiero una prorroga' OR ${directExtensionRequest}) THEN 'extension'`)
 const extensionContextDialogueBodies=new Map([...extensionDialogueBodies,[messages+'(text,text,text,uuid)',extensionContextMessagesBody],[admit,extensionContextAdmitBody]])
+const isExtensionContextMessages=body=>body===extensionContextMessagesBody||body===saraDaptaExtensionContextV1MessagesBody
+const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody
 
 const materializeBody=`
  BEGIN
@@ -492,7 +509,7 @@ async function verifyDialogueSchema(db,{access='either',expectedPresentation=pre
 
 export async function verifySaraDaptaDialogue(db,{access='either'}={}){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
- if(row?.body===extensionContextMessagesBody)return verifySaraDaptaExtensionContext(db,{access})
+ if(isExtensionContextMessages(row?.body))return verifySaraDaptaExtensionContext(db,{access})
  return row?.body===resumeMessagesBody?verifySaraResumeDialogue(db,{access}):verifyDialogueSchema(db,{access})
 }
 
@@ -520,7 +537,7 @@ async function verifyResumeContextBoundary(db){
 export async function verifySaraResumeDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db)
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
- if(row?.body===extensionContextAdmitBody)return verifySaraDaptaExtensionContext(db,{access})
+ if(isExtensionContextAdmit(row?.body))return verifySaraDaptaExtensionContext(db,{access})
  return row?.body===humanImageAdmitBody?verifySaraHumanImageDialogue(db,{access}):verifyDialogueSchema(db,{access,expectedBodies:resumeDialogueBodies})
 }
 
@@ -528,7 +545,7 @@ export async function verifySaraResumeDialogue(db,{access='either'}={}){
 // old or new authority is verified; no partial/mixed revision is accepted.
 export async function upgradeSaraResumeDialogue(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
- if(row?.body===extensionContextMessagesBody)return verifySaraDaptaExtensionContext(db)
+ if(isExtensionContextMessages(row?.body))return verifySaraDaptaExtensionContext(db)
  if(row?.body===resumeMessagesBody)return verifySaraResumeDialogue(db)
  if(row?.body!==messagesBody)throw Error('Sara resume dialogue baseline drift')
  await verifyDialogueSchema(db)
@@ -554,14 +571,14 @@ export async function verifySaraHumanImageDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db)
  await verifyHumanImageRouteBoundary(db)
  const {rows:[admission]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
- if(admission?.body===extensionContextAdmitBody)return verifySaraDaptaExtensionContext(db,{access})
+ if(isExtensionContextAdmit(admission?.body))return verifySaraDaptaExtensionContext(db,{access})
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[stage+'(text,text,text)'])
  return verifyDialogueSchema(db,{access,expectedBodies:row?.body===extensionStageBody?extensionDialogueBodies:humanImageDialogueBodies})
 }
 
 export async function upgradeSaraHumanImageDialogue(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
- if(row?.body===extensionContextAdmitBody)return verifySaraDaptaExtensionContext(db)
+ if(isExtensionContextAdmit(row?.body))return verifySaraDaptaExtensionContext(db)
  if(row?.body===humanImageAdmitBody)return verifySaraHumanImageDialogue(db)
  if(row?.body!==resumeAdmitBody)throw Error('Sara human image dialogue baseline drift')
  await verifyResumeContextBoundary(db)
@@ -579,7 +596,7 @@ export async function verifySaraDaptaExtensionStage(db,{access='either'}={}){
  await verifyResumeContextBoundary(db)
  await verifyHumanImageRouteBoundary(db)
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
- if(row?.body===extensionContextMessagesBody)return verifySaraDaptaExtensionContext(db,{access})
+ if(isExtensionContextMessages(row?.body))return verifySaraDaptaExtensionContext(db,{access})
  return verifyDialogueSchema(db,{access,expectedBodies:extensionDialogueBodies})
 }
 
@@ -607,15 +624,17 @@ async function verifyExtensionContextBoundary(db){
 
 export async function verifySaraDaptaExtensionContext(db,{access='either'}={}){
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
- return verifyDialogueSchema(db,{access,expectedBodies:extensionContextDialogueBodies})
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
+ if(!isExtensionContextMessages(row?.body))throw Error('Sara extension context dialogue missing')
+ return verifyDialogueSchema(db,{access,expectedBodies:row.body===saraDaptaExtensionContextV1MessagesBody?extensionContextDialogueV1Bodies:extensionContextDialogueBodies})
 }
 
 export async function upgradeSaraDaptaExtensionContext(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
  if(row?.body===extensionContextMessagesBody)return verifySaraDaptaExtensionContext(db)
- if(row?.body!==resumeMessagesBody)throw Error('Sara extension context dialogue baseline drift')
+ if(row?.body!==resumeMessagesBody&&row?.body!==saraDaptaExtensionContextV1MessagesBody)throw Error('Sara extension context dialogue baseline drift')
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
- await verifyDialogueSchema(db,{expectedBodies:extensionDialogueBodies})
+ await verifyDialogueSchema(db,{expectedBodies:row.body===saraDaptaExtensionContextV1MessagesBody?extensionContextDialogueV1Bodies:extensionDialogueBodies})
  for(const [signature,body] of [[messages+'(text,text,text,uuid)',extensionContextMessagesBody],[admit,extensionContextAdmitBody]]){
   const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
   const name=signature.slice(0,signature.indexOf('('))

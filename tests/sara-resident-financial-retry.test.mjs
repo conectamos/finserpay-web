@@ -260,3 +260,96 @@ test('a failed extension inventory does not admit an unclassified primary balanc
   assert.deepEqual(f.reservations,[])
   assert.deepEqual(f.posts,[])
 })
+
+function dispatchBatch({balances=20,greeting=false,replaced=null}={}){
+  const rows=Array.from({length:balances},(_,i)=>({inbound_id:id(i+1),conversation_id:id(i+101),conversation_version:1,
+    action_kind:'balance',reply_text:'',inbound_at:new Date(now.getTime()-1000),observed_at:new Date(now.getTime()-500),
+    valid_until:new Date(now.getTime()+60000),proof_ref:'LAB-PROOF-0001'}))
+  if(greeting)rows.unshift({...rows[0],inbound_id:id(80),conversation_id:id(180),action_kind:'greeting',reply_text:'¡Hola! Cuéntame, ¿qué necesitas revisar de tu crédito?'})
+  const byInbound=new Map(rows.map(row=>[row.inbound_id,row])),completed=new Set(),reservations=new Map(),claims=new Map(),events=[]
+  const bundle=row=>({conversationId:row.conversation_id,inboundId:row.inbound_id,version:row.conversation_version,
+    receivedAt:row.inbound_at.toISOString(),proofRef:row.proof_ref,ownerObservedAt:row.observed_at.toISOString(),validUntil:row.valid_until.toISOString(),intent:'balance',
+    supportTopic:'payoff',holderYearSessionRef:id(901),credits:[{id:1,folio:'LAB-REGISTERED',estado:'INSCRITO',montoCredito:300000,valorCuota:100000,plazoMeses:3,
+      frecuenciaPago:'QUINCENAL',fechaPrimerPago:due,fechaProximoPago:due,pazYSalvoEmitidoAt:null,planCapitalVigente:null,abonos:[],
+      payoffTerms:{saldoBaseFinanciado:240000,valorInteres:45000,valorFianza:15000}}]})
+  let replacedApplied=false
+  const runtime=createCollectionsLiveRuntime({...settings,[live+'SARA_EXTENSIONS_ENABLED']:'true'},()=>({
+    async verifyConnection(){events.push({kind:'provider'})},
+    async sendText(input,beforePost){await beforePost();events.push({kind:'post',outbox:input.attemptId});return {providerMessageId:'wamid.'+input.attemptId,recipient:input.recipient}}
+  }),cfg=>({async connect(){const role=cfg.user??worker;return {async query(sql,params=[]){
+    if(sql.startsWith('SELECT session_user'))return {rows:[roleRow(role)]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.resident_admit'))return {rows:[{owner_revision:owner.ownerRevision,proof_digest:owner.proofDigest}]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.observe')){
+      assert.deepEqual(params,Object.values(owner))
+      const phase=sql.includes('extension-preparation')?'extension-observe':'observe'
+      if(phase==='observe'&&replaced&&!replacedApplied){
+        replacedApplied=true
+        if(replaced==='missing')completed.add(rows[0].inbound_id)
+        else rows[0].conversation_version++
+      }
+      const remaining=rows.filter(row=>!completed.has(row.inbound_id)).map(row=>({...row}))
+      events.push({kind:phase,count:remaining.length})
+      return {rows:remaining}
+    }
+    if(sql.startsWith('SELECT movil_collections_identity.read_bundle')){
+      assert.equal(role,reader);assert.deepEqual(params.slice(0,3),Object.values(owner))
+      const row=byInbound.get(params[3]);assert.ok(row&&row.action_kind==='balance')
+      events.push({kind:'holder-read',inboundId:row.inbound_id,version:row.conversation_version})
+      return {rows:[{bundle:bundle(row),source_digest:sourceDigest}]}
+    }
+    if(sql.startsWith('SELECT * FROM movil_collections_live.reserve')){
+      assert.deepEqual(params.slice(0,3),Object.values(owner))
+      const row=byInbound.get(params[3]);assert.ok(row);assert.equal(params[4],row.conversation_version)
+      assert.equal(params[9],row.action_kind==='balance'?sourceDigest:null)
+      const outbox=id(300+rows.indexOf(row)),lease=id(400+rows.indexOf(row)),reservation={row,outbox,lease,reply:params[8],status:null}
+      reservations.set(outbox,reservation);claims.set(params[5],reservation)
+      events.push({kind:'reserve',inboundId:row.inbound_id})
+      return {rows:[{result:'reserved',outbox_id:outbox,lease_token:lease,contact_key:'573000000001',inbound_at:row.inbound_at,inbound_wamid:'wamid.lab.inbound',reply_text:reservation.reply}]}
+    }
+    if(sql.startsWith('SELECT movil_collections_live.start_send'))return {rows:[{started:true}]}
+    if(sql.startsWith('SELECT movil_collections_live.finish_send')){
+      const reservation=reservations.get(params[3]);assert.ok(reservation)
+      reservation.status=params[5]?'accepted':'failed';completed.add(reservation.row.inbound_id)
+      return {rows:[{state:reservation.status}]}
+    }
+    if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt')){
+      const reservation=claims.get(params[3]);events.push({kind:'receipt',found:Boolean(reservation)})
+      return {rows:reservation?[{inbound_id:reservation.row.inbound_id,conversation_id:reservation.row.conversation_id,outbox_id:reservation.outbox,
+        expected_version:1,received_at:reservation.row.inbound_at,action_kind:reservation.row.action_kind,status:reservation.status,occurred_at:now,human_queued:false}]:[]}
+    }
+    if(sql.includes('set_config')||['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL plan_cache_mode=force_generic_plan','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    assert.fail('Unexpected native operation')
+  },release(){}}}}),()=>now)
+  return {runtime,events,rows}
+}
+
+test('resident dispatch refreshes only its exact protected turn throughout a full batch',async()=>{
+  for(const greeting of [false,true]){
+    const balances=greeting?19:20,f=dispatchBatch({balances,greeting})
+    assert.deepEqual(await f.runtime.tick(),{observed:20,accepted:20,held:0})
+    const reads=f.events.filter(event=>event.kind==='holder-read')
+    assert.equal(reads.length,balances*2,'one extension prepass and one fresh dispatch read per protected turn')
+    for(const row of f.rows.filter(row=>row.action_kind==='balance'))assert.equal(reads.filter(event=>event.inboundId===row.inbound_id).length,2)
+    assert.equal(f.events.filter(event=>event.kind==='observe').length,20,'every dispatch rediscovers the current native feed')
+    if(greeting){
+      const prepassEnd=f.events.findIndex(event=>event.kind==='observe'),greetingReserve=f.events.findIndex(event=>event.kind==='reserve')
+      assert.equal(f.events[greetingReserve].inboundId,f.rows[0].inbound_id)
+      assert.equal(f.events.slice(prepassEnd,greetingReserve).some(event=>event.kind==='holder-read'),false)
+    }
+  }
+})
+
+test('targeted dispatch rejects a changed turn and retains receipt fallback when a turn is missing',async t=>{
+  t.mock.method(console,'warn',()=>{})
+  for(const replaced of ['changed','missing']){
+    const f=dispatchBatch({balances:2,replaced})
+    assert.deepEqual(await f.runtime.tick(),{observed:2,accepted:1,held:1})
+    const reads=f.events.filter(event=>event.kind==='holder-read')
+    const first=f.rows[0].inbound_id,second=f.rows[1].inbound_id
+    assert.deepEqual(f.events.filter(event=>event.kind==='reserve').map(event=>event.inboundId),[second])
+    assert.equal(reads.filter(event=>event.inboundId===second).length,2)
+    assert.equal(reads.filter(event=>event.inboundId===first).length,replaced==='missing'?1:2)
+    if(replaced==='changed')assert.equal(reads.some(event=>event.inboundId===first&&event.version===2),true)
+    else assert.equal(f.events.some(event=>event.kind==='receipt'&&!event.found),true)
+  }
+})

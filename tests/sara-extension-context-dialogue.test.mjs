@@ -5,7 +5,7 @@ import {registerHooks} from 'node:module'
 import {fileURLToPath} from 'node:url'
 import {createJiti} from 'jiti'
 import {applySaraContextualAbonoSchema,applySaraResumeContextSchema,applySaraImageHandoffSchema} from '../scripts/movil-ai-mfin/install-collections-live.mjs'
-import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,saraDaptaDialogueLegacyPresentationBody,upgradeSaraDaptaExtensionContext,verifySaraDaptaExtensionContext,verifySaraDaptaExtensionStage,verifySaraHumanImageDialogue,verifySaraResumeDialogue,verifySaraDaptaDialogue} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
+import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,saraDaptaDialogueLegacyPresentationBody,upgradeSaraDaptaExtensionContext,verifySaraDaptaExtensionContext,verifySaraDaptaExtensionStage,verifySaraHumanImageDialogue,verifySaraResumeDialogue,verifySaraDaptaDialogue,saraDaptaExtensionContextV1MessagesBody,saraDaptaExtensionContextV1AdmitBody} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 
 const fixtureUrl=new URL('./atencion-sara-payment-proof-context.test.mjs',import.meta.url).href
 const hooks=registerHooks({load(location,options,next){
@@ -33,6 +33,14 @@ test('extension intent keeps the native workflow and fixed public meaning throug
   const [presentation]=await f.q("SELECT prosrc AS body,pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE oid='movil_collections_live.sara_dapta_dialogue_presentation(text,text,text,uuid,uuid)'::regprocedure")
   await f.q(presentation.ddl.replace(presentation.body,()=>saraDaptaDialogueLegacyPresentationBody))
   await applySaraContextualAbonoSchema(f.db);await applySaraResumeContextSchema(f.db);await applySaraImageHandoffSchema(f.db)
+  for(const [signature,body] of [
+    ['movil_collections_model.dialogue_messages(text,text,text,uuid)',saraDaptaExtensionContextV1MessagesBody],
+    ['movil_collections_live.sara_dapta_dialogue_admit(text,text,text,uuid,int,bigint)',saraDaptaExtensionContextV1AdmitBody]]){
+    const [definition]=await f.q('SELECT prosrc AS body,pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE oid=to_regprocedure($1)',[signature])
+    await f.q(definition.ddl.replace(definition.body,()=>body))
+  }
+  await verifySaraDaptaExtensionContext(f.db,{access:'active'}) // Exact deployed V1 schema.
+  await upgradeSaraDaptaExtensionContext(f.db)
   await upgradeSaraDaptaExtensionContext(f.db)
   await f.q('COMMIT')
   await verifySaraDaptaExtensionContext(f.db,{access:'active'});await verifySaraDaptaExtensionStage(f.db,{access:'active'})
@@ -99,6 +107,19 @@ test('extension intent keeps the native workflow and fixed public meaning throug
   assert.equal(await route(dateOnly),null)
   const [projection]=await f.q('SELECT movil_collections_model.dialogue_messages($1,$2,$3,$4) AS messages',[...args,dateOnly])
   assert.ok(!projection.messages?.some(message=>message.text==='quiero una prorroga necesito esperar para pagar'))
+  const direct=await f.chat(),prior=await direct.input('Hola')
+  await askDocument(prior)
+  const spellingAndInstallment=await direct.input('Quiero una prologa para la cuota 36')
+  const directCandidate=await f.candidate(spellingAndInstallment)
+  assert.equal(directCandidate?.action_kind,'request-document')
+  assert.equal(await route(spellingAndInstallment),null,'a direct request does not depend on a previous extension')
+  assert.equal(await model.prepare(owner,directCandidate),true)
+  const directProjection=observed.at(-1)
+  assert.equal(directProjection.native.stage,'extension')
+  assert.equal(directProjection.messages.at(-1).text,'quiero una prorroga necesito esperar para pagar')
+  assert.ok(directProjection.messages.slice(0,-1).some(message=>message.text.includes('hola')),'sanitized prior history remains available')
+  assert.ok(directProjection.messages.every(message=>!/[0-9]/.test(message.text)))
+  assert.equal(await f.bundle(spellingAndInstallment),null)
   assert.deepEqual(await f.protectedCounts(),[{...protectedBefore[0],event_count:protectedBefore[0].event_count+1}],
    'only the expected official birthyear offer event changes; no credit, grant, session or payment mutation')
  }finally{await f.db.close()}

@@ -313,8 +313,10 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
     }
   }
   const native={
-    async observe(owner:OwnerContext,financialCycle?:ResidentFinancialCycle,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void){
-      const discoveredRows=initialRows??await observation(owner)
+    async observe(owner:OwnerContext,financialCycle?:ResidentFinancialCycle,initialRows?:NativeRow[],reportExcluded?:(pending:PendingObservation)=>void,matches?:(row:NativeRow)=>boolean){
+      // A dispatch must rediscover the current native candidate, but only its
+      // exact claimed inbound needs a fresh protected read or preparation.
+      const discoveredRows=matches?(await observation(owner)).filter(matches):initialRows??await observation(owner)
       const rows=await advanceBirthyearTurns(owner,discoveredRows)
       const prepared:typeof rows=[]
       for(const row of rows){
@@ -404,6 +406,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       }
       return prepared
     },
+    async observeDispatch(owner:OwnerContext,matches:(row:NativeRow)=>boolean):Promise<NativeRow[]>{return native.observe(owner,undefined,undefined,undefined,matches)},
     async reserve(owner,row,claim){const rows=await query('reserve','SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4::uuid,$5,$6,$7,$8,$9,$10,$11)',[...ownerArgs(owner),row.inbound_id,row.conversation_version,claim.claimRef,claim.actionDigest,row.action_kind,row.reply_text,row.source_digest??null,row.document_digest??null],true,'candidate');return rows.length===1?rows[0] as NonNullable<Awaited<ReturnType<LiveSource['reserve']>>>:null},
     async presentation(owner,id,lease){
       if(!dialogueModel)return null
@@ -638,13 +641,13 @@ export function createCollectionsLiveRuntime(env:NodeJS.ProcessEnv,provider:()=>
       const cycle:{outcome:ResidentObservationOutcome|null;excluded:PendingObservation}={outcome:null,excluded:{pendingCount:0,oldestPendingAt:null}}
       let discovering=true
       const guardedSource={...residentSource,observe:(owner:OwnerContext)=>{
-        // Only the initial discovery uses this cycle's feed and health counts;
-        // dispatch always takes a fresh observation before reservation and send.
+        // Only the initial discovery uses this cycle's feed and health counts.
         const rows=initialRows;initialRows=undefined
         const reportExcluded=discovering?(pending:PendingObservation)=>{cycle.excluded=pending}:undefined
         discovering=false
         return residentSource.observe(owner,financialCycle,rows,reportExcluded)
-      }}
+      },observeDispatch:(owner:OwnerContext,matches:(row:NativeRow)=>boolean)=>
+        residentSource.observe(owner,financialCycle,undefined,undefined,matches)}
       const guardedExecutor=createCollectionsLiveExecutor({enabled:true,learningEnabled,commercialEnabled,voiceEnabled:voice!==null,modelEnabled:residentSource.modelEnabled,daptaEnabled:residentSource.daptaEnabled,daptaContextEnabled:residentSource.daptaContextEnabled,birthyearEnabled:residentSource.birthyearEnabled,source:guardedSource,provider:residentProvider,referenceKey:config.referenceKey,clock,
         onResidentObservation:outcome=>{cycle.outcome=outcome}})
       const counts=await guardedExecutor.tick(context)
