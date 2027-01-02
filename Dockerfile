@@ -100,6 +100,10 @@ COPY --from=builder \
   /app/scripts/movil-ai-mfin/sara-image-handoff.mjs \
   /app/scripts/movil-ai-mfin/sara-image-handoff-queue.mjs \
   /app/scripts/movil-ai-mfin/sara-credit-read-planner.mjs \
+  /app/scripts/movil-ai-mfin/sara-extension-request-language.mjs \
+  /app/scripts/movil-ai-mfin/sara-identity-continuity.mjs \
+  /app/scripts/movil-ai-mfin/sara-financing-context.mjs \
+  /app/scripts/movil-ai-mfin/sara-terminal-credit-denial.mjs \
   /app/scripts/movil-ai-mfin/sara-historical-session-extension.mjs \
   /app/scripts/movil-ai-mfin/sara-payment-link-context.mjs \
   /app/scripts/movil-ai-mfin/sara-document-context.mjs \

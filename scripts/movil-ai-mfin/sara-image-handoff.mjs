@@ -185,10 +185,15 @@ const reserved=`(except_outbox IS NOT NULL AND EXISTS(SELECT FROM ${live}.turn t
 const imageMode=`((${eligibleRoute('m')}) IN ('image','followup') AND
  ((c.mode IN ('unknown','ai','human_requested') AND ${unassigned}) OR ${institutional} OR ${reserved}))`
 const modeAnchor=`AND c."metaLastInboundAt"=m."sentAt" AND c.status<>'closed' AND (`
-const projection=`SELECT base.inbound_id,base.conversation_id,base.conversation_version,base.inbound_at,base.contact_key,base.inbound_wamid,
+export const saraImageHandoffProjection=`SELECT base.inbound_id,base.conversation_id,base.conversation_version,base.inbound_at,base.contact_key,base.inbound_wamid,
  CASE WHEN image_ctx.value IN ('image','followup') THEN 'handoff' WHEN image_ctx.value='reviewed-ack' THEN 'thanks' ELSE base.action_kind END,
  CASE WHEN image_ctx.value IN ('image','followup') THEN ${q(saraImageHandoffCopy)}
    WHEN image_ctx.value='reviewed-ack' THEN ${q(saraImageReviewedCopy)} ELSE base.reply_text END`
+const projection=saraImageHandoffProjection
+export const saraLegacyCreditDenial='Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
+export const saraTerminalCreditDenial='No pude verificar el crédito con los datos de este chat. ¿Puedes revisar la cédula del titular?'
+export const saraTerminalDenialProjection=projection.replace(' ELSE base.reply_text END',
+ ` WHEN base.action_kind='clarification' AND base.reply_text=${q(saraLegacyCreditDenial)} THEN ${q(saraTerminalCreditDenial)} ELSE base.reply_text END`)
 const nativeBody=body=>`${projection}
  FROM (${exactly(body,modeAnchor,modeAnchor+'\n '+imageMode+' OR ')}) base(inbound_id,conversation_id,conversation_version,inbound_at,contact_key,inbound_wamid,action_kind,reply_text)
  JOIN public."AttentionMessage" current_message ON current_message.id=base.inbound_id
@@ -301,7 +306,8 @@ export async function verifySaraImageHandoff(db){
  if((helper.body!==helperBody&&!courtesy&&!state)||helper.authority.definer||helper.authority.config!=='{search_path=pg_catalog}'||helper.authority.volatility!=='s'||!acl?.private||!acl.owner_only)
    throw Error('Sara image handoff helper drift')
  const candidate=await definition(db,native),read=await definition(db,bundle)
- if(candidate.body.split(state?stateImageMode:courtesy?courtesyImageMode:imageMode).length!==2||!candidate.body.startsWith(projection)||
+ if(candidate.body.split(state?stateImageMode:courtesy?courtesyImageMode:imageMode).length!==2||
+   (!candidate.body.startsWith(projection)&&!(state&&candidate.body.startsWith(saraTerminalDenialProjection)))||
    saraPaymentImagePromptsRetired(candidate.body)!==(courtesy||state)||
    !candidate.body.includes("WHERE image_ctx.value IS DISTINCT FROM 'pending'")||read.body.includes("jsonb_build_object('paymentProof'")||
    !read.body.includes(`FROM identity_ok t WHERE ${route}(s,rev,proof,inbound) IS NULL`)||!read.body.includes("jsonb_build_object('paymentClaimText'")||

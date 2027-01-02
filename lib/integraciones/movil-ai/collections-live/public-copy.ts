@@ -12,6 +12,7 @@ export const saraPaymentHelp = [
 export const saraPublicRecovery = 'No pude verificar la titularidad desde este WhatsApp. Puedo orientarte con los pagos y las prórrogas. Para consultar los datos de un crédito o aplicar una prórroga necesito una autorización vigente del titular.\n\n' + saraPaymentHelp
 
 export const saraCreditLookupUnverified = 'Gracias. Para consultar esa información necesito confirmar que tienes acceso al crédito. Puedes revisarla en https://finserpay.com/clientes.'
+export const saraTerminalCreditDenial = 'No pude verificar el crédito con los datos de este chat. ¿Puedes revisar la cédula del titular?'
 
 export const saraPayoffGuidance = {
   request: 'Claro, te ayudo a revisar el valor para cancelar la deuda. Compárteme el número de cédula del titular del crédito.',

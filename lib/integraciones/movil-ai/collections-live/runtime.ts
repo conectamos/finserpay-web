@@ -4,7 +4,7 @@ import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDe
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary,collectionsUnavailableCertificateReply} from './account-summary'
 import {paymentProofSummary,readTypedPaymentClaim,type PaymentOcr} from './payment-proof'
-import {saraCreditLookupUnverified,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry,isRetiredSaraImageCopy} from './public-copy'
+import {saraTerminalCreditDenial,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry,isRetiredSaraImageCopy} from './public-copy'
 import {createResidentHealth,type ResidentHealthSnapshot} from './resident-health'
 import {disabledResidentRecovery,type ResidentRecoverySnapshot} from './resident-recovery'
 import {createRecoverableCollectionsPool} from './resident-pool'
@@ -361,7 +361,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(financialCycle?.extensionScanUnavailable&&!(credit.status==='ready'&&credit.nativeDigest&&credit.intent==='balance'&&
           credit.supportTopic!==null))continue
         try{
-          if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraCreditLookupUnverified});continue}
+          if(credit.status!=='ready'||!credit.nativeDigest){prepared.push({...row,action_kind:'clarification',reply_text:saraTerminalCreditDenial});continue}
           if(credit.paymentProof){report('financial-row-unavailable');continue}
           if(reportExcluded&&reachedReadDelay(financialCycle,key)&&credit.intent==='balance'&&(!credit.canExtend||credit.supportTopic!==null)){
             prepared.push({...row,action_kind:'clarification',reply_text:saraReadDelayed})

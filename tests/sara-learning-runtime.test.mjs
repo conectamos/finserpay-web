@@ -188,12 +188,13 @@ test('the resident distinguishes successful empty observations from an admission
 test('a completed lookup that cannot verify a credit sends the neutral reply once without payment instructions',async t=>{
  t.mock.method(console,'warn',()=>{})
  const f=lab(false,undefined,false,{financialOnly:true,holderNoMatch:true})
- const {saraCreditLookupUnverified}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+ const {saraTerminalCreditDenial}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
  assert.deepEqual(await f.runtime.tick(),{observed:1,accepted:1,held:0})
  assert.deepEqual(await f.runtime.tick(),{observed:0,accepted:0,held:0})
- assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+saraCreditLookupUnverified])
+ assert.deepEqual(f.messages,['*Sara · FINSER PAY:*\n'+saraTerminalCreditDenial])
  assert.doesNotMatch(f.messages[0],/efecty|bancolombia|bre-b|medio de pago/i)
- assert.deepEqual(f.messages[0].match(/https?:\/\/[^\s]+/g),['https://finserpay.com/clientes.'])
+ assert.doesNotMatch(f.messages[0],/https?:\/\/|Validar identidad/i)
+ assert.match(f.messages[0],/revisar la cédula del titular/)
  assert.equal(f.txs.filter(tx=>tx.name==='reserve').length,1)
 })
 

@@ -6,6 +6,10 @@ const greetingPrefix='(hola|buenos dias|buen dia|buenas tardes|buenas noches|bue
 const courtesy = value => `trim(regexp_replace(regexp_replace(${value},'^${greetingPrefix} (sara |diana )?',''),'( por favor| porfa| gracias)$',''))`
 const extension = 'movil_collections_live.natural_extension_request'
 const extensionPattern = '^(por favor |porfa )?(quiero |quisiera |deseo |necesito |solicito |puedo (pedir|solicitar|tener) |(me )?(puede(n|s)? |podria(n|s)? )(dar(me)?|conceder(me)?|regalar(me)?|ayudar(me)? con) |me (das|regalas|dan|regala|concede) )?(una? |la |el )?(prorroga|plazo adicional|plazo)( de (un|uno|dos|[12]) dias?)?( para (pagar|mi cuota))?$'
+export const saraNaturalExtensionLegacyBody=`
+    SELECT phrase ~ ${sqlString(extensionPattern)} AND phrase NOT IN ('plazo','el plazo','un plazo')
+    FROM (SELECT ${courtesy(normalized)} AS phrase) request
+  `
 const how = '^(por favor )?(como (hago( para)?|puedo|se hace para|se debe) (pedir|solicitar|obtener)|como (pedir|solicitar)|que (debo hacer|necesito) para (pedir|solicitar))( una| la)? prorroga( de (pago|mi cuota))?$'
 const payoff = [
   'para (cancelar|pagar|liquidar)( por completo| completa| todo| toda)? (la|mi|el) (deuda|credito)( completa| total| en su totalidad)? (en cuanto (me )?(quedaria|kedaria|queda|keda)|cuanto (es|seria|debo|me cuesta))',
@@ -40,10 +44,7 @@ function once(text,before,after) {
 
 export async function installSaraNaturalLanguage(db) {
   const read=async name=>(await db.query('SELECT pg_get_functiondef($1::regprocedure) AS ddl',[name])).rows[0].ddl.replaceAll('\r\n','\n')
-  await db.query(`CREATE OR REPLACE FUNCTION ${extension}(raw text) RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $f$
-    SELECT phrase ~ ${sqlString(extensionPattern)} AND phrase NOT IN ('plazo','el plazo','un plazo')
-    FROM (SELECT ${courtesy(normalized)} AS phrase) request
-  $f$`)
+  await db.query(`CREATE OR REPLACE FUNCTION ${extension}(raw text) RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $f$${saraNaturalExtensionLegacyBody}$f$`)
   await db.query(`REVOKE ALL ON FUNCTION ${extension}(text) FROM PUBLIC`)
   const callers=await db.query(`SELECT bool_and(has_function_privilege(proowner,$1::regprocedure,'EXECUTE')) AS ok FROM pg_proc
    WHERE oid IN ('movil_collections_live.policy(text,jsonb)'::regprocedure,'movil_collections_live.support_intent(text)'::regprocedure,

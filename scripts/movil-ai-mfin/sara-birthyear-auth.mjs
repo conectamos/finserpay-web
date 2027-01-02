@@ -842,7 +842,8 @@ function recoveryGuard(row,kind,digest,document,reply){
   const prefix=row+".action_kind='balance' AND "+kind+"='clarification' AND "+digest+' IS NULL AND '
   const before=prefix+reply+'='+quote(deniedCopy)
   const after='('+before+' OR '+prefix+document+' IS NULL AND '+identity+'.birth_enabled() AND '+reply+'='+quote(readDelayed)+')'
-  return {before,after,count:2}
+  const terminal=after.replace(quote(deniedCopy),quote('No pude verificar el crédito con los datos de este chat. ¿Puedes revisar la cédula del titular?'))
+  return {before,after,terminal,count:2}
 }
 
 async function sessionLimit(db){
@@ -875,9 +876,11 @@ export async function upgradeSaraReadContinuity(db){
   ]
   const limit=await sessionLimit(db)
   const current=limit.interval==='1440:00:00'
-  for(const [signature,{before,after,count}] of edits){
+  for(const [signature,{before,after,terminal,count}] of edits){
     const {body}=await definition(db,signature)
-    if(body.split(after).length-1!==(current?count:0)||(!current&&body.split(before).length-1!==count))
+    const installedCount=body.split(after).length-1+(terminal?body.split(terminal).length-1:0)
+    if(installedCount!==(current?count:0)||(!current&&body.split(before).length-1!==count)||
+       (terminal&&body.includes(after)&&body.includes(terminal)))
       throw Error('Unexpected Sara continuity baseline or partial upgrade')
   }
   if(current)return true

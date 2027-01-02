@@ -10,8 +10,8 @@ export type PlanPorts={build(input:PlanInput):Plan;verifyCapitalSnapshot(value:u
 export type HolderReadPort={read(owner:OwnerContext,inboundId:string):Promise<unknown>}
 type AppliedPayment={fecha:string;valor:number}
 type DeviceLock={mora:boolean|null;robo:boolean|null}
-export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'|'hypothetical-payment'
-const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','payment-status','balance','status','credit-list','device-lock','hypothetical-payment']
+export type BalanceSupportTopic='installment-count'|'payoff'|'next-payment'|'payment-history'|'payment-status'|'balance'|'status'|'credit-list'|'device-lock'|'hypothetical-payment'|'financing-cost'
+const balanceSupportTopics:readonly BalanceSupportTopic[]=['installment-count','payoff','next-payment','payment-history','payment-status','balance','status','credit-list','device-lock','hypothetical-payment','financing-cost']
 function isBalanceSupportTopic(value:unknown):value is BalanceSupportTopic{
   return typeof value==='string'&&balanceSupportTopics.includes(value as BalanceSupportTopic)
 }

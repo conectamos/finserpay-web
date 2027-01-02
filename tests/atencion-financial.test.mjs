@@ -407,7 +407,7 @@ test("new latest payment during upload blocks obsolete receipt; closed24h and ga
   f.setNow(instant); p.adapter.status = () => ({ canSend: false, cutoverConfirmed: false });
   await assert.rejects(send(analyst, f.id, await f.sendInput({ paymentId: 2 })), { status: 409 });
 });
-for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['additional-revoked','exact'],['primary','buttons'],['additional','digit'],['additional-revoked','buttons'],['primary','typed']]) test('Sara verifies the confirmed extension through '+contact+' WhatsApp ('+mode+')',async t=>{
+for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['additional-revoked','exact'],['primary','buttons'],['additional','digit'],['additional-revoked','buttons'],['primary','typed'],['primary','prior-buttons'],['additional','prior-commitment']]) test('Sara verifies the confirmed extension through '+contact+' WhatsApp ('+mode+')',async t=>{
  const {saraExtensionTurn}=await jiti.import('../lib/atencion-financial-storage.ts')
  const {updateRoutingFunctions,installSaraProfile}=await import('../scripts/movil-ai-mfin/install-collections-live.mjs')
  const {db,database,id,now,pay}=await fixture(t)
@@ -455,6 +455,7 @@ for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['addi
  assert.equal(await run(initial,true),null)
  const doc=await send('100000077',50)
  const offer=await run(doc)
+ assert.match(offer,/Máximo 2 días después del vencimiento/)
  assert.match(offer,/1 día · 3 de octubre de 2026\n2 días · 4 de octubre de 2026$/)
  const persistReply=async(origin,text,seconds)=>{
    const out=randomUUID(),message=randomUUID(),wamid='wamid.'+out
@@ -464,8 +465,9 @@ for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['addi
    return out
  }
  const oldOffer='Tu cuota 1 del crédito FC-77 vence el 2026-10-02. Si puedes comprometerte a pagar el valor indicado, responde con una de estas frases exactas:\nConfirmo prórroga 1 día por 100 el 2026-10-03\nConfirmo prórroga 2 días por 100 el 2026-10-04\nLa prórroga solo queda aprobada cuando recibas la confirmación.'
- const out=await persistReply(doc,mode==='legacy'?oldOffer:offer,45)
- for(const ambiguous of ['sí','2 días','No quiero prórroga','Confirmo prórroga dos días por 100 el 2026-10-04','Confirmo prórroga 3 días por 100 el 2026-10-05']){
+ const priorOffer='Elige el plazo de tu prórroga para la cuota 1 del crédito FC-77.\nValor de la cuota: $100. Vence el 2 de octubre de 2026.\n1 día · 3 de octubre de 2026\n2 días · 4 de octubre de 2026'
+ const out=await persistReply(doc,mode==='legacy'?oldOffer:mode==='prior-buttons'?priorOffer:offer,45)
+ for(const ambiguous of ['sí','Algún pago','2 días','No quiero prórroga','Confirmo prórroga dos días por 100 el 2026-10-04','Confirmo prórroga 3 días por 100 el 2026-10-05']){
    const unconfirmed=await send(ambiguous,11)
    await run(unconfirmed,true)
    assert.equal((await db.query('SELECT * FROM "CreditMoraExceptionRequest"')).rows.length,0,ambiguous)
@@ -474,7 +476,7 @@ for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['addi
  const confirmOneDay=contact==='primary'
  const approvedDate=confirmOneDay?'3 de octubre de 2026':'4 de octubre de 2026'
  const confirmation=confirmOneDay?'Confirmo prórroga 1 día por 100 el 2026-10-03':'Confirmo prórroga 2 días por 100 el 2026-10-04'
- const buttons=['buttons','digit','typed'].includes(mode)
+ const buttons=['buttons','digit','typed','prior-buttons','prior-commitment'].includes(mode)
  let parent=out
  if(buttons){
    const title=confirmOneDay?'PRÓRROGA 1 DÍA':'PRÓRROGA 2 DÍAS'
@@ -483,13 +485,14 @@ for (const [contact,mode] of [['primary','legacy'],['additional','exact'],['addi
    assert.doesNotMatch((await run(wrong,true))??'',/Vas a solicitar una prórroga/)
    await db.query('DELETE FROM "AttentionMessage" WHERE id=$1',[wrong])
    const input=mode==='typed'?day+(day==='1'?' día':' días'):mode==='digit'?day:title
-   const selection=await send(input,32,mode==='buttons'?'wamid.'+out:null)
+   const selection=await send(input,32,['buttons','prior-buttons','prior-commitment'].includes(mode)?'wamid.'+out:null)
    assert.equal((await db.query('SELECT movil_collections_live.extension_button_parent($1,$2,$3,$4::uuid) id',[...Object.values(owner),selection])).rows[0].id,out,'delivered menu belongs to exact conversation and click')
    assert.equal((await db.query('SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid)->>\'intent\' AS intent',[...Object.values(owner),selection])).rows[0].intent,'balance','selection retains current holder and extension permission')
    const prompt=await run(selection,true)
    assert.ok(prompt?.endsWith('¿Confirmas pagar $100 el '+(confirmOneDay?'3':'4')+' de octubre de 2026?'),prompt)
    assert.equal((await db.query('SELECT count(*)::int n FROM "CreditMoraExceptionRequest"')).rows[0].n,0)
-   parent=await persistReply(selection,prompt,26)
+   const priorCommitment='Vas a solicitar una prórroga de 2 días para la cuota 1 del crédito FC-77.\n¿Confirmas pagar $100 el 4 de octubre de 2026?'
+   parent=await persistReply(selection,mode==='prior-commitment'?priorCommitment:prompt,26)
    for(const quote of [null,'wamid.'+out]){
      const wrongConfirmation=await send('CONFIRMAR PRÓRROGA',21,quote)
      await run(wrongConfirmation,true)

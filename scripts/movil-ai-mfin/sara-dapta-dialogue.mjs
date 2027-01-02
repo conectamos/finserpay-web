@@ -342,6 +342,29 @@ const humanImageAdmitBody=replaceExact(resumeAdmitBody,
  `OR row_now.action_kind NOT IN (${list(kinds)}) OR (row_now.action_kind='handoff' AND row_now.reply_text=${quote(imageHandoffCopy)})
    OR (row_now.action_kind='thanks' AND row_now.reply_text=${quote(publicResumeCopies.general.thanks)} AND ${imageReviewedRoute}='reviewed-ack')`)
 const humanImageDialogueBodies=new Map([...resumeDialogueBodies,[admit,humanImageAdmitBody]])
+// Use the same native extension classifier as the financial route. The
+// stage only constrains presentation; it cannot make a protected decision.
+const extensionStageBody=replaceExact(stageBody,
+ `  WHEN ${live}.account_question_topic(raw_arg) IN ('installment-count','credit-list','next-payment','balance') THEN 'credit-summary'
+  WHEN lower(coalesce(raw_arg,''))~'(pr[oó]rrog|aplaz|extensi[oó]n)' THEN 'extension'`,
+ `  WHEN ${live}.natural_extension_request(translate(raw_arg,'ÓÍ','óí')) OR lower(coalesce(raw_arg,''))~'(pr[oó]rrog|aplaz|extensi[oó]n)' THEN 'extension'
+  WHEN ${live}.account_question_topic(raw_arg) IN ('installment-count','credit-list','next-payment','balance','financing-cost') THEN 'credit-summary'`)
+// Preserve complete native offers, commitments, eligibility outcomes and
+// the official cost explanation, even when the inbound is just a document
+// number and the stage had to be recovered from earlier conversation.
+const protectedFinancialPrefixes=[
+ 'Tu prórroga quedó aprobada hasta el ','Ya tienes una prórroga vigente',
+ 'Hay un pago pendiente de revisión. Por ahora no puedo otorgarte otra prórroga.',
+ 'Por ahora no puedo darte otra prórroga.','Aún tienes hasta el ',
+ 'Ya hay una solicitud pendiente o una excepción vigente para tu crédito.',
+ 'No tienes una cuota pendiente a la que pueda aplicarle una prórroga.',
+ 'El plazo máximo para esta cuota era el ','No tengo una prórroga disponible para tu cuota',
+ 'Entiendo tu duda. El total de las cuotas pendientes',
+]
+const extensionPresentationBody=replaceExact(resumePresentationBody,
+ `OR o.text LIKE 'Vas a solicitar una prórroga de %'))`,
+ `OR o.text LIKE 'Vas a solicitar una prórroga de %' OR ${protectedFinancialPrefixes.map(copy=>`o.text LIKE ${quote(copy+'%')}`).join(' OR ')}))`)
+const extensionDialogueBodies=new Map([...humanImageDialogueBodies,[stage+'(text,text,text)',extensionStageBody],[presentation,extensionPresentationBody]])
 
 const materializeBody=`
  BEGIN
@@ -501,7 +524,8 @@ async function verifyHumanImageRouteBoundary(db){
 export async function verifySaraHumanImageDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db)
  await verifyHumanImageRouteBoundary(db)
- return verifyDialogueSchema(db,{access,expectedBodies:humanImageDialogueBodies})
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[stage+'(text,text,text)'])
+ return verifyDialogueSchema(db,{access,expectedBodies:row?.body===extensionStageBody?extensionDialogueBodies:humanImageDialogueBodies})
 }
 
 export async function upgradeSaraHumanImageDialogue(db){
@@ -515,6 +539,27 @@ export async function upgradeSaraHumanImageDialogue(db){
  const name=admit.slice(0,admit.indexOf('('))
  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${humanImageAdmitBody}$dialogue$`)
  return verifySaraHumanImageDialogue(db)
+}
+
+/** Existing V2 authority, with more precise extension and financing-cost
+ * presentation fences. No new tables, grants or financial routes. */
+export async function verifySaraDaptaExtensionStage(db,{access='either'}={}){
+ await verifyResumeContextBoundary(db)
+ await verifyHumanImageRouteBoundary(db)
+ return verifyDialogueSchema(db,{access,expectedBodies:extensionDialogueBodies})
+}
+
+export async function upgradeSaraDaptaExtensionStage(db){
+ const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[stage+'(text,text,text)'])
+ if(row?.body===extensionStageBody)return verifySaraDaptaExtensionStage(db)
+ if(row?.body!==stageBody)throw Error('Sara extension dialogue stage baseline drift')
+ await verifySaraHumanImageDialogue(db)
+ for(const [signature,body] of [[stage+'(text,text,text)',extensionStageBody],[presentation,extensionPresentationBody]]){
+  const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
+  const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ }
+ return verifySaraDaptaExtensionStage(db)
 }
 
 export async function installSaraDaptaDialogue(db){

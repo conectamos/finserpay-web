@@ -84,6 +84,13 @@ function describeCollectionsAccount(item:CreditProjection,topic:Exclude<BalanceS
       return creditStatus(item)+'.'
     case 'device-lock':
       return deviceStatus(item)
+    case 'financing-cost': {
+      if(item.estado==='PAGADO')return 'Entiendo tu duda. Tu crédito ya está pagado y no tienes saldo pendiente.'
+      const explanation='Entiendo tu duda. El total de las cuotas pendientes incluye el costo de la financiación.'
+      const scheduled=`Si continúas pagando las cuotas, el saldo pendiente es de ${cop.format(item.saldoPendiente)}.`
+      const payoff=item.capitalLiquidacion===null?'Por ahora no está disponible el valor para liquidar anticipadamente.':`Si prefieres terminar de pagar hoy, puedes liquidarlo por ${cop.format(item.capitalLiquidacion)}.`
+      return [explanation,scheduled,payoff].join('\n\n')
+    }
     case 'balance': {
       if(item.estado==='PAGADO')return `Tu crédito está pagado. Tu saldo pendiente es de ${cop.format(0)}.`
       const saldo=`${remaining(item.cuotasPendientes)} por un total de ${cop.format(item.saldoPendiente)}.`
@@ -105,6 +112,7 @@ export function collectionsAccountSummary(records:CreditProjection[],contact:Con
     if(records.length!==1)return 'Tienes varios créditos. ¿En cuál quieres simular el abono?'
     return describeHypotheticalPayment(records[0])
   }
+  if(topic==='financing-cost'&&records.length!==1)return 'Entiendo tu duda. El total de las cuotas incluye el costo de la financiación. Tienes varios créditos, ¿cuál quieres revisar?'
   if(topic==='payment-history'){
     // Only dates and values, including when the same holder has several credits.
     const entries:{fecha:string;valor:number}[]=[]

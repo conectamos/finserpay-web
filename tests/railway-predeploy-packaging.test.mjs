@@ -155,6 +155,10 @@ test("Sara's image handoff and CRM queue are packaged", () => {
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-image-handoff.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-image-handoff-queue.mjs"), true);
   assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-credit-read-planner.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-extension-request-language.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-identity-continuity.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-financing-context.mjs"), true);
+  assert.equal(runnerPackagesFile(dockerfile, "scripts/movil-ai-mfin/sara-terminal-credit-denial.mjs"), true);
   const predeploy = readFileSync(new URL("scripts/railway-predeploy.mjs", root), "utf8");
   assert.ok(predeploy.indexOf("FINSER_SARA_IMAGE_HANDOFF_RELEASE_COMMIT") < predeploy.indexOf("FINSER_SARA_CONTEXTUAL_ABONO_RELEASE_COMMIT"));
   assert.match(predeploy, /imageHandoffCommit===process\.env\.RAILWAY_GIT_COMMIT_SHA/);

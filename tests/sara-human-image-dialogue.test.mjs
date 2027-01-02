@@ -9,7 +9,8 @@ import {upgradeSaraHypotheticalPayment} from '../scripts/movil-ai-mfin/sara-hypo
 import {upgradeSaraResumeContext} from '../scripts/movil-ai-mfin/sara-resume-context.mjs'
 import {upgradeSaraImageHandoff,verifySaraImageHandoff,upgradeSaraImageCourtesy,verifySaraImageCourtesy,upgradeSaraConversationState,verifySaraConversationState} from '../scripts/movil-ai-mfin/sara-image-handoff.mjs'
 import {upgradeSaraImageHandoffQueue} from '../scripts/movil-ai-mfin/sara-image-handoff-queue.mjs'
-import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,verifySaraResumeDialogue,upgradeSaraResumeDialogue,upgradeSaraHumanImageDialogue,verifySaraHumanImageDialogue} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
+import {upgradeSaraExtensionRequestLanguage} from '../scripts/movil-ai-mfin/sara-extension-request-language.mjs'
+import {installSaraDaptaDialogue,grantSaraDaptaDialogueRuntime,verifySaraDaptaDialogue,verifySaraResumeDialogue,upgradeSaraResumeDialogue,upgradeSaraHumanImageDialogue,verifySaraHumanImageDialogue,upgradeSaraDaptaExtensionStage,verifySaraDaptaExtensionStage} from '../scripts/movil-ai-mfin/sara-dapta-dialogue.mjs'
 
 const sourcePath=new URL('./atencion-sara-hypothetical-payment.test.mjs',import.meta.url).href
 const hooks=registerHooks({load(location,options,next){
@@ -25,6 +26,7 @@ const jiti=createJiti(import.meta.url,{alias:{'@':fileURLToPath(new URL('..',imp
 const {createSaraDaptaDialogueModel,saraDaptaDialogueCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-dialogue-model.ts')
 const {saraImageHandoff}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const {saraDaptaContextCandidate}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-dapta-context-model.ts')
+const {saraExtensionOffer}=await jiti.import('../lib/integraciones/movil-ai/collections-live/sara-extension-copy.ts')
 const copies=JSON.parse(readFileSync(new URL('../lib/integraciones/movil-ai/collections-live/sara-resume-context-copies.json',import.meta.url),'utf8'))
 const args=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]
 const line='1162059967000416',endpoint='https://api.dapta.ai/api/7496b9a3ee788b2c/finser-pay-motor-conversacional-movil-ai-produccion'
@@ -237,5 +239,78 @@ test('human closure and pending image complements do not reopen AI, while a new 
   assert.equal(await f.spend(),budget+10)
   assert.equal((await f.candidate(newRequest)).action_kind,'request-document')
   assert.deepEqual(await f.protectedCounts(),protectedBefore)
+ }finally{await f.db.close()}
+})
+
+test('natural installment extension reaches the native financial stage and keeps its exact offer and official cost explanation',{timeout:300000},async()=>{
+ const f=await contextFixture()
+ try{
+  await f.db.exec(`ALTER TABLE public."AttentionConversation" ADD COLUMN "closedAt" timestamptz;
+   ALTER TABLE public."AttentionConversation" ADD COLUMN "assigneeName" text;`)
+  await install(f)
+  await f.q('BEGIN')
+  await upgradeSaraHypotheticalPayment(f.db);await upgradeSaraResumeContext(f.db)
+  await installSaraDaptaDialogue(f.db);await grantSaraDaptaDialogueRuntime(f.db);await upgradeSaraResumeDialogue(f.db)
+  await upgradeSaraImageHandoff(f.db);await upgradeSaraImageHandoffQueue(f.db);await upgradeSaraHumanImageDialogue(f.db)
+  await upgradeSaraImageCourtesy(f.db);await upgradeSaraConversationState(f.db)
+  await upgradeSaraExtensionRequestLanguage(f.db)
+  const grants=()=>f.q(`SELECT p.oid::regprocedure::text AS signature FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname LIKE 'movil_%' AND has_schema_privilege('movil_collections_live_worker',n.oid,'USAGE')
+     AND has_function_privilege('movil_collections_live_worker',p.oid,'EXECUTE') ORDER BY 1`)
+  const priorGrants=await grants()
+  await upgradeSaraDaptaExtensionStage(f.db);await upgradeSaraDaptaExtensionStage(f.db)
+  await f.q('COMMIT')
+  await verifySaraDaptaExtensionStage(f.db,{access:'active'})
+  await verifySaraHumanImageDialogue(f.db,{access:'active'})
+  await verifySaraDaptaDialogue(f.db,{access:'active'})
+  assert.deepEqual(await grants(),priorGrants)
+  await f.q("SELECT set_config('finser.sara_dialogue_mode','v2',false)")
+  await f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
+  const natural='Sara es que necesitaba hasta el 5 para poder pagar la cuota del teléfono ya que me toca mañana y me pagan el 5'
+  const stage=async raw=>(await f.q("SELECT movil_collections_model.dialogue_stage('balance','',$1) AS value",[raw]))[0].value
+  assert.equal(await stage(natural),'extension')
+  assert.notEqual(await stage('Pagué la cuota el 5'),'extension')
+  const chat=await f.chat(),document='900850141',due=new Date(Date.now()+14*86400000).toISOString().slice(0,10)
+  await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
+    "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza")
+    VALUES(972,'LAB-DIALOGUE-EXTENSION','ACTIVO',300000,100000,3,'QUINCENAL',$1,$1,$2,$3,'CC','1980-01-01',240000,45000,15000)`,[due,chat.contact.slice(2),document])
+  const before=await f.protectedCounts(),budget=await f.spend()
+  const first=await chat.input('Mi crédito'),prompt=await f.candidate(first)
+  assert.equal(prompt?.action_kind,'request-document')
+  await f.send(first,prompt.action_kind,prompt.reply_text)
+  const identity=await chat.input(document),initial=await f.bundle(identity)
+  assert.ok(initial?.nativeDigest)
+  await f.send(identity,'balance','Te quedan 3 cuotas pendientes.',initial.nativeDigest)
+
+  async function presentExact(request,canonical,intent,expectedStage){
+   const id=await chat.input(request),row=await f.candidate(id),bundle=await f.bundle(id)
+   assert.equal(row?.action_kind,'balance')
+   assert.ok(bundle?.nativeDigest)
+   const [admitted]=await f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_admit($1,$2,$3,$4,$5,100)',[...args,id,row.conversation_version])
+   assert.equal(admitted?.native?.stage,expectedStage)
+   assert.doesNotMatch(JSON.stringify(admitted.messages),/900850141|LAB-DIALOGUE-EXTENSION|100000|2027-01-04/)
+   const [settled]=await f.worker('SELECT movil_collections_live.sara_dapta_dialogue_settle($1,$2,$3,$4,$5,$6,$7) AS ok',[...args,admitted.reservation_ref,intent,'Con gusto te ayudo.',null])
+   assert.equal(settled.ok,true)
+   const [out]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+    [...args,id,row.conversation_version,'EXTENSION-DIALOGUE-'+id,'e'.repeat(64),'balance',canonical,bundle.nativeDigest,null])
+   assert.equal(out?.result,'reserved')
+   const rendered=await f.worker('SELECT * FROM movil_collections_live.sara_dapta_dialogue_presentation($1,$2,$3,$4,$5)',[...args,out.outbox_id,out.lease_token])
+   assert.deepEqual(rendered,[{text:canonical}])
+   const [saved]=await f.q('SELECT text,"presentationText" FROM public."AttentionMetaOutbox" WHERE id=$1',[out.outbox_id])
+   assert.equal(saved.text,canonical);assert.equal(saved.presentationText,null)
+   assert.equal((await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,out.outbox_id,out.lease_token]))[0].ok,true)
+   const receipt='wamid.extension-dialogue.'+id
+   assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,receipt]))[0].state,'accepted')
+   const [message]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
+   await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[message.id])
+  }
+  const offer=saraExtensionOffer(1,'LAB-DIALOGUE-EXTENSION','2027-01-02',[{days:1,expiresOn:'2027-01-03',promiseAmount:100000},{days:2,expiresOn:'2027-01-04',promiseAmount:100000}])
+  await presentExact(natural,offer,'extension','extension')
+  // Presentation cannot add conversational filler to this canonical financial
+  // explanation even when the provider's stage is ordinary credit-summary.
+  const cost='Entiendo tu duda. El total de las cuotas pendientes incluye el costo de la financiación. El saldo de cuotas es $300.000.'
+  await presentExact('Cuántas cuotas debo',cost,'credit-summary','credit-summary')
+  assert.equal(await f.spend(),budget+20)
+  assert.deepEqual(await f.protectedCounts(),before)
  }finally{await f.db.close()}
 })
