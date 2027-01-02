@@ -52,7 +52,7 @@ async function installCurrent(f){
  await f.q("SELECT set_config('finser.sara_dialogue_mode','v3',false)")
 }
 
-test('Dapta V3 steers conversational intents into verified native FINSER queries without crossing identity or action gates',{timeout:600000},async t=>{
+test('Dapta V3 steers conversational intents into verified native FINSER queries without crossing identity or action gates',{timeout:900000},async t=>{
  const f=await contextFixture()
  try{
   await f.db.exec(`ALTER TABLE public."Credito" ADD COLUMN IF NOT EXISTS "clientePrimerNombre" text, ADD COLUMN IF NOT EXISTS "clienteNombre" text;
@@ -67,16 +67,21 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
   const renew=()=>f.worker('SELECT * FROM movil_collections_live.resident_admit($1)',[owner.scopeRef])
   const due=new Date(Date.now()+86400000).toISOString().slice(0,10)
   const primary=await f.chat(),alternate=await f.chat(),stranger=await f.chat(),other=await f.chat(),burst=await f.chat(),rapid=await f.chat(),rapidAlternative=await f.chat()
-  const burstDocument='900856323',rapidDocument='900856324'
+  const reviewMain=await f.chat(),reviewAlternate=await f.chat(),reviewBudget=await f.chat(),receiptMain=await f.chat(),receiptAlternate=await f.chat()
+  const burstDocument='900856323',rapidDocument='900856324',reviewDocument='900856325',budgetDocument='900856326',receiptDocument='900856327'
   await f.q(`INSERT INTO public."Credito"(id,folio,estado,"montoCredito","valorCuota","plazoMeses","frecuenciaPago","fechaPrimerPago","fechaProximoPago",
     "clienteTelefono","clienteDocumento","clienteTipoDocumento","clienteFechaNacimiento","saldoBaseFinanciado","valorInteres","valorFianza","bloqueoMora","bloqueoRobo","clientePrimerNombre","clienteNombre")
     VALUES(991,'LAB-DAPTA-FIRST-PRIVATE','ACTIVO',400000,100000,4,'QUINCENAL',$1,$1,$2,$3,'CC','1980-01-01',400000,0,0,false,false,$4,$4),
           (992,'LAB-OTHER-PRIVATE','ACTIVO',900000,300000,3,'QUINCENAL',$1,$1,$5,$6,'CC','1975-01-01',900000,0,0,false,false,'OtroFicticio','OtroFicticio'),
           (993,'LAB-BURST-PRIVATE','ACTIVO',300000,100000,3,'QUINCENAL',$1,$1,$7,$8,'CC','1983-01-01',300000,0,0,false,false,'BurstFicticio','BurstFicticio'),
-          (994,'LAB-RAPID-PRIVATE','ACTIVO',400000,100000,4,'QUINCENAL',$1,$1,$9,$10,'CC','1984-01-01',400000,0,0,false,false,'RapidFicticio','RapidFicticio')`,[due,primary.contact.slice(2),document,holderName,other.contact.slice(2),otherDocument,burst.contact.slice(2),burstDocument,rapid.contact.slice(2),rapidDocument])
+          (994,'LAB-RAPID-PRIVATE','ACTIVO',400000,100000,4,'QUINCENAL',$1,$1,$9,$10,'CC','1984-01-01',400000,0,0,false,false,'RapidFicticio','RapidFicticio'),
+          (995,'LAB-REVIEW-PRIVATE','ACTIVO',280000,70000,4,'QUINCENAL',$1,$1,$11,$12,'CC','1985-01-01',280000,0,0,false,false,'ReviewFicticio','ReviewFicticio'),
+          (996,'LAB-BUDGET-PRIVATE','ACTIVO',440000,110000,4,'QUINCENAL',$1,$1,$13,$14,'CC','1986-01-01',440000,0,0,false,false,'BudgetFicticio','BudgetFicticio'),
+          (997,'LAB-RECEIPT-PRIVATE','ACTIVO',400000,100000,4,'QUINCENAL',$1,$1,$15,$16,'CC','1987-01-01',400000,0,0,false,false,'ReceiptFicticio','ReceiptFicticio')`,[due,primary.contact.slice(2),document,holderName,other.contact.slice(2),otherDocument,burst.contact.slice(2),burstDocument,rapid.contact.slice(2),rapidDocument,reviewMain.contact.slice(2),reviewDocument,reviewBudget.contact.slice(2),budgetDocument,receiptMain.contact.slice(2),receiptDocument])
   const paidAt=new Date(Date.now()-2*86400000).toISOString().slice(0,10)
   await f.q(`INSERT INTO public."CreditoAbono"(id,"creditoId",valor,"fechaAbono",estado,"fechaEfectivaPagoVerificada","updatedAt")
-    VALUES(10991,991,40000,$1,'ACTIVO',true,clock_timestamp())`,[paidAt])
+    VALUES(10991,991,40000,$1,'ACTIVO',true,clock_timestamp()),
+          (10997,997,40000,clock_timestamp() AT TIME ZONE 'UTC','ACTIVO',true,clock_timestamp())`,[paidAt])
   const before=(await f.protectedCounts())[0],calls=[]
   const captured=(body,intent)=>{
    assert.equal(body.version,3);assert.equal(body.actor,'sara')
@@ -85,18 +90,18 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
    for(const message of body.messages){
     assert.deepEqual(Object.keys(message).sort(),['role','text'])
     assert.doesNotMatch(message.text,/[0-9@<>]|https?:|www\./i)
-    assert.doesNotMatch(message.text,/mar[íi]aficticia|otroficticio|burstficticio|rapidficticio|lab-dapta-first-private/i)
+    assert.doesNotMatch(message.text,/mar[íi]aficticia|otroficticio|burstficticio|rapidficticio|reviewficticio|budgetficticio|receiptficticio|lab-dapta-first-private/i)
     assert.ok(message.text.length<=240)
    }
    assert.ok(Buffer.byteLength(JSON.stringify(body.messages),'utf8')<=1500)
    calls.push({intent,body})
   }
-  function model(intent,{lead=null,closing=null,fetchImpl}={}){
-   return createSaraDaptaDialogueModel({enabled:true,protocolVersion:3,flowUrl,dailyCredits:1000,query:(_op,sql,params)=>f.worker(sql,params),
+  function model(intent,{lead=null,closing=null,fetchImpl,dailyCredits=1000,timeoutMs,report}={}){
+   return createSaraDaptaDialogueModel({enabled:true,protocolVersion:3,flowUrl,dailyCredits,timeoutMs,report,query:(_op,sql,params)=>f.worker(sql,params),
     fetchImpl:async(url,init)=>{
      assert.equal(url,endpoint)
      captured(JSON.parse(JSON.parse(init.body).payload),intent)
-     if(fetchImpl)return fetchImpl()
+     if(fetchImpl)return fetchImpl(url,init)
      return response(intent,lead,closing)
     }})
   }
@@ -141,6 +146,23 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
    await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[sent.id])
    return rendered.text
   }
+  async function sendReportedProof(inbound,expectedCopy){
+   await renew()
+   const row=await f.candidate(inbound)
+   assert.equal(row?.action_kind,'balance')
+   assert.equal(row.reply_text,'Consultar recibo reciente del pago informado.')
+   const [out]=await f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+    [...args,inbound,row.conversation_version,'DAPTA-REPORTED-PROOF-'+inbound,'e'.repeat(64),'clarification',expectedCopy,null,null])
+   assert.equal(out?.result,'reserved','the exact no-document reply can use the ordinary clarification outbox')
+   assert.equal((await f.worker('SELECT movil_collections_live.start_send($1,$2,$3,$4,$5) AS ok',[...args,out.outbox_id,out.lease_token]))[0].ok,true)
+   const wamid='wamid.reported-proof.'+inbound
+   assert.equal((await f.worker('SELECT movil_collections_live.finish_send($1,$2,$3,$4,$5,$6,false) AS state',[...args,out.outbox_id,out.lease_token,wamid]))[0].state,'accepted')
+   const [record]=await f.q(`UPDATE public."AttentionMetaOutbox" SET status='delivered',"deliveryAt"=clock_timestamp() WHERE id=$1 RETURNING "messageId" AS id`,[out.outbox_id])
+   await f.q(`UPDATE public."AttentionMessage" SET "deliveryStatus"='delivered' WHERE id=$1`,[record.id])
+   const [sent]=await f.q('SELECT text FROM public."AttentionMessage" WHERE id=$1',[record.id])
+   assert.equal(sent.text,expectedCopy)
+   return wamid
+  }
   async function officialReply(inbound,bundle){
    const source=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:async()=>bundle},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,7)})
    const verified=await source.read(owner,inbound,'DAPTA-FIRST-E2E-QUERY')
@@ -161,6 +183,38 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
    assert.match(bundle?.nativeDigest??'',/^[a-f0-9]{64}$/)
    if(send)await officialReply(request.inbound,bundle)
    return {...request,bundle}
+  }
+  let moraReady=false
+  async function extensionOfferFor(inbound,bundle){
+   if(!moraReady){
+    await f.db.exec(`ALTER TABLE public."Usuario" ADD COLUMN IF NOT EXISTS usuario text,ADD COLUMN IF NOT EXISTS "claveHash" text;
+      ALTER TABLE public."CreditoAbono" ADD COLUMN IF NOT EXISTS "createdAt" timestamp,ADD COLUMN IF NOT EXISTS "metodoPago" text,ADD COLUMN IF NOT EXISTS observacion text;
+      CREATE TABLE public."AttentionRequest"("actorKey" text,"requestId" uuid,fingerprint text,"resultId" uuid,PRIMARY KEY("actorKey","requestId"));
+      INSERT INTO public."Aliado" VALUES(42,true,'FINSERPAY'); INSERT INTO public."Sede" VALUES(42,42,true);
+      INSERT INTO public."Rol"(nombre) VALUES('SYSTEM_SARA_EXTENSION');
+      INSERT INTO public."Usuario"(nombre,activo,"rolId","sedeId",usuario,"claveHash")
+        SELECT 'Sara · MOVIL AI',false,id,42,'svc_sara_prorroga','!NO_LOGIN!' FROM public."Rol" WHERE nombre='SYSTEM_SARA_EXTENSION';`)
+    await installMoraExceptionRequestSchema(f.db);await installAnalystMoraSchema(f.db)
+    moraReady=true
+   }
+   const database={async $transaction(fn){
+    await f.q('BEGIN')
+    try{const result=await fn({$queryRawUnsafe:(sql,...params)=>f.q(sql,params)});await f.q('COMMIT');return result}
+    catch(error){await f.q('ROLLBACK');throw error}
+   }}
+   const holder=createVerifiedHolderCreditSource({enabled:true,birthyearEnabled:true,reader:{read:async()=>bundle},canonical:officialCreditPlanPorts,referenceKey:Buffer.alloc(32,7)})
+   const verified=await holder.read(owner,inbound,'DAPTA-FIRST-EXTENSION-ELIGIBILITY')
+   assert.equal(verified.status,'ready')
+   const session=holder.extensionSessionFor(verified)
+   assert.equal((verified.contactAccess==='session'),session!==undefined)
+   await renew()
+   const extensionOffer=await saraExtensionTurn(database,owner,inbound,true,()=>new Date(due+'T17:00:00.000Z'),async()=>assert.fail('Model supplied no confirmed commitment'),session)
+   assert.match(extensionOffer??'',/1 día · /)
+   assert.match(extensionOffer??'',/2 días · /)
+   assert.equal((await f.q('SELECT count(*)::int AS count FROM "CreditMoraExceptionRequest"'))[0].count,0)
+   await f.send(inbound,'balance',extensionOffer,bundle.nativeDigest)
+   assert.equal((await f.protectedCounts())[0].grants,before.grants)
+   assert.equal((await f.protectedCounts())[0].payments,before.payments)
   }
 
   await t.test('an unknown WhatsApp cannot receive financial data; explicit document and year controls stay local',async()=>{
@@ -254,27 +308,7 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
    const request=await financial(primary,'Me pueden esperar al lunes para hacer el pago','extension',null,{send:false})
    assert.equal(request.bundle.supportTopic??null,null)
    assert.deepEqual(request.bundle.credits.map(c=>c.id),[991])
-   await f.db.exec(`ALTER TABLE public."Usuario" ADD COLUMN IF NOT EXISTS usuario text,ADD COLUMN IF NOT EXISTS "claveHash" text;
-     ALTER TABLE public."CreditoAbono" ADD COLUMN IF NOT EXISTS "createdAt" timestamp,ADD COLUMN IF NOT EXISTS "metodoPago" text,ADD COLUMN IF NOT EXISTS observacion text;
-     CREATE TABLE public."AttentionRequest"("actorKey" text,"requestId" uuid,fingerprint text,"resultId" uuid,PRIMARY KEY("actorKey","requestId"));
-     INSERT INTO public."Aliado" VALUES(42,true,'FINSERPAY'); INSERT INTO public."Sede" VALUES(42,42,true);
-     INSERT INTO public."Rol"(nombre) VALUES('SYSTEM_SARA_EXTENSION');
-     INSERT INTO public."Usuario"(nombre,activo,"rolId","sedeId",usuario,"claveHash")
-       SELECT 'Sara · MOVIL AI',false,id,42,'svc_sara_prorroga','!NO_LOGIN!' FROM public."Rol" WHERE nombre='SYSTEM_SARA_EXTENSION';`)
-   await installMoraExceptionRequestSchema(f.db);await installAnalystMoraSchema(f.db)
-   const database={async $transaction(fn){
-    await f.q('BEGIN')
-    try{const result=await fn({$queryRawUnsafe:(sql,...params)=>f.q(sql,params)});await f.q('COMMIT');return result}
-    catch(error){await f.q('ROLLBACK');throw error}
-   }}
-   await renew()
-   const extensionOffer=await saraExtensionTurn(database,owner,request.inbound,true,()=>new Date(due+'T17:00:00.000Z'),async()=>assert.fail('Model supplied no confirmed commitment'))
-   assert.match(extensionOffer??'',/1 día · /)
-   assert.match(extensionOffer??'',/2 días · /)
-   assert.equal((await f.q('SELECT count(*)::int AS count FROM "CreditMoraExceptionRequest"'))[0].count,0)
-   await f.send(request.inbound,'balance',extensionOffer,request.bundle.nativeDigest)
-   assert.equal((await f.protectedCounts())[0].grants,before.grants)
-   assert.equal((await f.protectedCounts())[0].payments,before.payments)
+   await extensionOfferFor(request.inbound,request.bundle)
   })
 
   await t.test('a model-only extension remembers the pending document through a burst of free-text and punctuation follow-ups',async()=>{
@@ -321,6 +355,228 @@ test('Dapta V3 steers conversational intents into verified native FINSER queries
     }
    }
    assert.equal((await f.protectedCounts())[0].grants,before.grants)
+  })
+
+  await t.test('review-payment screenshot distinguishes the next installment from a reported or already applied payment',async()=>{
+   const proofRequest='Gracias por avisarme. Por favor, envíame el comprobante de pago para que podamos revisarlo.'
+   const greet=await ask(reviewMain,'Hoa buenas tardes','greeting',{lead:'Hola, qué gusto saludarte.'})
+   assert.equal(greet.candidate?.action_kind,'greeting')
+   assert.match(await sendPresented(greet),/Hola, qué gusto saludarte\./)
+   const timeoutStages=[],callsBeforeTimeout=calls.length
+   await renew()
+   const timed=await reviewAlternate.input('Hoa buenas tardes'),timedRow=await f.candidate(timed)
+   assert.ok(timedRow)
+   assert.equal(await model('greeting',{timeoutMs:20,report:stage=>timeoutStages.push(stage),fetchImpl:(_url,init)=>new Promise((_,reject)=>{
+    init.signal.addEventListener('abort',()=>reject(new Error('synthetic provider deadline')),{once:true})
+   })}).prepare(owner,timedRow),false)
+   assert.equal(calls.length,callsBeforeTimeout+1)
+   assert.ok(timeoutStages.includes('dialogue-provider-unavailable'))
+   assert.equal(await f.bundle(timed),null)
+   const fallback=await f.candidate(timed)
+   await f.send(timed,fallback.action_kind,fallback.reply_text)
+
+   for(const [chat,isPrimary] of [[reviewMain,true],[reviewAlternate,false]]){
+    await renew()
+    const selected=await chat.input('Revisar un pago'),row=await control(selected,'payment-status')
+    assert.equal(row?.action_kind,'request-document')
+    assert.equal(await f.bundle(selected),null)
+    const promptWamid=await f.send(selected,'request-document',row.reply_text)
+    let latest=await chat.input(reviewDocument,promptWamid)
+    await control(latest)
+    if(!isPrimary){
+     assert.equal(await f.bundle(latest),null,'the alternate document does not establish identity')
+     assert.equal(await f.advance(latest),'offer')
+     const consent=await f.send(latest,'clarification',birthYearCopy.offer)
+     const click=await chat.input('VALIDAR IDENTIDAD',consent)
+     await control(click)
+     assert.equal(await f.advance(click),'ask-year')
+     const yearPrompt=await f.send(click,'clarification',readSessionPrompt)
+     latest=await chat.input('1985',yearPrompt)
+     await control(latest)
+     assert.equal(await f.advance(latest),'verified')
+    }
+    const bundle=await f.bundle(latest)
+    assert.equal(bundle?.intent,'balance')
+    assert.equal(bundle?.supportTopic,'next-payment','bare review command is the upcoming installment, not proof validation')
+    assert.deepEqual(bundle?.credits.map(c=>c.id),[995])
+    if(!isPrimary)assert.ok(bundle.holderYearSessionRef)
+    const answer=await officialReply(latest,bundle)
+    assert.match(answer,/Tu próxima cuota es de \$\s?70\.000 y vence el /)
+    assert.doesNotMatch(answer,/fecha y (el )?valor|env[ií]ame el comprobante/i)
+
+    await renew()
+    const paid=await chat.input('Ya pagué'),paidRow=await control(paid,'receipt')
+    assert.equal(paidRow?.action_kind,'balance')
+    assert.equal(paidRow.reply_text,'Consultar recibo reciente del pago informado.')
+    const reportedPayment=await f.bundle(paid)
+    if(isPrimary){
+     assert.equal(reportedPayment?.intent,'receipt')
+     assert.equal(reportedPayment.reportedPayment,true)
+     assert.deepEqual(reportedPayment.credits.map(c=>c.id),[995])
+     assert.equal(reportedPayment.credits[0].abonos.length,0)
+    }else assert.equal(reportedPayment,null,'an authenticated alternate cannot access the receipt')
+    await sendReportedProof(paid,proofRequest)
+
+    await renew()
+    const validation=await chat.input('Validar el pago'),validationRow=await f.candidate(validation)
+    assert.ok(validationRow)
+    await model('payment-status').prepare(owner,validationRow)
+    const validated=await f.bundle(validation)
+    assert.equal(validated?.intent,'balance')
+    assert.equal(validated?.supportTopic,'payment-status','explicit proof validation remains the payment-state query')
+    assert.deepEqual(validated?.credits.map(c=>c.id),[995])
+    await officialReply(validation,validated)
+   }
+
+   const noDocument=await f.chat(),reported=await noDocument.input('Ya pagué')
+   const reportRow=await control(reported,'credit-summary')
+   assert.equal(reportRow?.action_kind,'balance')
+   assert.equal(reportRow?.reply_text,'Consultar recibo reciente del pago informado.')
+   assert.equal(await f.bundle(reported),null)
+   await sendReportedProof(reported,proofRequest)
+   const receivedProof=await noDocument.input('Comprobante de pago')
+   await f.q('UPDATE public."AttentionMessage" SET attachment=$1::jsonb WHERE id=$2',[JSON.stringify({kind:'image',mediaId:'123456789003',mimeType:'image/jpeg',sha256:Buffer.alloc(32,9).toString('base64')}),receivedProof])
+   const handoff=await control(receivedProof,'payment-status')
+   assert.equal(handoff?.action_kind,'handoff')
+   assert.equal(handoff.reply_text,saraImageHandoff)
+   assert.equal(await f.bundle(receivedProof),null)
+   await f.send(receivedProof,'handoff',handoff.reply_text)
+   const [handedOff]=await f.q('SELECT mode FROM public."AttentionConversation" WHERE id=$1',[noDocument.conversation])
+   assert.equal(handedOff.mode,'human_requested')
+   await renew()
+   assert.ok(await f.spend()>=10)
+   const budgetStages=[],callsBeforeBudget=calls.length
+   const capped=await reviewBudget.input('¿Cuándo tengo que pagar mi próxima cuota?'),cappedRow=await f.candidate(capped)
+   assert.ok(cappedRow)
+   assert.equal(await model('next-payment',{dailyCredits:10,report:stage=>budgetStages.push(stage)}).prepare(owner,cappedRow),false)
+   assert.equal(calls.length,callsBeforeBudget,'the exhausted budget cannot initiate another provider call')
+   assert.ok(budgetStages.includes('dialogue-admission-empty'))
+   const cappedFallback=await f.candidate(capped)
+   assert.equal(cappedFallback?.action_kind,'request-document')
+   const cappedPrompt=await f.send(capped,'request-document',cappedFallback.reply_text)
+   const cappedCc=await reviewBudget.input(budgetDocument,cappedPrompt)
+   await control(cappedCc)
+   const budgetBundle=await f.bundle(cappedCc)
+   assert.equal(budgetBundle?.supportTopic,'next-payment')
+   assert.deepEqual(budgetBundle?.credits.map(c=>c.id),[996])
+   assert.match(await officialReply(cappedCc,budgetBundle),/Tu próxima cuota es de \$\s?110\.000 y vence el /)
+   const repeated=await reviewBudget.input('Revisar un pago'),repeatedRow=await f.candidate(repeated)
+   assert.ok(repeatedRow)
+   assert.equal(await model('payment-status',{dailyCredits:10}).prepare(owner,repeatedRow),false)
+   assert.equal(calls.length,callsBeforeBudget)
+   const repeatedBundle=await f.bundle(repeated)
+   assert.equal(repeatedBundle?.supportTopic,'next-payment')
+   assert.deepEqual(repeatedBundle?.credits.map(c=>c.id),[996])
+   assert.equal((await f.protectedCounts())[0].grants,before.grants)
+  })
+
+  await t.test('authenticated extension screenshot retains the balance identity across mistyped request and consecutive courtesy fragments',async()=>{
+   for(const unavailable of [false,true]){
+    const chat=await f.chat(),initial=await ask(chat,'Quiero conocer mi saldo','credit-summary')
+    assert.equal(initial.candidate?.action_kind,'request-document')
+    const documentPrompt=await f.send(initial.inbound,'request-document',initial.candidate.reply_text)
+    const supplied=await chat.input(reviewDocument,documentPrompt)
+    await control(supplied)
+    assert.equal(await f.bundle(supplied),null)
+    assert.equal(await f.advance(supplied),'offer')
+    const offer=await f.send(supplied,'clarification',birthYearCopy.offer)
+    const click=await chat.input('VALIDAR IDENTIDAD',offer)
+    await control(click)
+    assert.equal(await f.advance(click),'ask-year')
+    const yearPrompt=await f.send(click,'clarification',readSessionPrompt)
+    const year=await chat.input('1985',yearPrompt)
+    await control(year)
+    assert.equal(await f.advance(year),'verified')
+    const currentCredit=await f.bundle(year)
+    assert.equal(currentCredit?.supportTopic,'balance')
+    assert.deepEqual(currentCredit?.credits.map(c=>c.id),[995])
+    assert.ok(currentCredit.holderYearSessionRef)
+    await officialReply(year,currentCredit)
+
+    await renew()
+    const request=await chat.input('Nesecito una prologa'),fragment=await chat.input('Xfa'),latest=await chat.input('Por favor')
+    assert.equal(await f.candidate(request),undefined)
+    assert.equal(await f.bundle(request),null)
+    assert.equal(await f.candidate(fragment),undefined)
+    assert.equal(await f.bundle(fragment),null)
+    const candidate=await f.candidate(latest)
+    assert.ok(candidate)
+    assert.equal(candidate.action_kind,'balance','the exact latest courtesy resumes the unresolved extension even before Dapta responds')
+    const previousCalls=calls.length,stages=[]
+    const settled=await model('extension',{report:stage=>stages.push(stage),...(unavailable?{fetchImpl:async()=>new Response('',{status:503})}:{})}).prepare(owner,candidate)
+    assert.equal(calls.length,previousCalls+1,'Dapta still interprets ordinary contextual free text')
+    if(unavailable){
+     assert.equal(settled,false)
+     assert.ok(stages.includes('dialogue-provider-unavailable'))
+    }else{
+     assert.equal(settled,true)
+     assert.equal((await f.q('SELECT intent FROM movil_collections_model.dialogue_attempt WHERE inbound_id=$1',[latest]))[0].intent,'extension')
+    }
+    const native=await f.candidate(latest)
+    assert.equal(native.action_kind,'balance')
+    const eligibility=await f.bundle(latest)
+    assert.equal(eligibility?.intent,'balance')
+    assert.equal(eligibility?.supportTopic??null,null)
+    assert.deepEqual(eligibility?.credits.map(c=>c.id),[995])
+    assert.equal(eligibility.holderYearSessionRef,currentCredit.holderYearSessionRef,'the existing 60-day session is retained without another document challenge')
+    await extensionOfferFor(latest,eligibility)
+   }
+  })
+
+  await t.test('reported payment aliases use only a principal singular receipt and preserve an existing legacy receipt job',async()=>{
+   const nativeMarker='Consultar recibo reciente del pago informado.'
+   const proofCopy='Gracias por avisarme. Por favor, envíame el comprobante de pago para que podamos revisarlo.'
+   const documentCaption='Comprobante del pago registrado en FINSER PAY.'
+   let latest,receiptBundle
+   for(const text of ['Ya pagué','Ya realicé el pago','Estoy al día','Pagué']){
+    await renew()
+    latest=await receiptMain.input(text)
+    const candidate=await control(latest,'payment-status')
+    assert.equal(candidate?.action_kind,'balance')
+    assert.equal(candidate.reply_text,nativeMarker)
+    receiptBundle=await f.bundle(latest)
+    assert.equal(receiptBundle?.intent,'receipt','a unique registered primary can securely identify the receipt without an earlier chat document')
+    assert.equal(receiptBundle.reportedPayment,true)
+    assert.equal(receiptBundle.receiptLimit,undefined)
+    assert.equal(receiptBundle.holderYearSessionRef,undefined)
+    assert.deepEqual(receiptBundle.credits.map(c=>c.id),[997])
+    assert.equal(receiptBundle.credits[0].abonos.at(-1).id,10997)
+   }
+   const reserveDocument=(inbound,version,digest,caption=documentCaption)=>f.worker('SELECT * FROM movil_collections_live.reserve($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+    [...args,inbound,version,'REPORTED-DOCUMENT-'+inbound,'e'.repeat(64),'document',caption,digest,'f'.repeat(64)])
+   assert.deepEqual(await reserveDocument(latest,receiptBundle.version,receiptBundle.nativeDigest,'Tus últimos recibos de pago registrados en FINSER PAY.'),[])
+   const [authorized]=await reserveDocument(latest,receiptBundle.version,receiptBundle.nativeDigest)
+   assert.equal(authorized?.result,'reserved','only the receipt copy bound to the official primary digest is reserved')
+
+   const initial=await ask(receiptAlternate,'Quiero conocer mi saldo','credit-summary')
+   const promptWamid=await f.send(initial.inbound,'request-document',initial.candidate.reply_text)
+   const supplied=await receiptAlternate.input(receiptDocument,promptWamid)
+   await control(supplied)
+   assert.equal(await f.advance(supplied),'offer')
+   const authorization=await f.send(supplied,'clarification',birthYearCopy.offer)
+   const click=await receiptAlternate.input('VALIDAR IDENTIDAD',authorization)
+   await control(click)
+   assert.equal(await f.advance(click),'ask-year')
+   const yearPrompt=await f.send(click,'clarification',readSessionPrompt)
+   const year=await receiptAlternate.input('1987',yearPrompt)
+   await control(year)
+   assert.equal(await f.advance(year),'verified')
+   const verified=await f.bundle(year)
+   assert.ok(verified.holderYearSessionRef)
+   await officialReply(year,verified)
+   const alternateReport=await receiptAlternate.input('Pagué'),alternateRow=await control(alternateReport,'receipt')
+   assert.equal(alternateRow?.reply_text,nativeMarker)
+   assert.equal(await f.bundle(alternateReport),null)
+   assert.deepEqual(await reserveDocument(alternateReport,alternateRow.conversation_version,receiptBundle.nativeDigest),[],'an alternate year session cannot reserve a primary document, including replayed digest')
+   await sendReportedProof(alternateReport,proofCopy)
+
+   const legacy=await f.chat(),duplicate=await legacy.input('YA REALICE EL PAGO')
+   await f.q(`INSERT INTO public."AttentionPaymentReceiptJob"(id,"conversationId","phoneNumberId","wabaId","contactId","inboundWamid","inboundAt",day,status,"inboundVersion","expectedVersion","conversationFingerprint")
+    SELECT $1,c.id,b."phoneNumberId",b."wabaId",b."contactId",m."metaWamid",m."sentAt",(m."sentAt" AT TIME ZONE 'America/Bogota')::date,'PENDING',c.version,c.version,'synthetic-existing-legacy-job'
+    FROM public."AttentionConversation" c JOIN public."AttentionMetaBinding" b ON b."conversationId"=c.id JOIN public."AttentionMessage" m ON m.id=$2 AND m."conversationId"=c.id`,[randomUUID(),duplicate])
+   assert.equal(await f.candidate(duplicate),undefined,'an already queued native receipt must not be duplicated by Sara')
+   assert.equal(await f.bundle(duplicate),null)
+   await control(duplicate)
   })
 
   await t.test('official documents stay available only for the verified primary recipient',async()=>{

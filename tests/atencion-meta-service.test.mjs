@@ -14,7 +14,24 @@ const meta = await jiti.import("../lib/atencion-meta.ts");
 const core = await jiti.import("../lib/atencion-core.ts");
 const http = await jiti.import("../lib/atencion-http.ts");
 const mediaHttp = await jiti.import("../lib/atencion-meta-http.ts");
-const { createAttentionMetaService } = await jiti.import("../lib/atencion-meta-service.ts");
+const { createAttentionMetaService, saraReportedPaymentOwnsReceiptRequests } = await jiti.import("../lib/atencion-meta-service.ts");
+test('new reported-payment requests have one owner only under the complete FINSER resident configuration',()=>{
+  const config={
+    WHATSAPP_ATTENTION_PHONE_NUMBER_ID:meta.META_ATTENTION_LINE.phoneNumberId,
+    WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:meta.META_ATTENTION_LINE.wabaId,
+    FINSER_MOVIL_SARA_REPORTED_PAYMENT_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_DISPATCHER:'finser-resident',
+    FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY:'false',
+    FINSER_MOVIL_COLLECTIONS_LIVE_FINANCIAL_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_LIVE_DOCUMENTS_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED:'true',
+    FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED:'true'
+  };
+  assert.equal(saraReportedPaymentOwnsReceiptRequests(config),true);
+  for(const key of Object.keys(config))assert.equal(saraReportedPaymentOwnsReceiptRequests({...config,[key]:undefined}),false,key);
+});
 const { MetaRateLimitError } = await jiti.import("../lib/whatsapp-meta-rate-limit.ts");
 const origin = "https://finser.example";
 const now = Date.parse("2026-10-30T18:00:00Z");

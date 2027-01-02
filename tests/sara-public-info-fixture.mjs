@@ -3,7 +3,8 @@ import {installSaraPublicInfo,payment,recovery,generalExtension,menu,continueRep
 import {installSaraResumeAI} from '../scripts/movil-ai-mfin/sara-resume-ai.mjs'
 import {installAdditionalWhatsapp} from '../scripts/movil-ai-mfin/sara-additional-whatsapp.mjs'
 import {installSaraFriendlyQueries} from '../scripts/movil-ai-mfin/install-collections-live.mjs'
-import {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraPublicMenu,saraPublicContinue} from '../lib/integraciones/movil-ai/collections-live/public-copy.ts'
+import {createJiti} from 'jiti'
+const {saraPaymentHelp,saraPublicRecovery,saraGeneralExtension,saraPublicMenu,saraPublicContinue}=await createJiti(import.meta.url).import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 
 export async function testSaraPublicInfo({db,bundle,owner,row}) {
   const scope=[owner.scopeRef,owner.ownerRevision,owner.proofDigest]

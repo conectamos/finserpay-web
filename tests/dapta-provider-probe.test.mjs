@@ -108,6 +108,7 @@ test('v3 predeploy proves Dapta can direct distinct official operations despite 
     ['quiero consultar mi historial de pagos','payment-history'],['me pueden confirmar si recibieron el pago','payment-status'],
     ['me bloquearon el celular despues de pagar','device-support'],['quiero comprar un celular cuanto cuesta','sales'],
     ['quiero hablar con un asesor humano','human'],['si se puede pagar ese dia','extension'],
+    ['hoa buenas tardes','greeting'],['revisar un pago','next-payment'],['ya pague mi cuota','payment-status'],['por favor','extension'],
   ]);
   const seen=[];let concurrent=0,maximum=0;
   const mock=async(url,options)=>{
@@ -118,9 +119,13 @@ test('v3 predeploy proves Dapta can direct distinct official operations despite 
     assert.equal(JSON.stringify(request).match(/\d{5,}/),null);
     const intent=expected.get(request.messages.at(-1).text);
     assert.ok(intent);seen.push(intent);
-    if(intent==='extension'){
+    if(request.messages.at(-1).text==='si se puede pagar ese dia'){
       assert.equal(request.native.action,'payment-help');
       assert.equal(request.messages.at(-2).text,'dato omitido');
+    }
+    if(request.messages.at(-1).text==='por favor'){
+      assert.equal(request.messages.at(-2).text,'xfa');
+      assert.equal(request.messages.at(-3).text,'nesecito una prologa');
     }
     concurrent++;maximum=Math.max(concurrent,maximum);
     await new Promise(resolve=>setTimeout(resolve,1));concurrent--;
@@ -139,6 +144,12 @@ test('v3 predeploy proves Dapta can direct distinct official operations despite 
   }});
   assert.equal(unknownAttempts,2);
   assert.deepEqual(recovered.repeatedSyntheticCases,[{intent:'unknown',initial:'greeting'}]);
+  await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
+    const value=await (await mock(url,options)).json();
+    const request=JSON.parse(JSON.parse(options.body).payload);
+    if(request.messages.at(-1).text==='revisar un pago')value.result.intent='payment-status';
+    return Response.json(value);
+  }}),/revisar-cuota→payment-status/);
   await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async()=>Response.json({result:{version:2,intent:'greeting',lead:null,closing:null}})}),/v3 synthetic verification failed/);
   const unsafeStyle=await verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
     const value=await (await mock(url,options)).json();

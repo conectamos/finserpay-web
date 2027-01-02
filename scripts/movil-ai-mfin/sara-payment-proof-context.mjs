@@ -142,12 +142,33 @@ const explicitDelivery=raw=>`(length(coalesce(${raw},''))<=160 AND ${raw}~*${q(d
 const normalizeRequest=raw=>`trim(regexp_replace(translate(lower(coalesce(${raw},'')),'áéíóúü','aeiouu'),'[[:punct:][:space:]¡¿]+',' ','g'))`
 const reviewPattern='^(?:por favor )?revisar (?:(?:(?:un|mi|el) )?pago|si se aplico (?:(?:el|mi|un) )?(?:pago|abono))(?: por favor| gracias)?$'
 const reviewPayment=raw=>`(length(coalesce(${raw},''))<=160 AND ${normalizeRequest(raw)}~${q(reviewPattern)})`
+// A bare request to review a payment is the next installment, while an
+// explicit question about an already applied payment remains verification.
+const nextReviewMarker='/* sara_review_next_payment_v1 */'
+export const saraNextPaymentReviewPattern='^(?:(?:por favor )?revisar (?:(?:un|mi|el|algun) )?pago(?: por favor| gracias)?|algun pago)$'
+export const saraReportedPaymentPattern='^(?:por favor )?(?:ya (?:(?:pague|pago)(?: (?:mi|la|el) (?:cuota|pago))?|(?:hice|realice) (?:el|mi) pago)|estoy al dia|pague)(?: por favor| gracias)?$'
+export const saraReportedPaymentNativeMarker='Consultar recibo reciente del pago informado.'
+export const saraReportedPaymentCopy='Gracias por avisarme. Por favor, envíame el comprobante de pago para que podamos revisarlo.'
+const nextReview=raw=>`(length(coalesce(${raw},''))<=160 AND ${normalizeRequest(raw)}~${q(saraNextPaymentReviewPattern)})`
+// Explicit due-date questions have the same official next-installment read.
+// Verbs of obligation/expiry express a date inquiry; permissive postponement
+// requests and reports of an applied payment remain in their own routes.
+const nextDueDatePattern='^(?:por favor )?(?:(?:cuando|en que fecha|que dia) (?:(?:(?:tengo que|debo|me toca|me corresponde) pagar)|pago|vence|se vence)(?: (?:mi|la|el))? (?:(?:proxima|proximo) )?(?:cuota|pago)|(?:cual es )?(?:la )?fecha (?:de (?:vencimiento|pago) (?:de )?|del |de )(?:mi |la |el )?(?:proxima cuota|proximo pago|cuota))(?: por favor| gracias)?$'
+const nextDueDate=raw=>`(length(coalesce(${raw},''))<=160 AND ${normalizeRequest(raw)}~${q(nextDueDatePattern)})`
+const nextPaymentRequest=raw=>`(${nextReview(raw)} OR ${nextDueDate(raw)})`
+
+const reportedPayment=raw=>`(length(coalesce(${raw},''))<=160 AND ${raw}!~'[¿?]' AND ${normalizeRequest(raw)}~${q(saraReportedPaymentPattern)})`
+const nextInstallmentRequest='cuando me toca pagar'
+const greetingTypoExpanded=raw=>`(length(coalesce(${raw},''))<=60 AND ${normalizeRequest(raw)}~'^(?:buenos diad|(?:hoa|hol|ola)(?: (?:buenos dias|buenas tardes|buenas noches))?)$')`
+
+
 const greetingTypo=raw=>`(length(coalesce(${raw},''))<=40 AND ${normalizeRequest(raw)}='buenos diad')`
 const imageCaption=raw=>`(length(coalesce(${raw},''))<=160 AND ${raw}~*${q(imageCaptionPattern)})`
 const compoundDocument=raw=>`(CASE WHEN ${explicitDelivery(raw)} THEN (regexp_match(${raw},${q(deliveryPattern)},'i'))[1] END)`
 const captionDocument=raw=>`(CASE WHEN ${imageCaption(raw)} THEN (regexp_match(${raw},${q(imageCaptionPattern)},'i'))[1] END)`
 export const saraPaymentCaptionDocumentExpression=captionDocument
 const continuationRequestBody=replace(requestBody,' AND (trim(raw)',` AND (${explicitDelivery('raw')} OR ${reviewPayment('raw')} OR trim(raw)`)
+const nextReviewRequestBody=replace(continuationRequestBody,reviewPayment('raw'),`(${reviewPayment('raw')} AND NOT ${nextReview('raw')}) ${nextReviewMarker}`)
 const continuationImageTurnBody=replace(imageTurnBody,`AND (${paymentRequest}(m.text) OR`, `AND (${imageCaption('m.text')} OR ${paymentRequest}(m.text) OR`)
 const continuationProofBody=replace(proofBody,`a.reply_to_wamid IS NULL AND ${paymentImageTurn}(s,rev,proof,p.id)`,
  `a.reply_to_wamid IS NULL AND (${paymentImageTurn}(s,rev,proof,p.id) OR ((${explicitDelivery('a.text')} OR ${reviewPayment('a.text')}) AND trim(coalesce(p.text,''))=''
@@ -363,10 +384,11 @@ export async function verifySaraPaymentProofContext(db){
  for(const [signature,,,volatility,body] of definitions){
   const next=await definition(db,signature)
   const upgraded=continuationBodies.get(signature)
-  if(upgraded&&next.body===upgraded)current++
+  const reviewRevision=signature===paymentRequest+'(text)'&&next.body===nextReviewRequestBody
+  if(upgraded&&(next.body===upgraded||reviewRevision))current++
   const {rows}=await db.query(`SELECT bool_and(NOT has_function_privilege(role,$1,'EXECUTE')) AS private,
    (SELECT p.proowner=current_user::regrole AND NOT EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl WHERE acl.grantee<>p.proowner) FROM pg_proc p WHERE p.oid=to_regprocedure($1)) AS owner_only FROM unnest($2::text[]) role`,[signature,roles])
-  if((next.body!==body&&next.body!==upgraded)||next.authority.definer||next.authority.config!=='{search_path=pg_catalog}'||next.authority.volatility!==volatility[0].toLowerCase()||rows[0]?.private!==true||rows[0]?.owner_only!==true)throw Error('Sara payment proof helper drift: '+signature)
+  if((next.body!==body&&next.body!==upgraded&&!reviewRevision)||next.authority.definer||next.authority.config!=='{search_path=pg_catalog}'||next.authority.volatility!==volatility[0].toLowerCase()||rows[0]?.private!==true||rows[0]?.owner_only!==true)throw Error('Sara payment proof helper drift: '+signature)
  }
  if(current!==0&&current!==continuationBodies.size)throw Error('Partial Sara payment proof continuation')
  await verifySaraBirthyearAuth(db,{access:'active'})
@@ -380,12 +402,15 @@ export async function verifySaraPaymentProofContext(db){
 async function verifyContinuationClassification(db){
  const synthetic='Le envío factura de pago\nNombre Ficticio\nCc 1234567890'
  const plainCaption='Pago total del celular 1234567890'
+ const nextReviewInstalled=(await definition(db,paymentRequest+'(text)')).body===nextReviewRequestBody
+ const expectedReview=nextReviewInstalled?'next-payment':'payment-status'
  const {rows:[checks]}=await db.query(`SELECT ${identity}.sara_document_text($1)='1234567890' AS document,
    ${live}.account_question_topic($1)='payment-status' AS topic,${live}.support_intent($1)='balance' AS intent,
    ${identity}.sara_document_text($2) IS NULL AS text_caption_not_document,
-   (SELECT bool_and(${live}.account_question_topic(raw)='payment-status' AND ${live}.support_intent(raw)='balance' AND ${identity}.birth_topic(raw)='payment-status')
-    FROM unnest(ARRAY['Revisar un pago','Revisar pago','Revisar mi pago','Revisar si se aplicó el pago']) raw) AS review,
-   NOT ${paymentRequest}('DESCARGAR ULTIMO RECIBO DE PAGO') AS receipt_copy_distinct`,[synthetic,plainCaption])
+   (SELECT bool_and(${live}.account_question_topic(raw)=$3 AND ${live}.support_intent(raw)='balance' AND ${identity}.birth_topic(raw)=$3)
+    FROM unnest(ARRAY['Revisar un pago','Revisar pago','Revisar mi pago']) raw) AS review,
+   ${live}.account_question_topic('Revisar si se aplicó el pago')='payment-status' AS explicit_review,
+   NOT ${paymentRequest}('DESCARGAR ULTIMO RECIBO DE PAGO') AS receipt_copy_distinct`,[synthetic,plainCaption,expectedReview])
  if(!checks||Object.values(checks).some(value=>value!==true))throw Error('Sara payment proof continuation classification mismatch')
  const currentTurn=await definition(db,turn),currentBundle=await definition(db,bundle)
  if(!currentTurn.body.includes(explicitDelivery('raw'))||!currentTurn.body.includes(reviewPayment('raw'))||!currentTurn.body.includes(greetingTypo('raw'))||!currentBundle.body.includes(captionDocument('p.text')))throw Error('Sara payment proof continuation route drift')
@@ -393,14 +418,17 @@ async function verifyContinuationClassification(db){
 
 export async function verifySaraPaymentProofContinuation(db){
  await verifySaraPaymentProofContext(db)
- for(const [signature,body] of continuationBodies)if((await definition(db,signature)).body!==body)throw Error('Sara payment proof continuation missing')
+ for(const [signature,body] of continuationBodies){
+  const actual=(await definition(db,signature)).body
+  if(actual!==body&&!(signature===paymentRequest+'(text)'&&actual===nextReviewRequestBody))throw Error('Sara payment proof continuation missing')
+ }
  return true
 }
 
 export async function upgradeSaraPaymentProofContinuation(db){
  await verifySaraPaymentProofContext(db)
  const installed=await definition(db,paymentRequest+'(text)')
- if(installed.body===continuationRequestBody)return verifySaraPaymentProofContinuation(db)
+ if(installed.body===continuationRequestBody||installed.body===nextReviewRequestBody)return verifySaraPaymentProofContinuation(db)
  for(const [signature,body] of continuationBodies){
   const prior=await definition(db,signature),legacy=definitions.find(item=>item[0]===signature)[4]
   if(prior.body!==legacy||prior.ddl.split(prior.body).length!==2)throw Error('Sara payment proof continuation baseline drift: '+signature)
@@ -439,4 +467,131 @@ export async function upgradeSaraPaymentProofContext(db){
   await updateManifest(db,signature,prior.body,next.body)
  }
  return verifySaraPaymentProofContext(db)
+}
+
+// Forward-only correction for the bare payment-review command and ordinary
+// reports that a payment was made. Exact native receipt-button handling,
+// images, and explicit verification remain separate existing mechanisms.
+const reviewTopicAnchor=`WHEN ${paymentRequest}(raw) THEN 'payment-status'`
+const reviewTopicProjection=`WHEN ${nextPaymentRequest('raw')} THEN 'next-payment' ${nextReviewMarker}
+ WHEN ${reportedPayment('raw')} THEN NULL ${reviewTopicAnchor}`
+const reviewSupportAnchor=`WHEN ${paymentRequest}(raw) THEN 'balance'`
+const reviewSupportProjection=`WHEN ${nextPaymentRequest('raw')} THEN 'balance' WHEN ${reportedPayment('raw')} THEN 'receipt' ${reviewSupportAnchor}`
+const turnReviewAnchor=`   IF (${explicitDelivery('raw')} OR ${reviewPayment('raw')} OR ${greetingTypo('raw')})`
+const turnReviewProjection=`   IF (${nextPaymentRequest('raw')} OR ${greetingTypoExpanded('raw')}) AND EXISTS(SELECT FROM ${identity}.birth_inbound(s,rev,proof,inbound) b WHERE b.text IS NOT DISTINCT FROM raw) THEN
+     RETURN jsonb_build_object('query',CASE WHEN ${greetingTypoExpanded('raw')} THEN '?' ELSE ${q(nextInstallmentRequest)} END,'at',(SELECT b.sent_at FROM ${identity}.birth_inbound(s,rev,proof,inbound) b));
+   END IF;
+${turnReviewAnchor}`
+const policyKindAnchor="WHEN message='continuar' THEN 'clarification'"
+const policyKindProjection=`WHEN ${reportedPayment('raw')} THEN 'request-document' WHEN ${nextPaymentRequest('raw')} THEN 'request-document' ${policyKindAnchor}`
+const policyReplyAnchor="WHEN message='continuar' THEN 'Puedo orientarte"
+const policyReplyProjection=`WHEN ${reportedPayment('raw')} THEN 'Claro, compárteme tu número de cédula para revisar tu crédito.' WHEN ${nextPaymentRequest('raw')} THEN 'Claro, compárteme tu número de cédula para revisar tu crédito.' ${policyReplyAnchor}`
+
+const physicalReported=`EXISTS(SELECT FROM public."AttentionMessage" physical WHERE physical.id=inbound AND ${reportedPayment('physical.text')} AND (physical.attachment IS NULL OR physical.attachment='null'::jsonb))`
+const reportReadAnchor=`FROM identity_ok t WHERE ${identity}.sara_image_handoff_route(s,rev,proof,inbound) IS NULL AND NOT ${identity}.sara_human_closure_hold(s,rev,proof,inbound)`
+const reportReadProjection=`${reportReadAnchor}
+ AND (NOT (${physicalReported}) OR (t.intent='receipt' AND t.alternate_grant IS NULL AND t.holder_year_session IS NULL))`
+// The existing exact native paid-button path identifies a unique holder using
+// the registered primary WhatsApp. Keep that same lookup when a report has
+// no prior document. Still require the original identity_ok, linked-credit,
+// exact recipient, unique document and single authorized receipt checks.
+const reportPrimaryAnchor=`CASE WHEN year_session.session_ref IS NOT NULL THEN year_session.document WHEN trim(m.text)~'^[0-9]{5,15}$' THEN m.text`
+const reportPrimaryProjection=`CASE WHEN year_session.session_ref IS NOT NULL THEN year_session.document
+ WHEN ${reportedPayment('m.text')} AND k.contact_key~'^573[0-9]{9}$' THEN (
+   SELECT min(primary_doc.document) FROM (
+    SELECT ${identity}.document(primary_credit."clienteDocumento",primary_credit."clienteTipoDocumento") AS document
+    FROM public."Credito" primary_credit
+    WHERE pg_catalog.right(pg_catalog.regexp_replace(primary_credit."clienteTelefono",'[^0-9]','','g'),10)=pg_catalog.right(k.contact_key,10)
+      AND ${identity}.phone(primary_credit."clienteTelefono")=k.contact_key
+    ORDER BY primary_credit.id LIMIT 101) primary_doc
+   HAVING count(*) BETWEEN 1 AND 100 AND count(primary_doc.document)=count(*) AND count(DISTINCT primary_doc.document)=1)
+ WHEN trim(m.text)~'^[0-9]{5,15}$' THEN m.text`
+const reportMarkerAnchor=` || CASE WHEN t.intent='balance' AND NOT t.holder_year_extension AND ${live}.account_question_topic(t.request_text)='pay-installment'`
+const reportMarkerProjection=` || CASE WHEN t.intent='receipt' AND ${physicalReported} THEN jsonb_build_object('reportedPayment',true) ELSE '{}'::jsonb END
+${reportMarkerAnchor}`
+const reportNativeActionAnchor=" CASE WHEN base.action_kind IN ('greeting','thanks','clarification','request-document') AND dmodel.intent IN ('greeting','thanks') THEN dmodel.intent"
+const reportNativeReplyAnchor=" CASE WHEN base.action_kind IN ('greeting','thanks','clarification','request-document') AND dmodel.intent IN ('greeting','thanks') THEN\n"
+const reportNativeCurrent=`${reportedPayment('raw.text')} AND (raw.attachment IS NULL OR raw.attachment='null'::jsonb)`
+const reportNativeActionProjection=` CASE WHEN ${reportNativeCurrent} THEN 'balance' WHEN ${reportNativeActionAnchor.slice(' CASE WHEN '.length)}`
+const reportNativeReplyProjection=` CASE WHEN ${reportNativeCurrent} THEN ${q(saraReportedPaymentNativeMarker)} WHEN ${reportNativeReplyAnchor.slice(' CASE WHEN '.length)}`
+const reportReserveCondition=`row.action_kind='balance' AND row.reply_text=${q(saraReportedPaymentNativeMarker)} AND expected_kind='clarification'
+   AND expected_reply=${q(saraReportedPaymentCopy)} AND expected_source_digest IS NULL AND expected_document_digest IS NULL`
+const reportStartCondition=`current_row.action_kind='balance' AND current_row.reply_text=${q(saraReportedPaymentNativeMarker)} AND t.action_kind='clarification'
+   AND o.text=${q(saraReportedPaymentCopy)} AND t.source_digest IS NULL AND t.document_digest IS NULL AND o.attachment IS NULL AND o.template IS NULL`
+const reportReserveKindAnchor="ELSIF row.action_kind<>expected_kind AND NOT (row.action_kind='balance' AND expected_kind='document') THEN RETURN;"
+const reportReserveCopyAnchor="ELSIF expected_source_digest IS NOT NULL OR row.reply_text<>expected_reply THEN RETURN;"
+const reportStartKindAnchor="ELSIF current_row.action_kind<>t.action_kind AND NOT(current_row.action_kind='balance' AND t.action_kind='document') THEN RETURN false;"
+const reportStartCopyAnchor="ELSIF current_row.reply_text<>o.text THEN RETURN false;"
+const publicReportException=(condition,anchor)=>`ELSIF ${condition} THEN NULL; ${anchor}`
+const startSend=live+'.start_send(text,text,text,uuid,uuid)'
+const reviewNativeSignatures=[
+ [topic,reviewTopicAnchor,reviewTopicProjection],
+ [support,reviewSupportAnchor,reviewSupportProjection],
+ [turn,turnReviewAnchor,turnReviewProjection],
+ [live+'.policy(text,jsonb)',policyKindAnchor,policyKindProjection],
+ [live+'.policy(text,jsonb)',policyReplyAnchor,policyReplyProjection],
+ [native,reportNativeActionAnchor,reportNativeActionProjection],
+ [native,reportNativeReplyAnchor,reportNativeReplyProjection],
+ [bundle,reportPrimaryAnchor,reportPrimaryProjection],
+ [bundle,reportReadAnchor,reportReadProjection],
+ [bundle,reportMarkerAnchor,reportMarkerProjection],
+ [reserve,reportReserveKindAnchor,publicReportException(reportReserveCondition,reportReserveKindAnchor)],
+ [reserve,reportReserveCopyAnchor,publicReportException(reportReserveCondition,reportReserveCopyAnchor)],
+ [startSend,reportStartKindAnchor,publicReportException(reportStartCondition,reportStartKindAnchor)],
+ [startSend,reportStartCopyAnchor,publicReportException(reportStartCondition,reportStartCopyAnchor)],
+]
+async function applyReviewDefinition(db,signature,before,next){
+ if(before.body===next||before.ddl.split(before.body).length!==2)throw Error('Sara payment-review release baseline drift: '+signature)
+ await db.query(replace(before.ddl,before.body,next))
+ const actual=await definition(db,signature)
+ if(actual.body!==next||JSON.stringify(actual.authority)!==JSON.stringify(before.authority))throw Error('Sara payment-review release authority drift: '+signature)
+ await updateManifest(db,signature,before.body,next)
+ if(signature===startSend){
+  const hashes=[hash(next),hash(before.body)]
+  if((await db.query('UPDATE movil_audio.manifest SET guarded_sha=$1 WHERE guarded_sha=$2 RETURNING guarded_sha',hashes)).rows.length!==1||
+    (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,signature])).rows.length!==1)
+    throw Error('Sara payment-review send manifest drift')
+ }
+}
+export async function upgradeSaraPaymentReviewRouting(db){
+ await verifySaraPaymentProofContinuation(db)
+ const current=await definition(db,paymentRequest+'(text)')
+ if(current.body===nextReviewRequestBody){
+  const narrowed=reviewNativeSignatures.map(([name,,projection])=>
+    [name,projection.replaceAll(nextPaymentRequest('raw'),()=>nextReview('raw')),projection]).filter(([,before,after])=>before!==after)
+  const topicBody=(await definition(db,topic)).body
+  if(topicBody.includes(reviewTopicProjection))return verifySaraPaymentReviewRouting(db)
+  for(const signature of new Set(narrowed.map(([name])=>name))){
+   const before=await definition(db,signature)
+   const next=narrowed.filter(([name])=>name===signature).reduce((body,[,anchor,projection])=>replace(body,anchor,projection),before.body)
+   await applyReviewDefinition(db,signature,before,next)
+  }
+  return verifySaraPaymentReviewRouting(db)
+ }
+ if(current.body!==continuationRequestBody)throw Error('Sara payment-review request baseline drift')
+ for(const signature of new Set(reviewNativeSignatures.map(([signature])=>signature))){
+   const before=await definition(db,signature)
+   const next=reviewNativeSignatures.filter(([name])=>name===signature).reduce((body,[,anchor,projection])=>replace(body,anchor,projection),before.body)
+   await applyReviewDefinition(db,signature,before,next)
+ }
+ await applyReviewDefinition(db,paymentRequest+'(text)',current,nextReviewRequestBody)
+ return verifySaraPaymentReviewRouting(db)
+}
+export async function verifySaraPaymentReviewRouting(db){
+ if((await definition(db,paymentRequest+'(text)')).body!==nextReviewRequestBody)throw Error('Sara payment-review request release missing')
+ await verifySaraPaymentProofContinuation(db)
+ for(const [signature,,projection] of reviewNativeSignatures)if((await definition(db,signature)).body.split(projection).length!==2)
+   throw Error('Sara payment-review route drift: '+signature)
+ const {rows:[checks]}=await db.query(`SELECT
+  (SELECT bool_and(${live}.account_question_topic(raw)='next-payment' AND ${live}.support_intent(raw)='balance' AND NOT ${paymentRequest}(raw))
+   FROM unnest(ARRAY['Revisar un pago','Revisar pago','Revisar mi pago','Revisar el pago','Revisar algún pago','Algún pago','¿Cuándo tengo que pagar mi próxima cuota?','¿En qué fecha debo pagar mi próxima cuota?','¿Cuándo vence mi próxima cuota?','Fecha de vencimiento de mi próxima cuota']) raw) AS review,
+  (SELECT bool_and(${live}.account_question_topic(raw)='payment-status' AND ${paymentRequest}(raw))
+   FROM unnest(ARRAY['Validar el pago','Revisar si se aplicó el pago']) raw) AS verification,
+  (SELECT bool_and(${live}.account_question_topic(raw) IS NULL AND ${live}.support_intent(raw)='receipt'
+    AND (SELECT p.action_kind='request-document' FROM ${live}.policy(raw,NULL) p))
+   FROM unnest(ARRAY['Ya pagué','Ya pago','Ya pagué mi cuota','Ya hice el pago','Ya realicé mi pago','YA REALICE EL PAGO','Estoy al día','Pagué']) raw) AS reported,
+  NOT ${reportedPayment(q('¿Estoy al día?'))} AS question,
+  (SELECT p.action_kind='handoff' FROM ${live}.policy('Ya pagué','{"kind":"image"}'::jsonb) p) AS image`)
+ if(!checks||Object.values(checks).some(value=>value!==true))throw Error('Sara payment-review release classification drift')
+ return true
 }

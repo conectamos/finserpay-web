@@ -164,6 +164,38 @@ export const saraPendingAnyDaptaBody=pendingBody
  .replace('a.document_id,a.request_id FROM prompted','a.document_id,inbound FROM prompted')
 const pendingContextBody=`SELECT coalesce((SELECT ${quote(canonical)} FROM ${pendingHelper}(s,rev,proof,inbound)), (${body}))`
 const pendingValue=(raw,id)=>`CASE WHEN ${pendingFragment(raw)} THEN ${helper}(s,rev,proof,${id}) END`
+const courtesyHelper=identity+'.sara_pending_extension_courtesy'
+const courtesySignature=courtesyHelper+'(text,text,text,uuid)'
+const courtesyOnly=raw=>`(length(coalesce(${raw},'')) BETWEEN 3 AND 60 AND ${normalize(raw)} IN ('por favor','porfa','porfavor','xfa','x favor'))`
+// A brief please-only continuation can inherit just one prior unanswered
+// signed extension request; never an earlier offer, human answer, payment,
+// another credit request, or a mixed burst. Same-second messages are safe
+// only if the entire timestamp group has no other substantive inbound.
+const courtesyBody=`
+ WITH current_text AS MATERIALIZED (
+  SELECT m.id FROM public."AttentionMessage" m WHERE m.id=inbound AND m.direction='inbound' AND ${courtesyOnly('m.text')}
+ ), active AS MATERIALIZED (
+  SELECT a.*,m.id AS current_id FROM current_text m CROSS JOIN LATERAL ${identity}.birth_inbound(s,rev,proof,inbound) a
+ ), request AS MATERIALIZED (
+  SELECT a.*,p.id AS prior_id,p."sentAt" AS prior_at,p.text AS prior_text,p.direction,p."metaPhoneNumberId",p."metaWamid",p."externalId",p.attachment
+  FROM active a CROSS JOIN LATERAL (
+   SELECT m.* FROM public."AttentionMessage" m WHERE m."conversationId"=a.conversation_id AND m.direction='inbound'
+     AND m.id<>a.current_id AND m."sentAt" BETWEEN a.sent_at-interval '3 minutes' AND a.sent_at
+     AND NOT ${courtesyOnly('m.text')}
+   ORDER BY m."sentAt" DESC,m.id DESC LIMIT 1) p
+  WHERE ${signed('p','a')} AND ${live}.natural_extension_request(p.text)
+ )
+ SELECT ${quote(canonical)} FROM request a
+ WHERE NOT EXISTS(SELECT FROM public."AttentionMessage" n WHERE n."conversationId"=a.conversation_id
+   AND n.id NOT IN(a.prior_id,a.current_id) AND n."sentAt" BETWEEN a.prior_at AND (CASE WHEN a.sent_at=date_trunc('second',a.sent_at) THEN a.sent_at+interval '1 second'-interval '1 microsecond' ELSE a.sent_at END)
+   AND NOT (n.direction='inbound' AND ${signed('n','a')} AND ${courtesyOnly('n.text')}))
+ AND NOT EXISTS(SELECT FROM public."AttentionAudit" h WHERE h."conversationId"=a.conversation_id
+   AND h."createdAt" BETWEEN a.prior_at AND a.sent_at AND h.action IN ('CONVERSATION_CLAIM','CONVERSATION_TRANSFER','CONVERSATION_HUMAN_REQUEST'))
+ LIMIT 1
+`
+const courtesyContextBody=`SELECT coalesce((SELECT ${quote(canonical)} FROM ${pendingHelper}(s,rev,proof,inbound)),${courtesyHelper}(s,rev,proof,inbound), (${body}))`
+const courtesyValue=(raw,id)=>`CASE WHEN ${courtesyOnly(raw)} THEN ${courtesyHelper}(s,rev,proof,${id}) ELSE ${pendingValue(raw,id)} END`
+
 const pendingUnion=`UNION ALL SELECT recovered.* FROM active a CROSS JOIN LATERAL ${pendingHelper}(s,rev,proof,inbound) recovered
  WHERE ${pendingFragment('a.text')} AND NOT EXISTS(SELECT FROM direct) AND NOT EXISTS(SELECT FROM remembered)
    AND NOT EXISTS(SELECT FROM current_document) AND NOT EXISTS(SELECT FROM unanswered)`
@@ -237,7 +269,9 @@ async function verifyPrivateDefinition(db,name,expected){
 export async function verifySaraExtensionConversationContext(db){
  await verifySaraBirthyearAuth(db,{access:'active'})
  const pending=await pendingExists(db)
- await verifyPrivateDefinition(db,signature,pending?pendingContextBody:body)
+ const courtesy=(await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[courtesySignature])).rows[0]?.ok===true
+ await verifyPrivateDefinition(db,signature,courtesy?courtesyContextBody:pending?pendingContextBody:body)
+ if(courtesy)await verifyPrivateDefinition(db,courtesySignature,courtesyBody)
  if(pending){
    const first=(await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[acceptedDaptaPrior+'(text,text,text,uuid)'])).rows[0]?.ok===true
    await verifyPrivateDefinition(db,pendingSignature,first?saraPendingDaptaBody:pendingBody)
@@ -311,4 +345,44 @@ export async function upgradeSaraExtensionPendingDocument(db){
     (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1))throw Error('Sara pending extension voice manifest changed')
  }
  return verifySaraExtensionPendingDocument(db)
+}
+
+export async function upgradeSaraExtensionCourtesyPending(db){
+ await verifySaraExtensionPendingDocument(db)
+ const exists=(await db.query('SELECT to_regprocedure($1) IS NOT NULL AS ok',[courtesySignature])).rows[0]?.ok===true
+ if(exists)return verifySaraExtensionCourtesyPending(db)
+ const upgrades=[]
+ for(const [name,values] of pendingPlans){
+  const prior=await definition(db,name)
+  let next=prior.body
+  for(const [raw,id,count] of values)next=once(next,pendingValue(raw,id),courtesyValue(raw,id),count)
+  if(prior.ddl.split(prior.body).length!==2||next===prior.body)throw Error('Sara courtesy pending extension baseline drift')
+  upgrades.push({name,prior,next})
+ }
+ const old=await definition(db,signature)
+ if(old.body!==pendingContextBody)throw Error('Sara courtesy pending helper baseline drift')
+ await db.query(`CREATE FUNCTION ${courtesyHelper}(s text,rev text,proof text,inbound uuid) RETURNS text
+    LANGUAGE sql STABLE SET search_path=pg_catalog AS $courtesy$${courtesyBody}$courtesy$`)
+ await db.query(`REVOKE ALL ON FUNCTION ${courtesySignature} FROM PUBLIC,${roles.join(',')}`)
+ await db.query(once(old.ddl,old.body,courtesyContextBody))
+ if(JSON.stringify((await definition(db,signature)).authority)!==JSON.stringify(old.authority))throw Error('Sara courtesy pending helper authority changed')
+ for(const {name,prior,next} of upgrades){
+  await db.query(once(prior.ddl,prior.body,next))
+  const updated=await definition(db,name)
+  if(updated.body!==next||JSON.stringify(updated.authority)!==JSON.stringify(prior.authority))throw Error('Sara courtesy pending route authority changed')
+  const hashes=[hash(next),hash(prior.body)]
+  if((await db.query(`UPDATE ${identity}.birth_manifest SET functions=jsonb_set(functions,ARRAY[$1,'sha'],to_jsonb($2::text),false) WHERE singleton AND active AND functions#>>ARRAY[$1,'sha']=$3 RETURNING singleton`,[name,...hashes])).rows.length!==1)throw Error('Sara courtesy pending birth manifest changed: '+name)
+  if(name===native&&((await db.query('UPDATE movil_audio.manifest SET native_sha=$1 WHERE native_sha=$2 RETURNING native_sha',hashes)).rows.length!==1||
+    (await db.query('UPDATE movil_audio.owner_retry_manifest SET function_sha=$1 WHERE signature=$3 AND function_sha=$2 RETURNING signature',[...hashes,native])).rows.length!==1))throw Error('Sara courtesy pending voice manifest changed')
+ }
+ return verifySaraExtensionCourtesyPending(db)
+}
+export async function verifySaraExtensionCourtesyPending(db){
+ await verifySaraExtensionPendingDocument(db)
+ await verifyPrivateDefinition(db,courtesySignature,courtesyBody)
+ for(const [name,values] of pendingPlans){
+  const actual=await definition(db,name)
+  if(values.some(([raw,id,count])=>actual.body.split(courtesyValue(raw,id)).length!==count+1))throw Error('Sara courtesy pending route drift: '+name)
+ }
+ return true
 }

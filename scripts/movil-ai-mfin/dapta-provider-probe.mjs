@@ -200,6 +200,12 @@ export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}
     ['human','quiero hablar con un asesor humano'],
   ].map(([intent,text])=>({intent,messages:[{role:'user',text}],native:{action:'clarification',stage:'general'}}));
   fixtures.push({intent:'extension',messages:[{role:'user',text:'me pueden esperar al lunes para hacer el pago'},{role:'assistant',text:'solicita cedula del titular'},{role:'user',text:'dato omitido'},{role:'user',text:'si se puede pagar ese dia'}],native:{action:'payment-help',stage:'payment-methods'}});
+  fixtures.push(
+    {label:'saludo-con-error',intent:'greeting',messages:[{role:'user',text:'hoa buenas tardes'}],native:{action:'clarification',stage:'general'}},
+    {label:'revisar-cuota',intent:'next-payment',messages:[{role:'assistant',text:'hola con gusto te ayudo'},{role:'user',text:'revisar un pago'}],native:{action:'clarification',stage:'general'}},
+    {label:'pago-realizado',intent:'payment-status',messages:[{role:'user',text:'ya pague mi cuota'}],native:{action:'clarification',stage:'general'}},
+    {label:'prorroga-varios-mensajes',intent:'extension',messages:[{role:'assistant',text:'resumen del credito disponible'},{role:'user',text:'nesecito una prologa'},{role:'user',text:'xfa'},{role:'user',text:'por favor'}],native:{action:'clarification',stage:'general'}}
+  );
   const knownIntents=new Set(fixtures.map(fixture=>fixture.intent));
   const validStyle=(value,max)=>value===null||typeof value==='string'&&value.length>=2&&value.length<=max&&
     value===value.trim()&&value===value.normalize('NFC')&&/^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ ¿?¡!,.;'-]+$/.test(value);
@@ -229,14 +235,15 @@ export async function verifyDaptaFirstProvider({env=process.env,fetchImpl=fetch}
   // A language model can vary on an isolated synthetic phrase. Retry an
   // initially failed laboratory case once and retain its first result in the
   // report. This never repeats a customer action or changes the live worker.
-  const retryCases=fixtures.filter((_,index)=>!results[index].contract||results[index].received!==results[index].intent);
-  const retries=[];
-  for(let offset=0;offset<retryCases.length;offset+=2)retries.push(...await Promise.all(retryCases.slice(offset,offset+2).map(probe)));
   const successful=result=>result.contract&&result.received===result.intent;
-  const failures=results.filter(result=>!successful(result)&&!retries.some(retry=>retry.intent===result.intent&&successful(retry)));
-  if(failures.length)throw Error('Dapta v3 synthetic verification failed: '+failures.map(result=>result.intent+'→'+result.received+(result.contract?'':' (contract)')).join(', '));
-  const accepted=results.map(result=>successful(result)?result:retries.find(retry=>retry.intent===result.intent));
-  return {verified:true,intents:fixtures.map(fixture=>fixture.intent),maxObservedMs:Math.max(...results.concat(retries).map(result=>result.ms)),
+  const retryCases=fixtures.flatMap((fixture,index)=>successful(results[index])?[]:[{fixture,index}]);
+  const retries=[];
+  for(let offset=0;offset<retryCases.length;offset+=2)retries.push(...await Promise.all(retryCases.slice(offset,offset+2).map(async ({fixture,index})=>({index,result:await probe(fixture)}))));
+  const retried=new Map(retries.map(({index,result})=>[index,result]));
+  const failures=retryCases.filter(({index})=>!successful(retried.get(index)));
+  if(failures.length)throw Error('Dapta v3 synthetic verification failed: '+failures.map(({fixture,index})=>`${fixture.label??fixture.intent}→${retried.get(index).received}`).join(', '));
+  const accepted=results.map((result,index)=>successful(result)?result:retried.get(index));
+  return {verified:true,intents:fixtures.map(fixture=>fixture.intent),maxObservedMs:Math.max(...results.concat(retries.map(retry=>retry.result)).map(result=>result.ms)),
     safeStyleSyntax:accepted.filter(result=>result.styleAccepted).length,
-    repeatedSyntheticCases:retryCases.map(fixture=>({intent:fixture.intent,initial:results.find(result=>result.intent===fixture.intent).received}))};
+    repeatedSyntheticCases:retryCases.map(({fixture,index})=>({intent:fixture.intent,initial:results[index].received,...(fixture.label?{case:fixture.label}:{})}))};
 }

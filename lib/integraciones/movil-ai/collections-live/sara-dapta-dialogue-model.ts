@@ -1,7 +1,7 @@
 import vocabulary from './dapta-context-words.json'
 import socialVocabulary from './dapta-social-words.json'
 import dialogueVocabulary from './dapta-dialogue-words.json'
-import {saraBirthyearCopies,saraImageHandoff,isSaraPersistedCreditStatusCopy,saraPayInstallmentNativeMarker} from './public-copy'
+import {saraBirthyearCopies,saraImageHandoff,isSaraPersistedCreditStatusCopy,saraPayInstallmentNativeMarker,saraReportedPaymentNativeMarker,saraReportedPaymentCopy} from './public-copy'
 import {createSaraDaptaDialogueTransport,saraDaptaMaxCallCredits,saraDaptaMaxDailyCredits} from './sara-dapta-model'
 import type {NativeRow,OwnerContext} from './executor'
 import type {SaraDaptaContextStage} from './sara-dapta-context-model'
@@ -37,6 +37,7 @@ const enumValue=<T extends string>(values:readonly T[],value:unknown):value is T
  * worker. Native candidate discovery remains the sole authority for a turn. */
 export const saraDaptaDialogueCandidate=(row:NativeRow,protocolVersion:2|3=2)=>uuid.test(row.inbound_id)&&
   Number.isSafeInteger(row.conversation_version)&&row.conversation_version>0&&enumValue(protocolVersion===3?firstActions:actions,row.action_kind)&&
+  row.reply_text!==saraReportedPaymentNativeMarker&&row.reply_text!==saraReportedPaymentCopy&&
   !(row.action_kind==='handoff'&&row.reply_text===saraImageHandoff)&&
   !(row.action_kind==='balance'&&row.reply_text===saraPayInstallmentNativeMarker)&&
   !(row.action_kind==='clarification'&&(saraBirthyearCopies.includes(row.reply_text)||isSaraPersistedCreditStatusCopy(row.reply_text)))

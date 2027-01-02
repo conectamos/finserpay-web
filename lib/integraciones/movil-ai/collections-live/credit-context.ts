@@ -24,7 +24,7 @@ export type CreditProjection={cuotasPendientes:number;cuotasVencidas:number;valo
   hypotheticalPayment?:HypotheticalPaymentProjection
 }
 export type ContactAccess='primary'|'additional'|'session'
-type Context={status:'ready';contactAccess:ContactAccess;canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;paymentProof?:PaymentProofDescriptor;paymentClaimText?:string;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
+type Context={status:'ready';contactAccess:ContactAccess;canExtend:boolean;inboundRef:string;currentDocumentRef:string;nativeDigest:string|null;intent:'balance'|'receipt'|'paz-y-salvo';supportTopic:BalanceSupportTopic|null;reportedPayment?:true;paymentProof?:PaymentProofDescriptor;paymentClaimText?:string;context:{environment:'production';identity:{conversationRef:string;holderRef:string;documentRef:string;proofRef:string;purpose:'credit-support';verifiedAt:string;validUntil:string;verified:true;revoked:false};source:{kind:'official-finser';requestRef:string;sourceDigest:string;conversationRef:string;holderRef:string;documentRef:string;identityProofRef:string;observedAt:string;validUntil:string;ok:true;encontrado:true;estado:'AL_DIA'|'MORA'|'PAGADO';creditos:CreditProjection[];paymentMethods:[];documents:[]};existingPaymentAutomation:{active:boolean;verified:false}}}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const ref=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(value)
 const exact=(value:unknown,fields:string[]):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k))
@@ -163,6 +163,8 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const fields=['conversationId','inboundId','version','receivedAt','proofRef','ownerObservedAt','validUntil','credits','intent']
         if(bundle&&typeof bundle==='object'&&'intent' in bundle&&bundle.intent==='receipt'&&'receiptLimit' in bundle&&bundle.receiptLimit===3)fields.push('receiptLimit')
         const nativeDigest=bundle&&typeof bundle==='object'&&'nativeDigest' in bundle&&typeof bundle.nativeDigest==='string'&&/^[a-f0-9]{64}$/.test(bundle.nativeDigest)?bundle.nativeDigest:null
+        const reportedPayment=!!bundle&&typeof bundle==='object'&&'reportedPayment' in bundle&&bundle.reportedPayment===true&&'intent' in bundle&&bundle.intent==='receipt'&&nativeDigest!==null&&!('receiptLimit' in bundle)
+        if(reportedPayment)fields.push('reportedPayment')
         let grantRef:string|null=null
         let sessionRef:string|null=null
         let historicalExtension=false
@@ -253,7 +255,7 @@ export function createVerifiedHolderCreditSource(input:{enabled:boolean;reader:H
         const estado=creditos.some(item=>item.estado==='MORA')?'MORA':creditos.some(item=>item.estado==='AL_DIA')?'AL_DIA':'PAGADO'
         const sourceDigest=opaque(owner,'credit-source',JSON.stringify([identity,creditos,supportTopic,observedAt,requestRef,...(supportTopic==='pay-installment'?[holderFirstName]:[])]))
         const contactAccess:ContactAccess=sessionRef?'session':grantRef?'additional':'primary'
-        const verified:Context={status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,...(paymentProof?{paymentProof}:{}),...(paymentClaimText?{paymentClaimText}:{}),context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
+        const verified:Context={status:'ready',contactAccess,canExtend,inboundRef,currentDocumentRef:documentRef,nativeDigest,intent:bundle.intent,supportTopic,...(reportedPayment?{reportedPayment:true}:{}),...(paymentProof?{paymentProof}:{}),...(paymentClaimText?{paymentClaimText}:{}),context:{environment:'production',identity,source:{kind:'official-finser',requestRef,sourceDigest,conversationRef,holderRef,documentRef,identityProofRef:proofRef,observedAt,validUntil,ok:true,encontrado:true,estado,creditos,paymentMethods:[],documents:[]},existingPaymentAutomation:{active:contactAccess==='primary'&&input.nativeReceiptFlag===true,verified:false}}}
         if(sessionRef&&canExtend)extensionSessions.set(verified,sessionRef)
         if(holderFirstName!==null)paymentNames.set(verified,holderFirstName)
         return verified

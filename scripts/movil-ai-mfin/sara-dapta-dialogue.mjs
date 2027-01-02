@@ -674,9 +674,70 @@ const firstPrivateDefinitions=[
  [firstStage,'wanted text','text',firstStageBody],
  [firstIntent,'s text,rev text,proof text,inbound uuid','text',firstIntentBody],
 ]
+
+// Preserve the installed V3 bodies as an exact migration baseline. The
+// following public-language changes do not alter the holder or operation gates.
+const reviewNextPayment="^(?:(?:por favor )?revisar (?:(?:un|mi|el|algun) )?pago(?: por favor| gracias)?|algun pago)$"
+const reportedPayment="^(?:por favor )?(?:ya (?:(?:pague|pago)(?: (?:mi|la|el) (?:cuota|pago))?|(?:hice|realice) (?:el|mi) pago)|estoy al dia|pague)(?: por favor| gracias)?$"
+const reportedPaymentCopy='Gracias por avisarme. Por favor, envíame el comprobante de pago para que podamos revisarlo.'
+const reportedPaymentNativeMarker='Consultar recibo reciente del pago informado.'
+const repairedControlBody=replaceExact(firstControlBody,
+ `OR ${firstNormalized('raw')} IN (${firstControlWords},'1','2','1 dia','2 dias')`,
+ `OR ${firstNormalized('raw')} IN (${firstControlWords},'1','2','1 dia','2 dias')
+  OR ${firstNormalized('raw')}~${quote(reviewNextPayment)}
+  OR (raw!~'[¿?]' AND ${firstNormalized('raw')}~${quote(reportedPayment)})
+  OR copy_arg IN (${quote(reportedPaymentCopy)},${quote(reportedPaymentNativeMarker)})`)
+
+const explicitPostedPayment="(^| )(validar|verificar|confirmar|aplicado|registrado|registro|recibido|recibieron|llego|aparece|comprobante|comprobantes|pague|abonado)( |$)"
+const paymentSubject="(^| )(pago|pagos|pague|abono|abonos|transferencia|transferencias|consignacion|comprobante|comprobantes)( |$)"
+const repairedEvidenceBody=replaceExact(replaceExact(replaceExact(replaceExact(firstEvidenceBody,
+ `available AS (SELECT latest,CASE WHEN (latest~`,
+ `available AS (SELECT latest,CASE WHEN latest='por favor' AND history->(-2)->>'role'='user' THEN
+    coalesce((SELECT string_agg(item->>'text',' ' ORDER BY ord) FROM jsonb_array_elements(history) WITH ORDINALITY AS h(item,ord)
+      WHERE item->>'role'='user' AND ord>coalesce((SELECT max(prev_ord) FROM jsonb_array_elements(history) WITH ORDINALITY AS p(prev,prev_ord)
+        WHERE prev->>'role'='assistant'),0)),latest)
+    WHEN (latest~`),
+ `WHEN wanted='unknown' THEN topic IS NULL AND coalesce(intent,'') NOT IN ('balance','receipt','paz-y-salvo')`,
+ `WHEN wanted='unknown' THEN topic IS NULL AND coalesce(intent,'') NOT IN ('balance','receipt','paz-y-salvo')
+   AND NOT (latest='por favor' AND text~'(^| )(prorroga|prorrogas|plazo|extension|aplazar)( |$)')`),
+ `WHEN wanted='next-payment' THEN topic='next-payment' OR text~'(^| )(fecha|dia|cuando|proxima|siguiente|vence|vencimiento|toca)( |$)' AND text~'(^| )(pago|pagar|cuota|cuotas|vencimiento|vence)( |$)'`,
+ `WHEN wanted='next-payment' THEN topic='next-payment'
+   OR text~'(^| )(fecha|dia|cuando|proxima|siguiente|vence|vencimiento|toca)( |$)' AND text~'(^| )(pago|pagar|cuota|cuotas|vencimiento|vence)( |$)'
+   OR text~'(^| )(revisar|consultar|ver)( |$)' AND text~'(^| )(pago|cuota)( |$)' AND text!~${quote(explicitPostedPayment)}`),
+ `WHEN wanted='payment-status' THEN topic='payment-status' OR text~'(^| )(pago|pagos|pague|abono|abonos|transferencia|transferencias|consignacion|comprobante|comprobantes|plata)( |$)'`,
+ `WHEN wanted='payment-status' THEN ${live}.sara_payment_status_request(raw) OR text~${quote(explicitPostedPayment)} AND text~${quote(paymentSubject)}`)
+
+const repairedAliases=raw=>[
+ ['hoa|ola|hla|holaa+|hoola+|holi','hola'],['buenos diad|buenos dais','buenos dias'],
+ ['buenas tades|buenas tardez','buenas tardes'],['vieron|recibiste','recibieron'],
+ ['aplicaron|aplico|acreditaron|acredito','aplicado'],['registraron','registrado'],
+ ['nesecito|nesesito|necesio','necesito'],['prologa|proroga|prrorroga|prorrogga','prorroga'],
+ ['prologas|prorogas|prrorrogas','prorrogas'],['xfa|xfi|porfa','por favor'],
+].reduce((value,[from,to])=>`regexp_replace(${value},'\\m(${from})\\M','${to}','gi')`,firstAliases(raw))
+const repairedMessagesBody=replaceExact(firstMessagesBody,firstAliases('m.text'),repairedAliases('m.text'))
+const repairedIntentBody=replaceExact(firstIntentBody,
+ `WHERE m."sentAt" BETWEEN a.paused_at AND clock_timestamp() AND m."sentAt">clock_timestamp()-interval '23 hours'`,
+ `WHERE m."sentAt" BETWEEN a.paused_at AND clock_timestamp() AND m."sentAt">clock_timestamp()-interval '23 hours'
+   AND ${firstNormalized('m.text')}!~${quote(reviewNextPayment)}
+   AND NOT (m.text!~'[¿?]' AND ${firstNormalized('m.text')}~${quote(reportedPayment)})`)
+const repairedPresentationBody=replaceExact(firstPresentationBody,
+ `  SELECT d.*,x.descriptor AS model_descriptor INTO a FROM ${table} d JOIN`,
+ `  IF t.action_kind='clarification' AND t.source_digest IS NULL AND t.document_digest IS NULL AND o.text=${quote(reportedPaymentCopy)} THEN
+   IF o."presentationText" IS NOT NULL THEN RAISE EXCEPTION 'Sara dialogue presentation proof mismatch'; END IF;
+   RETURN QUERY SELECT o.text; RETURN;
+  END IF;
+  SELECT d.*,x.descriptor AS model_descriptor INTO a FROM ${table} d JOIN`)
+const repairedDialogueBodies=new Map([...daptaFirstDialogueBodies,[messages+'(text,text,text,uuid)',repairedMessagesBody],[presentation,repairedPresentationBody]])
+const repairedPrivateDefinitions=firstPrivateDefinitions.map(definition=>{
+ const [signature,args,returns]=definition
+ if(signature===firstControl)return [signature,args,returns,repairedControlBody]
+ if(signature===firstEvidence)return [signature,args,returns,repairedEvidenceBody]
+ if(signature===firstIntent)return [signature,args,returns,repairedIntentBody]
+ return definition
+})
 export const saraDaptaExtensionContextPresentationBody=extensionPresentationBody
 export const saraDaptaExtensionContextSettleBody=settleBody
-const isExtensionContextMessages=body=>body===extensionContextMessagesBody||body===saraDaptaExtensionContextV1MessagesBody||body===firstMessagesBody
+const isExtensionContextMessages=body=>body===extensionContextMessagesBody||body===saraDaptaExtensionContextV1MessagesBody||body===firstMessagesBody||body===repairedMessagesBody
 const isExtensionContextAdmit=body=>body===extensionContextAdmitBody||body===saraDaptaExtensionContextV1AdmitBody||body===persistedCreditAdmitBody||body===payInstallmentAdmitBody||body===firstAdmitBody
 
 const materializeBody=`
@@ -906,7 +967,7 @@ export async function verifySaraDaptaExtensionContext(db,{access='either'}={}){
 
 export async function upgradeSaraDaptaExtensionContext(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
- if(row?.body===extensionContextMessagesBody||row?.body===firstMessagesBody)return verifySaraDaptaExtensionContext(db)
+ if(row?.body===extensionContextMessagesBody||row?.body===firstMessagesBody||row?.body===repairedMessagesBody)return verifySaraDaptaExtensionContext(db)
  if(row?.body!==resumeMessagesBody&&row?.body!==saraDaptaExtensionContextV1MessagesBody)throw Error('Sara extension context dialogue baseline drift')
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
  await verifyDialogueSchema(db,{expectedBodies:row.body===saraDaptaExtensionContextV1MessagesBody?extensionContextDialogueV1Bodies:extensionDialogueBodies})
@@ -972,7 +1033,10 @@ async function firstConstraint(db,column,expected){
 export async function verifySaraDaptaFirstDialogue(db,{access='either'}={}){
  await verifyResumeContextBoundary(db);await verifyHumanImageRouteBoundary(db);await verifyExtensionContextBoundary(db)
  await firstConstraint(db,'intent',firstIntents);await firstConstraint(db,'native_kind',firstKinds)
- for(const [signature,,returns,body] of firstPrivateDefinitions){
+ const {rows:[projection]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[messages+'(text,text,text,uuid)'])
+ if(projection?.body!==firstMessagesBody&&projection?.body!==repairedMessagesBody)throw Error('Sara first dialogue projection drift')
+ const repaired=projection.body===repairedMessagesBody
+ for(const [signature,,returns,body] of repaired?repairedPrivateDefinitions:firstPrivateDefinitions){
   const {rows:[row]}=await db.query(`SELECT p.prosrc AS body,p.proowner=current_user::regrole AS owned,
    NOT p.prosecdef AS invoker,p.provolatile='s' AS stable,p.proconfig::text='{search_path=pg_catalog}' AS safe_path,
    NOT p.proretset AS scalar,p.prorettype::regtype::text=$2 AS return_type,l.lanname='sql' AS sql_language,
@@ -980,12 +1044,12 @@ export async function verifySaraDaptaFirstDialogue(db,{access='either'}={}){
    FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure($1)`,[signature,returns])
   if(!row||row.body!==body||Object.entries(row).some(([key,value])=>key!=='body'&&value!==true))throw Error('Sara first dialogue helper drift: '+signature)
  }
- return verifyDialogueSchema(db,{access,expectedBodies:daptaFirstDialogueBodies})
+ return verifyDialogueSchema(db,{access,expectedBodies:repaired?repairedDialogueBodies:daptaFirstDialogueBodies})
 }
 
 export async function upgradeSaraDaptaFirstDialogue(db){
  const {rows:[row]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[admit])
- if(row?.body===firstAdmitBody)return verifySaraDaptaFirstDialogue(db)
+ if(row?.body===firstAdmitBody)return upgradeSaraDaptaPaymentSemantics(db)
  if(row?.body!==payInstallmentAdmitBody)throw Error('Sara first dialogue baseline drift')
  await verifySaraPayInstallmentDialogue(db)
  for(const [column,current,next] of [['intent',intents,firstIntents],['native_kind',kinds,firstKinds]]){
@@ -1000,6 +1064,24 @@ export async function upgradeSaraDaptaFirstDialogue(db){
  for(const [signature,body] of [[messages+'(text,text,text,uuid)',firstMessagesBody],[admit,firstAdmitBody],[settle,firstSettleBody],[presentation,firstPresentationBody]]){
   const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===signature)
   const name=signature.slice(0,signature.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
+ }
+ return upgradeSaraDaptaPaymentSemantics(db)
+}
+
+async function upgradeSaraDaptaPaymentSemantics(db){
+ await verifySaraDaptaFirstDialogue(db)
+ const signature=messages+'(text,text,text,uuid)'
+ const {rows:[current]}=await db.query('SELECT prosrc AS body FROM pg_proc WHERE oid=to_regprocedure($1)',[signature])
+ if(current?.body===repairedMessagesBody)return true
+ if(current?.body!==firstMessagesBody)throw Error('Sara dialogue payment semantics baseline drift')
+ for(const [helper,args,returns,body] of repairedPrivateDefinitions.filter(definition=>[firstControl,firstEvidence,firstIntent].includes(definition[0]))){
+  const name=helper.slice(0,helper.indexOf('('))
+  await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE sql STABLE SET search_path=pg_catalog AS $first$${body}$first$`)
+ }
+ for(const [target,body] of [[signature,repairedMessagesBody],[presentation,repairedPresentationBody]]){
+  const [,args,returns,language,volatility,definer]=definitions.find(definition=>definition[0]===target)
+  const name=target.slice(0,target.indexOf('('))
   await db.query(`CREATE OR REPLACE FUNCTION ${name}(${args}) RETURNS ${returns} LANGUAGE ${language} ${volatility}${definer?' SECURITY DEFINER':''} SET search_path=pg_catalog AS $dialogue$${body}$dialogue$`)
  }
  return verifySaraDaptaFirstDialogue(db)

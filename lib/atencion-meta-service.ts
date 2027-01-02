@@ -225,6 +225,14 @@ export function createAttentionMetaService(store: Store, adapter: Adapter, colle
   };
 }
 
+export function saraReportedPaymentOwnsReceiptRequests(env:NodeJS.ProcessEnv=process.env) {
+  return env.FINSER_MOVIL_SARA_REPORTED_PAYMENT_ENABLED==='true' && getMetaAttentionScope(env)!==null &&
+    env.FINSER_MOVIL_COLLECTIONS_LIVE_ENABLED==='true' && env.FINSER_MOVIL_COLLECTIONS_LIVE_RESIDENT_ENABLED==='true' &&
+    env.FINSER_MOVIL_COLLECTIONS_LIVE_DISPATCHER==='finser-resident' && env.FINSER_MOVIL_COLLECTIONS_LIVE_PUBLIC_ONLY==='false' &&
+    env.FINSER_MOVIL_COLLECTIONS_LIVE_FINANCIAL_ENABLED==='true' && env.FINSER_MOVIL_COLLECTIONS_LIVE_DOCUMENTS_ENABLED==='true' &&
+    env.FINSER_MOVIL_COLLECTIONS_IDENTITY_ENABLED==='true' && env.FINSER_MOVIL_COLLECTIONS_IDENTITY_APPROVED==='true';
+}
+
 export async function attentionMetaRuntime() {
   const adapter = createMetaAttentionAdapter();
   const scope = getMetaAttentionScope();
@@ -241,7 +249,10 @@ export async function attentionMetaRuntime() {
     sendingEnabled: status.canSend, cutoverConfirmed: status.cutoverConfirmed,
     onReminderOptOut: persistAttentionReminderOptOut,
     onWelcomePermission: persistWelcomePermissionDecision,
-    ...(receipts?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
+    // Sara owns new reported-payment turns once the matching resident release
+    // is enabled. Previously queued receipts and delivery events still use
+    // their legacy outbox; the native resident excludes any matching legacy job.
+    ...(receipts&&!saraReportedPaymentOwnsReceiptRequests()?{onPaymentReceiptRequested:receipts.enqueueAttentionPaymentReceipt}:{}),
     ...(receipts||appliedReceipts||settlements?{onPaymentReceiptDelivery:async (db,event,deliveryScope)=>
       !!(await receipts?.applyAttentionPaymentReceiptDelivery(db,event,deliveryScope)
         || await appliedReceipts?.applyPaymentAppliedReceiptDelivery(db,event,deliveryScope)

@@ -13,7 +13,7 @@ const {createSaraDaptaDialogueModel}=await jiti.import('../lib/integraciones/mov
 const {createCollectionsLiveRuntime}=await jiti.import('../lib/integraciones/movil-ai/collections-live/runtime.ts')
 const {createMetaAttentionAdapter,META_ATTENTION_LINE}=await jiti.import('../lib/atencion-meta.ts')
 const {attentionMetaMessage,attentionMetaReplyMessage}=await jiti.import('../lib/atencion-meta-storage.ts')
-const {saraPaymentHelp,saraIdentifiedMenu,saraBirthyearOffer}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
+const {saraPaymentHelp,saraIdentifiedMenu,saraBirthyearOffer,saraReportedPaymentNativeMarker,saraReportedPaymentCopy}=await jiti.import('../lib/integraciones/movil-ai/collections-live/public-copy.ts')
 const documentPrompt='Claro, compárteme tu número de cédula para revisar tu crédito.'
 const uuid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`
 const owner={scopeRef:'MCOL-S-'+'1'.repeat(32),ownerRevision:'OWNER-0001',proofDigest:'a'.repeat(64)}
@@ -243,6 +243,46 @@ test('resident v3 waits for Dapta then reserves a fresh native decision instead 
   assert.ok(phases.indexOf('provider')<phases.indexOf('settle'))
   assert.ok(phases.indexOf('settle')<phases.indexOf('reobserve'))
   assert.ok(phases.indexOf('reobserve')<phases.indexOf('reserve'))
+})
+
+test('reported payment without authorized document sends one proof request with no financial or document digest',async t=>{
+  const pem=readFileSync(new URL('../scripts/movil-ai-mfin/tls-ca-root-fixture.pem',import.meta.url),'utf8')
+  const ca=new X509Certificate(pem),date=new Date(Date.parse(ca.validFrom)+10000),prefix='FINSER_MOVIL_COLLECTIONS_LIVE_'
+  const config={[prefix+'ENABLED']:'true',[prefix+'RESIDENT_ENABLED']:'true',[prefix+'DISPATCHER']:'finser-resident',[prefix+'PUBLIC_ONLY']:'true',
+    [prefix+'SCOPE_REF']:owner.scopeRef,[prefix+'PG_ROLE']:'movil_collections_live_worker',
+    [prefix+'DATABASE_URL']:`postgresql://movil_collections_live_worker:${Buffer.alloc(32,5).toString('base64url')}@postgres.railway.internal/railway`,
+    [prefix+'PG_CA_PEM']:pem,[prefix+'PG_CA_SHA256']:ca.fingerprint256,[prefix+'REQUEST_KEY_ID']:'dialogue-request-fixture',[prefix+'REQUEST_KEY_HEX']:Buffer.alloc(32,1).toString('hex'),
+    [prefix+'RESPONSE_KEY_ID']:'dialogue-response-fixture',[prefix+'RESPONSE_KEY_HEX']:Buffer.alloc(32,2).toString('hex'),[prefix+'REFERENCE_KEY_HEX']:Buffer.alloc(32,3).toString('hex'),
+    WHATSAPP_ATTENTION_PHONE_NUMBER_ID:'1162059967000416',WHATSAPP_ATTENTION_BUSINESS_ACCOUNT_ID:'2148284059050848',FINSER_MOVIL_SARA_DAPTA_ENABLED:'true',
+    FINSER_MOVIL_SARA_DAPTA_CONTEXT_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_DIALOGUE_ENABLED:'true',FINSER_MOVIL_SARA_DAPTA_FLOW_URL:flowUrl,FINSER_MOVIL_SARA_DAPTA_DAILY_CREDITS:'3000',
+    FINSER_MOVIL_COLLECTIONS_DAPTA_DIALOGUE_FIRST_ENABLED:'true'}
+  const row={inbound_id:uuid(81),conversation_id:uuid(82),conversation_version:1,action_kind:'balance',reply_text:saraReportedPaymentNativeMarker,
+    inbound_at:new Date(date.getTime()-1000),observed_at:new Date(date.getTime()-500),valid_until:new Date(date.getTime()+60000),proof_ref:'LAB-PROOF'}
+  const oid=uuid(83),lease=uuid(84),posts=[]
+  let accepted=false,reserves=0
+  t.mock.method(console,'info',()=>{})
+  t.mock.method(globalThis,'fetch',async()=>{assert.fail('Reported payment must not reach Dapta')})
+  const provider={async verifyConnection(){},async sendText(input,beforePost){await beforePost();posts.push(input.text);return {providerMessageId:'wamid.reported-payment-fixture',recipient:input.recipient}}}
+  const roleCheck={login:'movil_collections_live_worker',role:'movil_collections_live_worker',encrypted:true,restricted:true,no_memberships:true,no_tables:true,no_schema_create:true,no_other_definers:true}
+  const runtime=createCollectionsLiveRuntime(config,()=>provider,()=>({async connect(){return {async query(sql,params=[]){
+    if(sql.startsWith('SELECT session_user'))return {rows:[roleCheck]}
+    if(sql.includes('set_config')||['BEGIN','BEGIN READ ONLY','COMMIT','ROLLBACK','SET LOCAL jit=off','SET LOCAL log_parameter_max_length_on_error=0'].includes(sql))return {rows:[]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.resident_admit'))return {rows:[{owner_revision:owner.ownerRevision,proof_digest:owner.proofDigest}]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.observe'))return {rows:accepted?[]:[row]}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.reserve')){
+      assert.deepEqual(params.slice(7),['clarification',saraReportedPaymentCopy,null,null]);reserves++
+      return {rows:[{result:'reserved',outbox_id:oid,lease_token:lease,contact_key:'573000000000',inbound_at:row.inbound_at,inbound_wamid:'wamid.reported',reply_text:saraReportedPaymentCopy}]}
+    }
+    if(sql.startsWith('SELECT * FROM movil_collections_live.sara_dapta_dialogue_presentation'))return {rows:[{text:saraReportedPaymentCopy}]}
+    if(sql.startsWith('SELECT movil_collections_live.start_send'))return {rows:[{started:true}]}
+    if(sql.startsWith('SELECT movil_collections_live.finish_send')){accepted=true;return {rows:[{state:'accepted'}]}}
+    if(sql.startsWith('SELECT * FROM movil_collections_live.read_receipt'))return {rows:[{inbound_id:row.inbound_id,conversation_id:row.conversation_id,outbox_id:oid,expected_version:1,received_at:row.inbound_at,action_kind:'clarification',status:'accepted',occurred_at:date,human_queued:false}]}
+    assert.fail('Unexpected reported-payment SQL: '+sql.slice(0,150))
+  },release(){}}}}),()=>date)
+  for(let n=0;n<3&&!accepted;n++)await runtime.tick()
+  assert.equal(accepted,true)
+  assert.equal(reserves,1)
+  assert.deepEqual(posts,[sign(saraReportedPaymentCopy)])
 })
 
 test('Meta renders the bound presentation but retains the exact native menu and identity controls',async()=>{

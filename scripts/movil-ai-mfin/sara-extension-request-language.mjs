@@ -80,6 +80,10 @@ const currentBody=saraExtensionRequestLanguageV3Body.replace('SELECT phrase=',()
   .replace('\n    FROM (SELECT',()=>`\n      OR (${subjunctivePaymentRequest})) AND phrase !~ ${quote(requestInformation)}\n    FROM (SELECT regexp_replace(`)
   .replace(' AS phrase) request',()=>`,${quote(extensionSpelling)},${quote('\\1prorroga')},'g') AS phrase) request`)
 
+const correctedCourtesyBody=currentBody
+  .replace('FROM (SELECT regexp_replace(',()=> 'FROM (SELECT regexp_replace(regexp_replace(')
+  .replace(' AS phrase) request',()=>`,${quote('(^| )nesecito(?= |$)')},${quote('\\1necesito')},'g') AS phrase) request`)
+
 async function definition(db,name=signature){
   const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,to_jsonb(p)-'prosrc' AS authority,
     p.proowner=current_user::regrole AS owner,l.lanname AS language,p.provolatile AS volatility,p.prosecdef AS definer,
@@ -96,7 +100,7 @@ async function definition(db,name=signature){
 export async function upgradeSaraExtensionRequestLanguage(db){
   await verifySaraBirthyearAuth(db,{access:'active'})
   const before=await definition(db)
-  if(before.body===currentBody)return verifySaraExtensionRequestLanguage(db)
+  if(before.body===currentBody||before.body===correctedCourtesyBody)return verifySaraExtensionRequestLanguage(db)
   if([saraExtensionRequestLanguageV1Body,saraExtensionRequestLanguageV2Body,saraExtensionRequestLanguageV3Body].includes(before.body)){
     if(before.ddl.split(before.body).length!==2)throw Error('Unexpected Sara extension language baseline')
     const topic=await definition(db,topicSignature)
@@ -126,7 +130,7 @@ export async function upgradeSaraExtensionRequestLanguage(db){
 
 export async function verifySaraExtensionRequestLanguage(db){
   await verifySaraBirthyearAuth(db,{access:'active'})
-  if((await definition(db)).body!==currentBody)throw Error('Sara extension language migration missing')
+  if(![currentBody,correctedCourtesyBody].includes((await definition(db)).body))throw Error('Sara extension language migration missing')
   const topic=await definition(db,topicSignature)
   if(topic.body.split(saraExtensionTopicGuard).length!==2)throw Error('Sara extension topic precedence missing')
   const {rows:[result]}=await db.query(`SELECT ${live}.natural_extension_request($1) AS extension,
@@ -150,4 +154,25 @@ export async function verifySaraExtensionRequestLanguage(db){
   if(result?.extension!==true||result.intent!=='balance'||result.topic!==null||!result.explicit||!result.nominal||!result.purpose||!result.spelling||!result.subjunctive||!result.faq||!result.past_payment||!result.confirmation)
     throw Error('Sara extension language routing mismatch')
   return true
+}
+
+export async function upgradeSaraExtensionCourtesySpelling(db){
+ await verifySaraExtensionRequestLanguage(db)
+ const before=await definition(db)
+ if(before.body===correctedCourtesyBody)return verifySaraExtensionCourtesySpelling(db)
+ if(before.body!==currentBody||before.ddl.split(before.body).length!==2)throw Error('Sara extension courtesy spelling baseline drift')
+ await db.query(before.ddl.replace(before.body,()=>correctedCourtesyBody))
+ const after=await definition(db)
+ if(after.body!==correctedCourtesyBody||JSON.stringify(after.authority)!==JSON.stringify(before.authority))
+   throw Error('Sara extension courtesy spelling authority drift')
+ return verifySaraExtensionCourtesySpelling(db)
+}
+export async function verifySaraExtensionCourtesySpelling(db){
+ await verifySaraExtensionRequestLanguage(db)
+ if((await definition(db)).body!==correctedCourtesyBody)throw Error('Sara extension courtesy spelling missing')
+ const {rows:[check]}=await db.query(`SELECT ${live}.natural_extension_request('Nesecito una prologa') AS typo,
+  ${live}.support_intent('Nesecito una prologa')='balance' AS intent,
+  NOT ${live}.natural_extension_request('No nesecito una prologa') AS refusal`)
+ if(!check||Object.values(check).some(value=>value!==true))throw Error('Sara extension courtesy spelling drift')
+ return true
 }

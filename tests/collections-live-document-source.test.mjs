@@ -64,6 +64,26 @@ test('free-form receipt uses the official latest verified payment and produces a
   assert.equal(data.state.reads.filter(item=>item.sql.includes('read_bundle')).at(-1).values[4],outbox)
 })
 
+test('reported-payment receipt marker is accepted only for the native primary receipt bundle',async()=>{
+  const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
+  const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')
+  const read=value=>createVerifiedHolderCreditSource({enabled:true,reader:{read:async()=>value},referenceKey,
+    canonical:officialCreditPlanPorts,birthyearEnabled:true,clock:()=>now}).read(owner,inbound,'LAB-REPORTED-PAYMENT')
+  const marked=fixture()
+  marked.state.bundle.reportedPayment=true
+  const primary=await read({...marked.state.bundle,nativeDigest:sourceDigest})
+  assert.equal(primary.status,'ready')
+  assert.equal(primary.contactAccess,'primary')
+  assert.equal(primary.reportedPayment,true)
+  for(const invalid of [{reportedPayment:false},{intent:'balance'},{receiptLimit:3},{holderYearSessionRef:outbox}]){
+    assert.equal((await read({...marked.state.bundle,nativeDigest:sourceDigest,...invalid})).status,'blocked')
+  }
+  marked.state.bundle.holderYearSessionRef=outbox
+  marked.state.rawReads=0
+  assert.equal(await create(marked).read(owner,inbound,null,sourceDigest),null)
+  assert.equal(marked.state.rawReads,0)
+})
+
 test('registered INSCRITO and APROBADO credits retain balance and verified receipt access while other state boundaries remain enforced',async()=>{
   const {createVerifiedHolderCreditSource}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context.ts')
   const {officialCreditPlanPorts}=await jiti.import('../lib/integraciones/movil-ai/collections-live/credit-context-native.ts')

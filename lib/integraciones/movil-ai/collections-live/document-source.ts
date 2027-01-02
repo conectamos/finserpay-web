@@ -11,11 +11,12 @@ import {buildCreditPazYSalvoPdf,type CreditPazYSalvoPdfInput} from '@/lib/credit
 import {buildCreditPaymentPlan} from '@/lib/credit-payment-plan'
 import {resolveCreditPaymentSummary} from '@/lib/credit-factory'
 import {parseCapitalPlanSnapshot} from '@/lib/credit-principal-payment'
+import {colombiaDateKey} from '@/lib/colombia-date'
 import type {AttentionDb} from '@/lib/atencion-storage'
 import type {OwnerContext} from './executor'
 
 type SubjectCredit={id:number;folio:string;estado:string;montoCredito:number;valorCuota:number;plazoMeses:number|null;frecuenciaPago:string;fechaPrimerPago:string|null;fechaProximoPago:string|null;pazYSalvoEmitidoAt:string|null;planCapitalVigente:unknown;abonos:Array<{id:number;valor:number;fechaAbono:string}>}
-type Bundle={conversationId:string;inboundId:string;version:number;receivedAt:string;proofRef:string;ownerObservedAt:string;validUntil:string;intent:'receipt'|'paz-y-salvo';receiptLimit?:3;credits:[SubjectCredit]}
+type Bundle={conversationId:string;inboundId:string;version:number;receivedAt:string;proofRef:string;ownerObservedAt:string;validUntil:string;intent:'receipt'|'paz-y-salvo';receiptLimit?:3;reportedPayment?:true;credits:[SubjectCredit]}
 type Credit=AttentionReceiptCredit&{cuotaInicial:number;deliverableLabel:string|null;deviceUid:string;referenciaEquipo:string|null;imei:string;sedeNombre:string}
 type Payment=AttentionReceiptPayment&{fechaEfectivaPagoVerificada:boolean}
 type SourceRow={bundle:unknown;source_digest:string|null}
@@ -46,8 +47,9 @@ const validOwner=(owner:OwnerContext)=>exact(owner,['scopeRef','ownerRevision','
 
 function parseBundle(value:unknown,inboundId:string,now:Date):Bundle|null{
   const batch=!!value&&typeof value==='object'&&'receiptLimit' in value&&value.receiptLimit===3&&'intent' in value&&value.intent==='receipt'
+  const reported=!!value&&typeof value==='object'&&'reportedPayment' in value&&value.reportedPayment===true&&'intent' in value&&value.intent==='receipt'&&!batch
   // The document contract accepts only the registered holder's bundle.
-  const fields=batch?[...bundleKeys,'receiptLimit']:bundleKeys
+  const fields=batch?[...bundleKeys,'receiptLimit']:reported?[...bundleKeys,'reportedPayment']:bundleKeys
   if(!exact(value,fields)||typeof value.conversationId!=='string'||!uuid.test(value.conversationId)||value.inboundId!==inboundId||!positiveId(value.version)||!ref(value.proofRef)||value.intent!=='receipt'&&value.intent!=='paz-y-salvo'||!Array.isArray(value.credits)||value.credits.length!==1)return null
   const received=instant(value.receivedAt),observed=instant(value.ownerObservedAt),until=instant(value.validUntil),at=now.getTime()
   if(![received,observed,until,at].every(Number.isFinite)||received>at||observed>at||until<=at||at-observed>120_000||until-observed>120_000)return null
@@ -176,6 +178,11 @@ export function createCollectionsDocumentSource(input:{
           // A pending latest payment must not silently produce an older receipt.
           const latest=active.at(-1)
           if(!latest||latest.fechaEfectivaPagoVerificada!==true||instant(latest.fechaAbono)>at.getTime())return null
+          if(bundle.reportedPayment){
+            const paymentDay=Date.parse(colombiaDateKey(new Date(instant(latest.fechaAbono)))+'T00:00:00Z')
+            const requestedDay=Date.parse(colombiaDateKey(new Date(instant(bundle.receivedAt)))+'T00:00:00Z')
+            if(!Number.isFinite(paymentDay)||!Number.isFinite(requestedDay)||paymentDay>requestedDay||requestedDay-paymentDay>2*86_400_000)return null
+          }
           const official=await buildAttentionPaymentReceiptPdfInput(tx,credit,latest,active)
           return {kind:'receipt',pdf:official.pdf} as const
         }

@@ -87,6 +87,8 @@ export const saraPaymentProofDocument = 'Recibí tu comprobante. Para verificar 
 export const saraCorrectedDocumentPrompt = 'Vi que editaste un mensaje. Confírmame la cédula del titular, sin puntos ni espacios.'
 export const saraDocumentAcknowledged = 'Recibí tu cédula. ¿Quieres revisar un pago o algún dato de tu crédito?'
 export const saraPaymentImagePrompt = 'Recibí tu imagen. Si es un comprobante, dime «Validar el pago» para revisarlo.'
+export const saraReportedPaymentNativeMarker = 'Consultar recibo reciente del pago informado.'
+export const saraReportedPaymentCopy = 'Gracias por avisarme. Por favor, envíame el comprobante de pago para que podamos revisarlo.'
 export const saraImageHandoff = 'Recibí tu imagen. Voy a pasarla a un asesor para que la revise.'
 // Historical wording must not reach customers after the human-image handoff.
 // Compare the complete phrases, allowing for signing, punctuation, accents or

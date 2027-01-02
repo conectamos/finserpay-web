@@ -4,7 +4,7 @@ import {createCollectionsLiveExecutor,type OwnerContext,type Claim,type PublicDe
 import {createNativeHolderCreditSource} from './credit-context-native'
 import {collectionsAccountSummary,collectionsUnavailableCertificateReply} from './account-summary'
 import {paymentProofSummary,readTypedPaymentClaim,type PaymentOcr} from './payment-proof'
-import {saraTerminalCreditDenial,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry,isRetiredSaraImageCopy} from './public-copy'
+import {saraTerminalCreditDenial,saraBirthyearCopies,saraBirthyearOffer,saraBirthyearPrompt,saraBirthyearRetry,saraBirthyearBlocked,saraVerifiedServiceCopies,saraReadDelayed,saraReadSessionPrompt,saraReadSessionRetry,saraReportedPaymentCopy,saraReportedPaymentNativeMarker,isRetiredSaraImageCopy} from './public-copy'
 import {createResidentHealth,type ResidentHealthSnapshot} from './resident-health'
 import {disabledResidentRecovery,type ResidentRecoverySnapshot} from './resident-recovery'
 import {createRecoverableCollectionsPool} from './resident-pool'
@@ -324,6 +324,19 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
         if(isRetiredSaraImageCopy(row.reply_text)){report('retired-image-copy');continue}
         if(contextPending(owner,row))continue
         const key=financialKey(owner,row)
+        if(row.action_kind==='balance'&&row.reply_text===saraReportedPaymentNativeMarker){
+          let reply:NativeRow={...row,action_kind:'clarification',reply_text:saraReportedPaymentCopy,source_digest:undefined,document_digest:undefined}
+          try{
+            const credit=await holder?.read(owner,row.inbound_id,`BALANCE-${digest(Buffer.from(row.inbound_id)).slice(0,32)}`)
+            if(credit?.status==='ready'&&credit.contactAccess==='primary'&&credit.intent==='receipt'&&credit.reportedPayment===true&&credit.nativeDigest){
+              const doc=await documents?.read(owner,row.inbound_id,null,credit.nativeDigest)
+              if(doc?.kind==='receipt'&&doc.sourceDigest===credit.nativeDigest)reply={...row,action_kind:'document',reply_text:doc.caption,source_digest:doc.sourceDigest,document_digest:doc.documentDigest}
+            }
+          }catch{report('financial-row-unavailable')}
+          resetReadFailure(financialCycle,key)
+          prepared.push(reply)
+          continue
+        }
         if(row.action_kind!=='balance'){resetReadFailure(financialCycle,key);prepared.push(row);continue}
         if(financialCycle&&(financialCycle.extensionCommitHeld.has(row.inbound_id)||delayedReads.get(key)?.extensionUncertain))continue
         if(financialCycle?.failedReads.has(key)){
@@ -452,7 +465,7 @@ function source(pool:DriverPool,holder:HolderSource|null,documents:DocumentSourc
       const rows=await observation(owner,true)
       let committed=false
       for(const row of rows){
-        if(row.action_kind!=='balance'||isRetiredSaraImageCopy(row.reply_text))continue
+        if(row.action_kind!=='balance'||row.reply_text===saraReportedPaymentNativeMarker||isRetiredSaraImageCopy(row.reply_text))continue
         // V3 must seal the customer's interpretation before preparing any
         // protected read or operation. Exact controls are declined by model
         // admission and proceed in the next resident cycle; provider failures

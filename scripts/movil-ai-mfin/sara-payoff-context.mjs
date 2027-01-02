@@ -202,11 +202,13 @@ export async function upgradeSaraReviewQuestions(db){
   if(states[0]!==states[1])throw Error('Partial Sara review upgrade')
   if(!states[0])for(const [signature,anchor,fragment] of reviewAliases)
     await patch(db,signature,body=>exactly(body,anchor,fragment+anchor))
+  const reviewRevised=(await definition(db,topic)).body.includes('/* sara_review_next_payment_v1 */')
+  const reviewTopic=reviewRevised?'next-payment':'payment-history'
   const {rows}=await db.query(`SELECT bool_and(
     ${live}.support_intent(label) IS NOT DISTINCT FROM 'balance' AND
     ${live}.account_question_topic(label) IS NOT DISTINCT FROM expected AND
     ${identity}.birth_topic(label) IS NOT DISTINCT FROM expected
-  ) AS ok FROM (VALUES ('Revisar pago','payment-history'), ('Revisar algún pago','payment-history'),
+  ) AS ok FROM (VALUES ('Revisar pago','${reviewTopic}'), ('Revisar algún pago','${reviewTopic}'),
     ('Consultar credito','balance'), ('Consultar mi crédito','balance')) AS cases(label,expected)`)
   if(rows[0]?.ok!==true)throw Error('Sara review question routing mismatch')
   return true

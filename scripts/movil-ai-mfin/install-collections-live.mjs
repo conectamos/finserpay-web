@@ -658,6 +658,9 @@ export async function applySaraImageHandoffSchema(db){
  await extensionConversation.upgradeSaraExtensionPendingDocument(db);
  await dialogue.upgradeSaraDaptaFirstDialogue(db);
  await daptaFirst.upgradeSaraDaptaFirstBridge(db);
+ await extensionLanguage.upgradeSaraExtensionCourtesySpelling(db);
+ await extensionConversation.upgradeSaraExtensionCourtesyPending(db);
+ await proof.upgradeSaraPaymentReviewRouting(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
  await images.verifySaraConversationState(db);
@@ -679,6 +682,9 @@ export async function applySaraImageHandoffSchema(db){
  await extensionConversation.verifySaraExtensionPendingDocument(db);
  await dialogue.verifySaraDaptaFirstDialogue(db,{access:'active'});
  await daptaFirst.verifySaraDaptaFirstBridge(db);
+ await extensionLanguage.verifySaraExtensionCourtesySpelling(db);
+ await extensionConversation.verifySaraExtensionCourtesyPending(db);
+ await proof.verifySaraPaymentReviewRouting(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
