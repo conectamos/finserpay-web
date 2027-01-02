@@ -129,7 +129,16 @@ test('v3 predeploy proves Dapta can direct distinct official operations despite 
   const result=await verifyDaptaFirstProvider({env,fetchImpl:mock});
   assert.deepEqual(result.intents,[...expected.values()]);assert.equal(seen.length,expected.size);
   assert.equal(result.safeStyleSyntax,expected.size);
+  assert.deepEqual(result.repeatedSyntheticCases,[]);
   assert.ok(maximum<=2);assert.equal(result.verified,true);assert.equal(JSON.stringify(result).includes(key),false);
+  let unknownAttempts=0;
+  const recovered=await verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
+    const value=await (await mock(url,options)).json();
+    if(value.result.intent==='unknown'&&++unknownAttempts===1)value.result.intent='greeting';
+    return Response.json(value);
+  }});
+  assert.equal(unknownAttempts,2);
+  assert.deepEqual(recovered.repeatedSyntheticCases,[{intent:'unknown',initial:'greeting'}]);
   await assert.rejects(verifyDaptaFirstProvider({env,fetchImpl:async()=>Response.json({result:{version:2,intent:'greeting',lead:null,closing:null}})}),/v3 synthetic verification failed/);
   const unsafeStyle=await verifyDaptaFirstProvider({env,fetchImpl:async(url,options)=>{
     const value=await (await mock(url,options)).json();

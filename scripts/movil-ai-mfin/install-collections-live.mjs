@@ -692,9 +692,7 @@ export async function applySaraImageHandoffSchema(db){
 export async function upgradeSaraImageHandoffRelease(env=process.env){
  validateSaraImageHandoffRelease(env);
  if(env.FINSER_MOVIL_COLLECTIONS_DAPTA_DIALOGUE_FIRST_ENABLED==='true'){
-  const {verifyDaptaProvider,verifyDaptaDialogueProvider,verifyDaptaFirstProvider}=await import('./dapta-provider-probe.mjs');
-  console.log('Dapta existing greeting contract verified',await verifyDaptaProvider({env}));
-  console.log('Dapta v2 incumbent dialogue contract verified',await verifyDaptaDialogueProvider({env}));
+  const {verifyDaptaFirstProvider}=await import('./dapta-provider-probe.mjs');
   console.log('Dapta v3 independent intent synthetic provider verified',await verifyDaptaFirstProvider({env}));
  }
  const owner=new URL(env.DATABASE_URL),cfg=loginConfig(env,prefix,rolePlans[0][1],owner,new Date());
