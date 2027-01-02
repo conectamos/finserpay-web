@@ -347,11 +347,20 @@ export async function saraExtensionTurn(database:AttentionDatabase,owner:OwnerCo
    FROM movil_collections_live.candidate($1,$2,$3,$4::uuid) k JOIN "AttentionConversation" c ON c.id=k.conversation_id
    WHERE k.action_kind='balance' FOR UPDATE OF c`,...args)
   if(!c)return null
+  const [contextSchema]=await db.$queryRawUnsafe<{available:boolean}[]>(`SELECT to_regprocedure('movil_collections_identity.sara_extension_conversation_context(text,text,text,uuid)') IS NOT NULL AS available`)
+  const contextualRequest=(id:'m.id'|'h.id')=>contextSchema?.available===true
+    ? `movil_collections_identity.sara_extension_conversation_context($1,$2,$3,${id})` : 'NULL::text'
+  const verifiedSessionRequest=sessionRef?`CASE WHEN EXISTS(SELECT FROM movil_collections_identity.birth_session session
+     WHERE session.session_ref=$7::uuid AND session.verified_inbound_id=m.id AND session.conversation_id=m."conversationId"
+       AND session.scope_ref=$1 AND session.owner_revision=$2 AND session.proof_digest=$3) THEN
+       (SELECT context.request_text FROM movil_collections_identity.birth_active_context($1,$2,$3,$4::uuid) context
+         WHERE context.session_ref=$7::uuid AND movil_collections_live.natural_extension_request(context.request_text)) END`:'NULL::text'
   const [turn]=await db.$queryRawUnsafe<{body:string;creditId:number;sent:Date;direct:boolean;grantRef:string|null;isRequest:boolean;historicalExtension:boolean}[]>(`WITH verified AS MATERIALIZED (
     SELECT movil_collections_identity.read_bundle($1,$2,$3,$4::uuid) b
-   ), current_request AS (SELECT CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT h.text FROM "AttentionMessage" h
+   ), current_request AS (SELECT coalesce(${verifiedSessionRequest},${contextualRequest('m.id')},
+     CASE WHEN trim(m.text)~'^[0-9]{5,15}$' THEN (SELECT coalesce(${contextualRequest('h.id')},h.text) FROM "AttentionMessage" h
     WHERE h."conversationId"=m."conversationId" AND h.direction='inbound' AND h."metaPhoneNumberId"=m."metaPhoneNumberId"
-      AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
+      AND h."sentAt"<m."sentAt" ORDER BY h."sentAt" DESC,h.id DESC LIMIT 1) ELSE m.text END) body, trim(m.text)!~'^[0-9]{5,15}$' AS direct,
     (b->'credits'->0->>'id')::int "creditId",b->>'alternateGrantRef' AS "grantRef",m."sentAt" sent,
     coalesce(b->'historicalExtension'='true'::jsonb,false) AS "historicalExtension" FROM verified
    JOIN "AttentionMessage" m ON m.id=$4::uuid WHERE b->>'intent'='balance' AND jsonb_array_length(b->'credits')=1

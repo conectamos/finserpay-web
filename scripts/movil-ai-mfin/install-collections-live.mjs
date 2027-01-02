@@ -622,6 +622,7 @@ export async function applySaraImageHandoffSchema(db){
  const terminalDenial=await import('./sara-terminal-credit-denial.mjs');
  const birthyearContinuity=await import('./sara-birthyear-turn-continuity.mjs');
  const birthyearSameSecond=await import('./sara-birthyear-same-second.mjs');
+ const extensionConversation=await import('./sara-extension-conversation-context.mjs');
  await proof.verifySaraPaymentProofContinuation(db);
  await hypothetical.verifySaraHypotheticalPayment(db);
  await historical.verifySaraHistoricalSessionExtension(db);
@@ -641,6 +642,8 @@ export async function applySaraImageHandoffSchema(db){
  await dialogue.upgradeSaraDaptaExtensionStage(db);
  await birthyearContinuity.upgradeSaraBirthyearTurnContinuity(db);
  await birthyearSameSecond.upgradeSaraBirthyearSameSecond(db);
+ await extensionConversation.upgradeSaraExtensionConversationContext(db);
+ await dialogue.upgradeSaraDaptaExtensionContext(db);
  await images.verifySaraImageHandoff(db);
  await images.verifySaraImageCourtesy(db);
  await images.verifySaraConversationState(db);
@@ -652,6 +655,8 @@ export async function applySaraImageHandoffSchema(db){
  await dialogue.verifySaraDaptaExtensionStage(db);
  await birthyearContinuity.verifySaraBirthyearTurnContinuity(db);
  await birthyearSameSecond.verifySaraBirthyearSameSecond(db);
+ await extensionConversation.verifySaraExtensionConversationContext(db);
+ await dialogue.verifySaraDaptaExtensionContext(db);
  await queue.verifySaraImageHandoffQueue(db);
  await dialogue.verifySaraHumanImageDialogue(db);
  await proof.verifySaraPaymentProofContinuation(db);
@@ -685,6 +690,7 @@ export async function upgradeSaraImageHandoffRelease(env=process.env){
   console.log('sara legacy image validation retired and reviewed courtesy verified');
   console.log('sara human closure and pending image conversation state verified');
   console.log('sara birthyear turn continuity verified');
+  console.log('sara extension conversation continuity verified');
   console.log('sara verified credit read planner cardinality verified');
   console.log('sara identity, natural extension and financing conversation verified');
  }finally{await db.end()}

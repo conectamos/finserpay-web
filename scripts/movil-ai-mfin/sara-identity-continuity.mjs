@@ -142,8 +142,9 @@ export async function verifySaraIdentityContinuity(db){
     // The later financing migration canonically normalizes contextual intent
     // from the same signed chat. Verify either exact form of our guard.
     const financingMarker=marker.replaceAll(`${live}.support_intent(m.text)`,`${live}.support_intent(coalesce(NULLIF(financing_request.value,'silent'),m.text))`)
+    const extensionMarker=financingMarker.replaceAll(`${live}.support_intent(coalesce(NULLIF(financing_request.value,'silent'),`,`${live}.support_intent(coalesce(extension_request.value,NULLIF(financing_request.value,'silent'),`)
     const birthPromptMarker=signature===promptMatches?marker.replaceAll('a.sent_at',birthPromptTimeEnd):marker
-    if(!current.includes(marker)&&!current.includes(financingMarker)&&!current.includes(birthPromptMarker))throw Error('Sara identity continuity route drift: '+signature)
+    if(!current.includes(marker)&&!current.includes(financingMarker)&&!current.includes(extensionMarker)&&!current.includes(birthPromptMarker))throw Error('Sara identity continuity route drift: '+signature)
     if(signature===documentContext&&!current.includes(`${legacyDenied},${currentDenied}`))throw Error('Sara identity continuity remembered route drift')
   }
   return true

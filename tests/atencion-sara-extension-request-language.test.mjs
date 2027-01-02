@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs'
 import {registerHooks} from 'node:module'
 import {createJiti} from 'jiti'
 import {fileURLToPath} from 'node:url'
-import {saraExtensionRequestLanguageV1Body,upgradeSaraExtensionRequestLanguage,verifySaraExtensionRequestLanguage} from '../scripts/movil-ai-mfin/sara-extension-request-language.mjs'
+import {saraExtensionRequestLanguageV1Body,saraExtensionRequestLanguageV2Body,upgradeSaraExtensionRequestLanguage,verifySaraExtensionRequestLanguage} from '../scripts/movil-ai-mfin/sara-extension-request-language.mjs'
 import {birthYearCopy,readSessionPrompt} from '../scripts/movil-ai-mfin/sara-birthyear-auth.mjs'
 
 const fixtureUrl=new URL('./atencion-sara-payment-proof-context.test.mjs',import.meta.url).href
@@ -25,19 +25,28 @@ const {saraExtensionOffer,saraExtensionCommitment,saraExtensionLabels}=await jit
 
 const dateRequest='Sara es que necesitaba hasta el 5 para poder pagar la cuota del teléfono ya que me toca mañana y me pagan el 5'
 const nominalRequest='Una prórroga ósea una espera de mi pago hasta el 5'
+const purposeRequest='Para realizar una prórroga'
 const longRequest='Hola, hoy vence mi cuota si porfavor me dan una porroga hoy festivo y mañana domingo no tengo donde pagar adicional a eso mis pagos se corrieron en mi trabajo como lo he manifestado Porfavor lo agradezco de corazón para que no me suspendan ya que desde acá trabajo\n9900000021\nPERSONA FICTICIA'
 const positives=[dateRequest,longRequest,nominalRequest,'Una prórroga hasta el 5','Prórroga hasta el viernes por favor',
   'Una prórroga para pagar mi cuota hasta el 5','Una prórroga, o sea, una espera para el pago hasta el día cinco',
   'Una espera de mi pago hasta el 5','Buenos días, ¿me pueden esperar hasta el viernes para pagar la cuota?',
   '¿Puedo pagar mi cuota el siete?','No puedo pagar mañana, me pagan el viernes','Necesito dos días más para pagar la cuota',
   'Necesitaría hasta pasado mañana para pagar','Me pueden correr la fecha de pago para el lunes?',
-  'Me pueden regalar una proroga por 5 días por favor, me pagan después','Necesito hasta el 5 de enero para poder abonar']
+  'Me pueden regalar una proroga por 5 días por favor, me pagan después','Necesito hasta el 5 de enero para poder abonar',
+  purposeRequest,'Para una prórroga','Hola, para tramitar una prórroga, por favor','Quiero hacer una prórroga',
+  'Es para hacer una prórroga','Vengo a solicitar una prórroga','Prórroga por favor','Me ayudas con una extensión',
+  'Me podría ayudar con una prórroga','Necesito ayuda para solicitar una prórroga','Me comunico para realizar una prórroga',
+  'Solicitar una prórroga','Me gustaría solicitar una prórroga','Me pueden ayudar con una prórroga',
+  'Necesito gestionar una prórroga para pagar mi cuota','Para realizar una prórroga hasta el 6','Voy a pedir una prórroga por 2 días']
 const negatives=['Pagué la cuota el 5','Voy a pagar la cuota el viernes','Me pagan el 5 y voy a pagar la cuota',
   'Ya me dieron una prórroga hasta el 5','Una prórroga que ya me dieron hasta el 5','Gracias por la prórroga hasta el 5',
   'No quiero una prórroga hasta el 5','Una prórroga hasta el 5 que ya me dieron','1980',
   'Ya me dieron una prórroga','Gracias por la prórroga','No quiero una prórroga','No necesito cambiar la fecha de pago para el 5',
   'Necesito saber cuándo vence mi cuota el 5','Quiero pagar el 5','Algún pago','Sí','CONFIRMAR PRÓRROGA','5',
-  'No puedo pagar el viernes','Necesito un recibo de pago para el viernes','EXTENSIÓN FECHA DE PAGO 9 DÍAS']
+  'No puedo pagar el viernes','Necesito un recibo de pago para el viernes','EXTENSIÓN FECHA DE PAGO 9 DÍAS',
+  'Para realizar una prórroga, ¿qué documentos necesito?','¿Cuáles son las condiciones para realizar una prórroga?',
+  '¿Cómo hago para solicitar una prórroga?', '¿Qué es una prórroga?', 'No quiero realizar una prórroga',
+  'Ya realicé una prórroga','Necesito saber si aprobaron mi prórroga','Si el 6 me pagan']
 
 test('Sara routes date and hardship requests to the existing extension workflow without treating a date or yes as confirmation',{timeout:180000},async()=>{
   const f=await contextFixture()
@@ -49,6 +58,7 @@ test('Sara routes date and hardship requests to the existing extension workflow 
     assert.equal((await classify(dateRequest)).extension,false)
     assert.equal((await classify(longRequest)).extension,false)
     assert.equal((await classify(nominalRequest)).extension,false)
+    assert.equal((await classify(purposeRequest)).extension,false)
     const authority=async()=>(await f.q(`SELECT to_jsonb(p)-'prosrc' AS authority FROM pg_proc p
       WHERE p.oid=to_regprocedure('movil_collections_live.natural_extension_request(text)')`))[0].authority
     const prior=await authority(),counts=await f.protectedCounts()
@@ -59,6 +69,10 @@ test('Sara routes date and hardship requests to the existing extension workflow 
       const [{body,ddl}]=await f.q(`SELECT prosrc AS body,pg_get_functiondef(oid) AS ddl FROM pg_proc WHERE oid=to_regprocedure('movil_collections_live.natural_extension_request(text)')`)
       await f.q(ddl.replace(body,()=>saraExtensionRequestLanguageV1Body))
       assert.equal((await classify(nominalRequest)).extension,false)
+      await upgradeSaraExtensionRequestLanguage(f.db)
+      await f.q(ddl.replace(body,()=>saraExtensionRequestLanguageV2Body))
+      assert.equal((await classify(nominalRequest)).extension,true)
+      assert.equal((await classify(purposeRequest)).extension,false)
       await upgradeSaraExtensionRequestLanguage(f.db)
       await f.q('COMMIT')
     }catch(error){await f.q('ROLLBACK');throw error}
@@ -73,6 +87,15 @@ test('Sara routes date and hardship requests to the existing extension workflow 
       assert.equal(row.action,'request-document',text)
     }
     for(const text of negatives)assert.equal((await classify(text)).extension,false,text)
+
+    const prospective=await f.chat()
+    const greetingId=await prospective.input('Hola'),greeting=await f.candidate(greetingId)
+    assert.match(greeting.reply_text,/cédula/i)
+    await f.send(greetingId,greeting.action_kind,greeting.reply_text)
+    const purposeId=await prospective.input(purposeRequest),purposeCandidate=await f.candidate(purposeId)
+    assert.equal(purposeCandidate.action_kind,'request-document')
+    assert.match(purposeCandidate.reply_text,/cédula/i)
+    assert.equal(await f.bundle(purposeId),null)
 
     const primary=await f.chat(),alternate=await f.chat(),doc='9900000021'
     const due=new Date(Date.now()+14*86400000).toISOString().slice(0,10)

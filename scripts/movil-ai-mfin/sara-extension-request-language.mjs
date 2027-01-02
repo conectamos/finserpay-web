@@ -41,6 +41,17 @@ const explanation=`(?:(?:osea|o sea|es decir) )?${paymentWait}`
 const nominalRequest=quote(`^${courtesy}(?:${nominalExtension}(?: ${explanation}| para pagar(?: mi cuota)?)?|${paymentWait}) hasta ${date}(?: de [[:alpha:]]{3,12})?$`)
 const nominalDateRequest=`length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied}) AND phrase ~ ${nominalRequest}`
 
+// The purpose of a new conversation is often stated without a first-person
+// request: “para realizar una prórroga”. Route bounded verb/purpose phrases
+// to eligibility, while leaving explanations, past grants and cancellations
+// outside the request classifier. Text here never confirms a commitment.
+const extensionVerb='(?:realizar|hacer|solicitar|pedir|tramitar|gestionar|obtener|programar)'
+const requestPrefix=`(?:para |(?:es|era|me comunico|estoy escribiendo) para |${want} |${want} ayuda para |me gustaria |puedo |voy a |vengo a |(?:me|nos) (?:pueden?|podrian?|puedes|podrias) ayudar a |(?:me|nos) ayudan? a )?`
+const directPurpose=`(?:${requestPrefix}${extensionVerb} |(?:(?:es|era) )?para |(?:me|nos) (?:puedes?|pueden|podrias?|podrian|ayudas?|ayudan) (?:ayudar )?con )`
+const purposeExtension='(?:una? |otra |la )?(?:prorroga|proroga|porroga|poroga|extension(?: de (?:la )?fecha de pago)?|plazo adicional)'
+const purposeRequest=quote(`^${courtesy}${directPurpose}${courtesy}${purposeExtension}(?:(?: (?:de|por) (?:un|uno|dos|tres|cuatro|cinco|seis|siete|[0-9]{1,2}) dias?)|(?: hasta ${date}(?: de [[:alpha:]]{3,12})?)|(?: para (?:pagar(?: (?:mi|la) cuota)?|mi cuota)))?$`)
+const directPurposeRequest=`length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied}) AND phrase ~ ${purposeRequest}`
+
 const dateRequest=`CASE WHEN length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied}) THEN
       ((${askExtension} AND (${explicitExtension} OR ${pay})) OR (${pay} AND (
         (${untilDate} AND (${timeRequest} OR ${inability})) OR
@@ -51,7 +62,8 @@ const dateRequest=`CASE WHEN length(phrase) BETWEEN 5 AND 1024 AND NOT (${denied
 
 const previousBody=saraNaturalExtensionLegacyBody.replace('SELECT phrase ~ ',"SELECT phrase='extension fecha de pago' OR phrase ~ ")
 export const saraExtensionRequestLanguageV1Body=previousBody.replace('\n    FROM (SELECT',`\n      OR (${dateRequest})\n    FROM (SELECT`)
-const currentBody=saraExtensionRequestLanguageV1Body.replace('\n    FROM (SELECT',()=>`\n      OR (${nominalDateRequest})\n    FROM (SELECT`)
+export const saraExtensionRequestLanguageV2Body=saraExtensionRequestLanguageV1Body.replace('\n    FROM (SELECT',()=>`\n      OR (${nominalDateRequest})\n    FROM (SELECT`)
+const currentBody=saraExtensionRequestLanguageV2Body.replace('\n    FROM (SELECT',()=>`\n      OR (${directPurposeRequest})\n    FROM (SELECT`)
 
 async function definition(db,name=signature){
   const {rows}=await db.query(`SELECT p.prosrc AS body,pg_get_functiondef(p.oid) AS ddl,to_jsonb(p)-'prosrc' AS authority,
@@ -70,7 +82,7 @@ export async function upgradeSaraExtensionRequestLanguage(db){
   await verifySaraBirthyearAuth(db,{access:'active'})
   const before=await definition(db)
   if(before.body===currentBody)return verifySaraExtensionRequestLanguage(db)
-  if(before.body===saraExtensionRequestLanguageV1Body){
+  if(before.body===saraExtensionRequestLanguageV1Body||before.body===saraExtensionRequestLanguageV2Body){
     if(before.ddl.split(before.body).length!==2)throw Error('Unexpected Sara extension language baseline')
     const topic=await definition(db,topicSignature)
     if(topic.body.split(saraExtensionTopicGuard).length!==2)throw Error('Sara extension topic precedence missing')
@@ -106,12 +118,16 @@ export async function verifySaraExtensionRequestLanguage(db){
     ${live}.support_intent($1) AS intent,${live}.account_question_topic($1) AS topic,
     ${live}.natural_extension_request($2) AND ${live}.support_intent($2)='balance' AND ${live}.account_question_topic($2) IS NULL AS explicit,
     ${live}.natural_extension_request($3) AND ${live}.support_intent($3)='balance' AND ${live}.account_question_topic($3) IS NULL AS nominal,
+    ${live}.natural_extension_request($4) AND ${live}.support_intent($4)='balance' AND ${live}.account_question_topic($4) IS NULL
+      AND (SELECT action_kind FROM ${live}.policy($4,NULL))='request-document' AS purpose,
+    NOT ${live}.natural_extension_request('¿Cuáles son las condiciones para realizar una prórroga?') AS faq,
     NOT ${live}.natural_extension_request('Pagué la cuota el 5') AS past_payment,
     NOT ${live}.natural_extension_request('CONFIRMAR PRÓRROGA') AS confirmation`,[
       'Sara es que necesitaba hasta el 5 para poder pagar la cuota del teléfono ya que me toca mañana y me pagan el 5',
       'Hola, hoy vence mi cuota si porfavor me dan una porroga, mis pagos se corrieron en mi trabajo',
-      'Una prórroga ósea una espera de mi pago hasta el 5'])
-  if(result?.extension!==true||result.intent!=='balance'||result.topic!==null||!result.explicit||!result.nominal||!result.past_payment||!result.confirmation)
+      'Una prórroga ósea una espera de mi pago hasta el 5',
+      'Para realizar una prórroga'])
+  if(result?.extension!==true||result.intent!=='balance'||result.topic!==null||!result.explicit||!result.nominal||!result.purpose||!result.faq||!result.past_payment||!result.confirmation)
     throw Error('Sara extension language routing mismatch')
   return true
 }
